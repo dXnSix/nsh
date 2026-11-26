@@ -176,7 +176,10 @@ bubble back up. What NSH adds:
   the focus inside it away at once (`input::removed`), as a removed DOM element does, instead of GTK handing it to the
   next field. Alerts (`system.rs`) move it between their own buttons. Return and Space press the focused stop on
   key-down, once per press: their auto-repeats in the same window are consumed until the release, even when the
-  press moved the focus.
+  press moved the focus. A stop (`key_focus::watch`) and an input (`text_input`) follow the window's
+  `notify::focus-widget` and report `onBlur` in its first handlers and `onFocus` in `after` ones, so the view the
+  focus left reports first whichever handler was connected first (otherwise a stop's `onFocus` can come before the
+  field's `onBlur`, and a field's `onBlur` handler undoes it).
 
 `onKeyPress` reports what UIKit's does: the typed text (`"Enter"` for a line break), `"Backspace"` for a deletion (in
 an empty input too), and `"Escape"`, as on macOS. Pasted and undone text, and the deletion of a selection typed over,
