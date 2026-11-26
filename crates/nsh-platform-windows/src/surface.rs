@@ -437,7 +437,8 @@ impl Surface {
     /// Attaches the surface to its window.
     pub(crate) fn set_hwnd(&self, hwnd: HWND) {
         self.hwnd.store(hwnd.0 as isize, Ordering::Release);
-        *self.swap.borrow_mut() = None;
+        let prev = self.swap.borrow_mut().take();
+        drop(prev);
     }
 
     /// Pixels per point.
@@ -841,6 +842,12 @@ impl Surface {
 
     /// Draws the window (`WM_PAINT`).
     pub(crate) fn paint(self: &Rc<Self>) {
+        if self.painting.get() {
+            // Reentrant paint while a frame is already in progress: let the
+            // outer `paint` post `WM_NSH_PAINT` once it finishes.
+            self.repaint.set(true);
+            return;
+        }
         self.invalid.set(false);
         self.painting.set(true);
         // Deferred: the swap chain posts `WM_NSH_PAINT` when it has room, so
@@ -1324,7 +1331,6 @@ pub(crate) fn items_placed(
     drawn: Vec<(Rc<dyn Hosted>, RECT)>,
     redrawn: Option<&[RECT]>,
 ) {
-    let mut placed = placed.borrow_mut();
     let mut next: Vec<(Rc<dyn Hosted>, RECT)> = Vec::with_capacity(drawn.len());
     for (item, rect) in drawn {
         // A partial frame draws its areas one by one.
@@ -1332,22 +1338,32 @@ pub(crate) fn items_placed(
             next.push((item, rect));
         }
     }
-    for (old, rect) in placed.iter() {
-        if next.iter().any(|(item, _)| Rc::ptr_eq(item, old)) {
-            continue;
+    let mut gone: Vec<Rc<dyn Hosted>> = Vec::new();
+    // Release the borrow before notifying or dropping hosted controls: releasing
+    // a COM control (such as RichEdit) can pump Win32 messages reentrantly.
+    let prev = {
+        let mut slot = placed.borrow_mut();
+        for (old, rect) in slot.iter() {
+            if next.iter().any(|(item, _)| Rc::ptr_eq(item, old)) {
+                continue;
+            }
+            let untouched =
+                redrawn.is_some_and(|areas| !areas.iter().any(|a| crate::render::overlap(a, rect)));
+            if untouched {
+                next.push((old.clone(), *rect));
+            } else {
+                gone.push(old.clone());
+            }
         }
-        let untouched =
-            redrawn.is_some_and(|areas| !areas.iter().any(|a| crate::render::overlap(a, rect)));
-        if untouched {
-            next.push((old.clone(), *rect));
-        } else {
-            old.placed(None);
-        }
+        std::mem::replace(&mut *slot, next.clone())
+    };
+    for old in gone {
+        old.placed(None);
     }
     for (item, rect) in &next {
         item.placed(Some(*rect));
     }
-    *placed = next;
+    drop(prev);
 }
 
 /// The composed items a window's frame drew (`last`: what its last frame
@@ -2226,5 +2242,113 @@ mod tests {
         // SAFETY: the test's own window.
         let _ = unsafe { DestroyWindow(hwnd) };
         assert_eq!(seen, [Some(0.25), Some(0.75)]);
+    }
+
+    /// Releasing a hosted COM control (such as RichEdit) can pump Win32
+    /// messages reentrantly, invoking `WM_PAINT` -> `items_placed`. Both
+    /// `placed(...)` callbacks and dropping removed controls must see the
+    /// `placed` `RefCell` unborrowed.
+    #[test]
+    fn items_placed_releases_borrow_before_notifying_and_dropping_hosted_controls() {
+        type PlacedSlot = Rc<RefCell<Vec<(Rc<dyn Hosted>, RECT)>>>;
+
+        struct ReentrantHosted {
+            name: &'static str,
+            placed: PlacedSlot,
+            events: Rc<RefCell<Vec<String>>>,
+            on_drop: RefCell<Option<Box<dyn FnOnce()>>>,
+        }
+
+        impl Hosted for ReentrantHosted {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+
+            fn placed(&self, rect: Option<RECT>) {
+                assert!(
+                    self.placed.try_borrow_mut().is_ok(),
+                    "placed RefCell must not be borrowed during Hosted::placed"
+                );
+                let tag = if rect.is_some() { "some" } else { "none" };
+                self.events
+                    .borrow_mut()
+                    .push(format!("{}:{tag}", self.name));
+            }
+        }
+
+        impl Drop for ReentrantHosted {
+            fn drop(&mut self) {
+                assert!(
+                    self.placed.try_borrow_mut().is_ok(),
+                    "placed RefCell must not be borrowed while dropping a Hosted control"
+                );
+                if let Some(callback) = self.on_drop.borrow_mut().take() {
+                    callback();
+                }
+                self.events.borrow_mut().push(format!("{}:drop", self.name));
+            }
+        }
+
+        let placed: PlacedSlot = Rc::new(RefCell::new(Vec::new()));
+        let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let r1 = RECT {
+            left: 0,
+            top: 0,
+            right: 40,
+            bottom: 20,
+        };
+        let r2 = RECT {
+            left: 10,
+            top: 10,
+            right: 80,
+            bottom: 40,
+        };
+
+        let replacement: Rc<dyn Hosted> = Rc::new(ReentrantHosted {
+            name: "next",
+            placed: placed.clone(),
+            events: events.clone(),
+            on_drop: RefCell::new(None),
+        });
+
+        let placed_for_drop = placed.clone();
+        let replacement_for_drop = replacement.clone();
+        let old: Rc<dyn Hosted> = Rc::new(ReentrantHosted {
+            name: "old",
+            placed: placed.clone(),
+            events: events.clone(),
+            on_drop: RefCell::new(Some(Box::new(move || {
+                // Simulate a reentrant WM_PAINT calling items_placed while the
+                // old COM control is being released.
+                items_placed(&placed_for_drop, vec![(replacement_for_drop, r2)], None);
+            }))),
+        });
+
+        items_placed(&placed, vec![(old, r1)], None);
+        events.borrow_mut().clear();
+
+        // `placed` now holds the sole Rc to `old`. Replacing it notifies `old`
+        // and `next`, then drops `old`, which reentrantly calls `items_placed`.
+        items_placed(&placed, vec![(replacement.clone(), r2)], None);
+
+        assert_eq!(
+            *events.borrow(),
+            vec!["old:none", "next:some", "next:some", "old:drop"]
+        );
+        assert_eq!(placed.borrow().len(), 1);
+        assert!(Rc::ptr_eq(&placed.borrow()[0].0, &replacement));
+    }
+
+    #[test]
+    fn a_reentrant_paint_defers_until_the_outer_frame_ends() {
+        let surface = Surface::new(Environment::default());
+        surface.painting.set(true);
+        surface.paint();
+        assert!(
+            surface.painting.get(),
+            "reentrant paint must not clear the outer painting flag"
+        );
+        assert!(
+            surface.repaint.get(),
+            "reentrant paint must ask the outer paint to schedule WM_NSH_PAINT"
+        );
     }
 }

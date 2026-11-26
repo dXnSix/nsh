@@ -682,7 +682,7 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
             hwnd: window.hwnd,
             base: window.composition.as_deref(),
             composition: web.as_deref(),
-            swap: &mut window.swap.borrow_mut(),
+            swap: &window.swap,
             target_scale: &window.target_scale,
             size: window.pixels.get(),
             scale: window.scale.get(),
@@ -1052,9 +1052,12 @@ fn destroy(surface: &Surface, window: &AppWindow) {
     // What it hosts does not go with its native window: web views close,
     // components' windows go back to the main window, hidden.
     crate::native::window_closing(surface, window.hwnd);
-    window.placed.borrow_mut().clear();
-    window.composed.borrow_mut().clear();
-    window.swap.borrow_mut().take();
+    // Release borrows before dropping hosted controls and the swap chain:
+    // releasing a COM control can pump Win32 messages reentrantly.
+    let prev_placed = std::mem::take(&mut *window.placed.borrow_mut());
+    let prev_composed = std::mem::take(&mut *window.composed.borrow_mut());
+    let prev_swap = window.swap.borrow_mut().take();
+    drop((prev_placed, prev_composed, prev_swap));
     crate::file_drop::window_closing(surface, window.hwnd);
     // SAFETY: plain calls on a window of this thread, if it is still there
     // (the system destroys owned windows with their owner).

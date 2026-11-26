@@ -1514,7 +1514,20 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
     if size.0 == 0 || size.1 == 0 {
         return false;
     }
-    let mut swap = surface.swap.borrow_mut();
+    let Ok(mut swap) = surface.swap.try_borrow_mut() else {
+        // Reentrant paint (for example COM STA pumping while releasing a
+        // hosted control): schedule another paint once the outer frame ends.
+        // SAFETY: a plain call on a window of this thread.
+        let _ = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(hwnd),
+                crate::window::WM_NSH_PAINT,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            )
+        };
+        return true;
+    };
     if swap.as_ref().is_some_and(|s| s.stale()) {
         *swap = None;
     }
@@ -1842,7 +1855,12 @@ fn device_lost(surface: &Rc<Surface>) {
     // The pages and dialogs changing through a shader drew with the lost
     // device: they end at once.
     crate::navigation::device_lost(surface);
-    *surface.swap.borrow_mut() = None;
+    let prev = surface
+        .swap
+        .try_borrow_mut()
+        .ok()
+        .and_then(|mut swap| swap.take());
+    drop(prev);
     if let Some(c) = surface.composition() {
         c.device_lost();
     }
@@ -1875,7 +1893,7 @@ pub(crate) struct WindowFrame<'a> {
     /// its own swap chain).
     pub(crate) composition: Option<&'a Composition>,
     /// Its swap chain, and the scale of the chain's target.
-    pub(crate) swap: &'a mut Option<gfx::SwapChain>,
+    pub(crate) swap: &'a RefCell<Option<gfx::SwapChain>>,
     pub(crate) target_scale: &'a std::cell::Cell<f32>,
     /// Its client area in pixels, and its pixels per point.
     pub(crate) size: (u32, u32),
@@ -1911,6 +1929,22 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
     if size.0 == 0 || size.1 == 0 {
         return false;
     }
+    let Ok(mut swap) = swap.try_borrow_mut() else {
+        // Reentrant paint (for example COM STA pumping while releasing a
+        // hosted control): schedule another paint once the outer frame ends.
+        if !hwnd.is_invalid() {
+            // SAFETY: a plain call on a window of this thread.
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(hwnd),
+                    crate::window::WM_NSH_PAINT,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                )
+            };
+        }
+        return true;
+    };
     if swap.as_ref().is_some_and(|s| s.stale()) {
         *swap = None;
     }
@@ -1985,14 +2019,18 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
                 && let Err(err) = c.present(drawn.layers.len())
             {
                 log::warn!("present failed: {err}");
-                *swap = None;
+                let prev = swap.take();
+                drop(swap);
+                drop(prev);
                 device_lost(surface);
                 return false;
             }
             let shown = std::time::Instant::now();
             if let Err(err) = chain.present(changed) {
                 log::warn!("present failed: {err}");
-                *swap = None;
+                let prev = swap.take();
+                drop(swap);
+                drop(prev);
                 device_lost(surface);
                 return false;
             }
@@ -2003,6 +2041,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
                     drawn_share(redraw.as_deref(), size),
                 );
             }
+            drop(swap);
             crate::surface::items_placed(placed, drawn.items, redraw.as_deref());
             crate::surface::composed_placed(composed, composition, drawn.composed, &drawn.layers);
             if let Some(base) = base {
@@ -2010,12 +2049,15 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
             }
         }
         Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
-            *swap = None;
+            let prev = swap.take();
+            drop(swap);
+            drop(prev);
             device_lost(surface);
         }
         Err(err) => {
             log::error!("drawing a window failed: {err}");
             // The back buffer holds what is not known: drawn whole next.
+            drop(swap);
             damage.whole();
         }
     }
@@ -4072,6 +4114,93 @@ mod tests {
         assert_eq!(
             read_opaque(&gfx, &whole, size),
             read_opaque(&gfx, &partial, size)
+        );
+    }
+
+    /// Reentrant paints while a window's swap chain is already borrowed
+    /// defer and post `WM_NSH_PAINT` instead of panicking on `BorrowMutError`.
+    #[test]
+    fn reentrant_frame_and_window_frame_defer_when_swap_is_borrowed() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, MSG, PM_REMOVE, PeekMessageW,
+        };
+
+        let Ok(_gfx) = gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        let hwnd =
+            crate::window::create(&surface, "NSH reentrant frame", (120, 80), None, false).unwrap();
+        struct Guard(windows::Win32::Foundation::HWND);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                // SAFETY: the test's own window.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let _window = Guard(hwnd);
+        surface.resized((120, 80), 1.0);
+
+        let drain_paint_msgs = || {
+            let mut count = 0usize;
+            let mut msg = MSG::default();
+            // SAFETY: draining messages queued for this test's window.
+            unsafe {
+                while PeekMessageW(
+                    &mut msg,
+                    Some(hwnd),
+                    crate::window::WM_NSH_PAINT,
+                    crate::window::WM_NSH_PAINT,
+                    PM_REMOVE,
+                )
+                .as_bool()
+                {
+                    count += 1;
+                }
+            }
+            count
+        };
+        let _ = drain_paint_msgs();
+
+        {
+            let _held = surface.swap.borrow_mut();
+            assert!(frame(&surface));
+        }
+        assert_eq!(
+            drain_paint_msgs(),
+            1,
+            "deferred reentrant frame must queue WM_NSH_PAINT"
+        );
+
+        let swap = RefCell::new(None);
+        let placed = RefCell::default();
+        let composed = RefCell::default();
+        let damage = crate::surface::Damage::default();
+        let target_scale = std::cell::Cell::new(1.0);
+        {
+            let _held = swap.borrow_mut();
+            let deferred = window_frame(
+                &surface,
+                WindowFrame {
+                    root: &surface.root,
+                    hwnd,
+                    base: None,
+                    composition: None,
+                    swap: &swap,
+                    target_scale: &target_scale,
+                    size: (120, 80),
+                    scale: 1.0,
+                    placed: &placed,
+                    composed: &composed,
+                    damage: &damage,
+                },
+            );
+            assert!(deferred);
+        }
+        assert_eq!(
+            drain_paint_msgs(),
+            1,
+            "deferred reentrant window_frame must queue WM_NSH_PAINT"
         );
     }
 }
