@@ -15,6 +15,7 @@ mod assets;
 mod canvas;
 mod class_bench;
 mod clock;
+mod color_scheme_from_rust;
 mod compiled;
 mod component_bench;
 mod components;

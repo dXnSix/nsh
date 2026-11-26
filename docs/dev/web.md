@@ -553,6 +553,10 @@ gets both from the engine's environment); `Os::is_desktop()` stays the desktop b
 desktop backends, the web gives the core no header heights (`NO_NATIVE_HEADER`): a page's `header` slot is all
 there is at its top. The browser's bars are the browser's: the web ignores `Command::StatusBar` (pages' and dialogs' `statusBar`).
 
+The app's appearance Rust sets (`set_color_scheme`) reaches the page once the core shows it: `Host::set_appearance`
+sends `"appearance"`, and `environment.js` (`changedAppearance`) shows it in `colorScheme()` as `setColorScheme` does,
+sending nothing back.
+
 ## The protocol
 
 Exports are `nsh_*` functions (`src/lib.rs`); imports are module `nsh` (`src/ffi.rs`). Every export that reaches

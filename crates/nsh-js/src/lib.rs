@@ -15,6 +15,8 @@ mod canvas;
 mod chunks;
 mod classes;
 mod clock;
+#[cfg(test)]
+mod color_scheme_from_rust;
 mod components;
 mod console;
 mod declarations;

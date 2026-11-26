@@ -5451,6 +5451,15 @@
 			dom.rootProp("appearance", scheme);
 			fields.colorScheme.set(scheme === "system" ? systemScheme : scheme);
 		};
+		const changedAppearance = (scheme) => {
+			if (![
+				"light",
+				"dark",
+				"system"
+			].includes(scheme) || scheme === appearance) return;
+			appearance = scheme;
+			fields.colorScheme.set(scheme === "system" ? systemScheme : scheme);
+		};
 		const device = {
 			horizontalSizeClass: () => fields.horizontalSizeClass(),
 			verticalSizeClass: () => fields.verticalSizeClass(),
@@ -5518,6 +5527,7 @@
 			changedTokens() {
 				tokens.update((value) => value + 1);
 			},
+			changedAppearance,
 			showLocale(tag) {
 				reactive.batch(() => {
 					const settings = reactive.untracked(fields.localeSettings);

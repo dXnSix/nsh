@@ -101,6 +101,11 @@ pub trait Host {
     fn set_tokens(&self, tokens: Arc<Tokens>);
     /// Update the theme.
     fn set_theme_tokens(&self, theme: ThemeTokens);
+    /// Update the app's appearance the core shows (`colorScheme()`), which
+    /// Rust set (`set_color_scheme`): the page's own `setColorScheme` sends
+    /// it the other way. Whether the page's changed; a host that cannot
+    /// tell says `true`.
+    fn set_appearance(&self, appearance: nsh_core::platform::Appearance) -> bool;
     /// Take fonts registered by loaded modules.
     fn take_fonts(&self, out: &mut Vec<String>);
     /// Whether the browser host needs an animation frame.
@@ -331,6 +336,9 @@ impl Script {
     }
     pub(crate) fn set_theme_tokens(&self, value: ThemeTokens) {
         self.0.set_theme_tokens(value);
+    }
+    pub(crate) fn set_appearance(&self, value: nsh_core::platform::Appearance) -> bool {
+        self.0.set_appearance(value)
     }
     pub(crate) fn take_fonts(&self, out: &mut Vec<String>) {
         self.0.take_fonts(out);

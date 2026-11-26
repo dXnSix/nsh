@@ -71,7 +71,8 @@ pub(crate) struct Env {
     signals: [Cell<JsValue>; PARTS],
     /// Read-only accessors of the signals (owned memos).
     accessors: [Cell<JsValue>; PARTS],
-    /// The app's appearance (`nsh.json`, `setColorScheme`).
+    /// The app's appearance (`nsh.json`, `setColorScheme`, Rust's
+    /// `set_color_scheme`).
     appearance: Cell<Appearance>,
     /// The insets context (owned): screens and modals provide theirs.
     insets: Cell<JsValue>,
@@ -473,6 +474,19 @@ pub(crate) fn set_appearance(cx: *mut JsContext, appearance: Appearance) -> JsVa
     let value = string(cx, scheme(e, &current(cx)));
     reactive::set_signal(cx, e.signals[Part::ColorScheme as usize].get(), value);
     reactive::finish_value(cx, UNDEFINED)
+}
+
+/// Shows the surface in `appearance` the core already has (Rust's
+/// `set_color_scheme`): `colorScheme()` follows it as it follows
+/// `setColorScheme`, and no op goes back. Whether JS's appearance changed.
+pub(crate) fn show_appearance(cx: *mut JsContext, appearance: Appearance) -> bool {
+    let e = env(cx);
+    if e.appearance.replace(appearance) == appearance {
+        return false;
+    }
+    let value = string(cx, scheme(e, &current(cx)));
+    reactive::set_signal(cx, e.signals[Part::ColorScheme as usize].get(), value);
+    true
 }
 
 /// `"light"` / `"dark"` / `"system"`.

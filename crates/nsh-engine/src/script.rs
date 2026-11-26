@@ -346,6 +346,10 @@ mod imp {
             self.host.set_theme_tokens(theme);
         }
 
+        pub(crate) fn set_appearance(&self, appearance: nsh_core::platform::Appearance) -> bool {
+            self.host.set_appearance(appearance)
+        }
+
         pub(crate) fn take_fonts(&self, out: &mut Vec<String>) {
             self.host.take_fonts(out);
         }
@@ -524,6 +528,10 @@ mod stub {
         }
 
         pub(crate) fn set_theme_tokens(&self, _: nsh_core::element::ThemeTokens) {
+            match *self {}
+        }
+
+        pub(crate) fn set_appearance(&self, _: nsh_core::platform::Appearance) -> bool {
             match *self {}
         }
 
