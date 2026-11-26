@@ -4998,7 +4998,7 @@ mod tests {
 
     #[test]
     fn return_and_space_press_the_focused_control_before_the_shortcuts() {
-        for os in [Os::MacOs, Os::Web, Os::Linux] {
+        for os in [Os::MacOs, Os::Windows, Os::Web, Os::Linux] {
             let mut config = EngineConfig::new(crate::windowed_root::<ReturnAllows>());
             config.environment.os = os;
             config.environment.idiom = nsh_core::platform::Idiom::Desktop;

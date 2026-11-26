@@ -63,7 +63,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     // Return and Space press a focused control: a binding of the focus
     // takes them first, any other leaves them to the control
     // (`crate::keyboard::activate`).
-    let control = crate::keyboard::focused_control(surface).is_some();
+    let control = !editing && crate::keyboard::focused_control(surface).is_some();
     let found = table.find_at(window, keystroke, editing, control, event.repeat);
     if let Some(id) = found.fired() {
         surface.event(

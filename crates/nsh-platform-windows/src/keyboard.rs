@@ -881,21 +881,62 @@ pub(crate) fn press(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> bool {
     captured
 }
 
-/// The focused custom view of the input window when it takes presses: a
-/// control Return and Space press ([`activate`]).
+/// The press sequence a keyboard activation emits, for whichever of them the
+/// focused control listens to.
+const PRESS: [EventKind; 3] = [EventKind::PressDown, EventKind::PressUp, EventKind::Press];
+
+/// Whether `view`'s box intersects its input window (an off-screen focused
+/// control is neither pressed by Return/Space nor keeps them from shortcuts).
+fn in_window(surface: &Surface, view: &NshView) -> bool {
+    let bounds = surface.input_root().state().frame.size;
+    let (rw, rh) = (bounds.width.0, bounds.height.0);
+    if rw <= 0.0 || rh <= 0.0 {
+        return true;
+    }
+    let size = view.state().frame.size;
+    let (w, h) = (size.width.0, size.height.0);
+    if w <= 0.0 || h <= 0.0 {
+        return false;
+    }
+    let Some(m) = view.to_root() else {
+        return false;
+    };
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (x, y) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
+        let Some((px, py)) = m.map(x, y) else {
+            return false;
+        };
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    max_x > 0.0 && max_y > 0.0 && min_x < rw && min_y < rh
+}
+
+/// The focused custom view of the input window when it takes presses, is
+/// enabled and shows in its window while no text field is edited: a control
+/// Return and Space press ([`activate`]).
 pub(crate) fn focused_control(surface: &Surface) -> Option<NshView> {
+    if crate::text_input::focused(surface).is_some() {
+        return None;
+    }
     let view = focused_in(surface, surface.input_root().id())?;
     let takes_presses = {
         let state = view.state();
         state.events.contains(EventKind::Press) && !state.props.accessibility.state.disabled
     };
-    takes_presses.then_some(view)
+    (takes_presses && in_window(surface, &view)).then_some(view)
 }
 
 /// Return or Space press the focused control
 /// ([`nsh_core::input::presses_focused_control`]), as on the other
 /// platforms, once the app's bindings and the view's own key listeners
-/// passed on them. True when handled.
+/// passed on them. Auto-repeats are consumed without pressing again.
+/// True when handled.
 pub(crate) fn activate(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> bool {
     use nsh_core::keymap::{Key, Modifiers};
     let key = match event.vk {
@@ -917,7 +958,15 @@ pub(crate) fn activate(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> bool
     let Some(view) = focused_control(surface) else {
         return false;
     };
-    surface.event(view.id(), EventKind::Press, EventPayload::None);
+    if event.repeat {
+        return true;
+    }
+    let events = view.state().events;
+    for kind in PRESS {
+        if events.contains(kind) {
+            surface.event(view.id(), kind, EventPayload::None);
+        }
+    }
     true
 }
 
@@ -1419,6 +1468,71 @@ mod tests {
         props.accessibility.state.disabled = true;
         apply(&surface, &[MountItem::ViewProps { id: 2, props }]);
         assert!(!activate(&surface, &key(0x0D)), "a disabled control");
+    }
+
+    #[test]
+    fn return_and_space_emit_press_sequence_once_and_ignore_off_screen_controls() {
+        let surface = surface();
+        let view = focusable(&surface, 2);
+        let mut mask = EventMask::default();
+        mask.set(EventKind::PressDown, true);
+        mask.set(EventKind::PressUp, true);
+        mask.set(EventKind::Press, true);
+        apply(
+            &surface,
+            &[MountItem::Events {
+                id: 2,
+                events: mask,
+            }],
+        );
+        assert!(focus_control(&surface, &view));
+        surface.record_events();
+        // Return emits PressDown, PressUp, Press in order.
+        assert!(activate(&surface, &key(0x0D)));
+        let kinds = |events: Vec<(NodeId, EventKind, EventPayload)>| {
+            events
+                .into_iter()
+                .map(|(id, kind, _)| (id, kind))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kinds(surface.take_events()),
+            vec![
+                (2, EventKind::PressDown),
+                (2, EventKind::PressUp),
+                (2, EventKind::Press),
+            ]
+        );
+        // Auto-repeat is consumed without firing another press.
+        let mut repeat = key(0x0D);
+        repeat.repeat = true;
+        assert!(activate(&surface, &repeat));
+        assert!(surface.take_events().is_empty());
+        // Space emits the same sequence once and ignores auto-repeat.
+        assert!(activate(&surface, &key(0x20)));
+        assert_eq!(
+            kinds(surface.take_events()),
+            vec![
+                (2, EventKind::PressDown),
+                (2, EventKind::PressUp),
+                (2, EventKind::Press),
+            ]
+        );
+        let mut space_repeat = key(0x20);
+        space_repeat.repeat = true;
+        assert!(activate(&surface, &space_repeat));
+        assert!(surface.take_events().is_empty());
+        // A control scrolled outside its window is ignored so shortcuts keep Return/Space.
+        apply(
+            &surface,
+            &[MountItem::Frame {
+                id: 2,
+                frame: rect(0.0, 500.0, 100.0, 40.0),
+            }],
+        );
+        assert!(focused_control(&surface).is_none());
+        assert!(!activate(&surface, &key(0x0D)));
+        assert!(surface.take_events().is_empty());
     }
 
     #[test]

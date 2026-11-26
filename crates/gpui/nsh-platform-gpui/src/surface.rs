@@ -181,6 +181,8 @@ pub(crate) struct Surface {
     pub(crate) file_drop: crate::file_drop::State,
     engine: RefCell<Option<Engine>>,
     control: RefCell<Option<EngineControl>>,
+    #[cfg(test)]
+    recorded_events: RefCell<Option<Vec<(NodeId, EventKind, EventPayload)>>>,
     rx: RefCell<Option<Receiver<Message>>>,
     pending: RefCell<Arc<AtomicBool>>,
     /// Pixels per point (the window's scale factor).
@@ -323,6 +325,8 @@ impl Surface {
             file_drop: Default::default(),
             engine: RefCell::new(None),
             control: RefCell::new(None),
+            #[cfg(test)]
+            recorded_events: RefCell::new(None),
             rx: RefCell::new(None),
             pending: RefCell::new(Arc::new(AtomicBool::new(false))),
             scale: Cell::new(1.0),
@@ -557,10 +561,32 @@ impl Surface {
 
     /// Sends an event to JS.
     pub(crate) fn event(&self, id: NodeId, kind: EventKind, payload: EventPayload) {
+        #[cfg(test)]
+        if let Some(log) = self.recorded_events.borrow_mut().as_mut() {
+            log.push((id, kind, payload));
+            return;
+        }
         self.control(|c| {
             c.dispatch_event(id, kind, payload);
             self.events_sent.set(self.events_sent.get() + 1);
         });
+    }
+
+    /// Records events passed to [`Surface::event`] instead of forwarding them
+    /// to an engine, for unit tests without a running engine.
+    #[cfg(test)]
+    pub(crate) fn record_events(&self) {
+        *self.recorded_events.borrow_mut() = Some(Vec::new());
+    }
+
+    /// Drains events recorded since [`Surface::record_events`] or the last call.
+    #[cfg(test)]
+    pub(crate) fn take_events(&self) -> Vec<(NodeId, EventKind, EventPayload)> {
+        self.recorded_events
+            .borrow_mut()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// Events sent to the engine so far.
