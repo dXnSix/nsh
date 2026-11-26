@@ -88,7 +88,7 @@ Features:
 | Feature | Does | Host |
 |---|---|---|
 | `js` (default) | JS apps; without it the crate only runs Rust apps and links no QuickJS | yes |
-| `webview` (default) | web views with wry (`native/web.rs`; GTK 3 and WebKitGTK on Linux) | yes |
+| `webview` (default) | web views with wry (`native/web.rs`; GTK 3 and WebKitGTK on Linux); without it a web view is a placeholder that reports `onError` | yes |
 | `video` | videos with GStreamer (`native/video.rs`); without it a video is a placeholder that reports `onError` | Linux |
 | `dev` | the dev server client, log forwarding, the error overlay, the test agent (`dev.rs`, `agent.rs`); the optional parts stay as the build has them, so an embedding app's development build runs apps with its release's parts (`nsh-gpui-host` lists every part itself) | yes |
 | `shot` | screenshots on macOS and Windows (`nsh test --target gpui`'s) through GPUI's `test-support` (`Window::render_to_image`); the tests in windows of GPUI's test platform (`tests.rs`) | macOS, Windows |
