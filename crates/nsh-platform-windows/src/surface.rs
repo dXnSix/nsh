@@ -921,16 +921,24 @@ impl Surface {
         Ok(c)
     }
 
-    /// The composed items the frame just shown drew, where they go, and
-    /// the layers it drew (how many items are below each): tells them, and
-    /// the ones no longer drawn, and stacks them.
-    pub(crate) fn composed_placed(
+    /// True when `composed` holds the exact same composed items in the same
+    /// order as the last frame.
+    pub(crate) fn composed_same(&self, composed: &[crate::render::Composed]) -> bool {
+        composed_same(&self.composed, composed)
+    }
+
+    /// Applies placements to the composed items the frame drew (and hides the
+    /// ones no longer drawn) and arranges their visuals in `composition`,
+    /// without presenting layers or committing DirectComposition yet. Returns
+    /// true when `composition` should present its layers and commit alongside
+    /// the base swap chain.
+    pub(crate) fn prepare_composed_placed(
         &self,
         composition: Option<&crate::compose::Composition>,
         composed: Vec<crate::render::Composed>,
         layers: &[usize],
-    ) {
-        composed_placed(&self.composed, composition, composed, layers);
+    ) -> bool {
+        prepare_composed_placed(&self.composed, composition, composed, layers)
     }
 
     /// Applies what the engine sent (`WM_NSH_WAKE`).
@@ -1350,22 +1358,37 @@ pub(crate) fn items_placed(
     *placed = next;
 }
 
+/// True when `composed` holds the exact same composed items in the same order
+/// as `last`.
+pub(crate) fn composed_same(
+    last: &RefCell<Vec<Rc<dyn Hosted>>>,
+    composed: &[crate::render::Composed],
+) -> bool {
+    let old = last.borrow();
+    old.len() == composed.len()
+        && old
+            .iter()
+            .zip(composed)
+            .all(|(a, b)| Rc::ptr_eq(a, &b.item))
+}
+
 /// The composed items a window's frame drew (`last`: what its last frame
 /// drew), where they go, and its layers: tells them, and the ones no
-/// longer drawn, and stacks them in `composition`
-/// ([`Surface::composed_placed`]).
-pub(crate) fn composed_placed(
+/// longer drawn, and stacks them in `composition`, without presenting layers
+/// or committing DirectComposition yet so the caller can present all swap
+/// chains and commit atomically ([`Surface::prepare_composed_placed`]).
+pub(crate) fn prepare_composed_placed(
     last: &RefCell<Vec<Rc<dyn Hosted>>>,
     composition: Option<&crate::compose::Composition>,
     composed: Vec<crate::render::Composed>,
     layers: &[usize],
-) {
+) -> bool {
     let old = std::mem::replace(
         &mut *last.borrow_mut(),
         composed.iter().map(|c| c.item.clone()).collect(),
     );
-    if old.is_empty() && composed.is_empty() {
-        return;
+    if old.is_empty() && composed.is_empty() && layers.is_empty() {
+        return false;
     }
     for item in &old {
         if !composed.iter().any(|c| Rc::ptr_eq(&c.item, item)) {
@@ -1381,7 +1404,9 @@ pub(crate) fn composed_placed(
     }
     if let Some(composition) = composition {
         composition.arrange(&visuals, layers);
+        return true;
     }
+    false
 }
 
 /// What changed in a window since its last frame: the main window's
@@ -1441,6 +1466,16 @@ impl Damage {
         if !self.full.get() {
             self.areas.borrow_mut().push(area);
         }
+    }
+
+    /// Releases any queued views (when a window is torn down).
+    pub(crate) fn clear(&self) {
+        for view in std::mem::take(&mut *self.dirty.borrow_mut()) {
+            view.set_queued(false);
+        }
+        self.partial.borrow_mut().clear();
+        self.areas.borrow_mut().clear();
+        self.full.set(true);
     }
 
     /// What changed, in the window's DIPs: where the changed views were
@@ -1555,6 +1590,19 @@ mod damage_tests {
         damage.area(rect(0.0, 0.0, 5.0, 5.0));
         assert_eq!(damage.take().map(|r| r.len()), Some(1));
         assert!(!view.is_queued(), "taken off the list");
+    }
+
+    #[test]
+    fn clear_releases_queued_views_and_forces_full_frame() {
+        let damage = Damage::default();
+        let _ = damage.take();
+        let view = NshView::new(43, nsh_core::ViewKind::View);
+        damage.view(&view);
+        assert!(view.is_queued());
+        damage.area(rect(0.0, 0.0, 10.0, 10.0));
+        damage.clear();
+        assert!(!view.is_queued(), "clear resets queued flag");
+        assert!(damage.take().is_none(), "next frame draws whole");
     }
 }
 

@@ -675,7 +675,7 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
     let web = window.web.borrow().upgrade();
     // Deferred: the swap chain posts `WM_NSH_PAINT` when it has room, so
     // `invalid` stays set (no second `WM_PAINT` meanwhile).
-    let deferred = crate::render::window_frame(
+    match crate::render::window_frame(
         surface,
         crate::render::WindowFrame {
             root: &window.view,
@@ -690,9 +690,10 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
             composed: &window.composed,
             damage: &window.damage,
         },
-    );
-    if deferred {
-        window.invalid.set(true);
+    ) {
+        crate::render::WindowFrameOutcome::Deferred => window.invalid.set(true),
+        crate::render::WindowFrameOutcome::Presented
+        | crate::render::WindowFrameOutcome::Failed => {}
     }
 }
 
@@ -1052,6 +1053,7 @@ fn destroy(surface: &Surface, window: &AppWindow) {
     // What it hosts does not go with its native window: web views close,
     // components' windows go back to the main window, hidden.
     crate::native::window_closing(surface, window.hwnd);
+    window.damage.clear();
     window.placed.borrow_mut().clear();
     window.composed.borrow_mut().clear();
     window.swap.borrow_mut().take();
