@@ -33,6 +33,7 @@ mod touch;
 mod views;
 mod watch;
 mod web_evaluation;
+mod window_capture;
 
 /// The most network image checks [`Core`] remembers for its canvases; past
 /// it, it starts over.
@@ -2957,6 +2958,10 @@ impl<M: TextEngine> Core<M> {
                 self.start_js_canvas_render(call, *request);
                 Ok(())
             }
+            Op::CaptureWindow { id, call, rect } => {
+                self.start_js_window_capture(id, call, rect);
+                Ok(())
+            }
             Op::Rust(op) => {
                 self.run_rust(op);
                 Ok(())
@@ -4210,6 +4215,7 @@ impl<M: TextEngine> Core<M> {
                         && !matches!(
                             **desktop,
                             crate::desktop::DesktopCommand::PopupMenu { .. }
+                                | crate::desktop::DesktopCommand::CaptureWindow { .. }
                                 | crate::desktop::DesktopCommand::Request(
                                     crate::desktop::WindowRequest::SetContentSize { .. }
                                 )

@@ -1214,6 +1214,16 @@ pub(crate) fn render_canvas(
     answer
 }
 
+/// Captures `window`'s content area (or `rect` in logical content points).
+pub(crate) fn capture_window(
+    window: crate::NodeId,
+    rect: Option<crate::geometry::Bounds<crate::geometry::Points>>,
+) -> Answer<Result<crate::desktop::WindowCaptureImage, super::JsError>> {
+    let (answer, action) = super::services::capture_window(window, rect);
+    act(action);
+    answer
+}
+
 /// Whether the platform lets the user pick a color on the screen
 /// ([`pick_screen_color`]): macOS and browsers with an `EyeDropper`.
 pub fn can_pick_screen_color() -> bool {

@@ -14,7 +14,7 @@ use crate::{
     ImageSource,
     color::Hsla,
     element::{JsHost, JsIn, JsKind, JsObject, JsOwned, JsValue, PropEnum, PropError, TsTypes},
-    geometry::{Point, Points},
+    geometry::{Bounds, Point, Points},
     keymap::{self, Keystroke, Modifiers, When},
     platform::Os,
 };
@@ -29,9 +29,10 @@ pub(crate) use login_item::LoginItems;
 pub use login_item::{LaunchAtLoginError, LoginItemBackend, LoginItemStatus};
 pub use window::{
     Backdrop, CloseReason, MainWindowOptions, OpenWindow, ProgressState, ResizeEdge, SizeToContent,
-    TitleBarOptions, WindowAttributes, WindowBackend, WindowCloseCause, WindowControl, WindowEvent,
-    WindowKind, WindowMode, WindowOptions, WindowPointerEvents, WindowPosition, WindowProgress,
-    WindowRequest, Workspaces,
+    TitleBarOptions, WindowAttributes, WindowBackend, WindowCaptureFailure, WindowCaptureImage,
+    WindowCloseCause, WindowControl, WindowEvent, WindowKind, WindowMode, WindowOptions,
+    WindowPointerEvents, WindowPosition, WindowProgress, WindowRequest, Workspaces,
+    capture_crop_rect,
 };
 pub use window_state::{Display, DisplayId, WindowPlacement, WindowState, notch};
 
@@ -1209,19 +1210,29 @@ pub enum DesktopCommand {
     },
     /// Gives back the global shortcut registered as `id`.
     UnregisterGlobalShortcut(u32),
+    /// Captures the window's content area (or `rect` in logical content points,
+    /// origin at top-left) as a PNG `data:` URI; the platform answers with
+    /// [`WindowEvent::Capture`] carrying `id`.
+    CaptureWindow {
+        /// Request id echoed in [`WindowEvent::Capture`].
+        id: u32,
+        /// Optional crop region in window content logical points.
+        rect: Option<Bounds<Points>>,
+    },
 }
 
 impl DesktopCommand {
     /// A command about a window that the core keeps a record of or adjusts
     /// (opening one, its attributes, a placement to fit).
-    /// It is addressed to one window: opening it, its attributes or a
-    /// request.
+    /// It is addressed to one window: opening it, its attributes, a
+    /// request, or a capture.
     pub(crate) fn is_window_command(&self) -> bool {
         matches!(
             self,
             DesktopCommand::OpenWindow(_)
                 | DesktopCommand::SetAttributes(_)
                 | DesktopCommand::Request(_)
+                | DesktopCommand::CaptureWindow { .. }
         )
     }
 

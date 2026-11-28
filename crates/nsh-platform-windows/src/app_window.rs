@@ -399,6 +399,9 @@ pub(crate) fn command(
         return open(surface, view, open_window);
     }
     let Some(window) = get(surface, id) else {
+        if let DesktopCommand::CaptureWindow { id: req_id, .. } = command {
+            crate::capture::answer_error(surface, id, *req_id, "the window is not open");
+        }
         return log::debug!("window: no window for {id}");
     };
     let hwnd = window.hwnd;
@@ -434,6 +437,10 @@ pub(crate) fn command(
                 .chrome
                 .app_popup(items.clone(), at.map(|p| (p.x.0, p.y.0))),
         ),
+        DesktopCommand::CaptureWindow { id: req_id, rect } => {
+            let root = root_view(surface, id);
+            crate::capture::capture_command(surface, id, hwnd, root.as_ref(), *req_id, *rect);
+        }
         // The application menu, the tray and shortcuts are the host's.
         _ => {}
     }

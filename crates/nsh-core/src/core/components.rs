@@ -917,6 +917,7 @@ impl ThemeState {
 pub(super) struct Components {
     pub(super) web_evaluations: super::web_evaluation::Evaluations,
     pub(super) canvas_renders: super::canvas_render::Renders,
+    pub(super) window_captures: super::window_capture::Captures,
     registry: Registry,
     /// The specs of the components made by type (not by name from the
     /// registry), one per type.
@@ -1242,6 +1243,7 @@ impl Default for Components {
             host_inbox: Default::default(),
             web_evaluations: Default::default(),
             canvas_renders: Default::default(),
+            window_captures: Default::default(),
             fetches: FxHashMap::default(),
             fetch_requests: Vec::new(),
             next_fetch: 1,
@@ -7228,6 +7230,7 @@ impl<M: TextEngine> Core<M> {
             }
             Action::WebEvaluationTimeout(request) => self.timeout_web_evaluation(request),
             Action::CanvasRenderTimeout(id) => self.timeout_canvas_render(id),
+            Action::WindowCaptureTimeout(id) => self.timeout_window_capture(id),
             Action::TransitionTime(id, answer) => {
                 self.components.transition_times.push((id, answer))
             }
@@ -7555,6 +7558,11 @@ impl<M: TextEngine> Core<M> {
                 });
             }
             Action::RenderCanvas(request, answer) => self.start_canvas_render(*request, answer),
+            Action::CaptureWindow {
+                window,
+                rect,
+                answer,
+            } => self.start_window_capture(window, rect, answer),
             Action::FileRequest(request, answer) => {
                 use crate::file_dialog::FileRequest;
                 if !self.components.environment.file_requests {
@@ -8135,6 +8143,10 @@ impl<M: TextEngine> Core<M> {
                         }
                         crate::desktop::WindowEvent::QuitRequest if id == crate::ROOT_ID => {
                             self.quit_requested();
+                            return true;
+                        }
+                        crate::desktop::WindowEvent::Capture { id: req_id, result } => {
+                            self.answer_window_capture(*req_id, result);
                             return true;
                         }
                         _ => {}

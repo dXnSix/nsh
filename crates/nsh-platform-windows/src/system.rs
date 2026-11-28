@@ -813,7 +813,16 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         }
         Command::SetClipboardImage(uri) => match clipboard::decode_data_uri(uri) {
             Some(("image/png", bytes)) => {
-                if !set_clipboard_bytes(png_format(), &bytes) {
+                use windows::Win32::System::Ole::CF_DIB;
+                let dib = png_to_cf_dib(&bytes);
+                let ok = match dib.as_deref() {
+                    Some(dib) => set_clipboard_formats(&[
+                        (png_format(), &bytes),
+                        (u32::from(CF_DIB.0), dib),
+                    ]),
+                    None => set_clipboard_bytes(png_format(), &bytes),
+                };
+                if !ok {
                     log::debug!("windows: cannot set the clipboard");
                 }
             }
@@ -2462,6 +2471,42 @@ pub(crate) fn clipboard_image() -> Option<Vec<u8>> {
         .or_else(|| clipboard_bytes(u32::from(CF_DIB.0)).and_then(|dib| bmp_file(&dib)))
 }
 
+/// Converts encoded PNG bytes into a packed 32-bit bottom-up BGRA `CF_DIB`
+/// buffer (`BITMAPINFOHEADER` + pixel data) so legacy Win32 apps paste images
+/// cleanly alongside modern apps reading the `"PNG"` format.
+pub(crate) fn png_to_cf_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
+    let rgba = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let bi_width = i32::try_from(width).ok()?;
+    let bi_height = i32::try_from(height).ok()?;
+    let pixel_bytes = width.checked_mul(height)?.checked_mul(4)?;
+    let mut dib = Vec::with_capacity(40 + pixel_bytes as usize);
+    // BITMAPINFOHEADER (40 bytes, little-endian, BI_RGB = 0, positive height = bottom-up).
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&bi_width.to_le_bytes()); // biWidth
+    dib.extend_from_slice(&bi_height.to_le_bytes()); // biHeight
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression (BI_RGB)
+    dib.extend_from_slice(&pixel_bytes.to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+    for y in (0..height).rev() {
+        for x in 0..width {
+            let [r, g, b, a] = rgba.get_pixel(x, y).0;
+            dib.extend_from_slice(&[b, g, r, a]);
+        }
+    }
+    Some(dib)
+}
+
 /// A BMP file of a packed device-independent bitmap (`CF_DIB`): the file
 /// header, which says where the pixels start, before it.
 fn bmp_file(dib: &[u8]) -> Option<Vec<u8>> {
@@ -2794,5 +2839,48 @@ mod tests {
             mix(Color(0x0000_00ff), Color(0xffff_ffff), 0.5),
             Color(0x8080_80ff)
         );
+    }
+
+    #[test]
+    fn clipboard_png_to_cf_dib_preserves_dimensions_and_bgra_bottom_up_pixels() {
+        // 2x2 RGBA PNG:
+        // top row (y=0):    red (255, 0, 0, 255), green (0, 255, 0, 200)
+        // bottom row (y=1): blue (0, 0, 255, 128), white (255, 255, 255, 255)
+        let img = image::RgbaImage::from_raw(
+            2,
+            2,
+            vec![
+                255, 0, 0, 255, 0, 255, 0, 200, // y=0
+                0, 0, 255, 128, 255, 255, 255, 255, // y=1
+            ],
+        )
+        .expect("valid image");
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode png");
+
+        let dib = png_to_cf_dib(png.get_ref()).expect("valid CF_DIB");
+        assert_eq!(dib.len(), 40 + 2 * 2 * 4);
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(dib[12..14].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(dib[16..20].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(dib[20..24].try_into().unwrap()), 16);
+
+        // Bottom-up BGRA rows: row y=1 first, then row y=0.
+        assert_eq!(
+            &dib[40..],
+            &[
+                255, 0, 0, 128, 255, 255, 255, 255, // y=1: blue, white in BGRA
+                0, 0, 255, 255, 0, 255, 0, 200, // y=0: red, green in BGRA
+            ]
+        );
+
+        // Also round-trips through `bmp_file` -> `clipboard::image_size`.
+        let bmp = bmp_file(&dib).expect("valid bmp");
+        assert_eq!(clipboard::image_size(&bmp), Some((2, 2)));
+        assert!(png_to_cf_dib(b"not a png").is_none());
     }
 }
