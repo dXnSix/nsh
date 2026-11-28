@@ -762,7 +762,9 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         Command::StatusBar(_)
         | Command::SetStatusBar(_)
         | Command::LayoutAnimation(_)
-        | Command::CancelPress => {}
+        | Command::CancelPress
+        // Native menus and alerts follow AppKit's appearance rather than app tokens.
+        | Command::Tokens(_) => {}
         other => nsh_core::platform::warn_unsupported("macos", &other),
     }
 }

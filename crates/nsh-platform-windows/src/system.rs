@@ -892,7 +892,9 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         | Command::CancelPress
         // The app's address: this platform keeps none.
         | Command::SetAppUrl(_)
-        | Command::PushAppUrl(_) => {}
+        | Command::PushAppUrl(_)
+        // Native chrome follows Windows' theme rather than app tokens.
+        | Command::Tokens(_) => {}
         other => nsh_core::platform::warn_unsupported("windows", &other),
     }
 }
