@@ -49,7 +49,7 @@ use nsh_core::{
 };
 
 use super::{
-    area::Group,
+    area::{Group, Shape},
     dock_area::{
         AreaCx, DockDropIndicator, DockPanel, DockTab, DropAt, GroupRefs, TabDrag, Zone, dock_key,
         edge_drop,
@@ -61,6 +61,10 @@ use super::{
 
 /// How far the pointer moves on a tab before it drags it.
 pub(crate) const DRAG_SLOP: Points = px(4.0);
+
+/// How deep the outer band along each edge of the center region is where a drag
+/// splits across the entire center (rather than only the hovered tab group).
+const CENTER_EDGE_DROP_BAND: Points = px(32.0);
 
 /// The panel group `group` shows: its displayed one when visible, else
 /// its first visible one (tracked).
@@ -501,8 +505,10 @@ impl AreaCx {
         }));
         self.zones.replace(Vec::new());
         self.frame.replace(None);
+        self.center_frame.replace(None);
         let compact = self.compact.get_untracked();
         let root = self.root;
+        let center_el = self.center_el;
         let refs: Vec<GroupRefs> = self.refs.with(|all| {
             all.iter()
                 .filter(|r| r.group.is_none() == compact)
@@ -511,6 +517,7 @@ impl AreaCx {
         });
         spawn(async move {
             let frame = root.measure();
+            let center_frame = center_el.measure();
             let pending: Vec<_> = refs
                 .iter()
                 .map(|r| {
@@ -529,6 +536,8 @@ impl AreaCx {
                 })
                 .collect();
             self.frame.replace(frame.await.map(page_bounds));
+            self.center_frame
+                .replace(center_frame.await.map(page_bounds));
             let mut zones = Vec::with_capacity(pending.len());
             for (group, bar, content, tabs) in pending {
                 let bar = bar.await.map(page_bounds);
@@ -610,6 +619,7 @@ impl AreaCx {
         self.drag.set(None);
         self.zones.replace(Vec::new());
         self.frame.replace(None);
+        self.center_frame.replace(None);
     }
 
     /// Whether `drag`'s panel may land in tab group `group`'s region.
@@ -646,6 +656,94 @@ impl AreaCx {
         })
     }
 
+    /// Along an outer edge of the center region when multiple center tab groups
+    /// share that edge: splits across the entire center root rather than only
+    /// the hovered leaf tab group (e.g., docking a tab full-width below two
+    /// side-by-side center tabs, or full-height beside two stacked center tabs).
+    fn resolve_center_edge(
+        self,
+        drag: &TabDrag,
+        zones: &[Zone],
+        at: Point<Points>,
+    ) -> Option<DropAt> {
+        if self.compact.get() || !self.allows(&drag.panel, DockPlacement::Center) {
+            return None;
+        }
+        let center_frame = self.center_frame.get()?;
+        if center_frame.size.width <= Points::ZERO
+            || center_frame.size.height <= Points::ZERO
+            || !center_frame.contains(&at)
+        {
+            return None;
+        }
+        let root = self.area.with(|area| {
+            let root = area.tree(DockPlacement::Center)?.root().id();
+            matches!(area.shape(root), Some(Shape::Split(_))).then_some(root)
+        })?;
+
+        let band_y = CENTER_EDGE_DROP_BAND.min(center_frame.size.height * 0.15);
+        let band_x = CENTER_EDGE_DROP_BAND.min(center_frame.size.width * 0.15);
+        let is_center_zone = |z: &&Zone| {
+            z.group.is_some_and(|g| {
+                self.area
+                    .with(|area| area.placement_of_node(g) == Some(DockPlacement::Center))
+            })
+        };
+        let group_height = |z: &Zone, c: Bounds<Points>| {
+            c.size.height + z.bar.map_or(Points::ZERO, |b| b.size.height)
+        };
+
+        let side = if at.y >= center_frame.bottom() - band_y
+            && zones.iter().filter(is_center_zone).any(|z| {
+                z.content.is_some_and(|c| {
+                    c.bottom() + px(8.0) >= center_frame.bottom()
+                        && c.size.width + px(4.0) < center_frame.size.width
+                })
+            }) {
+            Placement::Bottom
+        } else if at.y <= center_frame.top() + band_y
+            && zones.iter().filter(is_center_zone).any(|z| {
+                let top = z
+                    .bar
+                    .map(|b| b.top())
+                    .or_else(|| z.content.map(|c| c.top()));
+                top.is_some_and(|t| t <= center_frame.top() + px(8.0))
+                    && z.content
+                        .is_some_and(|c| c.size.width + px(4.0) < center_frame.size.width)
+            })
+        {
+            Placement::Top
+        } else if at.x <= center_frame.left() + band_x
+            && zones.iter().filter(is_center_zone).any(|z| {
+                z.content.is_some_and(|c| {
+                    c.left() <= center_frame.left() + px(8.0)
+                        && group_height(z, c) + px(4.0) < center_frame.size.height
+                })
+            })
+        {
+            Placement::Left
+        } else if at.x >= center_frame.right() - band_x
+            && zones.iter().filter(is_center_zone).any(|z| {
+                z.content.is_some_and(|c| {
+                    c.right() + px(8.0) >= center_frame.right()
+                        && group_height(z, c) + px(4.0) < center_frame.size.height
+                })
+            })
+        {
+            Placement::Right
+        } else {
+            return None;
+        };
+
+        Some(DropAt {
+            group: Some(root),
+            side: Some(side),
+            index: None,
+            content: center_frame,
+            edge: None,
+        })
+    }
+
     /// Where `drag` would land with the pointer at `at`.
     fn resolve(self, drag: &TabDrag, at: Point<Points>) -> Option<DropAt> {
         if self.props.locked.get() {
@@ -663,6 +761,9 @@ impl AreaCx {
         }
         if let Some(edge) = self.resolve_edge(drag, at) {
             return Some(edge);
+        }
+        if let Some(center_edge) = self.resolve_center_edge(drag, &zones, at) {
+            return Some(center_edge);
         }
         zones.iter().find_map(|zone| {
             let (group, content) = (zone.group?, zone.content?);

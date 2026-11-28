@@ -343,26 +343,6 @@ pub struct DockAreaProps {
     pub render_empty: Prop<Option<Renderer<DockPlacement>>>,
     /// What follows the pointer while a tab is dragged.
     pub render_drag_preview: Prop<Option<Renderer<DockTab>>>,
-    /// Optional resizable leading sidebar flanking the center column (inside the outer `Left` dock).
-    pub center_left: Prop<Option<nsh_core::element::Slot>>,
-    /// Controlled width of `center_left`, in points.
-    pub center_left_size: Prop<Option<Points>>,
-    /// Minimum width of `center_left`, in points.
-    pub center_left_min_size: Prop<Option<Points>>,
-    /// Whether `center_left` is shown (when `center_left` is set).
-    #[prop(default = true)]
-    pub center_left_visible: Prop<bool>,
-    /// Optional resizable trailing sidebar flanking the center column (inside the outer `Right` dock).
-    pub center_right: Prop<Option<nsh_core::element::Slot>>,
-    /// Controlled width of `center_right`, in points.
-    pub center_right_size: Prop<Option<Points>>,
-    /// Minimum width of `center_right`, in points.
-    pub center_right_min_size: Prop<Option<Points>>,
-    /// Whether `center_right` is shown (when `center_right` is set).
-    #[prop(default = true)]
-    pub center_right_visible: Prop<bool>,
-    /// Minimum width of the center column between `center_left` and `center_right`, in points.
-    pub center_min_width: Prop<Option<Points>>,
     /// The classes of each tab group's frame.
     pub group_class: Prop<Option<SharedString>>,
     /// The style of each tab group's frame.
@@ -469,12 +449,6 @@ pub enum DockAreaEvent {
     /// event alone.
     #[args(placement, open)]
     DockOpenChange(DockPlacement, bool),
-    /// The `center_left` sidebar was resized by its splitter, in points.
-    #[args(size)]
-    CenterLeftResize(Points),
-    /// The `center_right` sidebar was resized by its splitter, in points.
-    #[args(size)]
-    CenterRightResize(Points),
 }
 
 /// The methods of a [`DockArea`]'s ref.
@@ -757,6 +731,13 @@ pub(crate) struct AreaCx {
     /// The area's frame in the root view's coordinates, as the drag
     /// measured it (`None`: not yet).
     pub(crate) frame: Stored<Option<Bounds<Points>>>,
+    /// The center region's container view, measured alongside `root` for
+    /// full-edge center splits (splitting across the whole center rather than
+    /// a single leaf tab group).
+    pub(crate) center_el: ElementRef,
+    /// The center region's frame in the root view's coordinates, as the drag
+    /// measured it (`None`: not yet).
+    pub(crate) center_frame: Stored<Option<Bounds<Points>>>,
     pub(crate) compact: Memo<bool>,
     /// Compact: the center group shown.
     pub(crate) current: Signal<Option<NodeId>>,
@@ -817,6 +798,8 @@ impl AreaCx {
             refs: stored(Vec::new()),
             root: element_ref(),
             frame: stored(None),
+            center_el: element_ref(),
+            center_frame: stored(None),
             compact,
             current: signal(None),
             presented: signal(None),
@@ -1161,77 +1144,6 @@ impl AreaCx {
 
 // --- The full presentation --------------------------------------------------
 
-fn center_with_sidebars(a: AreaCx) -> AnyElement {
-    let center_column = view()
-        .flex_1()
-        .flex_col_reverse()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .child(dock_frame(a, DockPlacement::Bottom))
-        .child(
-            view()
-                .flex_1()
-                .min_h(px(0.0))
-                .child(region(a, DockPlacement::Center)),
-        );
-    let has_sidebars = untracked(|| {
-        a.props.center_left.get().is_some() || a.props.center_right.get().is_some()
-    });
-    if !has_sidebars {
-        return center_column.into_element();
-    }
-    let mut group = resizable_panel_group();
-    group.__element().__props_mut().handle_style = a.props.handle_style;
-    group.__element().__props_mut().render_handle = a.props.render_handle;
-    group.__element().__props_mut().handle_thumb_style = a.props.handle_thumb_style;
-    view()
-        .flex_1()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .child(
-            group
-                .axis(Axis::Horizontal)
-                .handle_class(a.props.handle_class)
-                .handle_thumb_class(a.props.handle_thumb_class)
-                .handle_accessibility_label(a.props.handle_accessibility_label)
-                .child(
-                    resizable_panel()
-                        .size(move || a.props.center_left_size.get())
-                        .min_size(move || a.props.center_left_min_size.get().unwrap_or(px(120.0)))
-                        .visible(move || {
-                            a.props.center_left.get().is_some()
-                                && a.props.center_left_visible.get()
-                        })
-                        .on_resize(move |size: &Points| {
-                            a.emit(DockAreaEvent::CenterLeftResize(*size))
-                        })
-                        .overflow_hidden()
-                        .child(a.props.center_left.place(|s| s)),
-                )
-                .child(
-                    resizable_panel()
-                        .min_size(move || a.props.center_min_width.get().unwrap_or(px(240.0)))
-                        .overflow_hidden()
-                        .child(center_column),
-                )
-                .child(
-                    resizable_panel()
-                        .size(move || a.props.center_right_size.get())
-                        .min_size(move || a.props.center_right_min_size.get().unwrap_or(px(120.0)))
-                        .visible(move || {
-                            a.props.center_right.get().is_some()
-                                && a.props.center_right_visible.get()
-                        })
-                        .on_resize(move |size: &Points| {
-                            a.emit(DockAreaEvent::CenterRightResize(*size))
-                        })
-                        .overflow_hidden()
-                        .child(a.props.center_right.place(|s| s)),
-                ),
-        )
-        .into_element()
-}
-
 fn regular_view(a: AreaCx) -> impl IntoElement {
     let zoomed = move || a.zoomed.get();
     view()
@@ -1264,7 +1176,21 @@ fn regular_view(a: AreaCx) -> impl IntoElement {
                         .min_w(px(0.0))
                         .min_h(px(0.0))
                         .child(dock_frame(a, DockPlacement::Left))
-                        .child(center_with_sidebars(a)),
+                        .child(
+                            view()
+                                .flex_1()
+                                .flex_col_reverse()
+                                .min_w(px(0.0))
+                                .min_h(px(0.0))
+                                .child(dock_frame(a, DockPlacement::Bottom))
+                                .child(
+                                    view()
+                                        .element_ref(&a.center_el)
+                                        .flex_1()
+                                        .min_h(px(0.0))
+                                        .child(region(a, DockPlacement::Center)),
+                                ),
+                        ),
                 ),
         )
         .child(dynamic(move || {
@@ -1649,28 +1575,8 @@ pub(crate) fn edge_drop(
             rect(x + w - size, y, size, h),
         ),
         DockPlacement::Bottom => {
-            let sidebar_left = if a.props.center_left.get_untracked().is_some()
-                && a.props.center_left_visible.get_untracked()
-            {
-                a.props
-                    .center_left_size
-                    .get_untracked()
-                    .unwrap_or(Points::ZERO)
-            } else {
-                Points::ZERO
-            };
-            let sidebar_right = if a.props.center_right.get_untracked().is_some()
-                && a.props.center_right_visible.get_untracked()
-            {
-                a.props
-                    .center_right_size
-                    .get_untracked()
-                    .unwrap_or(Points::ZERO)
-            } else {
-                Points::ZERO
-            };
-            let left = shown(DockPlacement::Left) + sidebar_left;
-            let right = shown(DockPlacement::Right) + sidebar_right;
+            let left = shown(DockPlacement::Left);
+            let right = shown(DockPlacement::Right);
             let across = w - left - right;
             (
                 rect(x + left, y + h - band, across, band),

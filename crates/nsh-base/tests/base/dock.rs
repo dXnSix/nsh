@@ -1372,71 +1372,47 @@ fn a_tab_bar_ends_with_the_toolbar_of_its_displayed_tab() {
     assert_eq!(app.screen().count("text:Toolbar a of 0"), Ok(0));
 }
 
-#[component]
-fn CenterSidebarsHarness() -> impl IntoElement {
-    let mut left_region = DockRegion::new(DockLayout::tabs().panel("files"));
-    left_region.size = Some(px(160.0));
-    let mut bottom_region = DockRegion::new(DockLayout::tabs().panel("console"));
-    bottom_region.size = Some(px(120.0));
-    let layout = DockAreaLayout::new(
-        DockLayout::v_split()
-            .child(DockLayout::tabs().panel("top"), Some(px(300.0)))
-            .child(DockLayout::tabs().panel("bottom-center"), None),
-    )
-    .with_dock(DockPlacement::Left, left_region)
-    .with_dock(DockPlacement::Bottom, bottom_region);
-    view().w(px(1000.0)).h(px(700.0)).child(
-        dock_area()
-            .default_layout(layout)
-            .compact(false)
-            .tab_bar_class("flex-row h-6")
-            .render_tab(|tab: &DockTab| view().h(px(24.0)).child(text(format!("Tab {}", tab.panel))))
-            .render_panel(|panel: &DockPanel| {
-                view()
-                    .test_id(&format!("panel-{}", panel.id))
-                    .flex_1()
-                    .child(text(format!("Panel {}", panel.id)))
-            })
-            .center_left(view().test_id("sidebar-left").flex_1().child(text("Left")))
-            .center_left_size(px(180.0))
-            .center_left_min_size(px(120.0))
-            .center_left_visible(true)
-            .center_right(view().test_id("sidebar-right").flex_1().child(text("Right")))
-            .center_right_size(px(200.0))
-            .center_right_min_size(px(120.0))
-            .center_right_visible(true)
-            .size_full(),
-    )
-}
-
 #[test]
-fn center_sidebars_constrain_both_center_splits_and_bottom_dock_between_them() {
-    let mut config = EngineConfig {
-        viewport: Size::new(px(1000.0), px(700.0)),
-        ..EngineConfig::new(nsh_testing::windowed_root::<CenterSidebarsHarness>())
-    };
-    config.environment.os = Os::MacOs;
-    config.environment.idiom = Idiom::Desktop;
-    let mut app = Headless::start(config).expect("the engine starts");
-    app.wait_for("Panel top").unwrap();
-    app.wait_for("Panel bottom-center").unwrap();
-    app.wait_for("Panel console").unwrap();
+fn center_tabs_can_dock_to_individual_pane_bottom_or_full_center_bottom() {
+    // Center-only panels (like documents and utility tabs in an IDE/design tool):
+    // left group has [a, b], right group has [c], all restricted to Center.
+    let panels = vec![
+        DockPanelOptions::new("a").with_placements([DockPlacement::Center]),
+        DockPanelOptions::new("b").with_placements([DockPlacement::Center]),
+        DockPanelOptions::new("c").with_placements([DockPlacement::Center]),
+    ];
 
-    let files = frame_of(&app, "panel-files");
-    let left_sb = frame_of(&app, "sidebar-left");
-    let top = frame_of(&app, "panel-top");
-    let bottom_center = frame_of(&app, "panel-bottom-center");
-    let console = frame_of(&app, "panel-console");
-    let right_sb = frame_of(&app, "sidebar-right");
+    // 1. Dragging `b` to the outer bottom band of the center container (y = 588 in 800x600)
+    //    splits across the FULL width of center below both `[a]` and `[c]`.
+    let mut app = start_with(two_groups(), 1000.0, None, None, panels.clone());
+    // Tab `b` center is at (120, 12); drop at (200, 588) inside the outer 32px bottom band.
+    app.drag(
+        "id:tab-b",
+        point(px(80.0), px(576.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout v(h([*a]:400 [*c]) [*b])").unwrap();
 
-    // Left-to-right order: outer Left dock -> centerLeft -> center column -> centerRight.
-    assert!(files.origin.x + files.size.width <= left_sb.origin.x + px(2.0));
-    assert!(left_sb.origin.x + left_sb.size.width <= top.origin.x + px(2.0));
-    assert!(top.origin.x + top.size.width <= right_sb.origin.x + px(2.0));
+    // 2. Dragging `b` to the inner bottom zone of the left pane (y = 520, above the 32px
+    //    outer band) splits ONLY the left pane, leaving `[c]` full height on the right.
+    let mut app = start_with(two_groups(), 1000.0, None, None, panels.clone());
+    app.drag(
+        "id:tab-b",
+        point(px(80.0), px(508.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h(v([*a] [*b]):400 [*c])").unwrap();
 
-    // Bottom-split center tab and Bottom outer dock both match the exact central column width.
-    assert!((bottom_center.origin.x - top.origin.x).abs() <= px(2.0));
-    assert!((bottom_center.size.width - top.size.width).abs() <= px(2.0));
-    assert!((console.origin.x - top.origin.x).abs() <= px(2.0));
-    assert!((console.size.width - top.size.width).abs() <= px(2.0));
+    // 3. Dragging `b` to the inner bottom zone of the right pane (x = 600, y = 520) splits
+    //    ONLY the right pane, leaving `[a]` full height on the left.
+    let mut app = start_with(two_groups(), 1000.0, None, None, panels);
+    app.drag(
+        "id:tab-b",
+        point(px(480.0), px(508.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([*a]:400 v([*c] [*b]))").unwrap();
 }
