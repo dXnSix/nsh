@@ -854,6 +854,10 @@ pub(crate) fn command(
         DesktopCommand::OpenWindow(_) => log::warn!("window: the main window is open already"),
         DesktopCommand::SetAttributes(attributes) => set_attributes(surface, id, attributes),
         DesktopCommand::Request(request) => self::request(surface, id, request),
+        DesktopCommand::CaptureWindow { id: req_id, rect } => {
+            let win = window_of(surface, id);
+            crate::capture::capture_command(surface, id, win.as_deref(), *req_id, *rect);
+        }
         _ => {}
     }
 }

@@ -385,14 +385,19 @@ pub(crate) fn frame_changed(surface: &Surface, hwnd: HWND) {
 pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
     let hwnd = surface.hwnd();
     if hwnd.is_invalid() {
+        if let DesktopCommand::CaptureWindow { id, .. } = command {
+            crate::capture::answer_error(surface, ROOT_ID, *id, "the window is not available");
+        }
         return;
     }
     // The embedding app owns its window and the shell's integration: only
-    // context menus, and the labels of the menus the view makes, work
-    // there.
+    // context menus, window capture, and the labels of the menus the view makes,
+    // work there.
     if !top_level(hwnd) {
         match command {
-            DesktopCommand::PopupMenu { .. } | DesktopCommand::SetMenuLabels(_) => {}
+            DesktopCommand::PopupMenu { .. }
+            | DesktopCommand::SetMenuLabels(_)
+            | DesktopCommand::CaptureWindow { .. } => {}
             DesktopCommand::RegisterGlobalShortcut { id, .. } => {
                 crate::global_shortcut::answer(surface, *id, false);
                 return;
@@ -465,6 +470,9 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         }
         DesktopCommand::UnregisterGlobalShortcut(id) => {
             crate::global_shortcut::unregister(surface, *id)
+        }
+        DesktopCommand::CaptureWindow { id, rect } => {
+            crate::capture::capture_command(surface, ROOT_ID, hwnd, None, *id, *rect);
         }
     }
 }

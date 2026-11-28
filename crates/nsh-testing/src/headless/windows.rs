@@ -17,8 +17,9 @@
 use nsh_core::{
     NodeId, ROOT_ID,
     desktop::{
-        CloseReason, Display, DisplayId, OpenWindow, WindowAttributes, WindowCloseCause,
-        WindowEvent, WindowMode, WindowPlacement, WindowPosition, WindowRequest, WindowState,
+        CloseReason, Display, DisplayId, OpenWindow, WindowAttributes, WindowCaptureFailure,
+        WindowCloseCause, WindowEvent, WindowMode, WindowPlacement, WindowPosition, WindowRequest,
+        WindowState,
     },
     geometry::{Bounds, Point, Points, Size, point, size},
 };
@@ -205,6 +206,17 @@ impl Windows {
             // The app quit: the test process goes on, so the model keeps it
             // for the test to see (the windows stay for it to inspect).
             DesktopCommand::Quit => self.quit = true,
+            DesktopCommand::CaptureWindow { id, .. } => {
+                self.reports.push(Report::Window(
+                    root,
+                    WindowEvent::Capture {
+                        id: *id,
+                        result: Err(WindowCaptureFailure::Unavailable(
+                            "window capture is not available in headless mode".into(),
+                        )),
+                    },
+                ));
+            }
             _ => {}
         }
     }

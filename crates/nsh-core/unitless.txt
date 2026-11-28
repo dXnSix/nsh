@@ -110,6 +110,8 @@ core::Core::set_zoom(scale)                                      # a zoom scale 
 css::Color::with_alpha(factor)                                   # an opacity factor
 desktop::menu_icon::fade(opacity)                                # an opacity factor
 desktop::menu_icon::want(scale)                                  # device pixels per point, a ratio
+desktop::window::WindowCaptureImage.scale_factor                 # device pixels per point, a ratio
+desktop::window::capture_crop_rect(scale)                        # device pixels per point, a ratio
 desktop::window_state::Display.refresh_rate                     # a refresh rate (Hz)
 desktop::window_state::Display.scale_factor                     # device pixels per point, a ratio
 desktop::window_state::WindowState.scale_factor                 # device pixels per point, a ratio
