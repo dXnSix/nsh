@@ -45,7 +45,10 @@ use std::{
     collections::{HashMap, VecDeque},
     io::{BufRead, BufReader, Write},
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Poll, Waker},
     time::{Duration, Instant},
 };
@@ -512,6 +515,17 @@ pub struct SettleAsk {
     pub reply: Reply<Result<Settled, Failure>>,
 }
 
+/// Pixel byte order of a captured picture (always 8 bits per channel,
+/// premultiplied sRGB, rows from the top, no padding).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PictureFormat {
+    /// Native premultiplied BGRA8 (`[B, G, R, A]` per pixel).
+    #[default]
+    Bgra,
+    /// Legacy premultiplied RGBA8 (`[R, G, B, A]` per pixel).
+    Rgba,
+}
+
 /// [`picture`]'s question to the platform: once the batches the core has
 /// sent are applied and a frame has followed them, draw window `window`'s
 /// content (only `rect` of it, in the content's points from its top left,
@@ -528,9 +542,21 @@ pub struct PictureAsk {
     pub rect: Option<Bounds<Points>>,
     /// The file written.
     pub path: PathBuf,
+    /// True when `design.setOverrides` changed any node immediately before
+    /// this capture, so the platform must wait for the new layout/frame.
+    pub overrides_changed: bool,
     /// The picture's size in pixels, or why there is none
     /// ([`codes::NO_WINDOW`], [`codes::RECT_OUTSIDE`], [`codes::PATH`]).
     pub reply: Reply<Result<Drawn, Failure>>,
+}
+
+/// One tile target of [`PictureBatchAsk`] and [`PictureBatchOptions`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PictureTileTarget {
+    /// The part of the window's content to draw, in points from its top left.
+    pub rect: Bounds<Points>,
+    /// The absolute file path to write this tile's raw pixels to.
+    pub path: PathBuf,
 }
 
 /// What a platform drew ([`PictureAsk`]).
@@ -542,14 +568,405 @@ pub struct Drawn {
     pub height: u32,
 }
 
-/// The platform's part of [`settled`] and [`picture`]: each takes its
-/// question on the engine's thread and answers it later, from its main
-/// thread ([`Reply`]).
+/// One tile drawn by the platform ([`PictureBatchAsk`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrawnTile {
+    /// The file written (matching [`PictureTileTarget::path`]).
+    pub path: PathBuf,
+    /// Its width in pixels.
+    pub width: u32,
+    /// Its height in pixels.
+    pub height: u32,
+}
+
+/// [`picture_batch`]'s question to the platform: draw every tile in `tiles`
+/// of window `window` at `scale` pixels a point (in a single union-rect
+/// capture chunked at `<= 4096 x 4096` pixels), write each tile's raw
+/// premultiplied sRGB pixels in `format` to its `path` in parallel on
+/// background worker threads, and answer with the drawn tile sizes in
+/// request order.
+pub struct PictureBatchAsk {
+    /// The window's id (`Window.open`'s).
+    pub window: String,
+    /// Pixels a point.
+    pub scale: f64,
+    /// The tiles to draw and write, in request order.
+    pub tiles: Vec<PictureTileTarget>,
+    /// Output pixel byte order (`Bgra` by default, or `Rgba`).
+    pub format: PictureFormat,
+    /// True when `design.setOverrides` changed any node immediately before
+    /// this capture, so the platform must wait for the new layout/frame.
+    pub overrides_changed: bool,
+    /// The drawn tiles in request order, or why the batch failed.
+    pub reply: Reply<Result<Vec<DrawnTile>, Failure>>,
+}
+
+/// Maximum width or height (in pixels) of one union-rect capture chunk.
+pub const MAX_BATCH_CHUNK_PX: u32 = 4096;
+
+/// One requested tile positioned inside a [`TileChunk`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedTile {
+    /// Original index in [`PictureBatchAsk::tiles`].
+    pub index: usize,
+    /// Output file path.
+    pub path: PathBuf,
+    /// Horizontal offset inside the chunk's pixel buffer (pixels).
+    pub off_x: u32,
+    /// Vertical offset inside the chunk's pixel buffer (pixels).
+    pub off_y: u32,
+    /// Width of this tile (pixels).
+    pub width: u32,
+    /// Height of this tile (pixels).
+    pub height: u32,
+}
+
+/// A union-rect chunk of tiles to rasterize in a single UI-thread pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileChunk {
+    /// Chunk top-left in scaled window pixels (`(origin_x * scale, origin_y * scale)`).
+    pub px_origin: (i64, i64),
+    /// Chunk dimensions in pixels (`width`, `height`).
+    pub px_size: (u32, u32),
+    /// Tiles sliced out of this chunk.
+    pub tiles: Vec<PlannedTile>,
+}
+
+/// Partitions `tiles` at `scale` into union-rect [`TileChunk`]s whose pixel
+/// dimensions do not exceed `max_chunk_px` on either axis (unless a single
+/// tile itself exceeds `max_chunk_px`, in which case it gets its own chunk).
+pub fn plan_chunks(tiles: &[PictureTileTarget], scale: f64, max_chunk_px: u32) -> Vec<TileChunk> {
+    if tiles.is_empty() {
+        return Vec::new();
+    }
+    let max_side = i64::from(max_chunk_px.max(1));
+
+    struct TileBox {
+        index: usize,
+        x0: i64,
+        y0: i64,
+        x1: i64,
+        y1: i64,
+        width: u32,
+        height: u32,
+    }
+
+    let mut boxes: Vec<TileBox> = tiles
+        .iter()
+        .enumerate()
+        .map(|(index, t)| {
+            let x0 = (f64::from(t.rect.origin.x.0) * scale).round() as i64;
+            let y0 = (f64::from(t.rect.origin.y.0) * scale).round() as i64;
+            let width = (f64::from(t.rect.size.width.0) * scale).round().max(1.0) as u32;
+            let height = (f64::from(t.rect.size.height.0) * scale).round().max(1.0) as u32;
+            TileBox {
+                index,
+                x0,
+                y0,
+                x1: x0 + i64::from(width),
+                y1: y0 + i64::from(height),
+                width,
+                height,
+            }
+        })
+        .collect();
+    boxes.sort_by_key(|b| (b.y0, b.x0, b.index));
+
+    struct OpenChunk {
+        x0: i64,
+        y0: i64,
+        x1: i64,
+        y1: i64,
+        items: Vec<TileBox>,
+    }
+
+    let mut chunks: Vec<OpenChunk> = Vec::new();
+    for tb in boxes {
+        let mut best: Option<(usize, i64)> = None;
+        for (ci, c) in chunks.iter().enumerate() {
+            let nx0 = c.x0.min(tb.x0);
+            let ny0 = c.y0.min(tb.y0);
+            let nx1 = c.x1.max(tb.x1);
+            let ny1 = c.y1.max(tb.y1);
+            let nw = nx1 - nx0;
+            let nh = ny1 - ny0;
+            if nw <= max_side && nh <= max_side {
+                let prev_area = (c.x1 - c.x0) * (c.y1 - c.y0);
+                let growth = nw * nh - prev_area;
+                if best.is_none_or(|(_, best_growth)| growth < best_growth) {
+                    best = Some((ci, growth));
+                }
+            }
+        }
+        if let Some((ci, _)) = best {
+            let c = &mut chunks[ci];
+            c.x0 = c.x0.min(tb.x0);
+            c.y0 = c.y0.min(tb.y0);
+            c.x1 = c.x1.max(tb.x1);
+            c.y1 = c.y1.max(tb.y1);
+            c.items.push(tb);
+        } else {
+            chunks.push(OpenChunk {
+                x0: tb.x0,
+                y0: tb.y0,
+                x1: tb.x1,
+                y1: tb.y1,
+                items: vec![tb],
+            });
+        }
+    }
+
+    chunks
+        .into_iter()
+        .map(|c| {
+            let px_w = (c.x1 - c.x0).max(1) as u32;
+            let px_h = (c.y1 - c.y0).max(1) as u32;
+            let planned = c
+                .items
+                .into_iter()
+                .map(|tb| PlannedTile {
+                    index: tb.index,
+                    path: tiles[tb.index].path.clone(),
+                    off_x: (tb.x0 - c.x0) as u32,
+                    off_y: (tb.y0 - c.y0) as u32,
+                    width: tb.width,
+                    height: tb.height,
+                })
+                .collect();
+            TileChunk {
+                px_origin: (c.x0, c.y0),
+                px_size: (px_w, px_h),
+                tiles: planned,
+            }
+        })
+        .collect()
+}
+
+/// Slices a single [`PlannedTile`] out of a chunk buffer and writes it to
+/// `tile.path` in `dst_format`.
+fn slice_and_write_tile(
+    chunk_pixels: &[u8],
+    chunk_size: (u32, u32),
+    tile: &PlannedTile,
+    src_format: PictureFormat,
+    dst_format: PictureFormat,
+) -> Result<DrawnTile, Failure> {
+    let write_err = |e: std::io::Error| {
+        Failure::new(
+            codes::PATH,
+            format!("cannot write the picture to {}: {e}", tile.path.display()),
+        )
+    };
+    let (cw, ch) = chunk_size;
+    // Fast path: the tile covers the entire chunk in the same pixel format.
+    if tile.off_x == 0
+        && tile.off_y == 0
+        && tile.width == cw
+        && tile.height == ch
+        && src_format == dst_format
+    {
+        std::fs::write(&tile.path, chunk_pixels).map_err(write_err)?;
+        return Ok(DrawnTile {
+            path: tile.path.clone(),
+            width: tile.width,
+            height: tile.height,
+        });
+    }
+    let row_bytes = (tile.width as usize) * 4;
+    let chunk_stride = (cw as usize) * 4;
+    let mut out = vec![0u8; row_bytes * (tile.height as usize)];
+    if src_format == dst_format {
+        for row in 0..(tile.height as usize) {
+            let src_start =
+                ((tile.off_y as usize) + row) * chunk_stride + (tile.off_x as usize) * 4;
+            let dst_start = row * row_bytes;
+            out[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&chunk_pixels[src_start..src_start + row_bytes]);
+        }
+    } else {
+        for row in 0..(tile.height as usize) {
+            let src_start =
+                ((tile.off_y as usize) + row) * chunk_stride + (tile.off_x as usize) * 4;
+            let dst_start = row * row_bytes;
+            let src = &chunk_pixels[src_start..src_start + row_bytes];
+            let dst = &mut out[dst_start..dst_start + row_bytes];
+            for (to, from) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+            {
+                *to = [from[2], from[1], from[0], from[3]];
+            }
+        }
+    }
+    std::fs::write(&tile.path, &out).map_err(write_err)?;
+    Ok(DrawnTile {
+        path: tile.path.clone(),
+        width: tile.width,
+        height: tile.height,
+    })
+}
+
+type BatchReply = Reply<Result<Vec<DrawnTile>, Failure>>;
+
+struct BatchCompletion {
+    remaining: AtomicUsize,
+    results: Mutex<Vec<Option<Result<DrawnTile, Failure>>>>,
+    reply: Mutex<Option<BatchReply>>,
+}
+
+struct SliceJob {
+    pixels: Arc<Vec<u8>>,
+    chunk_size: (u32, u32),
+    tile: PlannedTile,
+    src_format: PictureFormat,
+    dst_format: PictureFormat,
+    completion: Arc<BatchCompletion>,
+}
+
+struct SlicePool {
+    queue: Arc<(Mutex<VecDeque<SliceJob>>, Condvar)>,
+}
+
+impl SlicePool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<SlicePool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let queue = Arc::new((Mutex::new(VecDeque::<SliceJob>::new()), Condvar::new()));
+            let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
+            for i in 0..workers {
+                let shared = queue.clone();
+                let _ = std::thread::Builder::new()
+                    .name(format!("nsh-picture-slice-{i}"))
+                    .spawn(move || {
+                        loop {
+                            let job = {
+                                let (lock, cvar) = &*shared;
+                                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if let Some(job) = q.pop_front() {
+                                        break job;
+                                    }
+                                    q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+                                }
+                            };
+                            let res = slice_and_write_tile(
+                                &job.pixels,
+                                job.chunk_size,
+                                &job.tile,
+                                job.src_format,
+                                job.dst_format,
+                            );
+                            {
+                                let mut results = job
+                                    .completion
+                                    .results
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                results[job.tile.index] = Some(res);
+                            }
+                            if job.completion.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                let reply = job
+                                    .completion
+                                    .reply
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .take();
+                                if let Some(reply) = reply {
+                                    let mut results = job
+                                        .completion
+                                        .results
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    let mut drawn = Vec::with_capacity(results.len());
+                                    let mut err = None;
+                                    for slot in results.iter_mut() {
+                                        match slot.take() {
+                                            Some(Ok(tile)) => drawn.push(tile),
+                                            Some(Err(failure)) => {
+                                                err = Some(failure);
+                                                break;
+                                            }
+                                            None => {
+                                                err = Some(Failure::new(
+                                                    codes::UNAVAILABLE,
+                                                    "missing tile result",
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    reply.send(match err {
+                                        Some(e) => Err(e),
+                                        None => Ok(drawn),
+                                    });
+                                }
+                            }
+                        }
+                    });
+            }
+            SlicePool { queue }
+        })
+    }
+
+    fn submit(&self, jobs: Vec<SliceJob>) {
+        let (lock, cvar) = &*self.queue;
+        {
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.extend(jobs);
+        }
+        cvar.notify_all();
+    }
+}
+
+/// Hands captured union-chunk pixel buffers to the background worker thread
+/// pool to slice and write every tile in parallel without blocking the UI
+/// thread, then sends the ordered results to `reply`.
+pub fn finish_picture_batch(
+    captured: Vec<(TileChunk, Vec<u8>)>,
+    total_tiles: usize,
+    src_format: PictureFormat,
+    dst_format: PictureFormat,
+    reply: Reply<Result<Vec<DrawnTile>, Failure>>,
+) {
+    if total_tiles == 0 {
+        reply.send(Ok(Vec::new()));
+        return;
+    }
+    let completion = Arc::new(BatchCompletion {
+        remaining: AtomicUsize::new(total_tiles),
+        results: Mutex::new((0..total_tiles).map(|_| None).collect()),
+        reply: Mutex::new(Some(reply)),
+    });
+    let mut jobs = Vec::with_capacity(total_tiles);
+    for (chunk, pixels) in captured {
+        let shared = Arc::new(pixels);
+        let chunk_size = chunk.px_size;
+        for tile in chunk.tiles {
+            jobs.push(SliceJob {
+                pixels: shared.clone(),
+                chunk_size,
+                tile,
+                src_format,
+                dst_format,
+                completion: completion.clone(),
+            });
+        }
+    }
+    SlicePool::global().submit(jobs);
+}
+
+/// The platform's part of [`settled`], [`picture`], and [`picture_batch`]:
+/// each takes its question on the engine's thread and answers it later,
+/// from its main thread or worker threads ([`Reply`]).
 pub struct PictureHooks {
     /// Settles a window by [`Settling`]'s rule.
     pub settled: Box<dyn Fn(SettleAsk) + Send + Sync>,
     /// Draws a window ([`PictureAsk`]).
     pub picture: Box<dyn Fn(PictureAsk) + Send + Sync>,
+    /// Draws a batch of tiles from one window ([`PictureBatchAsk`]).
+    pub picture_batch: Box<dyn Fn(PictureBatchAsk) + Send + Sync>,
 }
 
 static PICTURES: OnceLock<PictureHooks> = OnceLock::new();
@@ -709,6 +1126,131 @@ pub async fn settled(window: &str) -> Result<Settled, JsError> {
     answer.await.ok_or_else(unanswered)?.map_err(Into::into)
 }
 
+/// A batch of pictures of a window ([`picture_batch`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PictureBatch {
+    /// Drawn tiles in the same order as [`PictureBatchOptions::tiles`].
+    pub tiles: Vec<DrawnTile>,
+    /// The full tree of the window's root, or empty when `include_layers` is false.
+    pub layers: Vec<JsonValue>,
+    /// The source modules used by `layers`, or empty when `include_layers` is false.
+    pub modules: Vec<String>,
+}
+
+/// How [`picture_batch`] draws.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PictureBatchOptions {
+    /// Pixels a point, above 0 (at most 16).
+    pub scale: f64,
+    /// Tiles to draw and write, in order.
+    pub tiles: Vec<PictureTileTarget>,
+    /// Instances whose key or call site contains it are left out of the
+    /// layers, as `design.layers`' `hide`.
+    pub hide: Option<String>,
+    /// Whether to extract `layers` and `modules` (default `true`).
+    pub include_layers: bool,
+    /// Output pixel byte order (default [`PictureFormat::Bgra`]).
+    pub format: PictureFormat,
+}
+
+impl PictureBatchOptions {
+    /// `{ scale, tiles: [{ rect, path }], hide?, includeLayers?, format? }`,
+    /// as the script gives them.
+    fn from_json(options: &JsonValue) -> Result<Self, JsError> {
+        let invalid = |what: &str| {
+            JsError::Type(format!("nsh/design: pictureBatch takes {what}"))
+                .with_code(codes::INVALID)
+        };
+        let scale = options["scale"]
+            .as_f64()
+            .ok_or_else(|| invalid("a scale (a number)"))?;
+        let raw_tiles = options["tiles"]
+            .as_array()
+            .ok_or_else(|| invalid("tiles (an array of { rect, path })"))?;
+        let mut tiles = Vec::with_capacity(raw_tiles.len());
+        for tile in raw_tiles {
+            let path = tile["path"]
+                .as_str()
+                .ok_or_else(|| invalid("each tile to have a path (a string)"))?;
+            let rect = &tile["rect"];
+            let n = |key: &str| {
+                rect[key].as_f64().ok_or_else(|| {
+                    invalid("each tile to have a rect of numbers: { x, y, width, height }")
+                })
+            };
+            tiles.push(PictureTileTarget {
+                rect: crate::geometry::bounds(
+                    crate::geometry::point(Points(n("x")? as f32), Points(n("y")? as f32)),
+                    crate::geometry::size(Points(n("width")? as f32), Points(n("height")? as f32)),
+                ),
+                path: PathBuf::from(path),
+            });
+        }
+        let hide = match &options["hide"] {
+            JsonValue::Null => None,
+            hide => Some(
+                hide.as_str()
+                    .ok_or_else(|| invalid("a hide that is a string"))?
+                    .to_owned(),
+            ),
+        };
+        let include_layers = match &options["includeLayers"] {
+            JsonValue::Null => true,
+            value => value
+                .as_bool()
+                .ok_or_else(|| invalid("includeLayers to be a boolean"))?,
+        };
+        let format = match &options["format"] {
+            JsonValue::Null => PictureFormat::Bgra,
+            value => match value.as_str() {
+                Some("bgra") => PictureFormat::Bgra,
+                Some("rgba") => PictureFormat::Rgba,
+                _ => return Err(invalid("format to be \"bgra\" or \"rgba\"")),
+            },
+        };
+        Ok(Self {
+            scale,
+            tiles,
+            hide,
+            include_layers,
+            format,
+        })
+    }
+
+    /// Checks scale, paths, and rects of every tile.
+    fn check(&self) -> Result<(), JsError> {
+        let invalid =
+            |what: String| JsError::Range(format!("nsh/design: {what}")).with_code(codes::INVALID);
+        if !(self.scale.is_finite() && self.scale > 0.0 && self.scale <= 16.0) {
+            return Err(invalid(format!(
+                "a picture's scale is above 0 and at most 16, not {}",
+                self.scale
+            )));
+        }
+        for tile in &self.tiles {
+            if !tile.path.is_absolute() {
+                return Err(invalid("a picture's path is absolute".to_owned()));
+            }
+            let rect = tile.rect;
+            let numbers = [
+                rect.origin.x.0,
+                rect.origin.y.0,
+                rect.size.width.0,
+                rect.size.height.0,
+            ];
+            if numbers.iter().any(|n| !n.is_finite())
+                || rect.size.width.0 <= 0.0
+                || rect.size.height.0 <= 0.0
+            {
+                return Err(invalid(
+                    "a picture's rect has a size above 0 in finite points".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Draws window `window` (`Window.open`'s `id`) as [`PictureAsk`] says,
 /// after putting on its layers the overrides the tool asked for
 /// (`design.setOverrides`) and laying them out, and answers with the
@@ -726,7 +1268,7 @@ pub async fn picture(window: &str, options: &PictureOptions) -> Result<Picture, 
         let root = crate::element::dev_window(window)
             .await
             .ok_or_else(|| no_window(window))?;
-        let (layers, modules) = layers::window(root, options.hide.as_deref())
+        let (layers, modules, overrides_changed) = layers::window(root, options.hide.as_deref())
             .await
             .ok_or_else(|| no_window(window))?;
         let (reply, answer) = Reply::pair();
@@ -735,12 +1277,69 @@ pub async fn picture(window: &str, options: &PictureOptions) -> Result<Picture, 
             scale: options.scale,
             rect: options.rect,
             path: options.path.clone(),
+            overrides_changed,
             reply,
         });
         let drawn = answer.await.ok_or_else(unanswered)??;
         Ok(Picture {
             width: drawn.width,
             height: drawn.height,
+            layers,
+            modules,
+        })
+    }
+    #[cfg(not(feature = "inspect"))]
+    {
+        let _ = (hooks, window);
+        Err(Failure::new(codes::NOT_ACTIVE, "pictures need the dev hooks").into())
+    }
+}
+
+/// Draws a batch of tiles from window `window` (`Window.open`'s `id`) as
+/// [`PictureBatchAsk`] says, rasterizing each `<= 4096 x 4096` union chunk
+/// in one pass on the UI thread and slicing/writing all tiles in parallel on
+/// background worker threads. When `options.include_layers` is `false`,
+/// layer tree and module extraction are skipped completely.
+pub async fn picture_batch(
+    window: &str,
+    options: &PictureBatchOptions,
+) -> Result<PictureBatch, JsError> {
+    let hooks = pictures()?;
+    options.check()?;
+    #[cfg(feature = "inspect")]
+    {
+        let root = crate::element::dev_window(window)
+            .await
+            .ok_or_else(|| no_window(window))?;
+        let (layers, modules, overrides_changed) = if options.include_layers {
+            layers::window(root, options.hide.as_deref())
+                .await
+                .ok_or_else(|| no_window(window))?
+        } else {
+            let changed = layers::apply_window_overrides(root)
+                .await
+                .ok_or_else(|| no_window(window))?;
+            (Vec::new(), Vec::new(), changed)
+        };
+        if options.tiles.is_empty() {
+            return Ok(PictureBatch {
+                tiles: Vec::new(),
+                layers,
+                modules,
+            });
+        }
+        let (reply, answer) = Reply::pair();
+        (hooks.picture_batch)(PictureBatchAsk {
+            window: window.to_owned(),
+            scale: options.scale,
+            tiles: options.tiles.clone(),
+            format: options.format,
+            overrides_changed,
+            reply,
+        });
+        let tiles = answer.await.ok_or_else(unanswered)??;
+        Ok(PictureBatch {
+            tiles,
             layers,
             modules,
         })
@@ -899,6 +1498,39 @@ impl Design {
             "modules": picture.modules,
         }))
     }
+
+    /// Draws a batch of tiles of window `id`'s content at `scale` pixels a
+    /// point into the files named in `options.tiles` (`{ rect, path }[]`) in
+    /// one union-rect capture pass per `<= 4096 x 4096` pixel chunk, slicing
+    /// and writing tiles in parallel on background worker threads. Pixels
+    /// are raw 8-bit premultiplied sRGB (`format`: `"bgra"` by default, or
+    /// `"rgba"`), rows from the top, no padding. Set `includeLayers: false`
+    /// to skip layer tree and module extraction (returns empty `layers` and
+    /// `modules`). Resolves to `{ tiles: [{ path, width, height }], layers,
+    /// modules }`. Rejects with the same error `code`s as `picture()`.
+    pub(crate) async fn picture_batch(
+        id: String,
+        options: JsonValue,
+    ) -> Result<JsonValue, JsError> {
+        let options = PictureBatchOptions::from_json(&options)?;
+        let batch = picture_batch(&id, &options).await?;
+        let tiles: Vec<JsonValue> = batch
+            .tiles
+            .into_iter()
+            .map(|t| {
+                serde_json::json!({
+                    "path": t.path.to_string_lossy(),
+                    "width": t.width,
+                    "height": t.height,
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "tiles": tiles,
+            "layers": batch.layers,
+            "modules": batch.modules,
+        }))
+    }
 }
 
 pub(crate) mod layers {
@@ -924,7 +1556,7 @@ pub(crate) mod layers {
     pub(crate) fn set_overrides(_overrides: &JsonValue) {}
 
     #[cfg(feature = "inspect")]
-    pub(crate) use shown::{detail, layers, set_overrides, window};
+    pub(crate) use shown::{apply_window_overrides, detail, layers, set_overrides, window};
 
     #[cfg(feature = "inspect")]
     mod shown {
@@ -1054,27 +1686,76 @@ pub(crate) mod layers {
         /// asked for put on first and laid out, listed as [`layers`] lists
         /// a root's, and the modules they use, as stamps name them: where
         /// each layer was written, and each component instance's module.
+        /// Also reports whether any overrides actually changed (`bool`).
         /// The state of [`layers`]' "since the last call" stays as it is.
         /// `None` once the root is gone.
         pub(crate) async fn window(
             root: NodeId,
             hide: Option<&str>,
-        ) -> Option<(Vec<Value>, Vec<String>)> {
+        ) -> Option<(Vec<Value>, Vec<String>, bool)> {
+            window_with(root, hide, dev_tree, facts_by_ids, apply).await
+        }
+
+        /// Applies any pending `design.setOverrides` to `root` without
+        /// extracting the layer tree or module list (`includeLayers: false`).
+        /// When no overrides are configured or applied, returns `Some(false)`
+        /// with zero engine round-trips.
+        pub(crate) async fn apply_window_overrides(root: NodeId) -> Option<bool> {
+            let has_overrides =
+                STATE.with_borrow(|s| !s.wanted.is_empty() || !s.applied.is_empty());
+            if !has_overrides {
+                return Some(false);
+            }
             let tree = dev_tree().await;
-            let changed = {
-                let by_id: HashMap<NodeId, &DevNode> =
-                    tree.nodes.iter().map(|n| (n.id, n)).collect();
-                let shown = below(by_id.get(&root)?, &by_id);
-                let facts = facts(&shown.nodes).await;
-                apply(&shown.nodes, &facts).await
-            };
-            // The tree as the commit after the overrides lays it out.
-            let tree = if changed { dev_tree().await } else { tree };
             let by_id: HashMap<NodeId, &DevNode> = tree.nodes.iter().map(|n| (n.id, n)).collect();
             let shown = below(by_id.get(&root)?, &by_id);
-            let facts = facts(&shown.nodes).await;
-            let layers = list(&shown, &facts, hide);
-            Some((layers, modules(&shown, &facts, hide)))
+            let ids: Vec<NodeId> = shown.nodes.iter().map(|n| n.id).collect();
+            let initial_facts = facts_by_ids(ids).await;
+            let changed = apply(&shown.nodes, &initial_facts).await;
+            Some(changed)
+        }
+
+        /// Parameterized core of [`window`]: when `apply_overrides` reports
+        /// `changed == false`, reuses the already-fetched `shown` and `facts`
+        /// instead of issuing a second `facts()` round-trip.
+        async fn window_with<FT, FF, FA, TreeFut, FactsFut, ApplyFut>(
+            root: NodeId,
+            hide: Option<&str>,
+            mut fetch_tree: FT,
+            mut fetch_facts: FF,
+            mut apply_overrides: FA,
+        ) -> Option<(Vec<Value>, Vec<String>, bool)>
+        where
+            FT: FnMut() -> TreeFut,
+            TreeFut: std::future::Future<Output = crate::inspect::DevTree>,
+            FF: FnMut(Vec<NodeId>) -> FactsFut,
+            FactsFut: std::future::Future<Output = HashMap<NodeId, Facts>>,
+            FA: FnMut(&[&DevNode], &HashMap<NodeId, Facts>) -> ApplyFut,
+            ApplyFut: std::future::Future<Output = bool>,
+        {
+            let tree = fetch_tree().await;
+            let by_id: HashMap<NodeId, &DevNode> = tree.nodes.iter().map(|n| (n.id, n)).collect();
+            let shown = below(by_id.get(&root)?, &by_id);
+            let ids: Vec<NodeId> = shown.nodes.iter().map(|n| n.id).collect();
+            let initial_facts = fetch_facts(ids).await;
+            let apply_fut = apply_overrides(&shown.nodes, &initial_facts);
+            let changed = apply_fut.await;
+            if !changed {
+                let layers = list(&shown, &initial_facts, hide);
+                let mods = modules(&shown, &initial_facts, hide);
+                return Some((layers, mods, false));
+            }
+            drop(shown);
+            drop(by_id);
+            drop(tree);
+            // The tree as the commit after the overrides lays it out.
+            let tree = fetch_tree().await;
+            let by_id: HashMap<NodeId, &DevNode> = tree.nodes.iter().map(|n| (n.id, n)).collect();
+            let shown = below(by_id.get(&root)?, &by_id);
+            let ids: Vec<NodeId> = shown.nodes.iter().map(|n| n.id).collect();
+            let updated_facts = fetch_facts(ids).await;
+            let layers = list(&shown, &updated_facts, hide);
+            Some((layers, modules(&shown, &updated_facts, hide), true))
         }
 
         /// The modules `shown`'s layers were written in, and those of the
@@ -1226,9 +1907,14 @@ pub(crate) mod layers {
         /// Every node's source and instances, all asked before any is
         /// awaited: one round trip.
         async fn facts(nodes: &[&DevNode]) -> HashMap<NodeId, Facts> {
-            let asked: Vec<_> = nodes
-                .iter()
-                .map(|node| (node.id, dev_source(node.id), dev_instances(node.id)))
+            let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+            facts_by_ids(ids).await
+        }
+
+        async fn facts_by_ids(ids: Vec<NodeId>) -> HashMap<NodeId, Facts> {
+            let asked: Vec<_> = ids
+                .into_iter()
+                .map(|id| (id, dev_source(id), dev_instances(id)))
                 .collect();
             let mut out = HashMap::with_capacity(asked.len());
             for (id, source, instances) in asked {
@@ -1245,7 +1931,10 @@ pub(crate) mod layers {
 
         /// Puts on each node the override its source asks for, and takes
         /// it off the others; whether any changed.
-        async fn apply(nodes: &[&DevNode], facts: &HashMap<NodeId, Facts>) -> bool {
+        fn apply(
+            nodes: &[&DevNode],
+            facts: &HashMap<NodeId, Facts>,
+        ) -> impl std::future::Future<Output = bool> + use<> {
             let changes: Vec<(NodeId, Option<Layer>)> = STATE.with_borrow_mut(|s| {
                 let mut changes = Vec::new();
                 for node in nodes {
@@ -1271,25 +1960,27 @@ pub(crate) mod layers {
                 }
                 changes
             });
-            let asked: Vec<_> = changes
-                .into_iter()
-                .map(|(id, layer)| {
-                    dev_override(
-                        id,
-                        layer.map(|l| DevOverride {
-                            class: l.class,
-                            replace_class: l.replace,
-                            states: l.states,
-                            ..DevOverride::default()
-                        }),
-                    )
-                })
-                .collect();
-            let changed = !asked.is_empty();
-            for answer in asked {
-                answer.await;
+            async move {
+                let asked: Vec<_> = changes
+                    .into_iter()
+                    .map(|(id, layer)| {
+                        dev_override(
+                            id,
+                            layer.map(|l| DevOverride {
+                                class: l.class,
+                                replace_class: l.replace,
+                                states: l.states,
+                                ..DevOverride::default()
+                            }),
+                        )
+                    })
+                    .collect();
+                let changed = !asked.is_empty();
+                for answer in asked {
+                    answer.await;
+                }
+                changed
             }
-            changed
         }
 
         /// The layers, parents before children: each node, and each
@@ -1492,6 +2183,165 @@ pub(crate) mod layers {
                 DevProp::Object => json!({ "kind": "object" }),
             }
         }
+
+        #[cfg(test)]
+        mod window_tests {
+            use std::sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            };
+
+            use super::*;
+            use crate::{
+                geometry::{Bounds, Points, point, size},
+                inspect::{DevFlags, DevTree},
+            };
+
+            fn make_tree() -> DevTree {
+                let root = DevNode {
+                    id: 1,
+                    kind: "view",
+                    parent: None,
+                    children: vec![2],
+                    component: None,
+                    given: None,
+                    place: None,
+                    class: None,
+                    test_id: None,
+                    text: None,
+                    frame: Bounds::new(
+                        point(Points(0.0), Points(0.0)),
+                        size(Points(100.0), Points(80.0)),
+                    ),
+                    page: Some(point(Points(0.0), Points(0.0))),
+                    flags: DevFlags::default(),
+                };
+                let child = DevNode {
+                    id: 2,
+                    kind: "view",
+                    parent: Some(1),
+                    children: vec![],
+                    component: None,
+                    given: None,
+                    place: None,
+                    class: Some("p-2".into()),
+                    test_id: Some(Arc::from("card")),
+                    text: None,
+                    frame: Bounds::new(
+                        point(Points(10.0), Points(10.0)),
+                        size(Points(50.0), Points(40.0)),
+                    ),
+                    page: Some(point(Points(10.0), Points(10.0))),
+                    flags: DevFlags::default(),
+                };
+                DevTree {
+                    root: 1,
+                    nodes: vec![root, child],
+                }
+            }
+
+            #[test]
+            fn window_reuses_facts_when_no_overrides_changed() {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                let tree_calls = Arc::new(AtomicUsize::new(0));
+                let facts_calls = Arc::new(AtomicUsize::new(0));
+                let tc = tree_calls.clone();
+                let fc = facts_calls.clone();
+                let result = rt.block_on(window_with(
+                    1,
+                    None,
+                    move || {
+                        tc.fetch_add(1, Ordering::SeqCst);
+                        async { make_tree() }
+                    },
+                    move |ids| {
+                        fc.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            ids.into_iter()
+                                .map(|id| {
+                                    (
+                                        id,
+                                        Facts {
+                                            source: Some(DevSource {
+                                                module: "src/Card.tsx".to_owned(),
+                                                anchor: "Card".to_owned(),
+                                                line: 4,
+                                                column: 3,
+                                            }),
+                                            instances: Vec::new(),
+                                        },
+                                    )
+                                })
+                                .collect()
+                        }
+                    },
+                    |_nodes, _facts| async { false },
+                ));
+                let (layers, modules, changed) = result.expect("root exists");
+                assert!(!changed);
+                assert_eq!(layers.len(), 1);
+                assert_eq!(modules, vec!["src/Card.tsx"]);
+                assert_eq!(
+                    tree_calls.load(Ordering::SeqCst),
+                    1,
+                    "tree must be fetched once"
+                );
+                assert_eq!(
+                    facts_calls.load(Ordering::SeqCst),
+                    1,
+                    "facts must be fetched only once when apply() reports changed == false"
+                );
+            }
+
+            #[test]
+            fn window_refetches_tree_and_facts_when_overrides_changed() {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                let tree_calls = Arc::new(AtomicUsize::new(0));
+                let facts_calls = Arc::new(AtomicUsize::new(0));
+                let tc = tree_calls.clone();
+                let fc = facts_calls.clone();
+                let result = rt.block_on(window_with(
+                    1,
+                    None,
+                    move || {
+                        tc.fetch_add(1, Ordering::SeqCst);
+                        async { make_tree() }
+                    },
+                    move |ids| {
+                        fc.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            ids.into_iter()
+                                .map(|id| {
+                                    (
+                                        id,
+                                        Facts {
+                                            source: Some(DevSource {
+                                                module: "src/Card.tsx".to_owned(),
+                                                anchor: "Card".to_owned(),
+                                                line: 4,
+                                                column: 3,
+                                            }),
+                                            instances: Vec::new(),
+                                        },
+                                    )
+                                })
+                                .collect()
+                        }
+                    },
+                    |_nodes, _facts| async { true },
+                ));
+                let (layers, modules, changed) = result.expect("root exists");
+                assert!(changed);
+                assert_eq!(layers.len(), 1);
+                assert_eq!(modules, vec!["src/Card.tsx"]);
+                assert_eq!(tree_calls.load(Ordering::SeqCst), 2);
+                assert_eq!(facts_calls.load(Ordering::SeqCst), 2);
+            }
+        }
     }
 }
 
@@ -1674,5 +2524,174 @@ mod format_tests {
         assert!(is_input(
             &json!({ "viewport": { "id": "mounted", "x": 0.0, "y": 0.0, "width": 100.0, "height": 100.0, "scale": 4.0 } })
         ));
+    }
+
+    #[test]
+    fn picture_batch_options_parsing_and_validation() {
+        let abs = std::env::temp_dir().join("tile-0.raw");
+        let abs_str = abs.to_string_lossy().into_owned();
+        let parsed = PictureBatchOptions::from_json(&json!({
+            "scale": 1.5,
+            "tiles": [{
+                "rect": { "x": 0, "y": 0, "width": 514, "height": 514 },
+                "path": abs_str,
+            }]
+        }))
+        .unwrap();
+        assert_eq!(parsed.scale, 1.5);
+        assert!(parsed.include_layers, "includeLayers defaults to true");
+        assert_eq!(
+            parsed.format,
+            PictureFormat::Bgra,
+            "format defaults to bgra"
+        );
+        assert_eq!(parsed.tiles.len(), 1);
+        parsed.check().unwrap();
+
+        let rgba_no_layers = PictureBatchOptions::from_json(&json!({
+            "scale": 1.0,
+            "includeLayers": false,
+            "format": "rgba",
+            "tiles": [{
+                "rect": { "x": 10, "y": 20, "width": 40, "height": 30 },
+                "path": abs_str,
+            }]
+        }))
+        .unwrap();
+        assert!(!rgba_no_layers.include_layers);
+        assert_eq!(rgba_no_layers.format, PictureFormat::Rgba);
+        rgba_no_layers.check().unwrap();
+
+        // Invalid format rejected.
+        assert!(
+            PictureBatchOptions::from_json(&json!({
+                "scale": 1.0,
+                "format": "argb",
+                "tiles": []
+            }))
+            .is_err()
+        );
+        // Relative path rejected on check().
+        let rel = PictureBatchOptions::from_json(&json!({
+            "scale": 1.0,
+            "tiles": [{
+                "rect": { "x": 0, "y": 0, "width": 10, "height": 10 },
+                "path": "relative.raw"
+            }]
+        }))
+        .unwrap();
+        assert!(rel.check().is_err());
+    }
+
+    #[test]
+    fn plan_chunks_merges_within_4096_and_splits_above() {
+        let dir = std::env::temp_dir();
+        let tile = |i: usize, x: f32, y: f32, w: f32, h: f32| PictureTileTarget {
+            rect: crate::geometry::bounds(
+                crate::geometry::point(Points(x), Points(y)),
+                crate::geometry::size(Points(w), Points(h)),
+            ),
+            path: dir.join(format!("t-{i}.raw")),
+        };
+        // 2600x852 component tiled in 12 512px (+2px gutter) tiles at scale 1.0 -> 1 single chunk.
+        let mut tiles = Vec::new();
+        let xs = [
+            (0.0, 514.0),
+            (510.0, 516.0),
+            (1022.0, 516.0),
+            (1534.0, 516.0),
+            (2046.0, 516.0),
+            (2558.0, 42.0),
+        ];
+        let ys = [(0.0, 514.0), (510.0, 342.0)];
+        for (ry, &(y, h)) in ys.iter().enumerate() {
+            for (rx, &(x, w)) in xs.iter().enumerate() {
+                tiles.push(tile(ry * xs.len() + rx, x, y, w, h));
+            }
+        }
+        let chunks = plan_chunks(&tiles, 1.0, MAX_BATCH_CHUNK_PX);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].px_origin, (0, 0));
+        assert_eq!(chunks[0].px_size, (2600, 852));
+        assert_eq!(chunks[0].tiles.len(), 12);
+
+        // At scale 2.0 -> 5200x1704 exceeds 4096 -> splits cleanly into 2 chunks, each <= 4096.
+        let chunks_2x = plan_chunks(&tiles, 2.0, MAX_BATCH_CHUNK_PX);
+        assert_eq!(chunks_2x.len(), 2);
+        let mut seen = 0usize;
+        for c in &chunks_2x {
+            assert!(c.px_size.0 <= MAX_BATCH_CHUNK_PX);
+            assert!(c.px_size.1 <= MAX_BATCH_CHUNK_PX);
+            seen += c.tiles.len();
+        }
+        assert_eq!(seen, 12);
+    }
+
+    #[test]
+    fn finish_picture_batch_slices_parallel_bgra_and_rgba() {
+        let dir = std::env::temp_dir().join(format!("nsh-batch-slice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 4x4 chunk in BGRA where each pixel is [x*10, y*20, 200, 255].
+        let mut pixels = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4u8 {
+            for x in 0..4u8 {
+                pixels.extend_from_slice(&[x * 10, y * 20, 200, 255]);
+            }
+        }
+        let targets = vec![
+            PictureTileTarget {
+                rect: crate::geometry::bounds(
+                    crate::geometry::point(Points(0.0), Points(0.0)),
+                    crate::geometry::size(Points(2.0), Points(2.0)),
+                ),
+                path: dir.join("tl.raw"),
+            },
+            PictureTileTarget {
+                rect: crate::geometry::bounds(
+                    crate::geometry::point(Points(2.0), Points(2.0)),
+                    crate::geometry::size(Points(2.0), Points(2.0)),
+                ),
+                path: dir.join("br.raw"),
+            },
+        ];
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        // Native BGRA (no swizzle).
+        let chunks = plan_chunks(&targets, 1.0, MAX_BATCH_CHUNK_PX);
+        assert_eq!(chunks.len(), 1);
+        let (reply, answer) = Reply::pair();
+        finish_picture_batch(
+            vec![(chunks[0].clone(), pixels.clone())],
+            targets.len(),
+            PictureFormat::Bgra,
+            PictureFormat::Bgra,
+            reply,
+        );
+        let drawn = rt.block_on(answer).unwrap().unwrap();
+        assert_eq!(drawn.len(), 2);
+        assert_eq!((drawn[0].width, drawn[0].height), (2, 2));
+        let br_bgra = std::fs::read(&targets[1].path).unwrap();
+        // Top-left pixel of BR tile is chunk (2, 2) -> [20, 40, 200, 255] in BGRA.
+        assert_eq!(&br_bgra[0..4], &[20, 40, 200, 255]);
+
+        // Swizzled RGBA.
+        let (reply, answer) = Reply::pair();
+        finish_picture_batch(
+            vec![(chunks[0].clone(), pixels)],
+            targets.len(),
+            PictureFormat::Bgra,
+            PictureFormat::Rgba,
+            reply,
+        );
+        let _ = rt.block_on(answer).unwrap().unwrap();
+        let br_rgba = std::fs::read(&targets[1].path).unwrap();
+        assert_eq!(&br_rgba[0..4], &[200, 40, 20, 255]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
