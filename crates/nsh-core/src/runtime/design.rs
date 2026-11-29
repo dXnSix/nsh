@@ -211,11 +211,47 @@ fn send_line(message: &JsonValue) {
     }
 }
 
+/// Extracts the target item id from a `resizeMounted` message, if `message` is one.
+fn resize_mounted_id(message: &JsonValue) -> Option<&str> {
+    message
+        .get("resizeMounted")
+        .and_then(|v| v.get("id"))
+        .and_then(JsonValue::as_str)
+}
+
+/// Pushes `message` into the design inbox, coalescing any superseded `resizeMounted` messages so
+/// high-frequency drag-resize never builds up a FIFO backlog of stale intermediate sizes.
+fn coalesce_inbox(queue: &mut VecDeque<JsonValue>, message: JsonValue) {
+    if let Some(id) = resize_mounted_id(&message) {
+        let target = id.to_owned();
+        queue.retain(|existing| resize_mounted_id(existing) != Some(target.as_str()));
+        queue.push_back(message);
+        return;
+    }
+    if message.get("unmount").is_some() || message.get("reset").is_some() {
+        queue.retain(|existing| resize_mounted_id(existing).is_none());
+        queue.push_back(message);
+        return;
+    }
+    let superseded_id = message
+        .get("mount")
+        .or_else(|| message.get("pictureBatch"))
+        .or_else(|| message.get("picture"))
+        .and_then(|v| v.get("spec"))
+        .and_then(|s| s.get("id"))
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned);
+    if let Some(target) = superseded_id {
+        queue.retain(|existing| resize_mounted_id(existing) != Some(target.as_str()));
+    }
+    queue.push_back(message);
+}
+
 /// Hands the app a message of the tool's, from any thread.
 pub fn deliver(message: JsonValue) {
     let waiting = {
         let mut inbox = INBOX.lock().unwrap_or_else(|e| e.into_inner());
-        inbox.messages.push_back(message);
+        coalesce_inbox(&mut inbox.messages, message);
         std::mem::take(&mut inbox.waiting)
     };
     for waker in waiting {
@@ -2693,5 +2729,46 @@ mod format_tests {
         assert_eq!(&br_rgba[0..4], &[200, 40, 20, 255]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coalesce_inbox_drops_stale_resize_mounted_backlog() {
+        let mut queue = VecDeque::new();
+        for width in 700..850 {
+            coalesce_inbox(
+                &mut queue,
+                serde_json::json!({
+                    "resizeMounted": { "id": "item-1", "width": width, "height": 560 }
+                }),
+            );
+        }
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0]["resizeMounted"]["width"], 849);
+
+        // Another item's resize does not clobber item-1's latest resize.
+        coalesce_inbox(
+            &mut queue,
+            serde_json::json!({
+                "resizeMounted": { "id": "item-2", "width": 300, "height": 200 }
+            }),
+        );
+        assert_eq!(queue.len(), 2);
+
+        // A post-drop `pictureBatch` for item-1 evicts its superseded `resizeMounted`.
+        coalesce_inbox(
+            &mut queue,
+            serde_json::json!({
+                "pictureBatch": { "request": "b1", "spec": { "id": "item-1" } }
+            }),
+        );
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0]["resizeMounted"]["id"], "item-2");
+        assert!(queue[1].get("pictureBatch").is_some());
+
+        // `unmount` / `reset` evicts all remaining queued `resizeMounted`.
+        coalesce_inbox(&mut queue, serde_json::json!({ "unmount": {} }));
+        assert_eq!(queue.len(), 2);
+        assert!(queue[0].get("pictureBatch").is_some());
+        assert!(queue[1].get("unmount").is_some());
     }
 }
