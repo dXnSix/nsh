@@ -542,6 +542,9 @@ struct Wheel {
 thread_local! {
     /// Callbacks of pending thread timers, by timer id.
     static TIMERS: RefCell<FxHashMap<usize, Box<dyn FnOnce()>>> = RefCell::default();
+    /// Callbacks of pending high-resolution waitable timers, by token.
+    #[cfg(feature = "dev")]
+    static PRECISE_TIMERS: RefCell<FxHashMap<u64, Box<dyn FnOnce()>>> = RefCell::default();
 }
 
 /// Runs `f` on this (main) thread after `ms` milliseconds, from the
@@ -556,6 +559,196 @@ pub(crate) fn after_ms(ms: u64, f: impl FnOnce() + 'static) {
         return;
     }
     TIMERS.with(|t| t.borrow_mut().insert(id, Box::new(f)));
+}
+
+#[cfg(feature = "dev")]
+fn fire_precise_timer(token: u64) {
+    let f = PRECISE_TIMERS.with(|t| t.borrow_mut().remove(&token));
+    if let Some(f) = f {
+        f();
+    }
+}
+
+/// Runs `f` on this (main) thread after `delay` using a Windows 10 1803+
+/// high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`),
+/// avoiding Win32 `SetTimer`'s 15.625 ms tick quantization. Falls back to
+/// [`after_ms`] if waitable timer initialization fails.
+#[cfg(feature = "dev")]
+pub(crate) fn after_precise(delay: std::time::Duration, f: impl FnOnce() + 'static) {
+    if let Err(f) = hi_res_timer::schedule(delay, Box::new(f)) {
+        after_ms(delay.as_millis().max(1) as u64, f);
+    }
+}
+
+#[cfg(feature = "dev")]
+mod hi_res_timer {
+    use std::{
+        cmp::Reverse,
+        collections::BinaryHeap,
+        sync::{
+            Arc, Mutex, OnceLock,
+            atomic::{AtomicU64, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    use windows::{
+        Win32::{
+            Foundation::{CloseHandle, HANDLE},
+            System::Threading::{
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW,
+                INFINITE, SetEvent, SetWaitableTimer, WaitForMultipleObjects, WaitForSingleObject,
+            },
+        },
+        core::PCWSTR,
+    };
+
+    use crate::window::UiThread;
+
+    /// `TIMER_ALL_ACCESS` (`STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0x3`).
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+
+    #[derive(Eq, PartialEq)]
+    struct Entry {
+        deadline: Instant,
+        token: u64,
+        ui: UiThread,
+    }
+
+    impl Ord for Entry {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.deadline
+                .cmp(&other.deadline)
+                .then_with(|| self.token.cmp(&other.token))
+        }
+    }
+
+    impl PartialOrd for Entry {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    struct Scheduler {
+        heap: Mutex<BinaryHeap<Reverse<Entry>>>,
+        wake_event: isize,
+        next_token: AtomicU64,
+    }
+
+    static SCHEDULER: OnceLock<Option<Arc<Scheduler>>> = OnceLock::new();
+
+    fn scheduler() -> Option<&'static Arc<Scheduler>> {
+        SCHEDULER
+            .get_or_init(|| {
+                // SAFETY: plain Win32 synchronization object creation; handles are
+                // owned by the background timer thread for the process lifetime.
+                let timer = unsafe {
+                    CreateWaitableTimerExW(
+                        None,
+                        PCWSTR::null(),
+                        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                        TIMER_ALL_ACCESS,
+                    )
+                    .or_else(|_| CreateWaitableTimerExW(None, PCWSTR::null(), 0, TIMER_ALL_ACCESS))
+                }
+                .ok()?;
+                // SAFETY: anonymous auto-reset event.
+                let wake_event = match unsafe { CreateEventW(None, false, false, PCWSTR::null()) } {
+                    Ok(h) => h,
+                    Err(_) => {
+                        let _ = unsafe { CloseHandle(timer) };
+                        return None;
+                    }
+                };
+                let sched = Arc::new(Scheduler {
+                    heap: Mutex::new(BinaryHeap::new()),
+                    wake_event: wake_event.0 as isize,
+                    next_token: AtomicU64::new(1),
+                });
+                let worker = sched.clone();
+                let timer_raw = timer.0 as isize;
+                let event_raw = wake_event.0 as isize;
+                if std::thread::Builder::new()
+                    .name("nsh-hi-res-timer".to_owned())
+                    .spawn(move || run_loop(worker, timer_raw, event_raw))
+                    .is_err()
+                {
+                    let _ = unsafe { CloseHandle(timer) };
+                    let _ = unsafe { CloseHandle(wake_event) };
+                    return None;
+                }
+                Some(sched)
+            })
+            .as_ref()
+    }
+
+    fn run_loop(sched: Arc<Scheduler>, timer_raw: isize, event_raw: isize) {
+        let timer = HANDLE(timer_raw as *mut _);
+        let event = HANDLE(event_raw as *mut _);
+        let handles = [event, timer];
+        loop {
+            let mut ready = Vec::new();
+            let next_wait = {
+                let mut heap = sched.heap.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                while let Some(Reverse(top)) = heap.peek() {
+                    if top.deadline <= now {
+                        ready.push(heap.pop().unwrap().0);
+                    } else {
+                        break;
+                    }
+                }
+                heap.peek()
+                    .map(|Reverse(top)| top.deadline.saturating_duration_since(now))
+            };
+            for entry in ready {
+                let token = entry.token;
+                entry.ui.invoke(move || super::fire_precise_timer(token));
+            }
+            match next_wait {
+                Some(wait) => {
+                    // Relative negative time in 100-nanosecond intervals (at least -1).
+                    let ticks_100ns = (wait.as_nanos() / 100).max(1).min(i64::MAX as u128) as i64;
+                    let due = -ticks_100ns;
+                    // SAFETY: `timer` and `event` are valid handles owned by this thread.
+                    unsafe {
+                        let _ = SetWaitableTimer(timer, &due, 0, None, None, false);
+                        let _ = WaitForMultipleObjects(&handles, false, INFINITE);
+                    }
+                }
+                None => {
+                    // SAFETY: `event` is a valid handle owned by this thread.
+                    unsafe {
+                        let _ = WaitForSingleObject(event, INFINITE);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn schedule(delay: Duration, f: Box<dyn FnOnce()>) -> Result<(), Box<dyn FnOnce()>> {
+        let Some(sched) = scheduler() else {
+            return Err(f);
+        };
+        let ui = UiThread::current();
+        if !ui.is_current() {
+            return Err(f);
+        }
+        let token = sched.next_token.fetch_add(1, Ordering::Relaxed);
+        super::PRECISE_TIMERS.with(|t| t.borrow_mut().insert(token, f));
+        let deadline = Instant::now() + delay;
+        {
+            let mut heap = sched.heap.lock().unwrap_or_else(|e| e.into_inner());
+            heap.push(Reverse(Entry {
+                deadline,
+                token,
+                ui,
+            }));
+        }
+        // SAFETY: `wake_event` lives for the process.
+        let _ = unsafe { SetEvent(HANDLE(sched.wake_event as *mut _)) };
+        Ok(())
+    }
 }
 
 unsafe extern "system" fn on_timer(

@@ -1535,14 +1535,16 @@ impl Readback {
         Ok(bitmap)
     }
 
-    /// `rect` of `source` (a bitmap of `dc`'s device) read back into its
-    /// pixels, rows packed: premultiplied BGRA.
-    pub(crate) fn read(
+    /// `rect` of `source` (a bitmap of `dc`'s device) read back into `out`,
+    /// rows packed: premultiplied BGRA. Reuses the cached CPU-readable staging
+    /// bitmap when its size and device generation match.
+    pub(crate) fn read_into(
         &mut self,
         dc: &ID2D1DeviceContext,
         source: &ID2D1Bitmap1,
         rect: D2D_RECT_U,
-    ) -> windows::core::Result<&Pixels> {
+        out: &mut Vec<u8>,
+    ) -> windows::core::Result<(u32, u32)> {
         let size = (rect.right - rect.left, rect.bottom - rect.top);
         let key = BitmapKey(size, 1.0f32.to_bits(), gfx::generation());
         let read = match &self.read {
@@ -1559,20 +1561,40 @@ impl Readback {
             }
         };
         let (width, height) = size;
-        let data = &mut self.pixels.data;
-        data.clear();
+        out.clear();
+        let row_bytes = (width as usize) * 4;
+        let total = row_bytes * (height as usize);
+        out.reserve(total);
         // SAFETY: COM calls on bitmaps of the live device; the mapped memory
         // is copied before `Unmap`.
         unsafe {
             read.CopyFromBitmap(Some(&D2D_POINT_2U { x: 0, y: 0 }), source, Some(&rect))?;
             let mapped = read.Map(D2D1_MAP_OPTIONS_READ)?;
-            data.reserve((width * height * 4) as usize);
-            for row in 0..height {
-                let start = mapped.bits.add((row * mapped.pitch) as usize);
-                data.extend_from_slice(std::slice::from_raw_parts(start, (width * 4) as usize));
+            if mapped.pitch as usize == row_bytes {
+                out.extend_from_slice(std::slice::from_raw_parts(mapped.bits, total));
+            } else {
+                for row in 0..height {
+                    let start = mapped.bits.add((row * mapped.pitch) as usize);
+                    out.extend_from_slice(std::slice::from_raw_parts(start, row_bytes));
+                }
             }
             read.Unmap()?;
         }
+        Ok((width, height))
+    }
+
+    /// `rect` of `source` (a bitmap of `dc`'s device) read back into its
+    /// pixels, rows packed: premultiplied BGRA.
+    pub(crate) fn read(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        source: &ID2D1Bitmap1,
+        rect: D2D_RECT_U,
+    ) -> windows::core::Result<&Pixels> {
+        let mut data = std::mem::take(&mut self.pixels.data);
+        let result = self.read_into(dc, source, rect, &mut data);
+        self.pixels.data = data;
+        let (width, height) = result?;
         self.pixels.width = width;
         self.pixels.height = height;
         Ok(&self.pixels)
@@ -2509,17 +2531,29 @@ pub(crate) fn snapshot(
     )
 }
 
+#[cfg(feature = "dev")]
+thread_local! {
+    /// Cached Direct2D render target + CPU staging bitmap for design pictures,
+    /// avoiding repeated GPU/staging allocations across captures on this UI thread.
+    static PICTURE_READBACK: RefCell<Readback> = RefCell::new(Readback::default());
+}
+
+/// Largest union-chunk dimension (in pixels) safe to rasterize in a single
+/// Direct2D offscreen pass on the current device.
+#[cfg(feature = "dev")]
+pub(crate) fn max_picture_chunk() -> u32 {
+    let cap = nsh_core::runtime::design::MAX_BATCH_CHUNK_PX;
+    gfx::get().map_or(cap, |g| gfx::largest_texture(&g).min(cap))
+}
+
 /// Draws `root` (the root view of a window of the app's own) for a design
 /// tool's picture ([`crate::picture`]): its content from `origin` (points
 /// from its top left), `size` pixels at `scale` pixels a point, over
 /// transparent pixels (alpha 0 where nothing is drawn: no window background
-/// and no caption buttons), as RGBA rows, premultiplied, top row first, no
-/// padding. It is drawn in tiles no larger than the device's largest
-/// bitmap, so a picture may be larger than any one texture. Composed items
-/// (web views, components' own visuals) are not in it: the system
-/// composes them.
+/// and no caption buttons), as native premultiplied **BGRA** rows, top row
+/// first, no padding. Reuses the thread-local [`Readback`] GPU/staging cache.
 #[cfg(feature = "dev")]
-pub(crate) fn picture(
+pub(crate) fn picture_bgra(
     surface: &Rc<Surface>,
     root: &NshView,
     scale: f32,
@@ -2529,15 +2563,46 @@ pub(crate) fn picture(
     let gfx = gfx::get()?;
     let largest = gfx::largest_texture(&gfx);
     let (pw, ph) = size;
+    // Fast single-pass path (every <= 4096x4096 union chunk): read directly
+    // from the cached staging bitmap into the returned Vec without an extra clone.
+    if pw <= largest && ph <= largest {
+        let target = PICTURE_READBACK.with_borrow_mut(|rb| rb.target(&gfx.dc, (pw, ph), scale))?;
+        draw_picture_tile(
+            surface,
+            &gfx,
+            &target,
+            scale,
+            root,
+            origin,
+            (pw as f32 / scale, ph as f32 / scale),
+        )?;
+        let mut out = Vec::with_capacity(pw as usize * ph as usize * 4);
+        PICTURE_READBACK.with_borrow_mut(|rb| {
+            rb.read_into(
+                &gfx.dc,
+                &target,
+                D2D_RECT_U {
+                    left: 0,
+                    top: 0,
+                    right: pw,
+                    bottom: ph,
+                },
+                &mut out,
+            )
+        })?;
+        return Ok(out);
+    }
+
     let mut out = vec![0u8; pw as usize * ph as usize * 4];
-    let mut readback = Readback::default();
+    let mut tile_buf = Vec::new();
     let mut ty = 0;
     while ty < ph {
         let th = (ph - ty).min(largest);
         let mut tx = 0;
         while tx < pw {
             let tw = (pw - tx).min(largest);
-            let target = readback.target(&gfx.dc, (tw, th), scale)?;
+            let target =
+                PICTURE_READBACK.with_borrow_mut(|rb| rb.target(&gfx.dc, (tw, th), scale))?;
             let at = (origin.0 + tx as f32 / scale, origin.1 + ty as f32 / scale);
             draw_picture_tile(
                 surface,
@@ -2548,35 +2613,48 @@ pub(crate) fn picture(
                 at,
                 (tw as f32 / scale, th as f32 / scale),
             )?;
-            let pixels = readback.read(
-                &gfx.dc,
-                &target,
-                D2D_RECT_U {
-                    left: 0,
-                    top: 0,
-                    right: tw,
-                    bottom: th,
-                },
-            )?;
+            PICTURE_READBACK.with_borrow_mut(|rb| {
+                rb.read_into(
+                    &gfx.dc,
+                    &target,
+                    D2D_RECT_U {
+                        left: 0,
+                        top: 0,
+                        right: tw,
+                        bottom: th,
+                    },
+                    &mut tile_buf,
+                )
+            })?;
             let row_bytes = tw as usize * 4;
             for row in 0..th as usize {
-                let from = &pixels.data[row * row_bytes..(row + 1) * row_bytes];
+                let from = &tile_buf[row * row_bytes..(row + 1) * row_bytes];
                 let start = ((ty as usize + row) * pw as usize + tx as usize) * 4;
-                let into = &mut out[start..start + row_bytes];
-                for (to, bgra) in into
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(from.as_chunks::<4>().0)
-                {
-                    *to = [bgra[2], bgra[1], bgra[0], bgra[3]];
-                }
+                out[start..start + row_bytes].copy_from_slice(from);
             }
             tx += tw;
         }
         ty += th;
     }
     Ok(out)
+}
+
+/// Draws `root` (the root view of a window of the app's own) for a design
+/// tool's legacy single `picture()` call ([`crate::picture`]), returning
+/// premultiplied RGBA rows, top row first, no padding.
+#[cfg(feature = "dev")]
+pub(crate) fn picture(
+    surface: &Rc<Surface>,
+    root: &NshView,
+    scale: f32,
+    origin: (f32, f32),
+    size: (u32, u32),
+) -> windows::core::Result<Vec<u8>> {
+    let mut pixels = picture_bgra(surface, root, scale, origin, size)?;
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Ok(pixels)
 }
 
 /// One tile of [`picture`]: `root`'s content from `at` (points), `size`

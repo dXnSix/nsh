@@ -492,7 +492,10 @@ element::rows::RowAccessor::values_now ->                             # the app'
 style::TextStyle.line_height_em                                  # a line-height length in multiples of the element font size
 inspect::DevProp::Number.0                                       # a JS number as the app passed it to a component (dev tools)
 runtime::design::PictureAsk.scale                                # pixels per point, a ratio
+runtime::design::PictureBatchAsk.scale                           # pixels per point, a ratio
 runtime::design::PictureOptions.scale                            # pixels per point, a ratio
+runtime::design::PictureBatchOptions.scale                       # pixels per point, a ratio
+runtime::design::plan_chunks(scale)                              # pixels per point, a ratio
 runtime::design::DesignViewport.x                                # wire JSON viewport origin x (points)
 runtime::design::DesignViewport.y                                # wire JSON viewport origin y (points)
 runtime::design::DesignViewport.width                            # wire JSON viewport width (points)
