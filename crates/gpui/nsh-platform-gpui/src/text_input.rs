@@ -2732,6 +2732,8 @@ mod tests {
     /// set in: the first family of its `fontFamily` list the system has,
     /// the others it has as fallbacks, never the whole list as one family
     /// (#3622).
+    // The platform's text system lists the fonts (feature `platform`).
+    #[cfg(feature = "platform")]
     #[test]
     fn fields_resolve_font_family_lists() {
         // macOS makes its text system on the main thread only.
