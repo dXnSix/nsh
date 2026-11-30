@@ -6231,7 +6231,7 @@ impl<M: TextEngine> Core<M> {
                 return Ok(());
             }
             Prop::RustProp(name, value) => {
-                if !self.set_component_prop(id, name, value) {
+                if !self.set_authored_component_prop(id, name, value) {
                     log::warn!(target: "js", "a Rust component's prop on node {id}, which hosts none");
                 }
                 return Ok(());
@@ -8801,7 +8801,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Marks the text block containing `key` (or `key` itself) for rebuild.
-    fn mark_text_block(&mut self, mut key: Key) {
+    pub(super) fn mark_text_block(&mut self, mut key: Key) {
         loop {
             let node = &self.nodes[key as usize];
             if !node.inline {
@@ -9523,6 +9523,15 @@ impl<M: TextEngine> Core<M> {
         parts: &mut TextAttachments<'_>,
         in_press: bool,
     ) {
+        #[cfg(feature = "inspect")]
+        if let Some(text) = self.nodes[key as usize]
+            .dev
+            .as_deref()
+            .and_then(|dev| dev.layer.text.as_deref())
+        {
+            out.push(text, style);
+            return;
+        }
         if let Some(text) = self.folded_text(key) {
             out.push(text, style);
         }
@@ -9532,7 +9541,17 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             match child.kind {
-                Kind::RawText => out.push(&child.text, style),
+                Kind::RawText => {
+                    #[cfg(feature = "inspect")]
+                    let text = child
+                        .dev
+                        .as_deref()
+                        .and_then(|dev| dev.layer.text.as_deref())
+                        .unwrap_or(&child.text);
+                    #[cfg(not(feature = "inspect"))]
+                    let text = &child.text;
+                    out.push(text, style);
+                }
                 Kind::Text => {
                     let start = out.len_utf16();
                     let mut inner = style.inherit(&child.text_style);
