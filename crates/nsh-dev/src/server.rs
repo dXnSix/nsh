@@ -16,14 +16,14 @@ use axum::{
     },
     http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use tokio::sync::broadcast;
 
 use crate::protocol::{
     ATTACH_PATH, AttachHost, AttachReply, AttachRequest, BundleFormat, ClientMessage, FetchReply,
-    HostPlatform, LogLevel, MAX_MESSAGE_SIZE, PROTOCOL_VERSION, RunningBuild, ServerMessage,
-    StepOutcome, TestNetwork, TestStep, WS_PATH,
+    HostPlatform, LogLevel, MAX_MESSAGE_SIZE, NOTIFY_PATH, PROTOCOL_VERSION, RunningBuild,
+    ServerMessage, StepOutcome, TestNetwork, TestStep, WS_PATH,
 };
 
 /// What a dev host did, for the server's owner to show ([`DevServer::start`]).
@@ -180,7 +180,12 @@ struct Shared {
     test_environment: Mutex<crate::protocol::TestEnvironment>,
     /// What answers a test session's app's requests.
     test_network: Mutex<Option<Arc<dyn TestNetwork>>>,
+    /// Direct file-change notify handler invoked by `POST /__nsh_notify`.
+    on_notify: Mutex<Option<NotifyHandler>>,
 }
+
+/// Handler invoked when a loopback client calls `POST /__nsh_notify`.
+type NotifyHandler = Box<dyn Fn(Vec<std::path::PathBuf>) + Send + Sync>;
 
 /// What cancels the test's answers to requests, by id.
 type Cancels = std::collections::HashMap<u64, Box<dyn FnOnce() + Send>>;
@@ -250,6 +255,7 @@ impl DevServer {
             test_trace: AtomicBool::new(false),
             test_environment: Mutex::default(),
             test_network: Mutex::new(None),
+            on_notify: Mutex::new(None),
         });
         let listener = runtime.block_on(tokio::net::TcpListener::bind(addr))?;
         let addr = listener.local_addr()?;
@@ -259,6 +265,7 @@ impl DevServer {
             .route("/bundle.js", get(bundle_source))
             .route("/assets/{*path}", get(asset))
             .route(ATTACH_PATH, get(attach_upgrade))
+            .route(NOTIFY_PATH, post(notify_files))
             .fallback(web_file)
             .layer(axum::middleware::from_fn(addresses_only))
             .route(WS_PATH, get(upgrade))
@@ -350,6 +357,15 @@ impl DevServer {
     /// keep the model of their app from the first bundle on.
     pub fn set_attach_token(&self, token: Option<String>) {
         *self.shared.attach_token.lock().expect("token lock") = token;
+    }
+
+    /// Registers a callback invoked when a local tool posts changed file paths
+    /// to [`crate::protocol::NOTIFY_PATH`] (`POST /__nsh_notify`).
+    pub fn set_notify_handler(
+        &self,
+        handler: impl Fn(Vec<std::path::PathBuf>) + Send + Sync + 'static,
+    ) {
+        *self.shared.on_notify.lock().expect("notify lock") = Some(Box::new(handler));
     }
 
     /// The storage a test session's app starts with, in place of its own
@@ -1196,6 +1212,64 @@ async fn attach_upgrade(
 /// always sends an `Origin`).
 fn attach_allowed(peer: std::net::IpAddr, has_origin: bool) -> bool {
     peer.is_loopback() && !has_origin
+}
+
+#[derive(serde::Deserialize)]
+struct NotifyRequest {
+    files: Vec<String>,
+}
+
+/// Handles `POST /__nsh_notify` (`{ "files": string[] }`): loopback-only,
+/// browser-origin refused, authenticated with the session's attach token (via
+/// `X-Nsh-Token` or `Authorization: Bearer <token>`) whenever one is set.
+async fn notify_files(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(shared): State<Arc<Shared>>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !attach_allowed(peer.ip(), headers.contains_key(header::ORIGIN)) {
+        log::warn!("dev server: refused direct file notify from {peer}");
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Some(expected) = shared.attach_token.lock().expect("token lock").clone() {
+        let token = headers
+            .get("x-nsh-token")
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| {
+                headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| {
+                        v.strip_prefix("Bearer ")
+                            .or_else(|| v.strip_prefix("bearer "))
+                    })
+            });
+        if !token.is_some_and(|given| same_token(&expected, given.trim())) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    }
+    let Ok(payload) = serde_json::from_slice::<NotifyRequest>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let paths: Vec<std::path::PathBuf> = payload
+        .files
+        .into_iter()
+        .filter(|f| !f.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .collect();
+    let count = paths.len();
+    if count > 0
+        && let Some(handler) = shared.on_notify.lock().expect("notify lock").as_ref()
+    {
+        handler(paths);
+    }
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        format!("{{\"ok\":true,\"files\":{count}}}"),
+    )
+        .into_response()
 }
 
 /// Serves an attached session ([`AttachRequest`]): its hello's token must

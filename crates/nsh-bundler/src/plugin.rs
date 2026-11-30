@@ -1,5 +1,7 @@
 use std::{
     borrow::Cow,
+    collections::HashMap,
+    hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -63,6 +65,53 @@ pub(crate) struct NshPlugin {
     pub(crate) globs: Arc<Mutex<Vec<crate::GlobDir>>>,
     /// The files the UI sets ship, which `asset:/@<package>/<path>` imports.
     pub(crate) set_assets: Arc<set_assets::SetAssets>,
+    /// Optional per-module transform cache for incremental hot rebuilds (`None` in release/one-shot builds).
+    pub(crate) transform_cache: Option<Arc<Mutex<TransformCache>>>,
+}
+
+/// Cached output of `NshPlugin::transform` for one source file in a hot session.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedModule {
+    pub(crate) source_hash: u64,
+    pub(crate) source_len: usize,
+    pub(crate) module_type: ModuleType,
+    pub(crate) hot_key: Option<String>,
+    pub(crate) rel: String,
+    pub(crate) prologue: Option<String>,
+    pub(crate) code: String,
+    pub(crate) map: oxc_sourcemap::SourceMap<'static>,
+    pub(crate) signature: crate::compile::ModuleSignature,
+    /// Modules calling `import.meta.glob` are never served from cache so newly
+    /// added files matching the glob pattern are always picked up.
+    pub(crate) uses_glob: bool,
+}
+
+/// Per-module incremental transform cache shared across hot rebuilds.
+#[derive(Debug, Default)]
+pub(crate) struct TransformCache {
+    pub(crate) entries: HashMap<PathBuf, CachedModule>,
+    pub(crate) hits: usize,
+    pub(crate) misses: usize,
+    pub(crate) graph_changed: bool,
+}
+
+impl TransformCache {
+    pub(crate) fn reset_build_counters(&mut self) {
+        self.hits = 0;
+        self.misses = 0;
+        self.graph_changed = false;
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.reset_build_counters();
+    }
+}
+
+pub(crate) fn hash_source(source: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut h);
+    h.finish()
 }
 
 /// The `"tailwind"`, `"theme"`, `"themeOverrides"`, `"appearance"` and
@@ -799,13 +848,38 @@ impl Plugin for NshPlugin {
             ModuleType::Ts => SourceType::ts(),
             _ => SourceType::mjs(),
         };
+        let prologue = if entry { self.prologue() } else { None };
+        let source_hash = self
+            .transform_cache
+            .as_ref()
+            .map(|_| hash_source(args.code));
+        if let (Some(cache), Some(source_hash)) = (&self.transform_cache, source_hash) {
+            let mut cache = cache.lock().expect("transform cache lock");
+            if let Some(hit) = cache.entries.get(path)
+                && !hit.uses_glob
+                && hit.source_hash == source_hash
+                && hit.source_len == args.code.len()
+                && hit.module_type == *args.module_type
+                && hit.hot_key == hot_key
+                && hit.prologue == prologue
+            {
+                let code = hit.code.clone();
+                let map = hit.map.clone();
+                cache.hits += 1;
+                return Ok(Some(HookTransformOutput {
+                    code: Some(code),
+                    map: map.into(),
+                    module_type: Some(ModuleType::Js),
+                    ..Default::default()
+                }));
+            }
+        }
         if jsx_module {
             let rel = self.rel(path);
             for u in crate::classes::check(args.code, source_type, &self.tailwind.theme) {
                 log::warn!(target: "nsh::build", "{rel}:{}:{}: unknown class `{}`", u.line, u.column, u.class);
             }
         }
-        let prologue = if entry { self.prologue() } else { None };
         // `import.meta.glob` calls become literal imports first.
         let mut searched = Vec::new();
         let globbed = crate::glob::expand(
@@ -816,22 +890,47 @@ impl Plugin for NshPlugin {
             &mut searched,
         )
         .map_err(|detail| self.fail(path, &detail))?;
+        let uses_glob = !searched.is_empty();
         self.globs.lock().expect("globs lock").extend(searched);
+        let rel = self.rel(path);
         let compiled = compile_native(
             path,
             source_type,
             globbed.as_deref().unwrap_or(args.code),
             prologue.as_deref(),
             hot_key.as_deref(),
-            Some(&self.rel(path)),
+            Some(&rel),
             &self.modules,
         )
         .map_err(|detail| self.fail(path, &detail))?;
         if !compiled.destructured.is_empty() {
-            let rel = self.rel(path);
             for d in &compiled.destructured {
                 log::warn!(target: "nsh::build", "{rel}:{}:{}: {}", d.line, d.column, d.message());
             }
+        }
+        if let (Some(cache), Some(source_hash)) = (&self.transform_cache, source_hash) {
+            let mut cache = cache.lock().expect("transform cache lock");
+            if let Some(prev) = cache.entries.get(path)
+                && prev.signature != compiled.signature
+            {
+                cache.graph_changed = true;
+            }
+            cache.misses += 1;
+            cache.entries.insert(
+                path.to_path_buf(),
+                CachedModule {
+                    source_hash,
+                    source_len: args.code.len(),
+                    module_type: args.module_type.clone(),
+                    hot_key,
+                    rel,
+                    prologue,
+                    code: compiled.code.clone(),
+                    map: compiled.map.clone(),
+                    signature: compiled.signature,
+                    uses_glob,
+                },
+            );
         }
         Ok(Some(HookTransformOutput {
             code: Some(compiled.code),

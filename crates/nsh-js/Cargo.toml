@@ -58,8 +58,9 @@ rquickjs.workspace = true
 getrandom-stdlib.workspace = true
 
 [dev-dependencies]
-# The declarations tests read the specs' text (nsh-core `declarations`).
-nsh-core = { workspace = true, features = ["declarations"] }
+# The declarations tests read the specs' text (nsh-core `declarations`), and
+# `inspect` lets tests exercise `design.overrideJsProps` end to end.
+nsh-core = { workspace = true, features = ["declarations", "inspect"] }
 brotli.workspace = true
 flate2.workspace = true
 zstd.workspace = true
