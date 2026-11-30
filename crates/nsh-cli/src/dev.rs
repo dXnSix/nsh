@@ -38,6 +38,8 @@ pub(crate) struct DevSession {
     /// The modules of the last good development build: updates are
     /// computed against it.
     hot: std::cell::RefCell<Option<nsh_bundler::HotBundle>>,
+    /// Incremental per-module HMR cache shared across hot rebuilds.
+    hot_cache: std::cell::RefCell<Option<nsh_bundler::HotCache>>,
     /// Files read by the last good build (imports may be outside the app).
     watch_files: std::cell::RefCell<Vec<PathBuf>>,
     /// Good builds so far: the first one is "built", the next "rebuilt".
@@ -128,6 +130,11 @@ impl DevSession {
             server,
             devices,
             hot: Default::default(),
+            hot_cache: std::cell::RefCell::new(if release {
+                None
+            } else {
+                nsh_bundler::HotCache::new().ok()
+            }),
             watch_files: Default::default(),
             builds: Cell::new(0),
             rust_root,
@@ -267,6 +274,7 @@ impl DevSession {
             if !is_source(&event, &self.src_dir, &self.watch_ignored) {
                 continue;
             }
+            let mut changed_files = event.paths;
             // A Rust change saved with this one (a checkout, a formatter)
             // starts the session again, which builds the TSX too: built
             // now, it would check its imports against the old UI sets.
@@ -275,15 +283,23 @@ impl DevSession {
                 rust.as_ref()
                     .is_some_and(|app| app.is_rust(p) && !app.in_watch_ignore(p))
             };
-            if rust_changed_until(&rx, deadline, is_rust)
-                && let Some(app) = &rust
-            {
-                if self.rust_changed(app) == RustChange::Restart {
+            match collect_until(&rx, deadline, is_rust) {
+                DebounceOutcome::RustChanged => {
+                    if let Some(app) = &rust {
+                        if self.rust_changed(app) == RustChange::Restart {
+                            return Err(crate::rust_app::Restart.into());
+                        }
+                        continue;
+                    }
                     return Err(crate::rust_app::Restart.into());
                 }
-                continue;
+                DebounceOutcome::Ready(extra) => changed_files.extend(extra),
             }
-            self.rebuild();
+            let eligible: Vec<PathBuf> = changed_files
+                .into_iter()
+                .filter(|p| is_source_path(p, &self.src_dir, &self.watch_ignored))
+                .collect();
+            self.rebuild_for_paths(&eligible);
             self.watch_imports(&mut watcher, &mut imported_dirs)?;
         }
     }
@@ -351,6 +367,10 @@ impl DevSession {
     }
 
     fn rebuild(&self) {
+        self.rebuild_for_paths(&[]);
+    }
+
+    fn rebuild_for_paths(&self, changed_files: &[PathBuf]) {
         // A Rust app has no JS: its Rust code's changes restart the session.
         if self.rust_root {
             return;
@@ -384,7 +404,14 @@ impl DevSession {
             }
             return;
         }
-        match build::compile_hot(&self.entry) {
+        let compiled = {
+            let mut cache = self.hot_cache.borrow_mut();
+            match cache.as_mut() {
+                Some(cache) => build::compile_hot_cached(cache, &self.entry, changed_files),
+                None => build::compile_hot(&self.entry),
+            }
+        };
+        match compiled {
             Ok((built, hot)) => {
                 // The compiled `<WebView>` passes the tag `webview` to
                 // `element` (`nsh_bundler::NativeUse::web_view`).
@@ -619,10 +646,30 @@ fn start_server(
     })
 }
 
-/// Waits out the debounce of a source change: whether one of the events
-/// arriving until `deadline` changes the app's Rust code (`is_rust`; the
-/// first that does ends the wait). Reads change nothing, as in the watch
-/// loop.
+enum DebounceOutcome {
+    RustChanged,
+    Ready(Vec<PathBuf>),
+}
+
+/// Drains filesystem events until `deadline`, collecting changed source paths
+/// and aborting immediately if a Rust file changed.
+fn collect_until(
+    rx: &mpsc::Receiver<notify::Event>,
+    deadline: Instant,
+    is_rust: impl Fn(&Path) -> bool,
+) -> DebounceOutcome {
+    let mut paths = Vec::new();
+    while let Ok(event) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        if !matches!(event.kind, notify::EventKind::Access(_)) {
+            if event.paths.iter().any(|p| is_rust(p)) {
+                return DebounceOutcome::RustChanged;
+            }
+            paths.extend(event.paths);
+        }
+    }
+    DebounceOutcome::Ready(paths)
+}
+
 /// What a change to the app's Rust code does to a development session.
 #[derive(Debug, PartialEq, Eq)]
 enum RustChange {
@@ -651,6 +698,11 @@ fn rust_change(
     RustChange::Wait
 }
 
+/// Waits out the debounce of a source change: whether one of the events
+/// arriving until `deadline` changes the app's Rust code (`is_rust`; the
+/// first that does ends the wait). Reads change nothing, as in the watch
+/// loop.
+#[cfg(test)]
 fn rust_changed_until(
     rx: &mpsc::Receiver<notify::Event>,
     deadline: Instant,
@@ -666,17 +718,19 @@ fn rust_changed_until(
     false
 }
 
+fn is_source_path(p: &Path, root: &Path, ignored: &[PathBuf]) -> bool {
+    !p.components()
+        .any(|c| c.as_os_str() == ".nsh" || c.as_os_str() == "node_modules")
+        && !in_nested_checkout(root, p)
+        && !ignored.iter().any(|dir| p.starts_with(dir))
+        && matches!(
+            p.extension().and_then(|e| e.to_str()),
+            Some("ts" | "tsx" | "js" | "jsx" | "json")
+        )
+}
+
 fn is_source(event: &notify::Event, root: &Path, ignored: &[PathBuf]) -> bool {
-    event.paths.iter().any(|p| {
-        !p.components()
-            .any(|c| c.as_os_str() == ".nsh" || c.as_os_str() == "node_modules")
-            && !in_nested_checkout(root, p)
-            && !ignored.iter().any(|dir| p.starts_with(dir))
-            && matches!(
-                p.extension().and_then(|e| e.to_str()),
-                Some("ts" | "tsx" | "js" | "jsx" | "json")
-            )
-    })
+    event.paths.iter().any(|p| is_source_path(p, root, ignored))
 }
 
 /// The absolute directories `ignore` names (`nsh.json`'s `"watch.ignore"`):

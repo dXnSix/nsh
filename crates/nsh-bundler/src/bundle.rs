@@ -11,7 +11,10 @@ use rolldown::{
     Bundler, BundlerOptions, InputItem, OutputFormat, Platform, RawMinifyOptions,
     RawMinifyOptionsDetailed, SourceMapType, plugin::Pluginable,
 };
-use rolldown_common::{ChunkFilenamesOutputOption, CodeSplittingMode, Output};
+use rolldown_common::{
+    ChunkFilenamesOutputOption, CodeSplittingMode, EsModuleFlag, InlineConstOption, Output,
+    OutputExports,
+};
 
 use crate::{app_dir::app_dir, compile, compile::strip_ansi, plugin};
 
@@ -807,6 +810,7 @@ pub async fn bundle_async(options: &BundleOptions) -> Result<Bundle, BundleError
             preloads: None,
             left_out: Arc::new(resolve.left_out(&modules)),
             modules,
+            transform_cache: None,
         })],
     )
     .map_err(|e| BundleError::new(e.into_vec()))?;
@@ -1197,7 +1201,629 @@ pub async fn bundle_hot_async(
     entry: &std::path::Path,
     ui_sets: &[nsh_core::element::description::SetDescription],
 ) -> Result<HotBundle, BundleError> {
-    let start = Instant::now();
+    let (hot, _) = bundle_hot_internal(entry, ui_sets, None, None, None, None).await?;
+    Ok(hot)
+}
+
+/// Diagnostics from the most recent [`HotCache::bundle`] call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HotBuildStats {
+    /// Modules served directly from the per-module transform cache.
+    pub cache_hits: usize,
+    /// Modules freshly parsed and transformed via `oxc`.
+    pub retransformed: usize,
+    /// True when the single-module fast path bypassed full graph relinking.
+    pub single_module_fast_path: bool,
+    /// True when config/theme/export-graph changes triggered a full rebuild.
+    pub full_rebuild: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileFingerprint {
+    exists: bool,
+    len: u64,
+    hash: u64,
+}
+
+fn fingerprint_file(path: &std::path::Path) -> FileFingerprint {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut h);
+            FileFingerprint {
+                exists: true,
+                len: bytes.len() as u64,
+                hash: h.finish(),
+            }
+        }
+        Err(_) => FileFingerprint {
+            exists: false,
+            len: 0,
+            hash: 0,
+        },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigStamp {
+    entry: PathBuf,
+    app_dir: PathBuf,
+    ui_set_specifiers: Vec<String>,
+    files: Vec<(PathBuf, FileFingerprint)>,
+}
+
+fn compute_config_stamp(
+    entry: &std::path::Path,
+    app: &std::path::Path,
+    ui_sets: &[nsh_core::element::description::SetDescription],
+) -> ConfigStamp {
+    let mut tracked = vec![app.join("nsh.json"), app.join("nsh.lock")];
+    if let Ok(text) = crate::app_dir::read(&app.join("nsh.json"))
+        && let Ok(config) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        for key in ["theme", "themeOverrides"] {
+            if let Some(file) = config.get(key).and_then(|v| v.as_str()) {
+                tracked.push(app.join(file));
+            }
+        }
+    }
+    tracked.extend(nsh_i18n::locale_files(app));
+    tracked.sort();
+    tracked.dedup();
+    let files = tracked
+        .into_iter()
+        .map(|p| {
+            let fp = fingerprint_file(&p);
+            (p, fp)
+        })
+        .collect();
+    ConfigStamp {
+        entry: entry.to_path_buf(),
+        app_dir: app.to_path_buf(),
+        ui_set_specifiers: ui_sets.iter().map(|s| s.specifier.clone()).collect(),
+        files,
+    }
+}
+
+struct CachedAppSetup {
+    tailwind: Arc<plugin::ThemeSetup>,
+    capabilities: Option<nsh_core::access::Capabilities>,
+    links: nsh_core::url_scheme::AppLinks,
+    resolve: ResolveSetup,
+}
+
+/// Persistent incremental HMR cache held by `nsh-cli`'s dev session across
+/// hot rebuilds.
+///
+/// Reuses the Tokio runtime, native-module export table, parsed config/theme,
+/// and per-module `oxc` transforms. On single-file `.tsx`/`.ts` edits that do
+/// not alter the module's import/export graph, re-transforms and re-links only
+/// the edited module; falls back to a full (still transform-cached) rebuild on
+/// export-graph, import-graph, config, or theme changes.
+pub struct HotCache {
+    runtime: tokio::runtime::Runtime,
+    native_key: Vec<String>,
+    native_modules: Option<Arc<compile::NativeModules>>,
+    config_stamp: Option<ConfigStamp>,
+    app_setup: Option<CachedAppSetup>,
+    transform_cache: Arc<Mutex<plugin::TransformCache>>,
+    previous: Option<HotBundle>,
+    /// Canonical source path -> chunk id in `previous` (for single-module chunks).
+    path_to_chunk: std::collections::HashMap<PathBuf, String>,
+    last_stats: HotBuildStats,
+}
+
+impl HotCache {
+    /// Creates an empty incremental HMR cache with a reusable single-threaded
+    /// Tokio runtime.
+    pub fn new() -> Result<Self, BundleError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map_err(BundleError::other)?;
+        Ok(Self {
+            runtime,
+            native_key: Vec::new(),
+            native_modules: None,
+            config_stamp: None,
+            app_setup: None,
+            transform_cache: Arc::new(Mutex::new(plugin::TransformCache::default())),
+            previous: None,
+            path_to_chunk: std::collections::HashMap::new(),
+            last_stats: HotBuildStats::default(),
+        })
+    }
+
+    /// Diagnostics from the most recent [`Self::bundle`] call.
+    pub fn last_stats(&self) -> HotBuildStats {
+        self.last_stats
+    }
+
+    /// Clears all cached module transforms and previous bundle state.
+    pub fn invalidate(&mut self) {
+        self.config_stamp = None;
+        self.app_setup = None;
+        self.previous = None;
+        self.path_to_chunk.clear();
+        self.transform_cache
+            .lock()
+            .expect("transform cache lock")
+            .clear();
+    }
+
+    /// Bundles `entry` for hot module replacement, leveraging cached per-module
+    /// transforms and (when `changed_files` names a single known non-entry
+    /// module whose import/export signature is unchanged) a single-module fast
+    /// path that skips relinking untouched modules.
+    pub fn bundle(
+        &mut self,
+        entry: &std::path::Path,
+        ui_sets: &[nsh_core::element::description::SetDescription],
+        changed_files: &[PathBuf],
+    ) -> Result<HotBundle, BundleError> {
+        let start = Instant::now();
+        let entry_canon = dunce::canonicalize(entry).map_err(|e| {
+            BundleError::other(format!("entry not found: {}: {e}", entry.display()))
+        })?;
+        let cwd = entry_canon
+            .parent()
+            .ok_or_else(|| BundleError::other("entry has no parent directory"))?
+            .to_path_buf();
+        let app = app_dir(&cwd);
+
+        let spec_key: Vec<String> = ui_sets.iter().map(|s| s.specifier.clone()).collect();
+        let modules = if self.native_key == spec_key
+            && let Some(cached) = &self.native_modules
+        {
+            cached.clone()
+        } else {
+            let built = Arc::new(compile::NativeModules::new(ui_sets));
+            self.native_key = spec_key;
+            self.native_modules = Some(built.clone());
+            self.invalidate();
+            built
+        };
+
+        let stamp = compute_config_stamp(&entry_canon, &app, ui_sets);
+        let config_changed = self.config_stamp.as_ref() != Some(&stamp);
+        if config_changed {
+            self.transform_cache
+                .lock()
+                .expect("transform cache lock")
+                .clear();
+            self.previous = None;
+            self.path_to_chunk.clear();
+            self.app_setup = None;
+            self.config_stamp = Some(stamp);
+        }
+
+        // Attempt single-module fast path when config is unchanged and exactly
+        // one known non-entry source module changed.
+        if !config_changed
+            && let Some(fast) = self.try_single_module_fast_path(
+                &entry_canon,
+                &cwd,
+                &modules,
+                changed_files,
+                start,
+            )?
+        {
+            return Ok(fast);
+        }
+
+        // Full Rolldown link (still using our warm `transform_cache`, `modules`,
+        // and cached `app_setup` when `config_changed` is false).
+        self.transform_cache
+            .lock()
+            .expect("transform cache lock")
+            .reset_build_counters();
+
+        if self.app_setup.is_none() {
+            let tailwind = tailwind_setup(&app, true, &AppInfo::default())?;
+            let capabilities = capabilities(&app)?;
+            let links = app_links(&app)?;
+            let resolve = ResolveSetup::read(&app)?.with_nshm(&app)?;
+            self.app_setup = Some(CachedAppSetup {
+                tailwind,
+                capabilities,
+                links,
+                resolve,
+            });
+        }
+
+        let setup = self.app_setup.as_ref().expect("app setup initialized");
+        let (hot, path_to_chunk) = self.runtime.block_on(bundle_hot_internal(
+            &entry_canon,
+            ui_sets,
+            Some(modules),
+            Some(setup),
+            Some(self.transform_cache.clone()),
+            Some(start),
+        ))?;
+
+        let (cache_hits, retransformed) = {
+            let cache = self.transform_cache.lock().expect("transform cache lock");
+            (cache.hits, cache.misses)
+        };
+        self.last_stats = HotBuildStats {
+            cache_hits,
+            retransformed,
+            single_module_fast_path: false,
+            full_rebuild: true,
+        };
+        self.path_to_chunk = path_to_chunk;
+        self.previous = Some(hot.clone());
+        Ok(hot)
+    }
+
+    /// Re-transforms and re-links only the single changed module when safe:
+    /// same config/theme, non-entry module already in the graph, no dynamic
+    /// imports, identical import/export signature, all static imports resolve
+    /// to known chunks/natives, and Rolldown emits a single clean CJS chunk
+    /// with no embedded runtime helpers.
+    fn try_single_module_fast_path(
+        &mut self,
+        entry: &std::path::Path,
+        cwd_root: &std::path::Path,
+        modules: &Arc<compile::NativeModules>,
+        changed_files: &[PathBuf],
+        start: Instant,
+    ) -> Result<Option<HotBundle>, BundleError> {
+        let Some(prev_hot) = self.previous.as_ref() else {
+            return Ok(None);
+        };
+        let Some(setup) = self.app_setup.as_ref() else {
+            return Ok(None);
+        };
+        if changed_files.is_empty() {
+            return Ok(None);
+        }
+        // Collapse duplicate paths pointing to the same canonical file.
+        let mut unique: Vec<PathBuf> = Vec::new();
+        for p in changed_files {
+            let Ok(canon) = dunce::canonicalize(p) else {
+                return Ok(None);
+            };
+            if !unique.contains(&canon) {
+                unique.push(canon);
+            }
+        }
+        if unique.len() != 1 {
+            return Ok(None);
+        }
+        let changed_path = &unique[0];
+        if changed_path == entry {
+            return Ok(None);
+        }
+        let Some(chunk_id) = self.path_to_chunk.get(changed_path).cloned() else {
+            return Ok(None);
+        };
+        let Some(prev_cached) = self
+            .transform_cache
+            .lock()
+            .expect("transform cache lock")
+            .entries
+            .get(changed_path)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        if prev_cached.signature.has_dynamic_import {
+            return Ok(None);
+        }
+        let Ok(source) = std::fs::read_to_string(changed_path) else {
+            return Ok(None);
+        };
+        let total_cached = self
+            .transform_cache
+            .lock()
+            .expect("transform cache lock")
+            .entries
+            .len();
+        let source_hash = plugin::hash_source(&source);
+        if source_hash == prev_cached.source_hash && source.len() == prev_cached.source_len {
+            let mut hot = prev_hot.clone();
+            hot.elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            self.last_stats = HotBuildStats {
+                cache_hits: total_cached,
+                retransformed: 0,
+                single_module_fast_path: true,
+                full_rebuild: false,
+            };
+            return Ok(Some(hot));
+        }
+
+        let source_type = match prev_cached.module_type {
+            rolldown::ModuleType::Tsx => oxc::span::SourceType::tsx(),
+            rolldown::ModuleType::Jsx => oxc::span::SourceType::jsx(),
+            rolldown::ModuleType::Ts => oxc::span::SourceType::ts(),
+            _ => oxc::span::SourceType::mjs(),
+        };
+        if matches!(
+            prev_cached.module_type,
+            rolldown::ModuleType::Tsx | rolldown::ModuleType::Jsx
+        ) {
+            for u in crate::classes::check(&source, source_type, &setup.tailwind.theme) {
+                log::warn!(
+                    target: "nsh::build",
+                    "{}:{}:{}: unknown class `{}`",
+                    prev_cached.rel,
+                    u.line,
+                    u.column,
+                    u.class
+                );
+            }
+        }
+        let compiled = compile::compile_native(
+            changed_path,
+            source_type,
+            &source,
+            prev_cached.prologue.as_deref(),
+            prev_cached.hot_key.as_deref(),
+            Some(&prev_cached.rel),
+            modules,
+        )
+        .map_err(|detail| BundleError::other(format!("{}\n{detail}", prev_cached.rel)))?;
+        for d in &compiled.destructured {
+            log::warn!(
+                target: "nsh::build",
+                "{}:{}:{}: {}",
+                prev_cached.rel,
+                d.line,
+                d.column,
+                d.message()
+            );
+        }
+
+        // Update transform cache immediately so even a fallback full link reuses
+        // this freshly transformed module without parsing it twice!
+        let sig_unchanged =
+            !compiled.signature.has_dynamic_import && compiled.signature == prev_cached.signature;
+        {
+            let mut cache = self.transform_cache.lock().expect("transform cache lock");
+            cache.entries.insert(
+                changed_path.clone(),
+                plugin::CachedModule {
+                    source_hash,
+                    source_len: source.len(),
+                    module_type: prev_cached.module_type.clone(),
+                    hot_key: prev_cached.hot_key.clone(),
+                    rel: prev_cached.rel.clone(),
+                    prologue: prev_cached.prologue.clone(),
+                    code: compiled.code.clone(),
+                    map: compiled.map.clone(),
+                    signature: compiled.signature.clone(),
+                },
+            );
+        }
+        if !sig_unchanged {
+            return Ok(None);
+        }
+
+        // Map every static import specifier to the exact `require(...)` target
+        // already used in `prev_hot`. Any unknown/alias/asset import falls back.
+        let mut external_map: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let importer_dir = changed_path.parent().unwrap_or(cwd_root);
+        for spec in &compiled.signature.imports {
+            if modules.contains(spec) {
+                external_map.insert(spec.clone(), spec.clone());
+            } else if spec.starts_with("./") || spec.starts_with("../") {
+                let Some(target_chunk) =
+                    resolve_known_relative(importer_dir, spec, &self.path_to_chunk)
+                else {
+                    return Ok(None);
+                };
+                let rel_require = relative_chunk_require(&chunk_id, &target_chunk);
+                external_map.insert(spec.clone(), rel_require);
+            } else {
+                return Ok(None);
+            }
+        }
+
+        // Link ONLY this single module to CJS with all its known imports externalized.
+        let single_plugin = SingleModulePlugin {
+            entry_id: changed_path.to_string_lossy().into_owned(),
+            code: compiled.code,
+            map: compiled.map,
+            externals: external_map,
+        };
+        let mut bundler_options = BundlerOptions {
+            input: Some(vec![InputItem {
+                import: changed_path.to_string_lossy().into_owned(),
+                ..Default::default()
+            }]),
+            cwd: Some(cwd_root.to_path_buf()),
+            dir: Some(".".into()),
+            format: Some(OutputFormat::Cjs),
+            // Force named CJS exports (`exports.default = ...`, `exports.Foo = ...`):
+            // with `OutputExports::Auto` (Rolldown's default), a sole entry chunk that
+            // has only `export default` (such as every `*.meta.tsx` file or default-only
+            // component module) switches to `module.exports = ...`, breaking `__nsh_hot`'s
+            // `exports` forwarding and wiping `module.default` across the running app.
+            // Also disable synthetic `__esModule` / `Symbol.toStringTag` headers so
+            // single-module entry chunks match `bundle_hot_internal`'s non-entry chunks.
+            exports: Some(OutputExports::Named),
+            es_module: Some(EsModuleFlag::Never),
+            preserve_modules: Some(true),
+            treeshake: rolldown_common::TreeshakeOptions::Boolean(false),
+            sourcemap: Some(SourceMapType::Hidden),
+            ..Default::default()
+        };
+        setup.resolve.apply(&mut bundler_options, false);
+        bundler_options
+            .optimization
+            .get_or_insert_with(Default::default)
+            .inline_const = Some(InlineConstOption::Bool(false));
+        let Ok(mut bundler) =
+            Bundler::with_plugins(bundler_options, vec![Pluginable::new_shared(single_plugin)])
+        else {
+            return Ok(None);
+        };
+        let Ok(output) = self.runtime.block_on(bundler.generate()) else {
+            return Ok(None);
+        };
+        if BundleError::unresolved(output.warnings).is_err() {
+            return Ok(None);
+        }
+        let chunks: Vec<_> = output
+            .assets
+            .into_iter()
+            .filter_map(|a| match a {
+                Output::Chunk(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        // If Rolldown needed an embedded interop helper (e.g. `__toESM` for a
+        // default import of an externalized module), fall back to the full
+        // cached build so ESM/CJS interop matches the whole graph identically.
+        if chunks.len() != 1 {
+            return Ok(None);
+        }
+        let chunk = &chunks[0];
+        let embedded = chunk
+            .module_ids
+            .iter()
+            .any(|m| m.as_str().starts_with('\0'));
+        if embedded || chunk.code.contains("__toESM") || chunk.code.contains("module.exports") {
+            return Ok(None);
+        }
+
+        let mut next_hot = prev_hot.clone();
+        let Some(slot) = next_hot.modules.iter_mut().find(|m| m.id == chunk_id) else {
+            return Ok(None);
+        };
+        slot.code = chunk.code.clone();
+        slot.map = chunk.map.clone();
+        next_hot.elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        self.previous = Some(next_hot.clone());
+        self.last_stats = HotBuildStats {
+            cache_hits: total_cached.saturating_sub(1),
+            retransformed: 1,
+            single_module_fast_path: true,
+            full_rebuild: false,
+        };
+        Ok(Some(next_hot))
+    }
+}
+
+/// Resolves a relative import specifier (`./Card`, `../utils/fmt`) against
+/// `importer_dir` and looks up its chunk id in `path_to_chunk`.
+fn resolve_known_relative(
+    importer_dir: &std::path::Path,
+    spec: &str,
+    path_to_chunk: &std::collections::HashMap<PathBuf, String>,
+) -> Option<String> {
+    let base = importer_dir.join(spec);
+    let suffixes = [
+        "",
+        ".tsx",
+        ".ts",
+        ".jsx",
+        ".js",
+        "/index.tsx",
+        "/index.ts",
+        "/index.jsx",
+        "/index.js",
+    ];
+    for suffix in suffixes {
+        let candidate = if suffix.is_empty() {
+            base.clone()
+        } else {
+            PathBuf::from(format!("{}{suffix}", base.to_string_lossy()))
+        };
+        if let Ok(canon) = dunce::canonicalize(&candidate)
+            && let Some(chunk_id) = path_to_chunk.get(&canon)
+        {
+            return Some(chunk_id.clone());
+        }
+    }
+    None
+}
+
+/// Computes the relative POSIX `require(...)` path from chunk `from_chunk`
+/// (e.g. `"src/screens/Home.js"`) to `to_chunk` (e.g. `"src/Card.js"` -> `"../Card.js"`).
+fn relative_chunk_require(from_chunk: &str, to_chunk: &str) -> String {
+    let mut from_parts: Vec<&str> = from_chunk.split('/').collect();
+    from_parts.pop(); // drop filename
+    let to_parts: Vec<&str> = to_chunk.split('/').collect();
+    let common = from_parts
+        .iter()
+        .zip(&to_parts)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut rel = vec![".."; from_parts.len() - common];
+    rel.extend_from_slice(&to_parts[common..]);
+    let joined = rel.join("/");
+    if joined.starts_with('.') {
+        joined
+    } else {
+        format!("./{joined}")
+    }
+}
+
+#[derive(Debug)]
+struct SingleModulePlugin {
+    entry_id: String,
+    code: String,
+    map: oxc_sourcemap::SourceMap<'static>,
+    externals: std::collections::HashMap<String, String>,
+}
+
+impl rolldown::plugin::Plugin for SingleModulePlugin {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "nsh-single-hmr".into()
+    }
+
+    fn register_hook_usage(&self) -> rolldown::plugin::HookUsage {
+        rolldown::plugin::HookUsage::ResolveId | rolldown::plugin::HookUsage::Load
+    }
+
+    async fn resolve_id(
+        &self,
+        _cx: &rolldown::plugin::PluginContext,
+        args: &rolldown::plugin::HookResolveIdArgs<'_>,
+    ) -> rolldown::plugin::HookResolveIdReturn {
+        if args.importer.is_none() {
+            return Ok(Some(rolldown::plugin::HookResolveIdOutput::from_id(
+                self.entry_id.clone(),
+            )));
+        }
+        if let Some(target) = self.externals.get(args.specifier) {
+            return Ok(Some(rolldown::plugin::HookResolveIdOutput {
+                external: Some(true.into()),
+                ..rolldown::plugin::HookResolveIdOutput::from_id(target.clone())
+            }));
+        }
+        Ok(None)
+    }
+
+    async fn load(
+        &self,
+        _cx: rolldown::plugin::SharedLoadPluginContext,
+        args: &rolldown::plugin::HookLoadArgs<'_>,
+    ) -> rolldown::plugin::HookLoadReturn {
+        if args.id == self.entry_id {
+            return Ok(Some(rolldown::plugin::HookLoadOutput {
+                code: self.code.clone().into(),
+                map: Some(self.map.clone()),
+                module_type: Some(rolldown::ModuleType::Js),
+                ..Default::default()
+            }));
+        }
+        Ok(None)
+    }
+}
+
+async fn bundle_hot_internal(
+    entry: &std::path::Path,
+    ui_sets: &[nsh_core::element::description::SetDescription],
+    cached_modules: Option<Arc<compile::NativeModules>>,
+    cached_setup: Option<&CachedAppSetup>,
+    transform_cache: Option<Arc<Mutex<plugin::TransformCache>>>,
+    started_at: Option<Instant>,
+) -> Result<(HotBundle, std::collections::HashMap<PathBuf, String>), BundleError> {
+    let start = started_at.unwrap_or_else(Instant::now);
     let entry = dunce::canonicalize(entry)
         .map_err(|e| BundleError::other(format!("entry not found: {}: {e}", entry.display())))?;
     let cwd = entry
@@ -1209,11 +1835,21 @@ pub async fn bundle_hot_async(
     let plugin_error = Arc::new(Mutex::new(None));
     let assets = Arc::new(Mutex::new(Vec::new()));
     let app = app_dir(&cwd);
-    let tailwind = tailwind_setup(&app, true, &AppInfo::default())?;
-    let capabilities = capabilities(&app)?;
-    let links = app_links(&app)?;
-    let resolve = ResolveSetup::read(&app)?.with_nshm(&app)?;
-    let modules = Arc::new(compile::NativeModules::new(ui_sets));
+    let owned_setup = if cached_setup.is_none() {
+        Some(CachedAppSetup {
+            tailwind: tailwind_setup(&app, true, &AppInfo::default())?,
+            capabilities: capabilities(&app)?,
+            links: app_links(&app)?,
+            resolve: ResolveSetup::read(&app)?.with_nshm(&app)?,
+        })
+    } else {
+        None
+    };
+    let setup = cached_setup.or(owned_setup.as_ref()).expect("setup");
+    let tailwind = setup.tailwind.clone();
+    let capabilities = setup.capabilities.clone();
+    let links = setup.links.clone();
+    let modules = cached_modules.unwrap_or_else(|| Arc::new(compile::NativeModules::new(ui_sets)));
     let entry_import = bundler_path(&entry);
     let bundler_cwd = bundler_path(&cwd);
     let mut bundler_options = BundlerOptions {
@@ -1225,8 +1861,12 @@ pub async fn bundle_hot_async(
         dir: Some(".".into()),
         // One CommonJS chunk per module: modules can be replaced one by
         // one, and imports are read at use (`dep.name`), so a module run
-        // again in place is seen by its importers.
+        // again in place is seen by its importers. Always use named CJS
+        // exports (`exports.default`, `exports.Foo`) so `__nsh_hot`'s
+        // `exports` forwarding never loses a default-only export.
         format: Some(OutputFormat::Cjs),
+        exports: Some(OutputExports::Named),
+        es_module: Some(EsModuleFlag::Never),
         preserve_modules: Some(true),
         // Every statement stays. Rolldown still leaves out the exports
         // no module imports: an edit that starts using one changes the
@@ -1235,7 +1875,15 @@ pub async fn bundle_hot_async(
         sourcemap: Some(SourceMapType::Hidden),
         ..Default::default()
     };
-    resolve.apply(&mut bundler_options, false);
+    setup.resolve.apply(&mut bundler_options, false);
+    // Keep exported primitive constants (`export const FOO = "v1"`) as live
+    // `dep.FOO` property reads instead of inlining them into importer chunks:
+    // otherwise editing a constant on `try_single_module_fast_path` leaves
+    // importers stuck on the stale inlined literal.
+    bundler_options
+        .optimization
+        .get_or_insert_with(Default::default)
+        .inline_const = Some(InlineConstOption::Bool(false));
     let mut bundler = Bundler::with_plugins(
         bundler_options,
         vec![Pluginable::new_shared(plugin::NshPlugin {
@@ -1250,9 +1898,10 @@ pub async fn bundle_hot_async(
             entry_import,
             natives: natives.clone(),
             preloads: Some(preloads.clone()),
-            left_out: Arc::new(resolve.left_out(&modules)),
+            left_out: Arc::new(setup.resolve.left_out(&modules)),
             modules,
             split: false,
+            transform_cache,
         })],
     )
     .map_err(|e| BundleError::new(e.into_vec()))?;
@@ -1265,6 +1914,7 @@ pub async fn bundle_hot_async(
     BundleError::unresolved(output.warnings)?;
     let mut modules = Vec::new();
     let mut imports = std::collections::HashMap::new();
+    let mut path_to_chunk = std::collections::HashMap::new();
     let mut entry_id = None;
     for asset in output.assets {
         let Output::Chunk(chunk) = asset else {
@@ -1275,6 +1925,12 @@ pub async fn bundle_hot_async(
             .module_ids
             .iter()
             .any(|m| m.as_str().starts_with('\0'));
+        if !embedded && chunk.module_ids.len() == 1 {
+            let p = PathBuf::from(chunk.module_ids[0].as_str());
+            if let Ok(canon) = dunce::canonicalize(&p) {
+                path_to_chunk.insert(canon, id.clone());
+            }
+        }
         if chunk.is_entry {
             entry_id = Some(id.clone());
         }
@@ -1345,7 +2001,7 @@ pub async fn bundle_hot_async(
     ) {
         log::warn!(target: "nsh::build", "{warning}");
     }
-    Ok(HotBundle {
+    let hot = HotBundle {
         modules,
         natives: natives.into_iter().collect(),
         preloads: std::mem::take(&mut *preloads.lock().expect("preloads lock"))
@@ -1358,7 +2014,8 @@ pub async fn bundle_hot_async(
         capabilities,
         links,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-    })
+    };
+    Ok((hot, path_to_chunk))
 }
 
 #[cfg(all(test, windows))]
@@ -2819,5 +3476,701 @@ mod tests {
         .unwrap();
         bundle_hot(&dir.join("App.tsx"), &ui_sets).unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Incremental per-module HMR transform cache and single-module fast path.
+#[cfg(test)]
+mod hot_cache_tests {
+    use super::{HotCache, HotPatch};
+
+    #[test]
+    fn incremental_hot_cache_retransforms_only_changed_module_and_falls_back_on_graph_and_config_changes()
+     {
+        let dir = std::env::temp_dir().join(format!("nsh-hot-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "CacheTest" }"#).unwrap();
+        let badge = dir.join("src/Badge.tsx");
+        let card = dir.join("src/Card.tsx");
+        let entry = dir.join("App.tsx");
+        std::fs::write(
+            &badge,
+            "import { Text } from \"nsh\";\n\
+             export function Badge(props: { label: string }) {\n\
+               return <Text>{props.label}</Text>;\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &card,
+            "import { View, Text } from \"nsh\";\n\
+             import { Badge } from \"./Badge\";\n\
+             export function Card(props: { title: string }) {\n\
+               return <View class=\"p-2\"><Text>{props.title}</Text><Badge label=\"v1\" /></View>;\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &entry,
+            "import { mount, View } from \"nsh\";\n\
+             import { Card } from \"./src/Card\";\n\
+             export function App() {\n\
+               return <View><Card title=\"Hello\" /></View>;\n\
+             }\n\
+             mount(App);\n",
+        )
+        .unwrap();
+
+        let mut cache = HotCache::new().unwrap();
+
+        // 1. Initial build transforms all 3 modules.
+        let first = cache.bundle(&entry, &[], &[]).unwrap();
+        let stats1 = cache.last_stats();
+        assert!(stats1.full_rebuild, "{stats1:?}");
+        assert!(!stats1.single_module_fast_path, "{stats1:?}");
+        assert_eq!(stats1.retransformed, 3, "{stats1:?}");
+        assert_eq!(stats1.cache_hits, 0, "{stats1:?}");
+
+        // 2. Single-file edit in `Card.tsx` (same imports/exports) takes the
+        //    single-module fast path and re-transforms ONLY `Card.tsx`.
+        std::fs::write(
+            &card,
+            "import { View, Text } from \"nsh\";\n\
+             import { Badge } from \"./Badge\";\n\
+             export function Card(props: { title: string }) {\n\
+               return <View class=\"p-4\"><Text>{props.title}!</Text><Badge label=\"v2\" /></View>;\n\
+             }\n",
+        )
+        .unwrap();
+        let second = cache
+            .bundle(&entry, &[], std::slice::from_ref(&card))
+            .unwrap();
+        let stats2 = cache.last_stats();
+        assert!(stats2.single_module_fast_path, "{stats2:?}");
+        assert!(!stats2.full_rebuild, "{stats2:?}");
+        assert_eq!(stats2.retransformed, 1, "{stats2:?}");
+        assert_eq!(stats2.cache_hits, 2, "{stats2:?}");
+
+        // Patch replaces ONLY `src/Card.js` and runs cleanly in QuickJS!
+        let HotPatch::Update {
+            code: patch_code, ..
+        } = second.patch(&first)
+        else {
+            panic!("expected incremental HotPatch::Update");
+        };
+        assert!(patch_code.contains("src/Card.js"), "{patch_code}");
+        assert!(!patch_code.contains("src/Badge.js"), "{patch_code}");
+        assert!(!patch_code.contains("App.js"), "{patch_code}");
+        assert!(patch_code.contains("p-4"), "{patch_code}");
+
+        // Execute initial bundle + fast-path patch in QuickJS to prove runtime validity.
+        let host = nsh_js::Host::new().unwrap();
+        let (initial_script, _) = first.script();
+        host.eval_source(&initial_script).unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        host.eval_source(&patch_code).unwrap();
+        ops.clear();
+        host.take_ops(&mut ops);
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                nsh_core::Op::CreateText { text, .. } | nsh_core::Op::SetText { text, .. } if text == "v2"
+            )),
+            "fast-path hot patch must update live tree: {ops:?}"
+        );
+
+        // 3. Changing `Card.tsx`'s exports triggers full graph relink fallback,
+        //    while still serving untouched modules from the transform cache.
+        std::fs::write(
+            &card,
+            "import { View, Text } from \"nsh\";\n\
+             import { Badge } from \"./Badge\";\n\
+             export const CARD_VERSION = 3;\n\
+             export function Card(props: { title: string }) {\n\
+               return <View class=\"p-6\"><Text>{props.title}</Text><Badge label=\"v3\" /></View>;\n\
+             }\n",
+        )
+        .unwrap();
+        let third = cache
+            .bundle(&entry, &[], std::slice::from_ref(&card))
+            .unwrap();
+        let stats3 = cache.last_stats();
+        assert!(stats3.full_rebuild, "{stats3:?}");
+        assert!(!stats3.single_module_fast_path, "{stats3:?}");
+        // `Card.tsx` was pre-transformed during fast-path check and cached, so
+        // the fallback Rolldown link got cache hits for all 3 modules!
+        assert_eq!(stats3.cache_hits, 3, "{stats3:?}");
+        assert_eq!(stats3.retransformed, 0, "{stats3:?}");
+        assert!(matches!(third.patch(&second), HotPatch::Update { .. }));
+
+        // 4. Editing `nsh.json` invalidates the entire transform cache.
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "CacheTestV2" }"#).unwrap();
+        let _fourth = cache.bundle(&entry, &[], &[dir.join("nsh.json")]).unwrap();
+        let stats4 = cache.last_stats();
+        assert!(stats4.full_rebuild, "{stats4:?}");
+        assert_eq!(stats4.cache_hits, 0, "{stats4:?}");
+        assert_eq!(stats4.retransformed, 3, "{stats4:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_hot_cache_multi_module_benchmark() {
+        let dir = std::env::temp_dir().join(format!("nsh_hot_cache_bench_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "BenchApp" }"#).unwrap();
+
+        let count = 24;
+        let mut imports = String::from("import { mount, View } from \"nsh\";\n");
+        let mut children = String::new();
+        for i in 0..count {
+            let file = src.join(format!("Panel{i}.tsx"));
+            std::fs::write(
+                &file,
+                format!(
+                    "import {{ View, Text }} from \"nsh\";\n\
+                     export function Panel{i}(props: {{ label: string }}) {{\n\
+                       return <View class=\"p-3 gap-2 bg-zinc-900 rounded-md\">\n\
+                         <Text class=\"text-sm font-semibold text-white\">{{props.label}}</Text>\n\
+                         <Text class=\"text-xs text-zinc-400\">Panel {i} body</Text>\n\
+                       </View>;\n\
+                     }}\n"
+                ),
+            )
+            .unwrap();
+            imports.push_str(&format!("import {{ Panel{i} }} from \"./src/Panel{i}\";\n"));
+            children.push_str(&format!("  <Panel{i} label=\"p{i}\" />\n"));
+        }
+        let entry = dir.join("App.tsx");
+        std::fs::write(
+            &entry,
+            format!("{imports}function App() {{\n  return <View class=\"p-4 gap-2\">\n{children}</View>;\n}}\nmount(App);\n"),
+        )
+        .unwrap();
+
+        let mut cache = HotCache::new().unwrap();
+        let initial = cache.bundle(&entry, &[], &[]).unwrap();
+
+        let target = src.join("Panel0.tsx");
+        std::fs::write(
+            &target,
+            "import { View, Text } from \"nsh\";\n\
+             export function Panel0(props: { label: string }) {\n\
+               return <View class=\"p-4 gap-2 bg-zinc-800 rounded-lg\">\n\
+                 <Text class=\"text-sm font-semibold text-white\">{props.label} edited</Text>\n\
+                 <Text class=\"text-xs text-zinc-400\">Panel 0 body v2</Text>\n\
+               </View>;\n\
+             }\n",
+        )
+        .unwrap();
+
+        // Compare full uncached `bundle_hot` vs incremental `HotCache` fast path.
+        let uncached = super::bundle_hot(&entry, &[]).unwrap();
+        let incremental = cache
+            .bundle(&entry, &[], std::slice::from_ref(&target))
+            .unwrap();
+        let stats = cache.last_stats();
+        assert!(stats.single_module_fast_path, "{stats:?}");
+        assert_eq!(stats.retransformed, 1, "{stats:?}");
+        assert_eq!(stats.cache_hits, count, "{stats:?}");
+        assert!(matches!(
+            incremental.patch(&initial),
+            HotPatch::Update { .. }
+        ));
+        eprintln!(
+            "[hot_cache bench ({} modules)] initial={:.1}ms uncached={:.1}ms incremental_fast_path={:.1}ms (speedup={:.2}x)",
+            count + 1,
+            initial.elapsed_ms,
+            uncached.elapsed_ms,
+            incremental.elapsed_ms,
+            uncached.elapsed_ms / incremental.elapsed_ms.max(0.01),
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_hot_cache_preserves_default_export_for_dynamic_and_default_components() {
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-hot-cache-default-export-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/components")).unwrap();
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "MetaDefaultTest" }"#).unwrap();
+
+        let comp = dir.join("src/components/Header.tsx");
+        let meta = dir.join("src/components/Header.meta.tsx");
+        let default_comp = dir.join("src/components/Banner.tsx");
+        let mixed = dir.join("src/components/Mixed.ts");
+        let entry = dir.join("App.tsx");
+
+        std::fs::write(
+            &comp,
+            "import { Text } from \"nsh\";\n\
+             export function Header(p: { title: string }) {\n\
+               return <Text>{p.title}</Text>;\n\
+             }\n",
+        )
+        .unwrap();
+        let meta_source = |editable: &str| {
+            format!(
+                "import {{ Header }} from \"./Header\";\n\
+                 export default [\n\
+                   {{ id: \"header\", editable: \"{editable}\", component: Header }},\n\
+                   {{ id: \"trip-planner\", editable: \"full\", component: Header }},\n\
+                 ] as const;\n"
+            )
+        };
+        std::fs::write(&meta, meta_source("full")).unwrap();
+        std::fs::write(
+            &default_comp,
+            "import { Text } from \"nsh\";\n\
+             export default function Banner() {\n\
+               return <Text>banner-v1</Text>;\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &mixed,
+            "export const TAG = \"tag-v1\";\nexport default { kind: \"mixed-v1\" };\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &entry,
+            "import { mount, View } from \"nsh\";\n\
+             import Banner from \"./src/components/Banner\";\n\
+             import mixedDefault, { TAG } from \"./src/components/Mixed\";\n\
+             (globalThis as any).__checkMeta = () => import(\"./src/components/Header.meta\");\n\
+             (globalThis as any).__checkMixed = () => mixedDefault.kind + ':' + TAG;\n\
+             export function App() { return <View><Banner /></View>; }\n\
+             mount(App);\n",
+        )
+        .unwrap();
+
+        let mut cache = HotCache::new().unwrap();
+        let first = cache.bundle(&entry, &[], &[]).unwrap();
+
+        let host = nsh_js::Host::new().unwrap();
+        let (initial_script, _) = first.script();
+        host.eval_source(&initial_script).unwrap();
+
+        // Before patch: `default` export is the array with `editable: "full"`.
+        host.eval_source(
+            "globalThis.__before = null; \
+             globalThis.__checkMeta().then(m => { globalThis.__before = m && m.default ? m.default[0].editable : 'MISSING'; });",
+        )
+        .unwrap();
+        host.run_jobs();
+        host.eval_source(
+            "if (globalThis.__before !== 'full') throw new Error('before=' + globalThis.__before);",
+        )
+        .unwrap();
+
+        // Consecutive default-only edits ("full" -> "styles" -> "none" -> "full") all stay on fast path
+        // and preserve `module.default` with both entries intact.
+        let mut prev = first.clone();
+        for mode in ["styles", "none", "full"] {
+            std::fs::write(&meta, meta_source(mode)).unwrap();
+            let next = cache
+                .bundle(&entry, &[], std::slice::from_ref(&meta))
+                .unwrap();
+            let stats = cache.last_stats();
+            assert!(
+                stats.single_module_fast_path,
+                "meta edit to {mode} should stay on fast path: {stats:?}"
+            );
+            let next_meta_code = next
+                .modules
+                .iter()
+                .find(|m| m.id.contains("Header.meta"))
+                .unwrap()
+                .code
+                .clone();
+            assert!(
+                !next_meta_code.contains("module.exports"),
+                "fast-path chunk must never emit module.exports:\n{next_meta_code}"
+            );
+            assert!(
+                next_meta_code.contains("exports.default ="),
+                "fast-path chunk must preserve named exports.default:\n{next_meta_code}"
+            );
+            let HotPatch::Update { code: patch, .. } = next.patch(&prev) else {
+                panic!("expected HotPatch::Update for meta edit to {mode}");
+            };
+            host.eval_source(&patch).unwrap();
+            host.eval_source(
+                "globalThis.__after = null; \
+                 globalThis.__checkMeta().then(m => { globalThis.__after = m && m.default ? m.default[0].editable + ':' + m.default.length + ':' + typeof m.default[0].component : 'MISSING:' + JSON.stringify(Object.keys(m || {})); });",
+            )
+            .unwrap();
+            host.run_jobs();
+            let expected = format!("{mode}:2:function");
+            host.eval_source(&format!(
+                "if (globalThis.__after !== '{expected}') throw new Error('after=' + globalThis.__after);"
+            ))
+            .unwrap();
+            prev = next;
+        }
+
+        // Default-export-only component edit stays on fast path and updates live tree.
+        std::fs::write(
+            &default_comp,
+            "import { Text } from \"nsh\";\n\
+             export default function Banner() {\n\
+               return <Text>banner-v2</Text>;\n\
+             }\n",
+        )
+        .unwrap();
+        let after_banner = cache
+            .bundle(&entry, &[], std::slice::from_ref(&default_comp))
+            .unwrap();
+        assert!(cache.last_stats().single_module_fast_path);
+        let HotPatch::Update {
+            code: banner_patch, ..
+        } = after_banner.patch(&prev)
+        else {
+            panic!("expected HotPatch::Update for default-export component edit");
+        };
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        host.eval_source(&banner_patch).unwrap();
+        ops.clear();
+        host.take_ops(&mut ops);
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                nsh_core::Op::CreateText { text, .. } | nsh_core::Op::SetText { text, .. } if text == "banner-v2"
+            )),
+            "fast-path hot patch for default-export component must update live tree: {ops:?}"
+        );
+
+        // Mixed default + named export edit stays on fast path and updates both bindings.
+        std::fs::write(
+            &mixed,
+            "export const TAG = \"tag-v2\";\nexport default { kind: \"mixed-v2\" };\n",
+        )
+        .unwrap();
+        let after_mixed = cache
+            .bundle(&entry, &[], std::slice::from_ref(&mixed))
+            .unwrap();
+        assert!(cache.last_stats().single_module_fast_path);
+        let HotPatch::Update {
+            code: mixed_patch, ..
+        } = after_mixed.patch(&after_banner)
+        else {
+            panic!("expected HotPatch::Update for mixed export edit");
+        };
+        host.eval_source(&mixed_patch).unwrap();
+        host.eval_source(
+            "if (globalThis.__checkMixed() !== 'mixed-v2:tag-v2') throw new Error('mixed=' + globalThis.__checkMixed());",
+        )
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_hot_cache_preserves_reexports_const_updates_and_jsx_meta() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-hot-cache-edge-probes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "EdgeProbe" }"#).unwrap();
+
+        let other = dir.join("src/Other.ts");
+        let reexport_default = dir.join("src/ReexportDefault.ts");
+        let reexport_default_as = dir.join("src/ReexportDefaultAs.ts");
+        let reexport_all = dir.join("src/ReexportAll.ts");
+        let reexport_named = dir.join("src/ReexportNamed.ts");
+        let ns_import = dir.join("src/NsImport.ts");
+        let def_import = dir.join("src/DefImport.ts");
+        let jsx_meta = dir.join("src/JsxMeta.meta.tsx");
+        let entry = dir.join("App.tsx");
+
+        std::fs::write(
+            &other,
+            "export const NAMED = \"named-v1\";\nexport default { kind: \"other-default-v1\" };\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &reexport_default,
+            "export { default } from \"./Other\";\nexport const VER = \"v1\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &reexport_default_as,
+            "export { default as OtherDef } from \"./Other\";\nexport const VER = \"v1\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &reexport_all,
+            "export * from \"./Other\";\nexport const LOCAL = \"v1\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &reexport_named,
+            "export { NAMED } from \"./Other\";\nexport const LOCAL = \"v1\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &ns_import,
+            "import * as O from \"./Other\";\nexport const READ = () => O.NAMED + ':' + (O.default ? O.default.kind : 'NO_DEFAULT') + ':v1';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &def_import,
+            "import Other from \"./Other\";\nexport const READ = () => (Other && Other.kind ? Other.kind : 'BAD:' + JSON.stringify(Other)) + ':v1';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &jsx_meta,
+            "import { Text } from \"nsh\";\n\
+             export default {\n\
+               id: \"jsx-meta\",\n\
+               editable: \"full\",\n\
+               states: { Default: { props: { badge: () => <Text>badge-v1</Text> } } },\n\
+             };\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &entry,
+            "import { mount, View } from \"nsh\";\n\
+             import ReDef, { VER as V1 } from \"./src/ReexportDefault\";\n\
+             import { OtherDef, VER as V2 } from \"./src/ReexportDefaultAs\";\n\
+             import { NAMED as AllNamed, LOCAL as AllLocal } from \"./src/ReexportAll\";\n\
+             import { NAMED as RNamed, LOCAL as RLocal } from \"./src/ReexportNamed\";\n\
+             import { READ as NsRead } from \"./src/NsImport\";\n\
+             import { READ as DefRead } from \"./src/DefImport\";\n\
+             (globalThis as any).__probe = () => ({\n\
+               reDef: ReDef && ReDef.kind ? ReDef.kind : 'BAD:' + JSON.stringify(ReDef),\n\
+               reDefVer: V1,\n\
+               reDefAs: OtherDef && OtherDef.kind ? OtherDef.kind : 'BAD:' + JSON.stringify(OtherDef),\n\
+               reDefAsVer: V2,\n\
+               all: AllNamed + ':' + AllLocal,\n\
+               named: RNamed + ':' + RLocal,\n\
+               ns: NsRead(),\n\
+               def: DefRead(),\n\
+             });\n\
+             (globalThis as any).__meta = () => import(\"./src/JsxMeta.meta\");\n\
+             export function App() { return <View />; }\n\
+             mount(App);\n",
+        )
+        .unwrap();
+
+        let mut cache = HotCache::new().unwrap();
+        let mut prev = cache.bundle(&entry, &[], &[]).unwrap();
+        let host = nsh_js::Host::new().unwrap();
+        let (init, _) = prev.script();
+        host.eval_source(&init).unwrap();
+
+        let check = |host: &nsh_js::Host, label: &str| {
+            host.eval_source("globalThis.__out = JSON.stringify(globalThis.__probe());")
+                .unwrap();
+            host.eval_source(&format!(
+                "const p = JSON.parse(globalThis.__out);\n\
+                 if (p.reDef !== 'other-default-v1') throw new Error('{label} reDef=' + p.reDef);\n\
+                 if (p.reDefAs !== 'other-default-v1') throw new Error('{label} reDefAs=' + p.reDefAs);\n\
+                 if (!p.all.startsWith('named-v1:')) throw new Error('{label} all=' + p.all);\n\
+                 if (!p.named.startsWith('named-v1:')) throw new Error('{label} named=' + p.named);\n\
+                 if (!p.ns.startsWith('named-v1:other-default-v1:')) throw new Error('{label} ns=' + p.ns);\n\
+                 if (!p.def.startsWith('other-default-v1:')) throw new Error('{label} def=' + p.def);"
+            ))
+            .unwrap();
+        };
+        check(&host, "initial");
+
+        let edits: Vec<(&str, &std::path::PathBuf, &str, &str, bool)> = vec![
+            (
+                "ReexportDefault",
+                &reexport_default,
+                "export { default } from \"./Other\";\nexport const VER = \"v2\";\n",
+                "reDefVer:v2",
+                false,
+            ),
+            (
+                "ReexportDefaultAs",
+                &reexport_default_as,
+                "export { default as OtherDef } from \"./Other\";\nexport const VER = \"v2\";\n",
+                "reDefAsVer:v2",
+                false,
+            ),
+            (
+                "ReexportAll",
+                &reexport_all,
+                "export * from \"./Other\";\nexport const LOCAL = \"v2\";\n",
+                "all:named-v1:v2",
+                true,
+            ),
+            (
+                "ReexportNamed",
+                &reexport_named,
+                "export { NAMED } from \"./Other\";\nexport const LOCAL = \"v2\";\n",
+                "named:named-v1:v2",
+                true,
+            ),
+            (
+                "NsImport",
+                &ns_import,
+                "import * as O from \"./Other\";\nexport const READ = () => O.NAMED + ':' + (O.default ? O.default.kind : 'NO_DEFAULT') + ':v2';\n",
+                "ns:named-v1:other-default-v1:v2",
+                false,
+            ),
+            (
+                "DefImport",
+                &def_import,
+                "import Other from \"./Other\";\nexport const READ = () => (Other && Other.kind ? Other.kind : 'BAD:' + JSON.stringify(Other)) + ':v2';\n",
+                "def:other-default-v1:v2",
+                false,
+            ),
+        ];
+
+        for (label, path, next_src, expect_kv, expect_fast_path) in edits {
+            std::fs::write(path, next_src).unwrap();
+            let next = cache
+                .bundle(&entry, &[], std::slice::from_ref(path))
+                .unwrap();
+            let stats = cache.last_stats();
+            assert_eq!(
+                stats.single_module_fast_path, expect_fast_path,
+                "{label}: unexpected fast_path={stats:?}"
+            );
+            let HotPatch::Update { code: patch, .. } = next.patch(&prev) else {
+                panic!("{label}: expected HotPatch::Update");
+            };
+            host.eval_source(&patch).unwrap();
+            check(&host, label);
+            let (k, v) = expect_kv.split_once(':').unwrap();
+            host.eval_source(&format!(
+                "const p = globalThis.__probe();\n\
+                 if (p['{k}'] !== '{v}') throw new Error('{label} expected {k}={v}, got ' + p['{k}'] + ' full=' + JSON.stringify(p));"
+            ))
+            .unwrap();
+            prev = next;
+        }
+
+        // Single-object default export with JSX stays on fast path without `__esModule`.
+        std::fs::write(
+            &jsx_meta,
+            "import { Text } from \"nsh\";\n\
+             export default {\n\
+               id: \"jsx-meta\",\n\
+               editable: \"styles\",\n\
+               states: { Default: { props: { badge: () => <Text>badge-v2</Text> } } },\n\
+             };\n",
+        )
+        .unwrap();
+        let next = cache
+            .bundle(&entry, &[], std::slice::from_ref(&jsx_meta))
+            .unwrap();
+        assert!(cache.last_stats().single_module_fast_path);
+        let chunk = next
+            .modules
+            .iter()
+            .find(|m| m.id.contains("JsxMeta"))
+            .unwrap();
+        assert!(
+            !chunk.code.contains("__esModule"),
+            "fast-path chunk must not inject __esModule:\n{}",
+            chunk.code
+        );
+        let HotPatch::Update { code: patch, .. } = next.patch(&prev) else {
+            panic!("JsxMeta: expected HotPatch::Update");
+        };
+        host.eval_source(&patch).unwrap();
+        host.eval_source(
+            "globalThis.__m = null; globalThis.__meta().then(m => { globalThis.__m = m && m.default ? m.default.editable + ':' + typeof m.default.states.Default.props.badge + ':' + Object.getOwnPropertyNames(m).join(',') : 'MISSING'; });",
+        )
+        .unwrap();
+        host.run_jobs();
+        host.eval_source(
+            "if (globalThis.__m !== 'styles:function:default') throw new Error('JsxMeta=' + globalThis.__m);",
+        )
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_hot_cache_relinks_when_importing_new_binding_from_same_module() {
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-hot-cache-new-named-import-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "NewImportProbe" }"#).unwrap();
+
+        let comps = dir.join("src/Comps.tsx");
+        let meta = dir.join("src/Comps.meta.tsx");
+        let entry = dir.join("App.tsx");
+
+        std::fs::write(
+            &comps,
+            "import { Text } from \"nsh\";\n\
+             export function Header() { return <Text>Header</Text>; }\n\
+             export function Footer() { return <Text>Footer</Text>; }\n\
+             export function unusedHelper() { return \"helper-ok\"; }\n\
+             export const UNUSED_CONST = \"const-ok\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &meta,
+            "import { Header } from \"./Comps\";\n\
+             export default [{ id: \"header\", component: Header }] as const;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &entry,
+            "import { mount, View } from \"nsh\";\n\
+             (globalThis as any).__meta = () => import(\"./src/Comps.meta\");\n\
+             export function App() { return <View />; }\n\
+             mount(App);\n",
+        )
+        .unwrap();
+
+        let mut cache = HotCache::new().unwrap();
+        let first = cache.bundle(&entry, &[], &[]).unwrap();
+        let host = nsh_js::Host::new().unwrap();
+        let (init, _) = first.script();
+        host.eval_source(&init).unwrap();
+
+        // Edit Comps.meta.tsx to ALSO import `Footer`, `unusedHelper`, and `UNUSED_CONST`
+        // from `./Comps` (same module specifier, previously unimported exports).
+        std::fs::write(
+            &meta,
+            "import { Header, Footer, unusedHelper, UNUSED_CONST } from \"./Comps\";\n\
+             export default [\n\
+               { id: \"header\", component: Header, tag: unusedHelper() + ':' + UNUSED_CONST },\n\
+               { id: \"footer\", component: Footer },\n\
+             ] as const;\n",
+        )
+        .unwrap();
+        let next = cache
+            .bundle(&entry, &[], std::slice::from_ref(&meta))
+            .unwrap();
+        assert!(
+            !cache.last_stats().single_module_fast_path,
+            "adding newly imported bindings from an existing specifier must relink the exporter"
+        );
+        let HotPatch::Update { code: patch, .. } = next.patch(&first) else {
+            panic!("expected HotPatch::Update");
+        };
+        host.eval_source(&patch).unwrap();
+        host.eval_source(
+            "globalThis.__res = null; globalThis.__meta().then(m => { globalThis.__res = m && m.default ? m.default.map(x => x.id + ':' + typeof x.component + (x.tag ? ':' + x.tag : '')).join(',') : 'MISSING'; });",
+        )
+        .unwrap();
+        host.run_jobs();
+        host.eval_source(
+            "if (globalThis.__res !== 'header:function:helper-ok:const-ok,footer:function') throw new Error('res=' + globalThis.__res);",
+        )
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

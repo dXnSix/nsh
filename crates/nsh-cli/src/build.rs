@@ -332,6 +332,25 @@ fn compile_with(
 pub(crate) fn compile_hot(entry: &Path) -> Result<(Built, nsh_bundler::HotBundle), BuildError> {
     let start = Instant::now();
     let hot = nsh_bundler::bundle_hot(entry, &crate::ui_sets())?;
+    finish_hot_build(hot, start)
+}
+
+/// Incremental [`compile_hot`] backed by a persistent [`nsh_bundler::HotCache`]
+/// and optional changed-file hints.
+pub(crate) fn compile_hot_cached(
+    cache: &mut nsh_bundler::HotCache,
+    entry: &Path,
+    changed_files: &[PathBuf],
+) -> Result<(Built, nsh_bundler::HotBundle), BuildError> {
+    let start = Instant::now();
+    let hot = cache.bundle(entry, &crate::ui_sets(), changed_files)?;
+    finish_hot_build(hot, start)
+}
+
+fn finish_hot_build(
+    hot: nsh_bundler::HotBundle,
+    start: Instant,
+) -> Result<(Built, nsh_bundler::HotBundle), BuildError> {
     let (code, source_map) = hot.script();
     let bytecode = nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &crate::ui_sets())?;
     let built = Built {

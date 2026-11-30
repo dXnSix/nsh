@@ -543,29 +543,37 @@ fn evaluate(cx: Ctx, id: &str) -> R<Option<V>> {
             let (id, previous) = (id.clone(), previous.clone());
             closure(
                 cx,
-                vec![kept.clone_ref(), exports.clone_ref()],
+                vec![kept.clone_ref(), exports.clone_ref(), module.clone_ref()],
                 move |cx, c, _| {
-                    finish(cx, &id, previous.take(), &c[0], &c[1], true)?;
+                    finish(cx, &id, previous.take(), &c[0], &c[1], &c[2], true)?;
                     Ok(V::undefined())
                 },
             )?
         };
-        let failed = closure(cx, vec![kept, exports], move |cx, c, args| {
+        let failed = closure(cx, vec![kept, exports, module], move |cx, c, args| {
             let error = V::dup(cx, args.get(0));
-            finish(cx, &id, previous.take(), &c[0], &c[1], false)?;
+            finish(cx, &id, previous.take(), &c[0], &c[1], &c[2], false)?;
             Err(js::throw(cx, error))
         })?;
         return js::then(cx, running.raw(), ran.raw(), failed.raw()).map(Some);
     }
     let ok = ran.is_ok();
-    finish(cx, id, previous, &kept, &exports, ok)?;
+    finish(cx, id, previous, &kept, &exports, &module, ok)?;
     ran.map(|_| None)
 }
 
 /// Ends module `id`'s run (`ok` when its factory did not throw): restores
 /// the module running before, undoes what it did not mount again and,
 /// when it ran, forwards its exports.
-fn finish(cx: Ctx, id: &str, previous: Option<String>, kept: &V, exports: &V, ok: bool) -> R<()> {
+fn finish(
+    cx: Ctx,
+    id: &str,
+    previous: Option<String>,
+    kept: &V,
+    exports: &V,
+    module: &V,
+    ok: bool,
+) -> R<()> {
     with(cx, |h| h.current = previous);
     // What this run did not mount again.
     let left = with(cx, |h| h.pending.remove(id).unwrap_or_default());
@@ -573,7 +581,12 @@ fn finish(cx: Ctx, id: &str, previous: Option<String>, kept: &V, exports: &V, ok
     if !ok {
         return Ok(());
     }
-    if !js::same(exports.raw(), kept.raw()) {
+    let exported = get(cx, module.raw(), "exports")?;
+    // SAFETY: an inline tag check.
+    let exported_is_object = unsafe { qjs::JS_IsObject(exported.raw()) };
+    if exported_is_object && !js::same(exported.raw(), kept.raw()) {
+        forward(cx, kept, &exported)?;
+    } else if !exported_is_object && !js::same(exports.raw(), kept.raw()) {
         forward(cx, kept, exports)?;
     }
     let accepts = accepts(cx, id, kept)?;
@@ -854,10 +867,42 @@ native! {
 
 #[cfg(test)]
 mod tests {
+    use crate::Host;
+
     #[test]
     fn relative_ids() {
         assert_eq!(super::resolve("App.js", "./Counter.js"), "Counter.js");
         assert_eq!(super::resolve("a/b.js", "../c.js"), "c.js");
         assert_eq!(super::resolve("a/b.js", "./d/e.js"), "a/d/e.js");
+    }
+
+    #[test]
+    fn module_exports_reassignment_is_forwarded_across_updates() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import "nsh:hot";
+            __nsh_hot.define("dep", (module, exports, require) => {
+                module.exports = { label: "v1", count: 1 };
+            }, false);
+            __nsh_hot.define("main", (module, exports, require) => {
+                const dep = require("./dep");
+                globalThis.__seen = () => `${dep.label}:${dep.count}`;
+            }, false);
+            __nsh_hot.start("main", {});
+            if (globalThis.__seen() !== "v1:1") {
+                throw new Error("initial=" + globalThis.__seen());
+            }
+            __nsh_hot.update({
+                dep: (module, exports, require) => {
+                    module.exports = { label: "v2", count: 2 };
+                },
+            });
+            if (globalThis.__seen() !== "v2:2") {
+                throw new Error("updated=" + globalThis.__seen());
+            }
+            "#,
+        )
+        .unwrap();
     }
 }
