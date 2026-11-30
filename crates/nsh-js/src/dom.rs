@@ -2755,7 +2755,10 @@ unsafe fn copy_property(cx: *mut JsContext, target: JsValue, source: JsValue, at
         if qjs::JS_GetOwnProperty(cx, &mut desc, source, atom) <= 0 {
             return;
         }
-        let flags = if desc.flags & qjs::JS_PROP_GETSET as c_int != 0 {
+        let is_getset = desc.flags
+            & (qjs::JS_PROP_GETSET | qjs::JS_PROP_HAS_GET | qjs::JS_PROP_HAS_SET) as c_int
+            != 0;
+        let flags = if is_getset {
             qjs::JS_PROP_HAS_GET | qjs::JS_PROP_HAS_SET
         } else {
             qjs::JS_PROP_HAS_VALUE | qjs::JS_PROP_HAS_WRITABLE | qjs::JS_PROP_WRITABLE
@@ -5577,5 +5580,45 @@ mod tests {
         let bytecode = crate::compile_bytecode(r#"import { nope } from "nsh";"#, false).unwrap();
         let err = Host::new().unwrap().eval_bytecode(&bytecode).unwrap_err();
         assert!(err.message.contains("nope"), "{err}");
+    }
+
+    #[test]
+    fn split_and_merge_preserve_proxy_accessor_descriptors() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ signal, split }} from "nsh";
+            import {{ merge }} from "nsh:rt";
+            const label = signal("before");
+            const proxy = new Proxy(
+                {{ label: "fallback", extra: "keep" }},
+                {{
+                    getOwnPropertyDescriptor(_target, prop) {{
+                        if (prop === "label") {{
+                            return {{
+                                configurable: true,
+                                enumerable: true,
+                                get: () => label(),
+                            }};
+                        }}
+                        return Object.getOwnPropertyDescriptor(_target, prop);
+                    }},
+                    ownKeys(target) {{
+                        return Reflect.ownKeys(target);
+                    }},
+                }},
+            );
+            const [picked, rest] = split(proxy, ["label"]);
+            const merged = merge({{ base: 1 }}, proxy);
+            report([picked.label, rest.extra, merged.label, merged.base]);
+            label.set("after");
+            report([picked.label, merged.label]);
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [r#"["before","keep","before",1]"#, r#"["after","after"]"#]
+        );
     }
 }
