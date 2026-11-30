@@ -1,6 +1,7 @@
 use std::{
     cell::Cell,
-    collections::HashSet,
+    collections::{HashMap, HashSet, VecDeque},
+    hash::{Hash, Hasher},
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
@@ -23,6 +24,81 @@ use crate::{build, logger, ui};
 /// File events arriving within this window are coalesced into one rebuild,
 /// or into a restart when one of them changes the app's Rust code.
 const DEBOUNCE: Duration = Duration::from_millis(30);
+
+/// How long a direct-notify file fingerprint is remembered to deduplicate the
+/// trailing OS filesystem watcher event for that exact write.
+const DIRECT_DEDUP_TTL: Duration = Duration::from_secs(2);
+
+/// An event waking [`DevSession::watch_until`]: either an OS filesystem event
+/// (debounced by [`DEBOUNCE`]) or a direct tool notification from
+/// `POST /__nsh_notify` (rebuilt immediately with zero debounce).
+#[derive(Debug)]
+enum WatchMsg {
+    Fs(notify::Event),
+    Direct(Vec<PathBuf>),
+}
+
+/// Content fingerprint of a file at the moment a direct notify triggered its rebuild.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirectFileStamp {
+    len: u64,
+    hash: u64,
+}
+
+impl DirectFileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let bytes = std::fs::read(path).ok()?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut h);
+        Some(Self {
+            len: bytes.len() as u64,
+            hash: h.finish(),
+        })
+    }
+}
+
+/// Tracks recently rebuilt direct-notify files by canonical path + content hash
+/// so trailing OS watcher events for the exact same write are skipped while any
+/// subsequent edit to the same file is never dropped.
+#[derive(Default)]
+struct RecentDirect {
+    entries: HashMap<PathBuf, (DirectFileStamp, Instant)>,
+}
+
+impl RecentDirect {
+    fn canonical(path: &Path) -> PathBuf {
+        dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    fn record(&mut self, paths: &[PathBuf], now: Instant) {
+        self.prune(now);
+        for path in paths {
+            let canon = Self::canonical(path);
+            if let Some(stamp) = DirectFileStamp::of(&canon) {
+                self.entries.insert(canon, (stamp, now));
+            }
+        }
+    }
+
+    fn is_duplicate(&mut self, paths: &[PathBuf], now: Instant) -> bool {
+        self.prune(now);
+        if paths.is_empty() {
+            return false;
+        }
+        paths.iter().all(|path| {
+            let canon = Self::canonical(path);
+            let Some(&(recorded, _)) = self.entries.get(&canon) else {
+                return false;
+            };
+            DirectFileStamp::of(&canon) == Some(recorded)
+        })
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.entries
+            .retain(|_, &mut (_, at)| now.saturating_duration_since(at) <= DIRECT_DEDUP_TTL);
+    }
+}
 
 /// A running dev server plus the source watcher feeding it.
 pub(crate) struct DevSession {
@@ -219,11 +295,16 @@ impl DevSession {
     }
 
     fn watch_until(&self, mut stop: impl FnMut() -> anyhow::Result<bool>) -> anyhow::Result<()> {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel::<WatchMsg>();
+        let direct_tx = tx.clone();
+        self.server.set_notify_handler(move |files| {
+            let _ = direct_tx.send(WatchMsg::Direct(files));
+        });
+        let fs_tx = tx.clone();
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                 if let Ok(event) = event {
-                    let _ = tx.send(event);
+                    let _ = fs_tx.send(WatchMsg::Fs(event));
                 }
             })?;
         watcher.watch(&self.src_dir, RecursiveMode::Recursive)?;
@@ -237,6 +318,12 @@ impl DevSession {
         }
         let mut imported_dirs = HashSet::new();
         self.watch_imports(&mut watcher, &mut imported_dirs)?;
+        let mut recent_direct = RecentDirect::default();
+        let mut pending: VecDeque<WatchMsg> = VecDeque::new();
+        let is_rust = |p: &Path| {
+            rust.as_ref()
+                .is_some_and(|app| app.is_rust(p) && !app.in_watch_ignore(p))
+        };
         loop {
             if ui::stop_requested() || stop()? {
                 return Ok(());
@@ -245,46 +332,84 @@ impl DevSession {
             if self.devices.reload.swap(false, Ordering::Relaxed) {
                 return Err(crate::rust_app::Restart.into());
             }
-            let Ok(event) = rx.recv_timeout(Duration::from_millis(200)) else {
-                continue;
+            let msg = match pending.pop_front() {
+                Some(m) => m,
+                None => match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                },
             };
-            // inotify reports reads too (FSEvents does not): the build's
-            // own would start the next one, forever.
-            if matches!(event.kind, notify::EventKind::Access(_)) {
-                continue;
-            }
-            if let Some(app) = &rust
-                && event
-                    .paths
-                    .iter()
-                    .any(|p| app.is_rust(p) && !app.in_watch_ignore(p))
-            {
-                if self.rust_changed(app) == RustChange::Restart {
-                    return Err(crate::rust_app::Restart.into());
+            match msg {
+                WatchMsg::Direct(mut paths) => {
+                    // Coalesce any immediately queued direct pings with 0 ms wait.
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            WatchMsg::Direct(more) => paths.extend(more),
+                            WatchMsg::Fs(ev) => pending.push_back(WatchMsg::Fs(ev)),
+                        }
+                    }
+                    if paths.iter().any(&is_rust)
+                        && let Some(app) = &rust
+                    {
+                        if self.rust_changed(app) == RustChange::Restart {
+                            return Err(crate::rust_app::Restart.into());
+                        }
+                        continue;
+                    }
+                    let eligible: Vec<PathBuf> = paths
+                        .into_iter()
+                        .filter(|p| is_source_path(p, &self.src_dir, &self.watch_ignored))
+                        .collect();
+                    if eligible.is_empty() {
+                        continue;
+                    }
+                    recent_direct.record(&eligible, Instant::now());
+                    self.rebuild();
+                    self.watch_imports(&mut watcher, &mut imported_dirs)?;
                 }
-                continue;
-            }
-            if !is_source(&event, &self.src_dir, &self.watch_ignored) {
-                continue;
-            }
-            // A Rust change saved with this one (a checkout, a formatter)
-            // starts the session again, which builds the TSX too: built
-            // now, it would check its imports against the old UI sets.
-            let deadline = Instant::now() + DEBOUNCE;
-            let is_rust = |p: &Path| {
-                rust.as_ref()
-                    .is_some_and(|app| app.is_rust(p) && !app.in_watch_ignore(p))
-            };
-            if rust_changed_until(&rx, deadline, is_rust)
-                && let Some(app) = &rust
-            {
-                if self.rust_changed(app) == RustChange::Restart {
-                    return Err(crate::rust_app::Restart.into());
+                WatchMsg::Fs(event) => {
+                    // inotify reports reads too (FSEvents does not): the build's
+                    // own would start the next one, forever.
+                    if matches!(event.kind, notify::EventKind::Access(_)) {
+                        continue;
+                    }
+                    if event.paths.iter().any(&is_rust)
+                        && let Some(app) = &rust
+                    {
+                        if self.rust_changed(app) == RustChange::Restart {
+                            return Err(crate::rust_app::Restart.into());
+                        }
+                        continue;
+                    }
+                    let eligible: Vec<PathBuf> = event
+                        .paths
+                        .into_iter()
+                        .filter(|p| is_source_path(p, &self.src_dir, &self.watch_ignored))
+                        .collect();
+                    if eligible.is_empty() {
+                        continue;
+                    }
+                    if recent_direct.is_duplicate(&eligible, Instant::now()) {
+                        continue;
+                    }
+                    // A Rust change saved with this one (a checkout, a formatter)
+                    // starts the session again, which builds the TSX too: built
+                    // now, it would check its imports against the old UI sets.
+                    let deadline = Instant::now() + DEBOUNCE;
+                    if matches!(
+                        drain_debounce(&rx, deadline, is_rust, &mut pending),
+                        DebounceOutcome::RustChanged
+                    ) && let Some(app) = &rust
+                    {
+                        if self.rust_changed(app) == RustChange::Restart {
+                            return Err(crate::rust_app::Restart.into());
+                        }
+                        continue;
+                    }
+                    self.rebuild();
+                    self.watch_imports(&mut watcher, &mut imported_dirs)?;
                 }
-                continue;
             }
-            self.rebuild();
-            self.watch_imports(&mut watcher, &mut imported_dirs)?;
         }
     }
 
@@ -619,10 +744,38 @@ fn start_server(
     })
 }
 
-/// Waits out the debounce of a source change: whether one of the events
-/// arriving until `deadline` changes the app's Rust code (`is_rust`; the
-/// first that does ends the wait). Reads change nothing, as in the watch
-/// loop.
+enum DebounceOutcome {
+    RustChanged,
+    Ready,
+}
+
+/// Drains filesystem events until `deadline`, aborting immediately if a Rust
+/// file changed. If a direct notification arrives during debounce, it is queued
+/// into `pending` and ends the wait early.
+fn drain_debounce(
+    rx: &mpsc::Receiver<WatchMsg>,
+    deadline: Instant,
+    is_rust: impl Fn(&Path) -> bool,
+    pending: &mut VecDeque<WatchMsg>,
+) -> DebounceOutcome {
+    while let Ok(msg) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        match msg {
+            WatchMsg::Fs(event) => {
+                if !matches!(event.kind, notify::EventKind::Access(_))
+                    && event.paths.iter().any(|p| is_rust(p))
+                {
+                    return DebounceOutcome::RustChanged;
+                }
+            }
+            WatchMsg::Direct(files) => {
+                pending.push_back(WatchMsg::Direct(files));
+                break;
+            }
+        }
+    }
+    DebounceOutcome::Ready
+}
+
 /// What a change to the app's Rust code does to a development session.
 #[derive(Debug, PartialEq, Eq)]
 enum RustChange {
@@ -651,6 +804,11 @@ fn rust_change(
     RustChange::Wait
 }
 
+/// Waits out the debounce of a source change: whether one of the events
+/// arriving until `deadline` changes the app's Rust code (`is_rust`; the
+/// first that does ends the wait). Reads change nothing, as in the watch
+/// loop.
+#[cfg(test)]
 fn rust_changed_until(
     rx: &mpsc::Receiver<notify::Event>,
     deadline: Instant,
@@ -666,17 +824,21 @@ fn rust_changed_until(
     false
 }
 
+/// Whether `path` is a source file that triggers a rebuild of the app in `root`.
+fn is_source_path(p: &Path, root: &Path, ignored: &[PathBuf]) -> bool {
+    !p.components()
+        .any(|c| c.as_os_str() == ".nsh" || c.as_os_str() == "node_modules")
+        && !in_nested_checkout(root, p)
+        && !ignored.iter().any(|dir| p.starts_with(dir))
+        && matches!(
+            p.extension().and_then(|e| e.to_str()),
+            Some("ts" | "tsx" | "js" | "jsx" | "json")
+        )
+}
+
+#[cfg(test)]
 fn is_source(event: &notify::Event, root: &Path, ignored: &[PathBuf]) -> bool {
-    event.paths.iter().any(|p| {
-        !p.components()
-            .any(|c| c.as_os_str() == ".nsh" || c.as_os_str() == "node_modules")
-            && !in_nested_checkout(root, p)
-            && !ignored.iter().any(|dir| p.starts_with(dir))
-            && matches!(
-                p.extension().and_then(|e| e.to_str()),
-                Some("ts" | "tsx" | "js" | "jsx" | "json")
-            )
-    })
+    event.paths.iter().any(|p| is_source_path(p, root, ignored))
 }
 
 /// The absolute directories `ignore` names (`nsh.json`'s `"watch.ignore"`):
@@ -1062,5 +1224,127 @@ mod tests {
             device: "macOS".into(),
         });
         assert!(devices.reload.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn direct_notify_endpoint_authenticates_triggers_immediate_rebuild_and_deduplicates_os_events()
+    {
+        use std::{
+            io::{Read, Write},
+            net::TcpStream,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("nsh-direct-notify-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let card = dir.join("src/Card.tsx");
+        let entry = dir.join("App.tsx");
+        std::fs::write(
+            &card,
+            "import { Text } from \"nsh\";\n\
+             export function Card() { return <Text>v1</Text>; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &entry,
+            "import { mount, View } from \"nsh\";\n\
+             import { Card } from \"./src/Card\";\n\
+             export function App() { return <View><Card /></View>; }\n\
+             mount(App);\n",
+        )
+        .unwrap();
+
+        let session = super::DevSession::start(&entry, Listen::new(0, false), false, None).unwrap();
+        let port = session.port();
+        let token = session
+            ._attach
+            .as_ref()
+            .expect("attach file created")
+            .token()
+            .to_owned();
+
+        let post_notify = |extra_headers: &str, body: &str| -> String {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let req = format!(
+                "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n{body}",
+                nsh_dev::protocol::NOTIFY_PATH,
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        let body = serde_json::json!({ "files": [card.to_string_lossy()] }).to_string();
+
+        // 1. Missing or wrong token is rejected with 401; browser Origin with 403.
+        let unauth = post_notify("", &body);
+        assert!(unauth.starts_with("HTTP/1.1 401"), "{unauth}");
+        let wrong = post_notify("X-Nsh-Token: bad-token\r\n", &body);
+        assert!(wrong.starts_with("HTTP/1.1 401"), "{wrong}");
+        let browser = post_notify(
+            &format!("X-Nsh-Token: {token}\r\nOrigin: http://127.0.0.1:{port}\r\n"),
+            &body,
+        );
+        assert!(browser.starts_with("HTTP/1.1 403"), "{browser}");
+
+        // 2. Unit-check `RecentDirect` deduplication: same content deduplicated,
+        //    subsequent modification is NOT deduplicated.
+        let mut dedup = super::RecentDirect::default();
+        let now = Instant::now();
+        dedup.record(std::slice::from_ref(&card), now);
+        assert!(dedup.is_duplicate(std::slice::from_ref(&card), now + Duration::from_millis(15)));
+
+        std::fs::write(
+            &card,
+            "import { Text } from \"nsh\";\n\
+             export function Card() { return <Text>v2</Text>; }\n",
+        )
+        .unwrap();
+        assert!(!dedup.is_duplicate(std::slice::from_ref(&card), now + Duration::from_millis(20)));
+
+        // 3. Valid direct notify triggers an immediate watch-loop rebuild (builds 1 -> 2)
+        //    and trailing OS watcher event does NOT trigger a redundant 3rd rebuild.
+        assert_eq!(session.builds.get(), 1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let card_str = card.to_string_lossy().into_owned();
+        let poster = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let body = serde_json::json!({ "files": [card_str] }).to_string();
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let req = format!(
+                "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Nsh-Token: {token}\r\n\r\n{body}",
+                nsh_dev::protocol::NOTIFY_PATH,
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+            std::thread::sleep(Duration::from_millis(250));
+            stop_bg.store(true, Ordering::Relaxed);
+        });
+        session.watch(|| Ok(stop.load(Ordering::Relaxed))).unwrap();
+        poster.join().unwrap();
+        assert_eq!(
+            session.builds.get(),
+            2,
+            "direct notify should trigger exactly 1 rebuild and deduplicate trailing OS watch event"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
