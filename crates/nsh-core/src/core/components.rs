@@ -299,6 +299,10 @@ pub(super) struct Instance {
     pub(super) root_test_id_applied: Option<Arc<str>>,
     /// Its view's root binds props (not only styles).
     root_binds_attrs: bool,
+    /// The app's authored Rust prop values (`Prop::RustProp`), kept in dev
+    /// builds so `DevOverride.props` can cleanly restore base values on clear.
+    #[cfg(feature = "inspect")]
+    pub(super) authored_props: FxHashMap<&'static str, Option<AnyValue>>,
 }
 
 /// The test id among `attrs`' props.
@@ -430,6 +434,8 @@ impl Instance {
             root_insets_applied: (None, None),
             root_test_id_applied: None,
             root_binds_attrs: false,
+            #[cfg(feature = "inspect")]
+            authored_props: FxHashMap::default(),
         }
     }
 }
@@ -3005,6 +3011,33 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// `$name` on a host from the app (`Prop::RustProp`): records the authored
+    /// value in dev builds so live overrides can restore it cleanly, and skips
+    /// clobbering a prop that is currently overridden by a dev layer.
+    pub(super) fn set_authored_component_prop(
+        &mut self,
+        host: NodeId,
+        name: &'static str,
+        value: Option<AnyValue>,
+    ) -> bool {
+        #[cfg(feature = "inspect")]
+        {
+            let Some(inst) = self.components.instances.get_mut(&host) else {
+                return false;
+            };
+            inst.authored_props.insert(name, value.clone());
+            if let Ok(key) = self.key(host)
+                && self.nodes[key as usize]
+                    .dev
+                    .as_deref()
+                    .is_some_and(|dev| dev.overridden_props.contains(&name))
+            {
+                return true;
+            }
+        }
+        self.set_component_prop(host, name, value)
+    }
+
     /// `$name` on a host: a prop of its component.
     pub(super) fn set_component_prop(
         &mut self,
@@ -4247,35 +4280,9 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Sets node `id`'s classes: `style` lowered, then `user` (a host's).
-    pub(super) fn apply_styles(
-        &mut self,
-        id: NodeId,
-        style: &StyleRefinement,
-        old_style: &StyleRefinement,
-        old: Classes,
-        user: Option<std::rc::Rc<ClassList>>,
-    ) -> Classes {
-        let own = if style == old_style {
-            old.0.clone()
-        } else if style.is_empty() {
-            None
-        } else {
-            Some(self.components.lowered(style))
-        };
-        if !same(&own, &old.0) || !same(&user, &old.1) {
-            let list = self.merge_user(own.clone(), user.clone());
-            if let Ok(key) = self.key(id) {
-                self.set_class_list(key, list);
-            }
-        }
-        (own, user)
-    }
-
-    /// [`Self::apply_styles`] for an element of a view: the app's classes
-    /// it carries (`class`, [`crate::element::Element::app_class`]) go after its
-    /// own styles, then `outer` (a root's: what the views and the app give
-    /// its host).
+    /// Sets node `id`'s classes for an element of a view: `style` lowered, then
+    /// the app's classes it carries (`class`, [`crate::element::Element::app_class`]),
+    /// then `outer` (a root's: what the views and the app give its host).
     pub(super) fn apply_el_styles(
         &mut self,
         id: NodeId,
@@ -4285,15 +4292,40 @@ impl<M: TextEngine> Core<M> {
         class: Option<&SharedString>,
         outer: Option<std::rc::Rc<ClassList>>,
     ) -> Classes {
+        let own = if style == old_style {
+            old.0.clone()
+        } else if style.is_empty() {
+            None
+        } else {
+            Some(self.components.lowered(style))
+        };
         let Some(class) = class.filter(|c| !c.trim().is_empty()) else {
             if !self.components.app_classes.is_empty() {
                 self.components.app_classes.remove(&id);
             }
-            return self.apply_styles(id, style, old_style, old, outer);
+            #[cfg(feature = "inspect")]
+            self.sync_dev_host_own(id, own.clone(), None);
+            if !same(&own, &old.0) || !same(&outer, &old.1) {
+                let list = self.merge_user(own.clone(), outer.clone());
+                if let Ok(key) = self.key(id) {
+                    self.set_class_list(key, list);
+                }
+            }
+            return (own, outer);
         };
         let app = self.app_class_list(id, class);
+        #[cfg(feature = "inspect")]
+        self.sync_dev_host_own(id, own.clone(), Some(app.clone()));
         let user = self.merge_user(Some(app), outer.clone());
-        let classes = self.apply_styles(id, style, old_style, old, user);
+        let classes = if !same(&own, &old.0) || !same(&user, &old.1) {
+            let list = self.merge_user(own.clone(), user.clone());
+            if let Ok(key) = self.key(id) {
+                self.set_class_list(key, list);
+            }
+            (own, user)
+        } else {
+            (own, user)
+        };
         self.components
             .app_classes
             .insert(id, (classes.0.clone(), class.clone(), outer));
@@ -9058,6 +9090,181 @@ impl<M: TextEngine> Core<M> {
             .get(&id)
             .cloned()
             .or_else(|| self.dev_render_prop(id))
+    }
+
+    /// The authored `class` and `classList` on host `id`, joined by a space.
+    pub(super) fn dev_host_class(&self, id: NodeId) -> Option<String> {
+        let inst = self.components.instances.get(&id)?;
+        let authored = std::iter::once(&*inst.class)
+            .chain(inst.class_list.iter().map(|c| &**c))
+            .filter(|c| !c.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        (!authored.is_empty()).then_some(authored)
+    }
+
+    /// Keeps an active `NodeDev::host_own` synchronized with a host root's
+    /// freshly lowered `own` (and internal `app_class`) before `set_class_list`
+    /// runs, including while `render_dirty` has temporarily removed `inst` or
+    /// before `Patch::Style` writes `node.classes` back.
+    pub(super) fn sync_dev_host_own(
+        &mut self,
+        id: NodeId,
+        own: Option<std::rc::Rc<ClassList>>,
+        app: Option<std::rc::Rc<ClassList>>,
+    ) {
+        let Ok(key) = self.key(id) else {
+            return;
+        };
+        if self.nodes[key as usize]
+            .dev
+            .as_deref()
+            .is_none_or(|dev| !dev.is_host)
+        {
+            return;
+        }
+        let top_host = self.nodes[key as usize].id;
+        let host_own = self.host_own_classes_from(top_host, id, own, app);
+        if let Some(dev) = self.nodes[key as usize].dev.as_deref_mut() {
+            dev.host_own = host_own;
+        }
+    }
+
+    /// The component's own lowered `ClassList` on host `id`, preserving both
+    /// reactive roots (`inst.bound`) and static roots (`inst.root`), plus any
+    /// root `app_class` and intermediate rooted component styles, while
+    /// excluding the app's user classes on `id`.
+    pub(super) fn host_own_classes(&mut self, id: NodeId) -> Option<std::rc::Rc<ClassList>> {
+        let base = self.base_of(id);
+        let (own, root_class) = {
+            let inst = self.components.instances.get(&base)?;
+            if let Some(bound) = inst.bound.get(&base) {
+                (bound.classes.0.clone(), bound.attrs.class.clone())
+            } else if let Some(root) = inst.root.as_ref() {
+                (root.classes.0.clone(), root.attrs.class.clone())
+            } else {
+                (None, None)
+            }
+        };
+        let app = root_class
+            .filter(|c| !c.trim().is_empty())
+            .map(|c| self.app_class_list(base, &c));
+        self.host_own_classes_from(id, base, own, app)
+    }
+
+    fn host_own_classes_from(
+        &mut self,
+        top_host: NodeId,
+        base: NodeId,
+        own: Option<std::rc::Rc<ClassList>>,
+        app: Option<std::rc::Rc<ClassList>>,
+    ) -> Option<std::rc::Rc<ClassList>> {
+        let mut acc = self.merge_user(own, app);
+        if base == top_host {
+            return acc;
+        }
+        // For rooted components (e.g. a component whose view's root is another
+        // component), preserve styles passed by intermediate views strictly
+        // below `top_host`, while excluding `top_host`'s own user classes.
+        let mut intermediates: Vec<(Option<std::rc::Rc<ClassList>>, Option<SharedString>)> =
+            Vec::new();
+        let mut at = Some(base);
+        while let Some(cur_id) = at {
+            if cur_id == top_host {
+                break;
+            }
+            let Some(inst) = self.components.instances.get(&cur_id) else {
+                break;
+            };
+            intermediates.push((
+                inst.user.clone(),
+                inst.given.as_ref().and_then(|g| g.class.clone()),
+            ));
+            at = inst.above;
+        }
+        for (user, given_class) in intermediates {
+            acc = self.merge_user(acc, user);
+            if let Some(class) = given_class.filter(|c| !c.trim().is_empty()) {
+                let list = self.app_class_list(top_host, &class);
+                acc = self.merge_user(acc, Some(list));
+            }
+        }
+        acc
+    }
+
+    /// Applies `next_props` to Rust component host `host` via
+    /// [`Self::set_component_prop`] and restores any previously overridden props
+    /// (`prev_keys`) that are no longer present in `next_props` back to their
+    /// authored values (or default when unset). Returns `(active_keys, changed)`.
+    pub(super) fn apply_dev_host_props(
+        &mut self,
+        host: NodeId,
+        prev_keys: &[&'static str],
+        next_props: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> (Vec<&'static str>, bool) {
+        let Some(spec) = self
+            .components
+            .instances
+            .get(&host)
+            .and_then(|inst| inst.spec.clone())
+        else {
+            return (Vec::new(), false);
+        };
+        let _entered = self.components.runtime.enter();
+        let mut active: Vec<&'static str> = Vec::new();
+        let mut changed = false;
+
+        if let Some(map) = next_props {
+            for (name, json) in map {
+                let Some(prop_spec) = spec.props.iter().find(|p| {
+                    p.name == name
+                        && p.kind == crate::element::PropKind::Value
+                        && p.decode.is_some()
+                }) else {
+                    log::warn!(
+                        target: "nsh::design",
+                        "dev override prop `{name}` is not a value prop on `{}`",
+                        spec.export
+                    );
+                    continue;
+                };
+                let decoded = if json.is_null() {
+                    None
+                } else {
+                    let decode = prop_spec.decode.expect("checked");
+                    match crate::element::json_host::decode(decode, json.clone()) {
+                        Ok(val) => Some(val),
+                        Err(e) => {
+                            log::warn!(
+                                target: "nsh::design",
+                                "dev override {}.{name}: {e}",
+                                spec.export
+                            );
+                            continue;
+                        }
+                    }
+                };
+                self.set_component_prop(host, prop_spec.name, decoded);
+                active.push(prop_spec.name);
+                changed = true;
+            }
+        }
+
+        for &prev_name in prev_keys {
+            if active.contains(&prev_name) {
+                continue;
+            }
+            let base = self
+                .components
+                .instances
+                .get(&host)
+                .and_then(|inst| inst.authored_props.get(prev_name).cloned())
+                .flatten();
+            self.set_component_prop(host, prev_name, base);
+            changed = true;
+        }
+
+        (active, changed)
     }
 }
 

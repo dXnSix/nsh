@@ -1499,6 +1499,8 @@ impl<M: TextEngine> Core<M> {
         ),
     ) {
         let app = self.app_class_list(id, &class);
+        #[cfg(feature = "inspect")]
+        self.sync_dev_host_own(id, own.clone(), Some(app.clone()));
         let user = self.merge_user(Some(app), outer);
         let list = self.merge_user(own, user);
         if let Ok(key) = self.key(id) {
@@ -1647,6 +1649,15 @@ impl<M: TextEngine> Core<M> {
         }
         if own && let Some(entry) = self.components.app_classes.get(&id).cloned() {
             self.set_app_classes(id, entry);
+        }
+        #[cfg(feature = "inspect")]
+        if own
+            && let Some(base) = self.nodes[key as usize]
+                .dev
+                .as_deref()
+                .map(|dev| dev.base.clone())
+        {
+            self.set_class_list(key, base);
         }
     }
 
@@ -2352,10 +2363,18 @@ impl<M: TextEngine> Core<M> {
             let id = node.id;
             self.ch_styled.push((key, id));
         }
-        // A dev tool's declarations, last.
+        // A dev tool's declarations, last (wins over both classes and `inline_style` / `inst.app_style`).
         #[cfg(feature = "inspect")]
-        if let Some(dev) = self.nodes[key as usize].dev.as_deref() {
+        if let Some(dev) = self.nodes[key as usize].dev.as_deref()
+            && !dev.layer.style.is_empty()
+        {
+            let current = inline_color(&dev.layer.style)
+                .or(style.text.color)
+                .or(self.nodes[key as usize].inherited_color)
+                .unwrap_or(Color::BLACK);
+            dev.layer.style.apply_defaults(&mut style, current);
             dev.layer.style.apply(&mut style);
+            style.apply_current_color(current);
         }
         // In a terminal, a box's fill decides its layout (a band or a
         // line, [`terminal_layout::Surface`]): the fill it rests with does,

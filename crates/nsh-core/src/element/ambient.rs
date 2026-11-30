@@ -1556,16 +1556,57 @@ pub fn dev_node(id: crate::NodeId) -> Answer<Option<crate::inspect::DevDetail>> 
     answer
 }
 
-/// Puts `layer` over node `id`'s authored classes, style and states, or
-/// takes the layer away (`None`), restoring exactly what the node's own
-/// code set (dev tools, feature `inspect`: [`crate::inspect::DevOverride`]).
-/// Applied before the next commit lays out; answers whether the node
-/// exists. To await in a task.
+/// Puts `layer` over node `id`'s authored classes, style, text, host props
+/// and states, or takes the layer away (`None`), restoring exactly what the
+/// node's own code set (dev tools, feature `inspect`:
+/// [`crate::inspect::DevOverride`]). Applied before the next commit lays out;
+/// answers whether the node exists. To await in a task.
 #[cfg(feature = "inspect")]
 pub fn dev_override(id: crate::NodeId, layer: Option<crate::inspect::DevOverride>) -> Answer<bool> {
     let (answer, slot) = Answer::new();
     act(Action::Inspect(crate::inspect::Request::Override(
         id, layer, slot,
+    )));
+    answer
+}
+
+/// Like [`dev_override`], restricted to nodes inside desktop window `window`
+/// (`Window.open`'s `id`): returns `false` without mutating if the window is
+/// not open or `id` belongs to another window. To await in a task.
+#[cfg(feature = "inspect")]
+pub fn dev_override_in_window(
+    window: impl Into<String>,
+    id: crate::NodeId,
+    layer: Option<crate::inspect::DevOverride>,
+) -> Answer<bool> {
+    let (answer, slot) = Answer::new();
+    act(Action::Inspect(crate::inspect::Request::OverrideInWindow(
+        window.into(),
+        id,
+        layer,
+        slot,
+    )));
+    answer
+}
+
+/// Post-layout bounds (`(id, Bounds<Points>)` in window coordinates) for nodes
+/// inside desktop window `window` (`Window.open`'s `id`), filtered to `ids`
+/// when provided, answered in the next commit after layout. To await in a task.
+#[cfg(feature = "inspect")]
+pub fn dev_window_boxes(
+    window: impl Into<String>,
+    ids: Option<Vec<crate::NodeId>>,
+) -> Answer<
+    Vec<(
+        crate::NodeId,
+        crate::geometry::Bounds<crate::geometry::Points>,
+    )>,
+> {
+    let (answer, slot) = Answer::new();
+    act(Action::Inspect(crate::inspect::Request::WindowBoxes(
+        window.into(),
+        ids,
+        slot,
     )));
     answer
 }

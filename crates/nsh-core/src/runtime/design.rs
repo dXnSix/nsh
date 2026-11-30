@@ -68,6 +68,68 @@ pub const SOCKET: &str = "NSH_DESIGN_SOCKET";
 /// one) knows the connection is the app it started. It is never logged.
 pub const TOKEN: &str = "NSH_DESIGN_TOKEN";
 
+/// The id of the live mounted design window (`Window.open`'s `id`) targeted by
+/// direct low-latency `design.overrideNode` and `design.mountedBoxes` RPCs.
+pub const MOUNT_WINDOW: &str = "mounted";
+
+/// Callback installed by `nsh-js` on the JS engine thread to apply or clear
+/// reactive TSX component prop overrides for a source-stamped call site
+/// (`"<module>:<line>:<column>"`). Passing `None` clears overrides for `stamp`.
+/// Returns `true` when the override map accepted the update.
+pub type JsPropOverrideHook =
+    Box<dyn Fn(&str, Option<&serde_json::Map<String, JsonValue>>) -> bool>;
+
+thread_local! {
+    static JS_PROP_OVERRIDE_HOOK: std::cell::RefCell<Option<JsPropOverrideHook>> =
+        const { std::cell::RefCell::new(None) };
+    static LIVE_JS_PROP_STAMPS: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// Registers (or clears with `None`) the current thread's dev reactive TSX
+/// prop-override handler invoked by `design.overrideJsProps(stamp, props)`.
+/// Returns the previous handler, if any.
+pub fn set_js_prop_override_hook(hook: Option<JsPropOverrideHook>) -> Option<JsPropOverrideHook> {
+    LIVE_JS_PROP_STAMPS.with_borrow_mut(|stamps| stamps.clear());
+    JS_PROP_OVERRIDE_HOOK.with_borrow_mut(|slot| std::mem::replace(slot, hook))
+}
+
+/// Dispatches a `design.overrideJsProps(stamp, props)` call to the registered
+/// JS prop-override hook on the current thread. Returns `false` when no hook is
+/// registered or in builds without feature `inspect`.
+pub fn override_js_props(stamp: &str, props: Option<&serde_json::Map<String, JsonValue>>) -> bool {
+    if !cfg!(feature = "inspect") {
+        return false;
+    }
+    // Temporarily take the hook so re-entrant JS execution can never panic on
+    // a held `RefCell` borrow.
+    let hook = JS_PROP_OVERRIDE_HOOK.with_borrow_mut(Option::take);
+    let Some(hook) = hook else {
+        return false;
+    };
+    let applied = hook(stamp, props);
+    JS_PROP_OVERRIDE_HOOK.with_borrow_mut(|slot| {
+        if slot.is_none() {
+            *slot = Some(hook);
+        }
+    });
+    if applied {
+        LIVE_JS_PROP_STAMPS.with_borrow_mut(|stamps| {
+            if props.is_some() {
+                stamps.insert(stamp.to_owned());
+            } else {
+                stamps.remove(stamp);
+            }
+        });
+    }
+    applied
+}
+
+#[cfg(feature = "inspect")]
+fn has_live_js_prop_overrides() -> bool {
+    LIVE_JS_PROP_STAMPS.with_borrow(|stamps| !stamps.is_empty())
+}
+
 /// The tool's messages that are a window's input, which the platform
 /// delivers: `{"pointer":{"id","kind":"down|drag|up|move","x","y"}}` (points
 /// from the window's content's top left), `{"wheel":{"id","x","y","dx",
@@ -1154,6 +1216,13 @@ pub async fn settled(window: &str) -> Result<Settled, JsError> {
     if crate::element::dev_window(window).await.is_none() {
         return Err(no_window(window));
     }
+    // When only live `MOUNT_WINDOW` overrides are active (no offscreen picture
+    // batch overrides), the live window already committed above; skip the
+    // 50 ms–1 s offscreen capture quiet delay.
+    #[cfg(feature = "inspect")]
+    if window == MOUNT_WINDOW && layers::only_live_mounted_overrides() {
+        return Ok(Settled { timed_out: false });
+    }
     let (reply, answer) = Reply::pair();
     (hooks.settled)(SettleAsk {
         window: window.to_owned(),
@@ -1497,6 +1566,36 @@ impl Design {
         layers::set_overrides(&overrides);
     }
 
+    /// Puts a live override on node `node_id` inside the mounted live window
+    /// (`"mounted"`), or clears it when `layer` is `null` (restoring the node's
+    /// authored classes, inline style, text and Rust host props). Never walks
+    /// the layer tree or touches offscreen picture pool windows. Returns
+    /// whether the node existed in the mounted window.
+    pub(crate) async fn override_node(node_id: f64, layer: Option<JsonValue>) -> bool {
+        layers::override_node(node_id, layer.as_ref()).await
+    }
+
+    /// Reads committed post-layout bounds (`{ id, x, y, width, height }[]`) for
+    /// nodes inside the mounted live window (`"mounted"`), filtered to `ids`
+    /// when provided (or all laid-out descendants when omitted or `null`).
+    pub(crate) async fn mounted_boxes(ids: Option<Vec<f64>>) -> JsonValue {
+        layers::mounted_boxes(ids.as_deref()).await
+    }
+
+    /// Updates or clears (`props === null`) the dev reactive prop-override map
+    /// for an inner workspace TSX component call site identified by `stamp`
+    /// (`"<module>:<line>:<column>"`). Runs synchronously on the JS engine
+    /// thread and returns `false` when no JS prop-override hook is registered
+    /// or in builds without `inspect`.
+    pub(crate) fn override_js_props(stamp: String, props: Option<JsonValue>) -> bool {
+        let map = match props {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::Object(map)) => Some(map),
+            Some(_) => return false,
+        };
+        override_js_props(&stamp, map.as_ref())
+    }
+
     /// Resolves once window `id` (`Window.open`'s) has been quiet for 50 ms
     /// (no batch applied, no animation that ends by itself running;
     /// animations that loop forever do not count), at most 1 s: `{
@@ -1591,8 +1690,23 @@ pub(crate) mod layers {
     #[cfg(not(feature = "inspect"))]
     pub(crate) fn set_overrides(_overrides: &JsonValue) {}
 
+    #[cfg(not(feature = "inspect"))]
+    pub(crate) async fn override_node(_node_id: f64, _layer: Option<&JsonValue>) -> bool {
+        false
+    }
+
+    #[cfg(not(feature = "inspect"))]
+    pub(crate) async fn mounted_boxes(_ids: Option<&[f64]>) -> JsonValue {
+        JsonValue::Array(Vec::new())
+    }
+
     #[cfg(feature = "inspect")]
-    pub(crate) use shown::{apply_window_overrides, detail, layers, set_overrides, window};
+    pub(crate) use shown::{
+        apply_window_overrides, detail, layers, mounted_boxes, only_live_mounted_overrides,
+        override_node, set_overrides, window,
+    };
+    #[cfg(all(feature = "inspect", test))]
+    pub(crate) use shown::{parse_live_override, style_patch_from_json};
 
     #[cfg(feature = "inspect")]
     mod shown {
@@ -1609,19 +1723,215 @@ pub(crate) mod layers {
             NodeId,
             element::{
                 PropKind, dev_host_props, dev_instance_props, dev_instances, dev_node,
-                dev_override, dev_source, dev_tree,
+                dev_override, dev_override_in_window, dev_source, dev_tree, dev_window_boxes,
             },
             inspect::{
                 DevComponent, DevDetail, DevInstance, DevNode, DevOverride, DevProp, DevSource,
             },
+            runtime::design::MOUNT_WINDOW,
+            tailwind::state,
         };
 
-        /// An override as the tool asks for it.
-        #[derive(Clone, Debug, PartialEq)]
-        struct Layer {
-            class: String,
-            replace: bool,
-            states: u16,
+        /// Deserializes a JSON style object (or array of objects) into a
+        /// [`crate::StylePatch`], supporting numeric, string, null, structured
+        /// shadow arrays (`boxShadow`/`textShadow`), `transform` step arrays,
+        /// and `fontVariant`/`transformOrigin` arrays.
+        pub(crate) fn style_patch_from_json(value: &Value) -> crate::StylePatch {
+            fn shadow_list(key: &str, items: &[Value]) -> Option<String> {
+                let mut layers = Vec::with_capacity(items.len());
+                for item in items {
+                    let obj = item.as_object()?;
+                    let x = obj.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+                    let y = obj.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+                    let mut parts = Vec::with_capacity(6);
+                    if key == "boxShadow" && obj.get("inset").and_then(Value::as_bool) == Some(true)
+                    {
+                        parts.push("inset".to_owned());
+                    }
+                    parts.push(format!("{x}px"));
+                    parts.push(format!("{y}px"));
+                    if let Some(blur) = obj.get("blur").and_then(Value::as_f64) {
+                        parts.push(format!("{blur}px"));
+                        if key == "boxShadow"
+                            && let Some(spread) = obj.get("spread").and_then(Value::as_f64)
+                        {
+                            parts.push(format!("{spread}px"));
+                        }
+                    } else if key == "boxShadow"
+                        && let Some(spread) = obj.get("spread").and_then(Value::as_f64)
+                    {
+                        parts.push("0px".to_owned());
+                        parts.push(format!("{spread}px"));
+                    }
+                    if let Some(color) = obj.get("color").and_then(Value::as_str) {
+                        parts.push(color.to_owned());
+                    }
+                    layers.push(parts.join(" "));
+                }
+                Some(layers.join(", "))
+            }
+
+            fn transform_list(items: &[Value]) -> Option<String> {
+                let mut steps = Vec::with_capacity(items.len());
+                for item in items {
+                    let obj = item.as_object()?;
+                    for (name, arg) in obj {
+                        match arg {
+                            Value::String(s) => steps.push(format!("{name}({s})")),
+                            Value::Number(n) => {
+                                let num = n.as_f64()?;
+                                if matches!(
+                                    name.as_str(),
+                                    "translateX" | "translateY" | "translateZ" | "perspective"
+                                ) {
+                                    steps.push(format!("{name}({num}px)"));
+                                } else {
+                                    steps.push(format!("{name}({num})"));
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                Some(steps.join(" "))
+            }
+
+            fn walk(value: &Value, style: &mut crate::Style, patch: &mut crate::StylePatch) {
+                use crate::StyleValue as V;
+                match value {
+                    Value::Object(entries) => {
+                        for (key, val) in entries {
+                            if (key == "boxShadow" || key == "textShadow")
+                                && let Some(items) = val.as_array()
+                            {
+                                if let Some(css) = shadow_list(key, items)
+                                    && let Err(e) = patch.set(style, key, V::Str(&css))
+                                {
+                                    log::warn!(target: "nsh::design", "override style `{key}`: {e:?}");
+                                }
+                                continue;
+                            }
+                            if key == "transform"
+                                && let Some(items) = val.as_array()
+                            {
+                                if let Some(css) = transform_list(items)
+                                    && let Err(e) = patch.set(style, key, V::Str(&css))
+                                {
+                                    log::warn!(target: "nsh::design", "override style `{key}`: {e:?}");
+                                }
+                                continue;
+                            }
+                            if (key == "fontVariant" || key == "transformOrigin")
+                                && let Some(items) = val.as_array()
+                            {
+                                let mut words = Vec::with_capacity(items.len());
+                                for item in items {
+                                    if let Some(n) = item.as_f64() {
+                                        words.push(format!("{n}px"));
+                                    } else if let Some(s) = item.as_str() {
+                                        words.push(s.to_owned());
+                                    }
+                                }
+                                let joined = words.join(" ");
+                                if let Err(e) = patch.set(style, key, V::Str(&joined)) {
+                                    log::warn!(target: "nsh::design", "override style `{key}`: {e:?}");
+                                }
+                                continue;
+                            }
+                            let v = match val {
+                                Value::Number(n) => V::Number(n.as_f64().unwrap_or(0.0) as f32),
+                                Value::String(s) => V::Str(s),
+                                Value::Null => V::Null,
+                                _ => {
+                                    log::warn!(
+                                        target: "nsh::design",
+                                        "override style `{key}`: unsupported JSON value type"
+                                    );
+                                    continue;
+                                }
+                            };
+                            match patch.set(style, key, v) {
+                                Ok(()) => {}
+                                Err(crate::StyleError::UnknownProperty) => {
+                                    log::warn!(
+                                        target: "nsh::design",
+                                        "unsupported override style property `{key}`"
+                                    );
+                                }
+                                Err(crate::StyleError::InvalidValue) => {
+                                    log::warn!(
+                                        target: "nsh::design",
+                                        "invalid override style value for `{key}`"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Value::Array(items) => {
+                        for item in items {
+                            walk(item, style, patch);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut style = crate::Style::default();
+            let mut patch = crate::StylePatch::default();
+            walk(value, &mut style, &mut patch);
+            patch
+        }
+
+        fn parse_states(value: &Value) -> u16 {
+            match value {
+                Value::Number(n) => n.as_u64().unwrap_or(0) as u16,
+                Value::Array(items) => {
+                    let mut mask = 0u16;
+                    for item in items {
+                        let Some(name) = item.as_str() else {
+                            continue;
+                        };
+                        mask |= match name {
+                            "active" | "pressed" => state::PRESSED,
+                            "hover" | "hovered" => state::HOVERED,
+                            "focus" | "focused" => state::FOCUSED,
+                            "disabled" => state::DISABLED,
+                            "focus-within" | "focusWithin" => state::FOCUS_WITHIN,
+                            "selected" => state::SELECTED,
+                            "checked" => state::CHECKED,
+                            "indeterminate" => state::INDETERMINATE,
+                            "expanded" | "aria-expanded" => state::EXPANDED,
+                            "aria-pressed" => state::ARIA_PRESSED,
+                            "busy" | "aria-busy" => state::BUSY,
+                            "focus-visible" | "focusVisible" => state::FOCUS_VISIBLE,
+                            "invalid" | "aria-invalid" => state::INVALID,
+                            _ => 0,
+                        };
+                    }
+                    mask
+                }
+                _ => 0,
+            }
+        }
+
+        /// Parses a `LiveNodeOverride` (or `setOverrides` entry) JSON object
+        /// into a [`DevOverride`].
+        pub(crate) fn parse_live_override(value: &Value) -> DevOverride {
+            DevOverride {
+                class: value["class"].as_str().unwrap_or("").to_owned(),
+                replace_class: value
+                    .get("replaceClass")
+                    .or_else(|| value.get("replace"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                style: value
+                    .get("style")
+                    .map(style_patch_from_json)
+                    .unwrap_or_default(),
+                states: value.get("states").map(parse_states).unwrap_or(0),
+                text: value.get("text").and_then(Value::as_str).map(str::to_owned),
+                props: value.get("props").and_then(Value::as_object).cloned(),
+            }
         }
 
         #[derive(Default)]
@@ -1629,15 +1939,74 @@ pub(crate) mod layers {
             /// Each root's fingerprint, as last reported.
             seen: HashMap<String, u64>,
             /// The overrides asked for, by where the element was written.
-            wanted: HashMap<String, Layer>,
-            /// The override on each node now.
-            applied: HashMap<NodeId, Layer>,
+            wanted: HashMap<String, DevOverride>,
+            /// The override on each node now (from `setOverrides`).
+            applied: HashMap<NodeId, DevOverride>,
+            /// Nodes with an active direct `MOUNT_WINDOW` live override
+            /// (`design.overrideNode`).
+            direct_overrides: HashSet<NodeId>,
             /// The overrides changed: every root is looked at again.
             dirty: bool,
         }
 
         thread_local! {
             static STATE: RefCell<State> = RefCell::default();
+        }
+
+        /// True when only direct `MOUNT_WINDOW` live overrides (`overrideNode`
+        /// or `overrideJsProps`) are active and no `setOverrides` batch
+        /// overrides exist.
+        pub(crate) fn only_live_mounted_overrides() -> bool {
+            STATE.with_borrow(|s| {
+                s.wanted.is_empty()
+                    && (!s.direct_overrides.is_empty()
+                        || super::super::has_live_js_prop_overrides())
+            })
+        }
+
+        pub(crate) async fn override_node(node_id: f64, layer: Option<&Value>) -> bool {
+            if !(node_id.is_finite() && node_id >= 0.0) {
+                return false;
+            }
+            let Ok(id) = NodeId::try_from(node_id as u64) else {
+                return false;
+            };
+            let parsed = layer.filter(|v| !v.is_null()).map(parse_live_override);
+            let is_setting = parsed.is_some();
+            let found = dev_override_in_window(MOUNT_WINDOW, id, parsed).await;
+            STATE.with_borrow_mut(|s| {
+                if is_setting && found {
+                    s.direct_overrides.insert(id);
+                } else if !is_setting {
+                    s.direct_overrides.remove(&id);
+                }
+            });
+            found
+        }
+
+        pub(crate) async fn mounted_boxes(ids: Option<&[f64]>) -> Value {
+            let filter = ids.map(|list| {
+                list.iter()
+                    .copied()
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .filter_map(|n| NodeId::try_from(n as u64).ok())
+                    .collect::<Vec<_>>()
+            });
+            let boxes = dev_window_boxes(MOUNT_WINDOW, filter).await;
+            Value::Array(
+                boxes
+                    .into_iter()
+                    .map(|(id, bounds)| {
+                        json!({
+                            "id": u64::from(id),
+                            "x": finite(bounds.origin.x),
+                            "y": finite(bounds.origin.y),
+                            "width": finite(bounds.size.width),
+                            "height": finite(bounds.size.height),
+                        })
+                    })
+                    .collect(),
+            )
         }
 
         /// The layers of a root: its nodes in tree order, and the node
@@ -1658,14 +2027,7 @@ pub(crate) mod layers {
                 .as_object()
                 .into_iter()
                 .flatten()
-                .map(|(key, value)| {
-                    let layer = Layer {
-                        class: value["class"].as_str().unwrap_or("").to_owned(),
-                        replace: value["replace"].as_bool().unwrap_or(false),
-                        states: value["states"].as_u64().unwrap_or(0) as u16,
-                    };
-                    (key.clone(), layer)
-                })
+                .map(|(key, value)| (key.clone(), parse_live_override(value)))
                 .collect();
             STATE.with_borrow_mut(|s| {
                 s.wanted = wanted;
@@ -1971,9 +2333,12 @@ pub(crate) mod layers {
             nodes: &[&DevNode],
             facts: &HashMap<NodeId, Facts>,
         ) -> impl std::future::Future<Output = bool> + use<> {
-            let changes: Vec<(NodeId, Option<Layer>)> = STATE.with_borrow_mut(|s| {
+            let changes: Vec<(NodeId, Option<DevOverride>)> = STATE.with_borrow_mut(|s| {
                 let mut changes = Vec::new();
                 for node in nodes {
+                    if s.direct_overrides.contains(&node.id) {
+                        continue;
+                    }
                     let wanted = facts
                         .get(&node.id)
                         .and_then(|f| f.source.as_ref())
@@ -1999,17 +2364,7 @@ pub(crate) mod layers {
             async move {
                 let asked: Vec<_> = changes
                     .into_iter()
-                    .map(|(id, layer)| {
-                        dev_override(
-                            id,
-                            layer.map(|l| DevOverride {
-                                class: l.class,
-                                replace_class: l.replace,
-                                states: l.states,
-                                ..DevOverride::default()
-                            }),
-                        )
-                    })
+                    .map(|(id, layer)| dev_override(id, layer))
                     .collect();
                 let changed = !asked.is_empty();
                 for answer in asked {
@@ -2770,5 +3125,108 @@ mod format_tests {
         assert_eq!(queue.len(), 2);
         assert!(queue[0].get("pictureBatch").is_some());
         assert!(queue[1].get("unmount").is_some());
+    }
+
+    #[cfg(feature = "inspect")]
+    #[test]
+    fn style_patch_and_live_override_json_parsing() {
+        let patch = layers::style_patch_from_json(&json!({
+            "opacity": 0.65,
+            "width": 180,
+            "height": "48px",
+            "transform": "rotate(12deg)",
+            "boxShadow": [{ "x": 0, "y": 4, "blur": 12, "color": "#000000" }],
+            "backgroundImage": "linear-gradient(90deg, #ff0000, #0000ff)",
+        }));
+        let mut style = crate::Style::default();
+        patch.apply(&mut style);
+        assert!((style.view.opacity - 0.65).abs() < 1e-4);
+        assert!(!style.view.transform.ops().is_empty());
+        let effects = style
+            .view
+            .effects
+            .as_ref()
+            .expect("shadow & gradient effects");
+        assert!(!effects.box_shadows.is_empty());
+        assert!(!effects.background_images.is_empty());
+
+        let parsed = layers::parse_live_override(&json!({
+            "class": "w-[200px] p-4",
+            "replaceClass": true,
+            "style": { "opacity": 0.5 },
+            "text": "Hello Live",
+            "props": { "variant": "primary", "gap": 16 },
+            "states": ["hover", "disabled"],
+        }));
+        assert_eq!(parsed.class, "w-[200px] p-4");
+        assert!(parsed.replace_class);
+        assert_eq!(parsed.text.as_deref(), Some("Hello Live"));
+        assert_eq!(
+            parsed.states,
+            crate::tailwind::state::HOVERED | crate::tailwind::state::DISABLED
+        );
+        assert_eq!(
+            parsed.props.as_ref().and_then(|m| m.get("variant")),
+            Some(&json!("primary"))
+        );
+        let mut s2 = crate::Style::default();
+        parsed.style.apply(&mut s2);
+        assert!((s2.view.opacity - 0.5).abs() < 1e-4);
+    }
+
+    #[cfg(feature = "inspect")]
+    #[test]
+    fn override_js_props_hook_dispatches_and_tracks_live_state() {
+        use std::sync::{Arc, Mutex};
+
+        // Ensure clean slate.
+        set_js_prop_override_hook(None);
+        layers::set_overrides(&json!({}));
+
+        // Without a registered hook, returns false cleanly.
+        let mut props = serde_json::Map::new();
+        props.insert("title".into(), json!("Porto"));
+        assert!(!override_js_props("src/Sidebar.tsx:42:6", Some(&props)));
+        assert!(!layers::only_live_mounted_overrides());
+
+        // Register a hook and verify synchronous dispatch + clear.
+        let calls: Arc<Mutex<Vec<(String, Option<serde_json::Map<String, JsonValue>>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        set_js_prop_override_hook(Some(Box::new(move |stamp, map| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((stamp.to_owned(), map.cloned()));
+            true
+        })));
+
+        assert!(override_js_props("src/Sidebar.tsx:42:6", Some(&props)));
+        assert!(
+            layers::only_live_mounted_overrides(),
+            "live JS prop override activates fast-settle flag"
+        );
+
+        // If batch `setOverrides` is non-empty, `only_live_mounted_overrides` is false.
+        layers::set_overrides(&json!({ "src/App.tsx:1:1": { "class": "p-2" } }));
+        assert!(!layers::only_live_mounted_overrides());
+        layers::set_overrides(&json!({}));
+        assert!(layers::only_live_mounted_overrides());
+
+        // Clearing the stamp clears the live-override flag.
+        assert!(override_js_props("src/Sidebar.tsx:42:6", None));
+        assert!(!layers::only_live_mounted_overrides());
+
+        let log = calls.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].0, "src/Sidebar.tsx:42:6");
+        assert_eq!(
+            log[0].1.as_ref().and_then(|m| m.get("title")),
+            Some(&json!("Porto"))
+        );
+        assert_eq!(log[1], ("src/Sidebar.tsx:42:6".to_owned(), None));
+
+        // Clean up thread-local hook.
+        set_js_prop_override_hook(None);
     }
 }
