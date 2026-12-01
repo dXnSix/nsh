@@ -22,8 +22,9 @@
 //! decoration behind them and below their children and the borders in
 //! front. Their background is the layer's own, never a fill layer.
 //!
-//! A `drop-shadow()` filter is the layer's own shadow: it follows the
-//! content.
+//! A single `drop-shadow()` filter uses the layer's own shadow (following the
+//! content's alpha); multiple `drop-shadow()` filters or an element-level
+//! `blur()` filter run as a Core Image filter chain on the layer (`visual.rs`).
 //!
 //! [`apply`] runs on every frame of an animation that touches the view
 //! (transitions, animated colors): it compares what it applied last and
@@ -524,9 +525,7 @@ impl Decor {
         // draws it again whenever that changes: every text in a scroll
         // view on every scroll step. Not with a shadow or anything drawn
         // outside, which the mask would cut.
-        let contained = kind == Kind::Text
-            && !crate::visual::draws_outside(style)
-            && crate::visual::drop_shadow(style).is_none();
+        let contained = kind == Kind::Text && !crate::visual::draws_outside(style);
         if let Some(cl) = clip_layer {
             cl.setMasksToBounds((clips && shared.is_some()) || (contained && container.is_none()));
             let mask = if masks {
@@ -583,19 +582,9 @@ impl Decor {
             }
         }
 
-        if let Some((x, y, blur, color)) = crate::visual::drop_shadow(style) {
-            // `drop-shadow()`: follows the content's shape (no path).
-            layer.setShadowColor(cg_color(Color(color.0 | 0xff)).as_deref());
-            layer.setShadowOpacity((color.0 & 0xff) as f32 / 255.0);
-            layer.setShadowOffset(CGSize::new(x as CGFloat, y as CGFloat));
-            layer.setShadowRadius(blur as CGFloat / 2.0);
-            layer.setShadowPath(None);
-        } else {
-            layer.setShadowOpacity(0.0);
-            layer.setShadowPath(None);
-        }
         let covered = covers_shadows && kind != Kind::Text;
         let text = kind == Kind::Text;
+        let image = kind == Kind::Image;
         // The corner mask sits on the view's own layer when there is no
         // container: the visual masks that layer too, and chains its masks
         // under this one.
@@ -623,12 +612,12 @@ impl Decor {
             .map(|to| CGSize::new(to.size.width.0 as CGFloat, to.size.height.0 as CGFloat));
         match &mut self.visual {
             Some(visual) => visual.apply(
-                view, layer, style, local, radii, text, covered, corner, heading,
+                view, layer, style, local, radii, text, image, covered, corner, heading,
             ),
             None => {
                 let mut visual = crate::visual::Visual::default();
                 visual.apply(
-                    view, layer, style, local, radii, text, covered, corner, heading,
+                    view, layer, style, local, radii, text, image, covered, corner, heading,
                 );
                 if !visual.is_empty() {
                     self.visual = Some(Box::new(visual));
@@ -928,14 +917,23 @@ fn shape_of(s: &ViewState, kind: Kind) -> Shape {
     }
 }
 
+/// Whether the filters baked into an `<Image>`'s pixels (`blur_radius` or
+/// color-matrix filters in [`crate::image`]) changed between `old` and `new`.
+/// Pure `Filter::DropShadow` edits are handled by `CALayer` and do not need an
+/// image re-decode.
+fn image_pixel_filters_changed(old: &ViewStyle, new: &ViewStyle) -> bool {
+    let slice = |s: &ViewStyle| s.effects.as_ref().map(|e| &e.filters[..]).unwrap_or(&[]);
+    let (a, b) = (slice(old), slice(new));
+    nsh_core::blur_radius(a) != nsh_core::blur_radius(b)
+        || nsh_core::compose_color_matrices(a) != nsh_core::compose_color_matrices(b)
+}
+
 /// A view's style changed (`old` is the previous one): images decode again
-/// when their filters changed (they apply to the pixels).
+/// when their pixel-baked filters changed (they apply to the pixels).
 pub(crate) fn style_changed(view: &NshView, old: &ViewStyle) {
     let changed = {
         let s = view.state();
-        s.kind == ViewKind::Image
-            && old.effects.as_ref().map(|e| &e.filters)
-                != s.style.effects.as_ref().map(|e| &e.filters)
+        s.kind == ViewKind::Image && image_pixel_filters_changed(old, &s.style)
     };
     if changed {
         crate::image::filters_changed(view);
@@ -1645,5 +1643,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn image_pixel_filters_changed_ignores_drop_shadow_only_edits() {
+        use std::sync::Arc;
+
+        use nsh_core::{Effects, Filter};
+
+        let with = |filters: Vec<Filter>| ViewStyle {
+            effects: Some(Arc::new(Effects {
+                filters,
+                ..Effects::default()
+            })),
+            ..ViewStyle::default()
+        };
+        let empty = ViewStyle::default();
+        let shadow1 = Filter::DropShadow {
+            offset_x: px(0.0),
+            offset_y: px(2.0),
+            blur: px(4.0),
+            color: Color::BLACK,
+        };
+        let shadow2 = Filter::DropShadow {
+            offset_x: px(4.0),
+            offset_y: px(8.0),
+            blur: px(16.0),
+            color: Color(0xff00_0080),
+        };
+
+        // Adding, editing, reordering, or removing drop shadows does not
+        // require re-decoding the image bitmap.
+        assert!(!image_pixel_filters_changed(&empty, &with(vec![shadow1])));
+        assert!(!image_pixel_filters_changed(
+            &with(vec![shadow1]),
+            &with(vec![shadow1, shadow2])
+        ));
+        assert!(!image_pixel_filters_changed(
+            &with(vec![shadow1, shadow2]),
+            &with(vec![shadow2, shadow1])
+        ));
+        assert!(!image_pixel_filters_changed(&with(vec![shadow2]), &empty));
+
+        // Adding, editing, or clearing Filter::Blur triggers re-decode.
+        let blur4 = with(vec![Filter::Blur(px(4.0))]);
+        let blur8 = with(vec![Filter::Blur(px(8.0))]);
+        assert!(image_pixel_filters_changed(&empty, &blur4));
+        assert!(image_pixel_filters_changed(&blur4, &blur8));
+        assert!(image_pixel_filters_changed(&blur8, &empty));
+
+        // Reordering non-commutative color filters triggers re-decode.
+        let a = with(vec![Filter::Sepia(1.0), Filter::Invert(1.0)]);
+        let b = with(vec![Filter::Invert(1.0), Filter::Sepia(1.0)]);
+        assert!(image_pixel_filters_changed(&a, &b));
     }
 }
