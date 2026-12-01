@@ -3,8 +3,15 @@
 //! which classes of a node a change replaces. It parses the token exactly
 //! as the node's classes are parsed.
 
-use super::{Theme, Token, parse_token, split_variants, utilities::Decl};
-use crate::{StyleDecl, StyleKey};
+use super::{
+    Theme, Token, parse_token, split_variants,
+    utilities::{Decl, Len, Part, PropDecl},
+};
+use crate::{
+    StyleDecl, StyleKey,
+    effects::Filter,
+    style::{Color, LineHeight, PropertyValue, SvgPaint},
+};
 
 /// What one class token does.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,9 +51,46 @@ pub enum ClassTarget {
     Prop(&'static str),
 }
 
+impl ClassTarget {
+    /// The canonical property, part, or node-prop name for this target.
+    pub fn name(&self) -> &str {
+        match self {
+            ClassTarget::Style(key) => key.name(),
+            ClassTarget::Transform => "transform",
+            ClassTarget::Part(name) => name.as_str(),
+            ClassTarget::Prop(name) => name,
+        }
+    }
+}
+
+/// [`ClassInfo`] paired with the concrete values resolved by the runtime parser
+/// for a single class token.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassResolution {
+    /// Parsed variants, utility, targets, and theme token references.
+    pub info: ClassInfo,
+    /// Canonical names of each target property/part/prop in declaration order.
+    pub properties: Vec<String>,
+    /// Concrete point/pixel length resolved for this token, when applicable
+    /// (e.g. `gap-4` -> `Some(16.0)`, `rounded-lg` -> `Some(8.0)`).
+    pub resolved_px: Option<f32>,
+    /// Concrete color resolved for this token, when applicable
+    /// (e.g. `bg-red-500`, `bg-primary`, `text-white/50`).
+    pub resolved_color: Option<Color>,
+    /// Concrete unitless numeric value resolved for this token, when applicable
+    /// (e.g. `opacity-50` -> `Some(0.5)`, `font-bold` -> `Some(700.0)`).
+    pub resolved_number: Option<f32>,
+}
+
 /// What `token` (one class, variants included: `md:hover:p-4!`) does with
 /// `theme`; `None` for a token the parser rejects.
 pub fn describe(theme: &Theme, token: &str) -> Option<ClassInfo> {
+    describe_resolved(theme, token).map(|r| r.info)
+}
+
+/// Like [`describe`], also returning the resolved concrete point length, color,
+/// or numeric value produced by the runtime parser.
+pub fn describe_resolved(theme: &Theme, token: &str) -> Option<ClassResolution> {
     let parts = split_variants(token);
     let (utility, variants) = parts.split_last()?;
     let mut important = false;
@@ -59,11 +103,18 @@ pub fn describe(theme: &Theme, token: &str) -> Option<ClassInfo> {
         important = true;
     }
     let mut read = Vec::new();
-    let (targets, reads_theme) = match parse_token(theme, token, &mut read)? {
-        Token::Rule(rule) => (targets(&rule.decls), false),
-        Token::Themed(rule) => (targets(&rule.decls), true),
-        Token::Group(_) | Token::Ignored => (Vec::new(), false),
-    };
+    let (targets, reads_theme, resolved_px, resolved_color, resolved_number) =
+        match parse_token(theme, token, &mut read)? {
+            Token::Rule(rule) => {
+                let (px, color, num) = resolved_values(&rule.decls);
+                (targets(&rule.decls), false, px, color, num)
+            }
+            Token::Themed(rule) => {
+                let (px, color, num) = resolved_values(&rule.decls);
+                (targets(&rule.decls), true, px, color, num)
+            }
+            Token::Group(_) | Token::Ignored => (Vec::new(), false, None, None, None),
+        };
     // The class keeps the tokens it reads by key; the theme has their names.
     let mut tokens: Vec<String> = theme
         .tokens()
@@ -73,14 +124,129 @@ pub fn describe(theme: &Theme, token: &str) -> Option<ClassInfo> {
         .collect();
     tokens.sort_unstable();
     tokens.dedup();
-    Some(ClassInfo {
+    let properties = targets.iter().map(|t| t.name().to_owned()).collect();
+    let info = ClassInfo {
         variants: variants.iter().map(|v| (*v).to_owned()).collect(),
         utility: utility.to_owned(),
         important,
         targets,
         reads_theme,
         tokens,
+    };
+    Some(ClassResolution {
+        info,
+        properties,
+        resolved_px,
+        resolved_color,
+        resolved_number,
     })
+}
+
+fn value_px(v: &PropertyValue) -> Option<f32> {
+    match v {
+        PropertyValue::Points(p) => Some(p.0),
+        PropertyValue::OptPoints(Some(p)) => Some(p.0),
+        PropertyValue::FontSize(Some(p), _) => Some(p.0),
+        PropertyValue::LetterSpacing(Some(p), _) => Some(p.0),
+        PropertyValue::LineHeight(LineHeight::Points(p)) => Some(p.0),
+        PropertyValue::Dimension(d) if d.into_raw().tag() == taffy::CompactLength::LENGTH_TAG => {
+            Some(d.into_raw().value())
+        }
+        PropertyValue::Lp(d) if d.into_raw().tag() == taffy::CompactLength::LENGTH_TAG => {
+            Some(d.into_raw().value())
+        }
+        PropertyValue::Lpa(d) if d.into_raw().tag() == taffy::CompactLength::LENGTH_TAG => {
+            Some(d.into_raw().value())
+        }
+        PropertyValue::OptLp(Some(d)) if d.into_raw().tag() == taffy::CompactLength::LENGTH_TAG => {
+            Some(d.into_raw().value())
+        }
+        PropertyValue::OptLpa(Some(d))
+            if d.into_raw().tag() == taffy::CompactLength::LENGTH_TAG =>
+        {
+            Some(d.into_raw().value())
+        }
+        _ => None,
+    }
+}
+
+fn value_color(v: &PropertyValue) -> Option<Color> {
+    match v {
+        PropertyValue::Color(Some(c)) => Some(*c),
+        PropertyValue::Paint(Some(SvgPaint::Color(c))) => Some(*c),
+        _ => None,
+    }
+}
+
+fn value_number(v: &PropertyValue) -> Option<f32> {
+    match v {
+        PropertyValue::Number(n) => Some(n.0),
+        PropertyValue::OptNumber(Some(n)) => Some(n.0),
+        PropertyValue::FontWeight(Some(w)) => Some(f32::from(*w)),
+        _ => None,
+    }
+}
+
+fn resolved_values(decls: &[Decl]) -> (Option<f32>, Option<Color>, Option<f32>) {
+    let mut px = None;
+    let mut color = None;
+    let mut number = None;
+    for decl in decls {
+        match decl {
+            Decl::Set(_, v) | Decl::Style(StyleDecl::Set(_, v)) | Decl::Adaptive(_, [v, _]) => {
+                px = px.or_else(|| value_px(v));
+                color = color.or_else(|| value_color(v));
+                number = number.or_else(|| value_number(v));
+            }
+            Decl::Part(part) => match part {
+                Part::Filter {
+                    filter: Some(Filter::Blur(p)),
+                    ..
+                } => {
+                    px = px.or(Some(p.0));
+                }
+                Part::TranslateX(Len::Points(p)) | Part::TranslateY(Len::Points(p)) => {
+                    px = px.or(Some(*p));
+                }
+                Part::Ring(w) | Part::RingOffset(w) | Part::InsetRing(w) => {
+                    px = px.or(Some(*w));
+                }
+                Part::ShadowColor(c)
+                | Part::InsetShadowColor(c)
+                | Part::RingColor(c)
+                | Part::RingOffsetColor(c)
+                | Part::InsetRingColor(c)
+                | Part::DropShadowColor(c)
+                | Part::TextShadowColor(c)
+                | Part::From(c, _)
+                | Part::Via(c, _)
+                | Part::To(c, _) => {
+                    color = color.or(Some(*c));
+                }
+                Part::Rotate(d)
+                | Part::RotateX(d)
+                | Part::RotateY(d)
+                | Part::RotateZ(d)
+                | Part::SkewX(d)
+                | Part::SkewY(d)
+                | Part::ScaleX(d)
+                | Part::ScaleY(d)
+                | Part::Duration(d)
+                | Part::Delay(d) => {
+                    number = number.or(Some(*d));
+                }
+                _ => {}
+            },
+            Decl::Prop(PropDecl::Caret(c)) => {
+                color = color.or(Some(*c));
+            }
+            Decl::Prop(PropDecl::Space(_, v)) => {
+                px = px.or_else(|| value_px(v));
+            }
+            _ => {}
+        }
+    }
+    (px, color, number)
 }
 
 /// The name of a part: its variant's (`ShadowColor`).
@@ -225,27 +391,11 @@ mod describe_tests {
     #[test]
     fn every_utility_the_parser_accepts_is_described() {
         let theme = themed();
-        let source = include_str!("utilities.rs");
-        let names_between = |start: &str, end: &str| -> Vec<String> {
-            let from = source.find(start).expect("the table");
-            let rest = &source[from..];
-            let rest = &rest[..rest[1..].find(end).map_or(rest.len(), |i| i + 1)];
-            let mut names = Vec::new();
-            let mut it = rest.split('"');
-            it.next();
-            while let (Some(name), Some(_)) = (it.next(), it.next()) {
-                if !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                {
-                    names.push(name.to_owned());
-                }
-            }
-            names
-        };
-        let keywords = names_between("fn keyword(u: &str)", "\nfn ");
-        let prefixes = names_between("static PREFIXES", "\n];");
+        let keywords = super::super::utilities::KEYWORDS;
+        let prefixes: Vec<&str> = super::super::utilities::PREFIXES
+            .iter()
+            .map(|(p, _)| *p)
+            .collect();
         assert!(
             keywords.len() > 50 && prefixes.len() > 50,
             "{} {}",
@@ -265,8 +415,8 @@ mod describe_tests {
                 }
             }
         };
-        for keyword in keywords {
-            check(keyword);
+        for &keyword in keywords {
+            check(keyword.to_owned());
         }
         let samples = [
             "4",
@@ -298,5 +448,27 @@ mod describe_tests {
             missing.is_empty(),
             "accepted without a description: {missing:#?}"
         );
+    }
+
+    #[test]
+    fn describe_resolved_reports_properties_and_values() {
+        let theme = themed();
+        let gap = super::describe_resolved(&theme, "gap-4").unwrap();
+        assert_eq!(gap.properties, ["gap"]);
+        assert_eq!(gap.resolved_px, Some(16.0));
+        assert_eq!(gap.resolved_color, None);
+
+        let bg = super::describe_resolved(&theme, "bg-red-500").unwrap();
+        assert_eq!(bg.properties, ["backgroundColor"]);
+        assert_eq!(bg.resolved_px, None);
+        assert_eq!(bg.resolved_color, theme.color("red-500"));
+
+        let rounded = super::describe_resolved(&theme, "rounded-lg").unwrap();
+        assert_eq!(rounded.properties, ["borderRadius"]);
+        assert_eq!(rounded.resolved_px, Some(8.0));
+
+        let opacity = super::describe_resolved(&theme, "opacity-50").unwrap();
+        assert_eq!(opacity.properties, ["opacity"]);
+        assert_eq!(opacity.resolved_number, Some(0.5));
     }
 }

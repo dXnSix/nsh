@@ -1496,9 +1496,31 @@ static NEGATIVE: &[&str] = &[
 
 use StyleKey as K;
 
-/// Utilities without a value.
-fn keyword(u: &str) -> Option<Vec<Decl>> {
-    let d = match u {
+/// Defines [`KEYWORDS`] and [`keyword`] from a single table so reflection
+/// cannot drift from the runtime parser.
+macro_rules! define_keywords {
+    (
+        $(
+            $($name:literal)|+ => $body:expr $(,)?
+        )*
+    ) => {
+        /// Every static keyword accepted by [`keyword`].
+        pub(crate) const KEYWORDS: &[&str] = &[
+            $( $($name,)+ )*
+        ];
+
+        /// Utilities without a value.
+        fn keyword(u: &str) -> Option<Vec<Decl>> {
+            let d = match u {
+                $( $($name)|+ => $body, )*
+                _ => return None,
+            };
+            Some(vec![d])
+        }
+    };
+}
+
+define_keywords! {
         // Display and position.
         // A CSS flex container is a row; views without the class keep
         // React Native's column.
@@ -1914,9 +1936,6 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
         "object-fill" => sets(K::ObjectFit, "fill"),
         "object-none" => sets(K::ObjectFit, "none"),
         "object-scale-down" => sets(K::ObjectFit, "scale-down"),
-        _ => return None,
-    };
-    Some(vec![d])
 }
 
 /// `outline-<style>`: the style, and a medium width unless a width
@@ -2002,7 +2021,7 @@ fn filter(backdrop: bool, slot: u8, f: Filter) -> Decl {
 }
 
 /// Prefixed utilities, longest prefixes first where they overlap.
-static PREFIXES: &[(&str, Handler)] = &[
+pub(crate) static PREFIXES: &[(&str, Handler)] = &[
     // Spacing.
     ("px", |t, v, n| {
         one(spacing(K::PaddingHorizontal, t, v, n, false)?)
@@ -2794,6 +2813,41 @@ static PREFIXES: &[(&str, Handler)] = &[
     }),
     ("tint", |t, v, _| one(setc(K::TintColor, color(t, v)?))),
     ("accent", |t, v, _| one(setc(K::AccentColor, color(t, v)?))),
+];
+
+/// Bare forms without a value accepted by [`bare`] with the default theme.
+pub(crate) const BARE_KEYWORDS: &[&str] = &[
+    "shadow",
+    "drop-shadow",
+    "ring",
+    "inset-ring",
+    "border",
+    "border-x",
+    "border-y",
+    "border-t",
+    "border-r",
+    "border-b",
+    "border-l",
+    "border-s",
+    "border-e",
+    "outline",
+    "rounded",
+    "rounded-t",
+    "rounded-r",
+    "rounded-b",
+    "rounded-l",
+    "rounded-tl",
+    "rounded-tr",
+    "rounded-br",
+    "rounded-bl",
+    "rounded-s",
+    "rounded-e",
+    "rounded-ss",
+    "rounded-se",
+    "rounded-ee",
+    "rounded-es",
+    "blur",
+    "backdrop-blur",
 ];
 
 /// Forms without a value: `shadow`, `ring`, `border`, `rounded`, ...
