@@ -1403,6 +1403,9 @@ impl Ed {
     pub(crate) fn replace_current(&self, with: &str) {
         let outcome = {
             let mut st = self.st.borrow_mut();
+            if st.options.read_only {
+                return;
+            }
             let Some(index) = st.current_match() else {
                 drop(st);
                 self.find(true);
@@ -1424,6 +1427,9 @@ impl Ed {
     pub(crate) fn replace_all(&self, with: &str) -> u32 {
         let (count, outcome) = {
             let mut st = self.st.borrow_mut();
+            if st.options.read_only {
+                return 0;
+            }
             let Some(search) = st.search.clone() else {
                 return 0;
             };
