@@ -1240,6 +1240,8 @@ fn want(view: &NshView) -> (Want, Look) {
         .as_ref()
         .map(|e| &e.filters[..])
         .unwrap_or(&[]);
+    // `Filter::Blur` is baked into the image pixels here; `visual::plan_layer_filters`
+    // skips `Filter::Blur` for `Kind::Image` so bitmaps/SVGs are never double-blurred.
     let blur = nsh_core::blur_radius(filters).0;
     let own = s.image.as_ref().map_or(0.0, |i| i.options.blur_radius.0);
     let want = Want {
