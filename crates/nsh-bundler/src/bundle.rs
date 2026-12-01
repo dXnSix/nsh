@@ -11,7 +11,10 @@ use rolldown::{
     Bundler, BundlerOptions, InputItem, OutputFormat, Platform, RawMinifyOptions, SourceMapType,
     plugin::Pluginable,
 };
-use rolldown_common::{ChunkFilenamesOutputOption, CodeSplittingMode, Output, SanitizeFilename};
+use rolldown_common::{
+    ChunkFilenamesOutputOption, CodeSplittingMode, EsModuleFlag, InlineConstOption, Output,
+    OutputExports, SanitizeFilename,
+};
 
 use crate::{app_dir::app_dir, compile, compile::strip_ansi, plugin};
 
@@ -1852,12 +1855,25 @@ impl HotCache {
             cwd: Some(cwd_root.to_path_buf()),
             dir: Some(".".into()),
             format: Some(OutputFormat::Cjs),
+            // Force named CJS exports (`exports.default = ...`, `exports.Foo = ...`):
+            // with `OutputExports::Auto` (Rolldown's default), a sole entry chunk that
+            // has only `export default` (such as every `*.meta.tsx` file or default-only
+            // component module) switches to `module.exports = ...`, breaking `__nsh_hot`'s
+            // `exports` forwarding and wiping `module.default` across the running app.
+            // Also disable synthetic `__esModule` / `Symbol.toStringTag` headers so
+            // single-module entry chunks match `bundle_hot_internal`'s non-entry chunks.
+            exports: Some(OutputExports::Named),
+            es_module: Some(EsModuleFlag::Never),
             preserve_modules: Some(true),
             treeshake: rolldown_common::TreeshakeOptions::Boolean(false),
             sourcemap: Some(SourceMapType::Hidden),
             ..Default::default()
         };
         setup.resolve.apply(&mut bundler_options, false);
+        bundler_options
+            .optimization
+            .get_or_insert_with(Default::default)
+            .inline_const = Some(InlineConstOption::Bool(false));
         if let Some(context) = context {
             let defines = context.define_constants();
             if !defines.is_empty() {
@@ -1897,7 +1913,7 @@ impl HotCache {
             .module_ids
             .iter()
             .any(|m| m.as_str().starts_with('\0'));
-        if embedded || chunk.code.contains("__toESM") {
+        if embedded || chunk.code.contains("__toESM") || chunk.code.contains("module.exports") {
             return Ok(None);
         }
 
@@ -2084,8 +2100,12 @@ async fn bundle_hot_internal(
         dir: Some(".".into()),
         // One CommonJS chunk per module: modules can be replaced one by
         // one, and imports are read at use (`dep.name`), so a module run
-        // again in place is seen by its importers.
+        // again in place is seen by its importers. Always use named CJS
+        // exports (`exports.default`, `exports.Foo`) so `__nsh_hot`'s
+        // `exports` forwarding never loses a default-only export.
         format: Some(OutputFormat::Cjs),
+        exports: Some(OutputExports::Named),
+        es_module: Some(EsModuleFlag::Never),
         preserve_modules: Some(true),
         // An entry kept outside its app: the app's modules are named from
         // its directory, as its own entry names them, not from the folder
@@ -2111,6 +2131,14 @@ async fn bundle_hot_internal(
         ..Default::default()
     };
     setup.resolve.apply(&mut bundler_options, false);
+    // Keep exported primitive constants (`export const FOO = "v1"`) as live
+    // `dep.FOO` property reads instead of inlining them into importer chunks:
+    // otherwise editing a constant on `try_single_module_fast_path` leaves
+    // importers stuck on the stale inlined literal.
+    bundler_options
+        .optimization
+        .get_or_insert_with(Default::default)
+        .inline_const = Some(InlineConstOption::Bool(false));
     if let Some(context) = context {
         let defines = context.define_constants();
         if !defines.is_empty() {
@@ -4313,6 +4341,504 @@ mod hot_cache_tests {
             incremental.elapsed_ms,
             uncached.elapsed_ms / incremental.elapsed_ms.max(0.01),
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_hot_cache_preserves_default_export_for_globbed_meta_and_default_components() {
+        let base = std::env::temp_dir().join(format!(
+            "nsh-hot-cache-default-export-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("app");
+        let stage_dir = base.join("stage");
+        std::fs::create_dir_all(dir.join("src/components")).unwrap();
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "MetaDefaultTest" }"#).unwrap();
+
+        let comp = dir.join("src/components/Header.tsx");
+        let meta = dir.join("src/components/Header.meta.tsx");
+        let default_comp = dir.join("src/components/Banner.tsx");
+        let mixed = dir.join("src/components/Mixed.ts");
+        let entry = stage_dir.join("Stage.tsx");
+
+        std::fs::write(
+            &comp,
+            "import { Text } from \"nsh\";\n\
+             export function Header(p: { title: string }) {\n\
+               return <Text>{p.title}</Text>;\n\
+             }\n",
+        )
+        .unwrap();
+        let meta_source = |editable: &str| {
+            format!(
+                "import {{ Header }} from \"./Header\";\n\
+                 export default [\n\
+                   {{ id: \"header\", editable: \"{editable}\", component: Header }},\n\
+                   {{ id: \"trip-planner\", editable: \"full\", component: Header }},\n\
+                 ] as const;\n"
+            )
+        };
+        std::fs::write(&meta, meta_source("full")).unwrap();
+        std::fs::write(
+            &default_comp,
+            "import { Text } from \"nsh\";\n\
+             export default function Banner() {\n\
+               return <Text>banner-v1</Text>;\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &mixed,
+            "export const TAG = \"tag-v1\";\nexport default { kind: \"mixed-v1\" };\n",
+        )
+        .unwrap();
+        let banner_abs = default_comp.to_string_lossy().replace('\\', "/");
+        let mixed_abs = mixed.to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            &entry,
+            format!(
+                "import {{ mount, View }} from \"nsh\";\n\
+                 import Banner from \"{banner_abs}\";\n\
+                 import mixedDefault, {{ TAG }} from \"{mixed_abs}\";\n\
+                 const previews = import.meta.glob(\"/**/*.meta.tsx\");\n\
+                 (globalThis as any).__checkMeta = () => previews[\"/src/components/Header.meta.tsx\"]();\n\
+                 (globalThis as any).__checkMixed = () => mixedDefault.kind + ':' + TAG;\n\
+                 export function Stage() {{ return <View><Banner /></View>; }}\n\
+                 mount(Stage);\n"
+            ),
+        )
+        .unwrap();
+
+        let mut cache = HotCache::new().unwrap();
+        let first = cache.bundle(&entry, Some(&dir), &[], None, &[]).unwrap();
+
+        let host = nsh_js::Host::new().unwrap();
+        let (initial_script, _) = first.script();
+        host.eval_source(&initial_script).unwrap();
+
+        // Before patch: `default` export is the array with `editable: "full"`.
+        host.eval_source(
+            "globalThis.__before = null; \
+             globalThis.__checkMeta().then(m => { globalThis.__before = m && m.default ? m.default[0].editable : 'MISSING'; });",
+        )
+        .unwrap();
+        host.run_jobs();
+        host.eval_source(
+            "if (globalThis.__before !== 'full') throw new Error('before=' + globalThis.__before);",
+        )
+        .unwrap();
+
+        // Consecutive meta edits ("full" -> "styles" -> "none" -> "full") all stay on fast path
+        // and preserve `module.default` with both entries intact.
+        let mut prev = first.clone();
+        for mode in ["styles", "none", "full"] {
+            std::fs::write(&meta, meta_source(mode)).unwrap();
+            let next = cache
+                .bundle(&entry, Some(&dir), &[], None, std::slice::from_ref(&meta))
+                .unwrap();
+            let stats = cache.last_stats();
+            assert!(
+                stats.single_module_fast_path,
+                "meta edit to {mode} should stay on fast path: {stats:?}"
+            );
+            let next_meta_code = next
+                .modules
+                .iter()
+                .find(|m| m.id.contains("Header.meta"))
+                .unwrap()
+                .code
+                .clone();
+            assert!(
+                !next_meta_code.contains("module.exports"),
+                "fast-path chunk must never emit module.exports:\n{next_meta_code}"
+            );
+            assert!(
+                next_meta_code.contains("exports.default ="),
+                "fast-path chunk must preserve named exports.default:\n{next_meta_code}"
+            );
+            let HotPatch::Update { code: patch, .. } = next.patch(&prev) else {
+                panic!("expected HotPatch::Update for meta edit to {mode}");
+            };
+            host.eval_source(&patch).unwrap();
+            host.eval_source(
+                "globalThis.__after = null; \
+                 globalThis.__checkMeta().then(m => { globalThis.__after = m && m.default ? m.default[0].editable + ':' + m.default.length + ':' + typeof m.default[0].component : 'MISSING:' + JSON.stringify(Object.keys(m || {})); });",
+            )
+            .unwrap();
+            host.run_jobs();
+            let expected = format!("{mode}:2:function");
+            host.eval_source(&format!(
+                "if (globalThis.__after !== '{expected}') throw new Error('after=' + globalThis.__after);"
+            ))
+            .unwrap();
+            prev = next;
+        }
+
+        // Default-export-only component edit stays on fast path and updates live tree.
+        std::fs::write(
+            &default_comp,
+            "import { Text } from \"nsh\";\n\
+             export default function Banner() {\n\
+               return <Text>banner-v2</Text>;\n\
+             }\n",
+        )
+        .unwrap();
+        let after_banner = cache
+            .bundle(
+                &entry,
+                Some(&dir),
+                &[],
+                None,
+                std::slice::from_ref(&default_comp),
+            )
+            .unwrap();
+        assert!(cache.last_stats().single_module_fast_path);
+        let HotPatch::Update {
+            code: banner_patch, ..
+        } = after_banner.patch(&prev)
+        else {
+            panic!("expected HotPatch::Update for default-export component edit");
+        };
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        host.eval_source(&banner_patch).unwrap();
+        ops.clear();
+        host.take_ops(&mut ops);
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                nsh_core::Op::CreateText { text, .. } | nsh_core::Op::SetText { text, .. } if text == "banner-v2"
+            )),
+            "fast-path hot patch for default-export component must update live tree: {ops:?}"
+        );
+
+        // Mixed default + named export edit stays on fast path and updates both bindings.
+        std::fs::write(
+            &mixed,
+            "export const TAG = \"tag-v2\";\nexport default { kind: \"mixed-v2\" };\n",
+        )
+        .unwrap();
+        let after_mixed = cache
+            .bundle(&entry, Some(&dir), &[], None, std::slice::from_ref(&mixed))
+            .unwrap();
+        assert!(cache.last_stats().single_module_fast_path);
+        let HotPatch::Update {
+            code: mixed_patch, ..
+        } = after_mixed.patch(&after_banner)
+        else {
+            panic!("expected HotPatch::Update for mixed export edit");
+        };
+        host.eval_source(&mixed_patch).unwrap();
+        host.eval_source(
+            "if (globalThis.__checkMixed() !== 'mixed-v2:tag-v2') throw new Error('mixed=' + globalThis.__checkMixed());",
+        )
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn incremental_hot_cache_preserves_reexports_const_updates_and_jsx_meta() {
+        let base =
+            std::env::temp_dir().join(format!("nsh-hot-cache-edge-probes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("app");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "EdgeProbe" }"#).unwrap();
+
+        let other = dir.join("src/Other.ts");
+        let reexport_default = dir.join("src/ReexportDefault.ts");
+        let reexport_default_as = dir.join("src/ReexportDefaultAs.ts");
+        let reexport_all = dir.join("src/ReexportAll.ts");
+        let reexport_named = dir.join("src/ReexportNamed.ts");
+        let ns_import = dir.join("src/NsImport.ts");
+        let def_import = dir.join("src/DefImport.ts");
+        let jsx_meta = dir.join("src/JsxMeta.meta.tsx");
+        let entry = dir.join("App.tsx");
+
+        std::fs::write(
+            &other,
+            "export const NAMED = \"named-v1\";\nexport default { kind: \"other-default-v1\" };\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &reexport_default,
+            "export { default } from \"./Other\";\nexport const VER = \"v1\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &reexport_default_as,
+            "export { default as OtherDef } from \"./Other\";\nexport const VER = \"v1\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &reexport_all,
+            "export * from \"./Other\";\nexport const LOCAL = \"v1\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &reexport_named,
+            "export { NAMED } from \"./Other\";\nexport const LOCAL = \"v1\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &ns_import,
+            "import * as O from \"./Other\";\nexport const READ = () => O.NAMED + ':' + (O.default ? O.default.kind : 'NO_DEFAULT') + ':v1';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &def_import,
+            "import Other from \"./Other\";\nexport const READ = () => (Other && Other.kind ? Other.kind : 'BAD:' + JSON.stringify(Other)) + ':v1';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &jsx_meta,
+            "import { Text } from \"nsh\";\n\
+             export default {\n\
+               id: \"jsx-meta\",\n\
+               editable: \"full\",\n\
+               states: { Default: { props: { badge: () => <Text>badge-v1</Text> } } },\n\
+             };\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &entry,
+            "import { mount, View } from \"nsh\";\n\
+             import ReDef, { VER as V1 } from \"./src/ReexportDefault\";\n\
+             import { OtherDef, VER as V2 } from \"./src/ReexportDefaultAs\";\n\
+             import { NAMED as AllNamed, LOCAL as AllLocal } from \"./src/ReexportAll\";\n\
+             import { NAMED as RNamed, LOCAL as RLocal } from \"./src/ReexportNamed\";\n\
+             import { READ as NsRead } from \"./src/NsImport\";\n\
+             import { READ as DefRead } from \"./src/DefImport\";\n\
+             const previews = import.meta.glob(\"/**/*.meta.tsx\");\n\
+             (globalThis as any).__probe = () => ({\n\
+               reDef: ReDef && ReDef.kind ? ReDef.kind : 'BAD:' + JSON.stringify(ReDef),\n\
+               reDefVer: V1,\n\
+               reDefAs: OtherDef && OtherDef.kind ? OtherDef.kind : 'BAD:' + JSON.stringify(OtherDef),\n\
+               reDefAsVer: V2,\n\
+               all: AllNamed + ':' + AllLocal,\n\
+               named: RNamed + ':' + RLocal,\n\
+               ns: NsRead(),\n\
+               def: DefRead(),\n\
+             });\n\
+             (globalThis as any).__meta = () => previews[\"/src/JsxMeta.meta.tsx\"]();\n\
+             export function App() { return <View />; }\n\
+             mount(App);\n",
+        )
+        .unwrap();
+
+        let mut cache = HotCache::new().unwrap();
+        let mut prev = cache.bundle(&entry, None, &[], None, &[]).unwrap();
+        let host = nsh_js::Host::new().unwrap();
+        let (init, _) = prev.script();
+        host.eval_source(&init).unwrap();
+
+        let check = |host: &nsh_js::Host, label: &str| {
+            host.eval_source("globalThis.__out = JSON.stringify(globalThis.__probe());")
+                .unwrap();
+            host.eval_source(&format!(
+                "const p = JSON.parse(globalThis.__out);\n\
+                 if (p.reDef !== 'other-default-v1') throw new Error('{label} reDef=' + p.reDef);\n\
+                 if (p.reDefAs !== 'other-default-v1') throw new Error('{label} reDefAs=' + p.reDefAs);\n\
+                 if (!p.all.startsWith('named-v1:')) throw new Error('{label} all=' + p.all);\n\
+                 if (!p.named.startsWith('named-v1:')) throw new Error('{label} named=' + p.named);\n\
+                 if (!p.ns.startsWith('named-v1:other-default-v1:')) throw new Error('{label} ns=' + p.ns);\n\
+                 if (!p.def.startsWith('other-default-v1:')) throw new Error('{label} def=' + p.def);"
+            ))
+            .unwrap();
+        };
+        check(&host, "initial");
+
+        let edits: Vec<(&str, &std::path::PathBuf, &str, &str, bool)> = vec![
+            (
+                "ReexportDefault",
+                &reexport_default,
+                "export { default } from \"./Other\";\nexport const VER = \"v2\";\n",
+                "reDefVer:v2",
+                false,
+            ),
+            (
+                "ReexportDefaultAs",
+                &reexport_default_as,
+                "export { default as OtherDef } from \"./Other\";\nexport const VER = \"v2\";\n",
+                "reDefAsVer:v2",
+                false,
+            ),
+            (
+                "ReexportAll",
+                &reexport_all,
+                "export * from \"./Other\";\nexport const LOCAL = \"v2\";\n",
+                "all:named-v1:v2",
+                true,
+            ),
+            (
+                "ReexportNamed",
+                &reexport_named,
+                "export { NAMED } from \"./Other\";\nexport const LOCAL = \"v2\";\n",
+                "named:named-v1:v2",
+                true,
+            ),
+            (
+                "NsImport",
+                &ns_import,
+                "import * as O from \"./Other\";\nexport const READ = () => O.NAMED + ':' + (O.default ? O.default.kind : 'NO_DEFAULT') + ':v2';\n",
+                "ns:named-v1:other-default-v1:v2",
+                false,
+            ),
+            (
+                "DefImport",
+                &def_import,
+                "import Other from \"./Other\";\nexport const READ = () => (Other && Other.kind ? Other.kind : 'BAD:' + JSON.stringify(Other)) + ':v2';\n",
+                "def:other-default-v1:v2",
+                false,
+            ),
+        ];
+
+        for (label, path, next_src, expect_kv, expect_fast_path) in edits {
+            std::fs::write(path, next_src).unwrap();
+            let next = cache
+                .bundle(&entry, None, &[], None, std::slice::from_ref(path))
+                .unwrap();
+            let stats = cache.last_stats();
+            assert_eq!(
+                stats.single_module_fast_path, expect_fast_path,
+                "{label}: unexpected fast_path={stats:?}"
+            );
+            let HotPatch::Update { code: patch, .. } = next.patch(&prev) else {
+                panic!("{label}: expected HotPatch::Update");
+            };
+            host.eval_source(&patch).unwrap();
+            check(&host, label);
+            let (k, v) = expect_kv.split_once(':').unwrap();
+            host.eval_source(&format!(
+                "const p = globalThis.__probe();\n\
+                 if (p['{k}'] !== '{v}') throw new Error('{label} expected {k}={v}, got ' + p['{k}'] + ' full=' + JSON.stringify(p));"
+            ))
+            .unwrap();
+            prev = next;
+        }
+
+        // Single-object `*.meta.tsx` with JSX in state props stays on fast path without `__esModule`.
+        std::fs::write(
+            &jsx_meta,
+            "import { Text } from \"nsh\";\n\
+             export default {\n\
+               id: \"jsx-meta\",\n\
+               editable: \"styles\",\n\
+               states: { Default: { props: { badge: () => <Text>badge-v2</Text> } } },\n\
+             };\n",
+        )
+        .unwrap();
+        let next = cache
+            .bundle(&entry, None, &[], None, std::slice::from_ref(&jsx_meta))
+            .unwrap();
+        assert!(cache.last_stats().single_module_fast_path);
+        let chunk = next
+            .modules
+            .iter()
+            .find(|m| m.id.contains("JsxMeta"))
+            .unwrap();
+        assert!(
+            !chunk.code.contains("__esModule"),
+            "fast-path chunk must not inject __esModule:\n{}",
+            chunk.code
+        );
+        let HotPatch::Update { code: patch, .. } = next.patch(&prev) else {
+            panic!("JsxMeta: expected HotPatch::Update");
+        };
+        host.eval_source(&patch).unwrap();
+        host.eval_source(
+            "globalThis.__m = null; globalThis.__meta().then(m => { globalThis.__m = m && m.default ? m.default.editable + ':' + typeof m.default.states.Default.props.badge + ':' + Object.getOwnPropertyNames(m).join(',') : 'MISSING'; });",
+        )
+        .unwrap();
+        host.run_jobs();
+        host.eval_source(
+            "if (globalThis.__m !== 'styles:function:default') throw new Error('JsxMeta=' + globalThis.__m);",
+        )
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn incremental_hot_cache_relinks_when_importing_new_binding_from_same_module() {
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-hot-cache-new-named-import-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "NewImportProbe" }"#).unwrap();
+
+        let comps = dir.join("src/Comps.tsx");
+        let meta = dir.join("src/Comps.meta.tsx");
+        let entry = dir.join("App.tsx");
+
+        std::fs::write(
+            &comps,
+            "import { Text } from \"nsh\";\n\
+             export function Header() { return <Text>Header</Text>; }\n\
+             export function Footer() { return <Text>Footer</Text>; }\n\
+             export function unusedHelper() { return \"helper-ok\"; }\n\
+             export const UNUSED_CONST = \"const-ok\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &meta,
+            "import { Header } from \"./Comps\";\n\
+             export default [{ id: \"header\", component: Header }] as const;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &entry,
+            "import { mount, View } from \"nsh\";\n\
+             const previews = import.meta.glob(\"/**/*.meta.tsx\");\n\
+             (globalThis as any).__meta = () => previews[\"/src/Comps.meta.tsx\"]();\n\
+             export function App() { return <View />; }\n\
+             mount(App);\n",
+        )
+        .unwrap();
+
+        let mut cache = HotCache::new().unwrap();
+        let first = cache.bundle(&entry, None, &[], None, &[]).unwrap();
+        let host = nsh_js::Host::new().unwrap();
+        let (init, _) = first.script();
+        host.eval_source(&init).unwrap();
+
+        // Edit Comps.meta.tsx to ALSO import `Footer`, `unusedHelper`, and `UNUSED_CONST`
+        // from `./Comps` (same module specifier, previously unimported exports).
+        std::fs::write(
+            &meta,
+            "import { Header, Footer, unusedHelper, UNUSED_CONST } from \"./Comps\";\n\
+             export default [\n\
+               { id: \"header\", component: Header, tag: unusedHelper() + ':' + UNUSED_CONST },\n\
+               { id: \"footer\", component: Footer },\n\
+             ] as const;\n",
+        )
+        .unwrap();
+        let next = cache
+            .bundle(&entry, None, &[], None, std::slice::from_ref(&meta))
+            .unwrap();
+        assert!(
+            !cache.last_stats().single_module_fast_path,
+            "adding newly imported bindings from an existing specifier must relink the exporter"
+        );
+        let HotPatch::Update { code: patch, .. } = next.patch(&first) else {
+            panic!("expected HotPatch::Update");
+        };
+        host.eval_source(&patch).unwrap();
+        host.eval_source(
+            "globalThis.__res = null; globalThis.__meta().then(m => { globalThis.__res = m && m.default ? m.default.map(x => x.id + ':' + typeof x.component + (x.tag ? ':' + x.tag : '')).join(',') : 'MISSING'; });",
+        )
+        .unwrap();
+        host.run_jobs();
+        host.eval_source(
+            "if (globalThis.__res !== 'header:function:helper-ok:const-ok,footer:function') throw new Error('res=' + globalThis.__res);",
+        )
+        .unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

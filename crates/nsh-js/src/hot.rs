@@ -461,7 +461,12 @@ fn run(cx: Ctx, id: &str) -> R<()> {
     let left = with(cx, |h| h.pending.remove(id).unwrap_or_default());
     undo_renders(cx, left);
     ran?;
-    if !js::same(exports.raw(), kept.raw()) {
+    let exported = get(cx, module.raw(), "exports")?;
+    // SAFETY: an inline tag check.
+    let exported_is_object = unsafe { qjs::JS_IsObject(exported.raw()) };
+    if exported_is_object && !js::same(exported.raw(), kept.raw()) {
+        forward(cx, &kept, &exported)?;
+    } else if !exported_is_object && !js::same(exports.raw(), kept.raw()) {
         forward(cx, &kept, &exports)?;
     }
     let accepts = accepts(cx, id, &kept)?;
@@ -844,5 +849,35 @@ mod kept_tests {
             op,
             nsh_core::Op::CreateText { text, .. } if text == "undefined"
         )));
+    }
+
+    #[test]
+    fn module_exports_reassignment_is_forwarded_across_updates() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import "nsh:hot";
+            __nsh_hot.define("dep", (module, exports, require) => {
+                module.exports = { label: "v1", count: 1 };
+            }, false);
+            __nsh_hot.define("main", (module, exports, require) => {
+                const dep = require("./dep");
+                globalThis.__seen = () => `${dep.label}:${dep.count}`;
+            }, false);
+            __nsh_hot.start("main", {});
+            if (globalThis.__seen() !== "v1:1") {
+                throw new Error("initial=" + globalThis.__seen());
+            }
+            __nsh_hot.update({
+                dep: (module, exports, require) => {
+                    module.exports = { label: "v2", count: 2 };
+                },
+            });
+            if (globalThis.__seen() !== "v2:2") {
+                throw new Error("updated=" + globalThis.__seen());
+            }
+            "#,
+        )
+        .unwrap();
     }
 }

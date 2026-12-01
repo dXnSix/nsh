@@ -92,6 +92,10 @@ impl NativeModules {
 pub(crate) struct ModuleSignature {
     /// Sorted static import specifiers remaining after TypeScript/JSX elision.
     pub(crate) imports: Vec<String>,
+    /// Sorted imported symbol bindings (`"<spec>:<imported>"`, `"<spec>:default"`, `"<spec>:*"`),
+    /// so adding a newly-used import from an already-imported module triggers a full relink
+    /// (Rolldown omits unimported exports from non-entry CJS chunks).
+    pub(crate) import_bindings: Vec<String>,
     /// Sorted exported symbol names (`"default"`, named exports, `"*:<spec>"`, `"reexport:<spec>"`).
     pub(crate) exports: Vec<String>,
     /// Whether the compiled module contains dynamic `import(...)` expressions.
@@ -181,7 +185,7 @@ pub(crate) fn compile_native(
     if source_type.is_typescript() || source_type.is_jsx() {
         elide_unused_imports(&mut program, &scoping);
     }
-    let mut signature = extract_module_signature(&program);
+    let mut signature = extract_module_signature(&program, modules);
     let out = Codegen::new()
         .with_options(CodegenOptions {
             source_map_path: Some(path.to_path_buf()),
@@ -199,8 +203,11 @@ pub(crate) fn compile_native(
 
 /// Extracts the sorted static import specifiers and exported names of `program`
 /// (after TypeScript stripping, JSX lowering, and unused-import elision).
-fn extract_module_signature(program: &oxc::ast::ast::Program<'_>) -> ModuleSignature {
-    use oxc::ast::ast::{BindingPattern, Declaration, Statement};
+fn extract_module_signature(
+    program: &oxc::ast::ast::Program<'_>,
+    modules: &NativeModules,
+) -> ModuleSignature {
+    use oxc::ast::ast::{BindingPattern, Declaration, ImportDeclarationSpecifier, Statement};
 
     fn collect_binding(pat: &BindingPattern<'_>, out: &mut Vec<String>) {
         match pat {
@@ -230,7 +237,45 @@ fn extract_module_signature(program: &oxc::ast::ast::Program<'_>) -> ModuleSigna
         match statement {
             Statement::ImportDeclaration(import) => {
                 if !import.import_kind.is_type() {
-                    sig.imports.push(import.source.value.to_string());
+                    let source = import.source.value.as_str();
+                    sig.imports.push(source.to_owned());
+                    // Native modules always expose their full export namespace at runtime
+                    // (and JSX edits routinely add/remove `nsh:rt` helpers like `text`).
+                    // Only track per-binding imports for bundled modules whose unused exports
+                    // Rolldown may omit from their chunk.
+                    #[cfg(feature = "bundle")]
+                    let track_bindings = !modules.contains(source);
+                    #[cfg(not(feature = "bundle"))]
+                    let track_bindings = {
+                        let _ = modules;
+                        true
+                    };
+                    if track_bindings {
+                        match &import.specifiers {
+                            Some(specifiers) if !specifiers.is_empty() => {
+                                for spec in specifiers {
+                                    match spec {
+                                        ImportDeclarationSpecifier::ImportSpecifier(s)
+                                            if !s.import_kind.is_type() =>
+                                        {
+                                            sig.import_bindings
+                                                .push(format!("{source}:{}", s.imported.name()));
+                                        }
+                                        ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => {
+                                            sig.import_bindings.push(format!("{source}:default"));
+                                        }
+                                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => {
+                                            sig.import_bindings.push(format!("{source}:*"));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {
+                                sig.import_bindings.push(format!("{source}:side-effect"));
+                            }
+                        }
+                    }
                 }
             }
             Statement::ExportDeclaration(export) => match &export.declaration {
@@ -268,6 +313,11 @@ fn extract_module_signature(program: &oxc::ast::ast::Program<'_>) -> ModuleSigna
                 sig.imports.push(export.source.value.to_string());
                 for spec in &export.specifiers {
                     if !spec.export_kind.is_type() {
+                        sig.import_bindings.push(format!(
+                            "{}:{}",
+                            export.source.value,
+                            spec.local.name()
+                        ));
                         sig.exports.push(format!(
                             "reexport:{}:{}",
                             export.source.value,
@@ -281,6 +331,8 @@ fn extract_module_signature(program: &oxc::ast::ast::Program<'_>) -> ModuleSigna
             }
             Statement::ExportAllDeclaration(export) if !export.export_kind.is_type() => {
                 sig.imports.push(export.source.value.to_string());
+                sig.import_bindings
+                    .push(format!("{}:*", export.source.value));
                 let label = match &export.exported {
                     Some(as_name) => format!("*:{}:{}", export.source.value, as_name.name()),
                     None => format!("*:{}", export.source.value),
@@ -292,6 +344,8 @@ fn extract_module_signature(program: &oxc::ast::ast::Program<'_>) -> ModuleSigna
     }
     sig.imports.sort();
     sig.imports.dedup();
+    sig.import_bindings.sort();
+    sig.import_bindings.dedup();
     sig.exports.sort();
     sig.exports.dedup();
     sig
