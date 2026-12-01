@@ -128,9 +128,10 @@ pub fn TabBar(props: TabBarProps, cx: Scope<TabBarEvent>) -> impl IntoElement {
         .prop("hidden", move || JsonValue::Bool(props.hidden.get()))
         // One color, for the appearance shown: sent again when either changes.
         .prop("tint", || {
-            tokens()
-                .role(crate::element::role::PRIMARY)
-                .map_or(JsonValue::Null, |primary| color(primary).to_hex().into())
+            let primary = crate::element::use_look_provider::<dyn crate::element::CoreLookProvider>()
+                .map(|p| p.core().primary)
+                .or_else(|| tokens().color("primary"));
+            primary.map_or(JsonValue::Null, |primary| color(primary).to_hex().into())
         })
         .on_native_event(move |event: &NativeEvent| {
             if &*event.name == "change"

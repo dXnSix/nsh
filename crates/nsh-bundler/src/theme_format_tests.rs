@@ -19,32 +19,14 @@ const DOCUMENT: &str = r##"{
     },
     "modifiers": { "colorMode": { "default": "light", "contexts": {
         "light": {}, "dark": { "brand": "#654321" } } } },
-    "resolutionOrder": ["colorMode"],
-    "roles": { "banner": "brand" }
+    "resolutionOrder": ["colorMode"]
 }"##;
 
-const OVERRIDES: &str = r##"{ "values": { "corner": 10 }, "roles": { "popover": "brand" } }"##;
+const OVERRIDES: &str = r##"{ "values": { "corner": 10 } }"##;
 
-/// A design system's roles: what its components read.
-#[allow(unreachable_pub, reason = "as a UI set's crate writes its roles")]
-mod kit {
-    use nsh_core::element::{Role, Typography};
-
-    nsh_core::roles! {
-        /// A banner's surface.
-        pub BANNER: Role = "banner" required,
-        /// A title's text style.
-        pub TITLE: Role<Typography> = "title",
-        pub MOTION: Role<std::time::Duration> = "motion",
-        pub BETA: Role<bool> = "beta",
-    }
-}
-
-/// The design system's set: its roles, and a document of its own when
-/// `document` is given.
+/// The design system's set, with a document of its own when `document` is given.
 fn kit_set(document: Option<&'static str>) -> SetDescription {
     let mut registry = Registry::ui_set("kit/native");
-    registry.roles(kit::all());
     if let Some(document) = document {
         registry.theme_document(document);
     }
@@ -308,67 +290,12 @@ fn a_theme_that_is_no_document_ships_none() {
 }
 
 #[test]
-fn class_checks_read_the_active_document_and_the_sets_roles() {
-    const CLASSES: &str = "bg-brand bg-banner bg-(--banner) rounded-(--corner) bg-popover";
-    // The set's document maps its role `banner`: a bare color class and a
-    // variable read it.
+fn class_checks_read_the_active_document_tokens_directly() {
+    const CLASSES: &str = "bg-brand rounded-corner rounded-(--corner) bg-popover";
     assert_eq!(
         unknown(&[], &[kit_set(Some(DOCUMENT))], CLASSES),
         ["bg-popover"]
     );
-    // The app's overrides map `popover` too.
-    let config = format!(r#"{{ "themeOverrides": {OVERRIDES} }}"#);
-    assert!(
-        unknown(
-            &[("nsh.json", &config)],
-            &[kit_set(Some(DOCUMENT))],
-            CLASSES
-        )
-        .is_empty()
-    );
-    // A mapping onto a token of a type the set's role doesn't read is
-    // left out and warned of; the class reads nothing.
-    let wrong = r##"{ "tokens": {
-        "brand": { "kind": "color", "value": "#123456" },
-        "corner": { "kind": "number", "value": 6 }
-    }, "roles": { "banner": "corner" } }"##;
-    let files = [
-        ("nsh.json", r#"{ "theme": "theme.json" }"#),
-        ("theme.json", wrong),
-    ];
-    assert_eq!(
-        unknown(&files, &[kit_set(None)], "bg-banner bg-(--banner)"),
-        ["bg-banner", "bg-(--banner)"]
-    );
-    let theme = theme_of(&files, &[kit_set(None)]);
-    assert!(
-        theme
-            .warnings
-            .iter()
-            .any(|w| w.starts_with("theme.json#/roles/banner: role-type: ")),
-        "{:?}",
-        theme.warnings
-    );
-}
-
-#[test]
-fn a_required_role_the_apps_document_leaves_unmapped_is_warned_of() {
-    let document = r##"{ "tokens": { "page": { "kind": "color", "value": "#ffffff" } } }"##;
-    let theme = ("theme.json".to_owned(), document.to_owned());
-    let warnings = read_app_theme(Some(&theme), None, &[kit_set(None)]).warnings;
-    assert!(
-        warnings
-            .iter()
-            .any(|w| w.starts_with("theme.json#/roles/banner: role-unmapped: ")),
-        "{warnings:?}"
-    );
-    // Mapped by the overrides, it is mapped.
-    let overrides = (
-        "nsh.json#/themeOverrides".to_owned(),
-        r#"{ "roles": { "banner": "page" } }"#.to_owned(),
-    );
-    let warnings = read_app_theme(Some(&theme), Some(&overrides), &[kit_set(None)]).warnings;
-    assert!(warnings.is_empty(), "{warnings:?}");
 }
 
 #[test]
@@ -575,20 +502,4 @@ fn modifiers_d_ts_lists_each_modifiers_contexts() {
         declaration.contains("declare module \"nsh\" {\n  interface ThemeModifiers {\n    \"colorMode\": \"light\" | \"dark\";\n  }\n}"),
         "{declaration}"
     );
-}
-
-#[test]
-fn roles_d_ts_types_each_role_and_says_whether_it_is_required() {
-    let declaration = crate::roles_declaration(&[kit_set(None)]).unwrap();
-    for line in [
-        "    /** A banner's surface. Required: every theme maps it. */\n    \"banner\": string;\n",
-        // A compound role: the object `role()` gives.
-        "    /** A title's text style. Optional: unmapped, it reads the token of its own name. */\n    \"title\": { fontFamily?: string; fontSize: number; fontWeight?: number; lineHeight?: number | `${number}px`; letterSpacing?: number };\n",
-        "    /** Optional: unmapped, it reads the token of its own name. */\n    \"motion\": `${number}ms`;\n",
-        "    /** Optional: unmapped, it reads the token of its own name. */\n    \"beta\": boolean;\n",
-        // The core's own are there too.
-        "    \"font-sans\": string;\n",
-    ] {
-        assert!(declaration.contains(line), "{line}\n{declaration}");
-    }
 }

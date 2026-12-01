@@ -11,10 +11,12 @@ use super::{GROUP_VARIANT_STATES, IGNORED_KEYWORDS, STATIC_VARIANTS, Theme, them
 /// Metadata for a Tailwind theme namespace (e.g. `"spacing-"` -> `["gap-", "p-", ...]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NamespaceMeta {
-    /// The role prefix for this namespace (always ends with `-`, e.g. `"spacing-"`).
+    /// Optional token prefix stripped for this namespace (always ends with `-`, e.g. `"spacing-"`).
     pub prefix: &'static str,
     /// The utility prefixes served by this namespace (each ends with `-`, e.g. `"gap-"`).
     pub utilities: &'static [&'static str],
+    /// The token value types accepted by this namespace.
+    pub accepts: &'static [nsh_theme::ValueType],
 }
 
 /// Metadata for a prefixed Tailwind utility (e.g. `"gap-"`, `"bg-"`, `"rounded-"`).
@@ -45,8 +47,9 @@ static NAMESPACE_META: LazyLock<Vec<NamespaceMeta>> = LazyLock::new(|| {
             let utilities: Vec<&'static str> =
                 ns.utilities.iter().map(|u| leak_with_dash(u)).collect();
             NamespaceMeta {
-                prefix: ns.role,
+                prefix: ns.prefix,
                 utilities: Box::leak(utilities.into_boxed_slice()),
+                accepts: ns.accepts,
             }
         })
         .collect()
@@ -60,7 +63,7 @@ static UTILITY_PREFIX_META: LazyLock<Vec<UtilityPrefixMeta>> = LazyLock::new(|| 
         let namespace = theme::NAMESPACES
             .iter()
             .find(|ns| ns.utilities.contains(&raw_prefix))
-            .map(|ns| ns.role);
+            .map(|ns| ns.prefix);
         let accepts_color =
             utilities::parse(&default_theme, &format!("{raw_prefix}-red-500")).is_some();
         let accepts_spacing = namespace == Some("spacing-")

@@ -18,7 +18,7 @@ fn a_dependent_build_script_sees_whether_inspect_is_on() {
     std::fs::create_dir_all(dir.join("src")).unwrap();
     let manifest = std::fs::read_to_string(core.join("tests/inspect_links/Cargo.toml.in"))
         .unwrap()
-        .replace("@CORE@", core.to_str().unwrap());
+        .replace("@CORE@", &core.to_str().unwrap().replace('\\', "/"));
     std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
     for file in ["build.rs", "src/lib.rs"] {
         std::fs::copy(core.join("tests/inspect_links").join(file), dir.join(file)).unwrap();

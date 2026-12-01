@@ -257,19 +257,6 @@ pub(super) fn document(
         document.insert_modifier(name, modifier);
     }
 
-    // Rule 6: the roles, onto the tokens written.
-    let mut roles: Vec<(&str, &str)> = old.under.roles().collect();
-    roles.sort_unstable();
-    for (role, token) in roles {
-        if document.token(token).is_some() {
-            document.set_role(role, token);
-        } else {
-            inexpressible(
-                pointer(&["roles", role]),
-                format!("the role `{role}` is mapped onto `{token}`, which is no token; left out"),
-            );
-        }
-    }
     let mut recovered: Vec<String> = recovered.into_keys().map(str::to_owned).collect();
     recovered.sort_unstable();
     (document, recovered)

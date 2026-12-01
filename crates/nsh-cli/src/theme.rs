@@ -17,7 +17,7 @@ use std::{
 
 use anyhow::Context as _;
 use clap::Subcommand;
-use nsh_core::element::{RoleSpec, Tokens, description::SetDescription, theme_convert};
+use nsh_core::element::{Tokens, description::SetDescription, theme_convert};
 use nsh_theme::{Diagnostic, Patch, Selection, ThemeDocument, code};
 
 /// What `--over` takes for nsh-base's default as it was in the old format,
@@ -133,14 +133,10 @@ fn check(file: &Path, patch: bool, app: Option<&Path>) -> anyhow::Result<()> {
         }
         None => (None, crate::ui_sets()),
     };
-    let declarations: Vec<RoleSpec> = sets
-        .iter()
-        .flat_map(|set| set.roles.iter().cloned())
-        .collect();
     let diagnostics = match dir {
-        Some(dir) if patch => check_patch(&text, active_document(&dir, &sets)?, &declarations),
+        Some(dir) if patch => check_patch(&text, active_document(&dir, &sets)?),
         // `--patch` requires `--app` (clap).
-        _ => check_document(&text, &declarations),
+        _ => check_document(&text),
     };
     let mut stdout = std::io::stdout().lock();
     for diagnostic in &diagnostics {
@@ -151,14 +147,13 @@ fn check(file: &Path, patch: bool, app: Option<&Path>) -> anyhow::Result<()> {
 }
 
 /// What `nsh theme check` says of the document `text`: what reading it
-/// gives, what resolving it at its defaults and checking its roles against
-/// `declarations` give, and the cycles other picks make.
-fn check_document(text: &str, declarations: &[RoleSpec]) -> Vec<Diagnostic> {
+/// gives, what resolving it at its defaults gives, and the cycles other
+/// picks make.
+fn check_document(text: &str) -> Vec<Diagnostic> {
     let read = nsh_theme::read(text);
     let mut said = read.diagnostics;
     let document = Arc::new(read.document);
-    let (_, resolved) =
-        Tokens::resolve_with_roles(document.clone(), Selection::new(), Vec::new(), declarations);
+    let (_, resolved) = Tokens::resolve(document.clone(), Selection::new(), Vec::new());
     let cycles = cycles(&document, &[], &resolved);
     said.extend(resolved);
     said.extend(cycles);
@@ -167,10 +162,9 @@ fn check_document(text: &str, declarations: &[RoleSpec]) -> Vec<Diagnostic> {
 
 /// What `nsh theme check --patch` says of the patch `text` over
 /// `document`: what reading it gives, what the document refuses of it
-/// (`Patch::check`), and what it brings to resolving the document and to
-/// checking its roles, at the defaults and under the other picks: the
-/// document's own problems are its own check's.
-fn check_patch(text: &str, document: ThemeDocument, declarations: &[RoleSpec]) -> Vec<Diagnostic> {
+/// (`Patch::check`), and what it brings to resolving the document, at the
+/// defaults and under the other picks.
+fn check_patch(text: &str, document: ThemeDocument) -> Vec<Diagnostic> {
     let (patch, mut said) = nsh_theme::read_patch(text);
     if said.iter().any(|d| d.code == code::NOT_A_DOCUMENT) {
         return said;
@@ -178,7 +172,7 @@ fn check_patch(text: &str, document: ThemeDocument, declarations: &[RoleSpec]) -
     said.extend(patch.check(&document));
     let document = Arc::new(document);
     let resolve = |patches: Vec<Arc<Patch>>| {
-        Tokens::resolve_with_roles(document.clone(), Selection::new(), patches, declarations).1
+        Tokens::resolve(document.clone(), Selection::new(), patches).1
     };
     let before = resolve(Vec::new());
     let after = resolve(vec![Arc::new(patch.clone())]);
@@ -312,12 +306,9 @@ fn unique(diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
         .collect()
 }
 
-/// Fails ([`Reported`]) on an error or an unmapped required role.
+/// Fails ([`Reported`]) on an error diagnostic.
 fn outcome(diagnostics: &[Diagnostic]) -> anyhow::Result<()> {
-    if diagnostics
-        .iter()
-        .any(|d| d.is_error() || d.code == code::ROLE_UNMAPPED)
-    {
+    if diagnostics.iter().any(Diagnostic::is_error) {
         return Err(Reported.into());
     }
     Ok(())

@@ -1,19 +1,17 @@
-//! A UI set that registers one required role, `banner`: a theme that maps
-//! it nowhere, and has no token of its name, leaves it unmapped
-//! (`role-unmapped`).
+//! A UI set that registers a component look schema (`Banner`).
 
-use nsh_core::prelude::*;
+use nsh_core::{
+    element::{ComponentLookSchema, LookFieldSchema, LookFieldType},
+    prelude::*,
+};
 
-/// The set's roles.
-pub mod role {
-    nsh_core::roles! {
-        /// The banner's surface.
-        pub BANNER: nsh_core::element::Role = "banner" required,
-    }
-}
-
-/// The crate's UI set (`nsh.json` `"rust"`): its roles.
+/// The crate's UI set (`nsh.json` `"rust"`): its look schemas.
 #[native_module("theme-format-role-app/native")]
 fn native(registry: &mut Registry) {
-    registry.roles(role::all());
+    registry.look_schemas([ComponentLookSchema {
+        library: "theme-format-role-app/native".into(),
+        component: "Banner".into(),
+        axes: Vec::new(),
+        fields: vec![LookFieldSchema::new("background", LookFieldType::Color)],
+    }]);
 }

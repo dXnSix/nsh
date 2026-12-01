@@ -51137,7 +51137,7 @@ mod theme_roles {
     use super::*;
     use crate::{
         Prop,
-        element::{Registry, Root, Tokens, role},
+        element::{Registry, Root, Tokens},
         platform::Os,
         prelude::*,
     };
@@ -51169,22 +51169,39 @@ mod theme_roles {
     }
 
     #[test]
-    fn the_tab_bar_takes_the_color_its_role_maps_onto() {
+    fn the_tab_bar_takes_the_color_from_core_look_provider() {
+        struct CustomLook;
+        impl crate::element::CoreLookProvider for CustomLook {
+            fn core(&self) -> crate::element::CoreLook {
+                crate::element::CoreLook {
+                    primary: rgb(0x123456).into(),
+                    ..Default::default()
+                }
+            }
+        }
         let mut c = core();
         c.set_environment(crate::element::Environment {
             os: Os::Ios,
             ..Default::default()
         });
-        let mut tokens = crate::element::tokens::sample();
-        tokens.set_color("action", rgb(0x123456));
-        c.set_test_tokens(tokens.with_role(role::PRIMARY, "action"));
+        c.set_look_provider::<dyn crate::element::CoreLookProvider>(Arc::new(CustomLook));
         c.mount_root(&Root::of::<Bar>());
         assert_eq!(tint(&mut c), Some(serde_json::json!("#123456")));
     }
 
     #[test]
-    fn text_takes_the_font_its_role_maps_onto() {
+    fn text_takes_the_font_from_core_look_provider() {
+        struct CustomFont;
+        impl crate::element::CoreLookProvider for CustomFont {
+            fn core(&self) -> crate::element::CoreLook {
+                crate::element::CoreLook {
+                    font_sans: Some(Arc::from("Inter")),
+                    ..Default::default()
+                }
+            }
+        }
         let mut c = core();
+        c.set_look_provider::<dyn crate::element::CoreLookProvider>(Arc::new(CustomFont));
         apply(
             &mut c,
             vec![
@@ -51210,9 +51227,8 @@ mod theme_roles {
         );
         c.commit();
         let mut tokens = crate::element::tokens::sample();
-        tokens.set_font("font-body", "Inter");
         tokens.set_font(crate::element::FONT_SANS, "Helvetica");
-        c.set_test_tokens(tokens.with_role(role::FONT_SANS, "font-body"));
+        c.set_test_tokens(tokens);
         let text = text_item(&c.commit().unwrap()).unwrap();
         assert_eq!(
             text.spans[0].style.font_family,

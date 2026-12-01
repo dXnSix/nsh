@@ -1,12 +1,12 @@
 //! Writing a document or a patch as JSON.
 //!
-//! The text has two-space indentation; the members of `tokens`, `modifiers`,
-//! each modifier's `contexts` and `roles` in their order; references as
-//! `{name}`; and the canonical forms: colors as lowercase `#rrggbb`, or
-//! `#rrggbbaa` below full opacity, durations as `<n>ms`, whole numbers
-//! without a fraction, easings and `lineHeight` in the form they were read,
-//! compound members at their default left out. `read(&write(&doc))` gives
-//! `doc` back, and writing a read document twice gives the same bytes.
+//! The text has two-space indentation; the members of `tokens`, `modifiers`
+//! and each modifier's `contexts` in their order; references as `{name}`; and
+//! the canonical forms: colors as lowercase `#rrggbb`, or `#rrggbbaa` below
+//! full opacity, durations as `<n>ms`, whole numbers without a fraction,
+//! easings and `lineHeight` in the form they were read, compound members at
+//! their default left out. `read(&write(&doc))` gives `doc` back, and writing
+//! a read document twice gives the same bytes.
 
 use crate::{
     document::{Map, ThemeDocument},
@@ -64,27 +64,15 @@ pub fn write(document: &ThemeDocument) -> String {
             .collect();
         members.push(("resolutionOrder".to_owned(), Json::Array(order)));
     }
-    if !document.roles.is_empty() {
-        members.push((
-            "roles".to_owned(),
-            object(&document.roles, |token| Json::String(token.clone())),
-        ));
-    }
     pretty(&Json::Object(members))
 }
 
-/// Writes `patch` as JSON text, `values` and `roles` when they have entries.
+/// Writes `patch` as JSON text, `values` when it has entries.
 /// `read_patch(&write_patch(&patch))` gives a read patch back.
 pub fn write_patch(patch: &Patch) -> String {
     let mut members = Vec::new();
     if !patch.values.is_empty() {
         members.push(("values".to_owned(), object(&patch.values, Json::from_serde)));
-    }
-    if !patch.roles.is_empty() {
-        members.push((
-            "roles".to_owned(),
-            object(&patch.roles, |token| Json::String(token.clone())),
-        ));
     }
     pretty(&Json::Object(members))
 }

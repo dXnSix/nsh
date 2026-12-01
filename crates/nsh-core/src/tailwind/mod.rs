@@ -38,7 +38,7 @@ pub use self::{
     theme::{Theme, ThemeError},
 };
 pub(crate) use self::{
-    theme::{ClassTokens, role_patterns},
+    theme::ClassTokens,
     utilities::{Decl, Len, Part, PropDecl},
 };
 use crate::{
@@ -1239,12 +1239,15 @@ fn parse_token(theme: &Theme, token: &str, read: &mut Vec<u64>) -> Option<Token>
         return Some(token);
     }
     let Some(decls) = utilities::parse(theme, utility) else {
-        // Variables (`bg-(--primary)`) read the theme's roles.
+        // Variables (`bg-(--primary)`, `p-(--acme.space.md)`, `text-(--heading.h1)`)
+        // read the theme's tokens directly.
         if !utility.contains('(') {
             return None;
         }
         return themed(&cond, &rank, important, read, |read| {
-            utilities::parse(theme, &tokens.variables(utility, read)?)
+            tokens
+                .variable_class(theme, utility, read)
+                .or_else(|| utilities::parse(theme, &tokens.variables(utility, read)?))
         });
     };
     if cond.pseudo() && cond.pseudo_color(&decls).is_none() {

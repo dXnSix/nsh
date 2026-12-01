@@ -27,7 +27,7 @@ impl Severity {
     }
 }
 
-/// One problem found in a theme document, a patch or a role check.
+/// One problem found in a theme document or a patch.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Diagnostic {
@@ -134,17 +134,6 @@ pub mod code {
     pub const REFERENCE_TYPE: &str = "reference-type";
     /// A cycle the layers form; its highest entry is left out.
     pub const REFERENCE_CYCLE: &str = "reference-cycle";
-    /// A role mapping onto an undeclared token.
-    pub const ROLE_TOKEN_MISSING: &str = "role-token-missing";
-    /// A role whose token has the wrong type.
-    pub const ROLE_TYPE: &str = "role-type";
-    /// A required role that resolves to no token.
-    pub const ROLE_UNMAPPED: &str = "role-unmapped";
-    /// A mapping for a role nothing declares or matches; it is kept.
-    pub const ROLE_UNKNOWN: &str = "role-unknown";
-    /// A role two sets register with different value types (the core's
-    /// `Registry::roles`).
-    pub const ROLE_CONFLICT: &str = "role-conflict";
     /// A set's document that another document's precedence leaves unused
     /// (the core's activation).
     pub const DOCUMENT_UNUSED: &str = "document-unused";
@@ -171,11 +160,6 @@ pub mod code {
         (REFERENCE_MISSING, Severity::Error),
         (REFERENCE_TYPE, Severity::Error),
         (REFERENCE_CYCLE, Severity::Error),
-        (ROLE_TOKEN_MISSING, Severity::Error),
-        (ROLE_TYPE, Severity::Error),
-        (ROLE_UNMAPPED, Severity::Warning),
-        (ROLE_UNKNOWN, Severity::Warning),
-        (ROLE_CONFLICT, Severity::Warning),
         (DOCUMENT_UNUSED, Severity::Warning),
     ];
 }

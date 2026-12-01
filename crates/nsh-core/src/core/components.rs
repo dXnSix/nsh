@@ -28,7 +28,7 @@ use crate::{
         caught,
         responder::ResponderEl,
         services::FetchFailure,
-        tokens::{RoleTable, ThemeLayers},
+        tokens::ThemeLayers,
         view,
         virtual_list::{self, RowFn, SeparatorFn, VirtualListEl},
     },
@@ -882,10 +882,6 @@ pub(super) struct ThemeState {
     app: Arc<Patch>,
     /// The embedding app's patch, over the app's.
     host: Option<Arc<Patch>>,
-    /// The roles the layers' mappings are checked and resolved against:
-    /// the core's own and the served sets' declarations, and Tailwind's
-    /// patterns, collected when the sets are given.
-    roles: Arc<RoleTable>,
     /// The last resolve, and the document it resolved.
     resolved: Arc<nsh_theme::Resolved>,
     resolved_document: Option<Arc<ThemeDocument>>,
@@ -1308,7 +1304,7 @@ impl Components {
         components.runtime.set_environment(components.environment);
         components
             .runtime
-            .set_tokens(components.tokens.clone(), None, true);
+            .set_tokens(components.tokens.clone(), None);
         components
     }
 
@@ -1390,13 +1386,19 @@ impl<M: TextEngine> Core<M> {
     /// first op. Runs the sets' setup functions ([`Registry::setup`]).
     pub fn set_components(&mut self, registry: Registry) {
         self.take_sets_document(&registry);
-        self.take_sets_roles(&registry);
         {
             let _entered = self.components.runtime.enter();
             registry.run_setups();
         }
         self.components.registry = registry;
         self.install_theme();
+    }
+
+    /// Registers a surface-level look provider `P` on this core's reactive
+    /// runtime.
+    pub fn set_look_provider<P: ?Sized + Send + Sync + 'static>(&mut self, provider: Arc<P>) {
+        let _entered = self.components.runtime.enter();
+        crate::element::set_look_provider::<P>(provider);
     }
 
     /// The document `registry`'s sets make active, logging the ones it
@@ -1408,19 +1410,6 @@ impl<M: TextEngine> Core<M> {
         state.sets_own = !registry.theme_documents().is_empty();
         if !same_document(state.sets.as_ref(), document.as_ref()) {
             state.sets = document;
-            state.pending = true;
-        }
-    }
-
-    /// The roles `registry`'s sets declare, with the core's own: what the
-    /// theme's mappings are checked and resolved against from the next
-    /// install on. A role two of them declare with different value types
-    /// logs `role-conflict`, and the first is kept.
-    fn take_sets_roles(&mut self, registry: &Registry) {
-        let table = RoleTable::of(registry.role_specs(), registry.role_sets());
-        let state = &mut self.components.theme;
-        if *state.roles != table {
-            state.roles = Arc::new(table);
             state.pending = true;
         }
     }
@@ -1439,7 +1428,6 @@ impl<M: TextEngine> Core<M> {
         if self.components.theme.sets.is_none() {
             self.take_sets_document(&registry);
         }
-        self.take_sets_roles(&registry);
         self.components.registry = registry;
         self.install_theme();
         self.make_by_name();
@@ -1657,7 +1645,6 @@ impl<M: TextEngine> Core<M> {
                 let app = Arc::make_mut(&mut state.app);
                 for name in names {
                     app.remove_value(name);
-                    app.remove_role(name);
                 }
             }
         }
@@ -1844,29 +1831,22 @@ impl<M: TextEngine> Core<M> {
             document,
             selection: state.selection.clone(),
             patches,
-            roles: state.roles.clone(),
         });
         let resolved = Arc::new(nsh_theme::resolve(
             &layers.document,
             &layers.selection,
             &layers.patch_refs(),
         ));
-        let mut changes = resolved.changed(&state.resolved);
+        let changes = resolved.changed(&state.resolved);
         let mut tokens =
             Tokens::from_resolved(&resolved, layers, Some((&self.components.tokens, &changes)));
-        // The roles as the declarations type them (`resolve_role`): a
-        // wrong-typed mapping over a good one changes nothing.
-        let (roles, roles_moved) = tokens.changed_roles(&self.components.tokens, &changes.tokens);
-        changes.roles = roles;
         // A missing reference was said when the document or the patch was
-        // read; a cycle the layers form, and what the role checks find
-        // (every channel comes here), are said once per document.
-        let checked = tokens.check_roles(&resolved);
+        // read; a cycle the layers form (every channel comes here) is said
+        // once per document.
         let fresh: Vec<Diagnostic> = resolved
             .diagnostics
             .iter()
             .filter(|d| d.code != nsh_theme::code::REFERENCE_MISSING)
-            .chain(&checked)
             .filter(|d| {
                 state
                     .logged
@@ -1881,16 +1861,17 @@ impl<M: TextEngine> Core<M> {
         let tokens = Arc::new(tokens);
         let same = *tokens == *self.components.tokens
             && tokens.is_themed() == self.components.tokens.is_themed();
-        {
+        let font = {
             let _entered = self.components.runtime.enter();
             self.components.tokens = tokens;
             let changed = &self.components.theme.changes.tokens;
-            self.components.runtime.set_tokens(
-                self.components.tokens.clone(),
-                Some(changed.as_slice()),
-                roles_moved,
-            );
-        }
+            self.components
+                .runtime
+                .set_tokens(self.components.tokens.clone(), Some(changed.as_slice()));
+            crate::element::core_look_for(&self.components.tokens)
+                .font_sans
+                .map(|f| crate::style::FontFamily::new(&f))
+        };
         if same {
             return false;
         }
@@ -1900,11 +1881,6 @@ impl<M: TextEngine> Core<M> {
             crate::ROOT_ID,
             Command::Tokens(self.components.tokens.clone()),
         ));
-        let font = self
-            .components
-            .tokens
-            .role(crate::element::role::FONT_SANS)
-            .map(|f| crate::style::FontFamily::new(&f));
         self.set_default_font(font);
         self.class_tokens_changed();
         true
@@ -1920,6 +1896,7 @@ impl<M: TextEngine> Core<M> {
             self.set_app_theme(root.theme_ref(), root.theme_overrides_ref());
         }
         let _entered = self.components.runtime.enter();
+        root.install_look_providers();
         let Some(id) = self.make_component(root.element(), |_, _| {}) else {
             return log::error!("the root is not a component");
         };

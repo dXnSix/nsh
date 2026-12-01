@@ -551,10 +551,8 @@ pub(crate) fn value_of(token: &Token) -> Value {
 /// let patch = Patch::new()
 ///     .value("radius-card", 12.0)
 ///     .value("primary", nsh_core::color::Hsla::from(rgb(0x3e63dd)))
-///     .key(CARD, 14.0)
-///     .role("popover", "surface-overlay");
+///     .key(CARD, 14.0);
 /// assert_eq!(patch.values.len(), 2);
-/// assert_eq!(patch.roles.len(), 1);
 /// ```
 pub trait PatchValues: Sized {
     /// With token `name` set to `value`; a later entry for the name
@@ -567,20 +565,11 @@ pub trait PatchValues: Sized {
     fn key<V: super::TokenValue>(self, key: super::TokenKey<V>, value: V) -> Self {
         self.value(key.name(), value)
     }
-
-    /// With role `role` mapped onto token `token`.
-    #[must_use]
-    fn role(self, role: impl Into<String>, token: impl Into<String>) -> Self;
 }
 
 impl PatchValues for nsh_theme::Patch {
     fn value<V: super::TokenValue>(mut self, name: impl Into<String>, value: V) -> Self {
         self.set(name, &value_of(&value.into_token()));
-        self
-    }
-
-    fn role(mut self, role: impl Into<String>, token: impl Into<String>) -> Self {
-        self.set_role(role, token);
         self
     }
 }

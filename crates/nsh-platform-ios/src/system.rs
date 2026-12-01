@@ -64,28 +64,18 @@ thread_local! {
 const TURN_TIME: Duration = Duration::from_secs(2);
 
 /// The tint of a surface's alerts and action sheets for its design tokens
-/// ([`nsh_core::Command::Tokens`]) when the app has a theme of its own (the
-/// core says so: `Tokens::is_themed`), else `None` (the system's): the
-/// current value of [`role::PRIMARY`], in whatever context the app picked
-/// (`colorMode`'s `light` or `dark`), in both the light and the dark slot.
-/// A `primary` that resolves to nothing is the default theme's light one,
-/// in both.
-///
-/// [`role::PRIMARY`]: nsh_core::element::role::PRIMARY
+/// ([`nsh_core::Command::Tokens`]) when the app has a theme of its own
+/// (`Tokens::is_themed`), else `None` (the system's): `CoreLook::primary`
+/// from [`nsh_core::element::core_look_for`].
 pub(crate) fn alert_tint(
     tokens: &nsh_core::element::Tokens,
 ) -> Option<nsh_core::element::AdaptiveColor> {
     if !tokens.is_themed() {
         return None;
     }
-    let primary = tokens
-        .role(nsh_core::element::role::PRIMARY)
-        .unwrap_or_else(|| nsh_core::Color(PRIMARY_LIGHT).into());
+    let primary = nsh_core::element::core_look_for(tokens).primary;
     Some(nsh_core::element::AdaptiveColor::new(primary, primary))
 }
-
-/// The default theme's light `primary` (`nsh-base`'s, neutral), as RGBA.
-const PRIMARY_LIGHT: u32 = 0x1717_17ff;
 
 /// The color an alert tinted with `tint` ([`alert_tint`]) is given in the
 /// appearance it shows in, or `None` to keep the system's tint.

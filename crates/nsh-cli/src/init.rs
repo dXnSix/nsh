@@ -465,14 +465,6 @@ pub(crate) fn theme_types(
             nsh_bundler::read_app_theme(None, None, sets).tokens
         }
     };
-    // A role two sets list with two value types is the build's to report
-    // too; the core's roles alone meanwhile.
-    let roles = nsh_bundler::roles_declaration(sets).unwrap_or_else(|error| {
-        warnings.push(format!(
-            "the app's UI sets: {error}; .nsh/types names the core's roles alone meanwhile"
-        ));
-        nsh_bundler::roles_declaration(&[]).unwrap_or_default()
-    });
     let files = vec![
         (
             "nsh/tokens.d.ts".to_owned(),
@@ -482,7 +474,6 @@ pub(crate) fn theme_types(
             "nsh/modifiers.d.ts".to_owned(),
             nsh_bundler::modifiers_declaration(&tokens),
         ),
-        ("nsh/roles.d.ts".to_owned(), roles),
     ];
     (files, warnings)
 }

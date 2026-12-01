@@ -597,18 +597,10 @@ pub fn read_app_theme(
             patches.push(Arc::new(patch));
         }
     }
-    let declarations: Vec<nsh_core::element::RoleSpec> = ui_sets
-        .iter()
-        .flat_map(|set| set.roles.iter().cloned())
-        .collect();
-    let (tokens, resolved) = nsh_core::element::Tokens::resolve_with_roles(
-        Arc::new(document),
-        Default::default(),
-        patches,
-        &declarations,
-    );
+    let (tokens, resolved) =
+        nsh_core::element::Tokens::resolve(Arc::new(document), Default::default(), patches);
     out.tokens = tokens;
-    // What resolving and the role checks say of the overrides is theirs;
+    // What resolving says of the overrides is theirs;
     // the rest is the document's, reported when it is the app's (a set's
     // document is its own to report).
     for diagnostic in resolved {
@@ -3797,31 +3789,6 @@ mod token_namespaces {
         );
         let unknown: Vec<&str> = unknown.iter().map(|u| u.class.as_str()).collect();
         assert_eq!(unknown, ["rounded-nothing"]);
-    }
-
-    /// A theme's role mapping no set declares and no namespace matches is
-    /// warned of (`role-unknown`) unless it maps a color, which a bare color
-    /// class reads whatever its name.
-    #[test]
-    fn a_role_no_set_lists_is_warned_of() {
-        let theme = (
-            "theme.json".to_owned(),
-            r##"{ "tokens": { "surface": { "kind": "color", "value": "#fafafa" },
-                             "corner": { "kind": "number", "value": 6 } },
-                  "roles": { "popover": "surface", "popver": "surface", "chip-radius": "corner" } }"##
-                .to_owned(),
-        );
-        let warnings = |sets: &[nsh_core::element::description::SetDescription]| {
-            super::read_app_theme(Some(&theme), None, sets).warnings
-        };
-        let unknown = "theme.json#/roles/chip-radius: role-unknown: ";
-        let found = warnings(&[]);
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert!(found[0].starts_with(unknown), "{found:?}");
-        // A set that declares it knows it.
-        let mut kit = nsh_core::element::Registry::ui_set("kit/native");
-        kit.roles([nsh_core::element::NumberRole::new("chip-radius").declaration("", false)]);
-        assert!(warnings(&[kit.into()]).is_empty());
     }
 }
 

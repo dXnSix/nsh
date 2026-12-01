@@ -36,50 +36,26 @@
 
 use nsh_core::{
     Hsla, Rgba,
-    element::{Role, Tokens, role},
+    element::{Tokens, core_look_for},
 };
 
-/// `nsh-base`'s `background` and `foreground` roles: the root surfaces'
-/// and hidden-title-bar window buttons' colors. Not core roles, so named
-/// here.
-const BACKGROUND: Role = Role::new("background");
-const FOREGROUND: Role = Role::new("foreground");
-
-/// The default theme's light colors (`nsh-base`'s, neutral): what a role
-/// that resolves to nothing is drawn in, light and dark.
-const DEFAULTS: [(Role, u32); 8] = [
-    (BACKGROUND, 0xffffff),
-    (FOREGROUND, 0x0a0a0a),
-    (role::POPOVER, 0xffffff),
-    (role::POPOVER_FOREGROUND, 0x0a0a0a),
-    (role::ACCENT, 0xf5f5f5),
-    (role::ACCENT_FOREGROUND, 0x171717),
-    (role::MUTED_FOREGROUND, 0x737373),
-    (role::BORDER, 0xe5e5e5),
-];
-
-/// The menus' and root surfaces' style sheet for `tokens`: each role's
-/// current value, the same in the light slot and the dark one.
+/// The menus' and root surfaces' style sheet for `tokens`: read from
+/// [`core_look_for`] (and `background` / `foreground` tokens if present).
 pub(crate) fn css(tokens: &Tokens) -> String {
-    let color = |role: Role| {
-        tokens.role(role).map(css_color).unwrap_or_else(|| {
-            let light = DEFAULTS
-                .iter()
-                .find(|(r, _)| *r == role)
-                .map_or(0, |(_, light)| *light);
-            format!("#{light:06x}")
-        })
-    };
-    let background = color(BACKGROUND);
-    let (popover, foreground) = (color(role::POPOVER), color(role::POPOVER_FOREGROUND));
-    let (accent, accent_foreground) = (color(role::ACCENT), color(role::ACCENT_FOREGROUND));
-    let (muted, border) = (color(role::MUTED_FOREGROUND), color(role::BORDER));
+    let look = core_look_for(tokens);
+    let background = tokens
+        .color("background")
+        .map(css_color)
+        .unwrap_or_else(|| String::from("#ffffff"));
+    let (popover, foreground) = (css_color(look.popover), css_color(look.popover_foreground));
+    let (accent, accent_foreground) = (css_color(look.accent), css_color(look.accent_foreground));
+    let (muted, border) = (css_color(look.muted_foreground), css_color(look.border));
     let mut out = String::from(SHAPE);
     for dark in [false, true] {
         let scope = if dark { ".nsh-dark " } else { "" };
         let root_class = if dark { ".nsh-dark" } else { ".nsh-light" };
         let text = tokens
-            .role(FOREGROUND)
+            .color("foreground")
             .map(css_color)
             .unwrap_or_else(|| String::from(if dark { "#fafafa" } else { "#0a0a0a" }));
         let controls = if dark {
