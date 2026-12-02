@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use nsh_core::element::{Registry, description::SetDescription};
 use oxc::span::SourceType;
 
-use crate::bundle::{AppInfo, AppTheme, app_theme, read_app_theme, tailwind_setup};
+use crate::bundle::{AppInfo, AppTheme, BundleOptions, app_theme, tailwind_setup};
 
 const DOCUMENT: &str = r##"{
     "tokens": {
@@ -147,7 +147,6 @@ fn overrides_as_a_file_or_inline_layer_over_the_active_document() {
         assert!(theme.overrides.is_some());
         assert!(theme.warnings.is_empty(), "{:?}", theme.warnings);
         assert_eq!(theme.tokens.number("corner"), Some(10.0));
-        assert_eq!(theme.tokens.mapped("popover"), Some("brand"));
     }
     assert_eq!(file.overrides.as_deref(), Some(OVERRIDES));
 }
@@ -502,4 +501,36 @@ fn modifiers_d_ts_lists_each_modifiers_contexts() {
         declaration.contains("declare module \"nsh\" {\n  interface ThemeModifiers {\n    \"colorMode\": \"light\" | \"dark\";\n  }\n}"),
         "{declaration}"
     );
+}
+
+#[test]
+fn zero_jsx_entry_still_emits_theme_setup_in_bundle_and_hot_bundle() {
+    let dir = app(&[
+        ("nsh.json", r#"{ "theme": "theme.json" }"#),
+        ("theme.json", DOCUMENT),
+        (
+            "Stage.tsx",
+            "export const ready = true;\nconsole.log(ready);\n",
+        ),
+    ]);
+    let entry = dir.join("Stage.tsx");
+    let bundled = crate::bundle(&BundleOptions {
+        entry: entry.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        bundled.code.contains("setup(") && bundled.code.contains("#123456"),
+        "expected setup(..., theme) in bundle output:\n{}",
+        bundled.code
+    );
+    let hot = crate::bundle_hot_in(&entry, Some(&dir), &[]).unwrap();
+    let (hot_script, _) = hot.script();
+    assert!(
+        hot_script.contains("_nsh-setup")
+            && hot_script.contains(".setup)")
+            && hot_script.contains("#123456"),
+        "expected virtual:nsh-setup with theme in hot bundle output:\n{hot_script}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
