@@ -85,7 +85,7 @@ fn icon(src: ImageAsset) -> impl IntoElement {
 
 fn item(label: &'static str, on_select: impl Fn() + 'static) -> impl IntoElement {
     menu_item()
-        .on_select(on_select)
+        .on_select(move |_: &_| on_select())
         .px_3()
         .py_2()
         .rounded_md()
@@ -237,7 +237,7 @@ fn view_menu(sidebar: Signal<bool>, sort: Signal<&'static str>) -> impl IntoElem
             .checked(move || Some(sort.get() == label))
             .indicator_style(part)
             .indicator(text("✓"))
-            .on_select(move || sort.set(label))
+            .on_select(move |_: &_| sort.set(label))
             .flex_row()
             .gap_2()
             .px_3()
@@ -252,7 +252,7 @@ fn view_menu(sidebar: Signal<bool>, sort: Signal<&'static str>) -> impl IntoElem
                 .close_on_select(false)
                 .indicator_style(part)
                 .indicator(text("✓"))
-                .on_select(move || sidebar.set(!sidebar.get_untracked()))
+                .on_select(move |_: &_| sidebar.set(!sidebar.get_untracked()))
                 .flex_row()
                 .gap_2()
                 .px_3()
@@ -297,7 +297,7 @@ const TRASH: ImageAsset = asset!("icons/trash.svg");
 fn delete_item(on_select: impl Fn() + 'static) -> impl IntoElement {
     menu_item()
         .destructive(true)
-        .on_select(on_select)
+        .on_select(move |_: &_| on_select())
         .app_class(Some(SharedString::from(
             "group flex-row items-center gap-2 rounded-md px-3 py-2 hover:bg-gray-100 focus:bg-gray-100 \
              data-destructive:text-destructive data-destructive:hover:bg-destructive/10 \
@@ -385,7 +385,7 @@ menu()
             .render_item(move |e: &MenuListEntry| {
                 let index = e.index as usize;
                 menu_item()
-                    .on_select(move || choose(index))
+                    .on_select(move |_: &_| choose(index))
                     .child(text(move || models.with(|m| m[index].name.clone())))
             })
             .h(px(240.0)),
@@ -569,8 +569,10 @@ import { ContextMenu, MenuItem } from "nsh/base";
 | `onCancel`（`Menu`、`ContextMenu`） | `.on_cancel(\|\| ..)` | 用户没有选择条目就尝试关闭它（Escape 或返回键、外部按压或按下背景层）。 |
 | `onSelect`（`ContextMenu`） | `.on_select(\|id: &SharedString\| ..)` | 仅 iOS，传入 `items` 时：用户在系统菜单中选择了这个 `id` 的条目。其他平台不触发它，由 `MenuItem` 报告选择。 |
 | `onPreviewPress`（`ContextMenu`） | `.on_preview_press(\|\| ..)` | 仅 iOS，传入 `preview` 时：预览被按下；菜单像选择了条目一样关闭。 |
-| `onSelect`（`MenuItem`） | `.on_select(\|\| ..)` | 条目被选择；可勾选的条目请求它的另一个值。 |
+| `onSelect`（`MenuItem`） | `.on_select(\|m: &Modifiers\| ..)` | 条目被选择，附带 `modifiers`（`{ modifiers: Modifiers }`，例如 Alt+点击时 `alt` 为 `true`）；可勾选的条目请求它的另一个值。 |
 | `onOpenChange`（`Submenu`） | `.on_open_change(\|e\| ..)` | 它按用户的操作打开或关闭了，附带原因。 |
+
+`MenuItem` 的 `onSelect` 接收 `{ modifiers }`（`Modifiers`：`control`、`alt`、`shift`、`platform`、`altGraph`），来自按压时的修饰键（例如 Alt+点击对应 `modifiers.alt`），键盘选择时传入按键的修饰键或默认修饰键。不需要读取修饰键的处理函数仍可写作 `onSelect={() => ...}`。
 
 <a id="accessibility"></a>
 

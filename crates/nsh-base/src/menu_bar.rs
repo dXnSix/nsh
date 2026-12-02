@@ -169,7 +169,7 @@ fn item_row(action: MenuAction, looks: Looks, checkable: bool) -> AnyElement {
         .destructive(action.destructive)
         .checked(checked)
         .app_class(looks.item)
-        .on_select(move || choose_application_menu_item(&action))
+        .on_select(move |_: &_| choose_application_menu_item(&action))
         .child(row(looks, checkable, checked, label, shortcut))
         .into_element()
 }

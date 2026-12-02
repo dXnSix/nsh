@@ -714,7 +714,7 @@ fn popup(s: StyleRefinement) -> StyleRefinement {
 
 fn item(label: &'static str, on_select: impl Fn() + 'static) -> impl IntoElement {
     menu_item()
-        .on_select(on_select)
+        .on_select(move |_: &_| on_select())
         .px_3()
         .py_2()
         .rounded(move || theme().radius)

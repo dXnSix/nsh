@@ -765,7 +765,7 @@ view()
     .child(
         menu()
             .trigger(view().px_3().py_2().child(text("File")))
-            .child(menu_item().on_select(save).child(text(format!("Save  {}", key_label("mod+s"))))),
+            .child(menu_item().on_select(move |_: &_| save()).child(text(format!("Save  {}", key_label("mod+s"))))),
     )
 ```
 
