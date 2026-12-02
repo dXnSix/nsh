@@ -1106,7 +1106,7 @@ fn refusal(diagnostics: &[nsh_core::element::Diagnostic]) -> nsh_base::ThemeErro
 
 /// The light `background` of `nsh-base`'s default theme: what a role that
 /// resolves to nothing draws.
-const BACKGROUND_LIGHT: nsh_core::Color = nsh_core::Color(0xffff_ffff);
+const BACKGROUND_LIGHT: nsh_core::Color = nsh_core::Color::from_srgb_u32(0xffff_ffff);
 
 /// The window background `tokens` give: for an app with a theme of its own
 /// (`Tokens::is_themed`), `BaseLookProvider::base().background` if installed,

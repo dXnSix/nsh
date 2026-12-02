@@ -115,8 +115,8 @@ fn last_tokens(rx: &Receiver<MountBatch>) -> Option<Arc<Tokens>> {
 
 /// `tokens`' `background` and `brand` as RGBA (0: none).
 fn colors(tokens: &Tokens) -> (u32, u32) {
-    let rgba = |name: &str| tokens.color(name).map_or(0, |c| Color::from(c).0);
-    (theme_background(tokens).map_or(0, |c| c.0), rgba("brand"))
+    let rgba = |name: &str| tokens.color(name).map_or(0, |c| Color::from(c).to_srgb_u32());
+    (theme_background(tokens).map_or(0, Color::to_srgb_u32), rgba("brand"))
 }
 
 /// The host's document is active as the app's from the engine's first
@@ -188,12 +188,12 @@ fn the_window_background_follows_the_resolved_role() {
     let system = surface.background();
     surface.drawing();
     surface.tokens_changed(&tokens(HOST_THEME, true));
-    assert_eq!(surface.background(), Color(0x102030ff));
+    assert_eq!(surface.background(), Color::from_srgb_u32(0x102030ff));
     assert!(surface.invalidated());
     surface.drawing();
     let unresolved = r##"{ "tokens": { "brand": { "kind": "color", "value": "#123456" } } }"##;
     surface.tokens_changed(&tokens(unresolved, true));
-    assert_eq!(surface.background(), Color(0xffffffff));
+    assert_eq!(surface.background(), Color::from_srgb_u32(0xffffffff));
     surface.drawing();
     surface.tokens_changed(&tokens(unresolved, true));
     assert!(

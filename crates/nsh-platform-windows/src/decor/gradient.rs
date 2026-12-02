@@ -189,7 +189,7 @@ fn collection(
     let mut hasher = FxHasher::default();
     hasher.write_i32(extend.0);
     for &(c, p) in stops {
-        hasher.write_u32(c.0);
+        c.hash(&mut hasher);
         hasher.write_u32(p.to_bits());
     }
     let key = hasher.finish();
@@ -255,7 +255,7 @@ fn conic(cx: &DrawCx<'_>, g: &Gradient, w: f32, h: f32) -> Option<Baked> {
     hasher.write_u32(y.0.to_bits());
     hasher.write_u8(g.repeating as u8);
     for s in &g.stops {
-        hasher.write_u32(s.color.0);
+        s.color.hash(&mut hasher);
         // Conic stops are angles: fractions, never lengths.
         s.position.hash(&mut hasher);
     }
@@ -378,7 +378,7 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
         (straight * 255.0).round().clamp(0.0, 255.0) as u32
     };
     let a8 = (alpha * 255.0).round().clamp(0.0, 255.0) as u32;
-    Color((ch(p[0]) << 24) | (ch(p[1]) << 16) | (ch(p[2]) << 8) | a8)
+    Color::from_srgb_u32((ch(p[0]) << 24) | (ch(p[1]) << 16) | (ch(p[2]) << 8) | a8)
 }
 
 /// Maps the stops' range `lo..hi` onto `0..=1`, cutting stops outside it
@@ -503,8 +503,8 @@ pub(super) fn radial_radii(
 mod tests {
     use super::*;
 
-    const RED: Color = Color(0xff00_00ff);
-    const BLUE: Color = Color(0x0000_ffff);
+    const RED: Color = Color::from_srgb_u32(0xff00_00ff);
+    const BLUE: Color = Color::from_srgb_u32(0x0000_ffff);
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
@@ -576,8 +576,9 @@ mod tests {
     fn mixing_is_premultiplied() {
         // Halfway to transparent keeps the hue at half alpha.
         let c = mix(RED, Color::TRANSPARENT, 0.5);
-        assert_eq!(c.0 >> 8, 0xff_0000);
-        assert!(((c.0 & 0xff) as i32 - 128).abs() <= 1);
+        let packed = c.to_srgb_u32();
+        assert_eq!(packed >> 8, 0xff_0000);
+        assert!(((packed & 0xff) as i32 - 128).abs() <= 1);
     }
 
     #[test]

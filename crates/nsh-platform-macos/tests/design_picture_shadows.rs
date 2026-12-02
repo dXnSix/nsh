@@ -49,7 +49,7 @@ mod macos {
             offset_y: px(y),
             blur: px(blur),
             spread: px(spread),
-            color: Color(color),
+            color: Color::from_srgb_u32(color),
             inset: false,
         }
     }

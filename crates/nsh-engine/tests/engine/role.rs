@@ -240,7 +240,7 @@ fn drawn(batches: &[MountBatch]) -> (Vec<Color>, Vec<f32>) {
     };
     let mut backgrounds: Vec<Color> = styles()
         .map(|s| s.background_color)
-        .filter(|c| c.0 & 0xff == 0xff)
+        .filter(|c| c.alpha() >= 1.0)
         .collect();
     backgrounds.sort_by_key(|c| c.0);
     let mut radii: Vec<f32> = styles()
@@ -262,14 +262,14 @@ fn a_class_reads_a_role_as_a_variable() {
         // The document maps `popover` onto `overlay`, `warning` onto
         // `status-caution` and `radius` onto `corner`.
         let (backgrounds, radii) = drawn(&until(&rx, |b| shows(b, "step 0")));
-        let mut wanted = [Color(popover), Color(warning)];
+        let mut wanted = [Color::from_srgb_u32(popover), Color::from_srgb_u32(warning)];
         wanted.sort_by_key(|c| c.0);
         assert_eq!(backgrounds, wanted, "{mode}");
         assert_eq!(radii, [6.0], "{mode}");
         // `overlay` changes: the view reading it through the role is
         // restyled, the other is not.
         let (backgrounds, _) = drawn(&until(&rx, |b| shows(b, "step 1")));
-        assert_eq!(backgrounds, [Color(0x3333_33ff)], "{mode}");
+        assert_eq!(backgrounds, [Color::from_srgb_u32(0x3333_33ff)], "{mode}");
     }
 }
 
@@ -304,9 +304,9 @@ fn a_class_takes_a_role_mapped_while_the_app_runs() {
     assert_eq!(backgrounds, []);
     // The app maps it: the class is the token's color, and follows it.
     let (backgrounds, _) = drawn(&until(&rx, |b| shows(b, "step 1")));
-    assert_eq!(backgrounds, [Color(0xfafa_faff)]);
+    assert_eq!(backgrounds, [Color::from_srgb_u32(0xfafa_faff)]);
     let (backgrounds, _) = drawn(&until(&rx, |b| shows(b, "step 2")));
-    assert_eq!(backgrounds, [Color(0xeeee_eeff)]);
+    assert_eq!(backgrounds, [Color::from_srgb_u32(0xeeee_eeff)]);
 }
 
 const RESET: &str = r##"import { mount, resetTheme, role, signal, Text, updateTheme, View } from "nsh";

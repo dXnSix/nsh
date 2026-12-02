@@ -2320,7 +2320,7 @@ mod tests {
         b.push(
             "hello",
             ResolvedTextStyle {
-                color: Color(0xff00_00ff),
+                color: Color::from_srgb_u32(0xff00_00ff),
                 ..Default::default()
             },
         );

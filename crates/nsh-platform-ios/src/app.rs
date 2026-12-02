@@ -538,7 +538,7 @@ mod tests {
                 node: 2,
                 input: 1,
                 input_range: vec![0.0, 1.0],
-                output: Output::Colors(vec![Color::BLACK.0, light.0]),
+                output: Output::Colors(vec![Color::BLACK.to_srgb_u32(), light.to_srgb_u32()]),
                 extrapolate_left: Extrapolate::Clamp,
                 extrapolate_right: Extrapolate::Clamp,
                 easing: Easing::Linear,

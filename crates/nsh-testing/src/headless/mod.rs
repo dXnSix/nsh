@@ -1295,7 +1295,7 @@ impl Headless {
         for id in self.screen.take_screen_colors() {
             let mut fields = vec![("id", PayloadValue::Number(f64::from(id)))];
             if let Some(color) = self.screen_color {
-                let packed = nsh_core::Color::from(color).0;
+                let packed = nsh_core::Color::from(color).to_srgb_u32();
                 fields.push(("color", PayloadValue::Number(f64::from(packed))));
             }
             control.dispatch_event(ROOT_ID, EventKind::ScreenColor, EventPayload::Map(fields));
@@ -3023,7 +3023,7 @@ mod tests {
         assert!(screen.span_style("id:guide").unwrap().decoration.underline);
         assert_eq!(screen.span_style("id:guide").unwrap().background, None);
         let marked = screen.span_style("id:marked").unwrap().background.unwrap();
-        assert_eq!(marked.color, nsh_core::Color(0xfde6_8aff));
+        assert_eq!(marked.color, nsh_core::Color::from_srgb_u32(0xfde6_8aff));
         assert_eq!(
             screen
                 .span_style("text:this")

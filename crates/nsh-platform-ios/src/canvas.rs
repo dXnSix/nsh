@@ -316,7 +316,7 @@ impl<'a> Replay<'a> {
         match paint {
             Paint::Color(c) => Some(*c),
             Paint::Slot(s) => match self.values.get(*s as usize) {
-                Some(AnimationValue::Color(c)) => Some(Color(*c)),
+                Some(AnimationValue::Color(c)) => Some(Color::from_srgb_u32(*c)),
                 _ => None,
             },
             Paint::Gradient(_) => None,
@@ -604,7 +604,7 @@ impl<'a> Replay<'a> {
     /// Whether the current state casts a shadow.
     fn shadowed(&self) -> bool {
         let (color, blur, x, y) = self.state.shadow;
-        color.0 & 0xff != 0 && (blur > 0.0 || x != 0.0 || y != 0.0)
+        !color.is_transparent() && (blur > 0.0 || x != 0.0 || y != 0.0)
     }
 
     /// Alpha, blend mode and shadow of the current state, for one draw.
@@ -1036,15 +1036,16 @@ fn stop_color(g: &CanvasGradient, t: f32) -> Color {
 }
 
 fn lerp(a: Color, b: Color, t: f32) -> Color {
+    let (a, b) = (a.to_srgb_u32(), b.to_srgb_u32());
     let mut out = 0u32;
     for shift in [24, 16, 8, 0] {
         let (x, y) = (
-            ((a.0 >> shift) & 0xff) as f32,
-            ((b.0 >> shift) & 0xff) as f32,
+            ((a >> shift) & 0xff) as f32,
+            ((b >> shift) & 0xff) as f32,
         );
         out |= ((x + (y - x) * t).round() as u32 & 0xff) << shift;
     }
-    Color(out)
+    Color::from_srgb_u32(out)
 }
 
 /// A conic gradient as thin wedges around `(x, y)`, over the clip

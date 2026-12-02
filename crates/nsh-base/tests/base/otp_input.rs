@@ -222,7 +222,7 @@ fn States() -> impl IntoElement {
 }
 
 /// The color [`Filled`]'s `data-filled:` class gives a cell.
-const FILLED: Color = Color(0x0101_01ff);
+const FILLED: Color = Color::from_srgb_u32(0x0101_01ff);
 
 /// Codes whose filled cells take a background from `data-filled:`, one
 /// masked.

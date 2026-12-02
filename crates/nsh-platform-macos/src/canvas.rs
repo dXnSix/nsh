@@ -1064,7 +1064,7 @@ impl<'a> Replay<'a> {
         match paint {
             Paint::Color(c) => Some(*c),
             Paint::Slot(s) => match self.args.get(*s as usize).copied().flatten() {
-                Some(AnimationValue::Color(c)) => Some(Color(c)),
+                Some(AnimationValue::Color(c)) => Some(Color::from_srgb_u32(c)),
                 _ => Some(Color::TRANSPARENT),
             },
             Paint::Gradient(_) => None,
@@ -1352,7 +1352,7 @@ impl<'a> Replay<'a> {
     /// Whether the current state casts a shadow.
     fn shadowed(&self) -> bool {
         let (color, blur, x, y) = self.state.shadow;
-        color.0 & 0xff != 0 && (blur > 0.0 || x != 0.0 || y != 0.0)
+        !color.is_transparent() && (blur > 0.0 || x != 0.0 || y != 0.0)
     }
 
     /// Alpha, blend mode and shadow of the current state, for one draw.
@@ -1791,15 +1791,16 @@ fn stop_color(g: &CanvasGradient, t: f32) -> Color {
 }
 
 fn lerp(a: Color, b: Color, t: f32) -> Color {
+    let (a, b) = (a.to_srgb_u32(), b.to_srgb_u32());
     let mut out = 0u32;
     for shift in [24, 16, 8, 0] {
         let (x, y) = (
-            ((a.0 >> shift) & 0xff) as f32,
-            ((b.0 >> shift) & 0xff) as f32,
+            ((a >> shift) & 0xff) as f32,
+            ((b >> shift) & 0xff) as f32,
         );
         out |= ((x + (y - x) * t).round() as u32 & 0xff) << shift;
     }
-    Color(out)
+    Color::from_srgb_u32(out)
 }
 
 /// A conic gradient as thin wedges around `(x, y)`, over the clip
@@ -1885,8 +1886,8 @@ mod tests {
                 Point::new(Points(x0), Points(y0)),
                 Point::new(Points(x1), Points(y1)),
             )
-            .add_color_stop(Percentage(0.0), Color(from))
-            .add_color_stop(Percentage(1.0), Color(to))
+            .add_color_stop(Percentage(0.0), Color::from_srgb_u32(from))
+            .add_color_stop(Percentage(1.0), Color::from_srgb_u32(to))
         };
         let fade = gradient((0.0, 0.0), (20.0, 0.0), 0x000000ff, 0x00000000);
         let gradient = gradient((0.0, 8.0), (0.0, 36.0), 0x30a46c55, 0x30a46c00);
@@ -1906,11 +1907,11 @@ mod tests {
         ]);
         line(&mut ops);
         ops.extend([
-            CanvasOp::StrokeStyle(Paint::Color(Color(0x30a46cff))),
+            CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(0x30a46cff))),
             CanvasOp::LineWidth(c(1.5)),
             CanvasOp::Stroke(None),
             CanvasOp::GlobalAlpha(Num::Slot(1)),
-            CanvasOp::FillStyle(Paint::Color(Color(0x30a46cff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x30a46cff))),
             CanvasOp::BeginPath,
             CanvasOp::Path(PathOp::Arc {
                 x: c(90.0),
@@ -2160,10 +2161,10 @@ mod tests {
         let canvas = CanvasState {
             drawing: Some(Arc::new(Drawing {
                 ops: vec![
-                    CanvasOp::ShadowColor(Color(0xff0000ff)),
+                    CanvasOp::ShadowColor(Color::from_srgb_u32(0xff0000ff)),
                     CanvasOp::ShadowBlur(Points(0.0)),
                     CanvasOp::ShadowOffset(Point::new(Points(20.0), Points(15.0))),
-                    CanvasOp::FillStyle(Paint::Color(Color(0x000000ff))),
+                    CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x000000ff))),
                     CanvasOp::FillRect([c(10.0), c(10.0), c(10.0), c(10.0)]),
                 ],
                 ..Drawing::default()
@@ -2325,10 +2326,10 @@ mod tests {
         // animated middle band reading slot 0 (y = 16..24).
         let drawing = Arc::new(Drawing {
             ops: vec![
-                CanvasOp::FillStyle(Paint::Color(Color(0xff0000ff))),
+                CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))),
                 CanvasOp::FillRect([c(0.0), c(0.0), c(100.0), c(10.0)]),
                 CanvasOp::FillRect([c(0.0), c(30.0), c(100.0), c(10.0)]),
-                CanvasOp::FillStyle(Paint::Color(Color(0x00ff00ff))),
+                CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x00ff00ff))),
                 CanvasOp::FillRect([Num::Slot(0), c(16.0), c(12.0), c(8.0)]),
             ],
             ..Drawing::default()
@@ -2441,7 +2442,7 @@ mod tests {
         let mut sparse = CanvasState {
             drawing: Some(Arc::new(Drawing {
                 ops: vec![
-                    CanvasOp::FillStyle(Paint::Color(Color(0xff0000ff))),
+                    CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))),
                     CanvasOp::FillRect([Num::Slot(0), c(40.0), c(10.0), c(20.0)]),
                 ],
                 ..Drawing::default()
@@ -2499,10 +2500,10 @@ mod tests {
         let shadowed = CanvasState {
             drawing: Some(Arc::new(Drawing {
                 ops: vec![
-                    CanvasOp::ShadowColor(Color(0xff0000ff)),
+                    CanvasOp::ShadowColor(Color::from_srgb_u32(0xff0000ff)),
                     CanvasOp::ShadowBlur(Points(0.0)),
                     CanvasOp::ShadowOffset(Point::new(Points(12.0), Points(10.0))),
-                    CanvasOp::FillStyle(Paint::Color(Color(0x000000ff))),
+                    CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x000000ff))),
                     CanvasOp::FillRect([c(40.0), c(10.0), c(10.0), c(10.0)]),
                 ],
                 ..Drawing::default()
@@ -2563,7 +2564,7 @@ mod tests {
             CanvasOp::Font(CanvasFont::parse("12px system-ui").unwrap()),
             CanvasOp::FontVariantNumeric(FontVariant(FontVariant::TABULAR_NUMS)),
             CanvasOp::TextAlign(CanvasTextAlign::Right),
-            CanvasOp::FillStyle(Paint::Color(Color(color))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(color))),
         ];
         for row in 0..rows {
             for col in 0..8 {
@@ -2587,7 +2588,7 @@ mod tests {
             Arc::new(Drawing {
                 ops: vec![
                     CanvasOp::Font(CanvasFont::parse("bold 36px system-ui").unwrap()),
-                    CanvasOp::FillStyle(Paint::Color(Color(color))),
+                    CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(color))),
                     CanvasOp::FillText {
                         text: "88".into(),
                         x: Num::Const(4.0),
@@ -2634,7 +2635,7 @@ mod tests {
             CanvasOp::Save,
             CanvasOp::Translate(Num::Slot(0), Num::Slot(1)),
             CanvasOp::Scale(Num::Slot(2), Num::Slot(2)),
-            CanvasOp::StrokeStyle(Paint::Color(Color(0x80808080))),
+            CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(0x80808080))),
             CanvasOp::LineWidth(c(2.0)),
         ];
         for i in 0..nodes {
@@ -2647,7 +2648,7 @@ mod tests {
                 CanvasOp::Stroke(None),
             ]);
         }
-        ops.push(CanvasOp::FillStyle(Paint::Color(Color(0xc8a050ff))));
+        ops.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xc8a050ff))));
         for i in 0..nodes {
             let (x, y) = at(i);
             ops.extend([

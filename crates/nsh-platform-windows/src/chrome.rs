@@ -1839,7 +1839,7 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
             (false, true, true, true) => Some(Color::rgba(0xff, 0xff, 0xff, 0x0c)),
         };
         let foreground = if code == HTCLOSE && hovered {
-            Color(0xffff_ffff)
+            Color::from_srgb_u32(0xffff_ffff)
         } else {
             let alpha = if !enabled || (shell.inactive.get() && !hovered) {
                 0x70

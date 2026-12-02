@@ -415,7 +415,7 @@ impl Painter<'_> {
         let holds_field = !layer.field_group
             && self.tree.get(id).is_some_and(|view| {
                 view.input.is_none()
-                    && view.style.background_color.0 & 255 == 255
+                    && view.style.background_color.alpha() >= 1.0
                     && view.frame.size.height <= self.cells.height()
             })
             && input_group(self.tree, id);
@@ -451,7 +451,7 @@ impl Painter<'_> {
                         .animated
                         .background
                         .unwrap_or(view.style.background_color);
-                    (1..255).contains(&(own.0 & 255)) && !holds_text(self.tree, view)
+                    (1..255).contains(&(own.to_srgb_u32() & 255)) && !holds_text(self.tree, view)
                 }
         });
         let Some(view) = self
@@ -547,7 +547,7 @@ impl Painter<'_> {
             // A terminal draws one color per Cell: a gradient over no
             // fill of its own fills with its first stop.
             match view.style.effects.as_deref() {
-                Some(effects) if color.0 & 255 == 0 => effects
+                Some(effects) if color.is_transparent() => effects
                     .background_images
                     .first()
                     .and_then(|gradient| gradient.stops.first())
@@ -572,7 +572,7 @@ impl Painter<'_> {
         let page = parent.rgb == self.page
             && parent.level == 0
             && !layer.overlay
-            && fill.0 & 255 == 255
+            && fill.alpha() >= 1.0
             && visible == self.screen;
         // A dot (a presence dot: a round box of a hued fill the layout
         // pins to one Cell) is `●` in its color over what is under it,
@@ -590,12 +590,14 @@ impl Painter<'_> {
             // A mark over the page (a drop preview) keeps its hue.
             let marking = view.props.overlay_anchor.is_some()
                 && view.props.pointer_events == PointerEvents::None
-                && fill.0 & 255 != 255;
+                && fill.alpha() < 1.0;
             ground.surface = match filled {
                 Surface::None => parent.surface,
-                Surface::Accent(rgb) if marking => ramp.wash(rgb, parent.level, fill.0 as u8),
+                Surface::Accent(rgb) if marking => {
+                    ramp.wash(rgb, parent.level, fill.to_srgb_u32() as u8)
+                }
                 Surface::Accent(rgb) if !control => {
-                    ramp.tint_alpha(rgb, parent.level, fill.0 as u8)
+                    ramp.tint_alpha(rgb, parent.level, fill.to_srgb_u32() as u8)
                 }
                 Surface::Accent(rgb) => ramp.tint(rgb, parent.level),
                 Surface::Raised | Surface::Sunken => ramp.level(ground.level),
@@ -654,7 +656,7 @@ impl Painter<'_> {
             && view.input.is_none()
             && !page
             && bounds.bottom - bounds.top == 1
-            && fill.0 & 255 == 255
+            && fill.alpha() >= 1.0
             && holds_field;
         // A select's trigger (a combobox holding no field) is a field the
         // user picks from: the same raised band, so it reads as one to
@@ -785,10 +787,10 @@ impl Painter<'_> {
         // app's colors.
         let marks = view.props.overlay_anchor.is_some()
             && view.props.pointer_events == PointerEvents::None
-            && fill.0 & 255 != 255
+            && fill.alpha() < 1.0
             && visible.width > 0
             && visible.height > 0
-            && (edges.any() || fill.0 & 255 != 0);
+            && (edges.any() || !fill.is_transparent());
         if (view.props.overlay_anchor.is_some() || view.kind == ViewKind::Modal) && !marks {
             layer.overlay = true;
             layer.modal = view.kind == ViewKind::Modal;
@@ -805,7 +807,7 @@ impl Painter<'_> {
         // An anchored list is a surface in a terminal whether or not the
         // app filled it (`nsh-base`'s lists carry no look of their own): a
         // list over the page without a frame does not read as one.
-        let surface = edges.any() || fill.0 & 255 == 255 || filled != Surface::None || list_popup;
+        let surface = edges.any() || fill.alpha() >= 1.0 || filled != Surface::None || list_popup;
         // Without surfaces (16 colors, or a background the terminal does
         // not tell) a small box the layout made a surface (a fill, no line,
         // under `CONTAINER_ROWS`: a chip, a tag, a filled button) still
@@ -1028,7 +1030,7 @@ impl Painter<'_> {
         if !visible.is_empty() {
             // An opaque fill covers what was drawn under it before: a card
             // over a canvas's dots shows the card, not the dots through it.
-            if fill.0 & 255 == 255 && !page && !dot {
+            if fill.alpha() >= 1.0 && !page && !dot {
                 clear_symbols(self.buffer, visible);
                 for y in visible.y..visible.bottom() {
                     for x in visible.x..visible.right() {
@@ -1730,7 +1732,7 @@ fn dot(view: &NshView, bounds: CellBounds, fill: nsh_core::Color) -> bool {
         && bounds.bottom - bounds.top == 1
         && view.text.is_none()
         && view.children.is_empty()
-        && fill.0 & 255 > 8
+        && fill.to_srgb_u32() & 255 > 8
         && half > Points::ZERO
         && radii.to_array().iter().all(|&r| r >= half * ROUND_SHARE)
 }
@@ -2115,7 +2117,7 @@ fn text(
     // language, ` ts ` in the page's color on the line color) is a label
     // in reverse: drawn as one, never as a fade on a faint band.
     let own_fill =
-        view.kind == ViewKind::Text && !control(view) && view.style.background_color.0 & 255 != 0;
+        view.kind == ViewKind::Text && !control(view) && !view.style.background_color.is_transparent();
     // The end of the last row drawn: where a text cut below ends in `…`.
     let mut last_row = None;
     for (row_index, row) in layout.rows.iter().enumerate() {
@@ -2500,7 +2502,7 @@ fn holds_rule(tree: &Mounter, id: NodeId, depth: usize) -> bool {
     let mut found = false;
     // Only a filled box is looked into: its fill is what is left out.
     tree.get(id)
-        .is_some_and(|view| view.text.is_none() && view.style.background_color.0 & 255 != 0)
+        .is_some_and(|view| view.text.is_none() && !view.style.background_color.is_transparent())
         && walk(tree, id, depth, &mut found)
         && found
 }
@@ -3408,7 +3410,7 @@ fn has_box(tree: &Mounter, id: NodeId) -> bool {
         }
         let widths = view.style.borders.widths.to_array();
         if widths.iter().any(|w| *w > nsh_core::Points::ZERO)
-            || view.style.background_color.0 & 255 != 0
+            || !view.style.background_color.is_transparent()
         {
             return true;
         }
@@ -3425,7 +3427,7 @@ fn filled_within(tree: &Mounter, id: NodeId, depth: usize) -> bool {
     let Some(view) = tree.get(id) else {
         return false;
     };
-    view.style.background_color.0 & 255 != 0
+    !view.style.background_color.is_transparent()
         || (depth > 0
             && view
                 .children
@@ -3559,7 +3561,7 @@ fn mark_only(buffer: &Buffer, view: &NshView, visible: Rect, ground: Color) -> b
         .animated
         .background
         .unwrap_or(view.style.background_color);
-    if own.0 & 255 != 0 || view.input.is_some() || visible.is_empty() {
+    if !own.is_transparent() || view.input.is_some() || visible.is_empty() {
         return false;
     }
     let line = visible.width == 1 || visible.height == 1;
@@ -3711,7 +3713,7 @@ fn gradient(
         .unwrap_or(view.style.background_color);
     // A gradient over an opaque fill of the view's own is its finish (a
     // button's top-lit sheen): the fill is the surface, a step of the ramp.
-    if fill.0 & 255 == 255 {
+    if fill.alpha() >= 1.0 {
         return None;
     }
     let (cw, ch) = (cells.width().0, cells.height().0);
@@ -3735,7 +3737,7 @@ fn gradient(
     let base = parent.ramp.map_or(parent.rgb, |ramp| {
         ramp.mix(palette::LADDER[parent.level.min(palette::LADDER.len() - 1)])
     });
-    let [red, green, blue, alpha] = fill.0.to_be_bytes();
+    let [red, green, blue, alpha] = fill.to_srgb_u32().to_be_bytes();
     let alpha = f32::from(alpha) / 255.0;
     let under: palette::Rgb = std::array::from_fn(|i| {
         let top = f32::from([red, green, blue][i]);
@@ -3743,16 +3745,16 @@ fn gradient(
     });
     // The hue a too-faint wash is lifted toward: the box's own fill, else
     // its gradient's first visible stop.
-    let toward: palette::Rgb = if fill.0 & 255 != 0 {
+    let toward: palette::Rgb = if !fill.is_transparent() {
         [red, green, blue]
     } else {
         effects
             .background_images
             .iter()
             .flat_map(|g| g.stops.iter())
-            .find(|stop| stop.color.0 & 255 != 0)
+            .find(|stop| !stop.color.is_transparent())
             .map_or(base, |stop| {
-                let [r, g, b, _] = stop.color.0.to_be_bytes();
+                let [r, g, b, _] = stop.color.to_srgb_u32().to_be_bytes();
                 [r, g, b]
             })
     };

@@ -1201,8 +1201,8 @@ fn typed_part_styles_reach_line_numbers_the_later_winning() {
     let mut app = Headless::start(config).expect("the engine starts");
     see(&mut app, "new");
     let color = |selector: &str| app.screen().span_style(selector).unwrap().color;
-    assert_eq!(color("id:diff >> text:1 >> nth=0"), Color(0xff00_00ff));
+    assert_eq!(color("id:diff >> text:1 >> nth=0"), Color::from_srgb_u32(0xff00_00ff));
     // Line 2 is deleted on the old side (first) and added on the new one.
-    assert_eq!(color("id:diff >> text:2 >> nth=0"), Color(0x00ff_00ff));
-    assert_eq!(color("id:diff >> text:2 >> nth=1"), Color(0x0000_ffff));
+    assert_eq!(color("id:diff >> text:2 >> nth=0"), Color::from_srgb_u32(0x00ff_00ff));
+    assert_eq!(color("id:diff >> text:2 >> nth=1"), Color::from_srgb_u32(0x0000_ffff));
 }

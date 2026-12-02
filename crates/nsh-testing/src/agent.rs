@@ -883,8 +883,8 @@ impl Scene for Model {
     fn span_style(&self, selector: &str) -> Result<SpanStyle, String> {
         let style = self.lock().screen.span_style(selector)?;
         let mut span = SpanStyle::default();
-        span.color = style.color.0;
-        span.background = style.background.map(|b| b.color.0);
+        span.color = style.color.to_srgb_u32();
+        span.background = style.background.map(|b| b.color.to_srgb_u32());
         span.font_size = style.font_size.0;
         span.font_weight = style.font_weight;
         span.line_height = style.line_height.0;

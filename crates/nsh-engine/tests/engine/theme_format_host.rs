@@ -123,7 +123,7 @@ fn codes(diagnostics: &[nsh_engine::Diagnostic]) -> Vec<&'static str> {
 
 /// A patch of `brand`'s color, typed.
 fn brand(rgb: u32) -> Patch {
-    Patch::new().value("brand", Hsla::from(Color((rgb << 8) | 0xff)))
+    Patch::new().value("brand", Hsla::from(Color::from_srgb_u32((rgb << 8) | 0xff)))
 }
 
 /// Sent before the start, the host's patch is in the first render, over

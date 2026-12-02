@@ -91,7 +91,7 @@ impl CanvasView {
         match paint {
             Paint::Color(color) => *color,
             Paint::Slot(slot) => match self.args.get(*slot as usize).copied().flatten() {
-                Some(AnimationValue::Color(color)) => nsh_core::Color(color),
+                Some(AnimationValue::Color(color)) => nsh_core::Color::from_srgb_u32(color),
                 _ => nsh_core::Color::TRANSPARENT,
             },
             Paint::Gradient(gradient) => gradient
@@ -661,12 +661,8 @@ impl<'a> Replay<'a> {
     /// A paint's color at the terminal's depth, its alpha including `globalAlpha`; `None`
     /// draws nothing.
     fn ink(&mut self, paint: &Paint) -> Option<Style> {
-        let color = self.canvas.color(paint);
-        let alpha = ((color.0 & 255) as f32 * self.state.alpha).round() as u32;
-        (alpha > 0).then(|| {
-            self.hues
-                .paint(nsh_core::Color(color.0 & !255 | alpha), self.ground)
-        })
+        let color = self.canvas.color(paint).with_alpha(self.state.alpha);
+        (!color.is_transparent()).then(|| self.hues.paint(color, self.ground))
     }
 
     fn clipped_out(&self, index: usize) -> bool {
@@ -683,7 +679,7 @@ impl<'a> Replay<'a> {
         // over it into one block. It sets a sparse floor of dots instead,
         // one at the bottom of every other dot column, which a stroke
         // over it still reads through.
-        let alpha = (self.canvas.color(&paint).0 & 255) as f32 / 255.0 * self.state.alpha;
+        let alpha = self.canvas.color(&paint).alpha() * self.state.alpha;
         // Fainter still (a ring's track at a few percent) its floor of
         // dots would only scatter round the marks and the text over them:
         // its outline is a hairline in the faintest gray instead, so a
@@ -743,7 +739,7 @@ impl<'a> Replay<'a> {
 
     fn stroke(&mut self, outline: &Outline) {
         let paint = self.state.stroke.clone();
-        let alpha = (self.canvas.color(&paint).0 & 255) as f32 / 255.0 * self.state.alpha;
+        let alpha = self.canvas.color(&paint).alpha() * self.state.alpha;
         let Some(ink) = self.ink(&paint) else {
             return;
         };
@@ -1022,17 +1018,17 @@ mod tests {
     fn slots_and_gradients_resolve_to_one_color() {
         let mut canvas = CanvasView::new(Arc::default());
         canvas.args = vec![None, Some(AnimationValue::Color(0x11223344))];
-        assert_eq!(canvas.color(&Paint::Slot(1)), nsh_core::Color(0x11223344));
+        assert_eq!(canvas.color(&Paint::Slot(1)), nsh_core::Color::from_srgb_u32(0x11223344));
         assert_eq!(canvas.color(&Paint::Slot(0)), nsh_core::Color::TRANSPARENT);
         let mut gradient = CanvasGradient::linear(Default::default(), Default::default());
         gradient.stops = [0xff0000ff, 0x00ff00ff, 0x0000ffff]
             .into_iter()
             .enumerate()
-            .map(|(i, color)| (Percentage(i as f32 / 2.0), nsh_core::Color(color)))
+            .map(|(i, color)| (Percentage(i as f32 / 2.0), nsh_core::Color::from_srgb_u32(color)))
             .collect();
         assert_eq!(
             canvas.color(&Paint::Gradient(Arc::new(gradient))),
-            nsh_core::Color(0x00ff00ff)
+            nsh_core::Color::from_srgb_u32(0x00ff00ff)
         );
         canvas.args = vec![Some(AnimationValue::Number(7.0))];
         assert_eq!(canvas.number(Num::Slot(0)), 7.0);

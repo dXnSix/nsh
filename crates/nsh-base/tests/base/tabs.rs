@@ -570,7 +570,7 @@ impl Indicated {
 /// The indicator: the view with the app's red background.
 fn indicator(batches: &[Vec<MountItem>]) -> Option<NodeId> {
     batches.iter().flatten().find_map(|i| match i {
-        MountItem::ViewStyle { id, style } if style.background_color == Color(0xff00_00ff) => {
+        MountItem::ViewStyle { id, style } if style.background_color == Color::from_srgb_u32(0xff00_00ff) => {
             Some(*id)
         }
         _ => None,

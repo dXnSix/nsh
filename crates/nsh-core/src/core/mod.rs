@@ -4927,6 +4927,8 @@ impl<M: TextEngine> Core<M> {
         if node.classes.is_some()
             || node.spaced
             || node.inline_style.reads_current_color()
+            || (node.inline_style.reads_rem()
+                && self.tailwind.theme().rem != crate::geometry::REM_SIZE.0)
             || overridden
         {
             self.restyle(key);
@@ -9234,7 +9236,7 @@ impl<M: TextEngine> Core<M> {
         let Some(component) = node.component.as_mut() else {
             return;
         };
-        let value = accent.map(|Color(c)| crate::JsonValue::from(format!("#{c:08X}")));
+        let value = accent.map(|c| crate::JsonValue::from(format!("#{:08X}", c.to_srgb_u32())));
         let at = component
             .props
             .iter()
@@ -10528,7 +10530,7 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(style) = self.part_resolved(key, classes::Part::Header) {
             let background = style.view.background_color;
-            config.background_color = (background.0 & 0xff != 0).then_some(background);
+            config.background_color = (!background.is_transparent()).then_some(background);
             config.title_color = style.text.color;
             config.tint_color = style.view.tint_color;
         }
@@ -13209,7 +13211,7 @@ fn span_vertical_padding(node: &Node) -> (Points, Points) {
 
 /// The background a nested text's view style gives its characters.
 fn span_background(style: &ViewStyle, node: NodeId) -> Option<crate::text::TextBackground> {
-    (style.background_color.0 & 0xff != 0).then_some(crate::text::TextBackground {
+    (!style.background_color.is_transparent()).then_some(crate::text::TextBackground {
         color: style.background_color,
         radius: style.border_radius.max(Points::ZERO),
         node,

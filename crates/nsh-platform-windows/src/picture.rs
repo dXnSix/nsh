@@ -300,7 +300,7 @@ mod tests {
             let mut s = child.state_mut();
             s.frame = rect(10.0, 10.0, 40.0, 30.0);
             // Red (#ff0000ff): BGRA is [0, 0, 255, 255], RGBA is [255, 0, 0, 255].
-            s.style.background_color = Color(0xff00_00ff);
+            s.style.background_color = Color::from_srgb_u32(0xff00_00ff);
         }
         child.insert_before(&root, None);
 
@@ -330,14 +330,14 @@ mod tests {
         {
             let mut s = left.state_mut();
             s.frame = rect(0.0, 0.0, 100.0, 100.0);
-            s.style.background_color = Color(0xff00_00ff);
+            s.style.background_color = Color::from_srgb_u32(0xff00_00ff);
         }
         left.insert_before(&root, None);
         let right = NshView::new(4, ViewKind::View);
         {
             let mut s = right.state_mut();
             s.frame = rect(100.0, 0.0, 100.0, 100.0);
-            s.style.background_color = Color(0x00ff_00ff);
+            s.style.background_color = Color::from_srgb_u32(0x00ff_00ff);
         }
         right.insert_before(&root, None);
 

@@ -211,7 +211,7 @@ fn the_apps_typed_styles_restyle_the_tagged_text() {
     let screen = app.screen();
     let style = |selector: &str| screen.span_style(selector).unwrap();
     let old = style("id:editor >> text:old");
-    assert_eq!(old.color, nsh_core::Color(0x0000_ffff));
+    assert_eq!(old.color, nsh_core::Color::from_srgb_u32(0x0000_ffff));
     assert_eq!(old.font_weight, 700);
     assert!(old.decoration.line_through);
     assert_ne!(style("id:editor >> text:let").font_weight, 700);

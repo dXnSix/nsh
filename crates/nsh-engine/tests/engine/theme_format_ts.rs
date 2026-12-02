@@ -398,14 +398,14 @@ fn set_theme_of_an_old_cssvars_theme_keeps_the_active_document() {
         .iter()
         .flat_map(|b| &b.items)
         .filter_map(|item| match item {
-            MountItem::ViewStyle { style, .. } if style.background_color.0 & 0xff != 0 => {
+            MountItem::ViewStyle { style, .. } if !style.background_color.is_transparent() => {
                 Some(style.background_color)
             }
             _ => None,
         })
         .collect();
     drawn.dedup();
-    assert_eq!(drawn, [Color(0xfcfcfcff)]);
+    assert_eq!(drawn, [Color::from_srgb_u32(0xfcfcfcff)]);
 }
 
 const TYPE_ERRORS: &str = r##"import { mount, setTheme, signal, Text, token, updateTheme } from "nsh";
@@ -879,7 +879,7 @@ fn classes_follow_the_writes() {
         .iter()
         .flat_map(|b| &b.items)
         .filter_map(|item| match item {
-            MountItem::ViewStyle { style, .. } if style.background_color.0 & 0xff != 0 => {
+            MountItem::ViewStyle { style, .. } if !style.background_color.is_transparent() => {
                 Some(style.background_color)
             }
             _ => None,
@@ -889,10 +889,10 @@ fn classes_follow_the_writes() {
     assert_eq!(
         drawn,
         [
-            Color(0xfcfcfcff),
-            Color(0x00ff00ff),
-            Color(0xfcfcfcff),
-            Color(0x111111ff)
+            Color::from_srgb_u32(0xfcfcfcff),
+            Color::from_srgb_u32(0x00ff00ff),
+            Color::from_srgb_u32(0xfcfcfcff),
+            Color::from_srgb_u32(0x111111ff)
         ]
     );
 }

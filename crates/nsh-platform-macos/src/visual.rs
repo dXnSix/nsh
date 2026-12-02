@@ -753,7 +753,7 @@ impl Visual {
                 && effects.is_some_and(|e| {
                     e.background_images
                         .iter()
-                        .any(|g| g.stops.iter().all(|s| s.color.0 & 0xff == 0xff))
+                        .any(|g| g.stops.iter().all(|s| s.color.alpha() >= 1.0))
                 });
         self.set_shadows(layer, &outer, local, radii, covered);
         // Text draws in the layer's own contents, below every sublayer:
@@ -1459,10 +1459,10 @@ fn cast(
     l.setPath(Some(content));
     // SAFETY: an immutable Core Animation constant.
     l.setFillRule(unsafe { kCAFillRuleEvenOdd });
-    l.setFillColor(cg_color(Color(s.color.0 | 0xff)).as_deref());
+    l.setFillColor(cg_color(s.color.opaque()).as_deref());
     l.setShadowPath(Some(path));
-    l.setShadowColor(cg_color(Color(s.color.0 | 0xff)).as_deref());
-    l.setShadowOpacity((s.color.0 & 0xff) as f32 / 255.0);
+    l.setShadowColor(cg_color(s.color.opaque()).as_deref());
+    l.setShadowOpacity(s.color.alpha());
     l.setShadowOffset(CGSize::new(x as CGFloat, y as CGFloat));
     // CSS blur is twice the Gaussian's deviation; Core Animation's radius
     // is close to the deviation.
@@ -1577,7 +1577,7 @@ fn shape_gradient(g: &CAGradientLayer, gradient: &Gradient, size: CGSize) {
                     .chain(stops[..i].iter().rev())
                     .map(|(n, _)| *n)
                     .find(|n| !n.is_transparent());
-                neighbor.map_or(c, |n| Color(n.0 & 0xffff_ff00))
+                neighbor.map_or(c, |n| n.with_alpha_value(0.0))
             } else {
                 c
             };
@@ -1689,8 +1689,8 @@ fn shape_gradient_geometry(
 /// Animation's native shadow (follows content alpha when `shadowPath` is
 /// `None`).
 fn apply_native_drop_shadow(layer: &CALayer, spec: DropShadowSpec) {
-    layer.setShadowColor(cg_color(Color(spec.color.0 | 0xff)).as_deref());
-    layer.setShadowOpacity((spec.color.0 & 0xff) as f32 / 255.0);
+    layer.setShadowColor(cg_color(spec.color.opaque()).as_deref());
+    layer.setShadowOpacity(spec.color.alpha());
     layer.setShadowOffset(CGSize::new(
         sanitize_coord(spec.offset_x),
         sanitize_coord(spec.offset_y),
@@ -2109,7 +2109,7 @@ mod tests {
             offset_y: px(1.0),
             blur: px(2.0),
             spread: px(0.0),
-            color: Color(0x0000_0014),
+            color: Color::from_srgb_u32(0x0000_0014),
             inset: false,
         };
         let mut visual = Visual::default();
@@ -2232,10 +2232,10 @@ mod tests {
     fn drop_shadows_preserves_multiple_visible_entries_in_order() {
         assert!(drop_shadows(&ViewStyle::default()).is_empty());
 
-        let s1 = shadow_filter(0.0, 2.0, 4.0, Color(0x1122_3380));
-        let hidden = shadow_filter(4.0, 4.0, 20.0, Color(0x0000_0000));
-        let s2 = shadow_filter(6.0, 10.0, 16.0, Color(0xff00_00cc));
-        let s3 = shadow_filter(-2.0, 0.0, 2.0, Color(0x00ff_00ff));
+        let s1 = shadow_filter(0.0, 2.0, 4.0, Color::from_srgb_u32(0x1122_3380));
+        let hidden = shadow_filter(4.0, 4.0, 20.0, Color::from_srgb_u32(0x0000_0000));
+        let s2 = shadow_filter(6.0, 10.0, 16.0, Color::from_srgb_u32(0xff00_00cc));
+        let s3 = shadow_filter(-2.0, 0.0, 2.0, Color::from_srgb_u32(0x00ff_00ff));
         let style = style_with_filters(vec![
             s1,
             Filter::Brightness(0.9),
@@ -2253,19 +2253,19 @@ mod tests {
                     offset_x: 0.0,
                     offset_y: 2.0,
                     blur: 4.0,
-                    color: Color(0x1122_3380),
+                    color: Color::from_srgb_u32(0x1122_3380),
                 },
                 DropShadowSpec {
                     offset_x: 6.0,
                     offset_y: 10.0,
                     blur: 16.0,
-                    color: Color(0xff00_00cc),
+                    color: Color::from_srgb_u32(0xff00_00cc),
                 },
                 DropShadowSpec {
                     offset_x: -2.0,
                     offset_y: 0.0,
                     blur: 2.0,
-                    color: Color(0x00ff_00ff),
+                    color: Color::from_srgb_u32(0x00ff_00ff),
                 },
             ]
         );
@@ -2281,15 +2281,15 @@ mod tests {
             Filter::Blur(px(-4.0)),
             Filter::Brightness(0.8),
             Filter::Opacity(0.5),
-            shadow_filter(2.0, 2.0, 8.0, Color(0x0000_0000)),
+            shadow_filter(2.0, 2.0, 8.0, Color::from_srgb_u32(0x0000_0000)),
         ])));
 
         let one_shadow = style_with_filters(vec![shadow_filter(0.0, 4.0, 8.0, Color::BLACK)]);
         assert!(draws_outside(&one_shadow));
 
         let multi_shadow = style_with_filters(vec![
-            shadow_filter(0.0, 1.0, 2.0, Color(0x0000_0040)),
-            shadow_filter(0.0, 8.0, 24.0, Color(0x0000_0080)),
+            shadow_filter(0.0, 1.0, 2.0, Color::from_srgb_u32(0x0000_0040)),
+            shadow_filter(0.0, 8.0, 24.0, Color::from_srgb_u32(0x0000_0080)),
         ]);
         assert!(draws_outside(&multi_shadow));
 
@@ -2308,13 +2308,13 @@ mod tests {
             offset_x: 0.0,
             offset_y: 2.0,
             blur: 6.0,
-            color: Color(0x0000_0060),
+            color: Color::from_srgb_u32(0x0000_0060),
         };
         let s2 = DropShadowSpec {
             offset_x: 4.0,
             offset_y: 8.0,
             blur: 16.0,
-            color: Color(0x1122_3399),
+            color: Color::from_srgb_u32(0x1122_3399),
         };
 
         // Empty / invisible -> None.
@@ -2326,7 +2326,7 @@ mod tests {
         // Single drop shadow (plus a transparent one) -> fast NativeShadow path.
         let single = style_with_filters(vec![
             shadow_filter(s1.offset_x, s1.offset_y, s1.blur, s1.color),
-            shadow_filter(10.0, 10.0, 10.0, Color(0x0000_0000)),
+            shadow_filter(10.0, 10.0, 10.0, Color::from_srgb_u32(0x0000_0000)),
         ]);
         assert_eq!(
             plan_layer_filters(&single, false),
@@ -2434,7 +2434,7 @@ mod tests {
             offset_x: 6.0,
             offset_y: 8.0,
             blur: 10.0,
-            color: Color(0x0000_00aa),
+            color: Color::from_srgb_u32(0x0000_00aa),
         };
         let filter = make_drop_shadow_filter(spec, 0).expect("NshDropShadowFilter");
         let cg = CGColor::new_srgb(1.0, 0.0, 0.0, 1.0);
@@ -2476,13 +2476,13 @@ mod tests {
             offset_x: 0.0,
             offset_y: 2.0,
             blur: 4.0,
-            color: Color(0x0000_0080),
+            color: Color::from_srgb_u32(0x0000_0080),
         };
         let s2 = DropShadowSpec {
             offset_x: 4.0,
             offset_y: 6.0,
             blur: 12.0,
-            color: Color(0xff00_00ff),
+            color: Color::from_srgb_u32(0xff00_00ff),
         };
 
         // 1) Native single drop shadow.

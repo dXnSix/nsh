@@ -215,7 +215,7 @@ fn bgra(c: [f32; 4]) -> [u8; 4] {
 /// A premultiplied color as nsh's (straight RGBA).
 fn straight(c: [f32; 4]) -> Color {
     let [b, g, r, a] = bgra(c);
-    Color(u32::from_be_bytes([r, g, b, a]))
+    Color::from_srgb_u32(u32::from_be_bytes([r, g, b, a]))
 }
 
 /// A drawing pass starts (images drawn in recent passes are kept).
@@ -495,8 +495,8 @@ mod tests {
 
     use super::*;
 
-    const RED: Color = Color(0xff00_00ff);
-    const BLUE: Color = Color(0x0000_ffff);
+    const RED: Color = Color::from_srgb_u32(0xff00_00ff);
+    const BLUE: Color = Color::from_srgb_u32(0x0000_ffff);
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
@@ -577,11 +577,12 @@ mod tests {
         let ramp = Ramp::new(&g, 100.0, 50.0, rgba);
         // Halfway to transparent keeps the hue at half alpha.
         let c = straight(ramp.at(0.5));
-        assert_eq!(c.0 >> 8, 0xff_0000);
-        assert!(((c.0 & 0xff) as i32 - 128).abs() <= 1);
+        let packed = c.to_srgb_u32();
+        assert_eq!(packed >> 8, 0xff_0000);
+        assert!(((packed & 0xff) as i32 - 128).abs() <= 1);
         // Clamped past the ends.
         assert_eq!(straight(ramp.at(-1.0)), RED);
-        assert_eq!(straight(ramp.at(2.0)).0 & 0xff, 0);
+        assert_eq!(straight(ramp.at(2.0)).to_srgb_u32() & 0xff, 0);
     }
 
     #[test]

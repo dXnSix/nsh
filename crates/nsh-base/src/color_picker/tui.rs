@@ -90,7 +90,7 @@ pub(super) fn slider(
         let (space, channel) = ctl.pair();
         let m = ctl.picker.get();
         (0..n)
-            .map(|i| Color::from(m.track(space, channel, cell_fraction(i, n))).0)
+            .map(|i| Color::from(m.track(space, channel, cell_fraction(i, n))).to_srgb_u32())
             .collect::<Vec<u32>>()
     });
     let thumb = computed(move || track_cell(Percentage(ctl.fraction() as f32), columns.get()));
@@ -110,7 +110,7 @@ pub(super) fn slider(
             let at = move || logical(shown.get());
             let color = move || {
                 let i = at();
-                colors.with(|c| c.get(i).map_or_else(black, |&c| Hsla::from(Color(c))))
+                colors.with(|c| c.get(i).map_or_else(black, |&c| Hsla::from(Color::from_srgb_u32(c))))
             };
             view()
                 .w(cell.width)

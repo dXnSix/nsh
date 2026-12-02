@@ -413,12 +413,12 @@ pub(crate) fn token_of(value: &Value) -> Option<Token> {
 // To `nsh-theme`'s literals: what a patch built from typed values holds.
 
 fn theme_color(color: Hsla) -> nsh_theme::Color {
-    let c = Color::from(color).0;
+    let c = Color::from(color).to_srgb_u32();
     nsh_theme::Color::rgba((c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 
 fn theme_packed(color: Color) -> nsh_theme::Color {
-    let c = color.0;
+    let c = color.to_srgb_u32();
     nsh_theme::Color::rgba((c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 

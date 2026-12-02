@@ -109,7 +109,7 @@ const EVERY_TYPE: &str = r##"{
 #[test]
 fn every_value_type_is_stored_in_its_rust_type() {
     let t = tokens_of(EVERY_TYPE);
-    assert_eq!(color(&t, "ink"), Some(Color(0x1122_33ff)));
+    assert_eq!(color(&t, "ink"), Some(Color::from_srgb_u32(0x1122_33ff)));
     assert_eq!(t.number("radius-card"), Some(12.0));
     assert_eq!(
         t.font("font-ui").map(|f| &**f),
@@ -126,10 +126,10 @@ fn every_value_type_is_stored_in_its_rust_type() {
     assert_eq!(raised.len(), 1);
     assert_eq!(raised[0].offset_y, Points(1.0));
     assert_eq!(raised[0].blur, Points(2.0));
-    assert_eq!(raised[0].color, Color(0x0000_001a));
+    assert_eq!(raised[0].color, Color::from_srgb_u32(0x0000_001a));
     let hero = t.gradient("hero").unwrap();
     assert_eq!(hero.stops.len(), 2);
-    assert_eq!(hero.stops[1].color, Color(0xdb27_77ff));
+    assert_eq!(hero.stops[1].color, Color::from_srgb_u32(0xdb27_77ff));
     assert!(matches!(hero.kind, crate::GradientKind::Linear { .. }));
     let frost = t.blur("frost").unwrap();
     assert_eq!(
@@ -137,7 +137,7 @@ fn every_value_type_is_stored_in_its_rust_type() {
         (BlurKind::Background, Points(8.0))
     );
     let outline = t.border("outline").unwrap();
-    assert_eq!(Color::from(outline.color), Color(0x1122_33ff));
+    assert_eq!(Color::from(outline.color), Color::from_srgb_u32(0x1122_33ff));
     assert_eq!(outline.width, Points(1.0));
     assert_eq!(outline.style, crate::style::BorderStyle::Dashed);
     let fade = t.transition("fade").unwrap();
@@ -220,7 +220,7 @@ fn token_keys_and_get_as_read_every_value_type() {
     const FROST: TokenKey<crate::element::Blur> = TokenKey::new("frost");
     const OUTLINE: TokenKey<crate::element::Border> = TokenKey::new("outline");
     const FADE: TokenKey<crate::element::TransitionToken> = TokenKey::new("fade");
-    assert_eq!(t.key(INK).map(Color::from), Some(Color(0x1122_33ff)));
+    assert_eq!(t.key(INK).map(Color::from), Some(Color::from_srgb_u32(0x1122_33ff)));
     assert_eq!(t.key(CARD), Some(12.0));
     assert_eq!(t.key(CARD_POINTS), Some(Points(12.0)));
     assert!(t.key(FONT).is_some());
@@ -252,7 +252,7 @@ fn a_name_decides_nothing_about_a_type() {
             "stack": { "kind": "font", "value": "system-ui, sans-serif" }
         } }"##,
     );
-    assert_eq!(color(&t, "radius-tint"), Some(Color(0xff00_00ff)));
+    assert_eq!(color(&t, "radius-tint"), Some(Color::from_srgb_u32(0xff00_00ff)));
     assert_eq!(t.number("font-scale"), Some(1.2));
     assert_eq!(t.number("shadow-strength"), Some(0.4));
     // A font is read whole.
@@ -294,7 +294,7 @@ fn a_patch_built_from_typed_values_sets_each_type() {
         vec![Arc::new(patch)],
     )
     .0;
-    assert_eq!(color(&t, "ink"), Some(Color(0x4455_66ff)));
+    assert_eq!(color(&t, "ink"), Some(Color::from_srgb_u32(0x4455_66ff)));
     assert_eq!(t.number("radius-card"), Some(14.0));
     assert_eq!(t.string("label"), Some("Bye"));
     assert_eq!(t.boolean("compact"), Some(false));
@@ -318,8 +318,8 @@ fn core_look_falls_back_to_matching_tokens() {
         } }"##,
     );
     let look = crate::element::CoreLook::from_tokens(&t);
-    assert_eq!(Color::from(look.popover), Color(0x1234_56ff));
-    assert_eq!(Color::from(look.primary), Color(0x0000_00ff));
+    assert_eq!(Color::from(look.popover), Color::from_srgb_u32(0x1234_56ff));
+    assert_eq!(Color::from(look.primary), Color::from_srgb_u32(0x0000_00ff));
     assert_eq!(look.font_sans.as_deref(), Some("Inter"));
 }
 
@@ -520,7 +520,7 @@ fn a_rust_activation_adds_and_removes_tokens_at_run_time() {
     c.commit();
     let names: Vec<&str> = c.tokens().names().collect();
     assert_eq!(names, ["shared", "added"]);
-    assert_eq!(color(c.tokens(), "added"), Some(Color(0x00ff_00ff)));
+    assert_eq!(color(c.tokens(), "added"), Some(Color::from_srgb_u32(0x00ff_00ff)));
     assert_eq!(c.tokens().get("a-only"), None);
     // The change set names both.
     let changed = &c.theme_changes().tokens;

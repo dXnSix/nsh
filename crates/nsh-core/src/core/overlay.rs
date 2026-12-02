@@ -2001,7 +2001,7 @@ impl<M: TextEngine> Core<M> {
             let bordered = [w.top, w.right, w.bottom, w.left]
                 .iter()
                 .any(|&v| v > Points::ZERO);
-            if bordered || n.view_style.background_color.0 & 255 != 0 {
+            if bordered || !n.view_style.background_color.is_transparent() {
                 let kept = layout.is_some_and(|l| l.border.top > 0.0 || l.border.left > 0.0);
                 let ring = if kept { Size::default() } else { ring };
                 let size = layout.map_or_else(Size::default, |l| Size {
