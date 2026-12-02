@@ -3190,8 +3190,8 @@ mod format_tests {
         assert!(!layers::only_live_mounted_overrides());
 
         // Register a hook and verify synchronous dispatch + clear.
-        let calls: Arc<Mutex<Vec<(String, Option<serde_json::Map<String, JsonValue>>)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        type Call = (String, Option<serde_json::Map<String, JsonValue>>);
+        let calls: Arc<Mutex<Vec<Call>>> = Arc::new(Mutex::new(Vec::new()));
         let recorded = calls.clone();
         set_js_prop_override_hook(Some(Box::new(move |stamp, map| {
             recorded

@@ -5174,8 +5174,8 @@ fn stamp(program: &Path) -> anyhow::Result<String> {
 
 /// What the app's theme members (`root`'s `"theme"` and `"themeOverrides"`)
 /// say, which the CLI warns of: read with nsh-theme as a TSX app's are
-/// (`nsh_bundler::read_app_theme`), against the UI sets `sets`' documents
-/// and roles, each warning naming its file and JSON pointer.
+/// (`nsh_bundler::read_app_theme`), against the UI sets `sets`'
+/// documents, each warning naming its file and JSON pointer.
 pub(crate) fn theme_warnings(
     root: &RootConfig,
     sets: &[SetDescription],
@@ -8613,6 +8613,7 @@ panic = \"abort\"
         let text = |sets: Vec<SetDescription>| {
             Description {
                 nsh: super::VERSION.into(),
+                look_schemas: Vec::new(),
                 sets,
             }
             .to_json()
@@ -9065,7 +9066,7 @@ panic = \"abort\"
     }
 
     /// The app's theme members are checked by the described sets: the
-    /// active document's tokens and the sets' roles.
+    /// active document's tokens.
     mod declared_theme {
         use nsh_core::element::{Registry, description::SetDescription};
 
@@ -9073,8 +9074,7 @@ panic = \"abort\"
         use crate::rust_app::ThemeMember;
 
         const DS: &str = r##"{
-            "tokens": { "surface-overlay": { "kind": "color", "value": "#111111" } },
-            "roles": { "popover": "surface-overlay" }
+            "tokens": { "surface-overlay": { "kind": "color", "value": "#111111" } }
         }"##;
 
         /// The warnings of a root whose `theme.json` is `theme` and whose
