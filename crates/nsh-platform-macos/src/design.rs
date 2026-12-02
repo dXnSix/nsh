@@ -603,6 +603,7 @@ fn pointer(
         "down" => (NSEventType::LeftMouseDown, 1.0),
         "up" => (NSEventType::LeftMouseUp, 0.0),
         "drag" => (NSEventType::LeftMouseDragged, 1.0),
+        "leave" => (NSEventType::MouseExited, 0.0),
         _ => (NSEventType::MouseMoved, 0.0),
     };
     let Some(event) = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
@@ -648,6 +649,9 @@ fn pointer(
             if let Some(view) = PRESSED.take() {
                 view.mouseUp(&event);
             }
+        }
+        "leave" => {
+            content.mouseExited(&event);
         }
         _ => {
             if let Some(hit) = hit {
