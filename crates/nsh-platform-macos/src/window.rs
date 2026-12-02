@@ -2482,7 +2482,7 @@ pub(crate) fn set_background(surface: &Surface, color: nsh_core::Color) {
 }
 
 fn ns_color(color: nsh_core::Color) -> Retained<NSColor> {
-    let c = color.0;
+    let c = color.to_srgb_u32();
     let f = |shift: u32| f64::from((c >> shift) & 0xff) / 255.0;
     NSColor::colorWithSRGBRed_green_blue_alpha(f(24), f(16), f(8), f(0))
 }

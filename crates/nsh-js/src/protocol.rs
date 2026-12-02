@@ -1203,7 +1203,7 @@ fn decode_output(r: &mut Reader<'_, '_>, outputs: &Value<'_>) -> rquickjs::Resul
             let color = Color::parse(&items.get::<String>(i)?).ok_or_else(|| {
                 Exception::throw_type(r.cx, "interpolate: invalid color in outputRange")
             })?;
-            colors.push(color.0);
+            colors.push(color.to_srgb_u32());
         }
         Ok(Output::Colors(colors))
     } else {

@@ -276,9 +276,17 @@ fn json_str(v: &str) -> String {
     s
 }
 
-/// A CSS color.
+/// A CSS color: `color(display-p3 r g b / a)` when out of sRGB gamut,
+/// `#rrggbb` or `rgba(...)` when in-gamut sRGB.
 pub(crate) fn css_color(c: Color) -> String {
-    let v = c.0;
+    if c.is_wide_gamut() {
+        let (r, g, b, a) = c.to_display_p3_f32();
+        if a >= 1.0 {
+            return format!("color(display-p3 {r:.4} {g:.4} {b:.4})");
+        }
+        return format!("color(display-p3 {r:.4} {g:.4} {b:.4} / {a:.3})");
+    }
+    let v = c.to_srgb_u32();
     let (r, g, b, a) = (v >> 24, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff);
     if a == 255 {
         format!("#{:02x}{:02x}{:02x}", r, g, b)
@@ -2128,6 +2136,20 @@ mod tests {
         assert_eq!(
             out.finish(),
             r#"[["video",7,"https://example.com/clip.mp4","https://example.com/poster.png",false,false,1,1,false,"contain",false,250]]"#
+        );
+    }
+
+    #[test]
+    fn css_color_serializes_wide_gamut_as_display_p3() {
+        assert_eq!(css_color(Color::from_srgb_u32(0xff00_00ff)), "#ff0000");
+        assert_eq!(css_color(Color::from_srgb_u32(0x1122_3380)), "rgba(17,34,51,0.502)");
+        let p3_red = Color::from_display_p3(1.0, 0.0, 0.0, 1.0);
+        assert!(p3_red.is_wide_gamut());
+        assert_eq!(css_color(p3_red), "color(display-p3 1.0000 0.0000 0.0000)");
+        let p3_alpha = Color::from_display_p3(0.0, 1.0, 0.0, 0.5);
+        assert_eq!(
+            css_color(p3_alpha),
+            "color(display-p3 0.0000 1.0000 0.0000 / 0.500)"
         );
     }
 }

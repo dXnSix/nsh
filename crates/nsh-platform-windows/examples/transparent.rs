@@ -22,10 +22,10 @@ mod app {
             .px_3()
             .py_1()
             .rounded(px(6.0))
-            .bg(Color(0xffff_ff26))
+            .bg(Color::from_srgb_u32(0xffff_ff26))
             .active(|s| s.opacity(0.6))
             .on_press(press)
-            .child(text(label).text_color(Color(0xffff_ffff)))
+            .child(text(label).text_color(Color::from_srgb_u32(0xffff_ffff)))
     }
 
     #[component]
@@ -46,13 +46,13 @@ mod app {
                     .gap_3()
                     .p_4()
                     .rounded(px(16.0))
-                    .bg(Color(0x1e1e_2e80))
+                    .bg(Color::from_srgb_u32(0x1e1e_2e80))
                     .windows_backdrop(move || blur.get().then(WindowsBackdrop::default))
                     .window_drag(true)
                     .child(
                         text("Transparent window")
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Color(0xffff_ffff)),
+                            .text_color(Color::from_srgb_u32(0xffff_ffff)),
                     )
                     .child(
                         text(move || {
@@ -62,7 +62,7 @@ mod app {
                                 "In the taskbar. Drag me anywhere."
                             }
                         })
-                        .text_color(Color(0xffff_ffb3)),
+                        .text_color(Color::from_srgb_u32(0xffff_ffb3)),
                     )
                     .child(
                         view()

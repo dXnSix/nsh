@@ -17,7 +17,7 @@ use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
 fn hex(c: nsh_core::Hsla) -> String {
-    format!("#{:08x}", Color::from(c).0)
+    format!("#{:08x}", Color::from(c).to_srgb_u32())
 }
 
 fn start<C: Component<Props = ()>>(ui_sets: Vec<Registry>) -> Headless {

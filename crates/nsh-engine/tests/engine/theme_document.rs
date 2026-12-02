@@ -45,7 +45,7 @@ const UP: TokenKey<nsh_core::Hsla> = TokenKey::new("odds-up");
 
 fn hex(c: Option<impl Into<AdaptiveColor>>) -> String {
     c.map_or("none".to_owned(), |c| {
-        format!("{:06x}", Color::from(c.into().light).0 >> 8)
+        format!("{:06x}", Color::from(c.into().light).to_srgb_u32() >> 8)
     })
 }
 

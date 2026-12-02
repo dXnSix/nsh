@@ -1300,8 +1300,8 @@ impl ShaderLayer {
             SlotKind::U32 => set(words, at, number().max(0.0) as u32),
             SlotKind::Rgb | SlotKind::Rgba => {
                 let color = match value {
-                    AnimationValue::Color(c) => Color(c),
-                    other => Color(other.number() as u32),
+                    AnimationValue::Color(c) => Color::from_srgb_u32(c),
+                    other => Color::from_srgb_u32(other.number() as u32),
                 };
                 let n = if slot.kind == SlotKind::Rgb { 3 } else { 4 };
                 for (i, c) in rgba(color).into_iter().take(n).enumerate() {
@@ -1320,8 +1320,8 @@ fn set(words: &mut [u32], at: usize, word: u32) {
 
 /// A color's components in 0..1.
 fn rgba(color: Color) -> [f32; 4] {
-    let c = color.0;
-    [c >> 24, c >> 16, c >> 8, c].map(|b| (b & 0xff) as f32 / 255.0)
+    let (r, g, b, a) = color.to_extended_srgb_f32();
+    [r, g, b, a]
 }
 
 struct Packer<'a> {
@@ -1603,19 +1603,19 @@ fn shade(uv: vec2f) -> vec4f {
         let layer = ShaderLayer::new(
             shader,
             &[
-                ("start".into(), UniformValue::Color(Color(0xff000080))),
+                ("start".into(), UniformValue::Color(Color::from_srgb_u32(0xff000080))),
                 ("end".into(), UniformValue::Animated(7)),
                 ("speed".into(), UniformValue::Number(0.5)),
                 (
                     "stops".into(),
                     UniformValue::List(vec![
                         [1.0, 2.0, 3.0, 4.0].into(),
-                        UniformValue::Color(Color(0x00ff00ff)),
+                        UniformValue::Color(Color::from_srgb_u32(0x00ff00ff)),
                     ]),
                 ),
                 ("count".into(), UniformValue::Number(1.0)),
                 ("nope".into(), UniformValue::Number(1.0)),
-                ("speed".into(), UniformValue::Color(Color(0))),
+                ("speed".into(), UniformValue::Color(Color::from_srgb_u32(0))),
             ],
             &mut warnings,
         );

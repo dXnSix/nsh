@@ -294,8 +294,8 @@ fn bg_reads_a_gradient_token_and_a_color_token() {
         );
         reads_token(&t, "bg-hero", "background-image-hero", "hero");
         let s = styled(&t, "bg-brand text-brand/50 border-t-brand", false);
-        assert_eq!(s.view.background_color, Color(0x2563_ebff));
-        assert_eq!(s.text.color, Some(Color(0x2563_ebff).with_alpha(0.5)));
+        assert_eq!(s.view.background_color, Color::from_srgb_u32(0x2563_ebff));
+        assert_eq!(s.text.color, Some(Color::from_srgb_u32(0x2563_ebff).with_alpha(0.5)));
         reads_token(&t, "border-t-brand", "brand", "brand");
     }
 }
@@ -328,7 +328,7 @@ fn direct_tokens_and_variable_syntax_match_arbitrary_design_system_names() {
     );
     assert_eq!(
         styled(&t, "bg-surface-panel1", false).view.background_color,
-        Color(0x1e29_3bff)
+        Color::from_srgb_u32(0x1e29_3bff)
     );
     same(&t, "gap-gap2", "gap-[8px]");
     same(&t, "gap-gap3", "gap-[12px]");
@@ -344,7 +344,7 @@ fn direct_tokens_and_variable_syntax_match_arbitrary_design_system_names() {
         styled(&t, "bg-(--brand/primary)/50", false)
             .view
             .background_color,
-        Color(0x3b82_f6ff).with_alpha(0.5)
+        Color::from_srgb_u32(0x3b82_f6ff).with_alpha(0.5)
     );
     assert!(list(&t, "p-(--acme.space.md)").reads_token("acme.space.md"));
     assert!(list(&t, "bg-(--brand/primary)/50").reads_token("brand/primary"));
@@ -417,7 +417,7 @@ fn a_namespaced_role_comes_before_a_bare_color() {
     );
     let shadows = effects(&styled(&t, "shadow-raised", false)).box_shadows;
     assert_eq!(shadows.len(), 1);
-    assert_eq!(shadows[0].color, Color(0x0000_001a));
+    assert_eq!(shadows[0].color, Color::from_srgb_u32(0x0000_001a));
     assert!(list(&t, "shadow-raised").reads_token("shadow-raised"));
     // The color is the class's where no shadow is.
     let colored =
@@ -437,7 +437,7 @@ fn text_takes_a_color_then_a_typography_then_a_number() {
               "text-title": { "kind": "typography", "value": { "fontSize": 20 } } } }"##,
     );
     let s = styled(&both, "text-title", false).text;
-    assert_eq!(s.color, Some(Color(0xff00_00ff)));
+    assert_eq!(s.color, Some(Color::from_srgb_u32(0xff00_00ff)));
     assert_eq!(s.font_size, None);
     let typography = resolved(
         r##"{ "tokens": { "text-title": { "kind": "typography", "value": { "fontSize": 20 } } } }"##,
@@ -452,7 +452,7 @@ fn text_takes_a_color_then_a_typography_then_a_number() {
     );
     let s = styled(&number, "text-small text-title", false).text;
     assert_eq!(s.font_size, Some(px(11.0)));
-    assert_eq!(s.color, Some(Color(0xff00_00ff)));
+    assert_eq!(s.color, Some(Color::from_srgb_u32(0xff00_00ff)));
 }
 
 /// `font-<n>`: a font, then a weight; `bg-<n>`: a color, then a gradient.
@@ -474,7 +474,7 @@ fn font_takes_a_font_then_a_weight_and_bg_a_color_then_a_gradient() {
     assert_eq!(s.font_weight, None);
     assert_eq!(styled(&t, "font-thick", false).text.font_weight, Some(750));
     let s = styled(&t, "bg-hero", false);
-    assert_eq!(s.view.background_color, Color(0x00ff_00ff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0x00ff_00ff));
     assert!(effects(&s).background_images.is_empty());
     assert_eq!(
         effects(&styled(&t, "bg-dusk", false))
@@ -629,11 +629,11 @@ fn dark_follows_the_color_scheme() {
     let classes = "bg-brand dark:bg-night";
     assert_eq!(
         styled(&t, classes, false).view.background_color,
-        Color(0x2563_ebff)
+        Color::from_srgb_u32(0x2563_ebff)
     );
     assert_eq!(
         styled(&t, classes, true).view.background_color,
-        Color(0x1111_11ff)
+        Color::from_srgb_u32(0x1111_11ff)
     );
     let l = list(&t, classes);
     assert_ne!(l.deps() & deps::DARK, 0);
@@ -677,7 +677,7 @@ fn a_pick_resolves_again_the_classes_reading_what_it_changed() {
         &mut ClassProps::default(),
         |_| {},
     );
-    assert_eq!(style.view.background_color, Color(0x93c5_fdff));
+    assert_eq!(style.view.background_color, Color::from_srgb_u32(0x93c5_fdff));
 }
 
 /// `describe` names the token a class reads and exposes `token_name`.
@@ -760,12 +760,12 @@ fn a_themes_shadow_takes_an_alpha_modifier() {
         let shadows = effects(&styled(&t, class, false)).box_shadows;
         assert_eq!(shadows.len(), layers, "{class}");
         assert!(
-            shadows.iter().all(|l| l.color.0 & 0xff == 0x33),
+            shadows.iter().all(|l| l.color.to_srgb_u32() & 0xff == 0x33),
             "{class}: {shadows:?}"
         );
     }
     let raised = effects(&styled(&t, "shadow-raised/20", false)).box_shadows;
-    assert_eq!(raised[0].color, Color(0x0000_ff33));
+    assert_eq!(raised[0].color, Color::from_srgb_u32(0x0000_ff33));
     assert!(raised[1].inset);
     assert_eq!(raised[0].offset_y, px(3.0));
     // With the modifier or without, the theme's layers.
@@ -782,7 +782,7 @@ fn a_themes_shadow_takes_an_alpha_modifier() {
     let alpha = |tokens: &Tokens, classes: &str| {
         effects(&styled(tokens, classes, false)).box_shadows[0]
             .color
-            .0
+            .to_srgb_u32()
             & 0xff
     };
     assert_eq!(

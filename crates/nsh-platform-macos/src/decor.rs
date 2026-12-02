@@ -420,7 +420,7 @@ impl Decor {
         // layer too: above the shadows, it hides them inside the box, and
         // they need no mask (`visual.rs`).
         let covers_shadows = crate::visual::has_outer_shadow(style)
-            && style.background_color.0 & 0xff == 0xff
+            && style.background_color.alpha() >= 1.0
             && s.anim.background.is_none();
         let fill = (shared.is_none()
             || (raw.continuous && stroke)
@@ -905,8 +905,7 @@ pub(crate) fn cg_color(color: Color) -> Option<CFRetained<CGColor>> {
     if color.is_transparent() {
         return None;
     }
-    let (r, g, b, a) = color.to_f64();
-    Some(CGColor::new_srgb(r, g, b, a))
+    Some(crate::text::cg_color(color))
 }
 
 /// A CGImage as an object (`contents` values).
@@ -1569,7 +1568,7 @@ mod tests {
                 shape.setFrame(rect);
                 // SAFETY: an immutable Core Animation constant.
                 shape.setFillRule(unsafe { kCAFillRuleEvenOdd });
-                shape.setFillColor(cg_color(Color(0x000000ff)).as_deref());
+                shape.setFillColor(cg_color(Color::from_srgb_u32(0x000000ff)).as_deref());
                 shape.setPath(Some(&ring));
                 layer.addSublayer(&shape);
                 let rgba = pixels(&layer, 100, 40);
@@ -1620,7 +1619,7 @@ mod tests {
             offset_x: px(4.0),
             offset_y: px(8.0),
             blur: px(16.0),
-            color: Color(0xff00_0080),
+            color: Color::from_srgb_u32(0xff00_0080),
         };
 
         // Adding, editing, reordering, or removing drop shadows does not

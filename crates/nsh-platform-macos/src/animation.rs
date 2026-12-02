@@ -162,8 +162,8 @@ mod tests {
         );
         let tinted = values(|v| {
             v.opacity = Some(0.6);
-            v.background = Some(Color(0xff0000ff));
-            v.border_color = Some(Color(0x00ff00ff));
+            v.background = Some(Color::from_srgb_u32(0xff0000ff));
+            v.border_color = Some(Color::from_srgb_u32(0x00ff00ff));
         });
         assert_eq!(
             Update::between(&faded, &tinted),
@@ -175,13 +175,13 @@ mod tests {
     #[test]
     fn a_text_color_draws_again() {
         let old = AnimValues::default();
-        let recolored = values(|v| v.color = Some(Color(0x336699ff)));
+        let recolored = values(|v| v.color = Some(Color::from_srgb_u32(0x336699ff)));
         assert_eq!(
             Update::between(&old, &recolored),
             Update::Restyle { redraw: true }
         );
         let moved = values(|v| {
-            v.color = Some(Color(0x336699ff));
+            v.color = Some(Color::from_srgb_u32(0x336699ff));
             v.transform[0] = Some(4.0);
         });
         assert_eq!(
@@ -189,7 +189,7 @@ mod tests {
             Update::Move { redraw: false }
         );
         let both = values(|v| {
-            v.color = Some(Color(0x000000ff));
+            v.color = Some(Color::from_srgb_u32(0x000000ff));
             v.transform[0] = Some(4.0);
         });
         assert_eq!(

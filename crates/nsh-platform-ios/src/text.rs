@@ -275,6 +275,20 @@ fn font_weight(weight: u16) -> UIFontWeight {
 }
 
 pub(crate) fn cg_color(color: Color) -> CFRetained<CGColor> {
+    if color.is_wide_gamut() {
+        let (r, g, b, a) = color.to_extended_srgb_f64();
+        let components: [CGFloat; 4] = [r, g, b, a];
+        // SAFETY: `kCGColorSpaceExtendedSRGB` is a static CFString constant, and
+        // `components` holds 4 valid `CGFloat`s matching that 3+alpha color space.
+        unsafe {
+            if let Some(space) = objc2_core_graphics::CGColorSpace::with_name(Some(
+                objc2_core_graphics::kCGColorSpaceExtendedSRGB,
+            )) && let Some(cg) = CGColor::new(Some(&space), components.as_ptr())
+            {
+                return cg;
+            }
+        }
+    }
     let (r, g, b, a) = color.to_f64();
     CGColor::new_srgb(r, g, b, a)
 }

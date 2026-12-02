@@ -574,7 +574,10 @@ impl ClassTokens {
             _ if negative => return None,
             Token::Color(c) => super::utilities::parse(
                 theme,
-                &format!("{prefix}-[color:#{:08x}]{modifier}", Color::from(*c).0),
+                &format!(
+                    "{prefix}-[color:#{:08x}]{modifier}",
+                    Color::from(*c).to_srgb_u32()
+                ),
             )?,
             Token::Typography(style) => {
                 let mut decls = typography(style)?;
@@ -650,7 +653,7 @@ impl ClassTokens {
             }
             match token {
                 Token::Color(c) if hint.is_none_or(|h| h == "color") => {
-                    let _ = write!(out, "#{:08x}", Color::from(*c).0);
+                    let _ = write!(out, "#{:08x}", Color::from(*c).to_srgb_u32());
                 }
                 Token::Gradient(_) if let Some(g) = gradient => {
                     out.push_str(&g.css().replace(' ', "_"));
@@ -787,11 +790,11 @@ impl Default for Theme {
         let mut colors: FxHashMap<Box<str>, Color> = FxHashMap::default();
         for (name, shades) in super::palette::PALETTE.iter() {
             for (shade, rgba) in super::palette::SHADES.iter().zip(shades) {
-                colors.insert(format!("{name}-{shade}").into(), Color(*rgba));
+                colors.insert(format!("{name}-{shade}").into(), Color::from_srgb_u32(*rgba));
             }
         }
-        colors.insert("black".into(), Color(0x0000_00ff));
-        colors.insert("white".into(), Color(0xffff_ffff));
+        colors.insert("black".into(), Color::from_srgb_u32(0x0000_00ff));
+        colors.insert("white".into(), Color::from_srgb_u32(0xffff_ffff));
         colors.insert("transparent".into(), Color::TRANSPARENT);
         let text_shadow = |s: &str| -> Vec<TextShadow> {
             shadows(s)
@@ -1282,7 +1285,7 @@ mod tests {
     #[test]
     fn defaults_and_extension() {
         let t = Theme::default();
-        assert_eq!(t.color("blue-500"), Some(Color(0x2b7f_ffff)));
+        assert_eq!(t.color("blue-500"), Some(Color::from_srgb_u32(0x2b7f_ffff)));
         assert_eq!(t.text["sm"], (14.0, Some(1.25 / 0.875)));
         assert_eq!(t.shadows["md"].len(), 2);
         let t = Theme::from_json(
@@ -1290,8 +1293,8 @@ mod tests {
                  "breakpoints": { "tablet": 600 }, "spacing": 8 }"##,
         )
         .unwrap();
-        assert_eq!(t.color("brand-500"), Some(Color(0x7c3a_edff)));
-        assert_eq!(t.color("brand"), Some(Color(0x0000_00ff)));
+        assert_eq!(t.color("brand-500"), Some(Color::from_srgb_u32(0x7c3a_edff)));
+        assert_eq!(t.color("brand"), Some(Color::from_srgb_u32(0x0000_00ff)));
         assert!(t.color("accent").is_some());
         assert_eq!(t.spacing, 8.0);
         assert_eq!(t.breakpoints[0].0.as_ref(), "tablet");

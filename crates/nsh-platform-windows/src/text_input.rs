@@ -1351,11 +1351,11 @@ fn base_bits(config: &InputConfig) -> u32 {
 
 /// The alpha of a color, 0 to 1: what [`colorref`] leaves out.
 fn alpha(c: Color) -> f32 {
-    (c.0 & 0xff) as f32 / 255.0
+    c.alpha()
 }
 
 fn colorref(c: Color) -> COLORREF {
-    let v = c.0;
+    let v = c.to_srgb_u32();
     let (r, g, b) = ((v >> 24) & 0xff, (v >> 16) & 0xff, (v >> 8) & 0xff);
     COLORREF(r | (g << 8) | (b << 16))
 }

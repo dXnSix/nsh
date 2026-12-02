@@ -612,7 +612,7 @@ mod imp {
                 builder = builder.with_javascript_disabled();
             }
             let background = self.background.get();
-            if background.0 & 0xff == 0xff {
+            if background.alpha() >= 1.0 {
                 let (r, g, b, _) = background.to_f64();
                 let c = |v: f64| (v * 255.0).round() as u8;
                 builder = builder.with_background_color((c(r), c(g), c(b), 255));

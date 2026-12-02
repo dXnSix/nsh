@@ -44,7 +44,7 @@ pub(crate) fn auto_complete(out: &mut String, fill: AutoFill) {
 /// marks on its composing text (a bar at the editor's caret), so the field
 /// is drawn transparent whole; it keeps the focus and the input method.
 pub(crate) fn shows_nothing(c: &InputConfig) -> bool {
-    c.caret_hidden && c.style.color.0 & 0xff == 0 && c.placeholder.is_empty()
+    c.caret_hidden && c.style.color.is_transparent() && c.placeholder.is_empty()
 }
 
 #[cfg(test)]
@@ -57,14 +57,14 @@ mod tests {
     fn only_a_field_without_caret_text_or_placeholder_shows_nothing() {
         let mut c = InputConfig::default();
         c.caret_hidden = true;
-        c.style.color = nsh_core::Color(0);
+        c.style.color = nsh_core::Color::from_srgb_u32(0);
         assert!(shows_nothing(&c));
         c.placeholder = "Message".to_owned();
         assert!(!shows_nothing(&c));
         c.placeholder.clear();
-        c.style.color = nsh_core::Color(0x0000_00ff);
+        c.style.color = nsh_core::Color::from_srgb_u32(0x0000_00ff);
         assert!(!shows_nothing(&c));
-        c.style.color = nsh_core::Color(0);
+        c.style.color = nsh_core::Color::from_srgb_u32(0);
         c.caret_hidden = false;
         assert!(!shows_nothing(&c));
     }

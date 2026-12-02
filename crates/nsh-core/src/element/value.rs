@@ -783,7 +783,7 @@ impl JsValue for Color {
     fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
         Ok(JsOwned::new(
             host,
-            host.new_string(&format!("#{:08x}", self.0))?,
+            host.new_string(&format!("#{:08x}", self.to_srgb_u32()))?,
         ))
     }
 }

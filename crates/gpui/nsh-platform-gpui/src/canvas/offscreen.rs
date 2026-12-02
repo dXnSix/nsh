@@ -241,7 +241,7 @@ mod tests {
 
     fn red_rect() -> Vec<CanvasOp> {
         vec![
-            CanvasOp::FillStyle(Paint::Color(Color(0xff00_00ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff00_00ff))),
             CanvasOp::FillRect([
                 Num::Const(0.0),
                 Num::Const(0.0),
@@ -271,7 +271,7 @@ mod tests {
     #[test]
     fn animated_values_are_zero() {
         let ops = vec![
-            CanvasOp::FillStyle(Paint::Color(Color(0x0000_ffff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x0000_ffff))),
             CanvasOp::FillRect([
                 Num::Const(0.0),
                 Num::Const(0.0),
@@ -317,9 +317,9 @@ mod tests {
     fn a_shape_outside_the_image_casts_its_shadow_in() {
         // Wholly left of the image, its shadow moved 30 points right.
         let ops = vec![
-            CanvasOp::ShadowColor(Color(0x0000_ffff)),
+            CanvasOp::ShadowColor(Color::from_srgb_u32(0x0000_ffff)),
             CanvasOp::ShadowOffset(point(Points(30.0), Points(0.0))),
-            CanvasOp::FillStyle(Paint::Color(Color(0xff00_00ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff00_00ff))),
             CanvasOp::FillRect(rect(-40.0, 0.0, 30.0, 20.0)),
         ];
         let pixmap = job(ops, (40, 40), 1.0).paint().unwrap();
@@ -333,9 +333,9 @@ mod tests {
         // Two pixels left of the image: its blur (deviation 4 pixels)
         // reaches in.
         let ops = vec![
-            CanvasOp::ShadowColor(Color(0x0000_ffff)),
+            CanvasOp::ShadowColor(Color::from_srgb_u32(0x0000_ffff)),
             CanvasOp::ShadowBlur(Points(8.0)),
-            CanvasOp::FillStyle(Paint::Color(Color(0xff00_00ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff00_00ff))),
             CanvasOp::FillRect(rect(-50.0, 0.0, 48.0, 40.0)),
         ];
         let pixmap = job(ops, (40, 40), 1.0).paint().unwrap();
@@ -390,14 +390,14 @@ mod tests {
             point(Points(0.0), Points(0.0)),
             point(Points(60.0), Points(0.0)),
         )
-        .add_color_stop(percentage(0.0), Color(0xff00_00ff))
-        .add_color_stop(percentage(1.0), Color(0x00ff_0080));
+        .add_color_stop(percentage(0.0), Color::from_srgb_u32(0xff00_00ff))
+        .add_color_stop(percentage(1.0), Color::from_srgb_u32(0x00ff_0080));
         let ops = vec![
             CanvasOp::Save,
-            CanvasOp::ShadowColor(Color(0x0000_0080)),
+            CanvasOp::ShadowColor(Color::from_srgb_u32(0x0000_0080)),
             CanvasOp::ShadowBlur(Points(6.0)),
             CanvasOp::ShadowOffset(point(Points(3.0), Points(4.0))),
-            CanvasOp::FillStyle(Paint::Color(Color(0x3366_ccff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x3366_ccff))),
             CanvasOp::FillRect(rect(5.0, 5.0, 30.0, 20.0)),
             CanvasOp::Restore,
             CanvasOp::GlobalAlpha(c(0.6)),
@@ -407,9 +407,9 @@ mod tests {
             CanvasOp::BeginPath,
             CanvasOp::Path(PathOp::Rect([c(20.0), c(0.0), c(30.0), c(45.0)])),
             CanvasOp::Clip(None, FillRule::NonZero),
-            CanvasOp::ShadowColor(Color(0xff00_00a0)),
+            CanvasOp::ShadowColor(Color::from_srgb_u32(0xff00_00a0)),
             CanvasOp::ShadowBlur(Points(10.0)),
-            CanvasOp::FillStyle(Paint::Color(Color(0xffcc_0099))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xffcc_0099))),
             CanvasOp::FillRect(rect(25.0, 25.0, 30.0, 15.0)),
         ];
         let one = job(ops.clone(), (120, 100), 2.0).paint().unwrap();

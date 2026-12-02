@@ -1141,7 +1141,10 @@ mod tests {
 
     /// The tint (light, dark) as RGBA.
     fn rgba(tint: nsh_core::element::AdaptiveColor) -> (u32, u32) {
-        (Color::from(tint.light).0, Color::from(tint.dark).0)
+        (
+            Color::from(tint.light).to_srgb_u32(),
+            Color::from(tint.dark).to_srgb_u32(),
+        )
     }
 
     /// A themed surface tints with `primary`'s current value, in the

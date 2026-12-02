@@ -1266,7 +1266,7 @@ impl Default for SpanStyle {
 
 impl From<nsh_core::ResolvedTextStyle> for SpanStyle {
     fn from(style: nsh_core::ResolvedTextStyle) -> Self {
-        let css = |color: nsh_core::Color| format!("#{:08x}", color.0);
+        let css = |color: nsh_core::Color| format!("#{:08x}", color.to_srgb_u32());
         SpanStyle {
             color: css(style.color),
             background_color: style.background.map(|b| css(b.color)),

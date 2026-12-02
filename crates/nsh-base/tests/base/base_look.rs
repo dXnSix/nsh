@@ -24,7 +24,7 @@ impl BaseLookProvider for FixedBaseLook {
 }
 
 fn hex(c: nsh_core::Hsla) -> String {
-    format!("#{:08x}", Color::from(c).0)
+    format!("#{:08x}", Color::from(c).to_srgb_u32())
 }
 
 #[component]
@@ -150,10 +150,10 @@ fn base_look_provider_colors_text_view_diff_and_syntax() {
     app.wait_for("text:Ready").unwrap();
 
     let expected = [
-        Some(Color(0xb453_09ff)),
-        Some(Color(0x1580_3dff)),
-        Some(Color(0x0f76_6eff)),
-        Some(Color(0x7c3a_edff)),
+        Some(Color::from_srgb_u32(0xb453_09ff)),
+        Some(Color::from_srgb_u32(0x1580_3dff)),
+        Some(Color::from_srgb_u32(0x0f76_6eff)),
+        Some(Color::from_srgb_u32(0x7c3a_edff)),
     ];
     let seen = app.wait_until("base look colors", Duration::from_secs(10), move |s| {
         let color = |sel: &str| s.span_style(sel).ok().map(|st| st.color);

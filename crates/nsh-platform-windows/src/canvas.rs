@@ -1171,7 +1171,7 @@ fn paints_nothing(state: &State, args: &[Option<AnimationValue>], paint: Option<
         // `Paint::Slot` is an animated color; an unset slot resolves
         // transparent, as `color` does.
         Paint::Slot(s) => match args.get(*s as usize).copied().flatten() {
-            Some(AnimationValue::Color(c)) => Color(c).is_transparent(),
+            Some(AnimationValue::Color(c)) => Color::from_srgb_u32(c).is_transparent(),
             _ => true,
         },
         Paint::Gradient(g) => match g.shape {
@@ -1260,7 +1260,7 @@ impl<'a> Replay<'a> {
         match paint {
             Paint::Color(c) => Some(*c),
             Paint::Slot(s) => match self.args.get(*s as usize).copied().flatten() {
-                Some(AnimationValue::Color(c)) => Some(Color(c)),
+                Some(AnimationValue::Color(c)) => Some(Color::from_srgb_u32(c)),
                 _ => Some(Color::TRANSPARENT),
             },
             Paint::Gradient(_) => None,
@@ -2924,15 +2924,16 @@ fn stop_color(g: &CanvasGradient, t: f32, after: bool) -> Color {
 }
 
 fn lerp(a: Color, b: Color, t: f32) -> Color {
+    let (a, b) = (a.to_srgb_u32(), b.to_srgb_u32());
     let mut out = 0u32;
     for shift in [24, 16, 8, 0] {
         let (x, y) = (
-            ((a.0 >> shift) & 0xff) as f32,
-            ((b.0 >> shift) & 0xff) as f32,
+            ((a >> shift) & 0xff) as f32,
+            ((b >> shift) & 0xff) as f32,
         );
         out |= ((x + (y - x) * t).round() as u32 & 0xff) << shift;
     }
-    Color(out)
+    Color::from_srgb_u32(out)
 }
 
 /// Where the wedges of a conic gradient start and end (0..1): a regular
@@ -3250,7 +3251,7 @@ mod tests {
                 Radians(0.0),
                 nsh_core::geometry::point(Points(0.0), Points(0.0)),
             ),
-            |g, (o, c)| g.add_color_stop(Percentage(*o), Color(*c)),
+            |g, (o, c)| g.add_color_stop(Percentage(*o), Color::from_srgb_u32(*c)),
         )
     }
 
@@ -3361,7 +3362,7 @@ mod tests {
         // transparent color stay invisible at every value.
         let ops = vec![
             CanvasOp::GlobalAlpha(c(0.0)),
-            CanvasOp::FillStyle(Paint::Color(Color(0x00ff00ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x00ff00ff))),
             CanvasOp::FillRect([c(2.0), c(2.0), c(20.0), c(20.0)]),
             CanvasOp::GlobalAlpha(Num::Slot(0)),
             CanvasOp::BeginPath,
@@ -3373,21 +3374,21 @@ mod tests {
             CanvasOp::FillRect([c(2.0), c(30.0), c(20.0), c(20.0)]),
             CanvasOp::FillStyle(Paint::Slot(1)),
             CanvasOp::FillRect([c(30.0), c(30.0), c(20.0), c(20.0)]),
-            CanvasOp::FillStyle(Paint::Color(Color(0xff0000ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))),
             CanvasOp::FillRect([c(60.0), c(2.0), c(20.0), c(20.0)]),
         ];
         // The same state and current path, with the four paints that show
         // nothing removed.
         let omitted = vec![
             CanvasOp::GlobalAlpha(c(0.0)),
-            CanvasOp::FillStyle(Paint::Color(Color(0x00ff00ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x00ff00ff))),
             CanvasOp::GlobalAlpha(Num::Slot(0)),
             CanvasOp::BeginPath,
             CanvasOp::Path(PathOp::Rect([c(30.0), c(2.0), c(20.0), c(20.0)])),
             CanvasOp::GlobalAlpha(c(1.0)),
             CanvasOp::FillStyle(Paint::Color(Color::TRANSPARENT)),
             CanvasOp::FillStyle(Paint::Slot(1)),
-            CanvasOp::FillStyle(Paint::Color(Color(0xff0000ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))),
             CanvasOp::FillRect([c(60.0), c(2.0), c(20.0), c(20.0)]),
         ];
         let Ok(gfx) = gfx::get() else {
@@ -3444,14 +3445,14 @@ mod tests {
         let shadowed = vec![
             CanvasOp::GlobalAlpha(c(1.0)),
             CanvasOp::FillStyle(Paint::Color(Color::TRANSPARENT)),
-            CanvasOp::ShadowColor(Color(0xff0000ff)),
+            CanvasOp::ShadowColor(Color::from_srgb_u32(0xff0000ff)),
             CanvasOp::ShadowBlur(Points(2.0)),
             CanvasOp::ShadowOffset(point(Points(10.0), Points(0.0))),
             CanvasOp::FillRect([c(10.0), c(10.0), c(20.0), c(20.0)]),
         ];
         let state = State {
             fill: Paint::Color(Color::TRANSPARENT),
-            shadow: (Color(0xff0000ff), 2.0, 10.0, 0.0),
+            shadow: (Color::from_srgb_u32(0xff0000ff), 2.0, 10.0, 0.0),
             ..State::default()
         };
         assert!(!paints_nothing(&state, &[], Some(&state.fill)));
@@ -3465,8 +3466,8 @@ mod tests {
         // A foreground that does paint keeps its shadow.
         let translucent = vec![
             CanvasOp::GlobalAlpha(c(1.0)),
-            CanvasOp::FillStyle(Paint::Color(Color(0x00ff0080))),
-            CanvasOp::ShadowColor(Color(0xff0000ff)),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x00ff0080))),
+            CanvasOp::ShadowColor(Color::from_srgb_u32(0xff0000ff)),
             CanvasOp::ShadowBlur(Points(2.0)),
             CanvasOp::ShadowOffset(point(Points(10.0), Points(0.0))),
             CanvasOp::FillRect([c(10.0), c(10.0), c(20.0), c(20.0)]),
@@ -3476,7 +3477,7 @@ mod tests {
         assert!(alpha_at(&shadow, 35, 20) > 0, "the shadow");
         // `clearRect` erases what was painted, whatever the paint state.
         let erased = vec![
-            CanvasOp::FillStyle(Paint::Color(Color(0xff0000ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))),
             CanvasOp::FillRect([c(10.0), c(10.0), c(40.0), c(20.0)]),
             CanvasOp::ClearRect([c(20.0), c(10.0), c(10.0), c(20.0)]),
         ];
@@ -3485,7 +3486,7 @@ mod tests {
         assert_eq!(alpha_at(&erased, 25, 20), 0);
         // An empty current path is a no-op, not an error.
         let empty = vec![
-            CanvasOp::FillStyle(Paint::Color(Color(0x00ff00ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x00ff00ff))),
             CanvasOp::Fill(None, FillRule::NonZero),
             CanvasOp::Stroke(None),
         ];
@@ -3499,7 +3500,7 @@ mod tests {
         let c = Num::Const;
         let text = "glyphs";
         let ops = vec![
-            CanvasOp::FillStyle(Paint::Color(Color(0xff0000ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))),
             CanvasOp::GlobalAlpha(Num::Slot(0)),
             CanvasOp::FillText {
                 text: text.into(),
@@ -3521,7 +3522,7 @@ mod tests {
         // The same drawing with the text operation omitted paints the
         // same pixels.
         let omitted = vec![
-            CanvasOp::FillStyle(Paint::Color(Color(0xff0000ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))),
             CanvasOp::GlobalAlpha(Num::Slot(0)),
         ];
         assert_eq!(pixels(&gfx, &[&list]), recorded(&gfx, &omitted, &hidden));
@@ -3534,7 +3535,7 @@ mod tests {
         let shown = pixels(&gfx, &[&list]);
         assert!(shown.iter().any(|b| *b != 0), "the glyphs");
         let control = vec![
-            CanvasOp::FillStyle(Paint::Color(Color(0xff0000ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))),
             CanvasOp::GlobalAlpha(c(1.0)),
             CanvasOp::FillText {
                 text: text.into(),
@@ -3559,7 +3560,7 @@ mod tests {
             .iter()
             .fold(
                 CanvasGradient::conic(Radians(0.0), point(Points(50.0), Points(30.0))),
-                |g, (o, c)| g.add_color_stop(Percentage(*o), Color(*c)),
+                |g, (o, c)| g.add_color_stop(Percentage(*o), Color::from_srgb_u32(*c)),
             );
         let ops = vec![
             CanvasOp::GlobalAlpha(Num::Slot(0)),
@@ -3614,7 +3615,7 @@ mod tests {
         // (`shadow` multiplies its color by the state's alpha).
         let state = State {
             alpha: 0.0,
-            shadow: (Color(0xff0000ff), 4.0, 10.0, 0.0),
+            shadow: (Color::from_srgb_u32(0xff0000ff), 4.0, 10.0, 0.0),
             fill: Paint::Color(Color::TRANSPARENT),
             ..State::default()
         };
@@ -3627,7 +3628,7 @@ mod tests {
             alpha: 1.0,
             fill: Paint::Color(Color::TRANSPARENT),
             stroke: Paint::Color(Color::TRANSPARENT),
-            shadow: (Color(0xff0000ff), 4.0, 10.0, 0.0),
+            shadow: (Color::from_srgb_u32(0xff0000ff), 4.0, 10.0, 0.0),
             ..State::default()
         };
         assert!(!paints_nothing(&state, &[], None));
@@ -3640,8 +3641,8 @@ mod tests {
         let c = Num::Const;
         let state = State {
             alpha: 0.0,
-            shadow: (Color(0xff0000ff), 4.0, 10.0, 0.0),
-            fill: Paint::Color(Color(0x00ff00ff)),
+            shadow: (Color::from_srgb_u32(0xff0000ff), 4.0, 10.0, 0.0),
+            fill: Paint::Color(Color::from_srgb_u32(0x00ff00ff)),
             ..State::default()
         };
         assert!(paints_nothing(&state, &[], Some(&state.fill)));
@@ -3659,8 +3660,8 @@ mod tests {
         };
         let ops = vec![
             CanvasOp::GlobalAlpha(Num::Slot(0)),
-            CanvasOp::FillStyle(Paint::Color(Color(0x00ff00ff))),
-            CanvasOp::ShadowColor(Color(0xff0000ff)),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x00ff00ff))),
+            CanvasOp::ShadowColor(Color::from_srgb_u32(0xff0000ff)),
             CanvasOp::ShadowBlur(Points(2.0)),
             CanvasOp::ShadowOffset(point(Points(10.0), Points(0.0))),
             CanvasOp::FillRect([c(10.0), c(10.0), c(20.0), c(20.0)]),
@@ -3680,7 +3681,7 @@ mod tests {
         let c = Num::Const;
         let ops = vec![
             CanvasOp::GlobalAlpha(Num::Slot(0)),
-            CanvasOp::FillStyle(Paint::Color(Color(0xff0000ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))),
             CanvasOp::FillRect([c(10.0), c(10.0), c(40.0), c(20.0)]),
         ];
         let Ok(gfx) = gfx::get() else {
@@ -3705,7 +3706,7 @@ mod tests {
             CanvasOp::Path(PathOp::Rect([c(0.0), c(0.0), c(60.0), c(40.0)])),
             CanvasOp::Clip(None, FillRule::NonZero),
             CanvasOp::BeginPath,
-            CanvasOp::FillStyle(Paint::Color(Color(0xff0000ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))),
             CanvasOp::FillRect([c(0.0), c(0.0), c(100.0), c(100.0)]),
             // Erased within the head, as the sparklines fade.
             CanvasOp::Composite(Composite::DestinationOut),
@@ -3722,7 +3723,7 @@ mod tests {
                 ccw: false,
             }),
             CanvasOp::GlobalAlpha(Num::Slot(0)),
-            CanvasOp::FillStyle(Paint::Color(Color(0x0000ffff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x0000ffff))),
             CanvasOp::Fill(None, FillRule::NonZero),
             CanvasOp::Restore,
             CanvasOp::FillRect([c(0.0), c(0.0), c(8.0), c(8.0)]),
@@ -3770,7 +3771,7 @@ mod tests {
             CanvasOp::Translate(c(10.0), c(5.0)),
             CanvasOp::Path(PathOp::Rect([c(0.0), c(0.0), c(40.0), c(30.0)])),
             CanvasOp::Clip(None, FillRule::NonZero),
-            CanvasOp::FillStyle(Paint::Color(Color(0x0000ffff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x0000ffff))),
             CanvasOp::FillRect([c(0.0), c(0.0), c(20.0), c(20.0)]),
             // The tail starts at the animated alpha.
             CanvasOp::GlobalAlpha(Num::Slot(0)),
@@ -3998,8 +3999,8 @@ mod tests {
 
     #[test]
     fn gradient_stops_convert() {
-        let red = Color(0xff0000ff);
-        let blue = Color(0x0000ffff);
+        let red = Color::from_srgb_u32(0xff0000ff);
+        let blue = Color::from_srgb_u32(0x0000ffff);
         let stops =
             [(0.0, red), (0.5, red), (0.5, blue), (1.0, blue)].map(|(o, c)| (Percentage(o), c));
         let s = gradient_stops(&stops, false, 0.0);
@@ -4038,11 +4039,11 @@ mod tests {
             (0.5, 0x0000ffff),
             (1.0, 0x0000ffff),
         ]);
-        assert_eq!(stop_color(&g, 0.5, false), Color(0xff0000ff));
-        assert_eq!(stop_color(&g, 0.5, true), Color(0x0000ffff));
-        assert_eq!(stop_color(&g, 0.25, true), Color(0xff0000ff));
+        assert_eq!(stop_color(&g, 0.5, false), Color::from_srgb_u32(0xff0000ff));
+        assert_eq!(stop_color(&g, 0.5, true), Color::from_srgb_u32(0x0000ffff));
+        assert_eq!(stop_color(&g, 0.25, true), Color::from_srgb_u32(0xff0000ff));
         let g = gradient(&[(0.0, 0x000000ff), (1.0, 0xffffffff)]);
-        assert_eq!(stop_color(&g, 0.5, false), Color(0x808080ff));
+        assert_eq!(stop_color(&g, 0.5, false), Color::from_srgb_u32(0x808080ff));
         let steps = conic_steps(&gradient(&[(0.0, 0), (0.3, 0), (1.0, 0)]));
         assert_eq!(steps.len(), CONIC_WEDGES + 2);
         assert!(steps.contains(&0.3));
@@ -4082,7 +4083,7 @@ mod tests {
     fn trail() -> Vec<CanvasOp> {
         let c = Num::Const;
         let mut ops = vec![
-            CanvasOp::FillStyle(Paint::Color(Color(0xff0000ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))),
             CanvasOp::LineWidth(c(2.0)),
             CanvasOp::BeginPath,
             CanvasOp::Path(PathOp::MoveTo(c(0.0), c(2.0))),
@@ -4160,7 +4161,7 @@ mod tests {
         let ops = vec![
             CanvasOp::FillStyle(Paint::Slot(0)),
             CanvasOp::FillRect([c(10.0), c(10.0), c(20.0), c(20.0)]),
-            CanvasOp::FillStyle(Paint::Color(Color(0xff0000ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))),
             CanvasOp::FillRect([c(40.0), c(10.0), c(20.0), c(20.0)]),
         ];
         let mut index = DamageIndex::new(&ops);
@@ -4176,7 +4177,7 @@ mod tests {
         let ops = vec![
             CanvasOp::Save,
             CanvasOp::GlobalAlpha(Num::Slot(0)),
-            CanvasOp::FillStyle(Paint::Color(Color(0xff0000ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))),
             CanvasOp::FillRect([c(10.0), c(10.0), c(20.0), c(20.0)]),
             CanvasOp::Restore,
             CanvasOp::FillRect([c(40.0), c(10.0), c(20.0), c(20.0)]),
@@ -4207,7 +4208,7 @@ mod tests {
         let ops = vec![
             CanvasOp::LineDashOffset(Num::Slot(0)),
             CanvasOp::LineWidth(c(4.0)),
-            CanvasOp::StrokeStyle(Paint::Color(Color(0xff0000ff))),
+            CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))),
             CanvasOp::StrokeRect([c(10.0), c(10.0), c(20.0), c(10.0)]),
         ];
         let mut index = DamageIndex::new(&ops);
@@ -4295,7 +4296,7 @@ mod tests {
         for i in 0..48u16 {
             let y = 2.0 + f32::from(i);
             only_trail.push(CanvasOp::GlobalAlpha(Num::Slot(i)));
-            only_trail.push(CanvasOp::FillStyle(Paint::Color(Color(0xff0000ff))));
+            only_trail.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))));
             only_trail.push(CanvasOp::FillRect([c(0.0), c(y), c(20.0), c(1.0)]));
         }
         let mut index = DamageIndex::new(&only_trail);
@@ -4395,7 +4396,7 @@ mod tests {
         // An animated alpha over constant geometry, inside the frame: the
         // rectangle passes through `within` unchanged.
         let inside = vec![
-            CanvasOp::FillStyle(Paint::Color(Color(0xff0000ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))),
             CanvasOp::FillRect([c(10.0), c(10.0), c(20.0), c(20.0)]),
             CanvasOp::GlobalAlpha(Num::Slot(0)),
             CanvasOp::FillRect([c(40.0), c(10.0), c(20.0), c(20.0)]),
@@ -4412,7 +4413,7 @@ mod tests {
         // A change wholly outside the frame collapses to `Damage::None`.
         let outside = vec![
             CanvasOp::GlobalAlpha(Num::Slot(0)),
-            CanvasOp::FillStyle(Paint::Color(Color(0xff0000ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))),
             CanvasOp::FillRect([c(200.0), c(200.0), c(20.0), c(20.0)]),
         ];
         let (indexed, supported) = write_damage(&outside, &args, &values, false);
@@ -4424,7 +4425,7 @@ mod tests {
         // A partly outside change keeps the clamped rectangle.
         let partial = vec![
             CanvasOp::GlobalAlpha(Num::Slot(0)),
-            CanvasOp::FillStyle(Paint::Color(Color(0xff0000ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))),
             CanvasOp::FillRect([c(80.0), c(10.0), c(20.0), c(20.0)]),
         ];
         let (indexed, _) = write_damage(&partial, &args, &values, false);
@@ -4437,7 +4438,7 @@ mod tests {
 
         // An animated slot that no paint reads is `Damage::None`.
         let unread = vec![
-            CanvasOp::FillStyle(Paint::Color(Color(0xff0000ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))),
             CanvasOp::FillRect([c(10.0), c(10.0), c(20.0), c(20.0)]),
             CanvasOp::GlobalAlpha(Num::Slot(0)),
         ];

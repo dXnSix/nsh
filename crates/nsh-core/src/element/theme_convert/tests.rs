@@ -742,7 +742,7 @@ fn rounded(c: Hsla) -> Color {
 }
 
 fn packed(c: crate::Color) -> Color {
-    let v = c.0;
+    let v = c.to_srgb_u32();
     Color::rgba((v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 

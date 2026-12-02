@@ -225,9 +225,9 @@ pub(crate) fn window_background(surface: &Surface) -> Color {
     if surface.transparent() {
         Color::TRANSPARENT
     } else if dark(surface) {
-        Color(0x0a0a_0aff)
+        Color::from_srgb_u32(0x0a0a_0aff)
     } else {
-        Color(0xffff_ffff)
+        Color::from_srgb_u32(0xffff_ffff)
     }
 }
 
@@ -708,7 +708,7 @@ fn accent(dark: bool) -> Color {
     let (light, dark_shade) = ACCENT
         .with(Cell::get)
         // Windows 11's default blue.
-        .unwrap_or((Color(0x005f_b8ff), Color(0x60cd_ffff)));
+        .unwrap_or((Color::from_srgb_u32(0x005f_b8ff), Color::from_srgb_u32(0x60cd_ffff)));
     if dark { dark_shade } else { light }
 }
 
@@ -1345,17 +1345,18 @@ fn draw_shadow(cx: &DrawCx<'_>, r: Bounds<Points>, radius: f32, dy: f32, alpha: 
 }
 
 fn with_alpha(c: Color, alpha: f32) -> Color {
-    Color((c.0 & 0xffff_ff00) | (alpha.clamp(0.0, 1.0) * 255.0).round() as u32)
+    c.with_alpha_value(alpha)
 }
 
 /// `c` mixed with `other` by `t` (0 is `c`).
 fn mix(c: Color, other: Color, t: f32) -> Color {
+    let (a, b) = (c.to_srgb_u32(), other.to_srgb_u32());
     let ch = |v: u32, s: u32| ((v >> s) & 0xff) as f32;
     let part = |s: u32| {
-        let v = ch(c.0, s) + (ch(other.0, s) - ch(c.0, s)) * t;
+        let v = ch(a, s) + (ch(b, s) - ch(a, s)) * t;
         (v.round().clamp(0.0, 255.0) as u32) << s
     };
-    Color(part(24) | part(16) | part(8) | part(0))
+    Color::from_srgb_u32(part(24) | part(16) | part(8) | part(0))
 }
 
 /// Windows 11's colors for dialogs in the light or dark theme.
@@ -1382,41 +1383,41 @@ impl Palette {
     fn new(dark: bool) -> Palette {
         if dark {
             Palette {
-                scrim: Color(0x0000_0080),
-                card: Color(0x2b2b_2bff),
-                footer: Color(0x2020_20ff),
-                stroke: Color(0x0000_0066),
-                text: Color(0xffff_ffff),
-                secondary: Color(0xc5c5_c5ff),
-                button: Color(0x3737_37ff),
-                button_hover: Color(0x3d3d_3dff),
-                button_pressed: Color(0x3030_30ff),
-                button_stroke: Color(0x4444_44ff),
+                scrim: Color::from_srgb_u32(0x0000_0080),
+                card: Color::from_srgb_u32(0x2b2b_2bff),
+                footer: Color::from_srgb_u32(0x2020_20ff),
+                stroke: Color::from_srgb_u32(0x0000_0066),
+                text: Color::from_srgb_u32(0xffff_ffff),
+                secondary: Color::from_srgb_u32(0xc5c5_c5ff),
+                button: Color::from_srgb_u32(0x3737_37ff),
+                button_hover: Color::from_srgb_u32(0x3d3d_3dff),
+                button_pressed: Color::from_srgb_u32(0x3030_30ff),
+                button_stroke: Color::from_srgb_u32(0x4444_44ff),
                 accent: accent(true),
-                accent_text: Color(0x0000_00ff),
-                critical: Color(0xd134_38ff),
-                focus: Color(0xffff_ffff),
-                separator: Color(0x3d3d_3dff),
-                row_hover: Color(0xffff_ff0f),
+                accent_text: Color::from_srgb_u32(0x0000_00ff),
+                critical: Color::from_srgb_u32(0xd134_38ff),
+                focus: Color::from_srgb_u32(0xffff_ffff),
+                separator: Color::from_srgb_u32(0x3d3d_3dff),
+                row_hover: Color::from_srgb_u32(0xffff_ff0f),
             }
         } else {
             Palette {
-                scrim: Color(0x0000_004d),
-                card: Color(0xffff_ffff),
-                footer: Color(0xf3f3_f3ff),
-                stroke: Color(0x0000_0024),
-                text: Color(0x1a1a_1aff),
-                secondary: Color(0x5d5d_5dff),
-                button: Color(0xfbfb_fbff),
-                button_hover: Color(0xf6f6_f6ff),
-                button_pressed: Color(0xf0f0_f0ff),
-                button_stroke: Color(0xe0e0_e0ff),
+                scrim: Color::from_srgb_u32(0x0000_004d),
+                card: Color::from_srgb_u32(0xffff_ffff),
+                footer: Color::from_srgb_u32(0xf3f3_f3ff),
+                stroke: Color::from_srgb_u32(0x0000_0024),
+                text: Color::from_srgb_u32(0x1a1a_1aff),
+                secondary: Color::from_srgb_u32(0x5d5d_5dff),
+                button: Color::from_srgb_u32(0xfbfb_fbff),
+                button_hover: Color::from_srgb_u32(0xf6f6_f6ff),
+                button_pressed: Color::from_srgb_u32(0xf0f0_f0ff),
+                button_stroke: Color::from_srgb_u32(0xe0e0_e0ff),
                 accent: accent(false),
-                accent_text: Color(0xffff_ffff),
-                critical: Color(0xc42b_1cff),
-                focus: Color(0x0000_00e4),
-                separator: Color(0xe5e5_e5ff),
-                row_hover: Color(0x0000_000a),
+                accent_text: Color::from_srgb_u32(0xffff_ffff),
+                critical: Color::from_srgb_u32(0xc42b_1cff),
+                focus: Color::from_srgb_u32(0x0000_00e4),
+                separator: Color::from_srgb_u32(0xe5e5_e5ff),
+                row_hover: Color::from_srgb_u32(0x0000_000a),
             }
         }
     }
@@ -1994,7 +1995,7 @@ impl Hosted for DialogItem {
                         cx,
                         *r,
                         BUTTON_RADIUS,
-                        with_alpha(c, (c.0 & 0xff) as f32 / 255.0 * a),
+                        c.with_alpha(a),
                     );
                 }
                 match style {
@@ -2004,7 +2005,7 @@ impl Hosted for DialogItem {
             } else {
                 let accent = Some(i) == self.default;
                 let (fill, text) = match style {
-                    DialogButtonStyle::Destructive => (p.critical, Color(0xffff_ffff)),
+                    DialogButtonStyle::Destructive => (p.critical, Color::from_srgb_u32(0xffff_ffff)),
                     _ if accent => (p.accent, p.accent_text),
                     _ => (p.button, p.text),
                 };
@@ -2685,8 +2686,8 @@ mod tests {
         palette[4..8].copy_from_slice(&[0x99, 0xeb, 0xff, 0]);
         palette[16..20].copy_from_slice(&[0x00, 0x5a, 0x9e, 0]);
         let (light, dark) = accent_shades(&palette);
-        assert_eq!(light, Color(0x005a_9eff));
-        assert_eq!(dark, Color(0x99eb_ffff));
+        assert_eq!(light, Color::from_srgb_u32(0x005a_9eff));
+        assert_eq!(dark, Color::from_srgb_u32(0x99eb_ffff));
     }
 
     #[test]
@@ -2834,10 +2835,10 @@ mod tests {
 
     #[test]
     fn colors() {
-        assert_eq!(with_alpha(Color(0x1020_30ff), 0.0), Color(0x1020_3000));
+        assert_eq!(with_alpha(Color::from_srgb_u32(0x1020_30ff), 0.0), Color::from_srgb_u32(0x1020_3000));
         assert_eq!(
-            mix(Color(0x0000_00ff), Color(0xffff_ffff), 0.5),
-            Color(0x8080_80ff)
+            mix(Color::from_srgb_u32(0x0000_00ff), Color::from_srgb_u32(0xffff_ffff), 0.5),
+            Color::from_srgb_u32(0x8080_80ff)
         );
     }
 

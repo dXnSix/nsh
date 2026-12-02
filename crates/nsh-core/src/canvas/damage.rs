@@ -588,7 +588,7 @@ impl DamageScan {
                     None
                 }
                 CanvasOp::ShadowColor(c) => {
-                    state.shadow_on = c.0 & 0xff != 0;
+                    state.shadow_on = !c.is_transparent();
                     None
                 }
                 CanvasOp::ShadowBlur(b) => {
@@ -993,7 +993,7 @@ mod tests {
         let ops = vec![
             CanvasOp::LineWidth(c(4.0)),
             CanvasOp::LineJoin(LineJoin::Round),
-            CanvasOp::ShadowColor(Color(0x000000ff)),
+            CanvasOp::ShadowColor(Color::from_srgb_u32(0x000000ff)),
             CanvasOp::ShadowBlur(crate::geometry::px(3.0)),
             CanvasOp::ShadowOffset(crate::geometry::point(
                 crate::geometry::px(10.0),
@@ -1143,7 +1143,7 @@ mod tests {
         // A configured shadow still paints even when the foreground fill is
         // transparent (`canvas.md`).
         let shadowed = vec![
-            CanvasOp::ShadowColor(crate::style::Color(0x000000ff)),
+            CanvasOp::ShadowColor(crate::style::Color::from_srgb_u32(0x000000ff)),
             CanvasOp::ShadowBlur(Points(4.0)),
             CanvasOp::FillStyle(Paint::Color(crate::style::Color::TRANSPARENT)),
             CanvasOp::FillRect([c(10.0), c(10.0), c(20.0), c(20.0)]),

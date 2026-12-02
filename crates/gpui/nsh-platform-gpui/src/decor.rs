@@ -58,8 +58,7 @@ pub(crate) fn new_pass() {
 
 /// `c` with its alpha multiplied by `a`.
 fn faded(c: Color, a: f32) -> Color {
-    let alpha = ((c.0 & 0xff) as f32 * a.clamp(0.0, 1.0)).round() as u32;
-    Color((c.0 & 0xffff_ff00) | alpha.min(255))
+    c.with_alpha(a)
 }
 
 /// True if the view paints its box: its shadow then takes the box's shape.
@@ -225,7 +224,7 @@ fn silhouette_offsets(sigma_px: f32, sigma: f32) -> (Vec<Pt>, impl Fn(f32) -> f3
 
 /// `c` with alpha `a` (`0..=1`).
 fn with_alpha(c: Color, a: f32) -> Color {
-    Color((c.0 & 0xffff_ff00) | (a.clamp(0.0, 1.0) * 255.0).round() as u32)
+    c.with_alpha_value(a)
 }
 
 /// Draws an outer shadow of the `w` x `h` box with `radii` (current
@@ -249,7 +248,7 @@ fn outer_shadow(cx: &mut DrawCx<'_>, w: f32, h: f32, radii: [f32; 4], spec: &Sha
         return;
     }
     let px_per = pixels(cx);
-    let alpha = (spec.color.0 & 0xff) as f32 / 255.0;
+    let alpha = spec.color.alpha();
     let (grow, a) = shadow_layers(spec.sigma, alpha);
     let color = with_alpha(spec.color, a);
     for g in grow {
@@ -309,7 +308,7 @@ fn inset_shadow(
     // shrunk by the spread), whose edge the blur softens.
     let px_per = pixels(cx);
     let outline = rounded(padding, inner, px_per);
-    let alpha = (spec.color.0 & 0xff) as f32 / 255.0;
+    let alpha = spec.color.alpha();
     let (grow, a) = shadow_layers(spec.sigma, alpha);
     let color = with_alpha(spec.color, a);
     for g in grow {
@@ -389,7 +388,7 @@ fn cast(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, spec: &ShadowSpec, opa
     if state.text.is_some() {
         cx.set_transform(world);
         let (offsets, a) = silhouette_offsets(spec.sigma * pixels(cx), spec.sigma);
-        let alpha = (spec.color.0 & 0xff) as f32 / 255.0 * opacity;
+        let alpha = spec.color.alpha() * opacity;
         crate::text::draw_silhouette(cx, &state, &offsets, with_alpha(spec.color, a(alpha)));
     }
     view.with_children(|children| {
@@ -670,9 +669,9 @@ mod tests {
 
     #[test]
     fn faded_scales_alpha() {
-        assert_eq!(faded(Color(0x1020_30ff), 0.5).0, 0x1020_3080);
-        assert_eq!(faded(Color(0x1020_30ff), 2.0).0, 0x1020_30ff);
-        assert_eq!(with_alpha(Color(0x1020_30ff), 0.0).0, 0x1020_3000);
+        assert_eq!(faded(Color::from_srgb_u32(0x1020_30ff), 0.5).to_srgb_u32(), 0x1020_3080);
+        assert_eq!(faded(Color::from_srgb_u32(0x1020_30ff), 2.0).to_srgb_u32(), 0x1020_30ff);
+        assert_eq!(with_alpha(Color::from_srgb_u32(0x1020_30ff), 0.0).to_srgb_u32(), 0x1020_3000);
     }
 
     #[test]
@@ -738,9 +737,9 @@ mod tests {
         };
         assert_eq!(shared_color(&b), Some(Color::BLACK));
         // A side without width does not count.
-        b.colors[2] = Color(0xff00_00ff);
+        b.colors[2] = Color::from_srgb_u32(0xff00_00ff);
         assert_eq!(shared_color(&b), Some(Color::BLACK));
-        b.colors[1] = Color(0xff00_00ff);
+        b.colors[1] = Color::from_srgb_u32(0xff00_00ff);
         assert_eq!(shared_color(&b), None);
     }
 }

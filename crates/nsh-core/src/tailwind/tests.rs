@@ -222,7 +222,7 @@ fn widths_without_a_color_are_current_color() {
         );
         style
     };
-    let white = Color(0xffff_ffff);
+    let white = Color::from_srgb_u32(0xffff_ffff);
     let inherited = CurrentColor {
         inherited: Some(white),
         inline: None,
@@ -244,11 +244,11 @@ fn widths_without_a_color_are_current_color() {
         0
     );
     // ...or the node's own, a class's or its inline style's...
-    let red = Color(0xfb2c_36ff);
+    let red = Color::from_srgb_u32(0xfb2c_36ff);
     let s = resolve("border-t text-red-500 inset-ring", inherited);
     assert_eq!(s.view.borders.colors[0], red);
     assert_eq!(s.view.effects.unwrap().box_shadows[0].color, red);
-    let blue = Color(0x0000_ffff);
+    let blue = Color::from_srgb_u32(0x0000_ffff);
     let s = resolve(
         "border text-red-500",
         CurrentColor {
@@ -262,7 +262,7 @@ fn widths_without_a_color_are_current_color() {
         "border-sky-500 border-2 outline-red-500 outline-dashed",
         inherited,
     );
-    assert_eq!(s.view.borders.colors[0], Color(0x00a6_f4ff));
+    assert_eq!(s.view.borders.colors[0], Color::from_srgb_u32(0x00a6_f4ff));
     assert_eq!(s.view.outline.color, red);
     // Without one, React Native's black, as inline styles have it.
     let s = resolve("border", CurrentColor::default());
@@ -273,7 +273,7 @@ fn widths_without_a_color_are_current_color() {
 fn later_classes_win() {
     let s = styled("p-4 p-2 bg-red-500 bg-blue-500");
     assert_eq!(s.layout.padding.top, taffy::LengthPercentage::length(8.0));
-    assert_eq!(s.view.background_color, Color(0x2b7f_ffff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0x2b7f_ffff));
     // Variants apply after plain utilities, whatever the order.
     let (s, _) = styled_with(
         "active:bg-red-500 bg-blue-500",
@@ -281,16 +281,16 @@ fn later_classes_win() {
         (390.0, 844.0),
         state::PRESSED,
     );
-    assert_eq!(s.view.background_color, Color(0xfb2c_36ff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0xfb2c_36ff));
 }
 
 #[test]
 fn colors_and_opacity() {
     let s = styled("bg-white/50 text-zinc-900 border border-[#ff0000] opacity-75");
-    assert_eq!(s.view.background_color, Color(0xffff_ff80));
-    assert_eq!(s.text.color, Some(Color(0x1818_1bff)));
+    assert_eq!(s.view.background_color.to_srgb_u32(), 0xffff_ff80);
+    assert_eq!(s.text.color, Some(Color::from_srgb_u32(0x1818_1bff)));
     assert_eq!(s.view.borders.widths.to_array().map(|w| w.0), [1.0; 4]);
-    assert_eq!(s.view.borders.colors[0], Color(0xff00_00ff));
+    assert_eq!(s.view.borders.colors[0], Color::from_srgb_u32(0xff00_00ff));
     assert_eq!(s.view.opacity, 0.75);
     // `border-none` is `border-style: none`: no border, in any order, and a
     // later style shows it again.
@@ -312,8 +312,8 @@ fn colors_and_opacity() {
     );
     assert_eq!(s.view.borders.widths.to_array().map(|w| w.0), [1.0; 4]);
     let s = styled("bg-[rgb(0_0_255)]/25 text-black/[0.5]");
-    assert_eq!(s.view.background_color, Color(0x0000_ff40));
-    assert_eq!(s.text.color, Some(Color(0x0000_0080)));
+    assert_eq!(s.view.background_color.to_srgb_u32(), 0x0000_ff40);
+    assert_eq!(s.text.color.map(Color::to_srgb_u32), Some(0x0000_0080));
 }
 
 #[test]
@@ -386,7 +386,9 @@ fn theme_tokens() {
     assert!(
         e.box_shadows
             .iter()
-            .any(|l| l.color.0 >> 8 == Color::from(ui.color("primary").unwrap()).0 >> 8)
+            .any(|l| {
+                l.color.to_srgb_u32() >> 8 == Color::from(ui.color("primary").unwrap()).to_srgb_u32() >> 8
+            })
     );
     let g = &e.background_images[0];
     assert_eq!(g.stops[0].color, Color::from(ui.color("primary").unwrap()));
@@ -399,7 +401,7 @@ fn theme_tokens() {
     assert_eq!(s.view.border_radius, px(ui.number("radius-panel").unwrap()));
     // Later utilities still win, in both appearances.
     let (s, _) = styled_with("bg-primary bg-red-500", dark, (390.0, 844.0), 0);
-    assert_eq!(s.view.background_color, Color(0xfb2c_36ff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0xfb2c_36ff));
     // One rule of the token's value: the appearance is no dependency.
     let list = parse(&themed(), "bg-primary p-4");
     assert_ne!(list.deps() & deps::THEME, 0);
@@ -521,19 +523,19 @@ fn tailwind_config_colors_and_theme_tokens_make_classes() {
     };
     assert_eq!(
         apply("bg-primary", false).view.background_color,
-        Color(0xff00_00ff)
+        Color::from_srgb_u32(0xff00_00ff)
     );
     assert_eq!(
         apply("bg-chart-up", false).view.background_color,
-        Color(0x00ff_00ff)
+        Color::from_srgb_u32(0x00ff_00ff)
     );
     // A token has one value, whatever the appearance.
     assert_eq!(
         apply("bg-chart-up", true).view.background_color,
-        Color(0x00ff_00ff)
+        Color::from_srgb_u32(0x00ff_00ff)
     );
     let s = apply("border border-chart-grid rounded-(--radius-card)", true);
-    assert_eq!(s.view.borders.colors[0], Color(0x0000_ffff));
+    assert_eq!(s.view.borders.colors[0], Color::from_srgb_u32(0x0000_ffff));
     assert_eq!(s.view.border_radius, px(10.0));
 }
 
@@ -552,7 +554,7 @@ fn typography() {
         s.text.decoration_style,
         Some(crate::style::DecorationStyle::Wavy)
     );
-    assert_eq!(s.text.decoration_color, Some(Color(0xfb2c_36ff)));
+    assert_eq!(s.text.decoration_color, Some(Color::from_srgb_u32(0xfb2c_36ff)));
     assert_eq!(s.text.text_align, Some(crate::style::TextAlign::Center));
     assert!(
         s.text
@@ -614,32 +616,32 @@ fn shadows_and_rings() {
     // Ring offset, ring, then the two shadow layers.
     assert_eq!(e.box_shadows.len(), 4);
     assert_eq!(e.box_shadows[0].spread, px(2.0));
-    assert_eq!(e.box_shadows[0].color, Color(0xffff_ffff));
+    assert_eq!(e.box_shadows[0].color, Color::from_srgb_u32(0xffff_ffff));
     assert_eq!(e.box_shadows[1].spread, px(4.0));
-    assert_eq!(e.box_shadows[1].color, Color(0xfb2c_36ff));
-    assert_eq!(e.box_shadows[2].color, Color(0x2b7f_ff80));
+    assert_eq!(e.box_shadows[1].color, Color::from_srgb_u32(0xfb2c_36ff));
+    assert_eq!(e.box_shadows[2].color.to_srgb_u32(), 0x2b7f_ff80);
     // A color replaces each layer's, alpha too (Tailwind's
     // `--tw-shadow-color` at `--tw-shadow-alpha`, 100%).
     let s = styled("shadow-sm shadow-red-500");
     let e = s.view.effects.as_ref().unwrap();
-    assert_eq!(e.box_shadows[0].color, Color(0xfb2c_36ff));
+    assert_eq!(e.box_shadows[0].color, Color::from_srgb_u32(0xfb2c_36ff));
     assert!(styled("shadow-md shadow-none").view.effects.is_none());
     // A size's modifier is the layers' alpha, and the color's.
     let s = styled("shadow-xl/20");
     let e = s.view.effects.as_ref().unwrap();
-    assert_eq!(e.box_shadows[0].color, Color(0x0000_0033));
+    assert_eq!(e.box_shadows[0].color.to_srgb_u32(), 0x0000_0033);
     let s = styled("shadow-red-500/50 shadow-xl/20");
     let e = s.view.effects.as_ref().unwrap();
-    assert_eq!(e.box_shadows[0].color, Color(0xfb2c_361a));
+    assert_eq!(e.box_shadows[0].color.to_srgb_u32(), 0xfb2c_361a);
     // Arbitrary layers take colors and modifiers too.
     let s = styled("shadow-[0_35px_35px_red]/20");
     let e = s.view.effects.as_ref().unwrap();
-    assert_eq!(e.box_shadows[0].color, Color(0xff00_0033));
+    assert_eq!(e.box_shadows[0].color.to_srgb_u32(), 0xff00_0033);
     // `currentColor` everywhere Tailwind has `-current`.
     let s =
         styled("text-red-500 shadow-md shadow-current/50 ring-2 ring-offset-2 ring-offset-current");
     let e = s.view.effects.as_ref().unwrap();
-    let red = Color(0xfb2c_36ff);
+    let red = Color::from_srgb_u32(0xfb2c_36ff);
     assert_eq!(e.box_shadows[0].color, red);
     assert_eq!(e.box_shadows[2].color, red.with_alpha(0.5));
     let s = styled("text-red-500 bg-current/50 decoration-current");
@@ -652,7 +654,7 @@ fn shadows_and_rings() {
     }
     let s = styled("drop-shadow-blue-500/50 drop-shadow-lg");
     match s.view.effects.as_ref().unwrap().filters[0] {
-        Filter::DropShadow { color, .. } => assert_eq!(color, Color(0x2b7f_ff80)),
+        Filter::DropShadow { color, .. } => assert_eq!(color.to_srgb_u32(), 0x2b7f_ff80),
         f => panic!("{f:?}"),
     }
 }
@@ -664,9 +666,9 @@ fn gradients() {
     assert_eq!(g.kind, GradientKind::Linear { angle: deg(90.0) });
     // Tailwind's stops, and between them stops sampled in Oklab (Tailwind
     // writes `in oklab`).
-    let blue = Color(0x2b7f_ffff);
-    let purple = Color(0xad46_ffff);
-    let pink = Color(0xf633_9aff);
+    let blue = Color::from_srgb_u32(0x2b7f_ffff);
+    let purple = Color::from_srgb_u32(0xad46_ffff);
+    let pink = Color::from_srgb_u32(0xf633_9aff);
     let at = |stop: &crate::effects::ColorStop| match stop.position {
         Some(DefiniteLength::Fraction(f)) => f.0,
         _ => panic!("placed by fractions"),
@@ -740,7 +742,7 @@ fn state_backgrounds_show_over_gradients() {
     );
     let s = pressed(classes);
     assert!(s.view.effects.is_none());
-    assert_eq!(s.view.background_color, Color(0x52_52_5c_ff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0x52_52_5c_ff));
     let s = pressed("text-red-500 bg-linear-to-b from-zinc-700 active:bg-current");
     assert!(s.view.effects.is_none());
     assert_eq!(s.view.background_color, s.text.color.unwrap());
@@ -872,18 +874,18 @@ fn effects_and_interaction() {
             .map(|e| e.filters.clone())
             .unwrap_or_default()
     };
-    let drop = |y: f32, blur: f32, alpha: u32| Filter::DropShadow {
+    let drop = |y: f32, blur: f32, alpha: f32| Filter::DropShadow {
         offset_x: px(0.0),
         offset_y: px(y),
         blur: px(blur),
-        color: Color(alpha),
+        color: Color::BLACK.with_alpha(alpha),
     };
     assert_eq!(
         filters("drop-shadow blur-sm"),
         vec![
             Filter::Blur(px(8.0)),
-            drop(1.0, 2.0, 0x1a),
-            drop(1.0, 1.0, 0x0f)
+            drop(1.0, 2.0, 0.1),
+            drop(1.0, 1.0, 0.06)
         ]
     );
     assert_eq!(filters("drop-shadow-md").len(), 1);
@@ -1314,7 +1316,7 @@ fn variants() {
         ..ClassEnvironment::default()
     };
     let (s, _) = styled_with("bg-white dark:bg-black", dark, (390.0, 844.0), 0);
-    assert_eq!(s.view.background_color, Color(0x0000_00ff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0x0000_00ff));
     let (s, _) = styled_with("p-2 md:p-8", ClassEnvironment::default(), (390.0, 844.0), 0);
     assert_eq!(s.layout.padding.top, taffy::LengthPercentage::length(8.0));
     let (s, _) = styled_with(
@@ -1429,7 +1431,7 @@ fn checked_variants() {
         (390.0, 844.0),
         state::CHECKED,
     );
-    assert_eq!(s.view.background_color, Color(0x0000_00ff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0x0000_00ff));
     // A value state: `selected:` and the interaction states go over it.
     let both = state::CHECKED | state::SELECTED;
     let (s, _) = styled_with(
@@ -1438,7 +1440,7 @@ fn checked_variants() {
         (390.0, 844.0),
         both,
     );
-    assert_eq!(s.view.background_color, Color(0xffff_ffff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0xffff_ffff));
     let hovered = state::CHECKED | state::HOVERED;
     let (s, _) = styled_with(
         "hover:bg-white checked:bg-black",
@@ -1446,7 +1448,7 @@ fn checked_variants() {
         (390.0, 844.0),
         hovered,
     );
-    assert_eq!(s.view.background_color, Color(0xffff_ffff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0xffff_ffff));
 }
 
 #[test]
@@ -1467,7 +1469,7 @@ fn expanded_variants() {
         (390.0, 844.0),
         state::EXPANDED,
     );
-    assert_eq!(s.view.background_color, Color(0x0000_00ff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0x0000_00ff));
     // Tailwind's `aria-*` variants come after the pseudo-classes: an open
     // trigger keeps its look while hovered or pressed.
     let pressed = state::EXPANDED | state::HOVERED | state::PRESSED;
@@ -1477,7 +1479,7 @@ fn expanded_variants() {
         (390.0, 844.0),
         pressed,
     );
-    assert_eq!(s.view.background_color, Color(0x0000_00ff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0x0000_00ff));
 }
 
 /// Applies `classes` to a node with the `data-*` attributes `own`, inside
@@ -1545,15 +1547,15 @@ fn data_variants() {
         &[],
         0,
     );
-    assert_eq!(s.view.background_color, Color(0x0000_00ff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0x0000_00ff));
     let s = styled_data("bg-white data-range-start:bg-black", &["range-end"], &[], 0);
-    assert_eq!(s.view.background_color, Color(0xffff_ffff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0xffff_ffff));
     // Two: both are needed.
     let both = "bg-white data-range-start:data-range-end:bg-black";
     let s = styled_data(both, &["range-start"], &[], 0);
-    assert_eq!(s.view.background_color, Color(0xffff_ffff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0xffff_ffff));
     let s = styled_data(both, &["range-end", "range-start"], &[], 0);
-    assert_eq!(s.view.background_color, Color(0x0000_00ff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0x0000_00ff));
     // The group's, not the view's own.
     let grouped = "opacity-100 group-data-range-middle:opacity-50";
     let s = styled_data(grouped, &["range-middle"], &[], 0);
@@ -1572,12 +1574,12 @@ fn data_variants() {
         &[],
         state::SELECTED,
     );
-    assert_eq!(s.view.background_color, Color(0x0000_00ff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0x0000_00ff));
     // Among themselves by their names, before `motion-safe:`.
     let s = styled_data("data-b:bg-black data-a:bg-white", &["a", "b"], &[], 0);
-    assert_eq!(s.view.background_color, Color(0x0000_00ff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0x0000_00ff));
     let s = styled_data("motion-safe:bg-white data-a:bg-black", &["a"], &[], 0);
-    assert_eq!(s.view.background_color, Color(0xffff_ffff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0xffff_ffff));
 }
 
 /// `aria-pressed:`, `aria-busy:`, `aria-checked:`, `aria-invalid:` and
@@ -1610,17 +1612,17 @@ fn aria_state_variants() {
         at,
         state::ARIA_PRESSED,
     );
-    assert_eq!(s.view.background_color, Color(0x0000_00ff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0x0000_00ff));
     // Not a press in progress: `active:` waits for its own state.
     let (s, _) = styled_with("bg-white aria-pressed:bg-black", env, at, state::PRESSED);
-    assert_eq!(s.view.background_color, Color(0xffff_ffff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0xffff_ffff));
     let (s, _) = styled_with(
         "active:bg-white aria-pressed:bg-black",
         env,
         at,
         state::PRESSED,
     );
-    assert_eq!(s.view.background_color, Color(0xffff_ffff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0xffff_ffff));
     // The `aria-*` variants come after the pseudo-classes: a toggle that
     // is on keeps its look while pressed or hovered.
     let pressed = state::ARIA_PRESSED | state::HOVERED | state::PRESSED;
@@ -1630,7 +1632,7 @@ fn aria_state_variants() {
         at,
         pressed,
     );
-    assert_eq!(s.view.background_color, Color(0x0000_00ff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0x0000_00ff));
     // Among themselves, by their names: busy, checked, expanded, invalid,
     // pressed, selected.
     let all = state::BUSY
@@ -1640,12 +1642,12 @@ fn aria_state_variants() {
         | state::ARIA_PRESSED
         | state::SELECTED;
     let order = [
-        ("aria-busy", Color(0xfb2c_36ff)),
-        ("aria-checked", Color(0x0000_00ff)),
-        ("aria-expanded", Color(0xffff_ffff)),
-        ("aria-invalid", Color(0xe4e4_e7ff)),
-        ("aria-pressed", Color(0x00bc_7dff)),
-        ("aria-selected", Color(0x2b7f_ffff)),
+        ("aria-busy", Color::from_srgb_u32(0xfb2c_36ff)),
+        ("aria-checked", Color::from_srgb_u32(0x0000_00ff)),
+        ("aria-expanded", Color::from_srgb_u32(0xffff_ffff)),
+        ("aria-invalid", Color::from_srgb_u32(0xe4e4_e7ff)),
+        ("aria-pressed", Color::from_srgb_u32(0x00bc_7dff)),
+        ("aria-selected", Color::from_srgb_u32(0x2b7f_ffff)),
     ];
     let classes = |order: &[(&str, Color)]| {
         let names = [
@@ -1689,14 +1691,14 @@ fn aria_state_variants() {
         at,
         state::CHECKED,
     );
-    assert_eq!(s.view.background_color, Color(0x0000_00ff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0x0000_00ff));
     let (s, _) = styled_with(
         "aria-selected:bg-black selected:bg-white",
         env,
         at,
         state::SELECTED,
     );
-    assert_eq!(s.view.background_color, Color(0x0000_00ff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0x0000_00ff));
 }
 
 #[test]
@@ -1713,10 +1715,10 @@ fn indeterminate_variants() {
     let env = ClassEnvironment::default();
     let classes = "bg-white checked:bg-black indeterminate:bg-red-500";
     let (s, _) = styled_with(classes, env, (390.0, 844.0), state::INDETERMINATE);
-    assert_eq!(s.view.background_color, Color(0xfb2c_36ff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0xfb2c_36ff));
     // Not checked: `checked:` waits for its own state.
     let (s, _) = styled_with(classes, env, (390.0, 844.0), state::CHECKED);
-    assert_eq!(s.view.background_color, Color(0x0000_00ff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0x0000_00ff));
     // A value state: the interaction states go over it.
     let hovered = state::INDETERMINATE | state::HOVERED;
     let (s, _) = styled_with(
@@ -1725,7 +1727,7 @@ fn indeterminate_variants() {
         (390.0, 844.0),
         hovered,
     );
-    assert_eq!(s.view.background_color, Color(0xffff_ffff));
+    assert_eq!(s.view.background_color, Color::from_srgb_u32(0xffff_ffff));
 }
 
 #[test]
@@ -1831,9 +1833,9 @@ fn placeholder_and_props() {
         (390.0, 844.0),
         0,
     );
-    assert_eq!(props.placeholder_color, Some(Color(0x9f9f_a9ff)));
-    assert_eq!(props.caret_color, Some(Color(0x2b7f_ffff)));
-    assert_eq!(props.selection_color, Some(Color(0x2b7f_ffff)));
+    assert_eq!(props.placeholder_color, Some(Color::from_srgb_u32(0x9f9f_a9ff)));
+    assert_eq!(props.caret_color, Some(Color::from_srgb_u32(0x2b7f_ffff)));
+    assert_eq!(props.selection_color, Some(Color::from_srgb_u32(0x2b7f_ffff)));
     assert_eq!(props.number_of_lines, Some(2));
     assert_eq!(
         props.pointer_events,
@@ -1960,19 +1962,20 @@ fn current_colors_follow_the_cascade_and_inherit() {
 
 #[test]
 fn arbitrary_current_colors_are_the_text_color() {
-    let red = Color(0xff00_00ff);
+    let red = Color::from_srgb_u32(0xff00_00ff);
     let s = styled(
         "text-[#ff0000] bg-[currentColor] border-2 border-[currentColor]/50 outline-2 outline-[color:currentColor]",
     );
     assert_eq!(s.view.background_color, red);
-    assert_eq!(s.view.borders.colors[0].0 >> 8, 0xff_0000);
-    assert!((0x7f..=0x80).contains(&(s.view.borders.colors[0].0 & 0xff)));
+    let border0 = s.view.borders.colors[0].to_srgb_u32();
+    assert_eq!(border0 >> 8, 0xff_0000);
+    assert!((0x7f..=0x80).contains(&(border0 & 0xff)));
     assert_eq!(s.view.outline.color, red);
     // `currentColor` inside a value: filled in with the text color.
     let s = styled(
         "text-[#ff0000] decoration-[color-mix(in_srgb,currentColor_50%,#0000ff)] bg-[linear-gradient(currentColor,#0000ff)]",
     );
-    let mix = s.text.decoration_color.unwrap().0;
+    let mix = s.text.decoration_color.unwrap().to_srgb_u32();
     assert_eq!((mix >> 24, (mix >> 8) & 0xff), (0x80, 0x80), "{mix:x}");
     let stops = &s.view.effects.as_ref().unwrap().background_images[0].stops;
     assert_eq!(stops[0].color, red);
@@ -2265,8 +2268,13 @@ fn sticky_is_position_sticky() {
 fn svg_paint_utilities_follow_tailwind_css() {
     use crate::style::SvgPaint;
     let s = styled("fill-red-500/50 stroke-blue-500 stroke-2");
-    assert_eq!(s.paint.fill, Some(SvgPaint::Color(Color(0xfb2c_3680))));
-    assert_eq!(s.paint.stroke, Some(SvgPaint::Color(Color(0x2b7f_ffff))));
+    assert_eq!(
+        s.paint.fill,
+        Some(SvgPaint::Color(
+            Color::from_srgb_u32(0xfb2c_36ff).with_alpha(0.5)
+        ))
+    );
+    assert_eq!(s.paint.stroke, Some(SvgPaint::Color(Color::from_srgb_u32(0x2b7f_ffff))));
     assert_eq!(s.paint.stroke_width, Some(px(2.0)));
     let s = styled("fill-none stroke-current stroke-[1.5px]");
     assert_eq!(s.paint.fill, Some(SvgPaint::None));
@@ -2274,7 +2282,7 @@ fn svg_paint_utilities_follow_tailwind_css() {
     assert_eq!(s.paint.stroke_width, Some(px(1.5)));
     let s = styled("fill-current stroke-none stroke-0 stroke-[#00ff00]");
     assert_eq!(s.paint.fill, Some(SvgPaint::CurrentColor));
-    assert_eq!(s.paint.stroke, Some(SvgPaint::Color(Color(0x00ff_00ff))));
+    assert_eq!(s.paint.stroke, Some(SvgPaint::Color(Color::from_srgb_u32(0x00ff_00ff))));
     assert_eq!(s.paint.stroke_width, Some(px(0.0)));
     // `inherit` takes the parent's, which is what an unset property does.
     let s = styled("fill-red-500 fill-inherit");
@@ -2387,7 +2395,7 @@ mod bg_image_hint {
         // A color keeps its own hint.
         assert_eq!(
             styled("bg-[color:#ff0000]").view.background_color,
-            Color(0xff00_00ff)
+            Color::from_srgb_u32(0xff00_00ff)
         );
     }
 }
@@ -2418,7 +2426,11 @@ mod text_color_opacity {
             ("text-[color:rgb(0_0_255)]/25", 0x0000_ff40),
             ("text-[color:rgb(0_0_255)]", 0x0000_ffff),
         ] {
-            assert_eq!(text_color(class, false), Some(Color(color)), "{class}");
+            assert_eq!(
+                text_color(class, false).map(Color::to_srgb_u32),
+                Some(color),
+                "{class}"
+            );
         }
         // What `bg-` makes of the same value.
         for value in [
@@ -2576,7 +2588,7 @@ mod token_namespaces {
         // color as it was, with a size token of that name too.
         assert_eq!(
             style(&tokens(), "bg-card", false).view.background_color,
-            Color(0xffff_ffff)
+            Color::from_srgb_u32(0xffff_ffff)
         );
         let mut t = tokens();
         t.set_number("text-card", 30.0);
@@ -2659,7 +2671,7 @@ mod shadow_tokens {
         crate::BoxShadow {
             offset_y: px(y),
             blur: px(2.0 * y),
-            color: Color(rgba),
+            color: Color::from_srgb_u32(rgba),
             ..Default::default()
         }
     }
@@ -2765,7 +2777,7 @@ mod shadow_tokens {
                 offset_y: px(2.0),
                 blur: px(3.0),
                 spread: px(-1.0),
-                color: Color(0x1122_3344),
+                color: Color::from_srgb_u32(0x1122_3344),
                 inset: false,
             },
             crate::BoxShadow {
@@ -2859,7 +2871,7 @@ mod tokens_by_name {
         let layer = |y: f32| crate::BoxShadow {
             offset_y: px(y),
             blur: px(2.0 * y),
-            color: Color(0x0000_001a),
+            color: Color::from_srgb_u32(0x0000_001a),
             ..Default::default()
         };
         t.set_shadow(
@@ -3194,7 +3206,28 @@ mod gradient_tokens {
         ] {
             let read = css(written);
             let again = AdaptiveGradient::from(read.clone()).css(false);
-            assert_eq!(css(&again), read, "{written} written as {again}");
+            let round = css(&again);
+            assert_eq!(round.len(), read.len(), "{written} written as {again}");
+            for (g_round, g_read) in round.iter().zip(&read) {
+                assert_eq!(g_round.kind, g_read.kind, "{written} written as {again}");
+                assert_eq!(
+                    g_round.repeating, g_read.repeating,
+                    "{written} written as {again}"
+                );
+                assert_eq!(
+                    g_round
+                        .stops
+                        .iter()
+                        .map(|s| (s.color.to_srgb_u32(), s.position))
+                        .collect::<Vec<_>>(),
+                    g_read
+                        .stops
+                        .iter()
+                        .map(|s| (s.color.to_srgb_u32(), s.position))
+                        .collect::<Vec<_>>(),
+                    "{written} written as {again}"
+                );
+            }
         }
         // Several, comma-separated.
         let two = css("linear-gradient(#000, #fff), radial-gradient(#f00, #00f)");
