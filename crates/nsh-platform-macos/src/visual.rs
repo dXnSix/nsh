@@ -1990,33 +1990,25 @@ fn drop_shadow_filter_class() -> Option<&'static AnyClass> {
         unsafe {
             builder.add_method(
                 sel!(inputImage),
-                get_input_image as unsafe extern "C-unwind" fn(&AnyObject, Sel) -> *mut AnyObject,
+                get_input_image as unsafe extern "C-unwind" fn(_, _) -> _,
             );
             builder.add_method(
                 sel!(setInputImage:),
-                set_input_image as unsafe extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject),
+                set_input_image as unsafe extern "C-unwind" fn(_, _, _),
             );
             builder.add_method(
                 sel!(inputKeys),
-                input_keys as unsafe extern "C-unwind" fn(&AnyObject, Sel) -> *mut AnyObject,
+                input_keys as unsafe extern "C-unwind" fn(_, _) -> _,
             );
             builder.add_method(
                 sel!(outputImage),
-                output_image as unsafe extern "C-unwind" fn(&AnyObject, Sel) -> *mut AnyObject,
+                output_image as unsafe extern "C-unwind" fn(_, _) -> _,
             );
             builder.add_method(
                 sel!(copyWithZone:),
-                copy_with_zone
-                    as unsafe extern "C-unwind" fn(
-                        &AnyObject,
-                        Sel,
-                        *mut ObjCZone,
-                    ) -> *mut AnyObject,
+                copy_with_zone as unsafe extern "C-unwind" fn(_, _, _) -> _,
             );
-            builder.add_method(
-                sel!(dealloc),
-                dealloc as unsafe extern "C-unwind" fn(&AnyObject, Sel),
-            );
+            builder.add_method(sel!(dealloc), dealloc as unsafe extern "C-unwind" fn(_, _));
         }
         Some(builder.register())
     })

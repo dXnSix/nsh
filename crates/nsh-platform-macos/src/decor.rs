@@ -873,8 +873,10 @@ fn shape_of(s: &ViewState, kind: Kind) -> Shape {
 /// Pure `Filter::DropShadow` edits are handled by `CALayer` and do not need an
 /// image re-decode.
 fn image_pixel_filters_changed(old: &ViewStyle, new: &ViewStyle) -> bool {
-    let slice = |s: &ViewStyle| s.effects.as_ref().map(|e| &e.filters[..]).unwrap_or(&[]);
-    let (a, b) = (slice(old), slice(new));
+    fn filters(s: &ViewStyle) -> &[nsh_core::Filter] {
+        s.effects.as_ref().map_or(&[], |e| &e.filters[..])
+    }
+    let (a, b) = (filters(old), filters(new));
     nsh_core::blur_radius(a) != nsh_core::blur_radius(b)
         || nsh_core::compose_color_matrices(a) != nsh_core::compose_color_matrices(b)
 }
