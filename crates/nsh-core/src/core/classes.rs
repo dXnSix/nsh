@@ -78,7 +78,7 @@ impl ResolvedKey {
                 0
             },
             inherited_color: if has_current {
-                inherited_color.map_or(0, |c| c.0)
+                inherited_color.map_or(0, Color::to_srgb_u32)
             } else {
                 0
             },

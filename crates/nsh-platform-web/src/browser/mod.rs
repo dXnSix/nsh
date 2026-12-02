@@ -194,7 +194,7 @@ impl Runtime {
                     Some(Token::Font(f)) => Value::string(&f),
                     Some(Token::Color(c)) => Value::string(&format!(
                         "#{:08x}",
-                        nsh_core::Color::from(if dark { c.dark } else { c.light }).0
+                        nsh_core::Color::from(if dark { c.dark } else { c.light }).to_srgb_u32()
                     )),
                     None => Ok(Value(0)),
                 }

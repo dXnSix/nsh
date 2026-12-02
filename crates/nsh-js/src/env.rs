@@ -471,7 +471,7 @@ unsafe extern "C" fn token(
     match value {
         Some(Token::Color(c)) => {
             let c = nsh_core::Color::from(if dark { c.dark } else { c.light });
-            string(cx, &format!("#{:08x}", c.0))
+            string(cx, &format!("#{:08x}", c.to_srgb_u32()))
         }
         Some(Token::Number(n)) => number(n),
         Some(Token::Font(f)) => string(cx, &f),

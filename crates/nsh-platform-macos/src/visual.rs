@@ -610,7 +610,7 @@ impl Visual {
                 && effects.is_some_and(|e| {
                     e.background_images
                         .iter()
-                        .any(|g| g.stops.iter().all(|s| s.color.0 & 0xff == 0xff))
+                        .any(|g| g.stops.iter().all(|s| s.color.alpha() >= 1.0))
                 });
         self.set_shadows(layer, &outer, local, radii, covered);
         // Text draws in the layer's own contents, below every sublayer:
@@ -1233,10 +1233,10 @@ fn cast(
     l.setPath(Some(content));
     // SAFETY: an immutable Core Animation constant.
     l.setFillRule(unsafe { kCAFillRuleEvenOdd });
-    l.setFillColor(cg_color(Color(s.color.0 | 0xff)).as_deref());
+    l.setFillColor(cg_color(s.color.opaque()).as_deref());
     l.setShadowPath(Some(path));
-    l.setShadowColor(cg_color(Color(s.color.0 | 0xff)).as_deref());
-    l.setShadowOpacity((s.color.0 & 0xff) as f32 / 255.0);
+    l.setShadowColor(cg_color(s.color.opaque()).as_deref());
+    l.setShadowOpacity(s.color.alpha());
     l.setShadowOffset(CGSize::new(x as CGFloat, y as CGFloat));
     // CSS blur is twice the Gaussian's deviation; Core Animation's radius
     // is close to the deviation.
@@ -1351,7 +1351,7 @@ fn shape_gradient(g: &CAGradientLayer, gradient: &Gradient, size: CGSize) {
                     .chain(stops[..i].iter().rev())
                     .map(|(n, _)| *n)
                     .find(|n| !n.is_transparent());
-                neighbor.map_or(c, |n| Color(n.0 & 0xffff_ff00))
+                neighbor.map_or(c, |n| n.with_alpha_value(0.0))
             } else {
                 c
             };
@@ -1520,7 +1520,7 @@ mod tests {
             offset_y: px(1.0),
             blur: px(2.0),
             spread: px(0.0),
-            color: Color(0x0000_0014),
+            color: Color::from_srgb_u32(0x0000_0014),
             inset: false,
         };
         let mut visual = Visual::default();

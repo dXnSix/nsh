@@ -120,7 +120,6 @@ ops::Command::RenderCanvas.scale                                 # pixels per po
 core::Core::scroll_listener ->                                   # time and a zoom scale factor (the sizes it gives are typed)
 core::Core::set_font_scale(scale)                                # a font scale factor
 core::Core::set_zoom(scale)                                      # a zoom scale factor
-css::Color::with_alpha(factor)                                   # an opacity factor
 desktop::menu_icon::fade(opacity)                                # an opacity factor
 desktop::menu_icon::want(scale)                                  # device pixels per point, a ratio
 desktop::window_state::Display.refresh_rate                     # a refresh rate (Hz)
@@ -301,7 +300,34 @@ shader::NavShaderSpec.duration                                   # time (millise
 shader::builtins(scale)                                          # pixels per point, a ratio
 shader::builtins(time)                                           # time
 shape::SMOOTHING                                                 # a corner smoothing factor
+style::Color::alpha ->                                           # color components (straight alpha, 0..=1)
+style::Color::from_display_p3(a)                                 # color components
+style::Color::from_display_p3(b)                                 # color components
+style::Color::from_display_p3(g)                                 # color components
+style::Color::from_display_p3(r)                                 # color components
+style::Color::from_extended_srgb(a)                              # color components
+style::Color::from_extended_srgb(b)                              # color components
+style::Color::from_extended_srgb(g)                              # color components
+style::Color::from_extended_srgb(r)                              # color components
+style::Color::from_linear_srgb(a)                                # color components
+style::Color::from_linear_srgb(b)                                # color components
+style::Color::from_linear_srgb(g)                                # color components
+style::Color::from_linear_srgb(r)                                # color components
+style::Color::from_oklch(a)                                      # color components
+style::Color::from_oklch(c)                                      # color components
+style::Color::from_oklch(h_deg)                                  # color components (hue angle in degrees)
+style::Color::from_oklch(l)                                      # color components
+style::Color::from_srgb_f32(a)                                   # color components
+style::Color::from_srgb_f32(b)                                   # color components
+style::Color::from_srgb_f32(g)                                   # color components
+style::Color::from_srgb_f32(r)                                   # color components
+style::Color::to_display_p3_f32 ->                               # color components
+style::Color::to_extended_srgb_f32 ->                            # color components
+style::Color::to_extended_srgb_f64 ->                            # color components
 style::Color::to_f64 ->                                          # color components
+style::Color::to_linear_srgb_f32 ->                              # color components
+style::Color::with_alpha(factor)                                 # an opacity factor
+style::Color::with_alpha_value(alpha)                            # color components (straight alpha, 0..=1)
 style::LineHeight::Em.0                                          # a multiple of the element's font size
 style::LineHeight::Multiple.0                                    # a multiple of the font size
 style::PropertyValue::Easing.0                                   # easing curve coordinates (unit square)

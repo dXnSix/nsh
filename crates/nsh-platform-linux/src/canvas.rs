@@ -1457,7 +1457,7 @@ impl Replay<'_> {
         match paint {
             Paint::Color(c) => Some(*c),
             Paint::Slot(s) => match self.args.get(*s as usize).copied().flatten() {
-                Some(AnimationValue::Color(c)) => Some(Color(c)),
+                Some(AnimationValue::Color(c)) => Some(Color::from_srgb_u32(c)),
                 _ => Some(Color::TRANSPARENT),
             },
             Paint::Gradient(_) => None,
@@ -2299,15 +2299,13 @@ fn stop_color(g: &CanvasGradient, t: f32, after: bool) -> Color {
 }
 
 fn lerp(a: Color, b: Color, t: f32) -> Color {
+    let (a, b) = (a.to_srgb_u32(), b.to_srgb_u32());
     let mut out = 0u32;
     for shift in [24, 16, 8, 0] {
-        let (x, y) = (
-            ((a.0 >> shift) & 0xff) as f32,
-            ((b.0 >> shift) & 0xff) as f32,
-        );
+        let (x, y) = (((a >> shift) & 0xff) as f32, ((b >> shift) & 0xff) as f32);
         out |= ((x + (y - x) * t).round() as u32 & 0xff) << shift;
     }
-    Color(out)
+    Color::from_srgb_u32(out)
 }
 
 /// Where the wedges of a conic gradient start and end (0..1): a regular
@@ -2419,7 +2417,9 @@ mod tests {
     fn gradient(stops: &[(f32, u32)]) -> CanvasGradient {
         stops.iter().fold(
             CanvasGradient::conic(Radians(0.0), nsh_core::Point::default()),
-            |g, (o, c)| g.add_color_stop(nsh_core::geometry::Percentage(*o), Color(*c)),
+            |g, (o, c)| {
+                g.add_color_stop(nsh_core::geometry::Percentage(*o), Color::from_srgb_u32(*c))
+            },
         )
     }
 
@@ -2456,11 +2456,11 @@ mod tests {
             (0.5, 0x0000ffff),
             (1.0, 0x0000ffff),
         ]);
-        assert_eq!(stop_color(&g, 0.5, false), Color(0xff0000ff));
-        assert_eq!(stop_color(&g, 0.5, true), Color(0x0000ffff));
-        assert_eq!(stop_color(&g, 0.25, true), Color(0xff0000ff));
+        assert_eq!(stop_color(&g, 0.5, false), Color::from_srgb_u32(0xff0000ff));
+        assert_eq!(stop_color(&g, 0.5, true), Color::from_srgb_u32(0x0000ffff));
+        assert_eq!(stop_color(&g, 0.25, true), Color::from_srgb_u32(0xff0000ff));
         let g = gradient(&[(0.0, 0x000000ff), (1.0, 0xffffffff)]);
-        assert_eq!(stop_color(&g, 0.5, false), Color(0x808080ff));
+        assert_eq!(stop_color(&g, 0.5, false), Color::from_srgb_u32(0x808080ff));
         let steps = conic_steps(&gradient(&[(0.0, 0), (0.3, 0), (1.0, 0)]));
         assert_eq!(steps.len(), CONIC_WEDGES + 2);
         assert!(steps.contains(&0.3));
@@ -2479,7 +2479,7 @@ mod tests {
                     CanvasOp::Path(PathOp::LineTo(c(60.0), c(40.0))),
                     CanvasOp::LineWidth(c(3.0)),
                     CanvasOp::Stroke(None),
-                    CanvasOp::FillStyle(Paint::Color(Color(0xff000080))),
+                    CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff000080))),
                     // As a pulse's halo: its alpha animated too, before
                     // its path begins.
                     CanvasOp::GlobalAlpha(Num::Slot(1)),
@@ -2567,7 +2567,9 @@ mod tests {
                 CanvasOp::Fill(None, FillRule::NonZero),
             ]
         };
-        let mut ops = vec![CanvasOp::FillStyle(Paint::Color(Color(0x2060ffff)))];
+        let mut ops = vec![CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(
+            0x2060ffff,
+        )))];
         ops.extend(dot(20.0));
         ops.extend(dot(280.0));
         let drawing = Arc::new(Drawing {
@@ -2636,7 +2638,7 @@ mod tests {
         let c = Num::Const;
         for dots in [1usize, 2, 4, 8] {
             let mut ops = vec![
-                CanvasOp::StrokeStyle(Paint::Color(Color(0x808080ff))),
+                CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(0x808080ff))),
                 CanvasOp::LineWidth(c(1.0)),
                 CanvasOp::BeginPath,
             ];
@@ -2656,7 +2658,9 @@ mod tests {
                 )));
             }
             ops.push(CanvasOp::Stroke(None));
-            ops.push(CanvasOp::FillStyle(Paint::Color(Color(0xff3030ff))));
+            ops.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(
+                0xff3030ff,
+            ))));
             for i in 0..dots {
                 // Spread along the diagonal: the box around them grows.
                 let t = (i as f32 + 0.5) / dots as f32;
@@ -2770,7 +2774,7 @@ mod tests {
         let c = Num::Const;
         let (data, stride) = draw_ops(
             vec![
-                CanvasOp::FillStyle(Paint::Color(Color(0x000000ff))),
+                CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x000000ff))),
                 CanvasOp::BeginPath,
                 CanvasOp::Path(PathOp::Rect([c(0.0), c(0.0), c(10.0), c(10.0)])),
                 // Drawn without touching the path; the transform after it
@@ -2865,10 +2869,14 @@ mod tests {
                 c(100.0 + 50.0 * (i as f32 * 0.1).sin()),
             )));
         }
-        ops.push(CanvasOp::StrokeStyle(Paint::Color(Color(0xff0000ff))));
+        ops.push(CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(
+            0xff0000ff,
+        ))));
         ops.push(CanvasOp::Stroke(None));
         for i in 0..240 {
-            ops.push(CanvasOp::FillStyle(Paint::Color(Color(0x00ff00ff))));
+            ops.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(
+                0x00ff00ff,
+            ))));
             ops.push(CanvasOp::FillRect([
                 c(i as f32 * 3.4),
                 c(280.0),
@@ -2998,7 +3006,7 @@ mod tests {
     fn square(color: u32) -> Arc<Drawing> {
         Arc::new(Drawing {
             ops: vec![
-                CanvasOp::FillStyle(Paint::Color(Color(color))),
+                CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(color))),
                 CanvasOp::FillRect([
                     Num::Const(0.0),
                     Num::Const(0.0),

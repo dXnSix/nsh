@@ -80,7 +80,10 @@ pub fn nsh_theme(theme: &Theme) -> nsh_platform_gpui::Theme {
     }
     nsh.set_number("radius", f32::from(theme.radius));
     nsh.set_font(nsh_core::element::FONT_SANS, theme.font_family.to_string());
-    nsh.set_font(nsh_core::element::FONT_MONO, theme.mono_font_family.to_string());
+    nsh.set_font(
+        nsh_core::element::FONT_MONO,
+        theme.mono_font_family.to_string(),
+    );
     nsh
 }
 
@@ -94,11 +97,11 @@ mod tests {
     fn colors_convert_to_rgba() {
         assert_eq!(
             Color::from(color(gpui_kit::rgb(0x336699).into())),
-            Color(0x336699ff)
+            Color::from_srgb_u32(0x336699ff)
         );
         assert_eq!(
             Color::from(color(gpui_kit::transparent_black())),
-            Color(0x0000_0000)
+            Color::from_srgb_u32(0x0000_0000)
         );
     }
 
@@ -109,9 +112,15 @@ mod tests {
         theme.radius = gpui_kit::px(6.0);
         theme.colors.primary = gpui_kit::rgb(0x7c3aed).into();
         let nsh = nsh_theme(&theme);
-        assert_eq!(Color::from(nsh.primary.dark), Color(0x7c3aedff));
+        assert_eq!(
+            Color::from(nsh.primary.dark),
+            Color::from_srgb_u32(0x7c3aedff)
+        );
         // Both appearances: the host's current mode.
-        assert_eq!(Color::from(nsh.primary.light), Color(0x7c3aedff));
+        assert_eq!(
+            Color::from(nsh.primary.light),
+            Color::from_srgb_u32(0x7c3aedff)
+        );
         assert_eq!(nsh.radius, nsh_core::Points(6.0));
     }
 }

@@ -452,7 +452,11 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::PerformMenuRole(role) => {
             // SAFETY: reads this thread's active window.
             let active = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
-            let hwnd = if active.0.is_null() { surface.hwnd() } else { active };
+            let hwnd = if active.0.is_null() {
+                surface.hwnd()
+            } else {
+                active
+            };
             choose(surface, hwnd, 0, Some(*role), None);
         }
         // Quits as above, then the runner starts the app again; an
@@ -1838,7 +1842,7 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
             (false, true, true, true) => Some(Color::rgba(0xff, 0xff, 0xff, 0x0c)),
         };
         let foreground = if code == HTCLOSE && hovered {
-            Color(0xffff_ffff)
+            Color::from_srgb_u32(0xffff_ffff)
         } else {
             let alpha = if !enabled || (shell.inactive.get() && !hovered) {
                 0x70

@@ -741,9 +741,9 @@ pub(crate) fn background(surface: &Surface, id: NodeId) -> Color {
     if clear {
         Color::TRANSPARENT
     } else if crate::shell::dark(surface, window.hwnd) {
-        Color(0x0a0a_0aff)
+        Color::from_srgb_u32(0x0a0a_0aff)
     } else {
-        Color(0xffff_ffff)
+        Color::from_srgb_u32(0xffff_ffff)
     }
 }
 
@@ -751,7 +751,7 @@ pub(crate) fn background(surface: &Surface, id: NodeId) -> Color {
 /// background, unless it is see-through.
 fn fill_background(surface: &Surface, id: NodeId, hwnd: HWND) {
     let color = background(surface, id);
-    if color.0 & 0xff != 0 {
+    if !color.is_transparent() {
         crate::window::fill(hwnd, color);
     }
 }

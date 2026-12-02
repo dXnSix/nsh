@@ -44,7 +44,7 @@ const HIDDEN: i32 = 32;
 /// `0xRRGGBBAA` -> Android's `0xAARRGGBB`.
 #[inline]
 pub(crate) fn argb(c: nsh_core::Color) -> i32 {
-    (c.0.rotate_right(8)) as i32
+    (c.to_srgb_u32().rotate_right(8)) as i32
 }
 
 /// Alignment code shared with `TextLayouts.java` (`ALIGN_*`).

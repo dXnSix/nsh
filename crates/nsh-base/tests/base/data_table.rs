@@ -1370,9 +1370,18 @@ fn TypedStyles() -> impl IntoElement {
 fn typed_part_styles_reach_their_parts_the_later_winning() {
     let app = start::<TypedStyles>();
     let style = |selector: &str| app.screen().span_style(selector).unwrap();
-    assert_eq!(style("text:symbol").color, nsh_core::Color(0x0000_ffff));
-    assert_eq!(style("text:last").color, nsh_core::Color(0xff00_00ff));
-    assert_eq!(style("text:AAPL").color, nsh_core::Color(0x00ff_00ff));
+    assert_eq!(
+        style("text:symbol").color,
+        nsh_core::Color::from_srgb_u32(0x0000_ffff)
+    );
+    assert_eq!(
+        style("text:last").color,
+        nsh_core::Color::from_srgb_u32(0xff00_00ff)
+    );
+    assert_eq!(
+        style("text:AAPL").color,
+        nsh_core::Color::from_srgb_u32(0x00ff_00ff)
+    );
     assert_eq!(style("text:AAPL").font_weight, 700);
 }
 
@@ -1400,8 +1409,14 @@ fn TypedRows() -> impl IntoElement {
 fn typed_row_styles_merge_in_order_the_later_winning() {
     let app = start::<TypedRows>();
     let color = |selector: &str| app.screen().span_style(selector).unwrap().color;
-    assert_eq!(color("text:AAPL"), nsh_core::Color(0xff00_00ff));
-    assert_eq!(color("text:MSFT"), nsh_core::Color(0x0000_ffff));
+    assert_eq!(
+        color("text:AAPL"),
+        nsh_core::Color::from_srgb_u32(0xff00_00ff)
+    );
+    assert_eq!(
+        color("text:MSFT"),
+        nsh_core::Color::from_srgb_u32(0x0000_ffff)
+    );
 }
 
 /// Quotes whose only typed part styles (`StyleRefinement`, as a Rust app
@@ -1449,14 +1464,29 @@ fn typed_styles_of_parts_the_state_adds_apply_when_it_adds_them() {
     let mut app = Headless::start(config).unwrap();
     app.first_render().unwrap();
     let color = |app: &Headless, selector: &str| app.screen().span_style(selector).unwrap().color;
-    assert_ne!(color(&app, "text:AAPL"), nsh_core::Color(0xff00_00ff));
+    assert_ne!(
+        color(&app, "text:AAPL"),
+        nsh_core::Color::from_srgb_u32(0xff00_00ff)
+    );
     app.press("text:AAPL").unwrap();
-    assert_eq!(color(&app, "text:AAPL"), nsh_core::Color(0xff00_00ff));
+    assert_eq!(
+        color(&app, "text:AAPL"),
+        nsh_core::Color::from_srgb_u32(0xff00_00ff)
+    );
     app.hover("text:MSFT").unwrap();
-    assert_eq!(color(&app, "text:MSFT"), nsh_core::Color(0x0000_ffff));
-    assert_ne!(color(&app, "text:symbol"), nsh_core::Color(0x00ff_00ff));
+    assert_eq!(
+        color(&app, "text:MSFT"),
+        nsh_core::Color::from_srgb_u32(0x0000_ffff)
+    );
+    assert_ne!(
+        color(&app, "text:symbol"),
+        nsh_core::Color::from_srgb_u32(0x00ff_00ff)
+    );
     app.press("text:Sort").unwrap();
-    assert_eq!(color(&app, "text:symbol"), nsh_core::Color(0x00ff_00ff));
+    assert_eq!(
+        color(&app, "text:symbol"),
+        nsh_core::Color::from_srgb_u32(0x00ff_00ff)
+    );
 }
 
 /// A table whose rows alone select, then a view Tab stops at.

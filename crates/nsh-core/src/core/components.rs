@@ -8333,7 +8333,8 @@ impl<M: TextEngine> Core<M> {
                 let Some(request) = number("id") else {
                     return false;
                 };
-                let color = number("color").map(|packed| crate::Color(packed as u32).into());
+                let color =
+                    number("color").map(|packed| crate::Color::from_srgb_u32(packed as u32).into());
                 if let Some(answer) = self.components.screen_colors.remove(&(request as u32)) {
                     answer.borrow_mut().deliver(color);
                 }

@@ -349,14 +349,14 @@ impl FilterFn {
 pub(crate) struct Layers(Arc<[BoxShadow]>);
 
 impl Layers {
-    fn bits(&self) -> impl Iterator<Item = (u32, u32, u32, u32, u32, bool)> + '_ {
+    fn bits(&self) -> impl Iterator<Item = (u32, u32, u32, u32, Color, bool)> + '_ {
         self.0.iter().map(|l| {
             (
                 l.offset_x.0.to_bits(),
                 l.offset_y.0.to_bits(),
                 l.blur.0.to_bits(),
                 l.spread.0.to_bits(),
-                l.color.0,
+                l.color,
                 l.inset,
             )
         })
@@ -385,13 +385,13 @@ impl Hash for Layers {
 pub(crate) struct TextLayers(Arc<[crate::TextShadow]>);
 
 impl TextLayers {
-    fn bits(&self) -> impl Iterator<Item = (u32, u32, u32, u32)> + '_ {
+    fn bits(&self) -> impl Iterator<Item = (u32, u32, u32, Color)> + '_ {
         self.0.iter().map(|l| {
             (
                 l.offset_x.0.to_bits(),
                 l.offset_y.0.to_bits(),
                 l.radius.0.to_bits(),
-                l.color.0,
+                l.color,
             )
         })
     }
@@ -4831,7 +4831,9 @@ mod tests {
             "ring-2 ring-sky-500 ring-offset-2",
         );
         same(
-            s().ring(px(1.0)).ring_color(rgba(0x0000_000d)).ring_inset(),
+            s().ring(px(1.0))
+                .ring_color(black().opacity(0.05))
+                .ring_inset(),
             "ring-1 ring-black/5 ring-inset",
         );
         same(s().text_shadow_md(), "text-shadow-md");
@@ -4910,7 +4912,7 @@ mod tests {
             offset_y: px(2.0),
             blur: px(4.0),
             spread: px(0.0),
-            color: rgba(0x0000_000d).into(),
+            color: black().opacity(0.05).into(),
             inset: true,
         };
         same(

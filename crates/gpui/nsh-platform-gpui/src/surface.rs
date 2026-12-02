@@ -1081,7 +1081,9 @@ pub(crate) mod tests {
     fn the_hosts_theme_overrides_go_over_its_theme_and_stay_when_it_changes() {
         let surface = Surface::new(nsh_engine::Environment::default());
         let color = |tokens: &nsh_engine::Tokens, name: &str| {
-            tokens.color(name).map(|c| nsh_core::Color::from(c.light).0)
+            tokens
+                .color(name)
+                .map(|c| nsh_core::Color::from(c.light).to_srgb_u32())
         };
         let theme = |json: &str| Some(nsh_base::Theme::from_json(json).unwrap());
         *surface.host_overrides.borrow_mut() = Some(

@@ -85,7 +85,7 @@ fn backgrounds(rx: &Receiver<MountBatch>) -> Vec<Color> {
     while let Ok(batch) = rx.recv_timeout(Duration::from_millis(300)) {
         for item in &batch.items {
             if let MountItem::ViewStyle { style, .. } = item
-                && style.background_color.0 & 0xff != 0
+                && !style.background_color.is_transparent()
             {
                 seen.push(style.background_color);
             }
@@ -106,19 +106,19 @@ fn a_host_theme_sent_before_the_start_is_in_the_first_frame() {
             _ => None,
         })
         .collect();
-    assert_eq!(colors, vec![Color(0x00ff00ff)]);
+    assert_eq!(colors, vec![Color::from_srgb_u32(0x00ff00ff)]);
 }
 
 #[test]
 fn the_host_theme_updates_the_views_and_gives_way_to_the_apps_when_cleared() {
     let (engine, rx) = start(Some(themed("#0000ff")), None);
-    assert_eq!(backgrounds(&rx), vec![Color(0x0000ffff)]);
+    assert_eq!(backgrounds(&rx), vec![Color::from_srgb_u32(0x0000ffff)]);
     engine
         .control()
         .set_tokens(Some(themed("#00ff00").into_tokens()));
-    assert_eq!(backgrounds(&rx), vec![Color(0x00ff00ff)]);
+    assert_eq!(backgrounds(&rx), vec![Color::from_srgb_u32(0x00ff00ff)]);
     engine.control().set_tokens(None);
-    assert_eq!(backgrounds(&rx), vec![Color(0x0000ffff)]);
+    assert_eq!(backgrounds(&rx), vec![Color::from_srgb_u32(0x0000ffff)]);
 }
 
 #[test]
@@ -177,7 +177,7 @@ fn a_tsx_apps_token_classes_follow_the_host_theme() {
     engine
         .control()
         .set_tokens(Some(themed("#00ff00").into_tokens()));
-    assert_eq!(backgrounds(&rx), vec![Color(0x00ff00ff)]);
+    assert_eq!(backgrounds(&rx), vec![Color::from_srgb_u32(0x00ff00ff)]);
     engine.control().set_tokens(None);
     assert_eq!(backgrounds(&rx), vec![default_primary()]);
     let _ = std::fs::remove_dir_all(&dir);
@@ -189,7 +189,7 @@ fn backgrounds_by_id(rx: &Receiver<MountBatch>) -> BTreeMap<u32, Color> {
     while let Ok(batch) = rx.recv_timeout(Duration::from_millis(300)) {
         for item in &batch.items {
             if let MountItem::ViewStyle { id, style } = item
-                && style.background_color.0 & 0xff != 0
+                && !style.background_color.is_transparent()
             {
                 seen.insert(*id, style.background_color);
             }
@@ -278,22 +278,28 @@ fn a_hosts_theme_overrides_win_over_the_apps_tokens_they_set_and_keep_the_rest()
     // The host's primary; the app's own background stays.
     assert_eq!(
         colors(backgrounds_by_id(&rx)),
-        vec![Color(0xe11d48ff), Color(0xffff00ff)]
+        vec![
+            Color::from_srgb_u32(0xe11d48ff),
+            Color::from_srgb_u32(0xffff00ff)
+        ]
     );
     // Dark: the override's dark value.
     engine.control().set_environment(Environment {
         color_scheme: ColorScheme::Dark,
         ..Environment::default()
     });
-    assert!(colors(backgrounds_by_id(&rx)).contains(&Color(0xfb7185ff)));
+    assert!(colors(backgrounds_by_id(&rx)).contains(&Color::from_srgb_u32(0xfb7185ff)));
     // Changed live, then cleared: the app's own again.
     engine.control().set_tokens(Some(
         nsh_base::theme_overrides(r##"{ "cssVars": { "theme": { "primary": "#00ff00" } } }"##)
             .unwrap(),
     ));
-    assert_eq!(colors(backgrounds_by_id(&rx)), vec![Color(0x00ff00ff)]);
+    assert_eq!(
+        colors(backgrounds_by_id(&rx)),
+        vec![Color::from_srgb_u32(0x00ff00ff)]
+    );
     engine.control().set_tokens(None);
-    assert!(colors(backgrounds_by_id(&rx)).contains(&Color(0x0000ffff)));
+    assert!(colors(backgrounds_by_id(&rx)).contains(&Color::from_srgb_u32(0x0000ffff)));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -509,7 +515,7 @@ fn set_theme_replaces_the_apps_theme_while_it_runs() {
         .iter()
         .flat_map(|b| &b.items)
         .filter_map(|item| match item {
-            MountItem::ViewStyle { style, .. } if style.background_color.0 & 0xff != 0 => {
+            MountItem::ViewStyle { style, .. } if !style.background_color.is_transparent() => {
                 Some(style.background_color)
             }
             _ => None,
@@ -519,11 +525,11 @@ fn set_theme_replaces_the_apps_theme_while_it_runs() {
     assert_eq!(
         backgrounds,
         [
-            Color(0x123456ff),
-            Color(0x00ff00ff),
-            Color(0x003300ff),
-            Color(0x00ff00ff),
-            Color(0x123456ff),
+            Color::from_srgb_u32(0x123456ff),
+            Color::from_srgb_u32(0x00ff00ff),
+            Color::from_srgb_u32(0x003300ff),
+            Color::from_srgb_u32(0x00ff00ff),
+            Color::from_srgb_u32(0x123456ff),
         ]
     );
 }
@@ -575,7 +581,9 @@ mount(() => <View><View class="h-4 bg-brand" /><Text>{status()}</Text></View>);
         .iter()
         .flat_map(|b| &b.items)
         .find_map(|item| match item {
-            MountItem::ViewStyle { id, style } if style.background_color == Color(0x123456ff) => {
+            MountItem::ViewStyle { id, style }
+                if style.background_color == Color::from_srgb_u32(0x123456ff) =>
+            {
                 Some(*id)
             }
             _ => None,
@@ -592,5 +600,11 @@ mount(() => <View><View class="h-4 bg-brand" /><Text>{status()}</Text></View>);
         })
         .collect();
     backgrounds.dedup();
-    assert_eq!(backgrounds, [Color(0x123456ff), Color(0x00ff00ff)]);
+    assert_eq!(
+        backgrounds,
+        [
+            Color::from_srgb_u32(0x123456ff),
+            Color::from_srgb_u32(0x00ff00ff)
+        ]
+    );
 }

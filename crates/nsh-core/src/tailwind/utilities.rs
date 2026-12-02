@@ -721,7 +721,9 @@ impl Parts {
                 if offset > 0.0 {
                     list.push(BoxShadow {
                         spread: px(offset),
-                        color: self.ring_offset_color.unwrap_or(Color(0xffff_ffff)),
+                        color: self
+                            .ring_offset_color
+                            .unwrap_or(Color::from_srgb_u32(0xffff_ffff)),
                         inset: self.ring_inset,
                         ..BoxShadow::default()
                     });
@@ -1044,7 +1046,7 @@ fn color_value(theme: &Theme, v: &str) -> Option<(Color, bool)> {
         let a = arbitrary(base)?;
         let a = arbitrary_hinted(&a, "color").unwrap_or(&a);
         let c = css::color(a)?;
-        (c, (c.0 & 0xff) != 0xff)
+        (c, c.alpha() < 1.0)
     } else {
         (theme.color(base)?, false)
     };
@@ -1077,7 +1079,7 @@ fn mixed(c: Color, alpha: f32) -> Color {
 
 /// `c` with alpha `alpha` (CSS's `oklab(from c l a b / alpha)`).
 fn alpha_of(c: Color, alpha: f32) -> Color {
-    Color(c.0 & 0xffff_ff00 | (alpha.clamp(0.0, 1.0) * 255.0).round() as u32)
+    c.with_alpha_value(alpha)
 }
 
 /// An alpha modifier (`/50`, `/2.5`, `/[0.3]`, `/[30%]`).

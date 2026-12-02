@@ -1183,7 +1183,7 @@ mod tests {
             let content = shading(ShaderRole::Effect, "sample_content(uv)");
             let effect = mount(&surface, 2, content);
             let child = add(&surface, 4, 2, frame(10.0, 10.0, 40.0, 40.0));
-            child.state_mut().style.background_color = nsh_core::Color(0xff0000ff);
+            child.state_mut().style.background_color = nsh_core::Color::from_srgb_u32(0xff0000ff);
             child.changed();
             let window = gtk_test::show(&surface);
             assert!(

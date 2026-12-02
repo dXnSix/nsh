@@ -608,8 +608,8 @@ impl Decor {
 
         if let Some((x, y, blur, color)) = crate::visual::drop_shadow(style) {
             // `drop-shadow()`: follows the content's shape (no path).
-            layer.setShadowColor(cg_color(Color(color.0 | 0xff)).as_deref());
-            layer.setShadowOpacity((color.0 & 0xff) as f32 / 255.0);
+            layer.setShadowColor(cg_color(color.opaque()).as_deref());
+            layer.setShadowOpacity(color.alpha());
             layer.setShadowOffset(CGSize::new(x as CGFloat, y as CGFloat));
             layer.setShadowRadius(blur as CGFloat / 2.0);
             layer.setShadowPath(None);
@@ -960,6 +960,9 @@ pub(crate) fn set_corners(layer: &CALayer, r: CGFloat, corners: CACornerMask, co
 fn ui_color(color: Color) -> Option<Retained<UIColor>> {
     if color.is_transparent() {
         return None;
+    }
+    if color.is_wide_gamut() {
+        return Some(UIColor::colorWithCGColor(&crate::text::cg_color(color)));
     }
     let (r, g, b, a) = color.to_f64();
     Some(UIColor::colorWithRed_green_blue_alpha(r, g, b, a))

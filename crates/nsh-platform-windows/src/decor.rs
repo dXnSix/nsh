@@ -37,7 +37,10 @@ pub(crate) fn clear_caches() {
     layer::clear();
 }
 
-use std::{cell::RefCell, hash::Hasher};
+use std::{
+    cell::RefCell,
+    hash::{Hash, Hasher},
+};
 
 use nsh_core::{BorderStyle, Borders, Bounds, Color, Outline, Points};
 use rustc_hash::FxHasher;
@@ -369,7 +372,7 @@ fn under_border(state: &ViewState) -> f32 {
         return 0.0;
     }
     let b = state.borders();
-    if b.style != BorderStyle::Solid || !b.colors.iter().all(|c| c.0 & 0xff == 0xff) {
+    if b.style != BorderStyle::Solid || !b.colors.iter().all(|c| c.alpha() >= 1.0) {
         return 0.0;
     }
     let widths = b.widths.to_array().map(|w| w.0);
@@ -535,7 +538,7 @@ fn shadow_key(
     {
         hasher.write_u32(v.to_bits());
     }
-    hasher.write_u32(spec.color.0);
+    spec.color.hash(&mut hasher);
     hasher.write_u8(spec.cut as u8);
     hasher.finish()
 }
@@ -685,7 +688,12 @@ fn bake(
     layer::with_context(gfx, |dc| {
         let paint = record_fill(dc, scale, shape, color)?;
         let mask = match mask {
-            Some(m) => Some(record_fill(dc, scale, m, Color(0xffff_ffff))?),
+            Some(m) => Some(record_fill(
+                dc,
+                scale,
+                m,
+                Color::from_srgb_u32(0xffff_ffff),
+            )?),
             None => None,
         };
         // SAFETY: COM calls on the offscreen context and its own target;
@@ -1418,7 +1426,7 @@ mod tests {
             dy: 4.0,
             spread: 0.0,
             blur: 12.0,
-            color: Color(0x0000_0040),
+            color: Color::from_srgb_u32(0x0000_0040),
             cut: true,
         };
         let key = |spec: &ShadowSpec, w: f32, scale: f32| {
@@ -1433,7 +1441,7 @@ mod tests {
             base,
             key(
                 &ShadowSpec {
-                    color: Color(0x0000_0041),
+                    color: Color::from_srgb_u32(0x0000_0041),
                     ..spec
                 },
                 100.0,

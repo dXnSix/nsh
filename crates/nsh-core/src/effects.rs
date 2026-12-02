@@ -708,7 +708,7 @@ pub(crate) fn cut_stops(
 /// `a` mixed with `b` by `t` (0: `a`) with premultiplied alpha, as CSS
 /// interpolates gradients: a fade to transparent keeps its hue.
 fn mix(a: Color, b: Color, t: f32) -> Color {
-    let channel = |c: Color, shift: u32| ((c.0 >> shift) & 0xff) as f32;
+    let channel = |c: Color, shift: u32| ((c.to_srgb_u32() >> shift) & 0xff) as f32;
     let (alpha_a, alpha_b) = (channel(a, 0), channel(b, 0));
     let alpha = alpha_a + (alpha_b - alpha_a) * t;
     let color = |shift: u32| {
@@ -719,7 +719,7 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
         ((x + (y - x) * t) / alpha).round().clamp(0.0, 255.0) as u32
     };
     let alpha_byte = alpha.round().clamp(0.0, 255.0) as u32;
-    Color((color(24) << 24) | (color(16) << 16) | (color(8) << 8) | alpha_byte)
+    Color::from_srgb_u32((color(24) << 24) | (color(16) << 16) | (color(8) << 8) | alpha_byte)
 }
 
 /// The radii of a radial gradient's ending shape centered at `cx`, `cy`
@@ -1755,7 +1755,10 @@ mod tests {
     /// ending shape) as fractions of that.
     #[test]
     fn repeating_stops_unroll_over_the_line() {
-        let (red, blue) = (Color(0xff00_00ff), Color(0x0000_ffff));
+        let (red, blue) = (
+            Color::from_srgb_u32(0xff00_00ff),
+            Color::from_srgb_u32(0x0000_ffff),
+        );
         let box_size = size(px(100.0), px(100.0));
         let g = bands(&[(red, 0.0), (blue, 0.1)], true);
         let stops = g.unrolled_stops(box_size, percentage(1.0));
@@ -1775,14 +1778,17 @@ mod tests {
         // band, at the color between.
         let g = bands(&[(red, 0.125), (blue, 0.375)], true);
         let stops = g.unrolled_stops(box_size, percentage(1.0));
-        let purple = Color(0x8000_80ff);
+        let purple = Color::from_srgb_u32(0x8000_80ff);
         assert_eq!(stops[0], (purple, percentage(0.0)));
         assert_eq!(stops[stops.len() - 1], (purple, percentage(1.0)));
         assert!(stops.windows(2).all(|w| w[0].1 <= w[1].1));
         // A fade to transparent keeps its hue where it is cut.
         let g = bands(&[(red, 0.0), (Color::TRANSPARENT, 0.3)], true);
         let stops = g.unrolled_stops(box_size, percentage(1.0));
-        assert_eq!(stops[stops.len() - 1].0.0 & 0xffff_ff00, 0xff00_0000);
+        assert_eq!(
+            stops[stops.len() - 1].0.to_srgb_u32() & 0xffff_ff00,
+            0xff00_0000
+        );
         // Over twice the line.
         let g = bands(&[(red, 0.0), (blue, 0.1)], true);
         let stops = g.unrolled_stops(box_size, percentage(2.0));
@@ -1801,7 +1807,7 @@ mod tests {
     /// out of order as a smeared band.
     #[test]
     fn repeating_stops_stay_in_order() {
-        let (red, clear) = (Color(0xff00_004d), Color::TRANSPARENT);
+        let (red, clear) = (Color::from_srgb_u32(0xff00_004d), Color::TRANSPARENT);
         let stop = |color, at: f32| ColorStop {
             color,
             position: Some(DefiniteLength::from(px(at))),
@@ -1831,7 +1837,10 @@ mod tests {
     /// vanishes; a period of 1pt along a long line still repeats.
     #[test]
     fn other_stops_unroll_as_resolved() {
-        let (red, blue) = (Color(0xff00_00ff), Color(0x0000_ffff));
+        let (red, blue) = (
+            Color::from_srgb_u32(0xff00_00ff),
+            Color::from_srgb_u32(0x0000_ffff),
+        );
         let box_size = size(px(100.0), px(100.0));
         for g in [
             bands(&[(red, 0.0), (blue, 0.1)], false),

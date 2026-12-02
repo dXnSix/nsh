@@ -52,9 +52,9 @@ pub(crate) fn shows(gradient: &Gradient) -> bool {
     let Some(first) = gradient.stops.first() else {
         return false;
     };
-    let first = first.color.0.to_be_bytes();
+    let first = first.color.to_srgb_u32().to_be_bytes();
     gradient.stops.iter().any(|stop| {
-        let c = stop.color.0.to_be_bytes();
+        let c = stop.color.to_srgb_u32().to_be_bytes();
         (0..4).any(|i| first[i].abs_diff(c[i]) > SHEEN)
     })
 }
@@ -145,7 +145,7 @@ pub(crate) fn over(under: Rgb, layers: impl Iterator<Item = [f32; 4]>) -> Rgb {
 
 /// `c` as premultiplied `0..1` channels (r, g, b, a).
 fn premultiplied(c: Color) -> [f32; 4] {
-    let [r, g, b, a] = c.0.to_be_bytes().map(|v| f32::from(v) / 255.0);
+    let [r, g, b, a] = c.to_srgb_u32().to_be_bytes().map(|v| f32::from(v) / 255.0);
     [r * a, g * a, b * a, a]
 }
 
@@ -211,7 +211,7 @@ mod tests {
             stops: colors
                 .iter()
                 .map(|&c| ColorStop {
-                    color: Color(c),
+                    color: Color::from_srgb_u32(c),
                     position: None,
                 })
                 .collect(),

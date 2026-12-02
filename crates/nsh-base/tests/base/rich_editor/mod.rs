@@ -870,9 +870,9 @@ fn typed_node_and_mark_styles_reach_their_text_the_later_winning() {
     see(&mut app, "Ready");
     let color = |selector: &str| app.screen().span_style(selector).unwrap().color;
     let (red, green, blue) = (
-        nsh_core::Color(0xff00_00ff),
-        nsh_core::Color(0x00ff_00ff),
-        nsh_core::Color(0x0000_ffff),
+        nsh_core::Color::from_srgb_u32(0xff00_00ff),
+        nsh_core::Color::from_srgb_u32(0x00ff_00ff),
+        nsh_core::Color::from_srgb_u32(0x0000_ffff),
     );
     assert_eq!(color("id:editor >> text:plain"), red);
     assert_eq!(color("id:editor >> text:loud"), blue);
@@ -971,7 +971,7 @@ fn start_state_node<C: Component<Props = HarnessProps>>() -> Headless {
     app
 }
 
-const RED: nsh_core::Color = nsh_core::Color(0xff00_00ff);
+const RED: nsh_core::Color = nsh_core::Color::from_srgb_u32(0xff00_00ff);
 
 fn text_color(app: &Headless, selector: &str) -> nsh_core::Color {
     app.screen().span_style(selector).unwrap().color

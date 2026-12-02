@@ -587,7 +587,7 @@ fn resolve_color(
             )));
         };
         match resolve_color(var, vars, base, dark, seen)? {
-            Some(c) => out.push_str(&format!("#{:08x}", Color::from(c).0)),
+            Some(c) => out.push_str(&format!("#{:08x}", Color::from(c).to_srgb_u32())),
             None => match fallback {
                 Some(f) => out.push_str(f),
                 None => {
@@ -608,7 +608,7 @@ mod tests {
     use super::*;
 
     fn hex(c: Hsla) -> u32 {
-        Color::from(c).0 >> 8
+        Color::from(c).to_srgb_u32() >> 8
     }
 
     /// shadcn's names, every one: the default theme has these and no
@@ -814,7 +814,7 @@ mod tests {
         let (theme, mut ignored) = Theme::from_json_lenient(
             r##"{ "cssVars": {
                 "theme": { "shadow-sm": "0 1px 2px #0000", "letter-spacing": "0em" },
-                "light": { "brand": "#e11d48", "edge": "#zzz", "glow": "lab(50% 40 59)",
+                "light": { "brand": "#e11d48", "edge": "#zzz", "glow": "light-dark(#fff, #000)",
                            "ink": "var(--nothing)", "accent": "#7c3aed" },
                 "dark": { "brand": "#12", "accent": "oklch(0.7 0.1" }
             } }"##,
@@ -827,7 +827,7 @@ mod tests {
                 "`accent`: oklch(0.7 0.1 is no color in the dark appearance",
                 "`brand`: #12 is no color in the dark appearance",
                 "`edge`: #zzz is no color",
-                "`glow`: lab(50% 40 59) is no color",
+                "`glow`: light-dark(#fff, #000) is no color",
                 "`ink`: var(--nothing) is no color",
             ]
         );

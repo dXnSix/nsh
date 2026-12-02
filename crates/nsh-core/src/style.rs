@@ -22,42 +22,285 @@ use crate::{
     transform::{Transform, TransformKind},
 };
 
-/// An sRGB color packed as `0xRRGGBBAA`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct Color(pub u32);
+/// An extended-range linear sRGB (`scRGB`) color.
+///
+/// Channels `r`, `g`, `b` are linear light and may fall outside `0.0..=1.0` to
+/// represent wide-gamut colors (Display P3, Rec. 2020, OKLCH, Lab) losslessly.
+/// `a` is straight alpha clamped to `0.0..=1.0`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Color {
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+}
+
+#[inline]
+const fn canon_channel(v: f32) -> f32 {
+    if v.is_nan() || v.is_infinite() || v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+#[inline]
+const fn canon_alpha(a: f32) -> f32 {
+    if a.is_nan() || a <= 0.0 {
+        0.0
+    } else if a >= 1.0 {
+        1.0
+    } else {
+        a
+    }
+}
+
+#[inline]
+fn canon_bits(v: f32) -> u32 {
+    if v == 0.0 || !v.is_finite() {
+        0.0_f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+impl PartialEq for Color {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        canon_bits(self.r) == canon_bits(other.r)
+            && canon_bits(self.g) == canon_bits(other.g)
+            && canon_bits(self.b) == canon_bits(other.b)
+            && canon_bits(self.a) == canon_bits(other.a)
+    }
+}
+
+impl Eq for Color {}
+
+impl std::hash::Hash for Color {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u32(canon_bits(self.r));
+        state.write_u32(canon_bits(self.g));
+        state.write_u32(canon_bits(self.b));
+        state.write_u32(canon_bits(self.a));
+    }
+}
 
 impl Color {
     /// Fully transparent.
-    pub const TRANSPARENT: Color = Color(0);
+    pub const TRANSPARENT: Color = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
     /// Opaque black.
-    pub const BLACK: Color = Color(0x0000_00ff);
+    pub const BLACK: Color = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
 
-    /// Creates a color from 8-bit components.
+    /// Creates a color from 8-bit sRGB components.
     #[inline]
     pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
-        Color((r as u32) << 24 | (g as u32) << 16 | (b as u32) << 8 | a as u32)
+        Color {
+            r: crate::color::SRGB_U8_TO_LINEAR[r as usize],
+            g: crate::color::SRGB_U8_TO_LINEAR[g as usize],
+            b: crate::color::SRGB_U8_TO_LINEAR[b as usize],
+            a: a as f32 / 255.0,
+        }
     }
 
-    /// Returns `(r, g, b, a)` in `0.0..=1.0`.
+    /// Creates a color from packed 8-bit sRGB `0xRRGGBBAA`.
+    #[inline]
+    pub const fn from_srgb_u32(packed: u32) -> Color {
+        Color::rgba(
+            (packed >> 24) as u8,
+            ((packed >> 16) & 0xff) as u8,
+            ((packed >> 8) & 0xff) as u8,
+            (packed & 0xff) as u8,
+        )
+    }
+
+    /// Creates a color from gamma-encoded sRGB channels clamped to `0.0..=1.0`.
+    #[inline]
+    pub fn from_srgb_f32(r: f32, g: f32, b: f32, a: f32) -> Color {
+        let clamp = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        Color::from_extended_srgb(clamp(r), clamp(g), clamp(b), a)
+    }
+
+    /// Creates a color from extended-range gamma-encoded sRGB channels (values
+    /// may fall outside `0.0..=1.0` for wide-gamut colors).
+    #[inline]
+    pub fn from_extended_srgb(r: f32, g: f32, b: f32, a: f32) -> Color {
+        use crate::color::srgb_decode_extended_f64;
+        Color::from_linear_srgb(
+            srgb_decode_extended_f64(canon_channel(r) as f64) as f32,
+            srgb_decode_extended_f64(canon_channel(g) as f64) as f32,
+            srgb_decode_extended_f64(canon_channel(b) as f64) as f32,
+            a,
+        )
+    }
+
+    /// Creates a color directly from extended-range linear sRGB (`scRGB`) channels.
+    #[inline]
+    pub const fn from_linear_srgb(r: f32, g: f32, b: f32, a: f32) -> Color {
+        Color {
+            r: canon_channel(r),
+            g: canon_channel(g),
+            b: canon_channel(b),
+            a: canon_alpha(a),
+        }
+    }
+
+    /// Creates a color from gamma-encoded Display P3 channels.
+    #[inline]
+    pub fn from_display_p3(r: f32, g: f32, b: f32, a: f32) -> Color {
+        let (lr, lg, lb) = crate::color::display_p3_to_linear_srgb(
+            canon_channel(r),
+            canon_channel(g),
+            canon_channel(b),
+        );
+        Color::from_linear_srgb(lr, lg, lb, a)
+    }
+
+    /// Creates a color from OKLCH (`l` in `0..=1`, `c >= 0`, `h_deg` in degrees).
+    #[inline]
+    pub fn from_oklch(l: f32, c: f32, h_deg: f32, a: f32) -> Color {
+        let l = canon_channel(l).clamp(0.0, 1.0);
+        let c = canon_channel(c).max(0.0);
+        let rad = (canon_channel(h_deg) as f64).to_radians();
+        let (lr, lg, lb) = crate::color::oklab_to_linear_srgb_f64(
+            l as f64,
+            c as f64 * rad.cos(),
+            c as f64 * rad.sin(),
+        );
+        Color::from_linear_srgb(lr as f32, lg as f32, lb as f32, a)
+    }
+
+    /// Creates a color from OKLab (`l` in `0..=1`, `a`, `b`, `alpha`).
+    #[inline]
+    pub(crate) fn from_oklab(l: f32, a: f32, b: f32, alpha: f32) -> Color {
+        let l = canon_channel(l).clamp(0.0, 1.0);
+        let (lr, lg, lb) = crate::color::oklab_to_linear_srgb_f64(
+            l as f64,
+            canon_channel(a) as f64,
+            canon_channel(b) as f64,
+        );
+        Color::from_linear_srgb(lr as f32, lg as f32, lb as f32, alpha)
+    }
+
+    /// Perceptually gamut-mapped (CSS Color 4 OKLCH chroma reduction) 8-bit
+    /// sRGB packed as `0xRRGGBBAA` for 8-bit/legacy consumers.
+    #[inline]
+    pub fn to_srgb_u32(self) -> u32 {
+        let (r, g, b, a) = self.to_f64();
+        let byte = |v: f64| ((v as f32).clamp(0.0, 1.0) * 255.0_f32).round() as u32;
+        (byte(r) << 24) | (byte(g) << 16) | (byte(b) << 8) | byte(a)
+    }
+
+    /// Returns perceptually gamut-mapped gamma-encoded sRGB `(r, g, b, a)` in
+    /// `0.0..=1.0`.
     #[inline]
     pub fn to_f64(self) -> (f64, f64, f64, f64) {
-        let c = self.0;
+        let (r, g, b) = crate::color::gamut_map_to_srgb_f64(self.r, self.g, self.b);
+        (r, g, b, self.a as f64)
+    }
+
+    /// Returns extended-range gamma-encoded sRGB `(r, g, b, a)` (unclamped
+    /// `r, g, b` for wide-gamut renderers such as Direct2D / Core Graphics).
+    #[inline]
+    pub fn to_extended_srgb_f32(self) -> (f32, f32, f32, f32) {
+        let (r, g, b, a) = self.to_extended_srgb_f64();
+        (r as f32, g as f32, b as f32, a as f32)
+    }
+
+    /// Returns extended-range gamma-encoded sRGB `(r, g, b, a)` in `f64`
+    /// precision (matches Apple `kCGColorSpaceExtendedSRGB`).
+    #[inline]
+    pub fn to_extended_srgb_f64(self) -> (f64, f64, f64, f64) {
+        use crate::color::srgb_encode_extended_f64;
         (
-            (c >> 24) as f64 / 255.0,
-            ((c >> 16) & 0xff) as f64 / 255.0,
-            ((c >> 8) & 0xff) as f64 / 255.0,
-            (c & 0xff) as f64 / 255.0,
+            srgb_encode_extended_f64(self.r as f64),
+            srgb_encode_extended_f64(self.g as f64),
+            srgb_encode_extended_f64(self.b as f64),
+            self.a as f64,
         )
+    }
+
+    /// Returns the stored extended-range linear sRGB (`scRGB`) channels.
+    #[inline]
+    pub const fn to_linear_srgb_f32(self) -> (f32, f32, f32, f32) {
+        (self.r, self.g, self.b, self.a)
+    }
+
+    /// Returns gamma-encoded Display P3 `(r, g, b, a)`.
+    #[inline]
+    pub fn to_display_p3_f32(self) -> (f32, f32, f32, f32) {
+        let (r, g, b) = crate::color::linear_srgb_to_display_p3(self.r, self.g, self.b);
+        (r, g, b, self.a)
+    }
+
+    /// Returns `true` if this color falls outside the standard sRGB gamut
+    /// (allowing `2e-4` linear-light tolerance for rounding).
+    #[inline]
+    pub fn is_wide_gamut(self) -> bool {
+        const EPS: f32 = 2e-4;
+        self.r < -EPS
+            || self.r > 1.0 + EPS
+            || self.g < -EPS
+            || self.g > 1.0 + EPS
+            || self.b < -EPS
+            || self.b > 1.0 + EPS
     }
 
     /// Returns true if the alpha component is zero.
     #[inline]
     pub const fn is_transparent(self) -> bool {
-        self.0 & 0xff == 0
+        self.a <= 0.0
     }
 
-    /// Parses a CSS color: hex, `rgb()` / `rgba()`, `hsl()` / `hsla()`,
-    /// `oklch()`, `oklab()` or a CSS named color.
+    /// The color with its alpha multiplied by `factor` (clamped to `0.0..=1.0`).
+    #[inline]
+    pub fn with_alpha(self, factor: f32) -> Color {
+        Color {
+            a: canon_alpha(self.a * canon_alpha(factor)),
+            ..self
+        }
+    }
+
+    /// The color with its alpha replaced by `alpha` (clamped to `0.0..=1.0`).
+    #[inline]
+    pub const fn with_alpha_value(self, alpha: f32) -> Color {
+        Color {
+            a: canon_alpha(alpha),
+            ..self
+        }
+    }
+
+    /// The same RGB channels with full opacity (`a = 1.0`).
+    #[inline]
+    pub const fn opaque(self) -> Color {
+        Color { a: 1.0, ..self }
+    }
+
+    /// Returns the straight alpha component in `0.0..=1.0`.
+    #[inline]
+    pub const fn alpha(self) -> f32 {
+        self.a
+    }
+
+    /// Parses a CSS Color 4 color: hex, `rgb()` / `rgba()`, `hsl()` / `hsla()`,
+    /// `hwb()`, `lab()`, `lch()`, `oklch()`, `oklab()`, `color(...)`,
+    /// `color-mix()`, or a CSS named color.
     pub fn parse(s: &str) -> Option<Color> {
         crate::css::color(s)
     }
@@ -1253,7 +1496,9 @@ impl TextStyle {
         {
             return None;
         }
-        let color = self.shadow_color.unwrap_or(Color(0x0000_0055));
+        let color = self
+            .shadow_color
+            .unwrap_or(Color::from_srgb_u32(0x0000_0055));
         if color.is_transparent() {
             return None;
         }
@@ -4500,7 +4745,10 @@ mod tests {
         s.set("stroke", StyleValue::Str("currentColor")).unwrap();
         s.set("strokeWidth", StyleValue::Str("2px")).unwrap();
         s.set("strokeDasharray", StyleValue::Str("4, 2 1")).unwrap();
-        assert_eq!(s.paint.fill, Some(SvgPaint::Color(Color(0xff00_00ff))));
+        assert_eq!(
+            s.paint.fill,
+            Some(SvgPaint::Color(Color::from_srgb_u32(0xff00_00ff)))
+        );
         assert_eq!(s.paint.stroke, Some(SvgPaint::CurrentColor));
         assert_eq!(s.paint.stroke_width, Some(px(2.0)));
         assert_eq!(
@@ -4703,13 +4951,34 @@ mod tests {
 
     #[test]
     fn parse_colors() {
-        assert_eq!(Color::parse("#fff"), Some(Color(0xffff_ffff)));
-        assert_eq!(Color::parse("#f008"), Some(Color(0xff00_0088)));
-        assert_eq!(Color::parse("#123456"), Some(Color(0x1234_56ff)));
-        assert_eq!(Color::parse("#12345678"), Some(Color(0x1234_5678)));
-        assert_eq!(Color::parse("rgb(255, 0, 10)"), Some(Color(0xff00_0aff)));
-        assert_eq!(Color::parse("rgba(0,0,0,0.5)"), Some(Color(0x0000_0080)));
-        assert_eq!(Color::parse("white"), Some(Color(0xffff_ffff)));
+        assert_eq!(
+            Color::parse("#fff"),
+            Some(Color::from_srgb_u32(0xffff_ffff))
+        );
+        assert_eq!(
+            Color::parse("#f008"),
+            Some(Color::from_srgb_u32(0xff00_0088))
+        );
+        assert_eq!(
+            Color::parse("#123456"),
+            Some(Color::from_srgb_u32(0x1234_56ff))
+        );
+        assert_eq!(
+            Color::parse("#12345678"),
+            Some(Color::from_srgb_u32(0x1234_5678))
+        );
+        assert_eq!(
+            Color::parse("rgb(255, 0, 10)"),
+            Some(Color::from_srgb_u32(0xff00_0aff))
+        );
+        assert_eq!(
+            Color::parse("rgba(0,0,0,0.5)").map(Color::to_srgb_u32),
+            Some(0x0000_0080)
+        );
+        assert_eq!(
+            Color::parse("white"),
+            Some(Color::from_srgb_u32(0xffff_ffff))
+        );
         assert_eq!(Color::parse("#12"), None);
         assert_eq!(Color::parse("nope"), None);
     }
@@ -4976,7 +5245,10 @@ mod tests {
                 );
                 assert_eq!(s.layout.border.top, LengthPercentage::length(5.0));
                 assert_eq!(s.layout.border.left, LengthPercentage::length(2.0));
-                let (red, blue) = (Color(0xff00_00ff), Color(0x0000_ffff));
+                let (red, blue) = (
+                    Color::from_srgb_u32(0xff00_00ff),
+                    Color::from_srgb_u32(0x0000_ffff),
+                );
                 assert_eq!(s.view.borders.colors, [blue, blue, blue, red]);
             },
         );
@@ -5311,7 +5583,7 @@ mod tests {
 
     #[test]
     fn current_color_written_out_is_the_text_color() {
-        let text = Color(0x1234_56ff);
+        let text = Color::from_srgb_u32(0x1234_56ff);
         let mut s = Style::default();
         let mut patch = StylePatch::default();
         for (key, value) in [
@@ -5331,7 +5603,7 @@ mod tests {
         assert_eq!(s.view.background_color, text);
         assert_eq!(
             s.view.borders.colors,
-            [Color(0xff00_00ff), text, text, text]
+            [Color::from_srgb_u32(0xff00_00ff), text, text, text]
         );
         assert_eq!(s.view.outline.color, text);
         assert_eq!(s.text.decoration_color, Some(text));
@@ -5358,9 +5630,10 @@ mod tests {
 
     #[test]
     fn current_color_inside_values_is_the_text_color() {
-        let text = Color(0x1234_56ff);
+        let text = Color::from_srgb_u32(0x1234_56ff);
         let close = |a: Color, b: u32| {
-            (0..4).all(|i| ((a.0 >> (i * 8)) & 0xff).abs_diff((b >> (i * 8)) & 0xff) <= 1)
+            let a = a.to_srgb_u32();
+            (0..4).all(|i| ((a >> (i * 8)) & 0xff).abs_diff((b >> (i * 8)) & 0xff) <= 1)
         };
         let mut s = Style::default();
         let mut set = |key: &str, value: &str| s.set(key, StyleValue::Str(value));
@@ -5402,12 +5675,15 @@ mod tests {
                 _ => Color::TRANSPARENT,
             })
             .collect();
-        assert_eq!(shadow_colors, [text, text, Color(0xff00_00ff)]);
+        assert_eq!(
+            shadow_colors,
+            [text, text, Color::from_srgb_u32(0xff00_00ff)]
+        );
         assert!(close(effects.box_shadows[0].color, 0x1234_5680));
         assert!(
             close(s.view.background_color, 0x899a_abff),
             "{:x}",
-            s.view.background_color.0
+            s.view.background_color.to_srgb_u32()
         );
         // A style with a `drop-shadow()` that names no color reads it.
         let mut patch = StylePatch::default();
@@ -5445,11 +5721,12 @@ mod tests {
         .unwrap();
         let layer = s.view.effects.as_ref().unwrap().box_shadows[0];
         assert_eq!((layer.offset_y, layer.blur), (px(6.0), px(18.0)));
-        assert_eq!(layer.color.0 >> 8, 0x00ff00);
+        let layer_packed = layer.color.to_srgb_u32();
+        assert_eq!(layer_packed >> 8, 0x00ff00);
         assert!(
-            (0x7e..=0x81).contains(&(layer.color.0 & 0xff)),
+            (0x7e..=0x81).contains(&(layer_packed & 0xff)),
             "{:x}",
-            layer.color.0
+            layer_packed
         );
     }
 
@@ -5467,8 +5744,8 @@ mod tests {
         assert_eq!(s.text.shadow_color, Color::parse("red"));
         // A layer without a color is the text color, filled in once known.
         s.set("textShadow", StyleValue::Str("0 1px 2px")).unwrap();
-        s.apply_current_color(Color(0x1234_56ff));
-        assert_eq!(s.text.shadow_color, Some(Color(0x1234_56ff)));
+        s.apply_current_color(Color::from_srgb_u32(0x1234_56ff));
+        assert_eq!(s.text.shadow_color, Some(Color::from_srgb_u32(0x1234_56ff)));
         assert_eq!(
             s.set("textShadow", StyleValue::Str("inset 0 1px red")),
             Err(StyleError::InvalidValue)
@@ -5652,7 +5929,10 @@ mod tests {
         let mut s = Style::default();
         assert_eq!(s.view.glass_tint_color, None);
         s.set("glassTintColor", StyleValue::Str("#ff0000")).unwrap();
-        assert_eq!(s.view.glass_tint_color, Some(Color(0xff00_00ff)));
+        assert_eq!(
+            s.view.glass_tint_color,
+            Some(Color::from_srgb_u32(0xff00_00ff))
+        );
         s.set(
             "glassTintColor",
             StyleValue::Str("color-mix(in srgb, #00ff00 50%, transparent)"),

@@ -434,7 +434,7 @@ impl<'a> DrawCx<'a> {
         radii: [f32; 4],
         color: Color,
     ) {
-        if color.0 & 0xff == 0 || self.culled() {
+        if color.is_transparent() || self.culled() {
             return;
         }
         if self.axis_aligned() {
@@ -468,7 +468,7 @@ impl<'a> DrawCx<'a> {
     /// Fills the contours (current coordinates) with `color`, even-odd (a
     /// contour inside another cuts a hole), cut to the clip.
     pub(crate) fn fill_contours(&mut self, contours: &[Vec<shape::Pt>], color: Color) {
-        if color.0 & 0xff == 0 || self.culled() {
+        if color.is_transparent() || self.culled() {
             return;
         }
         let c = self.color(color);
@@ -864,7 +864,7 @@ impl Element for SurfaceElement {
             Some(theme) => theme.background.light.into(),
             None => crate::system::window_background(&surface),
         };
-        if background.0 & 0xff != 0 && !surface.transparent.get() {
+        if !background.is_transparent() && !surface.transparent.get() {
             window.paint_quad(gpui::fill(bounds, hsla(background)));
         }
         // Before the tree: painting a native component's element leaves its

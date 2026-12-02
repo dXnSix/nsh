@@ -122,7 +122,7 @@ impl Ground {
     /// The ground inside a view filled with `fill`: the fill when it is
     /// opaque, else this one.
     pub(crate) fn under(self, fill: nsh_core::Color) -> Self {
-        let [red, green, blue, alpha] = fill.0.to_be_bytes();
+        let [red, green, blue, alpha] = fill.to_srgb_u32().to_be_bytes();
         if alpha == 255 {
             Self {
                 rgb: [red, green, blue],
@@ -156,7 +156,7 @@ const FAINT_CONTRAST: f32 = 35.0;
 
 /// How `color` reads on `ground`.
 pub(crate) fn tone(color: nsh_core::Color, ground: Ground) -> Tone {
-    let [red, green, blue, alpha] = color.0.to_be_bytes();
+    let [red, green, blue, alpha] = color.to_srgb_u32().to_be_bytes();
     if alpha == 0 {
         return Tone::Hidden;
     }
@@ -218,7 +218,7 @@ pub(crate) fn ink(color: nsh_core::Color, ground: Ground) -> Style {
         // a hued band (a lime header) a secondary caption reads only at
         // full strength.
         Tone::Muted
-            if hued(nsh_core::Color(u32::from_be_bytes([
+            if hued(nsh_core::Color::from_srgb_u32(u32::from_be_bytes([
                 ground.rgb[0],
                 ground.rgb[1],
                 ground.rgb[2],
@@ -273,7 +273,7 @@ pub(crate) fn ink(color: nsh_core::Color, ground: Ground) -> Style {
 /// chip, a code block's language): the text lies beyond its fill, away
 /// from the page's foreground, so drawn as a fade it would not read.
 pub(crate) fn inverted(color: nsh_core::Color, ground: Ground) -> bool {
-    let [red, green, blue, alpha] = color.0.to_be_bytes();
+    let [red, green, blue, alpha] = color.to_srgb_u32().to_be_bytes();
     if alpha == 0 {
         return false;
     }
@@ -302,7 +302,7 @@ const STANDS_OUT: f32 = 40.0;
 /// accent, else the default foreground; `None` when the fill does not
 /// stand out.
 pub(crate) fn stands_out(fill: nsh_core::Color, ground: Ground) -> Option<Color> {
-    let [red, green, blue, alpha] = fill.0.to_be_bytes();
+    let [red, green, blue, alpha] = fill.to_srgb_u32().to_be_bytes();
     if alpha != 255 {
         return None;
     }
@@ -640,7 +640,7 @@ pub(crate) enum Surface {
 /// [`FILLED_CONTRAST`] (the same rule the terminal layout reserves a
 /// surface's room by).
 pub(crate) fn surface(fill: nsh_core::Color, ground: Ground) -> Surface {
-    let [red, green, blue, alpha] = fill.0.to_be_bytes();
+    let [red, green, blue, alpha] = fill.to_srgb_u32().to_be_bytes();
     if alpha < FILLED_ALPHA {
         return Surface::None;
     }
@@ -705,7 +705,7 @@ pub(crate) fn apart(color: Rgb, base: Rgb, toward: Rgb) -> Rgb {
 /// least [`PALE_CHROMA`] apart) too faint to read as an accent
 /// ([`SATURATED_CHROMA`]), such as Tailwind's `red-100`.
 pub(crate) fn pale_tint(color: nsh_core::Color) -> bool {
-    let [r, g, b, alpha] = color.0.to_be_bytes();
+    let [r, g, b, alpha] = color.to_srgb_u32().to_be_bytes();
     let chroma = f32::from(r.max(g).max(b) - r.min(g).min(b));
     alpha >= FILLED_ALPHA && (PALE_CHROMA..SATURATED_CHROMA).contains(&chroma)
 }
@@ -715,7 +715,7 @@ pub(crate) fn pale_tint(color: nsh_core::Color) -> bool {
 /// a terminal without surfaces draws in reverse video so it does not
 /// vanish with the fills it leaves out; `None` for any other fill.
 pub(crate) fn tone_fill(fill: nsh_core::Color, depth: ColorDepth) -> Option<Color> {
-    let [r, g, b, alpha] = fill.0.to_be_bytes();
+    let [r, g, b, alpha] = fill.to_srgb_u32().to_be_bytes();
     let chroma = f32::from(r.max(g).max(b) - r.min(g).min(b));
     if alpha < TONE_ALPHA || chroma < SATURATED_CHROMA {
         return None;
@@ -761,7 +761,7 @@ pub(crate) fn bandless_swatch(color: nsh_core::Color, ground: Ground) -> Option<
     if color.is_transparent() || ground.depth == ColorDepth::Monochrome {
         return None;
     }
-    let [red, green, blue, alpha] = color.0.to_be_bytes();
+    let [red, green, blue, alpha] = color.to_srgb_u32().to_be_bytes();
     let rgb = over_f32([red, green, blue], alpha, ground.rgb).map(|c| c.round() as u8);
     Some(convert(rgb, ground.depth))
 }
@@ -792,7 +792,7 @@ const TONE_ALPHA: u8 = 153;
 /// Whether `color` is hued (its channels 51 or more apart), the terminal
 /// layout's rule: a hued border keeps its line on a filled view.
 pub(crate) fn hued(color: nsh_core::Color) -> bool {
-    let [r, g, b, _] = color.0.to_be_bytes();
+    let [r, g, b, _] = color.to_srgb_u32().to_be_bytes();
     r.max(g).max(b) - r.min(g).min(b) >= 51
 }
 
@@ -906,7 +906,7 @@ pub(crate) fn paint(color: nsh_core::Color, ground: Ground) -> Style {
     if color.is_transparent() {
         return Style::new().add_modifier(Modifier::HIDDEN);
     }
-    let [red, green, blue, alpha] = color.0.to_be_bytes();
+    let [red, green, blue, alpha] = color.to_srgb_u32().to_be_bytes();
     let rgb = over_f32([red, green, blue], alpha, ground.rgb).map(|c| c.round() as u8);
     Style::new()
         .fg(convert(rgb, ground.depth))
@@ -946,7 +946,7 @@ impl Hues {
         if ground.depth != ColorDepth::Ansi16 || color.is_transparent() {
             return paint(color, ground);
         }
-        let [red, green, blue, alpha] = color.0.to_be_bytes();
+        let [red, green, blue, alpha] = color.to_srgb_u32().to_be_bytes();
         let rgb = over_f32([red, green, blue], alpha, ground.rgb).map(|c| c.round() as u8);
         Style::new()
             .fg(self.entry(rgb, nearest_16(ground.rgb)))
@@ -1027,7 +1027,7 @@ pub(crate) fn swatch(color: nsh_core::Color, ground: Ground) -> Option<(Rgb, Col
     if color.is_transparent() || ground.ramp.is_none() {
         return None;
     }
-    let [red, green, blue, alpha] = color.0.to_be_bytes();
+    let [red, green, blue, alpha] = color.to_srgb_u32().to_be_bytes();
     let rgb = over_f32([red, green, blue], alpha, ground.rgb).map(|c| c.round() as u8);
     Some((rgb, convert(rgb, ground.depth)))
 }

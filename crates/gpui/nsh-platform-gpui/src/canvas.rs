@@ -1294,7 +1294,7 @@ impl<'a> Replay<'a> {
         match paint {
             Paint::Color(c) => Some(*c),
             Paint::Slot(s) => match self.args.get(*s as usize).copied().flatten() {
-                Some(AnimationValue::Color(c)) => Some(Color(c)),
+                Some(AnimationValue::Color(c)) => Some(Color::from_srgb_u32(c)),
                 _ => Some(Color::TRANSPARENT),
             },
             Paint::Gradient(_) => None,
@@ -3374,8 +3374,8 @@ mod tests {
         [c(x), c(y), c(w), c(h)]
     }
 
-    const RED: Color = Color(0xff0000ff);
-    const BLUE: Color = Color(0x0000ffff);
+    const RED: Color = Color::from_srgb_u32(0xff0000ff);
+    const BLUE: Color = Color::from_srgb_u32(0x0000ffff);
 
     /// `ops` rasterized on a `w` × `h` canvas at `scale` device pixels per
     /// point (no text system: text draws no glyphs).
@@ -3428,7 +3428,7 @@ mod tests {
     fn batch_drawing() -> Arc<Drawing> {
         Arc::new(Drawing {
             ops: vec![
-                CanvasOp::FillStyle(Paint::Color(Color(0x3040_50ff))),
+                CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x3040_50ff))),
                 CanvasOp::FillRect(rect(0.0, 0.0, 256.0, 128.0)),
                 CanvasOp::Save,
                 CanvasOp::BeginPath,
@@ -3852,7 +3852,7 @@ mod tests {
         // A card casting a blurred shadow, half inside the area a moving dot
         // damages: its shadow there is blurred from all of the card.
         let ops = vec![
-            CanvasOp::FillStyle(Paint::Color(Color(0xffff_ffff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xffff_ffff))),
             CanvasOp::FillRect(rect(0.0, 0.0, 200.0, 100.0)),
             CanvasOp::Save,
             CanvasOp::ShadowColor(BLUE),
