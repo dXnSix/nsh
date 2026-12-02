@@ -62078,3 +62078,68 @@ fn a_focus_ring_in_a_scroll_view_fits_its_content_not_its_viewport() {
     let style = view_style_of(&c.commit().unwrap(), 4).unwrap();
     assert_eq!(style.outline.offset, px(-2.0));
 }
+
+#[test]
+fn inline_rem_layout_resolves_against_default_and_custom_theme_rem() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+            style_op(
+                2,
+                &[
+                    ("padding", StyleValue::Str("1.5rem")),
+                    ("width", StyleValue::Str("10rem")),
+                    ("gap", StyleValue::Str("0.5rem")),
+                ],
+            ),
+            style_op(3, &[("height", StyleValue::Number(10.0))]),
+            style_op(4, &[("height", StyleValue::Number(10.0))]),
+        ],
+    );
+    let batch = c.commit().expect("default rem layout");
+    let box_frame = frame_of(&batch, 2).expect("box frame");
+    let child1 = frame_of(&batch, 3).expect("child 1 frame");
+    let child2 = frame_of(&batch, 4).expect("child 2 frame");
+    // Default theme.rem = 16pt -> width=160, padding=24, gap=8.
+    assert_eq!(box_frame.size.width, Points(160.0));
+    assert_eq!(child1.origin, point(px(24.0), px(24.0)));
+    assert_eq!(child2.origin, point(px(24.0), px(24.0 + 10.0 + 8.0)));
+
+    // Custom theme.rem = 20pt -> width=200, padding=30, gap=10.
+    c.set_tailwind_theme(r#"{"rem": 20}"#);
+    let batch = c.commit().expect("custom rem layout");
+    let box_frame = frame_of(&batch, 2).expect("box frame custom rem");
+    let child1 = frame_of(&batch, 3).expect("child 1 frame custom rem");
+    let child2 = frame_of(&batch, 4).expect("child 2 frame custom rem");
+    assert_eq!(box_frame.size.width, Points(200.0));
+    assert_eq!(child1.origin, point(px(30.0), px(30.0)));
+    assert_eq!(child2.origin, point(px(30.0), px(30.0 + 10.0 + 10.0)));
+}

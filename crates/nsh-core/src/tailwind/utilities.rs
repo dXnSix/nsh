@@ -1320,6 +1320,7 @@ fn valid(decls: Vec<Decl>) -> Option<Vec<Decl>> {
             p.is_some_and(|p| p.0 < 0.0) || em.is_some_and(|e| e.0 < 0.0)
         }
         PropertyValue::Dimension(d) => d.into_raw().value() < 0.0,
+        PropertyValue::Rem(r) => r.0 < 0.0,
         PropertyValue::Lpa(d) => d.into_raw().value() < 0.0,
         PropertyValue::Lp(d) => d.into_raw().value() < 0.0,
         PropertyValue::OptLp(d) => d.is_some_and(|d| d.into_raw().value() < 0.0),

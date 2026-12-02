@@ -1142,9 +1142,10 @@ impl<M: TextEngine> Core<M> {
         if let Some(i) = inline {
             i.apply_defaults(&mut style, current);
         }
+        let rem = crate::geometry::px(self.tailwind.theme().rem);
         let apply = |s: &mut Style| {
             if let Some(i) = inline {
-                i.apply(s);
+                i.apply_with_rem(s, rem);
                 s.apply_current_color(current);
             }
         };
@@ -1310,14 +1311,18 @@ impl<M: TextEngine> Core<M> {
         self.tailwind.set_theme(theme);
         self.resolved_styles.clear();
         self.components.merges.clear();
-        let keys: Vec<Key> = self
+        let keys: Vec<(Key, bool)> = self
             .nodes
             .iter()
-            .filter(|(_, n)| n.class_names.is_some())
-            .map(|(k, _)| k as Key)
+            .filter(|(_, n)| n.class_names.is_some() || n.inline_style.reads_rem())
+            .map(|(k, n)| (k as Key, n.class_names.is_some()))
             .collect();
-        for key in keys {
-            self.set_classes(key, None, None);
+        for (key, has_classes) in keys {
+            if has_classes {
+                self.set_classes(key, None, None);
+            } else {
+                self.restyle(key);
+            }
         }
         self.part_classes_again(|_| true);
     }
@@ -2247,6 +2252,7 @@ impl<M: TextEngine> Core<M> {
                 },
             };
             let rtl = cx.rtl;
+            let rem = crate::geometry::px(self.tailwind.theme().rem);
             if has_inline {
                 let text_color = classes.current_color(&cx, &data, current);
                 inline.apply_defaults(style, text_color);
@@ -2260,7 +2266,7 @@ impl<M: TextEngine> Core<M> {
                     style,
                     props,
                     |s| {
-                        inline.apply(s);
+                        inline.apply_with_rem(s, rem);
                         s.apply_current_color(text_color);
                         if let Some(space) = self.space_of(key) {
                             space.apply(s, true, rtl);
@@ -2292,12 +2298,13 @@ impl<M: TextEngine> Core<M> {
             // Without classes it reads no position: the bits it was styled
             // at before are no longer kept up to date (`known_position`).
             self.nodes[key as usize].position_used = 0;
+            let rem = crate::geometry::px(self.tailwind.theme().rem);
             let node = &self.nodes[key as usize];
             let current = inline_color(&node.inline_style)
                 .or(node.inherited_color)
                 .unwrap_or(Color::BLACK);
             node.inline_style.apply_defaults(style, current);
-            node.inline_style.apply(style);
+            node.inline_style.apply_with_rem(style, rem);
             style.apply_current_color(current);
             if let Some(space) = self.space_of(key) {
                 space.apply(style, true, self.resolved_rtl(key));

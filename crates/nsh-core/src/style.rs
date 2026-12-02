@@ -15,8 +15,8 @@ use crate::{
     },
     element::PropEnum,
     geometry::{
-        AbsoluteLength, Corners, DefiniteLength, Edges, Percentage, Point, Points, REM_SIZE, Size,
-        percentage, point, px,
+        AbsoluteLength, Corners, DefiniteLength, Edges, Percentage, Point, Points, REM_SIZE, Rems,
+        Size, percentage, point, px,
     },
     grid,
     transform::{Transform, TransformKind},
@@ -1593,8 +1593,8 @@ fn env_points(v: StyleValue<'_>) -> Points {
     }
 }
 
-/// A padding edge: its length and its `env()` term.
-fn padding_edge(v: StyleValue<'_>) -> Result<(LengthPercentage, Option<EnvVar>), StyleError> {
+/// A padding edge: its length (points, percentage, or `rem`) and its `env()` term.
+fn padding_edge_value(v: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
     if let StyleValue::Str(s) = v
         && let Some(env) = env_length(s)
     {
@@ -1603,20 +1603,26 @@ fn padding_edge(v: StyleValue<'_>) -> Result<(LengthPercentage, Option<EnvVar>),
         if length < 0.0 {
             return Err(StyleError::InvalidValue);
         }
-        return Ok((LengthPercentage::length(length), var));
+        return Ok(match var {
+            Some(var) => PropertyValue::EnvLength(env_points(v), var),
+            None => PropertyValue::Lp(LengthPercentage::length(length)),
+        });
     }
-    Ok((lp_or_zero(v)?, None))
+    lp_or_zero_value(v)
 }
 
-/// A margin edge: its length and its `env()` term.
-fn margin_edge(v: StyleValue<'_>) -> Result<(LengthPercentageAuto, Option<EnvVar>), StyleError> {
+/// A margin edge: its length (points, percentage, `rem`, or `auto`) and its `env()` term.
+fn margin_edge_value(v: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
     if let StyleValue::Str(s) = v
         && let Some(env) = env_length(s)
     {
         let (length, var) = env?;
-        return Ok((LengthPercentageAuto::length(length), var));
+        return Ok(match var {
+            Some(var) => PropertyValue::EnvLength(env_points(v), var),
+            None => PropertyValue::Lpa(LengthPercentageAuto::length(length)),
+        });
     }
-    Ok((lpa_or_zero(v)?, None))
+    lpa_or_zero_value(v)
 }
 
 /// Properties named by start and end (`marginStart`, `borderTopEndRadius`
@@ -2070,6 +2076,9 @@ pub enum PropertyValue {
     OptLpa(Option<LengthPercentageAuto>),
     /// [`PropertyValue::Lp`] or unset (`paddingStart`).
     OptLp(Option<LengthPercentage>),
+    /// A length in `rem` units, resolved against the active theme's `rem`
+    /// (default `16` points) when the style applies.
+    Rem(Rems),
     /// Points (`borderWidth`, `borderRadius`, `outlineWidth`).
     Points(Points),
     /// Points or unset (`fontSize`, a corner's radius).
@@ -2226,6 +2235,7 @@ impl std::hash::Hash for PropertyValue {
             V::OptLp(l) => l.map(|l| raw(l.into_raw())).hash(state),
             V::Points(p) => p.hash(state),
             V::OptPoints(p) => p.hash(state),
+            V::Rem(r) => OrderedFloat(r.0).hash(state),
             V::AlignContent(a) => (discriminant(&a.keyword), discriminant(&a.safety)).hash(state),
             V::AlignItems(a) => a
                 .map(|a| (discriminant(&a.keyword), discriminant(&a.safety)))
@@ -2324,10 +2334,16 @@ pub enum StyleDecl {
 }
 
 impl StyleDecl {
-    /// Applies the declaration to `style`.
+    /// Applies the declaration to `style`, resolving `rem` lengths against the
+    /// default [`REM_SIZE`] (`16` points).
     pub fn apply(&self, style: &mut Style) -> Result<(), StyleError> {
+        self.apply_with_rem(style, REM_SIZE)
+    }
+
+    /// Applies the declaration to `style`, resolving `rem` lengths against `rem`.
+    pub fn apply_with_rem(&self, style: &mut Style, rem: Points) -> Result<(), StyleError> {
         match self {
-            StyleDecl::Set(key, value) => style.apply_value(*key, value),
+            StyleDecl::Set(key, value) => style.apply_value_with_rem(*key, value, rem),
             StyleDecl::SetTransform(property, steps) => style.set_transform(*property, steps),
             StyleDecl::Transform(kind, amount, node) => {
                 // The bound steps are the list's last part: they go at its end.
@@ -2486,12 +2502,31 @@ impl StylePatch {
             .any(|d| matches!(d, StyleDecl::Set(k, _) if *k == key))
     }
 
-    /// Applies every declaration to `style`, in order.
+    /// Applies every declaration to `style`, in order, resolving `rem`
+    /// lengths against [`REM_SIZE`].
     pub fn apply(&self, style: &mut Style) {
+        self.apply_with_rem(style, REM_SIZE);
+    }
+
+    /// Applies every declaration to `style`, in order, resolving `rem`
+    /// lengths against `rem`.
+    pub fn apply_with_rem(&self, style: &mut Style, rem: Points) {
         for decl in &self.decls {
             // Declarations were checked when they were recorded.
-            let _ = decl.apply(style);
+            let _ = decl.apply_with_rem(style, rem);
         }
+    }
+
+    /// Whether any declaration in this patch uses a `rem` length (so the node
+    /// must restyle if the theme's root `rem` changes).
+    pub fn reads_rem(&self) -> bool {
+        self.decls.iter().any(|d| {
+            matches!(
+                d,
+                StyleDecl::Set(_, PropertyValue::Rem(_))
+                    | StyleDecl::Default(_, PropertyValue::Rem(_))
+            )
+        })
     }
 
     /// Applies the values the style gives properties that nothing sets
@@ -2622,6 +2657,7 @@ pub enum StyleError {
 enum Len {
     Px(f32),
     Pct(f32),
+    Rem(f32),
     Auto,
 }
 
@@ -2630,11 +2666,28 @@ impl Len {
         match v {
             StyleValue::Number(n) => Ok(Len::Px(n)),
             StyleValue::Str("auto") => Ok(Len::Auto),
-            StyleValue::Str(s) => s
-                .strip_suffix('%')
-                .and_then(|p| p.trim().parse::<f32>().ok())
-                .map(|p| Len::Pct(p / 100.0))
-                .ok_or(StyleError::InvalidValue),
+            StyleValue::Str(s) => {
+                let s = s.trim();
+                if let Some(p) = s.strip_suffix('%') {
+                    return p
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|n| n.is_finite())
+                        .map(|p| Len::Pct(p / 100.0))
+                        .ok_or(StyleError::InvalidValue);
+                }
+                if let Some(r) = s.strip_suffix("rem") {
+                    return r
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|n| n.is_finite())
+                        .map(Len::Rem)
+                        .ok_or(StyleError::InvalidValue);
+                }
+                Err(StyleError::InvalidValue)
+            }
             StyleValue::Null => Ok(Len::Auto),
         }
     }
@@ -2643,6 +2696,7 @@ impl Len {
         match self {
             Len::Px(v) => Dimension::length(v),
             Len::Pct(v) => Dimension::percent(v),
+            Len::Rem(r) => Dimension::length(r * REM_SIZE.0),
             Len::Auto => Dimension::auto(),
         }
     }
@@ -2651,6 +2705,7 @@ impl Len {
         match self {
             Len::Px(v) => LengthPercentageAuto::length(v),
             Len::Pct(v) => LengthPercentageAuto::percent(v),
+            Len::Rem(r) => LengthPercentageAuto::length(r * REM_SIZE.0),
             Len::Auto => LengthPercentageAuto::auto(),
         }
     }
@@ -2659,6 +2714,7 @@ impl Len {
         match self {
             Len::Px(v) => Ok(LengthPercentage::length(v)),
             Len::Pct(v) => Ok(LengthPercentage::percent(v)),
+            Len::Rem(r) => Ok(LengthPercentage::length(r * REM_SIZE.0)),
             Len::Auto => Err(StyleError::InvalidValue),
         }
     }
@@ -2674,25 +2730,71 @@ fn dimension(value: StyleValue<'_>) -> Result<Dimension, StyleError> {
     })
 }
 
+fn dimension_value(value: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
+    match value {
+        StyleValue::Str("min-content") => Ok(PropertyValue::Dimension(Dimension::min_content())),
+        StyleValue::Str("max-content") => Ok(PropertyValue::Dimension(Dimension::max_content())),
+        StyleValue::Str("fit-content") => Ok(PropertyValue::Dimension(Dimension::fit_content())),
+        value => match Len::parse(value)? {
+            Len::Rem(r) => Ok(PropertyValue::Rem(Rems(r))),
+            len => Ok(PropertyValue::Dimension(len.dim())),
+        },
+    }
+}
+
+fn lpa_value(v: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
+    match Len::parse(v)? {
+        Len::Rem(r) => Ok(PropertyValue::Rem(Rems(r))),
+        len => Ok(PropertyValue::Lpa(len.lpa())),
+    }
+}
+
+/// A minimum size: unset is 0, as in Yoga, so that flex items shrink
+/// without measuring their content (React Native's layout, NSH's
+/// default); `auto` is CSS's automatic minimum, which keeps a flex item
+/// from shrinking below its content's min-content size.
+fn min_len_value(v: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
+    match v {
+        StyleValue::Null => Ok(PropertyValue::Lpa(LengthPercentageAuto::length(0.0))),
+        v => lpa_value(v),
+    }
+}
+
 /// A zero-default length: `null` resets to 0 rather than `auto`.
-fn lp_or_zero(v: StyleValue<'_>) -> Result<LengthPercentage, StyleError> {
+fn lp_or_zero_value(v: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
     match v {
-        StyleValue::Null => Ok(LengthPercentage::length(0.0)),
-        v => Len::parse(v)?.lp(),
+        StyleValue::Null => Ok(PropertyValue::Lp(LengthPercentage::length(0.0))),
+        v => match Len::parse(v)? {
+            Len::Rem(r) => Ok(PropertyValue::Rem(Rems(r))),
+            len => Ok(PropertyValue::Lp(len.lp()?)),
+        },
     }
 }
 
-fn opt_lpa(v: StyleValue<'_>) -> Result<Option<LengthPercentageAuto>, StyleError> {
+fn lpa_or_zero_value(v: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
     match v {
-        StyleValue::Null => Ok(None),
-        v => Ok(Some(Len::parse(v)?.lpa())),
+        StyleValue::Null => Ok(PropertyValue::Lpa(LengthPercentageAuto::length(0.0))),
+        v => lpa_value(v),
     }
 }
 
-fn opt_lp(v: StyleValue<'_>) -> Result<Option<LengthPercentage>, StyleError> {
+fn opt_lpa_value(v: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
     match v {
-        StyleValue::Null => Ok(None),
-        v => Ok(Some(Len::parse(v)?.lp()?)),
+        StyleValue::Null => Ok(PropertyValue::OptLpa(None)),
+        v => match Len::parse(v)? {
+            Len::Rem(r) => Ok(PropertyValue::Rem(Rems(r))),
+            len => Ok(PropertyValue::OptLpa(Some(len.lpa()))),
+        },
+    }
+}
+
+fn opt_lp_value(v: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
+    match v {
+        StyleValue::Null => Ok(PropertyValue::OptLp(None)),
+        v => match Len::parse(v)? {
+            Len::Rem(r) => Ok(PropertyValue::Rem(Rems(r))),
+            len => Ok(PropertyValue::OptLp(Some(len.lp()?))),
+        },
     }
 }
 
@@ -2734,24 +2836,6 @@ fn current_bits(key: StyleKey) -> Option<u16> {
     }
     let bit = CURRENT_KEYS.iter().position(|k| *k == key)?;
     Some(1 << bit)
-}
-
-/// A minimum size: unset is 0, as in Yoga, so that flex items shrink
-/// without measuring their content (React Native's layout, NSH's
-/// default); `auto` is CSS's automatic minimum, which keeps a flex item
-/// from shrinking below its content's min-content size.
-fn min_len(v: StyleValue<'_>) -> Result<LengthPercentageAuto, StyleError> {
-    match v {
-        StyleValue::Null => Ok(LengthPercentageAuto::length(0.0)),
-        v => Ok(Len::parse(v)?.lpa()),
-    }
-}
-
-fn lpa_or_zero(v: StyleValue<'_>) -> Result<LengthPercentageAuto, StyleError> {
-    match v {
-        StyleValue::Null => Ok(LengthPercentageAuto::length(0.0)),
-        v => Ok(Len::parse(v)?.lpa()),
-    }
 }
 
 fn number(v: StyleValue<'_>, default: f32) -> Result<f32, StyleError> {
@@ -3246,7 +3330,7 @@ impl StyleKey {
                 PropertyValue::Number(of(number(value, 0.0)?))
             }
             K::Opacity => PropertyValue::Number(of(number(value, 1.0)?.clamp(0.0, 1.0))),
-            K::FlexBasis | K::Width | K::Height => PropertyValue::Dimension(dimension(value)?),
+            K::FlexBasis | K::Width | K::Height => dimension_value(value)?,
             K::JustifyContent | K::AlignContent => {
                 PropertyValue::AlignContent(align_content(value)?)
             }
@@ -3255,9 +3339,9 @@ impl StyleKey {
                 StyleValue::Str("auto") => None,
                 v => align_items(v)?,
             }),
-            K::MinWidth | K::MinHeight => PropertyValue::Lpa(min_len(value)?),
+            K::MinWidth | K::MinHeight => min_len_value(value)?,
             K::MaxWidth | K::MaxHeight | K::Top | K::Right | K::Bottom | K::Left => {
-                PropertyValue::Lpa(Len::parse(value)?.lpa())
+                lpa_value(value)?
             }
             K::AspectRatio => PropertyValue::OptNumber(match value {
                 StyleValue::Str(s) => aspect_ratio(s)?.map(of),
@@ -3269,21 +3353,15 @@ impl StyleKey {
             | K::MarginTop
             | K::MarginRight
             | K::MarginBottom
-            | K::MarginLeft => match margin_edge(value)? {
-                (_, Some(var)) => PropertyValue::EnvLength(env_points(value), var),
-                (v, None) => PropertyValue::Lpa(v),
-            },
+            | K::MarginLeft => margin_edge_value(value)?,
             K::Padding
             | K::PaddingHorizontal
             | K::PaddingVertical
             | K::PaddingTop
             | K::PaddingRight
             | K::PaddingBottom
-            | K::PaddingLeft => match padding_edge(value)? {
-                (_, Some(var)) => PropertyValue::EnvLength(env_points(value), var),
-                (v, None) => PropertyValue::Lp(v),
-            },
-            K::Gap | K::RowGap | K::ColumnGap => PropertyValue::Lp(lp_or_zero(value)?),
+            | K::PaddingLeft => padding_edge_value(value)?,
+            K::Gap | K::RowGap | K::ColumnGap => lp_or_zero_value(value)?,
             K::BorderWidth
             | K::BorderTopWidth
             | K::BorderRightWidth
@@ -3299,10 +3377,8 @@ impl StyleKey {
                 Some("rtl") => Some(true),
                 Some(_) => return Err(StyleError::InvalidValue),
             }),
-            K::MarginStart | K::MarginEnd | K::Start | K::End => {
-                PropertyValue::OptLpa(opt_lpa(value)?)
-            }
-            K::PaddingStart | K::PaddingEnd => PropertyValue::OptLp(opt_lp(value)?),
+            K::MarginStart | K::MarginEnd | K::Start | K::End => opt_lpa_value(value)?,
+            K::PaddingStart | K::PaddingEnd => opt_lp_value(value)?,
             K::BorderStartWidth | K::BorderEndWidth => {
                 PropertyValue::OptPoints(opt_points(value)?.map(|w| w.max(Points::ZERO)))
             }
@@ -3960,19 +4036,68 @@ impl Style {
 
     /// Sets property `key` to `value`, parsed before ([`StyleKey::parse_value`])
     /// or made typed (classes, Rust's styles). A value of another property's
-    /// kind is rejected.
+    /// kind is rejected. `rem` lengths resolve against [`REM_SIZE`].
     pub fn apply_value(&mut self, key: StyleKey, value: &PropertyValue) -> Result<(), StyleError> {
+        self.apply_value_with_rem(key, value, REM_SIZE)
+    }
+
+    /// Sets property `key` to `value`, resolving `rem` lengths against `rem`.
+    pub fn apply_value_with_rem(
+        &mut self,
+        key: StyleKey,
+        value: &PropertyValue,
+        rem: Points,
+    ) -> Result<(), StyleError> {
         use PropertyValue as V;
         use StyleKey as K;
         if !self.pending.current_values.is_empty() {
             self.pending.current_values.retain(|(k, _)| *k != key);
         }
         match value {
-            V::Default => return self.apply_value(key, &key.default_value()),
+            V::Default => return self.apply_value_with_rem(key, &key.default_value(), rem),
             V::Deferred(text, probe) => {
-                self.apply_value(key, probe)?;
+                self.apply_value_with_rem(key, probe, rem)?;
                 self.pending.current_values.push((key, text.clone()));
                 return Ok(());
+            }
+            V::Rem(r) => {
+                let pts = r.to_points(rem).0;
+                let resolved = match key {
+                    K::FlexBasis | K::Width | K::Height => V::Dimension(Dimension::length(pts)),
+                    K::MinWidth
+                    | K::MinHeight
+                    | K::MaxWidth
+                    | K::MaxHeight
+                    | K::Top
+                    | K::Right
+                    | K::Bottom
+                    | K::Left
+                    | K::Margin
+                    | K::MarginHorizontal
+                    | K::MarginVertical
+                    | K::MarginTop
+                    | K::MarginRight
+                    | K::MarginBottom
+                    | K::MarginLeft => V::Lpa(LengthPercentageAuto::length(pts)),
+                    K::Padding
+                    | K::PaddingHorizontal
+                    | K::PaddingVertical
+                    | K::PaddingTop
+                    | K::PaddingRight
+                    | K::PaddingBottom
+                    | K::PaddingLeft
+                    | K::Gap
+                    | K::RowGap
+                    | K::ColumnGap => V::Lp(LengthPercentage::length(pts)),
+                    K::MarginStart | K::MarginEnd | K::Start | K::End => {
+                        V::OptLpa(Some(LengthPercentageAuto::length(pts)))
+                    }
+                    K::PaddingStart | K::PaddingEnd => {
+                        V::OptLp(Some(LengthPercentage::length(pts)))
+                    }
+                    _ => return Err(StyleError::InvalidValue),
+                };
+                return self.apply_value_with_rem(key, &resolved, rem);
             }
             _ => {}
         }
@@ -5704,5 +5829,103 @@ mod tests {
         );
         s.set("width", StyleValue::Str("50%")).unwrap();
         assert_eq!(s.layout.size.width, Dimension::percent(0.5));
+    }
+
+    #[test]
+    fn inline_rem_parses_and_resolves() {
+        let mut s = Style::default();
+        let mut patch = StylePatch::default();
+        patch
+            .set(&mut s, "padding", StyleValue::Str("1.5rem"))
+            .unwrap();
+        patch
+            .set(&mut s, "width", StyleValue::Str("10rem"))
+            .unwrap();
+        patch
+            .set(&mut s, "height", StyleValue::Str("4rem"))
+            .unwrap();
+        patch.set(&mut s, "gap", StyleValue::Str("0.5rem")).unwrap();
+        patch
+            .set(&mut s, "marginTop", StyleValue::Str("2rem"))
+            .unwrap();
+        patch
+            .set(&mut s, "minWidth", StyleValue::Str("3rem"))
+            .unwrap();
+        patch
+            .set(&mut s, "maxHeight", StyleValue::Str("20rem"))
+            .unwrap();
+        patch
+            .set(&mut s, "top", StyleValue::Str("0.25rem"))
+            .unwrap();
+        patch
+            .set(&mut s, "marginStart", StyleValue::Str("1rem"))
+            .unwrap();
+        patch
+            .set(&mut s, "paddingEnd", StyleValue::Str("0.75rem"))
+            .unwrap();
+        assert!(patch.reads_rem());
+
+        // Default REM_SIZE = 16pt.
+        assert_eq!(s.layout.padding.top, LengthPercentage::length(24.0));
+        assert_eq!(s.layout.size.width, Dimension::length(160.0));
+        assert_eq!(s.layout.size.height, Dimension::length(64.0));
+        assert_eq!(s.layout.gap.width, LengthPercentage::length(8.0));
+        assert_eq!(s.layout.margin.top, LengthPercentageAuto::length(32.0));
+        assert_eq!(s.layout.min_size.width, LengthPercentageAuto::length(48.0));
+        assert_eq!(
+            s.layout.max_size.height,
+            LengthPercentageAuto::length(320.0)
+        );
+        assert_eq!(s.layout.inset.top, LengthPercentageAuto::length(4.0));
+        assert_eq!(
+            s.logical.margin[0],
+            Some(LengthPercentageAuto::length(16.0))
+        );
+        assert_eq!(s.logical.padding[1], Some(LengthPercentage::length(12.0)));
+
+        // Custom theme rem = 20pt.
+        let mut custom = Style::default();
+        patch.apply_with_rem(&mut custom, px(20.0));
+        assert_eq!(custom.layout.padding.top, LengthPercentage::length(30.0));
+        assert_eq!(custom.layout.size.width, Dimension::length(200.0));
+        assert_eq!(custom.layout.size.height, Dimension::length(80.0));
+        assert_eq!(custom.layout.gap.width, LengthPercentage::length(10.0));
+        assert_eq!(custom.layout.margin.top, LengthPercentageAuto::length(40.0));
+        assert_eq!(
+            custom.layout.min_size.width,
+            LengthPercentageAuto::length(60.0)
+        );
+        assert_eq!(
+            custom.layout.max_size.height,
+            LengthPercentageAuto::length(400.0)
+        );
+        assert_eq!(custom.layout.inset.top, LengthPercentageAuto::length(5.0));
+        assert_eq!(
+            custom.logical.margin[0],
+            Some(LengthPercentageAuto::length(20.0))
+        );
+        assert_eq!(
+            custom.logical.padding[1],
+            Some(LengthPercentage::length(15.0))
+        );
+
+        // Invalid rem values are rejected.
+        assert_eq!(
+            s.set("padding", StyleValue::Str("abcrem")),
+            Err(StyleError::InvalidValue)
+        );
+        assert_eq!(
+            s.set("width", StyleValue::Str("NaNrem")),
+            Err(StyleError::InvalidValue)
+        );
+
+        // Generated TypeScript declarations expose `${number}rem`.
+        let dts = crate::js::style::declarations();
+        assert!(dts.contains(
+            r#"export type DimensionValue = number | `${number}%` | `${number}rem` | "auto";"#
+        ));
+        assert!(
+            dts.contains(r#"export type LengthValue = number | `${number}%` | `${number}rem`;"#)
+        );
     }
 }

@@ -4987,7 +4987,12 @@ impl<M: TextEngine> Core<M> {
         let key = self.key(id)?;
         let node = &mut self.nodes[key as usize];
         node.inline_style = patch;
-        if node.classes.is_some() || node.spaced || node.inline_style.reads_current_color() {
+        if node.classes.is_some()
+            || node.spaced
+            || node.inline_style.reads_current_color()
+            || (node.inline_style.reads_rem()
+                && self.tailwind.theme().rem != crate::geometry::REM_SIZE.0)
+        {
             self.restyle(key);
             return Ok(());
         }
