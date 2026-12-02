@@ -226,7 +226,7 @@ pub(crate) extern "C" fn nsh_browser_test_environment() -> u32 {
 
 thread_local! {
     /// The core [`nsh_browser_test_turn`] applies the page's theme writes
-    /// in, with `nsh/base`'s sets (their roles), as the engine's.
+    /// in, with `nsh/base`'s sets, as the engine's.
     static THEME_CORE: RefCell<Option<nsh_core::Core<nsh_core::ApproxTextEngine>>> =
         const { RefCell::new(None) };
 }

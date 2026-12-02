@@ -441,7 +441,7 @@ pub(crate) fn theme_types() -> String {
         "/** A token's value type: the `kind` a theme document declares it with. */\nexport type TokenKind = {kinds};\n"
     );
     out.push_str(
-        "/**\n * What a token of each value type holds, as `token()`, `role()` and\n * `tokens.get` give it: its value in the theme format's canonical form,\n * references resolved (a color as `#rrggbb`, or `#rrggbbaa` below full\n * opacity; a duration as `<n>ms`; an easing as it was read, a keyword or\n * its four control points; a compound as an object of its members, those\n * at their default left out).\n */\nexport interface TokenKindValues {\n",
+        "/**\n * What a token of each value type holds, as `token()` and\n * `tokens.get` give it: its value in the theme format's canonical form,\n * references resolved (a color as `#rrggbb`, or `#rrggbbaa` below full\n * opacity; a duration as `<n>ms`; an easing as it was read, a keyword or\n * its four control points; a compound as an object of its members, those\n * at their default left out).\n */\nexport interface TokenKindValues {\n",
     );
     for value_type in nsh_theme::ValueType::ALL {
         let _ = writeln!(

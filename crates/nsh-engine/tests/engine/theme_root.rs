@@ -91,7 +91,7 @@ fn a_rust_apps_theme_file_is_in_the_first_frame() {
     assert_eq!(backgrounds(&first), vec![Color::from_srgb_u32(0x0000ffff)]);
 }
 
-/// A square of the role `card`.
+/// A square of the theme's card color.
 #[component]
 fn Card() -> impl IntoElement {
     view().size_10().bg(move || theme().card)
@@ -100,8 +100,8 @@ fn Card() -> impl IntoElement {
 /// The root's overrides are a patch over its document: they win for the
 /// tokens it declares (`primary`), and are left out for the ones it lacks
 /// (`card`, which `nsh-base`'s fallback document has, but the app's
-/// document replaces it). Without a document of the app's they are over
-/// the UI set's.
+/// document replaces it: the theme gives the default look's). Without a
+/// document of the app's they are over the UI set's.
 #[test]
 fn the_roots_overrides_are_a_patch_over_its_document() {
     let tokens = Patch::new()
@@ -121,7 +121,7 @@ fn the_roots_overrides_are_a_patch_over_its_document() {
             .theme(BLUE),
     );
     let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(backgrounds(&first), Vec::<Color>::new());
+    assert_eq!(backgrounds(&first), vec![Color::from_srgb_u32(0xffffffff)]);
     let (_engine, rx) = start(Root::new::<Card>(|| ()).theme_overrides(tokens));
     let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(backgrounds(&first), vec![Color::from_srgb_u32(0xff00ffff)]);
