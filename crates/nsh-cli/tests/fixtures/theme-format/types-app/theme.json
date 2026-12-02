@@ -8,6 +8,5 @@
   "modifiers": {
     "colorMode": { "default": "light", "contexts": { "light": {}, "dark": { "brand": "#abcdef" } } }
   },
-  "resolutionOrder": ["colorMode"],
-  "roles": { "primary": "brand" }
+  "resolutionOrder": ["colorMode"]
 }

@@ -195,9 +195,6 @@ fn check_prints_each_diagnostic_and_exits_1_on_an_error() {
     for prefix in [
         "error bad-value /tokens/corner: ",
         "error reference-missing /tokens/link: ",
-        // The role checks, against `nsh/base`'s roles: `radius` reads a
-        // number.
-        "error role-type /roles/radius: ",
     ] {
         assert!(has(&lines, prefix), "{prefix}\n{text}");
     }
@@ -263,7 +260,6 @@ fn check_patch_checks_it_against_the_apps_active_document() {
         // A patch never adds a token.
         "error undeclared-token /values/nope: ",
         "error bad-value /values/corner: ",
-        "error role-type /roles/radius: ",
     ] {
         assert!(has(&lines, prefix), "{prefix}\n{text}");
     }
@@ -294,44 +290,16 @@ fn check_patch_checks_it_against_the_apps_active_document() {
 }
 
 #[test]
-fn check_with_app_checks_the_roles_its_sets_register() {
-    // The app's crate registers the required role `banner`; its describe
-    // program is built into a target directory of these tests' own.
-    let target = Path::new(env!("CARGO_BIN_EXE_nsh"))
-        .parent()
-        .and_then(Path::parent)
-        .unwrap()
-        .join("nsh-cli-theme-format");
-    let app = fixture("role-app");
-    let check = |document: &str| {
-        theme(&[&"check", &fixture(document), &"--app", &app])
-            .env("CARGO_TARGET_DIR", &target)
-            .output()
-            .unwrap()
-    };
-    let unmapped = check("role-unmapped.json");
-    assert_eq!(unmapped.status.code(), Some(1), "{}", stderr(&unmapped));
-    let text = stdout(&unmapped);
+fn check_warns_unknown_member_on_legacy_roles_section() {
+    let output = run(&[&"check", &fixture("role-mapped.json")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
     let lines = diagnostics(&text);
     assert_eq!(lines.len(), 1, "{text}");
     assert!(
-        lines[0].starts_with("warning role-unmapped /roles/banner: "),
+        lines[0].starts_with("warning unknown-member /roles: "),
         "{text}"
     );
-
-    let mapped = check("role-mapped.json");
-    assert!(
-        mapped.status.success(),
-        "{}{}",
-        stdout(&mapped),
-        stderr(&mapped)
-    );
-    assert_eq!(stdout(&mapped), "");
-
-    // Without the app, the command's own sets require no role.
-    let own = run(&[&"check", &fixture("role-unmapped.json")]);
-    assert!(own.status.success(), "{}", stdout(&own));
-    assert_eq!(stdout(&own), "");
 }
 
 #[test]
