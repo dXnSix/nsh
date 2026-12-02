@@ -118,7 +118,6 @@ pub(crate) struct NativeModule {
 /// `nsh`: the API apps write against.
 const NSH: &[Item] = &[
     crate::env::TOKEN_EXPORT,
-    crate::env::ROLE_EXPORT,
     crate::env::SET_THEME_EXPORT,
     crate::env::UPDATE_THEME_EXPORT,
     crate::env::RESET_THEME_EXPORT,
@@ -374,13 +373,6 @@ export type Component<P = {}> = (props: P) => JSX.Element;
 export interface Tokens {}
 
 /**
- * The theme roles the app's UI sets draw with by name, and what `role()`
- * gives for each. nsh declares them (`.nsh/types/nsh/roles.d.ts`, from the
- * sets' lists).
- */
-export interface Roles {}
-
-/**
  * The contexts of each modifier of the app's active theme document, by its
  * name (`{ colorMode: "light" | "dark" }`): nsh writes them per app into
  * `.nsh/types/nsh/modifiers.d.ts`.
@@ -493,9 +485,9 @@ export interface ThemeModifierDeclaration {
 
 /**
  * A theme document: tokens with their value
- * types and values, modifiers whose contexts change token values, the order
- * they apply in, and roles mapped onto its tokens by name. Documents are
- * never merged: the active one replaces the others.
+ * types and values, modifiers whose contexts change token values, and the
+ * order they apply in. Documents are never merged: the active one replaces
+ * the others.
  */
 export interface Theme {
   $schema?: string;
@@ -503,18 +495,16 @@ export interface Theme {
   tokens?: Record<string, TokenDeclaration>;
   modifiers?: Record<string, ThemeModifierDeclaration>;
   resolutionOrder?: string[];
-  roles?: Record<string, string>;
 }
 
 /**
  * A theme patch (`updateTheme`, a `ThemeScope`'s `theme`): token values by
- * name, each of the token's value type or a reference, and role mappings
- * onto tokens by name, over the active document. A patch never adds a
- * token: a value for a name the document doesn't declare is left out.
+ * name, each of the token's value type or a reference, over the active
+ * document. A patch never adds a token: a value for a name the document
+ * doesn't declare is left out.
  */
 export interface ThemePatch {
   values?: { [N in keyof Tokens]?: Tokens[N] | TokenReference } & Record<string, unknown>;
-  roles?: Record<string, string>;
 }
 
 /**

@@ -1,29 +1,38 @@
-//! Describe in the theme format (TOOL-TYPES): `FORMAT` 7 on (8 now, with
-//! served sets) carries each set's theme documents with the fallback marked
-//! and its role declarations with value type, doc and `required`; the
-//! toolchain takes the active document as the core does; a `FORMAT` 6
+//! Describe in the theme format (TOOL-TYPES): `FORMAT` 9 carries each set's
+//! theme documents with the fallback marked and its component look schemas;
+//! the toolchain takes the active document as the core does; a `FORMAT` 6
 //! description is refused, naming both formats.
 
 use serde_json::Value;
 
-use super::description::{Description, FORMAT, SetDescription, ThemeDocumentDescription, VERSION};
-use crate::element::{Registry, RoleDeclaration, ValueType};
+use super::description::{
+    Description, FORMAT, SetDescription, ThemeDocumentDescription, VERSION, look_schemas,
+};
+use crate::element::{ComponentLookSchema, LookFieldSchema, LookFieldType, Registry};
 
 const OWN: &str = r##"{ "tokens": { "panel": { "kind": "color", "value": "#222222" } } }"##;
 
 const FALLBACK: &str = r##"{
-    "tokens": { "surface": { "kind": "color", "value": "#ffffff" } },
-    "roles": { "popover": "surface" }
+    "tokens": { "surface": { "kind": "color", "value": "#ffffff" } }
 }"##;
 
-#[allow(unreachable_pub, reason = "as a UI set's crate writes its roles")]
-mod kit {
-    use crate::element::{NumberRole, Role};
-
-    crate::roles! {
-        /// A banner's surface.
-        pub BANNER: Role = "banner" required,
-        pub CHIP_RADIUS: NumberRole = "chip-radius",
+fn kit_schema() -> ComponentLookSchema {
+    ComponentLookSchema {
+        library: "ds/native".into(),
+        component: "Banner".into(),
+        axes: Vec::new(),
+        fields: vec![
+            LookFieldSchema {
+                name: "banner".into(),
+                field_type: LookFieldType::Color,
+                doc: Some("A banner's surface.".into()),
+            },
+            LookFieldSchema {
+                name: "chipRadius".into(),
+                field_type: LookFieldType::Number,
+                doc: None,
+            },
+        ],
     }
 }
 
@@ -43,11 +52,11 @@ fn set(
 }
 
 #[test]
-fn the_format_is_8() {
-    assert_eq!(FORMAT, 8);
+fn the_format_is_9() {
+    assert_eq!(FORMAT, 9);
     let text = Description::of(&[set("ds/native", Some(OWN), None)]).to_json();
     let value: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(value["format"], 8);
+    assert_eq!(value["format"], 9);
 }
 
 #[test]
@@ -80,9 +89,11 @@ fn a_sets_documents_are_described_with_the_fallback_marked() {
             ThemeDocumentDescription::new(FALLBACK, true),
         ]
     );
+    let sets = vec![described];
     let description = Description {
         nsh: VERSION.into(),
-        sets: vec![described],
+        look_schemas: look_schemas(&sets),
+        sets,
     };
     let text = description.to_json();
     let value: Value = serde_json::from_str(&text).unwrap();
@@ -99,39 +110,21 @@ fn nsh_base_like() -> Registry {
 }
 
 #[test]
-fn role_declarations_carry_value_type_doc_and_required() {
+fn look_schemas_carry_fields_and_round_trip() {
     let mut registry = Registry::ui_set("ds/native");
-    registry.roles(kit::all());
+    registry.look_schemas([kit_schema()]);
     let described = SetDescription::of(&registry).unwrap();
-    assert_eq!(
-        described.roles,
-        [
-            RoleDeclaration::new("banner", ValueType::Color)
-                .with_doc("A banner's surface.")
-                .with_required(true),
-            RoleDeclaration::new("chip-radius", ValueType::Number),
-        ]
-    );
+    assert_eq!(described.look_schemas, [kit_schema()]);
     let text = Description::of(std::slice::from_ref(&registry)).to_json();
     let value: Value = serde_json::from_str(&text).unwrap();
-    let roles = &value["sets"][0]["roles"];
-    assert_eq!(roles[0]["kind"], "color");
-    assert_eq!(roles[0]["required"], true);
-    assert_eq!(roles[1]["required"], false);
-    assert_eq!(roles[1]["doc"], Value::Null);
+    let schemas = &value["sets"][0]["lookSchemas"];
+    assert_eq!(schemas[0]["library"], "ds/native");
+    assert_eq!(schemas[0]["component"], "Banner");
+    assert_eq!(schemas[0]["fields"][0]["fieldType"], "color");
+    assert_eq!(schemas[0]["fields"][1]["fieldType"], "number");
+    assert!(value["lookSchemas"].as_array().unwrap().len() >= 2);
     let read = Description::from_json(&text).unwrap();
-    assert_eq!(read.sets[0].roles, described.roles);
-    // A role without `required` is refused, with its place.
-    let mut broken = value.clone();
-    broken["sets"][0]["roles"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("required");
-    let error = Description::from_json(&broken.to_string()).unwrap_err();
-    assert!(
-        error.contains("sets[0] (ds/native).roles[0]: no boolean required"),
-        "{error}"
-    );
+    assert_eq!(read.sets[0].look_schemas, described.look_schemas);
 }
 
 #[test]

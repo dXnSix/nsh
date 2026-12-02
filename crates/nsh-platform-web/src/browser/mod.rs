@@ -137,7 +137,7 @@ fn token_changes(
     if !values && !shape {
         return None;
     }
-    let mut changed: std::collections::BTreeSet<&str> = new
+    let changed: std::collections::BTreeSet<&str> = new
         .iter()
         .filter(|(name, token)| old.value(name) != Some(*token))
         .map(|(name, _)| name)
@@ -147,15 +147,9 @@ fn token_changes(
                 .map(|(name, _)| name),
         )
         .collect();
-    let roles: Vec<&str> = new
-        .roles()
-        .filter(|(_, token)| changed.contains(token))
-        .map(|(role, _)| role)
-        .collect();
-    changed.extend(roles);
     Some(serde_json::json!({
         "names": changed.into_iter().collect::<Vec<_>>(),
-        "whole": values && !old.same_roles(new),
+        "whole": false,
         "shape": shape,
     }))
 }
@@ -318,11 +312,9 @@ impl Runtime {
                     &registries
                 })
             }
-            // `token(name)` (402) and `role(name)` (414), as nsh-js's
-            // (`env.rs`, `read_token`): the token's value in the theme
-            // format's canonical form (`Tokens::json`); a role's, the
-            // token it resolves to (`Tokens::role_json`).
-            402 | 414 => {
+            // `token(name)` (402): the token's value in the theme format's
+            // canonical form (`Tokens::json`).
+            402 => {
                 let name = args.index(0)?.as_string().unwrap_or_default();
                 // In a `ThemeScope` with tokens, the scope's (its memo's
                 // value names them), else the surface's.
@@ -331,12 +323,7 @@ impl Runtime {
                     .as_number()
                     .and_then(|named| self.scope_tokens_named(named));
                 let tokens = scoped.unwrap_or_else(|| self.current_tokens());
-                let json = if op == 414 {
-                    tokens.role_json(&name)
-                } else {
-                    tokens.json(&name)
-                };
-                match json {
+                match tokens.json(&name) {
                     Some(json) => self.json_value(&json),
                     None => Ok(Value(0)),
                 }

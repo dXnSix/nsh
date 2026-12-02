@@ -20,26 +20,25 @@ use super::{
     layout::Row,
     review::HoverPart,
 };
-use crate::{role, text_view::merge_styles, theme};
+use crate::{text_view::merge_styles, theme};
 
-/// Added lines' green, where the theme has no `diff-added`
+/// Added lines' green, where the theme has no `diff_added`
 /// ([`added_color`]).
 const ADDED: AdaptiveColor = AdaptiveColor::rgb(0x16a34a, 0x4ade80);
-/// Deleted lines' red, where the theme has no `diff-deleted`
+/// Deleted lines' red, where the theme has no `diff_deleted`
 /// ([`deleted_color`]).
 const DELETED: AdaptiveColor = AdaptiveColor::rgb(0xdc2626, 0xf87171);
 
-/// Added lines' color: the theme's `diff-added` ([`role::DIFF_ADDED`]: the
-/// token the app's theme maps it onto, else the one of that name), else the
+/// Added lines' color: the active [`crate::BaseLook::diff_added`], else the
 /// view's own green.
 pub(crate) fn added_color() -> AdaptiveColor {
-    nsh_core::element::role(role::DIFF_ADDED).map_or(ADDED, AdaptiveColor::from)
+    theme().diff_added.map_or(ADDED, AdaptiveColor::from)
 }
 
-/// Deleted lines' color: the theme's `diff-deleted`
-/// ([`role::DIFF_DELETED`]), else the view's own red.
+/// Deleted lines' color: the active [`crate::BaseLook::diff_deleted`], else
+/// the view's own red.
 pub(crate) fn deleted_color() -> AdaptiveColor {
-    nsh_core::element::role(role::DIFF_DELETED).map_or(DELETED, AdaptiveColor::from)
+    theme().diff_deleted.map_or(DELETED, AdaptiveColor::from)
 }
 /// The width of a bar indicator.
 const BAR: f32 = 3.0;

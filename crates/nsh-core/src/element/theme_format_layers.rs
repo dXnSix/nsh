@@ -10,8 +10,7 @@ use crate::{
     Color, Command, Core, MountBatch, MountItem, ROOT_ID,
     core::tests::FakeEngine,
     element::{
-        Patch, PatchValues, Root, ScopeModifiers, Token, role, set_modifier, theme_scope::scoped,
-        token,
+        Patch, PatchValues, Root, ScopeModifiers, Token, set_modifier, theme_scope::scoped, token,
     },
     platform::ColorScheme,
     prelude::*,
@@ -40,8 +39,7 @@ const DOCUMENT: &str = r##"{
     "voice": { "default": "plain",
       "contexts": { "plain": {}, "loud": { "font-ui": "Impact", "label": "LOUD" } } }
   },
-  "resolutionOrder": ["density", "accent", "colorMode", "voice"],
-  "roles": { "popover": "surface" }
+  "resolutionOrder": ["density", "accent", "colorMode", "voice"]
 }"##;
 
 /// A core drawing with [`DOCUMENT`].
@@ -149,29 +147,13 @@ fn a_modifier_switch_hands_on_exactly_what_resolve_changed() {
     c.install_theme();
     let changes = c.theme_changes().clone();
     assert_eq!(sorted(&changes.tokens), ["primary", "ring"]);
-    assert!(changes.roles.is_empty(), "{changes:?}");
     c.set_modifier("colorMode", "dark");
     c.install_theme();
     let changes = c.theme_changes().clone();
     assert_eq!(sorted(&changes.tokens), ["surface"]);
-    assert_eq!(sorted(&changes.roles), ["popover"]);
     // A pick of the context shown changes nothing.
     c.set_modifier("colorMode", "dark");
     assert!(!c.install_theme());
-}
-
-#[test]
-fn a_patch_that_only_remaps_a_role_is_a_changed_role() {
-    let mut c = themed();
-    c.update_tokens(Patch::new().role("popover", "overlay"));
-    c.install_theme();
-    let changes = c.theme_changes().clone();
-    assert!(changes.tokens.is_empty(), "{changes:?}");
-    assert_eq!(sorted(&changes.roles), ["popover"]);
-    assert_eq!(
-        c.tokens().role(role::POPOVER).map(Color::from),
-        Some(Color(0xeeee_eeff))
-    );
 }
 
 #[test]
@@ -255,22 +237,11 @@ fn ten_thousand_updates_of_one_name_leave_one_entry() {
 }
 
 #[test]
-fn a_reset_of_a_role_name_clears_its_mapping() {
+fn a_reset_of_a_token_clears_its_override() {
     let mut c = themed();
-    c.update_tokens(
-        Patch::new()
-            .role("popover", "overlay")
-            .value("surface", crate::Hsla::from(crate::color::rgb(0x111111))),
-    );
+    c.update_tokens(Patch::new().value("surface", crate::Hsla::from(crate::color::rgb(0x111111))));
     c.install_theme();
-    assert_eq!(c.tokens().role_name(role::POPOVER), "overlay");
-    // The name as a role: its mapping goes, the token `surface` stays.
-    c.reset_tokens(Some(&["popover".into()]));
-    c.install_theme();
-    assert_eq!(c.tokens().role_name(role::POPOVER), "surface");
-    assert!(c.app_patch().roles.is_empty());
     assert_eq!(color(c.tokens(), "surface"), Some(Color(0x1111_11ff)));
-    // The name as a token.
     c.reset_tokens(Some(&["surface".into()]));
     c.install_theme();
     assert_eq!(color(c.tokens(), "surface"), Some(Color(0xffff_ffff)));
@@ -281,15 +252,11 @@ fn a_reset_of_a_role_name_clears_its_mapping() {
 fn a_full_reset_empties_the_patch_with_the_theme_overrides_entries() {
     let mut c = bare_core();
     assert!(
-        c.set_app_theme(
-            Some(DOCUMENT),
-            Some(r#"{ "values": { "gap": 6 }, "roles": { "popover": "overlay" } }"#),
-        )
-        .is_empty()
+        c.set_app_theme(Some(DOCUMENT), Some(r#"{ "values": { "gap": 6 } }"#))
+            .is_empty()
     );
     c.install_theme();
     assert_eq!(number(&c, "gap"), Some(6.0));
-    assert_eq!(c.tokens().role_name(role::POPOVER), "overlay");
     // Updates merge after `themeOverrides`' entries.
     c.update_tokens(Patch::new().value("gap", 7.0).value("radius-card", 12.0));
     c.install_theme();
@@ -300,7 +267,6 @@ fn a_full_reset_empties_the_patch_with_the_theme_overrides_entries() {
     assert!(c.app_patch().is_empty());
     assert_eq!(number(&c, "gap"), Some(4.0));
     assert_eq!(number(&c, "radius-card"), Some(8.0));
-    assert_eq!(c.tokens().role_name(role::POPOVER), "surface");
 }
 
 /// B7: a context may set any declared token, of any type.
@@ -482,4 +448,64 @@ fn a_scopes_appearance_with_the_light_dark_pick_shows_the_dark_values() {
     );
     // The surface around them keeps its own.
     assert_eq!(color(c.tokens(), "surface"), Some(Color(0xffff_ffff)));
+}
+
+#[test]
+fn turn_1_ui_app_theme_flushes_before_class_resolution_with_no_unknown_classes() {
+    use std::sync::Arc;
+
+    use crate::{Op, Prop, Tag};
+
+    let doc_json = r##"{
+        "tokens": {
+            "surface-app": { "kind": "color", "value": "#1e293b" },
+            "inset7": { "kind": "number", "value": 28 },
+            "gap5": { "kind": "number", "value": 20 }
+        }
+    }"##;
+    let doc = Arc::new(nsh_theme::read(doc_json).document);
+    let mut c = bare_core();
+    for op in [
+        Op::SetProp {
+            id: ROOT_ID,
+            prop: Prop::UiAppTheme(Some(doc), None),
+        },
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        Op::SetProp {
+            id: 2,
+            prop: Prop::Class("bg-surface-app p-inset7 gap-gap5".into()),
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ] {
+        c.apply(op).unwrap();
+    }
+    // Pending theme was flushed before parsing the class op, so the cached
+    // entry has zero unknown classes on turn 1.
+    let (list, fresh) = c.test_classes("bg-surface-app p-inset7 gap-gap5");
+    assert!(!fresh, "class list should already be cached from turn 1");
+    assert!(list.unknown().is_empty(), "{:?}", list.unknown());
+
+    let batch = c.commit().unwrap();
+    assert_eq!(last_background(&batch), Some(Color(0x1e29_3bff)));
+    let tokens_cmds = batch
+        .items
+        .iter()
+        .filter(|i| {
+            matches!(
+                i,
+                MountItem::Command {
+                    id: ROOT_ID,
+                    command: Command::Tokens(_)
+                }
+            )
+        })
+        .count();
+    assert_eq!(tokens_cmds, 1);
 }

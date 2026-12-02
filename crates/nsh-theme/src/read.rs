@@ -4,14 +4,14 @@
 //! Reading has two steps. The first turns the JSON into the model: the
 //! document's shape (sections, entries, `kind`, `value`, each value's JSON
 //! form). The second applies the rules on the model: names, ranges, unique
-//! paths, references, contexts, modifiers, `resolutionOrder` and roles.
+//! paths, references, contexts, modifiers and `resolutionOrder`.
 //! [`check`] runs the second step alone on a document in memory, so it gives
 //! the codes and pointers `read` gives for the document's
 //! [`write`](crate::write()).
 //!
 //! An entry that depends on a token left out for its own error (a context
-//! entry for it, a reference to it, a role mapped onto it) is left out with
-//! it, without a diagnostic of its own: the token's diagnostic explains it.
+//! entry for it, a reference to it) is left out with it, without a diagnostic
+//! of its own: the token's diagnostic explains it.
 
 use std::collections::HashSet;
 
@@ -92,7 +92,7 @@ pub fn read(text: &str) -> Read {
 
     let mut document = ThemeDocument::new();
     let mut state = State::default();
-    let (mut tokens, mut modifiers, mut order, mut roles) = (None, None, None, None);
+    let (mut tokens, mut modifiers, mut order) = (None, None, None);
     for (key, json) in &members {
         match key.as_str() {
             "$schema" => {}
@@ -110,7 +110,6 @@ pub fn read(text: &str) -> Read {
             "tokens" => tokens = Some(json),
             "modifiers" => modifiers = Some(json),
             "resolutionOrder" => order = Some(json),
-            "roles" => roles = Some(json),
             _ => diagnostics.push(unknown_member(&[key], "the document")),
         }
     }
@@ -168,28 +167,6 @@ pub fn read(text: &str) -> Read {
             other => diagnostics.push(bad_section("resolutionOrder", "an array", other)),
         }
     }
-    if let Some(json) = roles {
-        match json {
-            Json::Object(entries) => {
-                for (role, token) in entries {
-                    match token {
-                        Json::String(token) => {
-                            document.roles.insert(role.clone(), token.clone());
-                        }
-                        other => diagnostics.push(Diagnostic::error(
-                            code::BAD_VALUE,
-                            pointer(["roles", role]),
-                            format!(
-                                "Role `{role}` maps onto {}, not a token's name; it is left out.",
-                                other.kind()
-                            ),
-                        )),
-                    }
-                }
-            }
-            other => diagnostics.push(bad_section("roles", "an object", other)),
-        }
-    }
 
     apply_rules(&mut document, state, &mut diagnostics);
     Read {
@@ -222,10 +199,9 @@ pub fn check(document: &ThemeDocument) -> Vec<Diagnostic> {
     diagnostics
 }
 
-/// Reads an override patch, `{ "values": { token → value }, "roles": { role →
-/// token } }`. Never panics. The patch is stored as given: its values are
-/// read against a document's types by [`Patch::check`] and
-/// [`resolve`](crate::resolve()).
+/// Reads an override patch, `{ "values": { token → value } }`. Never panics.
+/// The patch is stored as given: its values are read against a document's
+/// types by [`Patch::check`] and [`resolve`](crate::resolve()).
 pub fn read_patch(text: &str) -> (Patch, Vec<Diagnostic>) {
     let mut diagnostics = Vec::new();
     let mut patch = Patch::new();
@@ -239,24 +215,7 @@ pub fn read_patch(text: &str) -> (Patch, Vec<Diagnostic>) {
                     patch.values.insert(name.clone(), value.to_serde());
                 }
             }
-            ("roles", Json::Object(entries)) => {
-                for (role, token) in entries {
-                    match token {
-                        Json::String(token) => {
-                            patch.roles.insert(role.clone(), token.clone());
-                        }
-                        other => diagnostics.push(Diagnostic::error(
-                            code::BAD_VALUE,
-                            pointer(["roles", role]),
-                            format!(
-                                "The patch maps role `{role}` onto {}, not a token's name; it is left out.",
-                                other.kind()
-                            ),
-                        )),
-                    }
-                }
-            }
-            ("values" | "roles", other) => diagnostics.push(bad_section(key, "an object", other)),
+            ("values", other) => diagnostics.push(bad_section(key, "an object", other)),
             _ => diagnostics.push(unknown_member(&[key], "the patch")),
         }
     }
@@ -760,23 +719,6 @@ fn apply_rules(document: &mut ThemeDocument, mut state: State, diagnostics: &mut
         false
     });
     document.resolution_order = order;
-
-    // Roles.
-    let tokens = &document.tokens;
-    document.roles.retain(|role, token| {
-        if tokens.contains_key(token) {
-            return true;
-        }
-        if !left_out.contains(token.as_str()) {
-            diagnostics.push(role_token_missing(
-                &pointer(["roles", role]),
-                role,
-                token,
-                "The document",
-            ));
-        }
-        false
-    });
 }
 
 fn too_few_contexts(name: &str, count: usize) -> Diagnostic {
@@ -785,16 +727,6 @@ fn too_few_contexts(name: &str, count: usize) -> Diagnostic {
         pointer(["modifiers", name]),
         format!(
             "Modifier `{name}` has {count} context(s), and a modifier needs two or more; it is left out."
-        ),
-    )
-}
-
-pub(crate) fn role_token_missing(at: &str, role: &str, token: &str, whose: &str) -> Diagnostic {
-    Diagnostic::error(
-        code::ROLE_TOKEN_MISSING,
-        at,
-        format!(
-            "{whose} maps role `{role}` onto `{token}`, which the document doesn't declare; the mapping is left out."
         ),
     )
 }

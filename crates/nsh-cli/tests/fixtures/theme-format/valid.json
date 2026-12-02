@@ -13,6 +13,5 @@
       "contexts": { "light": {}, "dark": { "gray-1": "#111111", "gray-12": "#eeeeee" } }
     }
   },
-  "resolutionOrder": ["colorMode"],
-  "roles": { "background": "surface-app", "foreground": "text-primary", "radius": "radius-card" }
+  "resolutionOrder": ["colorMode"]
 }

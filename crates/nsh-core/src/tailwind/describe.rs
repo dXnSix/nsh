@@ -26,13 +26,12 @@ pub struct ClassInfo {
     /// utilities that do nothing natively).
     pub targets: Vec<ClassTarget>,
     /// It reads the theme (`bg-primary`, `rounded-card`): its value
-    /// follows the theme's tokens and roles.
+    /// follows the theme's tokens.
     pub reads_theme: bool,
-    /// The design tokens it reads, by name, sorted: the token its role
-    /// resolves to (`bg-primary` reads `primary`, `rounded-card`
-    /// `radius-card` or the token a theme maps that role onto, a variable
-    /// `bg-(--popover)` the token `popover` is mapped onto). What an editor
-    /// shows as a class's tokens, and what a change of them restyles.
+    /// The design tokens it reads, by name, sorted (`bg-primary` reads
+    /// `primary`, `rounded-card` reads `radius-card` or `card`, a variable
+    /// `p-(--acme.space.md)` reads `acme.space.md`). What an editor shows as a
+    /// class's tokens, and what a change of them restyles.
     pub tokens: Vec<String>,
 }
 
@@ -80,6 +79,9 @@ pub struct ClassResolution {
     /// Concrete unitless numeric value resolved for this token, when applicable
     /// (e.g. `opacity-50` -> `Some(0.5)`, `font-bold` -> `Some(700.0)`).
     pub resolved_number: Option<f32>,
+    /// Primary theme token name read by this class, when it resolves from the
+    /// active theme's `Tokens` (e.g. `"surface-panel1"`, `"gap2"`, `"acme.space.md"`).
+    pub token_name: Option<String>,
 }
 
 /// What `token` (one class, variants included: `md:hover:p-4!`) does with
@@ -133,12 +135,14 @@ pub fn describe_resolved(theme: &Theme, token: &str) -> Option<ClassResolution> 
         reads_theme,
         tokens,
     };
+    let token_name = info.tokens.first().cloned();
     Some(ClassResolution {
         info,
         properties,
         resolved_px,
         resolved_color,
         resolved_number,
+        token_name,
     })
 }
 
@@ -351,8 +355,8 @@ mod describe_tests {
         assert!(!describe(&theme, "bg-red-500").unwrap().reads_theme);
     }
 
-    /// The tokens a class reads, by name: by its utility, by a variable,
-    /// through a role; none for a class of no token.
+    /// The tokens a class reads, by name: by its utility or by a variable;
+    /// none for a class of no token.
     #[test]
     fn the_tokens_a_class_reads_by_name() {
         use crate::element::Tokens;
@@ -360,8 +364,8 @@ mod describe_tests {
         tokens.set_color("primary", crate::color::rgb(0x111111));
         tokens.set_color("surface", crate::color::rgb(0xffffff));
         tokens.set_number("radius-card", 12.0);
+        tokens.set_number("acme.space.md", 16.0);
         tokens.set_shadow("shadow-raised", [crate::BoxShadow::default()]);
-        let tokens = tokens.with_roles([("popover", "surface")]);
         let mut theme = Theme::default();
         theme.set_tokens(&tokens);
         let read = |class: &str| describe(&theme, class).unwrap().tokens;
@@ -369,7 +373,15 @@ mod describe_tests {
         assert_eq!(read("md:hover:rounded-card"), ["radius-card"]);
         assert_eq!(read("border-x-primary/50"), ["primary"]);
         assert_eq!(read("shadow-raised"), ["shadow-raised"]);
-        assert_eq!(read("bg-(--popover)"), ["surface"]);
+        assert_eq!(read("bg-(--surface)"), ["surface"]);
+        assert_eq!(read("p-(--acme.space.md)"), ["acme.space.md"]);
+        assert_eq!(
+            super::describe_resolved(&theme, "p-(--acme.space.md)")
+                .unwrap()
+                .token_name
+                .as_deref(),
+            Some("acme.space.md")
+        );
         assert!(read("p-4").is_empty());
         assert!(read("bg-red-500").is_empty());
     }

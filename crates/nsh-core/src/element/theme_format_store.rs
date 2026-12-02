@@ -309,28 +309,18 @@ fn a_patch_built_from_typed_values_sets_each_type() {
 }
 
 #[test]
-fn roles_read_the_token_they_are_mapped_onto_else_their_own() {
+fn core_look_falls_back_to_matching_tokens() {
     let t = tokens_of(
         r##"{ "tokens": {
-            "surface-overlay": { "kind": "color", "value": "#123456" },
+            "popover": { "kind": "color", "value": "#123456" },
             "primary": { "kind": "color", "value": "#000000" },
-            "font-body": { "kind": "font", "value": "Inter" }
-        }, "roles": { "popover": "surface-overlay", "font-sans": "font-body" } }"##,
+            "font-sans": { "kind": "font", "value": "Inter" }
+        } }"##,
     );
-    use crate::element::role;
-    assert_eq!(
-        t.role(role::POPOVER).map(Color::from),
-        Some(Color(0x1234_56ff))
-    );
-    assert_eq!(t.role(role::FONT_SANS).as_deref(), Some("Inter"));
-    assert_eq!(
-        t.role(role::PRIMARY).map(Color::from),
-        Some(Color(0x0000_00ff))
-    );
-    assert_eq!(t.role_name(role::POPOVER), "surface-overlay");
-    assert_eq!(t.role(role::ACCENT), None);
-    // A role is no token.
-    assert_eq!(t.get("popover"), None);
+    let look = crate::element::CoreLook::from_tokens(&t);
+    assert_eq!(Color::from(look.popover), Color(0x1234_56ff));
+    assert_eq!(Color::from(look.primary), Color(0x0000_00ff));
+    assert_eq!(look.font_sans.as_deref(), Some("Inter"));
 }
 
 const SET_A: &str = r##"{ "tokens": { "a-only": { "kind": "color", "value": "#aaaaaa" },
@@ -597,33 +587,19 @@ fn a_name_declared_twice_logs_and_the_document_loads() {
 }
 
 #[test]
-fn a_role_mapped_twice_logs_and_the_document_loads() {
+fn an_unknown_roles_member_warns_and_the_document_loads() {
     let (registry, lines) = logged(|| {
         set(
             "x/native",
             r##"{ "tokens": { "a": { "kind": "color", "value": "#111111" },
                               "b": { "kind": "color", "value": "#222222" } },
-                  "roles": { "popover": "a", "popover": "b" } }"##,
+                  "roles": { "popover": "a" } }"##,
         )
     });
-    assert!(said(&lines, code::DUPLICATE_MEMBER), "{lines:?}");
+    assert!(said(&lines, code::UNKNOWN_MEMBER), "{lines:?}");
     let mut c = bare_core();
     c.set_components(registry);
     assert!(c.tokens().color("a").is_some() && c.tokens().color("b").is_some());
-}
-
-#[test]
-fn a_role_listed_reading_two_kinds_logs_a_conflict_and_keeps_the_first() {
-    use crate::element::{NumberRole, Role};
-    let (registry, lines) = logged(|| {
-        let mut registry = Registry::ui_set("x/native");
-        registry.roles([Role::<crate::Hsla>::new("banner").declaration("", false)]);
-        registry.roles([NumberRole::new("banner").declaration("", false)]);
-        registry
-    });
-    assert!(said(&lines, code::ROLE_CONFLICT), "{lines:?}");
-    assert_eq!(registry.role_specs().len(), 1);
-    assert_eq!(registry.role_specs()[0].value_type, ValueType::Color);
 }
 
 #[test]

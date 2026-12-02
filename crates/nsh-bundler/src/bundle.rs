@@ -597,18 +597,10 @@ pub fn read_app_theme(
             patches.push(Arc::new(patch));
         }
     }
-    let declarations: Vec<nsh_core::element::RoleSpec> = ui_sets
-        .iter()
-        .flat_map(|set| set.roles.iter().cloned())
-        .collect();
-    let (tokens, resolved) = nsh_core::element::Tokens::resolve_with_roles(
-        Arc::new(document),
-        Default::default(),
-        patches,
-        &declarations,
-    );
+    let (tokens, resolved) =
+        nsh_core::element::Tokens::resolve(Arc::new(document), Default::default(), patches);
     out.tokens = tokens;
-    // What resolving and the role checks say of the overrides is theirs;
+    // What resolving says of the overrides is theirs;
     // the rest is the document's, reported when it is the app's (a set's
     // document is its own to report).
     for diagnostic in resolved {
@@ -3492,7 +3484,7 @@ mod tests {
         assert_eq!(caps.network.hosts.len(), 1);
         assert_ne!(
             app_theme(&dir, &[]).unwrap().tokens.color("primary"),
-            nsh_base::Theme::default().into_tokens().color("primary")
+            Some(nsh_base::BaseLook::default().primary)
         );
         // The theme in a file of its own, itself with a BOM.
         std::fs::write(
@@ -3507,7 +3499,7 @@ mod tests {
         .unwrap();
         assert_ne!(
             app_theme(&dir, &[]).unwrap().tokens.color("primary"),
-            nsh_base::Theme::default().into_tokens().color("primary")
+            Some(nsh_base::BaseLook::default().primary)
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3582,7 +3574,7 @@ mod tests {
         let theme = app_theme(&dir, &[]).unwrap();
         assert_ne!(
             theme.tokens.color("primary"),
-            nsh_base::Theme::default().into_tokens().color("primary")
+            Some(nsh_base::BaseLook::default().primary)
         );
         // The theme member this NSH does not know is warned of.
         assert_eq!(theme.warnings.len(), 1, "{:?}", theme.warnings);
@@ -3797,31 +3789,6 @@ mod token_namespaces {
         );
         let unknown: Vec<&str> = unknown.iter().map(|u| u.class.as_str()).collect();
         assert_eq!(unknown, ["rounded-nothing"]);
-    }
-
-    /// A theme's role mapping no set declares and no namespace matches is
-    /// warned of (`role-unknown`) unless it maps a color, which a bare color
-    /// class reads whatever its name.
-    #[test]
-    fn a_role_no_set_lists_is_warned_of() {
-        let theme = (
-            "theme.json".to_owned(),
-            r##"{ "tokens": { "surface": { "kind": "color", "value": "#fafafa" },
-                             "corner": { "kind": "number", "value": 6 } },
-                  "roles": { "popover": "surface", "popver": "surface", "chip-radius": "corner" } }"##
-                .to_owned(),
-        );
-        let warnings = |sets: &[nsh_core::element::description::SetDescription]| {
-            super::read_app_theme(Some(&theme), None, sets).warnings
-        };
-        let unknown = "theme.json#/roles/chip-radius: role-unknown: ";
-        let found = warnings(&[]);
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert!(found[0].starts_with(unknown), "{found:?}");
-        // A set that declares it knows it.
-        let mut kit = nsh_core::element::Registry::ui_set("kit/native");
-        kit.roles([nsh_core::element::NumberRole::new("chip-radius").declaration("", false)]);
-        assert!(warnings(&[kit.into()]).is_empty());
     }
 }
 
@@ -4041,7 +4008,7 @@ mod declared_theme {
 /// class where the active document or `nsh.json`'s `"themeOverrides"` maps
 /// `popover`.
 #[cfg(test)]
-mod role_classes {
+mod token_variable_classes {
     use nsh_core::element::{Registry, description::SetDescription};
     use oxc::span::SourceType;
 
@@ -4053,8 +4020,7 @@ mod role_classes {
         },
         "modifiers": { "colorMode": { "default": "light", "contexts": {
             "light": {}, "dark": { "surface-overlay": "#222222", "ink": "#fafafa" } } } },
-        "resolutionOrder": ["colorMode"],
-        "roles": { "popover": "surface-overlay", "radius": "corner" }
+        "resolutionOrder": ["colorMode"]
     }"##;
 
     fn sets() -> Vec<SetDescription> {
@@ -4068,8 +4034,10 @@ mod role_classes {
     fn unknown(config: Option<&str>, sets: &[SetDescription], classes: &str) -> Vec<String> {
         static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("nsh-role-classes-{}-{call}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-token-var-classes-{}-{call}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         if let Some(config) = config {
             std::fs::write(dir.join("nsh.json"), config).unwrap();
@@ -4086,45 +4054,33 @@ mod role_classes {
         .collect()
     }
 
-    const CLASSES: &str = "bg-(--popover) rounded-(--radius) text-(--warning) bg-popover";
+    const CLASSES: &str =
+        "bg-(--surface-overlay) rounded-(--corner) text-(--warning) bg-surface-overlay";
 
     #[test]
-    fn a_role_a_theme_document_maps_is_a_variable() {
-        // `popover` and `radius` are mapped by the document, and a bare
-        // color class reads the color role `popover`; `warning` is mapped
-        // by nothing.
+    fn declared_tokens_resolve_directly_and_as_variables() {
         assert_eq!(unknown(None, &sets(), CLASSES), ["text-(--warning)"]);
-        // The overrides' values change values, not what is mapped.
         let file = r##"{ "themeOverrides": { "values": { "surface-overlay": "#333333" } } }"##;
         assert_eq!(unknown(Some(file), &sets(), CLASSES), ["text-(--warning)"]);
-        // The overrides map a role the document doesn't.
-        let file = r##"{ "themeOverrides": { "roles": { "warning": "ink" } } }"##;
-        assert!(unknown(Some(file), &sets(), CLASSES).is_empty());
-        // The app's own document replaces the set's, and its mappings.
-        let file = r##"{ "theme": { "tokens": { "ink": { "kind": "color", "value": "#000000" } },
-            "roles": { "warning": "ink" } } }"##;
+        // The app's own document replaces the set's.
+        let file = r##"{ "theme": { "tokens": { "warning": { "kind": "color", "value": "#f59e0b" } } } }"##;
         assert_eq!(
             unknown(Some(file), &sets(), CLASSES),
-            ["bg-(--popover)", "rounded-(--radius)", "bg-popover"]
+            ["bg-(--surface-overlay)", "rounded-(--corner)", "bg-surface-overlay"]
         );
     }
 
     #[test]
-    fn a_role_nsh_json_maps_is_a_variable() {
-        // On `nsh/base`'s fallback document `popover` and `radius` are
-        // tokens.
+    fn base_fallback_tokens_resolve_as_variables() {
         let base: SetDescription = nsh_base::registry().into();
         let sets = std::slice::from_ref(&base);
-        assert_eq!(unknown(None, sets, CLASSES), ["text-(--warning)"]);
-        let file = r##"{ "themeOverrides": { "roles": { "warning": "destructive", "selection": "accent" } } }"##;
-        assert!(unknown(Some(file), sets, CLASSES).is_empty());
         assert_eq!(
             unknown(
-                Some(file),
+                None,
                 sets,
-                "bg-(--selection) bg-(--success) bg-selection"
+                "bg-(--popover) rounded-(--radius) text-(--warning) bg-popover"
             ),
-            ["bg-(--success)"]
+            ["text-(--warning)"]
         );
     }
 }

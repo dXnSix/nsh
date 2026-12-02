@@ -2976,31 +2976,24 @@ mod tokens_by_name {
     }
 }
 
-/// A class reads a theme role: `bg-(--popover)` and `bg-popover` are the
-/// token the theme maps `popover` onto, else the token of that name
-/// (TW-ROLES, ROLE-READ).
-mod role_variables {
+/// A class reads a theme token directly or via `(--<token_name>)` variable
+/// syntax.
+mod token_variables {
     use std::rc::Rc;
 
     use super::*;
-    use crate::element::{AdaptiveColor, FontRole, NumberRole, Role, Tokens};
+    use crate::element::{AdaptiveColor, Tokens};
 
-    const POPOVER: Role = Role::new("popover");
-    const WARNING: Role = Role::new("warning");
-    const RADIUS: NumberRole = NumberRole::new("radius");
-    const FONT: FontRole = FontRole::new("font-mono");
-
-    /// A design system with names of its own, and the roles it plays.
+    /// A design system with custom token names.
     fn brand() -> Tokens {
         let mut t = Tokens::default();
         t.set_color("overlay", AdaptiveColor::rgb(0xfafafa, 0x262626));
         t.set_color("caution", AdaptiveColor::rgb(0xb45309, 0xfbbf24));
-        t.set_color("ink", AdaptiveColor::rgb(0x0a0a0a, 0xfafafa));
+        t.set_color("brand/primary", AdaptiveColor::rgb(0x2563eb, 0x60a5fa));
         t.set_number("corner", 6.0);
+        t.set_number("acme.space.md", 16.0);
         t.set_font("font-code", "Berkeley Mono");
-        t.with_roles([(POPOVER, "overlay"), (WARNING, "caution")])
-            .with_roles([(RADIUS, "corner")])
-            .with_roles([(FONT, "font-code")])
+        t
     }
 
     fn theme(tokens: &Tokens) -> Theme {
@@ -3046,158 +3039,57 @@ mod role_variables {
     }
 
     #[test]
-    fn a_variable_reads_the_token_its_role_is_mapped_onto() {
+    fn a_variable_reads_its_token_directly() {
         let t = brand();
         for dark in [false, true] {
-            for (role, token) in [
-                ("bg-(--popover)", "bg-overlay"),
-                ("border-(--warning)", "border-caution"),
-                ("text-(color:--warning)", "text-caution"),
-                ("bg-(--popover)/50", "bg-overlay/50"),
-                ("rounded-(--radius)", "rounded-(--corner)"),
-                (
-                    "font-(family-name:--font-mono)",
-                    "font-(family-name:--font-code)",
-                ),
-                ("hover:bg-(--popover)", "hover:bg-overlay"),
-                ("dark:bg-(--popover)", "dark:bg-overlay"),
+            for (var, bare) in [
+                ("bg-(--overlay)", "bg-overlay"),
+                ("border-(--caution)", "border-caution"),
+                ("text-(color:--caution)", "text-caution"),
+                ("bg-(--overlay)/50", "bg-overlay/50"),
+                ("rounded-(--corner)", "rounded-corner"),
+                ("p-(--acme.space.md)", "p-[16px]"),
+                ("bg-(--brand/primary)", "bg-[#2563eb]"),
+                ("font-(family-name:--font-code)", "font-code"),
+                ("hover:bg-(--overlay)", "hover:bg-overlay"),
+                ("dark:bg-(--overlay)", "dark:bg-overlay"),
             ] {
                 assert_eq!(
-                    style(&t, role, dark),
-                    style(&t, token, dark),
-                    "{role} dark: {dark}"
+                    style(&t, var, dark),
+                    style(&t, bare, dark),
+                    "{var} dark: {dark}"
                 );
             }
         }
-        // One value, whatever the appearance.
-        assert_eq!(
-            style(&t, "bg-(--popover)", false),
-            style(&t, "bg-(--popover)", true)
-        );
-        assert_eq!(
-            style(&t, "rounded-(--radius)", false),
-            style(&t, "rounded-(--radius)", true)
-        );
     }
 
     #[test]
-    fn the_role_is_read_before_a_token_of_its_name() {
-        // The theme has a token `popover` and maps the role onto `overlay`:
-        // the variable and the bare class read the role's mapping.
-        let mut t = brand();
-        t.set_color("popover", AdaptiveColor::rgb(0xff0000, 0x00ff00));
-        for class in ["bg-(--popover)", "bg-popover"] {
-            assert_eq!(
-                style(&t, class, false),
-                style(&t, "bg-overlay", false),
-                "{class}"
-            );
-            let l = list(&t, class);
-            assert!(l.reads_token("overlay") && !l.reads_token("popover"));
-        }
-    }
-
-    /// A theme mapping a namespaced role onto a token of another type: the
-    /// mapping is left out, and the role reads the token of its own name.
-    #[test]
-    fn a_mapping_onto_another_type_leaves_the_role_its_own_token() {
-        let t = super::super::theme_format_classes::resolved(
-            r##"{ "tokens": {
-                "background-image-hero": { "kind": "gradient", "value": { "type": "linear",
-                    "angle": 90, "stops": [{ "color": "#000000" }, { "color": "#ffffff" }] } },
-                "overlay": { "kind": "color", "value": "#fafafa" } },
-              "roles": { "background-image-hero": "overlay" } }"##,
-        );
-        let l = list(&t, "bg-hero bg-(image:--background-image-hero)");
-        assert!(l.reads_token("background-image-hero") && !l.reads_token("overlay"));
-        assert_eq!(
-            style(&t, "bg-(image:--background-image-hero)", false),
-            style(&t, "bg-hero", false)
-        );
-    }
-
-    #[test]
-    fn a_bare_class_reads_its_role() {
+    fn missing_variables_are_unknown() {
         let t = brand();
-        for dark in [false, true] {
-            for (role, token) in [
-                ("bg-popover", "bg-overlay"),
-                ("text-warning", "text-caution"),
-                ("border-warning/50", "border-caution/50"),
-                ("font-mono", "font-(family-name:--font-code)"),
-            ] {
-                assert_eq!(
-                    style(&t, role, dark),
-                    style(&t, token, dark),
-                    "{role} dark: {dark}"
-                );
-            }
-        }
-        // `rounded-radius` reads the role `radius-radius`, which nothing
-        // serves, and `radius` is no color.
-        assert_eq!(parse(&theme(&t), "rounded-radius").unknown().len(), 1);
-    }
-
-    #[test]
-    fn a_role_nothing_maps_and_one_mapped_onto_no_token_are_unknown() {
-        let t = brand().with_roles([(Role::<crate::color::Hsla>::new("accent"), "missing")]);
         let theme = theme(&t);
         for class in ["bg-(--success)", "bg-(--accent)", "rounded-(--success)"] {
             assert_eq!(parse(&theme, class).unknown().len(), 1, "{class}");
         }
-        // Without roles a variable is what it was.
         let plain = self::theme(&Tokens::default());
-        assert_eq!(parse(&plain, "bg-(--popover)").unknown().len(), 1);
+        assert_eq!(parse(&plain, "bg-(--overlay)").unknown().len(), 1);
     }
 
     #[test]
-    fn a_class_reading_a_role_follows_its_token() {
+    fn a_class_reading_a_variable_follows_its_token() {
         let t = brand();
-        let l = list(&t, "p-2 bg-(--popover)");
-        assert!(l.reads_token("overlay") && !l.reads_token("popover"));
+        let l = list(&t, "p-2 bg-(--overlay)");
+        assert!(l.reads_token("overlay"));
         let mut tailwind = Tailwind::new();
         tailwind.set_tokens(&t);
-        let role = tailwind.classes("bg-(--popover)");
-        let other = tailwind.classes("bg-(--warning)");
+        let overlay = tailwind.classes("bg-(--overlay)");
+        let other = tailwind.classes("bg-(--caution)");
         let mut next = brand();
         next.set_color("overlay", AdaptiveColor::rgb(0xeeeeee, 0x333333));
         let changed = tailwind.set_tokens(&next).expect("a change");
         assert!(matches!(changed, TokenChange::Values(_)));
-        assert!(role.reads(&changed) && !other.reads(&changed));
-        assert!(Rc::ptr_eq(&other, &tailwind.classes("bg-(--warning)")));
-        assert!(!Rc::ptr_eq(&role, &tailwind.classes("bg-(--popover)")));
-    }
-
-    #[test]
-    fn a_change_of_a_mapping_resolves_the_classes_reading_the_role() {
-        let mut tailwind = Tailwind::new();
-        tailwind.set_tokens(&brand());
-        let role = tailwind.classes("bg-(--popover)");
-        let bare = tailwind.classes("bg-popover");
-        let other = tailwind.classes("p-2 bg-(--warning)");
-        assert_eq!(tailwind.set_tokens(&brand()), None);
-        // The same tokens, `popover` played by another of them.
-        let next = brand().with_roles([(POPOVER, "ink")]);
-        let changed = tailwind.set_tokens(&next).expect("a change");
-        assert!(matches!(changed, TokenChange::Values(_)), "{changed:?}");
-        assert!(role.reads(&changed) && bare.reads(&changed));
-        assert!(!other.reads(&changed));
-        assert!(Rc::ptr_eq(&other, &tailwind.classes("p-2 bg-(--warning)")));
-        let now = tailwind.classes("bg-(--popover)");
-        assert!(now.reads_token("ink") && !now.reads_token("overlay"));
-        // A scope mapping the role elsewhere differs in the classes that
-        // read it, and one with other values in what those change.
-        let difference = tailwind.difference(&ClassTokens::new(&brand()));
-        assert!(
-            matches!(difference, TokenChange::Values(_)),
-            "{difference:?}"
-        );
-        assert!(now.reads(&difference) && !other.reads(&difference));
-        let mut scope = next.clone();
-        scope.set_color("ink", AdaptiveColor::rgb(0x111111, 0xeeeeee));
-        let difference = tailwind.difference(&ClassTokens::new(&scope));
-        assert!(matches!(difference, TokenChange::Values(_)));
-        assert!(now.reads(&difference));
+        assert!(overlay.reads(&changed) && !other.reads(&changed));
+        assert!(Rc::ptr_eq(&other, &tailwind.classes("bg-(--caution)")));
+        assert!(!Rc::ptr_eq(&overlay, &tailwind.classes("bg-(--overlay)")));
     }
 }
 
@@ -3319,21 +3211,20 @@ mod gradient_tokens {
         // One value, whatever the appearance.
         let (dark, _) = drawn(&t, "bg-hero", true);
         assert_eq!(dark, hero().light.to_vec());
-        // By its variable, as an image.
-        let (by_variable, unknown) = drawn(&t, "bg-(image:--background-image-hero)", true);
-        assert!(unknown.is_empty(), "{unknown:?}");
-        assert_eq!(by_variable, hero().light.to_vec());
+        // By its variable, bare or with `image:` type hint.
+        for class in [
+            "bg-(image:--background-image-hero)",
+            "bg-(--background-image-hero)",
+        ] {
+            let (by_variable, unknown) = drawn(&t, class, true);
+            assert!(unknown.is_empty(), "{class}: {unknown:?}");
+            assert_eq!(by_variable, hero().light.to_vec(), "{class}");
+        }
         // Under a variant.
         let (_, unknown) = drawn(&t, "hover:bg-hero dark:bg-hero", false);
         assert!(unknown.is_empty(), "{unknown:?}");
-        // No opacity modifier, no bare variable (that is a color's), and no
-        // other utility's value.
-        for class in [
-            "bg-hero/50",
-            "bg-(--background-image-hero)",
-            "text-hero",
-            "bg-nope",
-        ] {
+        // No opacity modifier, and no other utility's value.
+        for class in ["bg-hero/50", "text-hero", "bg-nope"] {
             let (_, unknown) = drawn(&t, class, false);
             assert_eq!(unknown, [class], "{class}");
         }
