@@ -1,6 +1,6 @@
 //! Component look providers and machine-readable look schemas.
 //!
-//! Component libraries (`nsh/core`, `nsh/base`, `rayx/components`, etc.) define
+//! Component libraries (`nsh/core`, `nsh/base`, `my-lib/components`, etc.) define
 //! typed `*Look` structs of concrete values with sensible neutral `Default`
 //! implementations, plus a `*LookProvider` trait and a list of
 //! [`ComponentLookSchema`] entries registered via [`super::Registry::look_schemas`].
@@ -109,7 +109,7 @@ impl LookFieldSchema {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComponentLookSchema {
-    /// The library specifier (e.g. `"nsh/core"`, `"nsh/base"`, `"rayx/components"`).
+    /// The library specifier (e.g. `"nsh/core"`, `"nsh/base"`, `"my-lib/components"`).
     pub library: String,
     /// The component name (e.g. `"Core"`, `"Base"`, `"Button"`, `"Select"`).
     pub component: String,

@@ -46,7 +46,7 @@ pub type Theme = BaseLook;
 
 /// Provider trait for `nsh/base`'s visual look (`nsh/base::Base`).
 ///
-/// Design systems (such as RayX's look runtime) implement this trait and
+/// Design systems (such as a custom look runtime) implement this trait and
 /// register an `Arc<dyn BaseLookProvider>` with
 /// [`nsh_core::element::provide_look_provider`] or
 /// [`nsh_core::element::Root::look_provider`].

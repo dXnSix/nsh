@@ -39,7 +39,7 @@ pub const WS_PATH: &str = "/ws";
 pub const ATTACH_PATH: &str = "/attach";
 
 /// Loopback HTTP POST endpoint (`{ "files": string[] }`) that local tools
-/// (such as RayX Studio) call immediately after writing source files so the
+/// (such as a visual design host) call immediately after writing source files so the
 /// dev server triggers an instant incremental rebuild without waiting for OS
 /// file-watch latency or debounce.
 pub const NOTIFY_PATH: &str = "/__nsh_notify";

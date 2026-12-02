@@ -2,7 +2,7 @@
 //! rendered them (`nsh_core::element::dev_source`, `dev_instances`,
 //! `dev_instance_props`): the core queues the question, the engine answers
 //! it from the VM's stamps in the same round. A Rust module stands in for
-//! the dev tool, as RayX's agent does.
+//! the dev tool, as a design host agent does.
 
 use nsh_core::{
     ApproxTextEngine, Size,

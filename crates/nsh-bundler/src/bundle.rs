@@ -3165,12 +3165,12 @@ mod tests {
             "src/screens/TripPlanner.meta"
         );
         assert_eq!(
-            sanitize_hot_chunk_name("../../../RayX/crates/rayx_components/src/auto_layout.meta"),
-            "_up_/_up_/_up_/RayX/crates/rayx_components/src/auto_layout.meta"
+            sanitize_hot_chunk_name("../../../my-lib/crates/my_components/src/auto_layout.meta"),
+            "_up_/_up_/_up_/my-lib/crates/my_components/src/auto_layout.meta"
         );
         assert_eq!(
-            sanitize_hot_chunk_name("C:/Users/dev/AppData/Local/RayX Studio/stages/app/Stage"),
-            "C_/Users/dev/AppData/Local/RayX Studio/stages/app/Stage"
+            sanitize_hot_chunk_name("C:/Users/dev/AppData/Local/My Studio/stages/app/Stage"),
+            "C_/Users/dev/AppData/Local/My Studio/stages/app/Stage"
         );
         assert_eq!(sanitize_hot_chunk_name("/abs/mod"), "_abs_/abs/mod");
         assert_eq!(sanitize_hot_chunk_name("./local/mod"), "local/mod");
