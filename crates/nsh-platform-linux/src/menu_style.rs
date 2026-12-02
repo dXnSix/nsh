@@ -186,14 +186,14 @@ mod tests {
         for (scope, root) in [("", ".nsh-light"), (".nsh-dark ", ".nsh-dark")] {
             assert!(sheet.contains(&format!(
                 "\n{scope}popover.menu modelbutton:hover, {scope}popover.menu modelbutton:selected {{ \
-                 background-color: #f5f5f5; color: #171717; }}"
+                 background-color: rgba(245, 245, 245, 1); color: rgba(23, 23, 23, 1); }}"
             )));
             assert!(sheet.contains(&format!(
                 "\n{scope}popover.menu separator, {root} text popover separator, \
-                 {root} textview popover separator {{ background-color: #e5e5e5; }}"
+                 {root} textview popover separator {{ background-color: rgba(229, 229, 229, 1); }}"
             )));
         }
-        assert!(!sheet.contains("#262626"));
+        assert!(!sheet.contains("rgba(38, 38, 38, 1)"));
     }
 
     /// The style sheet takes the app's colors, the default theme's where
@@ -212,7 +212,9 @@ mod tests {
                  background-color: rgba(255, 0, 0, 1);"
             )));
         }
-        assert!(sheet.contains("background-color: #ffffff; color: #0a0a0a"));
+        assert!(
+            sheet.contains("background-color: rgba(255, 255, 255, 1); color: rgba(10, 10, 10, 1)")
+        );
         crate::gtk_test::run(move || {
             let provider = gtk::CssProvider::new();
             let errors = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
