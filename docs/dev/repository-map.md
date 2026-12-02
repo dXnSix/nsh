@@ -41,10 +41,10 @@ crates/
                        docs/dev/rich-editor.md),
                        the popups on the core's overlays (`Popover`, `HoverCard`, `Menu` / `ContextMenu` / `MenuItem` / `MenuSeparator` / `Submenu`,
                        `Tooltip`, `Sheet`; presented per device: docs/dev/components.md "Popups"), written in Rust (the navigation and `Dialog` in `nsh-js`); JS face and declarations made from their specs;
-                       the theme (`theme.rs`: shadcn/ui's tokens as roles, and `default-theme.json`, shadcn's `neutral` as the
+                       the theme (`theme.rs`: `BaseLook`, shadcn/ui's tokens, and `default-theme.json`, shadcn's `neutral` as the
                        fallback theme document, its dark values in the `colorMode` modifier; docs/dev/theme-format.md)
   nsh-theme/           The theme document (docs/dev/theme-format.md): its model, reading with diagnostics, writing, editing,
-                       layering (`resolve`: tokens, picked contexts, patches, references once), role checks; serde and serde_json only
+                       layering (`resolve`: tokens, picked contexts, patches, references once); serde and serde_json only
   nsh-macros/          `#[component]`, derives of Rust components (`Props`, `PropEnum`, `Event`, `JsObject`), `#[methods]`, `#[module]`, `#[class]`,
                        `#[native_module("…")]` (an app crate's UI set, which `rust_app.rs`'s generated code calls),
                        `#[native_components(<platform>)]` (an app crate's native components, which the generated hosts register), `Styled`'s spacing methods;

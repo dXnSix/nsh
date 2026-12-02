@@ -317,12 +317,12 @@
 - **The host's theme overrides**: a host that embeds one app in several branded host apps overrides the app's theme
   tokens (brand colors, `radius`, ...) at run time: Rust `AppView::set_theme_overrides(Option<&str>)` (AppKit, GTK,
   Win32; GPUI's takes `cx` as well; the iOS `AppView`'s too), Swift `NshAppView.setThemeOverrides(_:)` (C `nsh_app_set_theme_overrides`), Java
-  `NshView.setThemeOverrides`. The value is a theme patch (`docs/dev/theme-format.md` section 8):
-  `{ "values": { token: value }, "roles": { role: token } }`, each value of its token's value type in the format's
+  `NshView.setThemeOverrides`. The value is a theme patch (`docs/dev/theme-format.md` section 7):
+  `{ "values": { token: value } }`, each value of its token's value type in the format's
   forms (`"#e11d48"`, `16`) or a reference (`"{blue-9}"`). The SDK checks on the calling thread that it is a JSON
   object: text that is no JSON object is an error (Swift throws `NshError`, Java an `IllegalArgumentException`, C returns it) that changes
   nothing. The patch goes to the engine whole (`EngineControl::set_theme_overrides`, the same layer as `EngineControl::set_tokens`) and
-  is the host's layer of the stack (section 9, layer 4): over the document's values, the contexts the app picks and
+  is the host's layer of the stack (section 8, layer 4): over the document's values, the contexts the app picks and
   the app's own overrides (`themeOverrides`, `updateTheme`), under nothing but a `ThemeScope`'s patch, with
   references resolved after it. So an override holds in every context, light and dark alike, and an override of a
   primitive reaches every token that refers to it. A patch never adds a token: it is checked against the active
@@ -396,12 +396,12 @@ NSH draws (`src/layers.rs`).
   (`docs/dev/theme-format.md`, as `nsh.json`'s `"theme"`) the app's active one (`EngineControl::set_theme_document`; `None`
   gives the app its built-in document back), and `set_theme_overrides(Some(patch), cx)` puts a theme patch in the
   host's layer, as above. The surface keeps both and sends them to every engine at start, so apps loaded later have
-  them in their first frame, and it is drawn on the resolved `background` role. Classes naming the app's tokens
+  them in their first frame, and it is drawn on the resolved `background` color. Classes naming the app's tokens
   (`bg-primary`, `bg-sidebar`, `rounded-(--radius)`) restyle with them.
   `set_appearance(Appearance::Light | Dark, cx)` is the host's mode, standing in for the system's (`System` follows
   the window again); an app that sets its own appearance still wins, as over the system's. The example's
   `src/theme.rs` (`host_patch`) turns GPUI Kit's active `Theme` into a host patch: the current mode's colors as GPUI
-  Kit resolved them, each on the token of the same role (`background`, `primary`, `muted-foreground`, `border`,
+  Kit resolved them, each on the token of the same name (`background`, `primary`, `muted-foreground`, `border`,
   `ring`, ...), and its radius on `radius`, so NSH's components match GPUI Kit's widgets. A patch never adds a token,
   so GPUI Kit's fonts are not passed (nsh-base's default document declares none). It is sent again on every change, a
   mode switch included (`cx.observe_global::<Theme>`). The example's `themes/violet.json` is the host's own GPUI Kit

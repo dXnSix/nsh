@@ -294,7 +294,7 @@ Read colors from the theme (`theme()` in Rust, token classes in TSX) and use the
 
 These are the shadcn names of the default theme. A design system with a token structure of its own (surfaces by
 level, actions by emphasis) names its tokens in its own vocabulary and declares them in a
-[theme document](./rust.md#theme-documents-and-typed-keys); it maps NSH's roles (`popover`, `primary`, `border`, `radius`) onto its tokens, so
+[theme document](./rust.md#theme-documents-and-typed-keys); it gives the names NSH draws with (`popover`, `primary`, `border`, `radius`) as references to its tokens, so
 base components and platform controls draw in its colors. Its components read the tokens through typed keys, and classes
 name its tokens (`bg-surface-raised`). The guidance below applies by role, whatever the tokens are called.
 

@@ -287,30 +287,6 @@ import { effect, token } from "nsh";
 effect(() => console.log("primary is", token("primary"), "radius", token("radius")));
 ```
 
-## role
-
-```ts
-function role<K extends keyof Roles>(name: K): Roles[K] | undefined;
-```
-
-主题角色 `name` 用来绘制的值，形式与 [`token()`](#token) 给出令牌的值相同：应用的覆盖或当前文档把该角色映射到的令牌（`"roles"`），
-否则是与角色同名的令牌，否则是 `undefined`。映射到角色不读取的类型的令牌时，该映射被略过，角色读取下一层。角色说明 UI 的某个部分是做什么用的
-（`popover`、`border`、`warning`），无论应用的设计系统如何命名对应的令牌：按角色编写的组件可以被任何设计系统主题化。读取它是响应式的，
-与 `token()` 一样，也跟随新的映射。
-
-`Roles` 列出应用的 UI 集合绘制时使用的角色（`nsh/base` 的角色见[主题角色](./nsh-base.md#theme-roles)）以及每个角色读取的内容；NSH 把它写入
-`.nsh/types/nsh/roles.d.ts`。主题没有对应令牌的角色是 `undefined`，所以组件为它保留自己的颜色：
-
-```tsx
-import { role } from "nsh";
-
-// 弹出层的表面，无论这个应用如何称呼它；在主题有警告色之前使用琥珀色。
-<View style={{ backgroundColor: role("popover"), borderLeftWidth: 3, borderLeftColor: role("warning") ?? "#d97706" }} />
-```
-
-类也读取角色：`bg-popover` 和 `bg-(--popover)` 绘制主题把 `popover` 映射到的令牌，没有映射时绘制令牌 `popover`（[主题令牌](../docs/tailwind.md#theme-tokens)）。
-Rust 通过角色的常量读取，与 `role()` 一样是响应式的：`role(nsh_base::role::POPOVER)`（`nsh_core::element::role`）。
-
 ## setTheme
 
 ```ts
@@ -322,7 +298,6 @@ interface Theme {
   tokens?: Record<string, TokenDeclaration>;
   modifiers?: Record<string, ThemeModifierDeclaration>;
   resolutionOrder?: string[];
-  roles?: Record<string, string>;
 }
 
 /** 每种值类型一种：`{ kind: "color", value: "#0090ff" }`、`{ kind: "number", value: 12 }`…… */
@@ -341,21 +316,21 @@ interface ThemeModifierDeclaration {
 
 interface ThemeDiagnostic {
   severity: "error" | "warning";
-  code: ThemeDiagnosticCode; // "bad-value"、"undeclared-token"、"role-type"、"legacy-format"……
+  code: ThemeDiagnosticCode; // "bad-value"、"undeclared-token"、"unknown-member"、"legacy-format"……
   pointer: string; // 指向所给内容的 JSON pointer："/tokens/brand"
   message: string;
 }
 ```
 
 在应用运行时把主题文档 `theme` 设为应用的文档，取代 `nsh.json` 的 `"theme"`（没有时为 UI 集合的文档）。文档就是 NSH 处处读取的主题格式：
-每个令牌带有值类型（`kind`）和值，或对另一个令牌的引用（`"{blue-9}"`），改变值的修饰符及其上下文，它们的应用顺序（`resolutionOrder`），
-以及映射到令牌上的角色（[主题](../docs/rust.md#主题)）。文档从不合并：只有旧文档才有的令牌会消失。核心把它与本轮的其他主题写入一起应用，
+每个令牌带有值类型（`kind`）和值，或对另一个令牌的引用（`"{blue-9}"`），改变值的修饰符及其上下文，以及它们的应用顺序
+（`resolutionOrder`；[主题](../docs/rust.md#主题)）。文档从不合并：只有旧文档才有的令牌会消失。核心把它与本轮的其他主题写入一起应用，
 只解析一次：`token()`、引用令牌的类名、`nsh/base` 和 Rust 组件的 `theme()` 在本轮之后的那一帧读到新的令牌，本轮中的读取仍得到之前的值。应用的覆盖（[`updateTheme`](#updatetheme-resettheme)、
 `nsh.json` 的 `"themeOverrides"`）保持不变，新文档没有的名称在它生效期间被略过；嵌入方应用的[主题覆盖](../docs/tailwind.md#主题-token)仍然优先于它。
 应用用 [`setModifier`](#setmodifier-modifier-modifiers) 选择的上下文，只要新文档还有，就保持选中。传 `null` 恢复应用构建时的文档。
 
-有问题的条目（不符合其类型的值，如颜色的 `"#zz"`；指不到令牌的引用；映射到不存在令牌的角色）会被略过，文档的其余部分照常生效。`setTheme`
-以 `ThemeDiagnostic` 返回它略过的内容以及角色检查的结果（映射到其他类型令牌的角色），并逐条记录日志。不是文档的值，
+有问题的条目（不符合其类型的值，如颜色的 `"#zz"`；指不到令牌的引用）会被略过，文档的其余部分照常生效。`setTheme`
+以 `ThemeDiagnostic` 返回它略过的内容，并逐条记录日志。不是文档的值，
 或旧 `cssVars` 格式的主题（`legacy-format`：`nsh theme convert` 可以转换它），永远不会生效：当前文档保持不变，`setTheme` 只返回这一条诊断。
 对象和 `null` 以外的参数抛出 `TypeError`。Rust：`set_theme(Some(json))`（[主题](../docs/rust.md#主题)）。
 
@@ -379,25 +354,24 @@ setTheme(null); // 恢复应用的文档
 
 ```ts
 function updateTheme(patch: ThemePatch): ThemeDiagnostic[];
-function resetTheme(names?: (keyof Tokens | keyof Roles)[]): void;
+function resetTheme(names?: (keyof Tokens)[]): void;
 
 interface ThemePatch {
   values?: { [N in keyof Tokens]?: Tokens[N] | `{${string}}` };
-  roles?: Record<string, string>;
 }
 ```
 
-`updateTheme` 在应用运行时把主题补丁 `patch` 合并进应用的覆盖：`values` 按名称设置令牌，每个值都是该令牌类型的值或一个引用；`roles`
-把角色映射到令牌上。对同一令牌或角色，后来的条目替换先前的条目，被文档拒绝的值也是如此（补丁按原样保存，该令牌于是读取下一层），其余保持不变。应用只有一个补丁：`nsh.json` 的 `"themeOverrides"`，
+`updateTheme` 在应用运行时把主题补丁 `patch` 合并进应用的覆盖：`values` 按名称设置令牌，每个值都是该令牌类型的值或一个引用。
+对同一令牌，后来的条目替换先前的条目，被文档拒绝的值也是如此（补丁按原样保存，该令牌于是读取下一层），其余保持不变。应用只有一个补丁：`nsh.json` 的 `"themeOverrides"`，
 再按调用顺序合并每次 `updateTheme`。覆盖优先于所选的上下文，引用在覆盖之后才解析，因此对基础令牌（`gray-1`）的覆盖会传到每个引用它的令牌。
 与 `setTheme` 一样，`token()`、引用这些令牌的类名、`nsh/base` 和 Rust 组件的 `theme()` 在本轮之后的那一帧读到新的值。嵌入方应用的
 [主题覆盖](../docs/tailwind.md#主题-token)仍然优先。
 
 补丁从不新增令牌：当前文档没有声明的名称的值（`undeclared-token`），或不符合令牌类型的值（`bad-value`），会被略过，等到声明它的文档生效时再次生效。
-映射到角色不读取的类型的令牌（`role-type`）会被略过，角色读取下一层。`updateTheme` 以 `ThemeDiagnostic` 返回它略过的内容，并逐条记录日志；
+`updateTheme` 以 `ThemeDiagnostic` 返回它略过的内容，并逐条记录日志；
 对象以外的参数抛出 `TypeError`。
 
-`resetTheme` 从应用的补丁中移除 `names` 中的令牌和角色，让它们重新读取下一层：所选的上下文，否则是文档；不传名字时清空补丁，
+`resetTheme` 从应用的补丁中移除 `names` 中的令牌，让它们重新读取下一层：所选的上下文，否则是文档；不传名字时清空补丁，
 包括 `"themeOverrides"` 的条目。重置从不复制值。Rust：`update_tokens` 和 `reset_tokens`（[主题](../docs/rust.md#主题)）。
 
 ```tsx
@@ -408,7 +382,7 @@ const said = updateTheme({ values: { primary: "#e11d48" } });
 resetTheme(["primary"]); // 恢复文档的 primary
 
 // 用文档中的另一个令牌绘制弹出层。
-updateTheme({ roles: { popover: "surface-overlay" } });
+updateTheme({ values: { popover: "{surface-overlay}" } });
 ```
 
 ## tokens
@@ -1318,7 +1292,7 @@ interface ThemeScopeProps {
 
 在作用域内，凡是跟随外观的都跟随作用域的外观：`dark:` 类、[`colorScheme()`](#colorscheme) 和组件的自适应颜色。在 iOS、macOS 和 Web 上，其中的平台控件也跟随它（文本输入的键盘和菜单、Web 视图、表单控件），Android 上的标签栏和桌面后端绘制的滚动指示器同样如此。作用域可以嵌套：由最近的设置了 `appearance` 的作用域决定，没有设置的作用域按其外层视图的外观显示。外观不改变任何令牌：要显示主题的深色值，作用域还要选择主题的浅色/深色修饰符（`modifiers={{ colorMode: "dark" }}`）。
 
-作用域的令牌是应用的同一个层叠，为它渲染的内容重新解析：它的 `modifiers` 选择叠加在外层所选上下文之上，它的 `theme` 补丁（`{ values, roles }`，与 [`updateTheme`](#updatetheme-resettheme) 接受的相同）位于外层所有补丁之后，引用最后解析。主题令牌的类、组件的主题、[`token()`](#token) 和 [`role()`](#role) 使用作用域的值。补丁只设置当前文档已有的令牌，只映射角色的补丁也会传到读取该角色的地方；文档没有的名称、不符合类型的值，以及映射到其他类型令牌的角色，会被略过并给出警告，所以存在的类在各处都相同。嵌套在内的作用域从外层作用域的令牌开始，应用主题的变化会传到作用域没有设置的每个令牌。
+作用域的令牌是应用的同一个层叠，为它渲染的内容重新解析：它的 `modifiers` 选择叠加在外层所选上下文之上，它的 `theme` 补丁（`{ values }`，与 [`updateTheme`](#updatetheme-resettheme) 接受的相同）位于外层所有补丁之后，引用最后解析。主题令牌的类、组件的主题和 [`token()`](#token) 使用作用域的值。补丁只设置当前文档已有的令牌；文档没有的名称和不符合类型的值会被略过并给出警告，所以存在的类在各处都相同。嵌套在内的作用域从外层作用域的令牌开始，应用主题的变化会传到作用域没有设置的每个令牌。
 
 设置了 `modifiers` 时，作用域为自己选择主题[修饰符](#setmodifier-modifier-modifiers)的上下文：在其中，`{ brand: "forest" }` 的令牌取 forest 上下文的值，它的 `theme` 叠加在其上，`modifier("brand")` 返回 `forest`。它没有指定的修饰符保持外层的上下文，所以 `setModifier("density", "compact")` 会传入作用域，嵌套在内的作用域在外层的选择之上加上自己的选择。主题没有的修饰符或上下文会被略过并给出警告；`.nsh/types/nsh/modifiers.d.ts` 的类型使其成为类型错误。
 

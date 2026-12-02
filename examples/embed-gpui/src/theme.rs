@@ -5,7 +5,7 @@
 //! names, so the conversion sets each of shadcn's tokens to the GPUI Kit
 //! color of its role, as GPUI Kit resolved it (with its fallbacks), and
 //! `radius` to GPUI Kit's: a theme patch (`docs/dev/theme-format.md`,
-//! section 8) the surfaces take as their host layer
+//! section 7) the surfaces take as their host layer
 //! ([`nsh_platform_gpui::AppView::set_theme_overrides`]), so the embedded
 //! components match the host's widgets exactly. A patch holds in every
 //! context the app picks, light and dark alike, so it is the current mode's

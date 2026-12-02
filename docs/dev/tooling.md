@@ -19,16 +19,14 @@
   component it names and generic ones are inferred: `native-pipeline.md`), `nsh/globals.d.ts` (console, timers,
   frames, the web APIs and the control flow components `If` / `Each`), and from the bundler `nsh/assets.d.ts` (what
   image and font imports give), `nsh/set-assets.d.ts` (`nsh_bundler::set_assets_declaration`: each file the UI sets
-  ship declared by its URL, `asset:/@<package>/<path>`, as importing it gives it), and the three theme files, built from the active theme document
+  ship declared by its URL, `asset:/@<package>/<path>`, as importing it gives it), and the two theme files, built from the active theme document
   (`theme-format.md`: the app's `nsh.json` `"theme"`, else the first a UI set registers, else the fallback, under
-  `"themeOverrides"`; `nsh_bundler::app_theme`) and the sets' role declarations: `nsh/tokens.d.ts`
+  `"themeOverrides"`; `nsh_bundler::app_theme`): `nsh/tokens.d.ts`
   (`nsh_bundler::tokens_declaration`: `interface Tokens` of `nsh`, each token by name with its TS value type (`nsh_core::element::token_ts_type`: the canonical JSON form
   `token()` gives, compounds as objects of their members, durations as `` `${number}ms` ``) and its
   doc as a comment, which types `token()`, with `interface TokenKinds`, each token's value type, which types
-  `tokens.get`), `nsh/modifiers.d.ts` (`nsh_bundler::modifiers_declaration`: `interface ThemeModifiers` of `nsh`, each
-  modifier with its contexts as a union of string literals) and `nsh/roles.d.ts` (`nsh_bundler::roles_declaration`:
-  `interface Roles` of `nsh`, the roles the UI sets register and the core's own, `description::roles`, each with its
-  TS value type and its doc, which says whether it is required, which types `role()`). `nsh init` and every command
+  `tokens.get`) and `nsh/modifiers.d.ts` (`nsh_bundler::modifiers_declaration`: `interface ThemeModifiers` of `nsh`,
+  each modifier with its contexts as a union of string literals). `nsh init` and every command
   that writes them print the theme's diagnostics (`init::theme_types`), each naming its file and JSON pointer; a theme
   member the build cannot read (a missing file) is printed too, and the types are then the sets' document's. Each
   file declares its own names; the `import type` lines between them are worked out
@@ -94,15 +92,13 @@ and the integrities (`npm view @typescript/typescript-<os>-<arch>@<version> dist
 ### `nsh theme`
 
 `crates/nsh-cli/src/theme.rs` (user docs: `website/docs/cli.md`, "nsh theme") calls the theme format's one
-implementation and restates none of its rules (`theme-format.md`, sections 11 and 12). `nsh theme convert <OLD>
+implementation and restates none of its rules (`theme-format.md`, sections 10 and 11). `nsh theme convert <OLD>
 [--over <BASE>] [-o <NEW>]` is nsh-core's converter (`theme_convert::convert`; `--over nsh/base` names nsh-base's old
 default, `theme_convert::OLD_DEFAULT`): it writes the document either way and exits 1 on an error diagnostic.
 `nsh theme check <FILE> [--app <DIR>]` reads a document, resolves it at its defaults and its references under every
-combination of one context per modifier, and checks its roles against the core's role table
-(`Tokens::resolve_with_roles`: the core's roles, the UI sets' and Tailwind's patterns); `--app` describes the app's
-Rust crates for their sets' roles. With `--patch` (which needs `--app`) `FILE` is an override patch, checked against
-the app's active document. Each diagnostic prints as `<severity> <code> <pointer>: <message>`, and the command exits 1
-on any error or `role-unmapped`, else 0. The tests are `crates/nsh-cli/tests/cli/theme_format.rs`, with their
+combination of one context per modifier. With `--patch` (which needs `--app`) `FILE` is an override patch, checked
+against the active document of the app in `<DIR>`, whose Rust crates it describes for their sets' documents. Each diagnostic prints as `<severity> <code> <pointer>: <message>`, and the command exits 1
+on any error, else 0. The tests are `crates/nsh-cli/tests/cli/theme_format.rs`, with their
 fixtures in `crates/nsh-cli/tests/fixtures/theme-format/`.
 
 ## Project files
@@ -1134,9 +1130,10 @@ program that describes them, builds the hosts and runners with them, and does ev
     it registers, `theme_documents` (`{ json, fallback }`: each as written, its own `Registry::theme_document`s,
     then its `fallback_theme_document`s, marked), of which the bundler and `nsh` take the active one as the core
     does with `description::theme_document`; and the
-    roles it registers, `roles` (`Registry::roles`: each `RoleDeclaration`'s name, value type, doc and `required`, of
-    every role its components draw with, mapped or not), which `description::roles` merges with the core's own. Format
-    8; a description of another format, 7 included, is refused, naming both; and its class
+    look schemas it registers, `lookSchemas` (`Registry::look_schemas`: each `ComponentLookSchema`'s library,
+    component, axes and fields), which the description lists again at its top with the core's own
+    (`description::look_schemas`), each once. Format 9; a description of another format, 8 included, is refused,
+    naming both; and its class
     extensions, `classExtensions` (`ClassExtensionDescription`: the class's name, Rust type and type parameters, the
     method lines and the extension's Rust type), which `.nsh/types` adds to the class's other declarations, with the
     Rust type of each class it exports, `classTypes`, and of each component it registers, `componentTypes`);

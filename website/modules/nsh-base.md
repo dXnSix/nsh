@@ -302,20 +302,20 @@ walkthroughs, see the [Navigation guide](../docs/navigation.md) and [Forms and k
 
 In Rust, `theme()` reads the app's theme (`theme().primary`, `theme().radius`), the same tokens TSX's
 [theme classes](../docs/tailwind.md#theme-tokens) use: shadcn's 31 colors, `radius`, `font-sans` and `font-mono`, one
-value each (an `Hsla`, `radius` in points), each read through the role of its name. What reads it runs again when one
-of its roles changes. `nsh/base`'s default theme is a [theme document](../docs/rust.md#theme-documents-and-typed-keys),
+value each (an `Hsla`, `radius` in points), from the token of its name. What reads it runs again when one of those
+tokens changes. `nsh/base`'s default theme is a [theme document](../docs/rust.md#theme-documents-and-typed-keys),
 shadcn's `neutral`, light by default, its dark values the `dark` context of its `colorMode` modifier
 (`set_modifier("colorMode", "dark")` shows them); it is the theme of an app whose own theme and UI sets have none.
 An app changes some of its tokens with `update_tokens(patch)`, tokens by name, and `reset_tokens(names)` puts them
 back; an app's theme document takes the default theme's place whole.
 
-### Theme roles
+### What NSH draws with
 
-What NSH draws itself reads the theme through **roles**: `theme()`'s fields, the mobile tab bar's tint, the default
-font, and the platforms' own controls (Linux's menus, iOS's and Android's alerts). A role is the name of what is drawn,
-and reads the token of that name unless the theme maps it onto another token:
+What NSH draws itself takes its colors, radius and fonts from a **look**: `theme()`'s fields, the mobile tab bar's
+tint, the default font, and the platforms' own controls (Linux's menus, iOS's and Android's alerts). Each field is the
+theme's token of its name, unless the app gives a look of its own:
 
-| Role | Drawn by |
+| Token | Drawn by |
 |---|---|
 | `background`, `foreground` | `theme().background` / `foreground`; a GPUI app's surface embedded in its host's theme |
 | `card`, `card-foreground`, `secondary`, `secondary-foreground`, `muted`, `input`, `chart-1` … `chart-5`, `sidebar` … `sidebar-ring` | the `theme()` fields of those names |
@@ -336,34 +336,23 @@ and reads the token of that name unless the theme maps it onto another token:
 | `font-sans` | the default font of every text; `theme().font_sans` |
 | `font-mono` | `theme().font_mono` |
 
-`selection`, `success`, `warning`, `info`, `highlight`, `diff-added`, `diff-deleted` and the `syntax-*` roles have no
+`selection`, `success`, `warning`, `info`, `highlight`, `diff-added`, `diff-deleted` and the `syntax-*` names have no
 token in the default theme: each part draws its own color until the theme document has a token of that name
-(`"warning": { "kind": "color", "value": "#b45309" }` in its `tokens`) or maps the role onto one of its own (its
-`"roles": { "warning": "caution" }`, or the overrides' `"roles"`). The parts draw `highlight` and a diff's tints
-translucent; the token is the solid color.
+(`"warning": { "kind": "color", "value": "#b45309" }` in its `tokens`, or `"value": "{caution}"` for one of its own).
+The parts draw `highlight` and a diff's tints translucent; the token is the solid color.
 
-The roles resolve in the active theme document alone, as any library's do: a document that neither maps one of the
-other roles nor has a token of its name draws that color transparent and `radius` as 0, never the default theme's
-value. A theme with names of its own maps every role it wants drawn.
+A theme with names of its own gives these names as references: with `"popover": { "kind": "color", "value":
+"{surface-overlay}" }` beside its `surface-overlay`, `theme().popover` is `surface-overlay`, and `nsh/base`'s
+components, the tab bar and the platforms' controls draw in the design system, through every context and override. The
+other names a document does not declare are drawn in the default look's values, shadcn's light `neutral` ones.
 
-A role is no token: it reads the token the theme maps it onto, else the token of its name, and a class reads it the
-same way (`bg-popover` draws `surface-overlay` under `"roles": { "popover": "surface-overlay" }`; [Theme
-tokens](../docs/tailwind.md#theme-tokens)), so a role that resolves to no token is no class. TSX reads a role with
-[`role()`](./nsh.md#role) from `nsh`. In Rust, a role is a constant of a kind, an `nsh_core::element::Role`: the
-ones above are in `nsh_base::role` (`role::POPOVER.name()` is `"popover"`; the colors are `Role`s, which read an
-`Hsla`, `role::RADIUS` a `NumberRole`, `role::FONT_SANS` and `role::FONT_MONO` `FontRole`s), and `role::all()` lists
-their declarations, 48 of them, none required, which `nsh/base`'s registry registers. `role(role::POPOVER)` reads one
-where it is used, and `tokens().role(role::POPOVER)` from tokens in hand: the token the theme maps it onto, else the
-one of its name. A mapping onto a token of another kind than the role reads is reported and left out. A crate with
-components of its own declares the roles they draw with in `nsh_core::roles!` (`pub BANNER: Role = "banner"`), with
-their kinds: a role is its name, whoever declares it. The platforms' controls take the theme's colors only when the
-app has a theme of its own (`Tokens::is_themed`, which the core sets); an app on the default theme keeps the system's
-alert colors.
-
-A registered [theme document](../docs/rust.md#theme-documents-and-typed-keys) maps roles onto its own tokens (its `"roles"`), and
-`theme()`'s fields then read those tokens: with a design system that maps `role::POPOVER` onto `surface-overlay`,
-`theme().popover` is `surface-overlay`, and `nsh/base`'s components, the tab bar and the platforms' controls draw in
-the design system.
+In Rust the look is a struct: `nsh_base::BaseLook` for `nsh/base`, which `theme()` returns, and
+`nsh_core::element::CoreLook` for the default font, the tab bar and the platforms' controls. An app or a design system
+can give a whole one instead of tokens, with a `BaseLookProvider` and a `CoreLookProvider`
+([Looks](../docs/rust.md#theme-documents-and-typed-keys)). TSX reads the tokens themselves, with
+[`token()`](./nsh.md#token) from `nsh` or in classes ([Theme tokens](../docs/tailwind.md#theme-tokens)). The platforms'
+controls take the theme's colors only when the app has a theme of its own (`Tokens::is_themed`, which the core sets);
+an app on the default theme keeps the system's alert colors.
 
 ## Controls
 

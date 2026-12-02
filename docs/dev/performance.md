@@ -1755,7 +1755,7 @@ tokens sends the platforms' own controls: on the base, the appearance changed no
 action marks the theme pending (`Core::set_modifier`, `Core::update_tokens`), and `Core::install_theme` then:
 
 1. re-runs `nsh_theme::resolve` over the whole document. This is O(tokens + references + context and patch
-   entries), as `theme-format.md`'s layer table (section 9) specifies. Per token it clones the value and builds
+   entries), as `theme-format.md`'s layer table (section 8) specifies. Per token it clones the value and builds
    three strings for messages (the pointer, the place and the subject) whether or not a diagnostic follows. It
    validates the value and checks its references, then walks every reference against the final values (`targets`,
    `advance`, `value::substitute`);
@@ -1800,8 +1800,8 @@ without these checks.
   `updateTheme` O(changed + dependents).
 - Build `resolve`'s and the reader's pointer and message strings only when a diagnostic is pushed, a constant
   factor on every path above.
-- Update `ClassTokens` in place when only values changed (`same_names`, same roles): replace the changed entries
-  of `values`, and keep `roles`, `rows` and `by_last`, which depend only on names, types and mappings.
+- Update `ClassTokens` in place when only values changed (`same_names`): replace the changed entries of `values`,
+  and keep `rows` and `by_last`, which depend only on names and types.
 - Cache the resolved state (`Resolved`, `Tokens`, `ClassTokens`) per selection for the active document and patches.
   Toggling `colorMode` back and forth then costs a lookup and the restyle.
 
