@@ -7696,7 +7696,7 @@ fn a_base_plot_draws_its_marks_from_the_rows() {
     // The area: its fill, the price line and down to the bottom edge.
     assert_eq!(
         area.ops[0],
-        CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x0000_ff80)))
+        CanvasOp::FillStyle(Paint::Color(blue.with_alpha_value(0.5)))
     );
     assert_eq!(
         &points(&area.ops)[..5],
