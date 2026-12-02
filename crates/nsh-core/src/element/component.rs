@@ -1941,8 +1941,8 @@ impl Registry {
     }
 
     /// Registers the set's theme document `json` (`include_str!` of it), in
-    /// the theme format (`docs/dev/theme-format.md`): the app's tokens,
-    /// modifiers and roles when the app has no theme of its own and this
+    /// the theme format (`docs/dev/theme-format.md`): the app's tokens
+    /// and modifiers when the app has no theme of its own and this
     /// set is the first, in the host's set order, to register one
     /// ([`super::theme`](super::theme)). Documents are never merged.
     ///

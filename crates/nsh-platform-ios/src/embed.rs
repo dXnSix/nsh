@@ -437,8 +437,8 @@ pub unsafe extern "C" fn nsh_app_register_font(
 }
 
 /// The embedding app's theme overrides: a theme patch,
-/// `{ "values": { token → value }, "roles": { role → token } }`
-/// (`docs/dev/theme-format.md`, section 8), the host layer above the app's
+/// `{ "values": { token → value } }`
+/// (`docs/dev/theme-format.md`, section 7), the host layer above the app's
 /// theme and its own overrides ([`crate::AppView::set_theme_overrides`]).
 /// Each call replaces the whole layer; `NULL` clears it, giving the app its
 /// own theme back. Applies at once (classes naming the tokens are resolved

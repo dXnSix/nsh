@@ -176,7 +176,7 @@ impl JsValue for ScopeModifiers {
 }
 
 /// In TS a theme patch's object (`ThemePatch`, as `updateTheme` takes
-/// one): `{ values?, roles? }`. What it cannot read is logged and left out.
+/// one): `{ values? }`. What it cannot read is logged and left out.
 impl JsValue for Patch {
     fn ts_type(_types: &mut TsTypes) -> String {
         "ThemePatch".into()

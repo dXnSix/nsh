@@ -2,8 +2,8 @@
 //! diagnostics.
 //!
 //! A theme document (`docs/dev/theme-format.md`, read by `nsh-theme`)
-//! declares tokens with a value type and a value, modifiers whose contexts
-//! change token values, and roles. One document is active at a time:
+//! declares tokens with a value type and a value, and modifiers whose
+//! contexts change token values. One document is active at a time:
 //!
 //! 1. the app's theme: [`super::Root::theme`] or `nsh.json`'s `"theme"`,
 //!    replaced at run time by [`super::set_theme`] (TS: `setTheme`);

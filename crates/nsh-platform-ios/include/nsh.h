@@ -128,9 +128,9 @@ void nsh_app_set_font_scale(NshApp *app, float scale);
 char *_Nullable nsh_app_register_font(NshApp *app, const uint8_t *_Nullable bytes, size_t len);
 
 /// The embedding app's theme overrides: a theme patch,
-/// `{ "values": { token: value }, "roles": { role: token } }`
-/// (`docs/dev/theme-format.md`, section 8), the host layer above the app's
-/// theme and its own overrides. Its values and role mappings win in every
+/// `{ "values": { token: value } }`
+/// (`docs/dev/theme-format.md`, section 7), the host layer above the app's
+/// theme and its own overrides. Its values win in every
 /// context the app picks (light and dark alike); a name the app's theme does
 /// not declare is logged and left out. Each call replaces the whole layer;
 /// NULL clears it, giving the app its own theme back. Applies at once and to

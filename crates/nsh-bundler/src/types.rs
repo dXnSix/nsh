@@ -57,7 +57,7 @@ pub fn type_definitions() -> Vec<(String, String)> {
 }
 
 /// The TypeScript type of a value of `value_type`, or `unknown` for a
-/// token the active document doesn't declare: what `token()`, `role()` and
+/// token the active document doesn't declare: what `token()` and
 /// `tokens.get` of `nsh` give (`nsh_core::element::token_ts_type`).
 fn ts_type(value_type: Option<nsh_core::element::ValueType>) -> &'static str {
     value_type.map_or("unknown", nsh_core::element::token_ts_type)

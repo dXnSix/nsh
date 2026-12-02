@@ -256,8 +256,8 @@ pub(crate) enum Action {
     /// Picks the context of a theme modifier: its name, the context's
     /// ([`super::set_modifier`]).
     SetModifier(Box<str>, Box<str>),
-    /// Removes these names from the app's overrides, as tokens and as
-    /// roles (`None`: every entry; [`super::reset_tokens`]).
+    /// Removes these tokens from the app's overrides (`None`: every one;
+    /// [`super::reset_tokens`]).
     ResetTokens(Option<Vec<Box<str>>>),
     /// Sets the app's translations ([`crate::i18n`]).
     Translations(crate::i18n::Translations),

@@ -1977,8 +1977,8 @@ impl EngineControl {
     }
 
     /// Sets the embedding app's overrides, the host layer: a theme patch
-    /// (`docs/dev/theme-format.md`, section 8) above the app's own
-    /// overrides, so its values and role mappings win over the app's. The
+    /// (`docs/dev/theme-format.md`, section 7) above the app's own
+    /// overrides, so its values win over the app's. The
     /// layer is one patch: each `Some` replaces it whole, here or through
     /// [`EngineControl::set_theme_overrides`], and `None` from either
     /// clears it, giving the app its own theme back. What the active
@@ -1990,7 +1990,7 @@ impl EngineControl {
     }
 
     /// [`EngineControl::set_tokens`] with a patch's text,
-    /// `{ "values": { token → value }, "roles": { role → token } }`, read
+    /// `{ "values": { token → value } }`, read
     /// here, on the caller's thread (`None`: clears the host layer).
     /// Returns the read's diagnostics, also logged (`nsh::theme`). Text that
     /// is no patch (`not-a-document`: no JSON, or no JSON object) changes
