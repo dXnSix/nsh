@@ -13,10 +13,10 @@
 //!   ([`DesignWindow::handle`]: `"context"`, the Core Animation context, on
 //!   macOS; `"hwnd"` on Windows; `"wayland"`, the window's number, on Linux), and
 //!   `{"surface":{"id":…,"gone":true}}` when it closed ([`report`]).
-//! - The tool's `pointer`, `wheel`, `key` and `resize` messages are the
-//!   platform's input, delivered to that window ([`INPUT`]); every other
-//!   message is the app's, taken with `design.next()`, and what the app
-//!   sends (`design.send()`) goes to the tool.
+//! - The tool's `pointer`, `wheel`, `key`, `resize`, `viewport` and `live`
+//!   messages are the platform's input, delivered to that window ([`INPUT`]);
+//!   every other message is the app's, taken with `design.next()`, and what
+//!   the app sends (`design.send()`) goes to the tool.
 //! - When the connection closes, the tool has gone: the platform stops the
 //!   app.
 //!
@@ -135,11 +135,46 @@ fn has_live_js_prop_overrides() -> bool {
 /// from the window's content's top left), `{"wheel":{"id","x","y","dx",
 /// "dy"}}` (content moves up for a positive `dy`), `{"key":{"id","down",
 /// "key","shift","control","alt","meta","repeat"}}` (a key as the DOM names
-/// it), `{"resize":{"id","width","height"}}` and
+/// it), `{"resize":{"id","width","height"}}`,
 /// `{"viewport":{"id","x","y","width","height","scale"}}` (a cropped,
 /// high-DPI live slice in content points, or `{"viewport":{"id"}}` to reset
-/// to the full window at display backing scale).
-pub const INPUT: [&str; 5] = ["pointer", "wheel", "key", "resize", "viewport"];
+/// to the full window at display backing scale), and
+/// `{"live":{"id":"mounted","active":true|false}}` (attaches or detaches the
+/// mounted design window in the OS compositor).
+pub const INPUT: [&str; 6] = ["pointer", "wheel", "key", "resize", "viewport", "live"];
+
+/// Optional environment variable overriding [`connect`]'s initial connection
+/// deadline in milliseconds (default `30_000` ms, clamped `>= 200` ms).
+pub const CONNECT_TIMEOUT: &str = "NSH_DESIGN_CONNECT_TIMEOUT_MS";
+
+const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
+const MIN_CONNECT_TIMEOUT_MS: u64 = 200;
+
+fn parse_connect_timeout_ms(raw: Option<&str>) -> Duration {
+    let ms = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok())
+        .map_or(DEFAULT_CONNECT_TIMEOUT_MS, |ms| {
+            ms.max(MIN_CONNECT_TIMEOUT_MS)
+        });
+    Duration::from_millis(ms)
+}
+
+fn connect_timeout() -> Duration {
+    parse_connect_timeout_ms(std::env::var(CONNECT_TIMEOUT).ok().as_deref())
+}
+
+#[cfg(unix)]
+fn parent_orphaned() -> bool {
+    // SAFETY: `getppid` is unconditionally safe and thread-safe on POSIX.
+    unsafe { libc::getppid() == 1 }
+}
+
+#[cfg(not(unix))]
+fn parent_orphaned() -> bool {
+    false
+}
 
 /// What the platform does for the connection.
 pub struct DesignHooks {
@@ -178,23 +213,54 @@ pub fn endpoint() -> Option<String> {
 
 /// Makes this process a design host connected to the tool at `endpoint`
 /// ([`endpoint`]): a thread connects (the tool may start listening after
-/// the app starts), says hello and hands on the tool's messages. Called
-/// once, by the platform, before the app starts; `false` when it was
-/// called before.
+/// the app starts, up to [`CONNECT_TIMEOUT`]), says hello and hands on the
+/// tool's messages. Called once, by the platform, before the app starts;
+/// `false` when it was called before.
 pub fn connect(endpoint: String, hooks: DesignHooks) -> bool {
     if ATTACHED.set(()).is_err() {
         return false;
     }
+    spawn_connection(endpoint, connect_timeout(), hooks)
+}
+
+fn spawn_connection(endpoint: String, timeout: Duration, hooks: DesignHooks) -> bool {
     std::thread::Builder::new()
         .name("nsh-design".to_owned())
         .spawn(move || {
+            let started = Instant::now();
             let reader = loop {
-                match open(&endpoint) {
+                let per_try = timeout
+                    .saturating_sub(started.elapsed())
+                    .clamp(Duration::from_millis(50), Duration::from_secs(1));
+                match open(&endpoint, per_try) {
                     Ok((reader, writer)) => {
                         *LINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
                         break reader;
                     }
-                    Err(_) => std::thread::sleep(Duration::from_millis(200)),
+                    Err(_) => {
+                        if started.elapsed() >= timeout || parent_orphaned() {
+                            log::warn!(
+                                target: "nsh::design",
+                                "design tool did not accept connection before timeout or parent exited; stopping"
+                            );
+                            (hooks.closed)();
+                            return;
+                        }
+                        let sleep_for = timeout
+                            .saturating_sub(started.elapsed())
+                            .min(Duration::from_millis(200));
+                        if !sleep_for.is_zero() {
+                            std::thread::sleep(sleep_for);
+                        }
+                        if started.elapsed() >= timeout || parent_orphaned() {
+                            log::warn!(
+                                target: "nsh::design",
+                                "design tool did not accept connection before timeout or parent exited; stopping"
+                            );
+                            (hooks.closed)();
+                            return;
+                        }
+                    }
                 }
             };
             log::info!(target: "nsh::design", "connected to the design tool");
@@ -232,12 +298,26 @@ fn hello(token: Option<&str>) -> JsonValue {
 }
 
 /// A connection to `endpoint`: its reading and writing halves.
-fn open(endpoint: &str) -> std::io::Result<(Box<dyn BufRead + Send>, Box<dyn Line>)> {
+fn open(
+    endpoint: &str,
+    tcp_timeout: Duration,
+) -> std::io::Result<(Box<dyn BufRead + Send>, Box<dyn Line>)> {
     if let Some(address) = endpoint.strip_prefix("tcp:") {
-        let stream = std::net::TcpStream::connect(address)?;
-        let _ = stream.set_nodelay(true);
-        let writer = stream.try_clone()?;
-        return Ok((Box::new(BufReader::new(stream)), Box::new(writer)));
+        use std::net::ToSocketAddrs as _;
+        let mut last_err = None;
+        for addr in address.to_socket_addrs()? {
+            match std::net::TcpStream::connect_timeout(&addr, tcp_timeout) {
+                Ok(stream) => {
+                    let _ = stream.set_nodelay(true);
+                    let writer = stream.try_clone()?;
+                    return Ok((Box::new(BufReader::new(stream)), Box::new(writer)));
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        return Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "no socket addresses")
+        }));
     }
     #[cfg(unix)]
     {
@@ -3228,5 +3308,96 @@ mod format_tests {
 
         // Clean up thread-local hook.
         set_js_prop_override_hook(None);
+    }
+
+    #[test]
+    fn live_message_is_recognized_as_input() {
+        assert_eq!(
+            INPUT,
+            ["pointer", "wheel", "key", "resize", "viewport", "live"]
+        );
+        assert!(is_input(
+            &json!({ "live": { "id": "mounted", "active": true } })
+        ));
+        assert!(is_input(
+            &json!({ "live": { "id": "mounted", "active": false } })
+        ));
+        assert!(!is_input(&json!({ "mount": { "id": "item-1" } })));
+    }
+
+    #[test]
+    fn connect_timeout_parses_and_clamps_values() {
+        assert_eq!(
+            parse_connect_timeout_ms(None),
+            Duration::from_millis(30_000)
+        );
+        assert_eq!(
+            parse_connect_timeout_ms(Some("")),
+            Duration::from_millis(30_000)
+        );
+        assert_eq!(
+            parse_connect_timeout_ms(Some("invalid")),
+            Duration::from_millis(30_000)
+        );
+        assert_eq!(
+            parse_connect_timeout_ms(Some("0")),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            parse_connect_timeout_ms(Some("50")),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            parse_connect_timeout_ms(Some("250")),
+            Duration::from_millis(250)
+        );
+    }
+
+    #[test]
+    fn connect_times_out_and_invokes_closed_hook_against_dead_tcp_port() {
+        struct EnvGuard(Option<String>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: restores test-local timeout override on teardown.
+                unsafe {
+                    match &self.0 {
+                        Some(prev) => std::env::set_var(CONNECT_TIMEOUT, prev),
+                        None => std::env::remove_var(CONNECT_TIMEOUT),
+                    }
+                }
+            }
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let _guard = EnvGuard(std::env::var(CONNECT_TIMEOUT).ok());
+        // SAFETY: isolated timeout env var read synchronously below.
+        unsafe { std::env::set_var(CONNECT_TIMEOUT, "250") };
+        assert_eq!(connect_timeout(), Duration::from_millis(250));
+
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let endpoint = format!("tcp:127.0.0.1:{dead_port}");
+        let hooks = DesignHooks {
+            input: Box::new(|_| {}),
+            closed: Box::new(move || {
+                let _ = closed_tx.send(());
+            }),
+        };
+        let started = Instant::now();
+        #[cfg(not(unix))]
+        let spawned = connect(endpoint, hooks);
+        #[cfg(unix)]
+        let spawned = spawn_connection(endpoint, connect_timeout(), hooks);
+        assert!(spawned);
+        closed_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("closed hook must fire after NSH_DESIGN_CONNECT_TIMEOUT_MS elapses");
+        assert!(
+            started.elapsed() >= Duration::from_millis(180),
+            "closed hook fired too early: {:?}",
+            started.elapsed()
+        );
     }
 }

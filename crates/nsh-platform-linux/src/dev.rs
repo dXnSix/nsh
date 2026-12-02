@@ -84,16 +84,138 @@ thread_local! {
 
 static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
 
+/// Tracks `--background` dev-server connection lifecycle so test hosts exit
+/// cleanly (`0`) once an established `--dev-server` session disconnects, or
+/// exit (`1`) if initial connection fails continuously past 15 seconds.
+#[derive(Clone)]
+struct BackgroundExitWatch(Option<Arc<(Mutex<BgConnState>, std::sync::Condvar)>>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BgConnState {
+    Connecting,
+    Connected,
+    Stopped,
+}
+
+impl BackgroundExitWatch {
+    const INITIAL_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+    fn start_if_background() -> Self {
+        if !launched_with_background_flag(std::env::args_os().skip(1)) {
+            return Self(None);
+        }
+        let shared = Arc::new((
+            Mutex::new(BgConnState::Connecting),
+            std::sync::Condvar::new(),
+        ));
+        let watched = shared.clone();
+        let _ = std::thread::Builder::new()
+            .name("nsh-dev-bg-watch".into())
+            .spawn(move || {
+                let (lock, cvar) = &*watched;
+                let deadline = std::time::Instant::now() + Self::INITIAL_CONNECT_TIMEOUT;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while *state == BgConnState::Connecting {
+                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        log::error!(
+                            "dev server did not accept initial connection within 15s in --background mode; exiting"
+                        );
+                        std::process::exit(1);
+                    };
+                    let (next, _) = cvar
+                        .wait_timeout(state, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = next;
+                }
+            });
+        Self(Some(shared))
+    }
+
+    fn is_active(&self) -> bool {
+        self.0.is_some()
+    }
+
+    fn on_connected(&self) {
+        if let Some(shared) = &self.0 {
+            let (lock, cvar) = &**shared;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if *state == BgConnState::Connecting {
+                *state = BgConnState::Connected;
+                cvar.notify_all();
+            }
+        }
+    }
+
+    fn on_disconnected(&self) {
+        if let Some(shared) = &self.0 {
+            let (lock, _) = &**shared;
+            let state = *lock.lock().unwrap_or_else(|e| e.into_inner());
+            if state == BgConnState::Connected {
+                log::info!("dev server disconnected in --background mode; exiting");
+                std::process::exit(0);
+            }
+        }
+    }
+
+    fn stop(&self) {
+        if let Some(shared) = &self.0 {
+            let (lock, cvar) = &**shared;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *state = BgConnState::Stopped;
+            cvar.notify_all();
+        }
+    }
+}
+
+fn launched_with_background_flag<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let Some(flag) = arg.as_ref().to_str() else {
+            continue;
+        };
+        if flag == "--background" {
+            return true;
+        }
+        if matches!(
+            flag,
+            "--dev-server"
+                | "--bundle"
+                | "--app-id"
+                | "--data-dir"
+                | "--name"
+                | "--icon"
+                | "--window-size"
+                | "--activation-policy"
+                | "--display"
+                | "--schemes"
+                | "--idiom"
+                | "--points-per-cell"
+                | "--log-file"
+        ) || (flag.starts_with('-') && !flag.starts_with("--"))
+        {
+            let _ = iter.next();
+        }
+    }
+    false
+}
+
 /// A connection to a dev server, loading its bundles into one view.
 /// Dropping it (with its [`AppView`]) stops the client.
 pub(crate) struct DevSession {
     key: u64,
     /// Keeps the client (and its thread) alive.
     _client: Arc<DevClient>,
+    bg_watch: BackgroundExitWatch,
 }
 
 impl Drop for DevSession {
     fn drop(&mut self) {
+        self.bg_watch.stop();
         let key = self.key;
         // Dropped during thread teardown: the map may be gone already.
         let ui = SESSIONS
@@ -180,8 +302,15 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
         |model| surface.set_test_model(Some(model)),
         || Box::new(crate::agent::LinuxNative::new(key_of_surface)),
     );
+    let bg_watch = BackgroundExitWatch::start_if_background();
+    let bg_watch_events = bg_watch.clone();
     let tests = tester.clone();
     let started = DevClient::start(url, host, move |event| {
+        match &event {
+            DevEvent::Connected => bg_watch_events.on_connected(),
+            DevEvent::Disconnected => bg_watch_events.on_disconnected(),
+            _ => {}
+        }
         // Taken off the main thread: a step waits for what it does there.
         let Some(event) = tests.event(event) else {
             return;
@@ -207,9 +336,15 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
             *view.dev.borrow_mut() = Some(DevSession {
                 key,
                 _client: client,
+                bg_watch,
             });
         }
         Err(err) => {
+            bg_watch.stop();
+            if bg_watch.is_active() {
+                log::error!("cannot start the dev client in --background mode: {err}");
+                std::process::exit(1);
+            }
             log::error!("cannot start the dev client: {err}");
             hide_status(&ui);
             show_error(&ui, "Cannot connect", &err.to_string(), true);
@@ -658,7 +793,7 @@ fn hide_error(ui: &RefCell<DevUi>) {
 
 #[cfg(test)]
 mod tests {
-    use super::asset_base;
+    use super::{asset_base, launched_with_background_flag};
 
     #[test]
     fn asset_base_from_ws_url() {
@@ -671,5 +806,17 @@ mod tests {
             Some("https://dev.example.com/assets/")
         );
         assert_eq!(asset_base("http://x/ws"), None);
+    }
+
+    #[test]
+    fn background_flag_detection_skips_option_values() {
+        assert!(launched_with_background_flag([
+            "--dev-server",
+            "ws://127.0.0.1:8790/ws",
+            "--background",
+        ]));
+        assert!(!launched_with_background_flag(
+            ["--app-id", "--background",]
+        ));
     }
 }

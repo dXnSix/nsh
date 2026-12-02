@@ -2920,9 +2920,9 @@ impl RustApp {
             let Ok(rest) = path.strip_prefix(dir) else {
                 return false;
             };
-            !rest.starts_with("target")
-                && !rest.starts_with(".nsh")
-                && !rest.starts_with(".git")
+            !rest
+                .components()
+                .any(|c| crate::dev::is_ignored_watch_component(c.as_os_str()))
                 && !crate::dev::in_nested_checkout(dir, path)
                 && (rest.starts_with("assets")
                     || path.extension().is_some_and(|e| e == "rs")
@@ -2948,14 +2948,26 @@ impl RustApp {
         self.watch_ignored.iter().any(|dir| path.starts_with(dir))
     }
 
-    /// Watches the app's Rust code with `watcher`.
-    fn watch_with(&self, watcher: &mut impl notify::Watcher) -> anyhow::Result<()> {
+    /// Watches the app's Rust code selectively with `watcher`.
+    fn watch_with(
+        &self,
+        watcher: &mut impl notify::Watcher,
+        selective: &mut crate::dev::SelectiveRoots,
+    ) -> anyhow::Result<()> {
         for dir in &self.watched {
-            watcher
-                .watch(dir, notify::RecursiveMode::Recursive)
+            selective
+                .watch_root(watcher, dir)
                 .with_context(|| format!("watch {}", dir.display()))?;
         }
         Ok(())
+    }
+
+    fn build_watch_filter(&self) -> crate::dev::WatchFilter {
+        let mut ignored = self.watch_ignored.clone();
+        if let Ok(target) = self.target_dir() {
+            ignored.push(target);
+        }
+        crate::dev::WatchFilter::new(self.watched.iter().cloned(), ignored)
     }
 
     /// Reports `error` (a build of the code just saved failed) and waits for
@@ -2964,13 +2976,17 @@ impl RustApp {
         ui::report(error);
         ui::detail(ui::dim("fix the code and save: nsh builds it again"));
         let (tx, rx) = std::sync::mpsc::channel();
+        let filter = self.build_watch_filter();
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if let Ok(event) = event {
+                if let Ok(mut event) = event
+                    && filter.should_keep_event(&mut event)
+                {
                     let _ = tx.send(event);
                 }
             })?;
-        self.watch_with(&mut watcher)?;
+        let mut selective = crate::dev::SelectiveRoots::new(self.watch_ignored.clone());
+        self.watch_with(&mut watcher, &mut selective)?;
         loop {
             if ui::stop_requested() {
                 return Ok(());
@@ -2982,11 +2998,13 @@ impl RustApp {
                     bail!("stopped watching the app's Rust code");
                 }
             };
+            let discovered = selective.absorb_new_subdirs(&mut watcher, &event.paths);
             // Reads (inotify reports them) change nothing.
             if !matches!(event.kind, notify::EventKind::Access(_))
                 && event
                     .paths
                     .iter()
+                    .chain(discovered.iter())
                     .any(|p| self.is_rust(p) && !self.in_watch_ignore(p))
             {
                 // Editors save in several writes: let them settle.
@@ -4347,7 +4365,7 @@ opt-level = \"s\"
     /// Cargo build (a directory several checkouts or CI jobs share), else
     /// the app's own `target` (the workspace is `<app>/.nsh/rust`), where its
     /// crates build with `cargo` too.
-    fn target_dir(&self) -> anyhow::Result<PathBuf> {
+    pub(crate) fn target_dir(&self) -> anyhow::Result<PathBuf> {
         target_dir(&self.workspace, env::var_os("CARGO_TARGET_DIR"))
     }
 
@@ -4624,13 +4642,17 @@ opt-level = \"s\"
         mut stop: impl FnMut() -> anyhow::Result<bool>,
     ) -> anyhow::Result<()> {
         let (tx, rx) = std::sync::mpsc::channel();
+        let filter = self.build_watch_filter();
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if let Ok(event) = event {
+                if let Ok(mut event) = event
+                    && filter.should_keep_event(&mut event)
+                {
                     let _ = tx.send(event);
                 }
             })?;
-        self.watch_with(&mut watcher)?;
+        let mut selective = crate::dev::SelectiveRoots::new(self.watch_ignored.clone());
+        self.watch_with(&mut watcher, &mut selective)?;
         loop {
             if ui::stop_requested() || stop()? {
                 return Ok(());
@@ -4638,11 +4660,13 @@ opt-level = \"s\"
             let Ok(event) = rx.recv_timeout(std::time::Duration::from_millis(200)) else {
                 continue;
             };
+            let discovered = selective.absorb_new_subdirs(&mut watcher, &event.paths);
             // Reads (inotify reports them) change nothing.
             if !matches!(event.kind, notify::EventKind::Access(_))
                 && event
                     .paths
                     .iter()
+                    .chain(discovered.iter())
                     .any(|p| self.is_rust(p) && !self.in_watch_ignore(p))
             {
                 return Err(Restart.into());
@@ -8614,6 +8638,7 @@ panic = \"abort\"
             Description {
                 nsh: super::VERSION.into(),
                 sets,
+                look_schemas: Default::default(),
             }
             .to_json()
         };

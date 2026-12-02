@@ -390,24 +390,44 @@ impl DevSession {
         });
         let glob_tx = tx.clone();
         let mut globbed = glob_watcher(self.glob_dirs.clone(), glob_tx)?;
+        let rust = crate::rust_app::current();
+        let mut initial_roots = vec![self.src_dir.clone()];
+        let mut initial_ignored = self.watch_ignored.clone();
+        if let Some(app) = &rust {
+            initial_roots.extend(app.watched().iter().cloned());
+            if let Ok(target_dir) = app.target_dir() {
+                initial_ignored.push(target_dir);
+            }
+        }
+        let watch_filter = Arc::new(std::sync::RwLock::new(WatchFilter::new(
+            initial_roots,
+            initial_ignored,
+        )));
+        let cb_filter = watch_filter.clone();
         let fs_tx = tx.clone();
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if let Ok(event) = event {
-                    let _ = fs_tx.send(WatchMsg::Fs(event));
+                if let Ok(mut event) = event {
+                    let keep = cb_filter
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .should_keep_event(&mut event);
+                    if keep {
+                        let _ = fs_tx.send(WatchMsg::Fs(event));
+                    }
                 }
             })?;
-        watcher.watch(&self.src_dir, RecursiveMode::Recursive)?;
+        let mut selective_roots = SelectiveRoots::new(self.watch_ignored.clone());
+        selective_roots.watch_root(&mut watcher, &self.src_dir)?;
         ui::debug(format!("watching {}", ui::path(&self.src_dir)));
         // The app's Rust code: a change builds the app's hosts again.
-        let rust = crate::rust_app::current();
         for dir in rust.iter().flat_map(|app| app.watched()) {
             if !dir.starts_with(&self.src_dir) {
-                watcher.watch(dir, RecursiveMode::Recursive)?;
+                selective_roots.watch_root(&mut watcher, dir)?;
             }
         }
         let mut imported_dirs = HashSet::new();
-        self.watch_imports(&mut watcher, &mut imported_dirs)?;
+        self.watch_imports(&mut watcher, &mut imported_dirs, &watch_filter)?;
         let mut glob_dirs = HashSet::new();
         watch_globs(&mut globbed, &self.glob_dirs, &mut glob_dirs);
         let mut recent_direct = RecentDirect::default();
@@ -455,7 +475,7 @@ impl DevSession {
                     }
                     recent_direct.record(&eligible, Instant::now());
                     self.rebuild_for_paths(&eligible);
-                    self.watch_imports(&mut watcher, &mut imported_dirs)?;
+                    self.watch_imports(&mut watcher, &mut imported_dirs, &watch_filter)?;
                     watch_globs(&mut globbed, &self.glob_dirs, &mut glob_dirs);
                 }
                 WatchMsg::Fs(event) => {
@@ -464,12 +484,19 @@ impl DevSession {
                     if matches!(event.kind, notify::EventKind::Access(_)) {
                         continue;
                     }
-                    if event.paths.iter().any(|p| is_rust(p)) {
+                    let discovered = selective_roots.absorb_new_subdirs(&mut watcher, &event.paths);
+                    if event
+                        .paths
+                        .iter()
+                        .chain(discovered.iter())
+                        .any(|p| is_rust(p))
+                    {
                         return Err(crate::rust_app::Restart.into());
                     }
                     let mut eligible: Vec<PathBuf> = event
                         .paths
                         .into_iter()
+                        .chain(discovered)
                         .filter(|p| {
                             is_source_path(
                                 p,
@@ -494,7 +521,12 @@ impl DevSession {
                             return Err(crate::rust_app::Restart.into());
                         }
                         DebounceOutcome::Ready(extra_paths) => {
-                            for p in extra_paths {
+                            let more =
+                                selective_roots.absorb_new_subdirs(&mut watcher, &extra_paths);
+                            if more.iter().any(|p| is_rust(p)) {
+                                return Err(crate::rust_app::Restart.into());
+                            }
+                            for p in extra_paths.into_iter().chain(more) {
                                 if is_source_path(
                                     &p,
                                     &self.src_dir,
@@ -507,7 +539,7 @@ impl DevSession {
                         }
                     }
                     self.rebuild_for_paths(&eligible);
-                    self.watch_imports(&mut watcher, &mut imported_dirs)?;
+                    self.watch_imports(&mut watcher, &mut imported_dirs, &watch_filter)?;
                     watch_globs(&mut globbed, &self.glob_dirs, &mut glob_dirs);
                 }
             }
@@ -520,6 +552,7 @@ impl DevSession {
         &self,
         watcher: &mut impl Watcher,
         watched: &mut HashSet<PathBuf>,
+        watch_filter: &std::sync::RwLock<WatchFilter>,
     ) -> anyhow::Result<()> {
         for dir in self
             .watch_files
@@ -528,6 +561,10 @@ impl DevSession {
             .filter_map(|path| path.parent())
         {
             if !dir.starts_with(&self.src_dir) && watched.insert(dir.to_path_buf()) {
+                watch_filter
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .add_root(dir);
                 watcher.watch(dir, RecursiveMode::NonRecursive)?;
                 ui::debug(format!("watching shared source {}", ui::path(dir)));
             }
@@ -992,7 +1029,11 @@ fn globbed_files(dir: &Path, globs: &[nsh_bundler::GlobDir], found: &mut Vec<Pat
         let path = entry.path();
         if entry.file_type().is_ok_and(|t| t.is_dir()) {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let skipped = name.starts_with('.') || name == "node_modules" || name == "target";
+            let skipped = name.starts_with('.')
+                || name == "node_modules"
+                || name == "target"
+                || name == "artifacts-temp"
+                || name == "dist";
             if !skipped || globs.iter().any(|g| g.pattern.contains(name.as_str())) {
                 globbed_files(&path, globs, found);
             }
@@ -1027,6 +1068,245 @@ fn watch_globs(
     }
 }
 
+/// Directory components whose build/cache/VCS/scratch contents must never
+/// wake filesystem watchers or enqueue [`WatchMsg`] items.
+pub(crate) const IGNORED_WATCH_COMPONENTS: [&str; 6] = [
+    "target",
+    ".nsh",
+    "node_modules",
+    ".git",
+    "artifacts-temp",
+    "dist",
+];
+
+/// Whether `name` matches one of [`IGNORED_WATCH_COMPONENTS`].
+pub(crate) fn is_ignored_watch_component(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|s| IGNORED_WATCH_COMPONENTS.contains(&s))
+}
+
+/// Pre-filter executed inside `notify::RecommendedWatcher` callbacks so writes
+/// under `target/`, `.nsh/`, `node_modules/`, `.git/`, `artifacts-temp/`,
+/// `dist/`, or configured `watch.ignore` paths are dropped before allocating
+/// or sending on the `mpsc` channel.
+pub(crate) struct WatchFilter {
+    roots: Vec<PathBuf>,
+    ignored_dirs: Vec<PathBuf>,
+}
+
+impl WatchFilter {
+    pub(crate) fn new(
+        roots: impl IntoIterator<Item = PathBuf>,
+        ignored_dirs: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        let mut filter = Self {
+            roots: Vec::new(),
+            ignored_dirs: Vec::new(),
+        };
+        for root in roots {
+            filter.add_root(&root);
+        }
+        for dir in ignored_dirs {
+            Self::push_variants(&mut filter.ignored_dirs, &dir);
+        }
+        filter
+    }
+
+    pub(crate) fn add_root(&mut self, root: &Path) {
+        Self::push_variants(&mut self.roots, root);
+        // Longest root first so nested roots strip against the deepest match.
+        self.roots
+            .sort_by(|a, b| b.as_os_str().len().cmp(&a.as_os_str().len()));
+    }
+
+    fn push_variants(out: &mut Vec<PathBuf>, path: &Path) {
+        let push_unique = |vec: &mut Vec<PathBuf>, candidate: PathBuf| {
+            if !vec.contains(&candidate) {
+                vec.push(candidate);
+            }
+        };
+        push_unique(out, path.to_path_buf());
+        if let Ok(canon) = dunce::canonicalize(path) {
+            push_unique(out, canon);
+        }
+        if let Ok(std_canon) = std::fs::canonicalize(path) {
+            push_unique(out, std_canon);
+        }
+    }
+
+    pub(crate) fn is_ignored_path(&self, path: &Path) -> bool {
+        if self.ignored_dirs.iter().any(|dir| path.starts_with(dir)) {
+            return true;
+        }
+        for root in &self.roots {
+            if let Ok(rest) = path.strip_prefix(root) {
+                return rest
+                    .components()
+                    .any(|c| is_ignored_watch_component(c.as_os_str()));
+            }
+        }
+        path.components()
+            .any(|c| is_ignored_watch_component(c.as_os_str()))
+    }
+
+    pub(crate) fn should_keep_event(&self, event: &mut notify::Event) -> bool {
+        if matches!(event.kind, notify::EventKind::Access(_)) {
+            return false;
+        }
+        event.paths.retain(|p| !self.is_ignored_path(p));
+        !event.paths.is_empty()
+    }
+}
+
+/// Watches project roots with `NonRecursive` on the root itself plus
+/// `Recursive` on each non-ignored top-level subdirectory, avoiding kernel
+/// recursive watches over `target/`, `.nsh/`, `node_modules/`, `.git/`,
+/// `artifacts-temp/`, and `dist/` while dynamically attaching new top-level
+/// source folders created during the session.
+pub(crate) struct SelectiveRoots {
+    roots: Vec<(PathBuf, Vec<PathBuf>)>,
+    watched_subdirs: HashSet<PathBuf>,
+    watch_ignored: Vec<PathBuf>,
+}
+
+impl SelectiveRoots {
+    pub(crate) fn new(watch_ignored: Vec<PathBuf>) -> Self {
+        Self {
+            roots: Vec::new(),
+            watched_subdirs: HashSet::new(),
+            watch_ignored,
+        }
+    }
+
+    pub(crate) fn watch_root(
+        &mut self,
+        watcher: &mut impl Watcher,
+        root: &Path,
+    ) -> anyhow::Result<()> {
+        watcher
+            .watch(root, RecursiveMode::NonRecursive)
+            .with_context(|| format!("watch {}", root.display()))?;
+        let mut aliases = Vec::new();
+        WatchFilter::push_variants(&mut aliases, root);
+        self.roots.push((root.to_path_buf(), aliases));
+
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let path = entry.path();
+                if self.should_skip_subdir(&entry.file_name(), &path) {
+                    continue;
+                }
+                self.attach_subdir(watcher, &path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn should_skip_subdir(&self, name: &std::ffi::OsStr, path: &Path) -> bool {
+        is_ignored_watch_component(name)
+            || self.watch_ignored.iter().any(|ig| path.starts_with(ig))
+            || path.join(".git").exists()
+    }
+
+    fn mark_subdir_watched(&mut self, path: &Path) {
+        self.watched_subdirs.insert(path.to_path_buf());
+        if let Ok(canon) = dunce::canonicalize(path) {
+            self.watched_subdirs.insert(canon);
+        }
+        if let Ok(std_canon) = std::fs::canonicalize(path) {
+            self.watched_subdirs.insert(std_canon);
+        }
+    }
+
+    fn attach_subdir(&mut self, watcher: &mut impl Watcher, path: &Path) -> anyhow::Result<()> {
+        if self.watched_subdirs.contains(path) {
+            return Ok(());
+        }
+        watcher
+            .watch(path, RecursiveMode::Recursive)
+            .with_context(|| format!("watch {}", path.display()))?;
+        self.mark_subdir_watched(path);
+        Ok(())
+    }
+
+    /// Attaches recursive watches to any newly created non-ignored top-level
+    /// subdirectories referenced by `paths`, returning existing files inside
+    /// those new subdirectories so simultaneous `mkdir -p` + file writes are
+    /// never missed.
+    pub(crate) fn absorb_new_subdirs(
+        &mut self,
+        watcher: &mut impl Watcher,
+        paths: &[PathBuf],
+    ) -> Vec<PathBuf> {
+        let mut candidates = Vec::new();
+        for path in paths {
+            for (root, aliases) in &self.roots {
+                for alias in aliases {
+                    let Ok(rest) = path.strip_prefix(alias) else {
+                        continue;
+                    };
+                    let Some(std::path::Component::Normal(first)) = rest.components().next() else {
+                        continue;
+                    };
+                    let subdir = root.join(first);
+                    if !self.watched_subdirs.contains(&subdir)
+                        && !self.should_skip_subdir(first, &subdir)
+                        && subdir.is_dir()
+                        && !candidates.contains(&subdir)
+                    {
+                        candidates.push(subdir);
+                    }
+                    break;
+                }
+            }
+        }
+        let mut discovered = Vec::new();
+        for subdir in candidates {
+            if watcher.watch(&subdir, RecursiveMode::Recursive).is_ok() {
+                self.mark_subdir_watched(&subdir);
+                self.collect_existing_files(&subdir, &mut discovered);
+            }
+        }
+        discovered
+    }
+
+    fn collect_existing_files(&self, dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                if !self.should_skip_subdir(&entry.file_name(), &path) {
+                    self.collect_existing_files(&path, out);
+                }
+            } else {
+                out.push(path);
+            }
+        }
+    }
+}
+
+fn has_ignored_component_below(root: &Path, path: &Path) -> bool {
+    if let Ok(rest) = path.strip_prefix(root) {
+        return rest
+            .components()
+            .any(|c| is_ignored_watch_component(c.as_os_str()));
+    }
+    if let Ok(canon_path) = dunce::canonicalize(path) {
+        let canon_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if let Ok(rest) = canon_path.strip_prefix(&canon_root) {
+            return rest
+                .components()
+                .any(|c| is_ignored_watch_component(c.as_os_str()));
+        }
+    }
+    false
+}
+
 /// Whether `path` is a source file that triggers a rebuild of the app in `root`.
 fn is_source_path(
     p: &Path,
@@ -1036,6 +1316,7 @@ fn is_source_path(
 ) -> bool {
     !p.components()
         .any(|c| c.as_os_str() == ".nsh" || c.as_os_str() == "node_modules")
+        && !has_ignored_component_below(root, p)
         && !in_nested_checkout(root, p)
         && !ignored.iter().any(|dir| p.starts_with(dir))
         && match p.extension().and_then(|e| e.to_str()) {
@@ -1732,5 +2013,206 @@ mod tests {
 
         drop(session);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_filter_drops_ignored_components_and_preserves_project_under_scratch_dir() {
+        use notify::{
+            Event, EventKind,
+            event::{AccessKind, DataChange, ModifyKind},
+        };
+
+        let outer = std::env::temp_dir()
+            .join(format!("nsh-watch-filter-{}", std::process::id()))
+            .join("artifacts-temp")
+            .join("live-scratch")
+            .join("app");
+        let _ = std::fs::remove_dir_all(&outer);
+        std::fs::create_dir_all(outer.join("src")).unwrap();
+
+        let filter = super::WatchFilter::new([outer.clone()], []);
+        let modify = |paths: &[std::path::PathBuf]| {
+            let mut ev = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)));
+            ev.paths = paths.to_vec();
+            ev
+        };
+
+        for rel in [
+            "target/debug/deps/app.d",
+            ".nsh/rust/target/debug/host",
+            "node_modules/pkg/index.js",
+            ".git/index.lock",
+            "artifacts-temp/run.log",
+            "dist/bundle.js",
+            "crates/sub/target/lib.rlib",
+        ] {
+            let mut ev = modify(&[outer.join(rel)]);
+            assert!(
+                !filter.should_keep_event(&mut ev),
+                "expected {rel} to be pre-filtered"
+            );
+        }
+
+        let mut read_ev =
+            Event::new(EventKind::Access(AccessKind::Read)).add_path(outer.join("src/Card.tsx"));
+        assert!(!filter.should_keep_event(&mut read_ev));
+
+        let mut mixed = modify(&[
+            outer.join("target/debug/foo.d"),
+            outer.join("src/Card.tsx"),
+            outer.join(".nsh/cache.json"),
+        ]);
+        assert!(filter.should_keep_event(&mut mixed));
+        assert_eq!(mixed.paths, vec![outer.join("src/Card.tsx")]);
+
+        let _ = std::fs::remove_dir_all(
+            std::env::temp_dir().join(format!("nsh-watch-filter-{}", std::process::id())),
+        );
+    }
+
+    #[test]
+    fn selective_root_watch_skips_ignored_dirs_and_discovers_new_top_level_source_dirs() {
+        use std::{
+            path::{Path, PathBuf},
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        use notify::{Config, EventHandler, PollWatcher, RecursiveMode, Watcher, WatcherKind};
+
+        struct RecordingWatcher {
+            calls: Vec<(PathBuf, RecursiveMode)>,
+        }
+
+        impl Watcher for RecordingWatcher {
+            fn new<F: EventHandler>(_event_handler: F, _config: Config) -> notify::Result<Self> {
+                Ok(Self { calls: Vec::new() })
+            }
+            fn watch(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+                self.calls.push((path.to_path_buf(), mode));
+                Ok(())
+            }
+            fn unwatch(&mut self, _path: &Path) -> notify::Result<()> {
+                Ok(())
+            }
+            fn kind() -> WatcherKind {
+                WatcherKind::PollWatcher
+            }
+        }
+
+        let _ = PollWatcher::kind();
+        let root = std::env::temp_dir().join(format!("nsh-selective-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in [
+            "src",
+            "locales",
+            "target/debug",
+            ".nsh/rust",
+            "node_modules/pkg",
+            ".git/objects",
+            "artifacts-temp/tmp",
+            "dist/win",
+        ] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("App.tsx"), "export default null;\n").unwrap();
+
+        let mut recorder = RecordingWatcher { calls: Vec::new() };
+        let mut selective = super::SelectiveRoots::new(Vec::new());
+        selective.watch_root(&mut recorder, &root).unwrap();
+
+        assert!(
+            recorder
+                .calls
+                .contains(&(root.clone(), RecursiveMode::NonRecursive)),
+            "project root must be watched NonRecursive: {:?}",
+            recorder.calls
+        );
+        assert!(
+            !recorder
+                .calls
+                .contains(&(root.clone(), RecursiveMode::Recursive))
+        );
+        assert!(
+            recorder
+                .calls
+                .contains(&(root.join("src"), RecursiveMode::Recursive))
+        );
+        assert!(
+            recorder
+                .calls
+                .contains(&(root.join("locales"), RecursiveMode::Recursive))
+        );
+        for ignored in [
+            "target",
+            ".nsh",
+            "node_modules",
+            ".git",
+            "artifacts-temp",
+            "dist",
+        ] {
+            assert!(
+                !recorder.calls.iter().any(|(p, _)| p == &root.join(ignored)),
+                "must not attach kernel watch to {ignored}: {:?}",
+                recorder.calls
+            );
+        }
+
+        // Verify live `notify::recommended_watcher` drops `.nsh`/`target`/`artifacts-temp`
+        // before mpsc while catching new top-level directories (`features/Hero.tsx`).
+        let filter = Arc::new(super::WatchFilter::new([root.clone()], []));
+        let cb_filter = filter.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<super::WatchMsg>();
+        let mut live_watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if let Ok(mut event) = event
+                    && cb_filter.should_keep_event(&mut event)
+                {
+                    let _ = tx.send(super::WatchMsg::Fs(event));
+                }
+            })
+            .unwrap();
+        let mut live_selective = super::SelectiveRoots::new(Vec::new());
+        live_selective.watch_root(&mut live_watcher, &root).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        while rx.try_recv().is_ok() {}
+
+        for i in 0..20 {
+            std::fs::write(root.join(format!("target/debug/out-{i}.d")), "x").unwrap();
+            std::fs::write(root.join(format!(".nsh/rust/gen-{i}.rs")), "x").unwrap();
+            std::fs::write(root.join(format!("artifacts-temp/tmp/log-{i}.txt")), "x").unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            rx.try_recv().is_err(),
+            "writes inside target/, .nsh/, and artifacts-temp/ must never enqueue WatchMsg"
+        );
+
+        let hero = root.join("features/hero/Hero.tsx");
+        std::fs::create_dir_all(hero.parent().unwrap()).unwrap();
+        std::fs::write(&hero, "export const Hero = () => null;\n").unwrap();
+        let canon_hero = dunce::canonicalize(&hero).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut found_hero = false;
+        while let Ok(msg) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            let discovered = live_selective.absorb_new_subdirs(&mut live_watcher, msg.paths());
+            if msg
+                .paths()
+                .iter()
+                .chain(discovered.iter())
+                .any(|p| p == &hero || dunce::canonicalize(p).ok().as_ref() == Some(&canon_hero))
+            {
+                found_hero = true;
+                break;
+            }
+        }
+        assert!(
+            found_hero,
+            "new top-level source subdir file must be discovered"
+        );
+
+        drop(live_watcher);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

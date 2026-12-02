@@ -217,6 +217,9 @@ pub(crate) fn test(
             (host, host_target)
         }
     };
+    // Catch Ctrl-C / SIGTERM so live target hosts (`TestHost::drop`) and web
+    // drivers unwind and reap cleanly before the CLI exits by signal.
+    let _stoppable = ui::Stoppable::new();
     // On a real platform the apps run in hosts built with the app's crates:
     // the test files run here, whatever the app is.
     match crate::rust_app::current().filter(|_| host.is_none()) {
@@ -263,6 +266,10 @@ pub(crate) fn test(
         }
     }
     crate::test_web::close();
+    drop(_stoppable);
+    if ui::stop_requested() {
+        return Ok(());
+    }
     if let Some(report) = junit {
         std::fs::write(report, tally.junit(start.elapsed()))
             .with_context(|| format!("write {}", ui::path(report)))?;
@@ -299,10 +306,16 @@ fn run_files(
 ) {
     if jobs <= 1 || files.len() <= 1 {
         for file in files {
+            if ui::stop_requested() {
+                break;
+            }
             let shown = shown(file);
             let ran = nsh_testing::run_file(run, file, &mut |result| {
                 tally.show(&shown, result);
             });
+            if ui::stop_requested() {
+                break;
+            }
             if let Err(e) = ran {
                 tally.failed(&shown, &e);
             }
@@ -317,6 +330,9 @@ fn run_files(
             let next = &next;
             scope.spawn(move || {
                 loop {
+                    if ui::stop_requested() {
+                        break;
+                    }
                     let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(file) = files.get(n) else { break };
                     let ran = nsh_testing::run_file(run, file, &mut |_| {});

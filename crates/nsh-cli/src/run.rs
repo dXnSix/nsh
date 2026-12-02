@@ -919,16 +919,14 @@ fn package_options<'a>(
 /// it ends or the app's Rust code changes.
 fn run_rust_local(app: &crate::rust_app::RustApp, command: &mut Command) -> anyhow::Result<()> {
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
-    }
+    KillOnClose::prepare(command);
     let mut child = command
         .stdin(Stdio::null())
         .spawn()
         .with_context(|| format!("launch {}", command.get_program().to_string_lossy()))?;
     #[cfg(windows)]
-    let _job = KillOnClose::assign(&child);
+    let _job = KillOnClose::assign_suspended(&mut child)
+        .with_context(|| format!("start {} in job", command.get_program().to_string_lossy()))?;
     let stoppable = ui::Stoppable::new();
     let result = app.watch(|| match child.try_wait()? {
         Some(status) if status.success() => Ok(true),
@@ -1012,16 +1010,14 @@ fn run_tui(
         command.arg("--trace");
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
-    }
+    KillOnClose::prepare(&mut command);
     let _stoppable = ui::Stoppable::new();
     let mut child = command
         .spawn()
         .context("launch the terminal development host")?;
     #[cfg(windows)]
-    let _job = KillOnClose::assign(&child);
+    let _job = KillOnClose::assign_suspended(&mut child)
+        .context("start the terminal development host in job")?;
     let result = session.watch(|| match child.try_wait()? {
         Some(status) if status.success() => Ok(true),
         Some(status) => bail!(
@@ -1060,20 +1056,19 @@ fn run_tui(
 /// Runs `command`, a host in a window on this machine, until its window
 /// closes or the session ends; `what` names it when it fails.
 fn run_local(session: &DevSession, command: &mut Command, what: &str) -> anyhow::Result<()> {
+    // Out of the console's Ctrl-C and suspended until assigned to a job:
+    // this command stops the host itself, and nothing escapes the job if
+    // the parent dies mid-spawn.
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        // Out of the console's Ctrl-C: this command stops the host itself,
-        // so that a stop is not taken for the host failing.
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
-    }
+    KillOnClose::prepare(command);
     // Its own output is kept for when it fails.
     let (mut child, output) = ui::quiet(command)
         .with_context(|| format!("launch {}", command.get_program().to_string_lossy()))?;
     // Windows ends a child with its parent only in a job: the host goes
     // with this command however it ends (closed console, killed).
     #[cfg(windows)]
-    let _job = KillOnClose::assign(&child);
+    let _job = KillOnClose::assign_suspended(&mut child)
+        .with_context(|| format!("start {} in job", command.get_program().to_string_lossy()))?;
     // A host left running would open a second window next time: Ctrl-C and
     // SIGTERM close it too.
     let stoppable = ui::Stoppable::new();
@@ -1094,14 +1089,39 @@ fn run_local(session: &DevSession, command: &mut Command, what: &str) -> anyhow:
 /// A job object that ends its processes when it closes: when dropped, or
 /// with this process, however it ends.
 #[cfg(windows)]
-pub(crate) struct KillOnClose(windows_sys::Win32::Foundation::HANDLE);
+pub(crate) struct KillOnClose(std::os::windows::io::OwnedHandle);
 
 #[cfg(windows)]
 impl KillOnClose {
+    /// Configures `command` to start in its own console process group and
+    /// suspended (`CREATE_SUSPENDED`), so [`Self::assign_suspended`] can place
+    /// it into a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job before its main
+    /// thread executes any user code.
+    pub(crate) fn prepare(command: &mut Command) {
+        use std::os::windows::process::CommandExt as _;
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED};
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED);
+    }
+
+    /// Assigns a `CREATE_SUSPENDED` `child` to a new kill-on-close job (when
+    /// supported by the OS) and resumes its main thread. If resuming fails,
+    /// `child` is killed and reaped before returning the error.
+    pub(crate) fn assign_suspended(
+        child: &mut std::process::Child,
+    ) -> std::io::Result<Option<KillOnClose>> {
+        let job = Self::assign(child);
+        if let Err(err) = Self::resume(child.id()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        Ok(job)
+    }
+
     /// Puts `child` in a new such job; `None` (the child then outlives a
     /// killed parent, as without it) if Windows refuses.
     pub(crate) fn assign(child: &std::process::Child) -> Option<KillOnClose> {
-        use std::os::windows::io::AsRawHandle as _;
+        use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -1111,11 +1131,12 @@ impl KillOnClose {
 
         // SAFETY: an unnamed job with default security; the handle is
         // owned by the returned value, which closes it.
-        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if job.is_null() {
+        let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if raw.is_null() {
             return None;
         }
-        let job = KillOnClose(job);
+        // SAFETY: freshly created job handle owned exclusively here.
+        let job = KillOnClose(unsafe { OwnedHandle::from_raw_handle(raw) });
         // SAFETY: zeroed is a valid "no limits" value of this plain C
         // structure.
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
@@ -1124,22 +1145,74 @@ impl KillOnClose {
         // its size; `child`'s handle is open while it is borrowed.
         let ok = unsafe {
             SetInformationJobObject(
-                job.0,
+                job.0.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 (&raw const info).cast(),
                 std::mem::size_of_val(&info) as u32,
             ) != 0
-                && AssignProcessToJobObject(job.0, child.as_raw_handle()) != 0
+                && AssignProcessToJobObject(job.0.as_raw_handle(), child.as_raw_handle()) != 0
         };
         ok.then_some(job)
     }
-}
 
-#[cfg(windows)]
-impl Drop for KillOnClose {
-    fn drop(&mut self) {
-        // SAFETY: the job handle this value owns, closed once.
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    /// Terminates every process currently inside this job object.
+    pub(crate) fn terminate(&self) {
+        use std::os::windows::io::AsRawHandle as _;
+        // SAFETY: `self.0` is a live job object handle owned by `self`.
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0.as_raw_handle(), 1);
+        }
+    }
+
+    /// Resumes the suspended main thread of `pid`.
+    fn resume(pid: u32) -> std::io::Result<()> {
+        use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+        use windows_sys::Win32::{
+            Foundation::INVALID_HANDLE_VALUE,
+            System::{
+                Diagnostics::ToolHelp::{
+                    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
+                    Thread32Next,
+                },
+                Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
+            },
+        };
+
+        // SAFETY: requests a thread snapshot of the system.
+        let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: valid handle returned by `CreateToolhelp32Snapshot`.
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
+        // SAFETY: zeroed `THREADENTRY32` is valid once `dwSize` is initialized.
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut resumed = false;
+        // SAFETY: `snapshot` and `entry` are valid for iteration.
+        let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } != 0;
+        while more {
+            if entry.th32OwnerProcessID == pid {
+                // SAFETY: opens the matching thread handle with suspend/resume access.
+                let raw_thread =
+                    unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+                if !raw_thread.is_null() {
+                    // SAFETY: valid thread handle returned by `OpenThread`.
+                    let thread = unsafe { OwnedHandle::from_raw_handle(raw_thread) };
+                    // SAFETY: resumes the opened thread handle.
+                    resumed |= unsafe { ResumeThread(thread.as_raw_handle()) } != u32::MAX;
+                }
+            }
+            // SAFETY: continues iterating the live snapshot.
+            more = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
+        }
+        if resumed {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(
+                "could not resume suspended child thread",
+            ))
+        }
     }
 }
 

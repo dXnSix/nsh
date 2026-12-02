@@ -173,6 +173,10 @@ pub(crate) fn host_target(target: Target) -> nsh_testing::HostTarget {
 struct TestHost {
     server: DevServer,
     child: Child,
+    #[cfg(windows)]
+    job: Option<crate::run::KillOnClose>,
+    #[cfg(unix)]
+    pgid: Option<libc::pid_t>,
     /// The app's data directory, fresh for it and removed after it.
     data: std::path::PathBuf,
 }
@@ -183,22 +187,109 @@ impl Host for TestHost {
         step: nsh_dev::protocol::TestStep,
         timeout: Duration,
     ) -> Result<serde_json::Value, String> {
+        if ui::stop_requested() && !matches!(step, nsh_dev::protocol::TestStep::Quit) {
+            return Err("interrupted".to_owned());
+        }
         self.server.step(step, timeout)
     }
 }
 
 impl Drop for TestHost {
     fn drop(&mut self) {
-        // It quits after the test's `Quit`; a host that does not goes.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                return;
+        #[cfg(unix)]
+        {
+            if let Some(pgid) = self.pgid {
+                let mut reaped = matches!(self.child.try_wait(), Ok(Some(_)));
+                if !reaped && !ui::stop_requested() {
+                    let grace = Instant::now() + Duration::from_millis(150);
+                    while Instant::now() < grace {
+                        if matches!(self.child.try_wait(), Ok(Some(_))) {
+                            reaped = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                // SAFETY: `pgid` is the dedicated process group created for `self.child`.
+                let group_alive = || unsafe { libc::kill(-pgid, 0) == 0 };
+                if !reaped || group_alive() {
+                    // SAFETY: signals the child's process group with SIGTERM first.
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGTERM);
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < deadline {
+                        if !reaped && matches!(self.child.try_wait(), Ok(Some(_))) {
+                            reaped = true;
+                        }
+                        if reaped && !group_alive() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    if !reaped || group_alive() {
+                        // SAFETY: escalates to SIGKILL after 3s so no child or
+                        // design-host subtree survives in the process group.
+                        unsafe {
+                            libc::kill(-pgid, libc::SIGKILL);
+                        }
+                        if !reaped {
+                            let _ = self.child.kill();
+                            let _ = self.child.wait();
+                        }
+                    }
+                }
+            } else {
+                let wait = if ui::stop_requested() {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_secs(3)
+                };
+                let deadline = Instant::now() + wait;
+                let mut reaped = false;
+                while Instant::now() < deadline {
+                    if matches!(self.child.try_wait(), Ok(Some(_))) {
+                        reaped = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if !reaped {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                }
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        #[cfg(not(unix))]
+        {
+            // It quits after the test's `Quit`; a host that does not goes.
+            let wait = if ui::stop_requested() {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_secs(3)
+            };
+            let deadline = Instant::now() + wait;
+            let mut reaped = false;
+            while Instant::now() < deadline {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    reaped = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if !reaped {
+                #[cfg(windows)]
+                if let Some(job) = &self.job {
+                    job.terminate();
+                }
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+            // Drop the kill-on-close job handle before removing `self.data` so
+            // any child holding files open inside `self.data` is terminated first.
+            #[cfg(windows)]
+            drop(self.job.take());
+        }
         let _ = std::fs::remove_dir_all(&self.data);
     }
 }
@@ -286,8 +377,14 @@ fn start(
     }
     // Never the active app: the keyboard stays with the app the user types
     // in, and the agent's input goes to the window directly.
-    if runs_in_background(target) && !foreground {
+    let background_host = runs_in_background(target) && !foreground;
+    if background_host {
         command.arg("--background");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            command.process_group(0);
+        }
     }
     if target == Target::Gpui && cfg!(target_os = "linux") && std::env::var_os("DISPLAY").is_some()
     {
@@ -301,18 +398,46 @@ fn start(
             &format!("{}x{}", size.width.0, size.height.0),
         ]);
     }
-    let (mut child, output) =
-        ui::quiet(&mut command).map_err(|e| format!("cannot start {}: {e}", host.display()))?;
+    #[cfg(windows)]
+    crate::run::KillOnClose::prepare(&mut command);
+    let (mut child, output) = match ui::quiet(&mut command) {
+        Ok(spawned) => spawned,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&data);
+            return Err(format!("cannot start {}: {e}", host.display()));
+        }
+    };
+    #[cfg(windows)]
+    let job = match crate::run::KillOnClose::assign_suspended(&mut child) {
+        Ok(job) => job,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&data);
+            return Err(format!("cannot start {} in job: {e}", host.display()));
+        }
+    };
+    #[cfg(unix)]
+    let pgid = background_host.then_some(child.id() as libc::pid_t);
+    let mut test_host = TestHost {
+        server,
+        child,
+        #[cfg(windows)]
+        job,
+        #[cfg(unix)]
+        pgid,
+        data,
+    };
     let deadline = Instant::now() + CONNECT;
-    while !server.has_tester() {
-        if let Ok(Some(status)) = child.try_wait() {
+    while !test_host.server.has_tester() {
+        if ui::stop_requested() {
+            return Err("interrupted".to_owned());
+        }
+        if let Ok(Some(status)) = test_host.child.try_wait() {
             return Err(format!(
                 "the host exited with {status} before it connected{}",
                 indented(&output.text())
             ));
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
             return Err(format!(
                 "the host did not connect in {} s{}",
                 CONNECT.as_secs(),
@@ -321,11 +446,7 @@ fn start(
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    Ok(TestHost {
-        server,
-        child,
-        data,
-    })
+    Ok(test_host)
 }
 
 /// The entry `open` names (a file, or an app's directory: its entry, or
