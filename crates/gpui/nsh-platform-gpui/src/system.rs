@@ -1608,7 +1608,10 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         }
         Command::Announce(text) => crate::access::announce(surface, text),
         Command::PerfMonitor(on) => surface.set_stats(*on),
-        // The window background follows the theme's `background` role.
+        // The window background follows the theme's `background` role. Nothing
+        // else here takes the tokens: the dialogs keep the Windows backend's
+        // colors and the system's accent (`Palette`), the menus and title
+        // row their own (`chrome::Theme`).
         Command::Tokens(tokens) => surface.tokens_changed(tokens),
         // The status bar is a phone's; layout animations arrive as mount
         // items. `Back` and `Desktop` are routed by the mounter.
@@ -1619,12 +1622,6 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         // The app's address: this platform keeps none.
         | Command::SetAppUrl(_)
         | Command::PushAppUrl(_) => {}
-        // The app's design tokens, for the platform's own controls: the
-        // dialogs drawn here keep the Windows backend's colors and the
-        // system's accent (`Palette`), the menus and title row their own
-        // (`chrome::Theme`), and the app's views already have the tokens
-        // resolved.
-        Command::Tokens(_) => {}
         other => nsh_core::platform::warn_unsupported("gpui", &other),
     }
 }
