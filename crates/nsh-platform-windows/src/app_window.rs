@@ -84,8 +84,9 @@ pub(crate) struct AppWindow {
     owner: Option<HWND>,
     modal: bool,
     /// What shows it, see-through where the app draws nothing (transparent
-    /// windows, system backdrops, click-through windows).
-    composition: Option<Rc<Composition>>,
+    /// windows, system backdrops, click-through windows; lazily attached on
+    /// first live activation for non-`MOUNT_WINDOW` design windows).
+    composition: RefCell<Option<Rc<Composition>>>,
     /// The composition of its web views and composed components while it
     /// has some (each holds it): the see-through one, else one over its
     /// swap chain.
@@ -354,12 +355,18 @@ pub(crate) fn compose(
     surface: &Surface,
     id: NodeId,
 ) -> windows::core::Result<(HWND, Rc<Composition>)> {
+    #[cfg(feature = "dev")]
+    if crate::design::active() && !crate::design::is_mountable_node(id) {
+        return Err(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_HANDLE,
+        ));
+    }
     let Some(window) = get(surface, id) else {
         return Err(windows::core::Error::from_hresult(
             windows::Win32::Foundation::E_HANDLE,
         ));
     };
-    if let Some(c) = window.composition.clone() {
+    if let Some(c) = window.composition.borrow().clone() {
         *window.web.borrow_mut() = Rc::downgrade(&c);
         return Ok((window.hwnd, c));
     }
@@ -367,6 +374,10 @@ pub(crate) fn compose(
         return Ok((window.hwnd, c));
     }
     let c = Composition::new(window.hwnd)?;
+    #[cfg(feature = "dev")]
+    if crate::design::active() {
+        *window.composition.borrow_mut() = Some(c.clone());
+    }
     *window.web.borrow_mut() = Rc::downgrade(&c);
     invalidate(&window);
     Ok((window.hwnd, c))
@@ -467,14 +478,26 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     };
     let owner = open.parent.and_then(|parent| window_hwnd(surface, parent));
     #[cfg(feature = "dev")]
-    let design_composed = crate::design::active();
+    let design_active = crate::design::active();
+    #[cfg(not(feature = "dev"))]
+    let design_active = false;
+    // In design mode, offscreen pool windows (`picture:*`) are never
+    // composited. Non-pool design windows drop their GDI redirection bitmap at
+    // creation (`WS_EX_NOREDIRECTIONBITMAP`) so they can compose cleanly when
+    // live, while only `MOUNT_WINDOW` pre-allocates `Composition::new(hwnd)`
+    // (other non-pool windows allocate it lazily on `live: active: true`).
+    #[cfg(feature = "dev")]
+    let design_composed = design_active && !crate::design::is_pool_window(&options.id);
     #[cfg(not(feature = "dev"))]
     let design_composed = false;
-    let composed = resolved.transparent
-        || resolved.backdrop != Backdrop::None
-        || resolved.click_through
-        || resolved.box_none
-        || design_composed;
+    let composed = if design_active {
+        design_composed
+    } else {
+        resolved.transparent
+            || resolved.backdrop != Backdrop::None
+            || resolved.click_through
+            || resolved.box_none
+    };
     let hwnd = match crate::window::create_app_window(
         surface,
         id,
@@ -486,7 +509,14 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         Ok(hwnd) => hwnd,
         Err(err) => return log::error!("window: cannot create a window: {err}"),
     };
-    let composition = if composed {
+    #[cfg(feature = "dev")]
+    let eager_composition = (!design_active && composed)
+        || (design_composed
+            && (options.id == nsh_core::runtime::design::MOUNT_WINDOW
+                || crate::design::is_window_live(&options.id)));
+    #[cfg(not(feature = "dev"))]
+    let eager_composition = composed;
+    let composition = if eager_composition {
         match crate::compose::Composition::new(hwnd) {
             Ok(c) => Some(c),
             Err(err) => {
@@ -498,9 +528,9 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         None
     };
     // A design tool names the app's windows by their ids; they are kept
-    // out of sight from before they first show.
+    // out of sight and cloaked from before they first show.
     #[cfg(feature = "dev")]
-    if crate::design::active() {
+    if design_active {
         crate::design::name_window(&options.id, id, hwnd);
     }
     let window = Rc::new(AppWindow {
@@ -509,7 +539,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         view: view.clone(),
         owner,
         modal: options.modal && owner.is_some(),
-        composition,
+        composition: RefCell::new(composition),
         web: RefCell::default(),
         placed: RefCell::default(),
         composed: RefCell::default(),
@@ -544,6 +574,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         }
     }));
     surface.windows.borrow_mut().push(window.clone());
+    crate::window::register_app_window(surface.hwnd(), hwnd);
     crate::file_drop::window_opened(surface, id, hwnd);
     crate::shell::sync(surface, hwnd, None, resolved);
     place(&window, open);
@@ -645,8 +676,16 @@ fn first_show(surface: &Rc<Surface>, window: &AppWindow) {
     }
     // What the engine sent so far, then a frame of it.
     surface.drain();
+    #[cfg(feature = "dev")]
+    if crate::design::active() && !crate::design::is_node_live(window.id) {
+        crate::gfx::set_cloaked(window.hwnd, true);
+    }
     paint(surface, window);
     crate::window::show(window.hwnd);
+    #[cfg(feature = "dev")]
+    if crate::design::active() && !crate::design::is_node_live(window.id) {
+        crate::gfx::set_cloaked(window.hwnd, true);
+    }
     report_now(surface, window);
 }
 
@@ -725,7 +764,7 @@ pub(crate) fn background(surface: &Surface, id: NodeId) -> Color {
         return crate::system::window_background(surface);
     };
     let attrs = crate::window::shell(window.hwnd).map(|s| s.attrs());
-    let clear = window.composition.is_some()
+    let clear = window.composition.borrow().is_some()
         && attrs.is_some_and(|a| a.transparent || a.backdrop != Backdrop::None);
     if clear {
         Color::TRANSPARENT
@@ -739,6 +778,10 @@ pub(crate) fn background(surface: &Surface, id: NodeId) -> Color {
 /// Fills the redirection surface of window `hwnd` (root `id`) with its
 /// background, unless it is see-through.
 fn fill_background(surface: &Surface, id: NodeId, hwnd: HWND) {
+    #[cfg(feature = "dev")]
+    if crate::design::active() {
+        return;
+    }
     let color = background(surface, id);
     if !color.is_transparent() {
         crate::window::fill(hwnd, color);
@@ -832,9 +875,79 @@ pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, rect: RECT) {
     }
 }
 
+/// Uncloaks `MOUNT_WINDOW` for live interactive compositing, synchronously
+/// paints and commits its shared DirectComposition surface at the current
+/// mounted size, and wakes the frame ticker if animations are running.
+#[cfg(feature = "dev")]
+pub(crate) fn activate_design_live(surface: &Rc<Surface>, id: NodeId) {
+    let Some(window) = get(surface, id) else {
+        return;
+    };
+    if !window.opened.get() && !window.closed.get() && !window.hidden.get() {
+        first_show(surface, &window);
+    }
+    if window.composition.borrow().is_none() {
+        match crate::compose::Composition::new(window.hwnd) {
+            Ok(c) => *window.composition.borrow_mut() = Some(c),
+            Err(err) => log::warn!("window: no composition for live design window: {err}"),
+        }
+    }
+    crate::gfx::set_cloaked(window.hwnd, false);
+    if let Ok(swap) = window.swap.try_borrow()
+        && let Some(chain) = swap.as_ref()
+    {
+        let _ = chain.wait_ready();
+    }
+    surface.drain();
+    window.damage.whole();
+    paint(surface, &window);
+    if let Some(composition) = window.composition.borrow().clone() {
+        composition.commit();
+    }
+    crate::window::wake_ticker(surface.hwnd());
+    surface.ensure_ticking();
+}
+
+/// Re-cloaks `MOUNT_WINDOW` when leaving live interactive compositing, clears
+/// any cropped live viewport (retiring its swap chain cleanly), and wakes the
+/// ticker so `DwmFlush()` parks immediately.
+#[cfg(feature = "dev")]
+pub(crate) fn deactivate_design_live(surface: &Rc<Surface>, id: NodeId) {
+    let Some(window) = get(surface, id) else {
+        return;
+    };
+    crate::gfx::set_cloaked(window.hwnd, true);
+    let had_viewport = window.viewport.take().is_some();
+    let had_presented = window.presented_viewport.take().is_some();
+    if (had_viewport || had_presented)
+        && let Ok(mut swap) = window.swap.try_borrow_mut()
+        && swap.as_ref().is_some_and(|s| s.shared_handle().is_some())
+        && let Some(old) = swap.take()
+        && let Ok(mut retired) = window.retired_swaps.try_borrow_mut()
+    {
+        while retired.len() >= MAX_RETIRED_SWAPS {
+            retired.pop_front();
+        }
+        retired.push_back((old, std::time::Instant::now()));
+    }
+    window.damage.whole();
+    crate::window::wake_ticker(surface.hwnd());
+}
+
 /// Draws `window` (`WM_PAINT`, and at once when resized).
 fn paint(surface: &Rc<Surface>, window: &AppWindow) {
     window.invalid.set(false);
+    // In design mode, offscreen pool windows (`picture:0..3`) and non-live
+    // `MOUNT_WINDOW` stay cloaked and never allocate, resize, render, or
+    // present a window swap chain (`picture_bgra` renders offscreen directly).
+    #[cfg(feature = "dev")]
+    if crate::design::active()
+        && (!crate::design::is_mountable_node(window.id)
+            || !crate::design::is_node_live(window.id)
+            || !crate::gfx::composed(window.hwnd))
+    {
+        return;
+    }
     // In design mode, the tool displays only this window's single shared base
     // swap chain (`shared_surface_of`). Splitting views after a composed item
     // (a WebView or composed NativeComponent) into separate unshared
@@ -894,6 +1007,7 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
         .borrow()
         .as_ref()
         .and_then(|s| s.shared_handle());
+    let base = window.composition.borrow().clone();
     // Deferred: the swap chain posts `WM_NSH_PAINT` when it has room, so
     // `invalid` stays set (no second `WM_PAINT` meanwhile).
     match crate::render::window_frame(
@@ -901,7 +1015,7 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
         crate::render::WindowFrame {
             root: &window.view,
             hwnd: window.hwnd,
-            base: window.composition.as_deref(),
+            base: base.as_deref(),
             composition: web.as_deref(),
             swap: &window.swap,
             target_scale: &window.target_scale,
@@ -1309,6 +1423,7 @@ pub(crate) fn close_all(surface: &Surface) {
 }
 
 fn destroy(surface: &Surface, window: &AppWindow) {
+    crate::window::unregister_app_window(surface.hwnd(), window.hwnd);
     // The dialogs it showed go with it, answered as dismissed.
     crate::system::window_closing(surface, window.id);
     // Its views keep their trees, but the window that showed them is gone:
@@ -1372,7 +1487,7 @@ mod tests {
             view,
             owner: None,
             modal: false,
-            composition: None,
+            composition: RefCell::new(None),
             web: RefCell::default(),
             placed: RefCell::default(),
             composed: RefCell::default(),
@@ -1461,7 +1576,7 @@ mod tests {
                 view: view.clone(),
                 owner: None,
                 modal: false,
-                composition: None,
+                composition: RefCell::new(None),
                 web: RefCell::default(),
                 placed: RefCell::default(),
                 composed: RefCell::default(),
@@ -1688,7 +1803,7 @@ mod tests {
             view: view.clone(),
             owner: None,
             modal: false,
-            composition: None,
+            composition: RefCell::new(None),
             web: RefCell::default(),
             placed: RefCell::default(),
             composed: RefCell::default(),
@@ -1747,7 +1862,7 @@ mod tests {
             view,
             owner: None,
             modal: false,
-            composition: None,
+            composition: RefCell::new(None),
             web: RefCell::default(),
             placed: RefCell::default(),
             composed: RefCell::default(),

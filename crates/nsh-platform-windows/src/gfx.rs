@@ -259,7 +259,7 @@ const RESIZE_FRAME_WAIT: std::time::Duration = std::time::Duration::from_millis(
 
 /// Whether DWM shows window `hwnd`: visible, its top-level window neither
 /// minimized nor cloaked.
-fn composed(hwnd: HWND) -> bool {
+pub(crate) fn composed(hwnd: HWND) -> bool {
     use windows::Win32::{
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
         UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsIconic, IsWindowVisible},
@@ -283,6 +283,23 @@ fn composed(hwnd: HWND) -> bool {
         );
         read.is_err() || cloaked == 0
     }
+}
+
+/// Keeps top-level window `hwnd` out of DWM's composition (`DWMWA_CLOAK`),
+/// or returns it to DWM composition.
+pub(crate) fn set_cloaked(hwnd: HWND, cloaked: bool) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    let value: i32 = cloaked.into();
+    // SAFETY: a BOOL-sized attribute value; an invalid or child window fails
+    // harmlessly.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            &value as *const i32 as *const _,
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
 }
 
 /// The flags every swap chain is made (and resized) with: frames are paced
@@ -643,9 +660,13 @@ impl SwapChain {
         Ok(bitmap)
     }
 
-    /// Drops the target (a new scale: the bitmap carries its DPI).
+    /// Drops the target (a new scale: the bitmap carries its DPI) and resets
+    /// flip-sequential partial history so both back buffers redraw whole at
+    /// the new scale.
     pub(crate) fn drop_target(&mut self) {
         self.target = None;
+        self.last = None;
+        self.shown = false;
     }
 
     /// What a frame that changes `changed` (pixels; `None`: everything)

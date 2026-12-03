@@ -103,6 +103,7 @@ function note(e: KeyEvent, d: string) {
 
 const contents: Record<string, () => unknown> = {
   box: () => <Box />,
+  "picture:0": () => <Box />,
   spin: () => <View style={{ width: 60, height: 60, backgroundColor: "#0000ff", opacity: spin }} />,
   fade: () => <View style={{ width: 60, height: 60, backgroundColor: "#0000ff", opacity: fade }} />,
   keyframes: () => <View class="animate-pulse" style={{ width: 60, height: 60, backgroundColor: "#0000ff" }} />,
@@ -592,6 +593,7 @@ mod tool {
         },
         Graphics::{
             DirectComposition::{DCompositionCreateDevice2, IDCompositionDesktopDevice},
+            Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
             Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect},
         },
         System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE},
@@ -702,16 +704,46 @@ mod tool {
             writeln!(self.writer, "{message}").unwrap();
         }
 
+        fn record_surface(&mut self, line: &Value) {
+            if let Some(surface) = line.get("surface")
+                && let Some(id) = surface["id"].as_str()
+            {
+                if surface.get("gone") == Some(&Value::Bool(true)) {
+                    self.surfaces.remove(id);
+                } else {
+                    self.surfaces.insert(id.to_owned(), surface.clone());
+                }
+            }
+        }
+
+        fn drain_pending(&mut self) {
+            while let Ok(line) = self.lines.try_recv() {
+                self.record_surface(&line);
+            }
+        }
+
+        fn set_live(&mut self, id: &str, active: bool) {
+            self.send(json!({ "live": { "id": id, "active": active } }));
+        }
+
+        fn ensure_live(&mut self, ids: &[&str]) {
+            self.drain_pending();
+            for &id in ids {
+                if !self.surfaces.contains_key(id) {
+                    self.set_live(id, true);
+                }
+            }
+            for &id in ids {
+                let _ = self.surface(id);
+            }
+        }
+
         /// Takes a line of the app's, keeping what windows it tells of.
         fn take(&mut self, until: Instant) -> Option<Value> {
             let left = until.saturating_duration_since(Instant::now());
             match self.lines.recv_timeout(left) {
                 Ok(line) => {
-                    if let Some(surface) = line.get("surface")
-                        && let Some(id) = surface["id"].as_str()
-                    {
-                        self.surfaces.insert(id.to_owned(), surface.clone());
-                    }
+                    self.record_surface(&line);
                     Some(line)
                 }
                 Err(RecvTimeoutError::Timeout) => None,
@@ -750,14 +782,7 @@ mod tool {
             while !self.surfaces.contains_key(id) {
                 assert!(self.take(until).is_some(), "no surface {id}");
             }
-            // Lines told since.
-            while let Ok(line) = self.lines.try_recv() {
-                if let Some(surface) = line.get("surface")
-                    && let Some(sid) = surface["id"].as_str()
-                {
-                    self.surfaces.insert(sid.to_owned(), surface.clone());
-                }
-            }
+            self.drain_pending();
             self.surfaces[id].clone()
         }
 
@@ -887,6 +912,21 @@ mod tool {
         // SAFETY: a plain query into a local buffer.
         let n = unsafe { GetClassNameW(hwnd, &mut name) };
         String::from_utf16_lossy(&name[..n.max(0) as usize])
+    }
+
+    fn is_cloaked(hwnd: HWND) -> bool {
+        let mut cloaked = 0u32;
+        // SAFETY: queries a u32 DWM attribute on a window handle.
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+        }
     }
 
     /// `hwnd` of the app kept out of sight: a tool window that never
@@ -1196,15 +1236,49 @@ mod tool {
 
     /// Every window of the app's own out of sight, the main one hidden, no
     /// window of the app on a display, and no place of one on a display in
-    /// any message that changed its place or size.
+    /// any message that changed its place or size. Before `"live"` is enabled,
+    /// every opened window is `DWMWA_CLOAKED` and absent from `app.surfaces`.
     fn out_of_sight(app: &mut App) {
+        let pid = app.child.id();
+        app.drain_pending();
+        assert!(
+            app.surfaces.is_empty(),
+            "design windows must not report surfaces before live: true: {:?}",
+            app.surfaces
+        );
+        for hwnd in windows_of(pid) {
+            if class_of(hwnd) == "NshWindow" && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                assert!(
+                    is_cloaked(hwnd),
+                    "non-live design window {hwnd:?} must start DWMWA_CLOAKED"
+                );
+                assert!(on_no_display(hwnd), "{:?} on a display", window_rect(hwnd));
+            }
+        }
+        // Pool windows (`picture:*`) ignore `"live"` and stay cloaked & unreported.
+        app.ask("open", json!({ "ids": ["picture:0"] }));
+        app.set_live("picture:0", true);
+        std::thread::sleep(Duration::from_millis(120));
+        app.drain_pending();
+        assert!(
+            !app.surfaces.contains_key("picture:0"),
+            "picture:0 must never report a live surface"
+        );
+        for hwnd in windows_of(pid) {
+            if class_of(hwnd) == "NshWindow" && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                assert!(is_cloaked(hwnd), "picture:0 uncloaked a window");
+            }
+        }
+        app.ask("close", json!({ "id": "picture:0" }));
+
+        app.ensure_live(&FIRST);
         let mut hwnds = Vec::new();
         for id in FIRST {
             let hwnd = app.hwnd(id);
             kept_out_of_sight(id, hwnd);
+            assert!(!is_cloaked(hwnd), "{id} stayed cloaked after live: true");
             hwnds.push(hwnd);
         }
-        let pid = app.child.id();
         let mut hidden_host = false;
         for hwnd in windows_of(pid) {
             let class = class_of(hwnd);
@@ -1218,12 +1292,14 @@ mod tool {
             }
             // SAFETY: a plain query.
             if unsafe { IsWindowVisible(hwnd) }.as_bool() {
-                assert!(
-                    app.surfaces
-                        .values()
-                        .any(|s| s["hwnd"].as_u64() == Some(hwnd.0 as u64)),
-                    "a window of the app's shows that is not one of its own ({class})"
-                );
+                if !is_cloaked(hwnd) {
+                    assert!(
+                        app.surfaces
+                            .values()
+                            .any(|s| s["hwnd"].as_u64() == Some(hwnd.0 as u64)),
+                        "an uncloaked window of the app's shows that is not one of its live surfaces ({class})"
+                    );
+                }
                 assert!(on_no_display(hwnd), "{:?} on a display", window_rect(hwnd));
             } else if class == "NshWindow" {
                 hidden_host = true;
@@ -1247,6 +1323,13 @@ mod tool {
         // SAFETY: plain queries.
         let before = unsafe { GetForegroundWindow() };
         app.ask("open", json!({ "ids": ["late"] }));
+        std::thread::sleep(Duration::from_millis(120));
+        app.drain_pending();
+        assert!(
+            !app.surfaces.contains_key("late"),
+            "late reported before live: true"
+        );
+        app.set_live("late", true);
         let late = app.hwnd("late");
         std::thread::sleep(Duration::from_millis(200));
         // SAFETY: as above.
@@ -1256,11 +1339,13 @@ mod tool {
             assert_ne!(process_of(after), app.child.id());
         }
         kept_out_of_sight("late", late);
+        assert!(!is_cloaked(late));
         let report = app.report(&[]);
         assert_eq!(report["seen"], json!([]));
     }
 
     fn display_change(app: &mut App) {
+        app.ensure_live(&FIRST);
         let hwnds: Vec<(&str, HWND)> = FIRST.iter().map(|id| (*id, app.hwnd(id))).collect();
         let real = virtual_screen();
         // A display to the left now covers where the windows are.
@@ -1439,6 +1524,7 @@ mod tool {
     }
 
     fn composed(app: &mut App) {
+        app.ensure_live(&["composed"]);
         let placed = |report: &Value, name: &str| report["composed"][name]["placed"] == true;
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut report = app.report(&[]);
@@ -1470,8 +1556,11 @@ mod tool {
 
     /// A design window reports a shared DirectComposition surface handle and
     /// its owning process id alongside `hwnd`; the tool duplicates the handle
-    /// and binds it on its own DirectComposition device without error.
+    /// and binds it on its own DirectComposition device without error, and
+    /// `{"live":{"id":"box","active":false}}` re-cloaks the window and drops
+    /// its surface report until re-activated.
     fn shared_surface(app: &mut App) {
+        app.ensure_live(&["box"]);
         let until = Instant::now() + ANSWER;
         let surface = loop {
             let s = app.surface("box");
@@ -1483,10 +1572,8 @@ mod tool {
                 "no shared surface handle reported for box: {s}"
             );
         };
-        assert!(
-            surface["hwnd"].as_u64().is_some(),
-            "missing hwnd: {surface}"
-        );
+        let box_hwnd = HWND(surface["hwnd"].as_u64().expect("missing hwnd") as isize as *mut _);
+        assert!(!is_cloaked(box_hwnd));
         let raw_handle = surface["surface"].as_u64().unwrap();
         let pid = surface["pid"].as_u64().unwrap() as u32;
         assert_ne!(raw_handle, 0, "zero surface handle: {surface}");
@@ -1515,6 +1602,23 @@ mod tool {
             let _ = CloseHandle(local);
             opened.expect("IDCompositionDesktopDevice::CreateSurfaceFromHandle");
         }
+
+        // Deactivating live mode re-cloaks `box` and emits `gone: true`.
+        app.set_live("box", false);
+        let until = Instant::now() + ANSWER;
+        while app.surfaces.contains_key("box") {
+            assert!(
+                app.take(until).is_some(),
+                "box surface did not report gone after live: false"
+            );
+        }
+        assert!(is_cloaked(box_hwnd), "box must re-cloak on live: false");
+
+        // Re-activating restores uncloaked live compositing immediately.
+        app.set_live("box", true);
+        let restored = app.surface("box");
+        assert!(restored["surface"].as_u64().is_some(), "{restored}");
+        assert!(!is_cloaked(box_hwnd), "box must uncloak on live: true");
     }
 
     /// Whether `rect` lies wholly out of `screen`.
@@ -1528,11 +1632,19 @@ mod tool {
     /// A 16,384 x 1,000-point window at the stood-in `percent` %.
     fn large_window(app: &mut App, percent: u64) {
         app.ask("open", json!({ "ids": ["big"] }));
+        std::thread::sleep(Duration::from_millis(120));
+        app.drain_pending();
+        assert!(
+            !app.surfaces.contains_key("big"),
+            "big reported before live: true"
+        );
+        app.set_live("big", true);
         let surface = app.surface("big");
         assert_eq!(surface["width"].as_f64(), Some(16384.0), "{surface}");
         assert_eq!(surface["height"].as_f64(), Some(1000.0), "{surface}");
         let hwnd = app.hwnd("big");
         kept_out_of_sight("big", hwnd);
+        assert!(!is_cloaked(hwnd));
         let mut client = RECT::default();
         // SAFETY: a query of another process's window.
         unsafe { GetClientRect(hwnd, &mut client) }.unwrap();
@@ -1576,6 +1688,7 @@ mod tool {
     /// of them, a small one stays left of them; none lies on one.
     fn display_left(app: &mut App) {
         app.ask("open", json!({ "ids": ["late"] }));
+        app.ensure_live(&["big", "late"]);
         let big = app.hwnd("big");
         let small = app.hwnd("late");
         let real = virtual_screen();

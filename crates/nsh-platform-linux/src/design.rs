@@ -233,7 +233,8 @@ fn input(message: &Value) {
         return;
     };
     // Under Wayland design mode, pointer, wheel and keyboard input arrive
-    // through the tool's Wayland seat; viewport sharpening is a no-op here.
+    // through the tool's Wayland seat; viewport sharpening and `"live"`
+    // compositor attachment toggles are clean no-ops here.
     if kind != "resize" {
         return;
     }
@@ -272,5 +273,11 @@ mod tests {
     fn title_format_matches_protocol() {
         assert_eq!(title_for(1), "nsh-design:1");
         assert_eq!(title_for(42), "nsh-design:42");
+    }
+
+    #[test]
+    fn live_input_is_ignored_cleanly_as_noop() {
+        input(&serde_json::json!({ "live": { "id": "mounted", "active": true } }));
+        input(&serde_json::json!({ "live": { "id": "mounted", "active": false } }));
     }
 }

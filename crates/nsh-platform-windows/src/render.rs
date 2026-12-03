@@ -2094,7 +2094,8 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Win
     if swap.as_ref().is_some_and(|s| s.stale()) {
         *swap = None;
     }
-    if swap.is_none() {
+    let created = swap.is_none();
+    if created {
         match gfx::SwapChain::new(&gfx, hwnd, size, base) {
             Ok(s) => *swap = Some(s),
             Err(err) => {
@@ -2122,7 +2123,8 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Win
         *swap = None;
         return WindowFrameOutcome::Failed;
     }
-    if (target_scale.replace(scale) - scale).abs() > f32::EPSILON {
+    let scale_changed = (target_scale.replace(scale) - scale).abs() > f32::EPSILON;
+    if scale_changed {
         chain.drop_target();
     }
     let target = match chain.target(&gfx, scale) {
@@ -2138,7 +2140,26 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Win
     #[cfg(not(feature = "dev"))]
     let design = false;
     let cropped = origin.0 != 0.0 || origin.1 != 0.0;
-    let records = !design && !cropped;
+    // Uncropped windows (including `MOUNT_WINDOW`'s 2-buffer premultiplied
+    // `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` shared composition swap chain) safely
+    // record painted view rects and scissor dirty-rect updates:
+    // - Whenever the swap chain is newly created (`created`, including after
+    //   retiring a cropped design viewport), resized (`resized`), or rescaled
+    //   (`scale_changed`), `SwapChain` has `shown = false, last = None` and
+    //   `changed` is forced to `None` below.
+    // - Frame 1 clears Buffer 0 in full (`dc.Clear(Color::TRANSPARENT)`) and
+    //   calls full-frame `Present(1, 0)` (setting `shown = true, last = None`).
+    // - Frame 2 still sees `last = None`, so `chain.to_draw` returns `None`,
+    //   clearing and drawing Buffer 1 in full before recording `last`.
+    // - From Frame 3 onward, both flip-sequential buffers hold valid frames;
+    //   `chain.to_draw` unions `changed ∪ last`, `clear_areas` clears each
+    //   rect directly on the premultiplied back buffer with aliased clips to
+    //   `Color::TRANSPARENT` (no stale transparent-region pixels), and
+    //   `Present1` presents `changed`.
+    // Cropped live viewports (`origin != (0.0, 0.0)`) keep `records = false`
+    // because `DrawCx` translates by `-origin` whereas `Damage` tracks
+    // unshifted root coordinates.
+    let records = !cropped;
     // What changed, in pixels (`None`: everything), as the main window's
     // ([`frame`]): a window with backdrops draws whole, and a composed window
     // draws partial frames once every overlay layer has a shown swap chain at
@@ -2150,7 +2171,14 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Win
     };
     let mut changed = damage
         .take()
-        .filter(|_| !resized && records && !backdrops && expected_layers.is_some())
+        .filter(|_| {
+            !created
+                && !resized
+                && !scale_changed
+                && records
+                && !backdrops
+                && expected_layers.is_some()
+        })
         .map(|rects| merged(pixel_rects(&rects, scale, presented_size)));
     if changed.as_ref().is_some_and(Vec::is_empty) && chain.shows_a_frame() {
         return WindowFrameOutcome::Presented(presented_size);
@@ -2366,8 +2394,8 @@ fn draw_into_at(
     cx.offscreen = offscreen;
     cx.opaque_target = opaque_target;
     // Views record where the window's frame painted them (a window of the
-    // app's own draws its root alone, whose views are its own; design mode and
-    // cropped live viewports pass `records = false`).
+    // app's own draws its root alone, whose views are its own; offscreen
+    // renders and cropped live viewports pass `records = false`).
     cx.records = records;
     // A see-through window (it clears to transparent) shows the system's
     // blur under its backdrop views.
@@ -4837,5 +4865,149 @@ mod tests {
         // Second present records `last` so the third frame can draw partially.
         chain.present(Some(dirty.clone())).unwrap();
         assert!(chain.to_draw(Some(&dirty)).is_some());
+    }
+
+    /// Uncropped `window_frame` on a premultiplied `FLIP_SEQUENTIAL` shared
+    /// composition swap chain draws two full frames on creation and then
+    /// scissors dirty rects (`records = true`) while clearing newly exposed
+    /// transparent areas cleanly without leaving stale backbuffer pixels.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn shared_flip_sequential_window_frame_clears_transparent_dirty_rects_cleanly() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let _design = crate::design::TestDesignGuard::enter();
+        let app = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (100, 80),
+                transparent: true,
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let surface = app.surface().clone();
+        let hwnd = app.hwnd();
+        let Ok(base_comp) = Composition::new(hwnd) else {
+            return;
+        };
+
+        let root = NshView::new(50, ViewKind::Modal);
+        root.state_mut().frame = rect(0.0, 0.0, 100.0, 80.0);
+        let damage = Rc::new(crate::surface::Damage::default());
+        let weak_damage = Rc::downgrade(&damage);
+        root.set_invalidate(Rc::new(move |v, r| {
+            if let Some(d) = weak_damage.upgrade() {
+                match r {
+                    Some(r) => d.view_rect(v, r),
+                    None => d.view(v),
+                }
+            }
+        }));
+
+        let red = view(
+            Some(&root),
+            51,
+            ViewKind::View,
+            rect(10.0, 10.0, 30.0, 30.0),
+        );
+        red.state_mut().style.background_color = Color::rgba(220, 40, 40, 255);
+        let green = view(
+            Some(&root),
+            52,
+            ViewKind::View,
+            rect(60.0, 10.0, 30.0, 30.0),
+        );
+        green.state_mut().style.background_color = Color::rgba(30, 180, 60, 255);
+
+        let swap: RefCell<Option<gfx::SwapChain>> = RefCell::new(None);
+        let target_scale = std::cell::Cell::new(0.0);
+        let placed = RefCell::default();
+        let composed = RefCell::default();
+        let size = (100u32, 80u32);
+
+        let run_frame = || {
+            if let Some(chain) = swap.borrow().as_ref() {
+                let _ = chain.wait_ready();
+            }
+            window_frame(
+                &surface,
+                WindowFrame {
+                    root: &root,
+                    hwnd,
+                    base: Some(&base_comp),
+                    composition: None,
+                    swap: &swap,
+                    target_scale: &target_scale,
+                    size,
+                    scale: 1.0,
+                    origin: (0.0, 0.0),
+                    placed: &placed,
+                    composed: &composed,
+                    damage: &damage,
+                },
+            )
+        };
+
+        // Frame 1 & Frame 2 populate both FLIP_SEQUENTIAL buffers in full.
+        damage.whole();
+        assert!(matches!(
+            run_frame(),
+            WindowFrameOutcome::Presented((100, 80))
+        ));
+        assert!(
+            swap.borrow().as_ref().unwrap().shared_handle().is_some(),
+            "design mode must bind a shared DirectComposition surface handle"
+        );
+        // Trigger a tiny change on Frame 2 so `last` is recorded after Buffer 1 draws whole.
+        green.changed();
+        assert!(matches!(
+            run_frame(),
+            WindowFrameOutcome::Presented((100, 80))
+        ));
+
+        // Frame 3: shrink `red` from 30x30 to 10x10 so `(25, 25)` becomes
+        // transparent while `green` at `(70, 20)` is completely outside damage!
+        red.state_mut().frame = rect(10.0, 10.0, 10.0, 10.0);
+        red.moved();
+        assert!(matches!(
+            run_frame(),
+            WindowFrameOutcome::Presented((100, 80))
+        ));
+
+        // Present one more no-op/small frame or read current buffer 0 (which after
+        // Present1 is the other buffer; doing one more partial update brings the
+        // Frame-3 buffer back to index 0, AND both buffers must hold identical pixels!).
+        red.changed();
+        assert!(matches!(
+            run_frame(),
+            WindowFrameOutcome::Presented((100, 80))
+        ));
+
+        let target = swap
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .target(&gfx, 1.0)
+            .unwrap();
+        let px = read(&gfx, &target, size);
+        let px_at = |x: usize, y: usize| {
+            let i = (y * size.0 as usize + x) * 4;
+            (px[i + 2], px[i + 1], px[i], px[i + 3])
+        };
+        assert_eq!(px_at(15, 15), (220, 40, 40, 255), "remaining red area");
+        assert_eq!(
+            px_at(25, 25),
+            (0, 0, 0, 0),
+            "shrunk region must clear to transparent with zero stale pixels"
+        );
+        assert_eq!(
+            px_at(70, 20),
+            (30, 180, 60, 255),
+            "untouched green region outside dirty rect must remain intact"
+        );
+        assert_eq!(px_at(2, 2), (0, 0, 0, 0), "background stays transparent");
     }
 }

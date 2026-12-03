@@ -2424,6 +2424,24 @@ impl NshView {
         shown
     }
 
+    /// Clears `CALayer.contents` on a text view's content layer when it goes
+    /// out of sight ([`crate::text::drop_raster`]) so Core Animation releases
+    /// the kernel `IOSurfaceRef` immediately; [`NshView::redraw`] re-populates
+    /// `contents` when [`crate::mount::Mounter::revisit`] draws it again.
+    pub(crate) fn drop_text_raster_contents(&self) {
+        if self.state().text.is_none() {
+            return;
+        }
+        if let Some((layer, _)) = &*self.ivars().content.borrow() {
+            crate::surface::quiet(|| {
+                // SAFETY: `setContents(None)` clears any retained `IOSurface`
+                // or backing store on the main thread.
+                unsafe { layer.setContents(None) };
+            });
+        }
+        self.ivars().rastered.set(false);
+    }
+
     /// Forgets what its canvas's content layer painted when the whole layer
     /// is invalidated.
     fn clear_canvas_painted(&self) {
@@ -3705,7 +3723,12 @@ impl crate::sight::Tree for Views {
 
     fn top_shown(&self, node: &NshView) -> bool {
         let ns = node.ns();
-        ns.window().is_some() && !ns.isHiddenOrHasHiddenAncestor()
+        ns.window().is_some_and(|w| {
+            let visible = w.isVisible() && !w.isMiniaturized();
+            #[cfg(feature = "dev")]
+            let visible = visible || crate::picture::is_capturing(&w);
+            visible
+        }) && !ns.isHiddenOrHasHiddenAncestor()
     }
 
     fn frame(&self, node: &NshView) -> crate::sight::Span {
@@ -3779,11 +3802,23 @@ fn snap_to_scale(offset: f32, scale: CGFloat) -> CGFloat {
 /// Device pixels per point in the view's coordinates, including ancestor
 /// bounds scaling. Detached views use the usual 2x fallback.
 pub(crate) fn backing_scale_of(view: &NSView) -> CGFloat {
-    if view.window().is_none() {
+    let Some(window) = view.window() else {
         return 2.0;
-    }
+    };
     let size = view.convertSizeToBacking(NSSize::new(1.0, 1.0));
     let scale = size.width.abs().max(size.height.abs());
+    if window.screen().is_none() {
+        let main = objc2_app_kit::NSScreen::mainScreen(MainThreadMarker::from(&*window))
+            .map(|s| s.backingScaleFactor())
+            .unwrap_or(2.0);
+        let win_backing = window.backingScaleFactor().max(1.0);
+        let ancestor = if scale.is_finite() && scale > 0.0 {
+            scale / win_backing
+        } else {
+            1.0
+        };
+        return (main * ancestor).max(1.0);
+    }
     if scale.is_finite() && scale > 0.0 {
         scale
     } else {

@@ -36,8 +36,9 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::Rc,
+    sync::Mutex,
     time::Duration,
 };
 
@@ -82,6 +83,9 @@ thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     /// The app's own windows by the id they opened with: their root node.
     static NAMED: RefCell<HashMap<String, NodeId>> = RefCell::new(HashMap::new());
+    /// Design windows currently uncloaked for live interactive compositing
+    /// (`MOUNT_WINDOW` only; starts empty so `"mounted"` opens cloaked).
+    static LIVE_WINDOWS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// The native windows kept out of sight ([`window_message`]), the main
     /// one aside.
     static KEPT: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
@@ -92,15 +96,76 @@ thread_local! {
     static HELD: Cell<u8> = const { Cell::new(0) };
 }
 
+/// Thread-safe mirror of HWNDs currently in [`LIVE_WINDOWS`], read by the
+/// `nsh-ticker` worker thread before calling `DwmFlush`.
+static LIVE_HWNDS: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
+
+fn set_hwnd_live(hwnd: HWND, live: bool) {
+    let key = hwnd.0 as isize;
+    if key == 0 {
+        return;
+    }
+    let mut guard = LIVE_HWNDS.lock().unwrap_or_else(|e| e.into_inner());
+    let set = guard.get_or_insert_with(HashSet::new);
+    if live {
+        set.insert(key);
+    } else {
+        set.remove(&key);
+    }
+}
+
+/// Whether design window `id` is an offscreen picture-pool window (`picture:*`)
+/// that must never allocate compositor resources or enter [`LIVE_WINDOWS`].
+pub(crate) fn is_pool_window(id: &str) -> bool {
+    id.starts_with("picture:")
+}
+
+/// Whether design window `id` is currently active for live compositing.
+pub(crate) fn is_window_live(id: &str) -> bool {
+    LIVE_WINDOWS.with_borrow(|live| live.contains(id))
+}
+
+/// Whether dialog root `node` belongs to a non-pool design window permitted to
+/// allocate DirectComposition resources when live or hosting composed items.
+pub(crate) fn is_mountable_node(node: NodeId) -> bool {
+    NAMED.with_borrow(|named| {
+        named
+            .iter()
+            .any(|(id, &n)| n == node && !is_pool_window(id))
+    })
+}
+
+/// Whether dialog root `node` belongs to a design window currently marked
+/// live in [`LIVE_WINDOWS`].
+pub(crate) fn is_node_live(node: NodeId) -> bool {
+    NAMED.with_borrow(|named| {
+        LIVE_WINDOWS.with_borrow(|live| live.iter().any(|id| named.get(id.as_str()) == Some(&node)))
+    })
+}
+
+/// Whether `hwnd` belongs to a design window currently marked live (callable
+/// from any thread, including `nsh-ticker`).
+pub(crate) fn is_hwnd_live(hwnd: isize) -> bool {
+    LIVE_HWNDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(&hwnd))
+}
+
 /// Whether the app runs in a design tool ([`start`] connected).
 pub(crate) fn active() -> bool {
     ACTIVE.get()
 }
 
 /// Window `root` opened as `id`, by which the tool names it, in native
-/// window `hwnd`, which has not shown yet: kept out of sight from now on.
+/// window `hwnd`, which has not shown yet: kept out of sight and cloaked
+/// unless `id` is a non-pool window already marked live.
 pub(crate) fn name_window(id: &str, root: NodeId, hwnd: HWND) {
     NAMED.with_borrow_mut(|named| named.insert(id.to_owned(), root));
+    let live = !is_pool_window(id) && is_window_live(id);
+    set_hwnd_live(hwnd, live);
+    crate::gfx::set_cloaked(hwnd, !live);
     keep(hwnd);
 }
 
@@ -383,6 +448,9 @@ fn tick() {
     for surface in Surface::all() {
         crate::app_window::gc_retired_swaps(&surface);
         for (id, root) in &named {
+            if !is_window_live(id) {
+                continue;
+            }
             let Some(hwnd) = crate::app_window::hwnd_of(&surface, *root) else {
                 continue;
             };
@@ -426,11 +494,52 @@ fn tick() {
         // SAFETY: a plain query; a handle that is no window answers false.
         kept.retain(|&h| unsafe { IsWindow(Some(HWND(h as *mut _))) }.as_bool())
     });
+    if let Some(set) = LIVE_HWNDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        // SAFETY: a plain query; a handle that is no window answers false.
+        set.retain(|&h| unsafe { IsWindow(Some(HWND(h as *mut _))) }.as_bool());
+    }
     let entries: Vec<core::ReportedWindow<'_>> = shown
         .iter()
         .map(|(w, extra, vp)| (w, extra.as_slice(), *vp))
         .collect();
     core::report_with_viewport(&entries);
+}
+
+fn set_window_live(id: &str, active: bool) {
+    if id.is_empty() || is_pool_window(id) {
+        if !active {
+            LIVE_WINDOWS.with_borrow_mut(|live| {
+                live.remove(id);
+            });
+        }
+        return;
+    }
+    if active {
+        LIVE_WINDOWS.with_borrow_mut(|live| {
+            live.insert(id.to_owned());
+        });
+        if let Some((surface, root)) = find(id) {
+            if let Some(hwnd) = crate::app_window::hwnd_of(&surface, root) {
+                set_hwnd_live(hwnd, true);
+            }
+            crate::app_window::activate_design_live(&surface, root);
+        }
+    } else {
+        LIVE_WINDOWS.with_borrow_mut(|live| {
+            live.remove(id);
+        });
+        if let Some((surface, root)) = find(id) {
+            if let Some(hwnd) = crate::app_window::hwnd_of(&surface, root) {
+                set_hwnd_live(hwnd, false);
+            }
+            crate::app_window::deactivate_design_live(&surface, root);
+        }
+    }
+    tick();
 }
 
 fn input(message: &Value) {
@@ -440,6 +549,12 @@ fn input(message: &Value) {
     else {
         return;
     };
+    if kind == "live" {
+        let id = body["id"].as_str().unwrap_or("");
+        let active = body["active"].as_bool().unwrap_or(false);
+        set_window_live(id, active);
+        return;
+    }
     let Some((surface, root)) = find(body["id"].as_str().unwrap_or("")) else {
         return;
     };
@@ -641,8 +756,183 @@ fn key(surface: &Rc<Surface>, k: &Value) {
 }
 
 #[cfg(test)]
+pub(crate) struct TestDesignGuard {
+    prev_active: bool,
+}
+
+#[cfg(test)]
+impl TestDesignGuard {
+    pub(crate) fn enter() -> Self {
+        let prev_active = ACTIVE.replace(true);
+        NAMED.with_borrow_mut(HashMap::clear);
+        LIVE_WINDOWS.with_borrow_mut(HashSet::clear);
+        KEPT.with_borrow_mut(Vec::clear);
+        Self { prev_active }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDesignGuard {
+    fn drop(&mut self) {
+        ACTIVE.set(self.prev_active);
+        NAMED.with_borrow_mut(HashMap::clear);
+        LIVE_WINDOWS.with_borrow_mut(HashSet::clear);
+        KEPT.with_borrow_mut(Vec::clear);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Offscreen pool windows (`picture:0..3`) never allocate composition or
+    /// swap-chain resources and stay `DWMWA_CLOAK`ed; `MOUNT_WINDOW` starts
+    /// cloaked with zero swap chain, uncloaks and populates `shared_surface_of`
+    /// synchronously on `{"live":{"id":"mounted","active":true}}`, and
+    /// re-cloaks + retires any cropped viewport on `active: false`.
+    #[test]
+    fn pool_windows_stay_cloaked_and_mounted_toggles_live_surface() {
+        use nsh_core::{
+            Points, Size, ViewKind,
+            desktop::{DesktopCommand, OpenWindow, WindowAttributes, WindowKind, WindowOptions},
+        };
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let _design = TestDesignGuard::enter();
+        let app = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (120, 80),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let surface = app.surface().clone();
+
+        let open_design_window = |node_id: NodeId, design_id: &str| {
+            let root = NshView::new(node_id, ViewKind::Modal);
+            let child = NshView::new(node_id + 100, ViewKind::View);
+            child.state_mut().frame = crate::geom::rect(0.0, 0.0, 80.0, 60.0);
+            child.state_mut().style.background_color = nsh_core::Color::rgba(40, 120, 240, 255);
+            child.insert_before(&root, None);
+
+            let mut attributes = WindowAttributes::default();
+            attributes.transparent = Some(true);
+            attributes.taskbar = Some(false);
+            attributes.activate = Some(false);
+            attributes.shadow = Some(false);
+            let mut options = WindowOptions::new(design_id);
+            options.kind = WindowKind::Normal;
+            options.default_size = Some(Size::new(Points(160.0), Points(120.0)));
+            options.attributes = attributes;
+            let mut open = OpenWindow::default();
+            open.options = options;
+            crate::app_window::command(
+                &surface,
+                node_id,
+                Some(&root),
+                &DesktopCommand::OpenWindow(Box::new(open)),
+            );
+            let hwnd = crate::app_window::hwnd_of(&surface, node_id).expect("opened HWND");
+            // Trigger first_show as `WM_NSH_SHOW` does.
+            let _ = crate::app_window::handle(
+                &surface,
+                node_id,
+                hwnd,
+                crate::window::WM_NSH_SHOW,
+                WPARAM(0),
+                LPARAM(0),
+            );
+            hwnd
+        };
+
+        let pic_id: NodeId = 10;
+        let mount_id: NodeId = 20;
+        let aux_id: NodeId = 30;
+        let pic_hwnd = open_design_window(pic_id, "picture:0");
+        let mount_hwnd = open_design_window(mount_id, core::MOUNT_WINDOW);
+        let aux_hwnd = open_design_window(aux_id, "aux");
+
+        // Pool window: cloaked, no DirectComposition, no shared surface, never drives vsync.
+        assert!(
+            !crate::gfx::composed(pic_hwnd),
+            "picture:0 must be DWMWA_CLOAKed"
+        );
+        assert!(crate::app_window::compose(&surface, pic_id).is_err());
+        assert!(crate::app_window::shared_surface_of(&surface, pic_id).is_none());
+        assert!(crate::app_window::presented_size(&surface, pic_hwnd).is_none());
+        assert!(!crate::window::window_drives_vsync(pic_hwnd, false, true));
+
+        // Non-`MOUNT_WINDOW` design window (`aux`): starts cloaked with zero
+        // swap chain, then lazily attaches `Composition` + shared surface on `live: true`.
+        assert!(!is_window_live("aux"));
+        assert!(!crate::gfx::composed(aux_hwnd));
+        assert!(crate::app_window::shared_surface_of(&surface, aux_id).is_none());
+        input(&serde_json::json!({ "live": { "id": "aux", "active": true } }));
+        assert!(is_window_live("aux"));
+        assert!(crate::gfx::composed(aux_hwnd));
+        assert!(crate::app_window::shared_surface_of(&surface, aux_id).is_some());
+        input(&serde_json::json!({ "live": { "id": "aux", "active": false } }));
+        assert!(!is_window_live("aux"));
+        assert!(!crate::gfx::composed(aux_hwnd));
+
+        // Attempting to mark a pool window live is ignored.
+        input(&serde_json::json!({ "live": { "id": "picture:0", "active": true } }));
+        assert!(!is_window_live("picture:0"));
+        assert!(!crate::gfx::composed(pic_hwnd));
+        assert!(crate::app_window::shared_surface_of(&surface, pic_id).is_none());
+
+        // Mounted window starts cloaked with `live = false` and zero swap chain.
+        assert!(!is_window_live(core::MOUNT_WINDOW));
+        assert!(
+            !crate::gfx::composed(mount_hwnd),
+            "mounted must start DWMWA_CLOAKed until live: true"
+        );
+        assert!(crate::app_window::shared_surface_of(&surface, mount_id).is_none());
+        assert!(!crate::window::window_drives_vsync(mount_hwnd, false, true));
+
+        // Transition to `active: true` uncloaks, paints & commits synchronously,
+        // and populates `shared_surface_of` immediately!
+        input(&serde_json::json!({ "live": { "id": "mounted", "active": true } }));
+        assert!(is_window_live(core::MOUNT_WINDOW));
+        assert!(crate::gfx::composed(mount_hwnd));
+        assert!(crate::window::window_drives_vsync(mount_hwnd, false, true));
+        assert!(
+            crate::app_window::shared_surface_of(&surface, mount_id).is_some(),
+            "shared DirectComposition surface handle must exist synchronously after live: true"
+        );
+
+        // Apply a cropped live viewport while live, then transition to `active: false`.
+        input(&serde_json::json!({
+            "viewport": { "id": "mounted", "x": 8.0, "y": 8.0, "width": 64.0, "height": 48.0, "scale": 2.0 }
+        }));
+        let _ = crate::app_window::handle(
+            &surface,
+            mount_id,
+            mount_hwnd,
+            crate::window::WM_NSH_PAINT,
+            WPARAM(0),
+            LPARAM(0),
+        );
+        assert!(crate::app_window::presented_viewport_of(&surface, mount_id).is_some());
+
+        input(&serde_json::json!({ "live": { "id": "mounted", "active": false } }));
+        assert!(!is_window_live(core::MOUNT_WINDOW));
+        assert!(
+            !crate::gfx::composed(mount_hwnd),
+            "mounted must re-cloak immediately on live: false"
+        );
+        assert!(!crate::window::window_drives_vsync(mount_hwnd, false, true));
+        assert!(
+            crate::app_window::presented_viewport_of(&surface, mount_id).is_none(),
+            "cropped design viewport must clear on live: false"
+        );
+
+        crate::app_window::close_all(&surface);
+    }
 
     /// The keys a design tool sends map to the US layout's virtual keys, a
     /// character no key types to none, and other names to nothing.

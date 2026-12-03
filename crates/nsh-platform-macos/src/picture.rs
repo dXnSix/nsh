@@ -20,8 +20,8 @@
 
 use std::rc::Rc;
 
-use objc2::rc::Retained;
-use objc2_app_kit::NSView;
+use objc2::{MainThreadMarker, rc::Retained};
+use objc2_app_kit::{NSScreen, NSView, NSWindow};
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGContext, CGImage, CGPath};
 use objc2_foundation::ns_string;
@@ -52,6 +52,46 @@ pub struct Raw {
 /// Why there is no picture: a code of `nsh_core::runtime::design::codes`
 /// and a message.
 pub(crate) type Failed = (&'static str, String);
+
+thread_local! {
+    /// Ordered-out or offscreen `NSWindow` pointers currently undergoing a
+    /// synchronous [`draw`] / [`draw_batch`] capture, so [`crate::view::Views`]
+    /// treats their subtree as visible during `revisit()`.
+    static CAPTURING: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether `window` is actively being captured synchronously by [`draw`] or
+/// [`draw_batch`].
+pub(crate) fn is_capturing(window: &NSWindow) -> bool {
+    let ptr = (window as *const NSWindow).addr();
+    CAPTURING.with_borrow(|c| c.contains(&ptr))
+}
+
+struct CapturingGuard(Option<usize>);
+
+impl CapturingGuard {
+    fn enter(window: Option<&NSWindow>) -> Self {
+        let ptr = window.map(|w| (w as *const NSWindow).addr());
+        if let Some(p) = ptr {
+            CAPTURING.with_borrow_mut(|c| c.push(p));
+            crate::sight::moved();
+        }
+        Self(ptr)
+    }
+}
+
+impl Drop for CapturingGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0 {
+            CAPTURING.with_borrow_mut(|c| {
+                if let Some(pos) = c.iter().rposition(|&x| x == p) {
+                    c.remove(pos);
+                }
+            });
+            crate::sight::moved();
+        }
+    }
+}
 
 /// `content` (a window's content view, laid out) drawn at `scale` pixels a
 /// point: all of it, or `rect` (its points from its top left), which must
@@ -98,16 +138,30 @@ pub(crate) fn draw(
     content.layoutSubtreeIfNeeded();
     let flipped = content.isFlipped();
     let mut pixels = vec![0u8; pw * ph * 4];
+    let resolved_surface;
+    let capture_surface = match surface {
+        Some(s) => Some(s),
+        None => {
+            resolved_surface = crate::surface::Surface::showing(content);
+            resolved_surface.as_ref()
+        }
+    };
+    let capture_window = content.window();
+    let _capturing = CapturingGuard::enter(capture_window.as_deref());
     // One transaction: what the picture changes is put back before it
     // commits.
     CATransaction::begin();
     CATransaction::setDisableActions(true);
+    if let Some(s) = capture_surface {
+        crate::surface::quiet(|| s.revisit());
+    }
     crate::synth::order_by_z(&layer);
     crate::shader::display_tree(&layer);
-    if let Some(s) = surface {
+    if let Some(s) = capture_surface {
         let now = objc2_quartz_core::CACurrentMediaTime();
         let mut still = s.anim.borrow().at_loop_starts(now);
         still.write(&s.mounter.borrow());
+        crate::surface::quiet(|| s.revisit());
         crate::shader::display_tree(&layer);
     }
     let shadows = Shadows::stand_in(&layer, scale);
@@ -121,10 +175,11 @@ pub(crate) fn draw(
     high_scale.put_back();
     shadows.put_back();
     // The animations' values now, as the window shows them.
-    if let Some(s) = surface {
+    if let Some(s) = capture_surface {
         s.anim.borrow_mut().write(&s.mounter.borrow());
     }
     CATransaction::commit();
+    drop(_capturing);
     Ok(Raw {
         width: pw as u32,
         height: ph as u32,
@@ -235,16 +290,30 @@ pub(crate) fn draw_batch(
     content.layoutSubtreeIfNeeded();
     let flipped = content.isFlipped();
 
+    let resolved_surface;
+    let capture_surface = match surface {
+        Some(s) => Some(s),
+        None => {
+            resolved_surface = crate::surface::Surface::showing(content);
+            resolved_surface.as_ref()
+        }
+    };
+    let capture_window = content.window();
+    let _capturing = CapturingGuard::enter(capture_window.as_deref());
     // One transaction for all union chunks: animations, shadow stand-ins, and
     // masked shader views are prepared and restored once.
     CATransaction::begin();
     CATransaction::setDisableActions(true);
+    if let Some(s) = capture_surface {
+        crate::surface::quiet(|| s.revisit());
+    }
     crate::synth::order_by_z(&layer);
     crate::shader::display_tree(&layer);
-    if let Some(s) = surface {
+    if let Some(s) = capture_surface {
         let now = objc2_quartz_core::CACurrentMediaTime();
         let mut still = s.anim.borrow().at_loop_starts(now);
         still.write(&s.mounter.borrow());
+        crate::surface::quiet(|| s.revisit());
         crate::shader::display_tree(&layer);
     }
     let shadows = Shadows::stand_in(&layer, scale);
@@ -282,10 +351,11 @@ pub(crate) fn draw_batch(
 
     hidden.iter().for_each(|c| c.setHidden(false));
     shadows.put_back();
-    if let Some(s) = surface {
+    if let Some(s) = capture_surface {
         s.anim.borrow_mut().write(&s.mounter.borrow());
     }
     CATransaction::commit();
+    drop(_capturing);
     Ok(captured)
 }
 
@@ -372,10 +442,19 @@ impl HighScale {
         flipped: bool,
         scale: f64,
     ) -> Self {
-        let backing = content
-            .window()
-            .map_or(1.0, |w| w.backingScaleFactor())
-            .max(1.0);
+        let backing = match content.window() {
+            Some(w) => match w.screen() {
+                Some(s) => s.backingScaleFactor(),
+                None => NSScreen::mainScreen(MainThreadMarker::from(&*w))
+                    .map(|s| s.backingScaleFactor())
+                    .unwrap_or(2.0),
+            },
+            None => MainThreadMarker::new()
+                .and_then(NSScreen::mainScreen)
+                .map(|s| s.backingScaleFactor())
+                .unwrap_or(2.0),
+        }
+        .max(1.0);
         if scale <= backing + 1e-3 {
             return Self(Vec::new());
         }

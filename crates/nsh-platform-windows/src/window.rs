@@ -19,9 +19,10 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::{Rc, Weak},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -31,7 +32,7 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
-            Dwm::{DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmSetWindowAttribute},
+            Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmSetWindowAttribute},
             Gdi::{
                 BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetDC,
                 GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -1002,16 +1003,10 @@ unsafe extern "system" fn dispatch_proc(
 /// background is prepared. A window shown without this is composited and
 /// animated with its default light client surface before the app paints.
 pub(crate) fn set_cloaked(hwnd: HWND, cloaked: bool) {
-    let value: i32 = cloaked.into();
-    // SAFETY: a BOOL-sized attribute value.
-    let _ = unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAK,
-            &value as *const i32 as *const _,
-            std::mem::size_of::<i32>() as u32,
-        )
-    };
+    crate::gfx::set_cloaked(hwnd, cloaked);
+    if !cloaked {
+        wake_ticker_for_window(hwnd);
+    }
 }
 
 /// Darkens (or not) a top-level window's title bar.
@@ -1724,9 +1719,13 @@ fn handle(
             crate::window_state::report_main(surface);
             crate::system::lifecycle_changed(surface);
             crate::box_none::shown_or_hidden(hwnd);
+            wake_ticker(surface.hwnd());
         }
         // An embedded surface's: its root window's ([`observe_root`]).
-        WM_NSH_ROOT => crate::system::lifecycle_changed(surface),
+        WM_NSH_ROOT => {
+            crate::system::lifecycle_changed(surface);
+            wake_ticker(surface.hwnd());
+        }
         // The system woke from sleep (`wakeCount()`): top-level windows
         // hear it, an embedded surface's from its root ([`observe_root`]);
         // the app's other windows ([`crate::app_window`]) show the same
@@ -1750,6 +1749,7 @@ fn handle(
             crate::presence::session_changed(surface, wparam.0 as u32);
         }
         WM_DESTROY => {
+            forget_ticker_surface(hwnd);
             crate::box_none::forget(hwnd);
             crate::window_close::destroyed(surface);
             crate::tray::destroyed(hwnd);
@@ -1895,6 +1895,7 @@ fn window_api(
                 // follows its own windows (the host never shows).
                 crate::system::lifecycle_changed(surface);
                 crate::box_none::shown_or_hidden(hwnd);
+                wake_ticker(surface.hwnd());
             }
             None
         }
@@ -2392,8 +2393,133 @@ pub(crate) fn set_cursor(cursor: crate::input::Cursor) {
     }
 }
 
+#[derive(Default)]
+struct SurfaceTickerState {
+    app_windows: Vec<isize>,
+    thread: Option<std::thread::Thread>,
+}
+
+static TICKER_SURFACES: Mutex<Option<HashMap<isize, SurfaceTickerState>>> = Mutex::new(None);
+
+fn with_ticker_surfaces<R>(f: impl FnOnce(&mut HashMap<isize, SurfaceTickerState>) -> R) -> R {
+    let mut guard = TICKER_SURFACES.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(HashMap::new))
+}
+
+/// Registers an `<Window>` / `Window.open` `window_hwnd` with `host_hwnd`'s
+/// surface ticker so visible app windows drive vsync while the host stays
+/// hidden.
+pub(crate) fn register_app_window(host_hwnd: HWND, window_hwnd: HWND) {
+    let (host, win) = (host_hwnd.0 as isize, window_hwnd.0 as isize);
+    if host == 0 || win == 0 {
+        return;
+    }
+    let thread = with_ticker_surfaces(|surfaces| {
+        let entry = surfaces.entry(host).or_default();
+        if !entry.app_windows.contains(&win) {
+            entry.app_windows.push(win);
+        }
+        entry.thread.clone()
+    });
+    if let Some(t) = thread {
+        t.unpark();
+    }
+}
+
+/// Unregisters an `<Window>` / `Window.open` `window_hwnd` from `host_hwnd`'s
+/// surface ticker.
+pub(crate) fn unregister_app_window(host_hwnd: HWND, window_hwnd: HWND) {
+    let (host, win) = (host_hwnd.0 as isize, window_hwnd.0 as isize);
+    if host == 0 || win == 0 {
+        return;
+    }
+    let thread = with_ticker_surfaces(|surfaces| {
+        let entry = surfaces.get_mut(&host)?;
+        entry.app_windows.retain(|&w| w != win);
+        let thread = entry.thread.clone();
+        if entry.app_windows.is_empty() && entry.thread.is_none() {
+            surfaces.remove(&host);
+        }
+        thread
+    });
+    if let Some(t) = thread {
+        t.unpark();
+    }
+}
+
+/// Wakes `host_hwnd`'s ticker thread so it re-evaluates window visibility /
+/// live state immediately.
+pub(crate) fn wake_ticker(host_hwnd: HWND) {
+    let host = host_hwnd.0 as isize;
+    if host == 0 {
+        return;
+    }
+    let thread =
+        with_ticker_surfaces(|surfaces| surfaces.get(&host).and_then(|e| e.thread.clone()));
+    if let Some(t) = thread {
+        t.unpark();
+    }
+}
+
+fn wake_ticker_for_window(hwnd: HWND) {
+    if let Some(surface) = surface_of(hwnd) {
+        wake_ticker(surface.hwnd());
+    }
+}
+
+fn forget_ticker_surface(host_hwnd: HWND) {
+    let host = host_hwnd.0 as isize;
+    if host != 0 {
+        with_ticker_surfaces(|surfaces| {
+            surfaces.remove(&host);
+        });
+    }
+}
+
+/// Whether `hwnd` is actively shown to a user/compositor and should drive
+/// `DwmFlush()` ticks: not iconic, visible and uncloaked (`gfx::composed`),
+/// not a `--background` host, and in design mode only when marked live.
+pub(crate) fn window_drives_vsync(hwnd: HWND, background: bool, design: bool) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    #[cfg(feature = "dev")]
+    if design {
+        return crate::design::is_hwnd_live(hwnd.0 as isize)
+            && !unsafe { IsIconic(hwnd) }.as_bool()
+            && crate::gfx::composed(hwnd);
+    }
+    #[cfg(not(feature = "dev"))]
+    let _ = design;
+    if background {
+        return false;
+    }
+    // SAFETY: plain query on a window handle (an invalid one answers false).
+    !unsafe { IsIconic(hwnd) }.as_bool() && crate::gfx::composed(hwnd)
+}
+
+fn surface_drives_vsync(host_hwnd: isize, background: bool, design: bool) -> bool {
+    if background && !design {
+        return false;
+    }
+    if window_drives_vsync(HWND(host_hwnd as *mut _), background, design) {
+        return true;
+    }
+    let app_windows = with_ticker_surfaces(|surfaces| {
+        surfaces
+            .get(&host_hwnd)
+            .map(|e| e.app_windows.clone())
+            .unwrap_or_default()
+    });
+    app_windows
+        .into_iter()
+        .any(|w| window_drives_vsync(HWND(w as *mut _), background, design))
+}
+
 struct TickerShared {
     hwnd: isize,
+    background: bool,
+    design: bool,
     /// Frames are wanted.
     running: AtomicBool,
     /// A tick is posted and not handled yet.
@@ -2405,11 +2531,11 @@ struct TickerShared {
 /// Paces animation frames to the compositor: while running, a thread waits
 /// for each composition (`DwmFlush`) and posts [`WM_NSH_TICK`] unless the
 /// last one is still in the queue. While nothing composes (`DwmFlush`
-/// fails: a locked or remote session) no frames are shown, so none are
-/// ticked: the thread asks again every [`COMPOSITION_RETRY`], and the
-/// surface keeps the times its animations end with a timer meanwhile
-/// (`Surface::keep_deadline`), which pauses the ticker once nothing is
-/// left.
+/// fails: a locked or remote session, or every window is hidden, minimized,
+/// cloaked, `--background`, or non-live in design mode) no frames are shown,
+/// so none are ticked: the surface keeps the times its animations end with a
+/// timer meanwhile (`Surface::keep_deadline`), which pauses the ticker once
+/// nothing is left.
 pub(crate) struct Ticker {
     shared: Arc<TickerShared>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -2421,8 +2547,16 @@ impl Ticker {
         if hwnd.is_invalid() {
             return None;
         }
+        #[cfg(feature = "dev")]
+        let design = crate::design::active();
+        #[cfg(not(feature = "dev"))]
+        let design = false;
+        let background = in_background() && !design;
+        let host = hwnd.0 as isize;
         let shared = Arc::new(TickerShared {
-            hwnd: hwnd.0 as isize,
+            hwnd: host,
+            background,
+            design,
             running: AtomicBool::new(true),
             pending: AtomicBool::new(false),
             quit: AtomicBool::new(false),
@@ -2434,6 +2568,15 @@ impl Ticker {
                 while !s.quit.load(Ordering::Acquire) {
                     if !s.running.load(Ordering::Acquire) {
                         std::thread::park();
+                        continue;
+                    }
+                    if !surface_drives_vsync(s.hwnd, s.background, s.design) {
+                        s.pending.store(false, Ordering::Release);
+                        if s.design || s.background {
+                            std::thread::park();
+                        } else {
+                            std::thread::park_timeout(COMPOSITION_RETRY);
+                        }
                         continue;
                     }
                     // SAFETY: plain call; fails when nothing composes (a
@@ -2462,6 +2605,10 @@ impl Ticker {
                 }
             })
             .ok()?;
+        let handle = thread.thread().clone();
+        with_ticker_surfaces(|surfaces| {
+            surfaces.entry(host).or_default().thread = Some(handle);
+        });
         Some(Ticker {
             shared,
             thread: Some(thread),
@@ -2504,6 +2651,15 @@ impl Ticker {
 impl Drop for Ticker {
     fn drop(&mut self) {
         self.shared.quit.store(true, Ordering::Release);
+        let host = self.shared.hwnd;
+        with_ticker_surfaces(|surfaces| {
+            if let Some(entry) = surfaces.get_mut(&host) {
+                entry.thread = None;
+                if entry.app_windows.is_empty() {
+                    surfaces.remove(&host);
+                }
+            }
+        });
         if let Some(t) = self.thread.take() {
             t.thread().unpark();
             let _ = t.join();
@@ -3027,6 +3183,9 @@ mod tests {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
         pump_for(200);
+        if let Some(swap) = surface.swap.borrow().as_ref() {
+            let _ = swap.wait_ready();
+        }
         let before = asks.drawn.get();
         asks.armed.set(true);
         // SAFETY: as above.
@@ -3214,5 +3373,70 @@ mod tests {
             DestroyWindow(hwnd).unwrap();
         }
         assert!(surface_of(HWND::default()).is_none());
+    }
+
+    /// `Ticker` only drives `DwmFlush` ticks when the surface has a visible,
+    /// unminimized, uncloaked window that is not hidden via `--background`.
+    #[test]
+    fn vsync_gating_excludes_hidden_cloaked_minimized_and_background_windows() {
+        let surface = Surface::new(Default::default());
+        let host = create(&surface, "NSH vsync host", (200, 150), None, false).unwrap();
+        let app_win = create_app_window(
+            &surface,
+            2,
+            nsh_core::desktop::WindowKind::Normal,
+            &Default::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        register_app_window(host, app_win);
+
+        // Both hidden initially -> neither drives vsync.
+        assert!(!window_drives_vsync(host, false, false));
+        assert!(!surface_drives_vsync(host.0 as isize, false, false));
+
+        // Show `app_win` offscreen while `host` stays hidden (like `<Window>`
+        // apps): normal mode drives vsync, `--background` mode does not.
+        // SAFETY: test windows owned by this thread.
+        unsafe {
+            let _ = SetWindowPos(
+                app_win,
+                None,
+                -4000,
+                -4000,
+                120,
+                90,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(app_win, SW_SHOWNOACTIVATE);
+        }
+        assert!(window_drives_vsync(app_win, false, false));
+        assert!(surface_drives_vsync(host.0 as isize, false, false));
+        assert!(!window_drives_vsync(app_win, true, false));
+        assert!(!surface_drives_vsync(host.0 as isize, true, false));
+
+        // Cloaking `app_win` stops vsync; uncloaking restores it.
+        set_cloaked(app_win, true);
+        assert!(!crate::gfx::composed(app_win));
+        assert!(!surface_drives_vsync(host.0 as isize, false, false));
+        set_cloaked(app_win, false);
+        assert!(crate::gfx::composed(app_win));
+        assert!(surface_drives_vsync(host.0 as isize, false, false));
+
+        // Minimizing `app_win` (without activating) stops vsync.
+        // SAFETY: as above.
+        unsafe {
+            let _ = ShowWindow(app_win, SW_SHOWMINNOACTIVE);
+        }
+        assert!(!window_drives_vsync(app_win, false, false));
+        assert!(!surface_drives_vsync(host.0 as isize, false, false));
+
+        unregister_app_window(host, app_win);
+        // SAFETY: destroy test windows.
+        unsafe {
+            DestroyWindow(app_win).unwrap();
+            DestroyWindow(host).unwrap();
+        }
     }
 }

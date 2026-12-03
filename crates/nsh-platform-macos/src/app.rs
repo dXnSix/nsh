@@ -702,6 +702,11 @@ impl QuitRequests {
 /// Shows the standalone app's window as it launches: key, the app active,
 /// or, in the background, in front without activating the app.
 fn show_launched(window: &NSWindow, surface: &Surface, background: bool) {
+    #[cfg(feature = "dev")]
+    if crate::design::active() {
+        window.orderOut(None);
+        return;
+    }
     if background {
         // Shown without activating the app (it never is: its window is
         // never key, and the test agent's input goes to it directly).
@@ -1438,8 +1443,12 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     #[cfg(feature = "dev")]
     let pending = pending.or(dev_server.map(AppSource::DevServer));
     PENDING.with(|p| *p.borrow_mut() = pending);
+    #[cfg(feature = "dev")]
+    let design = crate::design::active();
+    #[cfg(not(feature = "dev"))]
+    let design = false;
     // The host never shows: the app opens the windows it declares.
-    let shown = !held && launch.visible_at_launch();
+    let shown = !held && !design && launch.visible_at_launch();
     if shown {
         show_launched(&window, view.surface(), options.background);
     }

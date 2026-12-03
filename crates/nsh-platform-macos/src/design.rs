@@ -188,6 +188,13 @@ pub(crate) fn start(mtm: MainThreadMarker) {
 thread_local! {
     /// The windows already made unseen, by number.
     static TREATED: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
+    /// Design windows (`MOUNT_WINDOW` only) currently ordered front unseen for
+    /// live `CALayerHost` compositing; empty while idle so `WindowServer` sees
+    /// zero level-25 all-Spaces windows and App Nap stays allowed.
+    static LIVE_WINDOWS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// App Nap suppression token (`NSActivityUserInitiated` without idle sleep
+    /// prevention), held strictly while [`LIVE_WINDOWS`] is non-empty.
+    static LIVE_ACTIVITY: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     /// The view that took the press: drags and the release are its.
     static PRESSED: RefCell<Option<Retained<NSView>>> = const { RefCell::new(None) };
     /// The press has not returned: a control is following the mouse in a
@@ -196,22 +203,53 @@ thread_local! {
     static TRACKING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// No Dock icon, no menu bar of its own, and no App Nap, which would slow a
-/// background app's timers and frames.
+/// Whether design window `id` is an offscreen picture-pool window (`picture:*`)
+/// that stays permanently ordered out and never enters [`LIVE_WINDOWS`].
+fn is_pool_window(id: &str) -> bool {
+    id.starts_with("picture:")
+}
+
+/// Whether design window `id` is currently active for live compositing.
+pub(crate) fn is_window_live(id: &str) -> bool {
+    LIVE_WINDOWS.with_borrow(|live| live.contains(id))
+}
+
+/// No Dock icon and no menu bar of its own; App Nap remains allowed until a
+/// design window enters [`LIVE_WINDOWS`] ([`sync_activity_token`]).
 fn treat_app(mtm: MainThreadMarker) {
     NSApplication::sharedApplication(mtm)
         .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let reason = NSString::from_str("Shown live in a design tool");
-    // NSActivityUserInitiated without idle system sleep prevention
-    // (`NSActivityIdleSystemSleepDisabled`, bit 20): timers and frames run
-    // at full rate in the background.
-    let options = 0x00FF_FFFFu64 & !(1u64 << 20);
-    // SAFETY: `beginActivityWithOptions:reason:` returns an autoreleased
-    // token, retained for the process's life.
-    unsafe {
-        let activity: *mut AnyObject = msg_send![&*NSProcessInfo::processInfo(), beginActivityWithOptions: options, reason: &*reason];
-        let _: *mut AnyObject = msg_send![activity, retain];
-    }
+}
+
+/// Holds an `NSActivityUserInitiated` token strictly while [`LIVE_WINDOWS`] is
+/// non-empty, releasing it via `endActivity:` as soon as no window is live.
+fn sync_activity_token() {
+    let needed = LIVE_WINDOWS.with_borrow(|live| !live.is_empty());
+    LIVE_ACTIVITY.with_borrow_mut(|slot| {
+        if needed {
+            if slot.is_some() {
+                return;
+            }
+            let reason = NSString::from_str("Shown live in a design tool");
+            // NSActivityUserInitiated without idle system sleep prevention
+            // (`NSActivityIdleSystemSleepDisabled`, bit 20): timers and frames
+            // run at full rate in the background while live.
+            let options = 0x00FF_FFFFu64 & !(1u64 << 20);
+            // SAFETY: `beginActivityWithOptions:reason:` returns an
+            // autoreleased token retained by `Retained` until `endActivity:`.
+            let token: Option<Retained<AnyObject>> = unsafe {
+                msg_send![
+                    &*NSProcessInfo::processInfo(),
+                    beginActivityWithOptions: options,
+                    reason: &*reason
+                ]
+            };
+            *slot = token;
+        } else if let Some(token) = slot.take() {
+            // SAFETY: `token` was returned by `beginActivityWithOptions:reason:`.
+            let _: () = unsafe { msg_send![&*NSProcessInfo::processInfo(), endActivity: &*token] };
+        }
+    });
 }
 
 /// The identifier design mode gives a window of the app's own: its `id`
@@ -224,11 +262,40 @@ fn id_of(window: &NSWindow) -> Option<String> {
 }
 
 /// Gives `window`, a window of the app's own opened as `id`, that id, by
-/// which the tool names it.
+/// which the tool names it, and keeps non-live windows ordered out of
+/// `WindowServer`.
 pub(crate) fn name_window(window: &NSWindow, id: &str) {
-    let id = NSString::from_str(id);
+    let ns_id = NSString::from_str(id);
     // SAFETY: `-[NSWindow setIdentifier:]` (NSUserInterfaceItemIdentification).
-    let _: () = unsafe { msg_send![window, setIdentifier: &*id] };
+    let _: () = unsafe { msg_send![window, setIdentifier: &*ns_id] };
+    window.setAlphaValue(0.0);
+    window.setIgnoresMouseEvents(true);
+    window.setHasShadow(false);
+    if is_pool_window(id) || !is_window_live(id) {
+        window.orderOut(None);
+    }
+}
+
+/// Immediately orders out any main window (regardless of dimensions) and any
+/// design window (`picture:*` permanently, or non-live windows) that AppKit or
+/// `window::first_frame` ordered onto the screen.
+pub(crate) fn sync_windows(mtm: MainThreadMarker) {
+    for window in NSApplication::sharedApplication(mtm).windows().iter() {
+        let Some(id) = id_of(&window) else {
+            if window.isVisible() {
+                window.setAlphaValue(0.0);
+                window.setIgnoresMouseEvents(true);
+                window.orderOut(None);
+            }
+            continue;
+        };
+        if (is_pool_window(&id) || !is_window_live(&id)) && window.isVisible() {
+            TREATED.with_borrow_mut(|t| {
+                t.remove(&window.windowNumber());
+            });
+            window.orderOut(None);
+        }
+    }
 }
 
 /// The app's window `id`, its content view and the content's frame.
@@ -274,41 +341,43 @@ fn unseen(window: &NSWindow) {
     window.orderFrontRegardless();
 }
 
-/// Finds the app's windows, keeps the main one hidden and the others
-/// unseen, and tells the tool what it draws.
+/// Finds the app's windows, keeps the main window and non-live pool windows
+/// ordered out, ensures any live `MOUNT_WINDOW` is unseen, and reports only
+/// live windows to the tool.
 fn tick() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
+    sync_windows(mtm);
     let mut shown = Vec::new();
     for window in NSApplication::sharedApplication(mtm).windows().iter() {
-        let number = window.windowNumber();
         let Some(id) = id_of(&window) else {
-            // The main window, and the panels AppKit makes: nothing the
-            // tool shows. NSH shows the main window once its first frame is
-            // in, so it is hidden whenever it shows.
-            let big = window.contentView().is_some_and(|c| {
-                let size = c.frame().size;
-                size.width > 200.0 && size.height > 200.0
-            });
-            if window.isVisible() && big {
-                if TREATED.with_borrow_mut(|t| t.insert(number)) {
-                    window.setAlphaValue(0.0);
-                    window.setIgnoresMouseEvents(true);
-                }
-                window.orderOut(None);
-            }
             continue;
         };
-        if !window.isVisible() {
+        if is_pool_window(&id) || !is_window_live(&id) {
             continue;
         }
-        if TREATED.with_borrow_mut(|t| t.insert(number)) {
+        let number = window.windowNumber();
+        let became_unseen = !window.isVisible() || TREATED.with_borrow_mut(|t| t.insert(number));
+        if became_unseen {
             unseen(&window);
         }
         let Some(content) = window.contentView() else {
             continue;
         };
+        if became_unseen {
+            content.layoutSubtreeIfNeeded();
+            if let Some(surface) = crate::surface::Surface::showing(&content) {
+                crate::sight::moved();
+                crate::surface::quiet(|| surface.revisit());
+                surface.follow_windows();
+                surface.ensure_ticking();
+            }
+            if let Some(layer) = content.layer() {
+                crate::synth::order_by_z(&layer);
+                crate::shader::display_tree(&layer);
+            }
+        }
         let Some(context) = context_id(&content).filter(|c| *c != 0) else {
             continue;
         };
@@ -473,6 +542,58 @@ extern "C" fn deliver(_: *mut c_void) {
     }
 }
 
+fn set_window_live(mtm: MainThreadMarker, id: &str, active: bool) {
+    if id.is_empty() || is_pool_window(id) {
+        if !active {
+            LIVE_WINDOWS.with_borrow_mut(|live| {
+                live.remove(id);
+            });
+            sync_activity_token();
+        }
+        return;
+    }
+    if active {
+        LIVE_WINDOWS.with_borrow_mut(|live| {
+            live.insert(id.to_owned());
+        });
+        sync_activity_token();
+        if let Some((window, content, _)) = window(mtm, id) {
+            TREATED.with_borrow_mut(|t| {
+                t.insert(window.windowNumber());
+            });
+            unseen(&window);
+            content.layoutSubtreeIfNeeded();
+            if let Some(surface) = crate::surface::Surface::showing(&content) {
+                crate::sight::moved();
+                crate::surface::quiet(|| surface.revisit());
+                surface.follow_windows();
+                surface.ensure_ticking();
+            }
+            if let Some(layer) = content.layer() {
+                crate::synth::order_by_z(&layer);
+                crate::shader::display_tree(&layer);
+            }
+        }
+    } else {
+        LIVE_WINDOWS.with_borrow_mut(|live| {
+            live.remove(id);
+        });
+        if let Some((window, content, frame)) = window(mtm, id) {
+            TREATED.with_borrow_mut(|t| {
+                t.remove(&window.windowNumber());
+            });
+            viewport(&content, frame, &Value::Null);
+            window.orderOut(None);
+            crate::sight::moved();
+            if let Some(surface) = crate::surface::Surface::showing(&content) {
+                surface.follow_windows();
+            }
+        }
+        sync_activity_token();
+    }
+    tick();
+}
+
 fn input(mtm: MainThreadMarker, message: &Value) {
     let Some((kind, body)) = core::INPUT
         .into_iter()
@@ -480,6 +601,12 @@ fn input(mtm: MainThreadMarker, message: &Value) {
     else {
         return;
     };
+    if kind == "live" {
+        let id = body["id"].as_str().unwrap_or("");
+        let active = body["active"].as_bool().unwrap_or(false);
+        set_window_live(mtm, id, active);
+        return;
+    }
     let Some((window, content, frame)) = window(mtm, body["id"].as_str().unwrap_or("")) else {
         return;
     };
@@ -744,5 +871,22 @@ fn key(window: &NSWindow, k: &Value) {
     );
     if let Some(event) = event {
         window.sendEvent(&event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_windows_start_empty_and_ignore_pool_ids() {
+        LIVE_WINDOWS.with_borrow_mut(HashSet::clear);
+        assert!(!is_window_live(core::MOUNT_WINDOW));
+        assert!(!is_window_live("picture:0"));
+        if let Some(mtm) = MainThreadMarker::new() {
+            set_window_live(mtm, "picture:0", true);
+            assert!(!is_window_live("picture:0"));
+        }
+        LIVE_WINDOWS.with_borrow_mut(HashSet::clear);
     }
 }

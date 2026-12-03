@@ -1812,12 +1812,14 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
     true
 }
 
-/// Drops the picture of `view`'s text painted off the main thread: it is
-/// out of sight, and is drawn when it shows.
+/// Drops the picture of `view`'s text painted off the main thread and clears
+/// any retained `CALayer.contents` on its text layer: it is out of sight, so
+/// the kernel `IOSurfaceRef` is freed immediately and redrawn once it shows.
 pub(crate) fn drop_raster(view: &crate::view::NshView) {
     if let Some(drawn) = &view.state().text {
         drawn.raster.take();
     }
+    view.drop_text_raster_contents();
 }
 
 /// Draws a text view's text (in its content layer's `drawLayer:inContext:`;

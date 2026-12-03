@@ -966,10 +966,21 @@ impl Surface {
         self.mounter.borrow_mut().end_batch(self);
         crate::text_input::warm_later(self);
         if let Some(window) = self.root.ns().window() {
-            self.set_raster_scale(window.backingScaleFactor());
+            let scale = if window.screen().is_some() {
+                window.backingScaleFactor()
+            } else {
+                objc2_app_kit::NSScreen::mainScreen(self.mtm)
+                    .map(|s| s.backingScaleFactor())
+                    .unwrap_or(2.0)
+            };
+            self.set_raster_scale(scale);
         }
         crate::access::batch_applied();
         crate::window::batch_applied(self);
+        #[cfg(feature = "dev")]
+        if crate::design::active() {
+            crate::design::sync_windows(self.mtm);
+        }
         #[cfg(feature = "dev")]
         {
             self.applied.set(self.applied.get() + 1);
@@ -1226,6 +1237,12 @@ impl Surface {
     /// again from that window's root; a paused one goes, and
     /// [`Surface::ensure_ticking`] makes the next there.
     pub(crate) fn follow_windows(&self) {
+        #[cfg(feature = "dev")]
+        if crate::design::active() {
+            crate::design::sync_windows(self.mtm);
+        }
+        crate::sight::moved();
+        quiet(|| self.revisit());
         let (root, running) = {
             let Ok(link) = self.link.try_borrow() else {
                 return;

@@ -1116,7 +1116,7 @@ impl WatchFilter {
         Self::push_variants(&mut self.roots, root);
         // Longest root first so nested roots strip against the deepest match.
         self.roots
-            .sort_by(|a, b| b.as_os_str().len().cmp(&a.as_os_str().len()));
+            .sort_by_key(|b| std::cmp::Reverse(b.as_os_str().len()));
     }
 
     fn push_variants(out: &mut Vec<PathBuf>, path: &Path) {
