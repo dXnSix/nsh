@@ -61375,6 +61375,8 @@ mod children_each_bare_child;
 #[path = "reconciliation_tests.rs"]
 mod reconciliation_cleanup;
 
+#[path = "replaced_component_tests.rs"]
+mod replaced_component;
 #[path = "slot_place_tests.rs"]
 mod slot_place_in_nested_content;
 #[path = "component_host_tests.rs"]

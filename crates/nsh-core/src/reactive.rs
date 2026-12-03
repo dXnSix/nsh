@@ -246,6 +246,24 @@ pub struct SavedOwner {
     last_run: u64,
 }
 
+/// A root that goes with an owner other than the one it was made under.
+struct Companion {
+    root: u32,
+    generation: u32,
+    /// It is paused rather than disposed, for this view of the host's
+    /// ([`pause_with`]).
+    paused_for: Option<u32>,
+}
+
+/// A paused root ([`pause_with`]).
+struct Paused {
+    /// The host's view it is for.
+    view: u32,
+    /// The computations under it that were due since, each with its
+    /// generation: they stay stale, so each is here once.
+    due: Vec<(u32, u32)>,
+}
+
 /// The nodes and the scheduler's state.
 pub struct Graph<H: Host> {
     nodes: Vec<Node<H>>,
@@ -265,9 +283,11 @@ pub struct Graph<H: Host> {
     /// generation of the slots [`Graph::compact`] dropped, so a handle of a
     /// dropped node never names the node made in its place.
     floor: u32,
-    /// Roots disposed with an owner other than the one they were made
-    /// under, by that owner, each with its generation ([`dispose_with`]).
-    companions: rustc_hash::FxHashMap<u32, Vec<(u32, u32)>>,
+    /// Roots that go with an owner other than the one they were made
+    /// under, by that owner ([`dispose_with`], [`pause_with`]).
+    companions: rustc_hash::FxHashMap<u32, Vec<Companion>>,
+    /// The paused roots: nothing under them runs ([`pause_with`]).
+    paused: rustc_hash::FxHashMap<u32, Paused>,
     /// The host's own state.
     pub data: H::Data,
 }
@@ -287,6 +307,7 @@ impl<H: Host> Graph<H> {
             run_seq: 0,
             floor: 1,
             companions: rustc_hash::FxHashMap::default(),
+            paused: rustc_hash::FxHashMap::default(),
             data,
         }
     }
@@ -802,24 +823,52 @@ impl<H: Host> Graph<H> {
             n.kind = Kind::Free;
         }
         self.companions.clear();
+        self.paused.clear();
     }
 
-    /// Makes live root `root` go with live owner `owner` ([`dispose_with`]).
-    fn add_companion(&mut self, root: u32, owner: u32) {
+    /// Makes live root `root` go with live owner `owner` ([`dispose_with`]),
+    /// or pause with it, for the host's view `paused_for` ([`pause_with`]).
+    fn add_companion(&mut self, root: u32, owner: u32, paused_for: Option<u32>) {
         if !self.is_live_owner(root) || !self.is_live_owner(owner) || root == owner {
             return;
         }
-        let entry = (root, self.nodes[root as usize].generation);
+        let entry = Companion {
+            root,
+            generation: self.nodes[root as usize].generation,
+            paused_for,
+        };
         let list = self.companions.entry(owner).or_default();
         // Those that went on their own are dropped as the list grows.
         if list.len() == list.capacity() {
             let nodes = &self.nodes;
-            list.retain(|&(id, generation)| {
-                let n = &nodes[id as usize];
-                n.kind != Kind::Free && n.generation == generation && !n.disposed
+            list.retain(|c| {
+                let n = &nodes[c.root as usize];
+                n.kind != Kind::Free && n.generation == c.generation && !n.disposed
             });
         }
         list.push(entry);
+    }
+
+    /// The views the paused roots are for ([`pause_with`]), in order.
+    pub(crate) fn paused_views(&self) -> Vec<u32> {
+        let mut views: Vec<u32> = self.paused.values().map(|p| p.view).collect();
+        views.sort_unstable();
+        views
+    }
+
+    /// Whether computation `id` is under a paused root: it is due once that
+    /// one goes on.
+    fn put_off(&mut self, id: u32) -> bool {
+        let generation = self.nodes[id as usize].generation;
+        let mut at = self.owner_of(id);
+        while is_node(at) {
+            if let Some(paused) = self.paused.get_mut(&at) {
+                paused.due.push((id, generation));
+                return true;
+            }
+            at = self.owner_of(at);
+        }
+        false
     }
 }
 
@@ -957,6 +1006,10 @@ fn run_top<H: Host>(h: H, id: u32) {
     if node.state == CLEAN || node.disposed || !node.is_computation() {
         return;
     }
+    if !graph.paused.is_empty() && graph.put_off(id) {
+        return;
+    }
+    let node = &graph.nodes[id as usize];
     if node.state == PENDING {
         return look_upstream(h, id, NONE);
     }
@@ -1211,9 +1264,17 @@ fn clean_node<H: Host>(h: H, id: u32) {
     if !g(h).companions.is_empty()
         && let Some(companions) = g(h).companions.remove(&id)
     {
-        for (c, c_generation) in companions.into_iter().rev() {
-            if !g(h).left(c, c_generation) {
-                dispose(h, c);
+        for c in companions.into_iter().rev() {
+            let graph = g(h);
+            if graph.left(c.root, c.generation) || graph.nodes[c.root as usize].disposed {
+                continue;
+            }
+            match c.paused_for {
+                None => dispose(h, c.root),
+                Some(view) => {
+                    let due = Vec::new();
+                    graph.paused.entry(c.root).or_insert(Paused { view, due });
+                }
             }
         }
     }
@@ -1247,7 +1308,11 @@ pub fn dispose<H: Host>(h: H, id: u32) {
     // going, its cleanups, a flush they start) neither tracks into it, runs
     // it again nor disposes it again. Each would leave links to its slot
     // once the slot is freed, or free the slot twice.
-    let n = &mut g(h).nodes[id as usize];
+    let graph = g(h);
+    if !graph.paused.is_empty() {
+        graph.paused.remove(&id);
+    }
+    let n = &mut graph.nodes[id as usize];
     n.disposed = true;
     n.disposing = true;
     // Code running under it goes on under no owner it could reuse the slot
@@ -1410,7 +1475,34 @@ pub fn with_root_under<H: Host, R>(h: H, owner: u32, f: impl FnOnce() -> R) -> (
 /// outlive another. Nothing when either is gone. The root may still go
 /// first on its own.
 pub(crate) fn dispose_with<H: Host>(h: H, root: u32, owner: u32) {
-    g(h).add_companion(root, owner);
+    g(h).add_companion(root, owner, None);
+}
+
+/// Pauses root `root`, which is the host's view `view`'s, once owner `owner`
+/// goes, before what `owner` made does: from then on nothing under it runs
+/// (what it reads may be gone) until it goes on ([`resume`]) or is disposed.
+/// Nothing when either is gone.
+pub(crate) fn pause_with<H: Host>(h: H, root: u32, owner: u32, view: u32) {
+    g(h).add_companion(root, owner, Some(view));
+}
+
+/// Lets paused root `root` go on: what was due under it meanwhile runs.
+pub(crate) fn resume<H: Host>(h: H, root: u32) {
+    let Some(paused) = g(h).paused.remove(&root) else {
+        return;
+    };
+    run_updates(h, false, || {
+        for (id, generation) in paused.due {
+            let graph = g(h);
+            if graph.left(id, generation) {
+                continue;
+            }
+            match graph.nodes[id as usize].kind {
+                Kind::Memo => graph.queue_update(id),
+                _ => graph.queue_effect(id),
+            }
+        }
+    });
 }
 
 /// Disposes owner `id`, untracked.
