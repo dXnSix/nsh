@@ -444,7 +444,7 @@ fn assets_in(dir: &Path, package: &str, span: Span) -> syn::Result<TokenStream> 
         entries.push(quote! {
             #ui::AssetFile {
                 uri: #uri,
-                source: ::nsh_core::__asset_source!(#source),
+                source: #nsh_core::__asset_source!(#source),
                 kind: #ui::AssetKind::#variant,
             }
         });
