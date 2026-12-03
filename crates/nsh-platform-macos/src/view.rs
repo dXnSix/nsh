@@ -1812,10 +1812,11 @@ impl ViewObj {
     }
 
     /// An AppKit tracking area can still get events when its window lets
-    /// the pointer through.
+    /// the pointer through. A design tool gives its windows, which ignore
+    /// the system's mouse, the tool's own ([`crate::input::follows_pointer`]).
     fn ignores_mouse_events(&self) -> bool {
         self.window()
-            .is_some_and(|window| window.ignoresMouseEvents())
+            .is_some_and(|window| !crate::input::follows_pointer(&window))
     }
 
     fn tracking_pointer(&self, event: &NSEvent) {

@@ -885,11 +885,22 @@ pub(crate) fn window_hidden(surface: &Surface, root: NodeId) {
     }
 }
 
+/// Whether `window`'s views follow the pointer: it takes mouse events, or it
+/// is a design tool's, which ignores the system's mouse and is given the
+/// tool's (`crate::design`).
+pub(crate) fn follows_pointer(window: &NSWindow) -> bool {
+    #[cfg(feature = "dev")]
+    if crate::design::active() {
+        return true;
+    }
+    !window.ignoresMouseEvents()
+}
+
 fn pointer_root(surface: &Surface) -> Option<(PointerPosition, NshView)> {
     let position = surface.input.last.get()?;
     let root = crate::window::root_view(surface, position.root)?;
     let window = root.ns().window()?;
-    if !window.isVisible() || window.isMiniaturized() || window.ignoresMouseEvents() {
+    if !window.isVisible() || window.isMiniaturized() || !follows_pointer(&window) {
         return None;
     }
     Some((position, root))
