@@ -6,6 +6,7 @@ use nsh_core::prelude::*;
 thread_local! {
     static KEPT: RefCell<Vec<Callback<(), i32>>> = const { RefCell::new(Vec::new()) };
     static LISTENING: RefCell<Vec<(u32, Callback<(), i32>)>> = const { RefCell::new(Vec::new()) };
+    static COUNT: RefCell<Option<JsSignal<f64>>> = const { RefCell::new(None) };
 }
 
 #[class]
@@ -54,8 +55,45 @@ impl CallbackBox {
 
 pub(super) fn registry() -> nsh_core::element::Registry {
     let mut registry = nsh_core::element::Registry::ui_set("test/browser");
-    registry.class::<CallbackBox>();
+    registry.class::<CallbackBox>().class::<Counter>();
     registry
+}
+
+/// A signal Rust makes in a call and writes (`js-signals.test.mjs`).
+#[class]
+pub(crate) struct Counter;
+
+#[class]
+impl Counter {
+    /// A new signal holding `start`, kept to write.
+    pub(crate) fn make(start: f64, cx: CallCx) -> Result<JsSignal<f64>, String> {
+        let count = cx.signal(start).map_err(|error| error.0)?;
+        COUNT.with_borrow_mut(|kept| *kept = Some(count.clone()));
+        Ok(count)
+    }
+    /// Writes `value` inside this call.
+    pub(crate) fn set_now(value: f64) {
+        write_count(value);
+    }
+    /// Lets go of the signal.
+    pub(crate) fn forget() {
+        let count = COUNT.take();
+        drop(count);
+    }
+}
+
+fn write_count(value: f64) {
+    let count = COUNT.with_borrow(Clone::clone);
+    if let Some(count) = count {
+        count.set(value);
+    }
+}
+
+/// Writes [`Counter`]'s signal with no call from JS running, as a task of
+/// the core does.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_browser_test_write_signal(value: f64) {
+    write_count(value);
 }
 
 /// Methods another set adds to `CallbackBox` (`class-extensions.test.mjs`).
