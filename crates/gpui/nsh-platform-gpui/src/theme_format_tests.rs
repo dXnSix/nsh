@@ -3,8 +3,8 @@
 //! host's document through the engine (`EngineControl::set_theme_document`),
 //! `AppView::set_theme_overrides` sets the engine's host layer
 //! (`EngineControl::set_tokens`), both kept for the engines the surface
-//! starts ([`HostTheme`]); and the window background follows the resolved
-//! `background` role ([`Surface::tokens_changed`]). The engine runs
+//! starts ([`HostTheme`]); and the window background follows the theme's
+//! `background` token ([`Surface::tokens_changed`]). The engine runs
 //! headless here, on its own thread, as the surface starts it.
 
 use std::{sync::Arc, time::Duration};
@@ -39,14 +39,15 @@ const APP_THEME: &str = r##"{ "tokens": {
     "brand": { "kind": "color", "value": "#123456" }
 } }"##;
 
-/// The host's document: its `background` maps onto a surface token, dark
+/// The host's document: its `background` refers to a surface token, dark
 /// by default.
 const HOST_THEME: &str = r##"{
-    "tokens": { "surface": { "kind": "color", "value": "#eeeeee" } },
+    "tokens": {
+        "surface": { "kind": "color", "value": "#eeeeee" },
+        "background": { "kind": "color", "value": "{surface}" } },
     "modifiers": { "colorMode": { "default": "dark", "contexts": {
         "light": {}, "dark": { "surface": "#102030" } } } },
-    "resolutionOrder": ["colorMode"],
-    "roles": { "background": "surface" }
+    "resolutionOrder": ["colorMode"]
 }"##;
 
 /// Starts a Rust app drawn with [`APP_THEME`], `host` given to the engine
@@ -115,12 +116,12 @@ fn last_tokens(rx: &Receiver<MountBatch>) -> Option<Arc<Tokens>> {
 
 /// `tokens`' `background` and `brand` as RGBA (0: none).
 fn colors(tokens: &Tokens) -> (u32, u32) {
-    let rgba = |name: &str| tokens.color(name).map_or(0, |c| Color::from(c).0);
-    (theme_background(tokens).map_or(0, |c| c.0), rgba("brand"))
+    let rgba = |name: &str| tokens.color(name).map_or(0, |c| Color::from(c).to_srgb_u32());
+    (theme_background(tokens).map_or(0, Color::to_srgb_u32), rgba("brand"))
 }
 
 /// The host's document is active as the app's from the engine's first
-/// frame, its roles resolved in its default context; `None` gives the
+/// frame, its references resolved in its default context; `None` gives the
 /// app's own document back. A text refused whole is an error and keeps
 /// the document.
 #[test]
@@ -172,12 +173,12 @@ fn set_theme_overrides_sets_the_host_patch_through_the_engine() {
     assert_eq!(colors(&tokens), (0xfafafaff, 0x123456ff));
 }
 
-/// The window background is the resolved `background` role of an app with
+/// The window background is the resolved `background` token of an app with
 /// a theme of its own, in the context picked; the default theme's light
-/// one when the role resolves to nothing; the system's without a theme.
+/// one when the theme has none; the system's without a theme.
 /// A change redraws the surface.
 #[test]
-fn the_window_background_follows_the_resolved_role() {
+fn the_window_background_follows_the_background_token() {
     let surface = Surface::new(Environment::default());
     let tokens = |json: &str, themed: bool| {
         let document = nsh_core::element::theme::read_document(json).0.unwrap();
@@ -188,12 +189,12 @@ fn the_window_background_follows_the_resolved_role() {
     let system = surface.background();
     surface.drawing();
     surface.tokens_changed(&tokens(HOST_THEME, true));
-    assert_eq!(surface.background(), Color(0x102030ff));
+    assert_eq!(surface.background(), Color::from_srgb_u32(0x102030ff));
     assert!(surface.invalidated());
     surface.drawing();
     let unresolved = r##"{ "tokens": { "brand": { "kind": "color", "value": "#123456" } } }"##;
     surface.tokens_changed(&tokens(unresolved, true));
-    assert_eq!(surface.background(), Color(0xffffffff));
+    assert_eq!(surface.background(), Color::from_srgb_u32(0xffffffff));
     surface.drawing();
     surface.tokens_changed(&tokens(unresolved, true));
     assert!(

@@ -56,6 +56,7 @@ mod reactive;
 mod rejections;
 mod resource;
 mod sandbox;
+mod script_sandbox;
 mod standard;
 #[cfg(test)]
 mod start_task;
@@ -98,6 +99,10 @@ pub use crate::{
     error::JsError,
     host::{ErrorHandler, Host, HostOptions, LineExtentMeasurer, TextMeasurer},
     net::{FetchEvent, FetchOp, HttpBody, HttpHead, HttpRequest, NetworkQueue, RequestId},
+    script_sandbox::{
+        SandboxBridgeFn, SandboxError, SandboxLimits, SandboxLogEntry, SandboxRunOutput,
+        ScriptSandbox,
+    },
 };
 
 /// Marks an engine context to mount plain JS roots on the host's surface

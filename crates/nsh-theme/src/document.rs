@@ -1,6 +1,5 @@
-//! The theme document as data: tokens, modifiers with their contexts,
-//! `resolutionOrder` and role mappings, in the order they were read or
-//! inserted.
+//! The theme document as data: tokens, modifiers with their contexts, and
+//! `resolutionOrder`, in the order they were read or inserted.
 //!
 //! Edits are unchecked: [`check`](crate::check) applies `read`'s rules to a
 //! document in memory. The editing methods here keep order (a replaced member
@@ -173,7 +172,7 @@ impl<'a, V> IntoIterator for &'a Map<V> {
     }
 }
 
-/// A theme document: tokens, modifiers, `resolutionOrder` and roles.
+/// A theme document: tokens, modifiers and `resolutionOrder`.
 ///
 /// Read one with [`read`](crate::read()), write it with
 /// [`write`](crate::write()), check one edited in memory with
@@ -190,8 +189,6 @@ pub struct ThemeDocument {
     /// The modifiers' names in the order their contexts apply, a later one
     /// winning.
     pub resolution_order: Vec<String>,
-    /// Role name → the name of the token the role reads.
-    pub roles: Map<String>,
 }
 
 impl ThemeDocument {
@@ -211,10 +208,9 @@ impl ThemeDocument {
         self.tokens.insert(name, token)
     }
 
-    /// Removes the token `name` and every context entry that names it. Role
-    /// mappings that name it are kept: `check` reports them as
-    /// `role-token-missing`. References to it are reported as
-    /// `reference-missing` by the next `check`, `read` or `resolve`.
+    /// Removes the token `name` and every context entry that names it.
+    /// References to it are reported as `reference-missing` by the next
+    /// `check`, `read` or `resolve`.
     pub fn remove_token(&mut self, name: &str) -> Option<Token> {
         let token = self.tokens.remove(name)?;
         for (_, modifier) in self.modifiers.iter_mut() {
@@ -241,21 +237,6 @@ impl ThemeDocument {
         let modifier = self.modifiers.remove(name)?;
         self.resolution_order.retain(|item| item != name);
         Some(modifier)
-    }
-
-    /// Maps the role `role` onto the token `token`; a replaced mapping keeps
-    /// its place and is returned.
-    pub fn set_role(
-        &mut self,
-        role: impl Into<String>,
-        token: impl Into<String>,
-    ) -> Option<String> {
-        self.roles.insert(role, token.into())
-    }
-
-    /// Removes the mapping of `role`.
-    pub fn remove_role(&mut self, role: &str) -> Option<String> {
-        self.roles.remove(role)
     }
 }
 

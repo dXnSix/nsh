@@ -600,6 +600,7 @@ pub struct Root {
     application: Option<crate::desktop::ApplicationOptions>,
     translations: Option<crate::i18n::Translations>,
     app_info: Option<crate::platform::AppInfo>,
+    look_providers: Vec<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Root {
@@ -619,6 +620,23 @@ impl Root {
             application: None,
             translations: None,
             app_info: None,
+            look_providers: Vec::new(),
+        }
+    }
+
+    /// Registers a surface-level look provider `P` on the app's surface when
+    /// this root mounts.
+    pub fn look_provider<P: ?Sized + Send + Sync + 'static>(mut self, provider: Arc<P>) -> Self {
+        self.look_providers
+            .push(Arc::new(move || super::look::set_look_provider::<P>(Arc::clone(&provider))));
+        self
+    }
+
+    /// Installs this root's look providers on the currently entered reactive
+    /// runtime.
+    pub(crate) fn install_look_providers(&self) {
+        for install in &self.look_providers {
+            install();
         }
     }
 
@@ -1085,11 +1103,8 @@ pub struct Registry {
     theme_documents: Arc<Vec<RegisteredTheme>>,
     /// The fallback documents ([`Registry::fallback_theme_document`]).
     fallback_documents: Arc<Vec<RegisteredTheme>>,
-    /// The roles its components draw with ([`Registry::roles`]).
-    roles: Arc<Vec<super::RoleSpec>>,
-    /// The set that listed each of [`Self::roles`] (`None`: the app's
-    /// components), for `role-conflict`'s message.
-    role_sets: Arc<Vec<Option<&'static str>>>,
+    /// The component look schemas its components export ([`Registry::look_schemas`]).
+    look_schemas: Arc<Vec<super::ComponentLookSchema>>,
     /// Makes the views' built-in scroll bars ([`Registry::scrollbars_from`]).
     scrollbars: Option<ScrollbarSource>,
     /// The UI sets served under paths of this one's specifier
@@ -1574,9 +1589,7 @@ impl Registry {
                     }
                 }
             }
-            for (role, owner) in set.roles.iter().zip(set.role_sets.iter()) {
-                out.add_role(role.clone(), *owner);
-            }
+            out.look_schemas(set.look_schemas.iter().cloned());
             out.scrollbars = out.scrollbars.or(set.scrollbars);
             Arc::make_mut(&mut out.setups).extend(set.setups.iter().cloned());
             let fakes = Arc::make_mut(&mut out.fakes);
@@ -1928,8 +1941,8 @@ impl Registry {
     }
 
     /// Registers the set's theme document `json` (`include_str!` of it), in
-    /// the theme format (`docs/dev/theme-format.md`): the app's tokens,
-    /// modifiers and roles when the app has no theme of its own and this
+    /// the theme format (`docs/dev/theme-format.md`): the app's tokens
+    /// and modifiers when the app has no theme of its own and this
     /// set is the first, in the host's set order, to register one
     /// ([`super::theme`](super::theme)). Documents are never merged.
     ///
@@ -2000,39 +2013,29 @@ impl Registry {
         (document, unused)
     }
 
-    /// Registers the roles the set's components draw with, mapped by a
-    /// theme or not (`nsh_base::role::all()`, or a design system's own made
-    /// with [`crate::roles!`]): their declarations ([`super::RoleSpec`]),
-    /// which the toolchain types TS's `role()` from and the core checks a
-    /// theme's mappings against. A role is its name, so one two sets list
-    /// with the same value type is listed once. Listed again with another
-    /// value type, it logs the warning `role-conflict` (naming the role,
-    /// both types and both sets) and the first is kept. Never panics.
-    pub fn roles(&mut self, roles: impl IntoIterator<Item = super::RoleSpec>) -> &mut Self {
-        let set = self.specifier();
-        for role in roles {
-            self.add_role(role, set);
+    /// Registers the component look schemas the set's components export,
+    /// recorded into `.nsh/rust/description.json` under `"lookSchemas"`.
+    /// Duplicate `(library, component)` entries are deduplicated (keeping the
+    /// first).
+    pub fn look_schemas(
+        &mut self,
+        schemas: impl IntoIterator<Item = super::ComponentLookSchema>,
+    ) -> &mut Self {
+        let list = Arc::make_mut(&mut self.look_schemas);
+        for schema in schemas {
+            if !list
+                .iter()
+                .any(|s| s.library == schema.library && s.component == schema.component)
+            {
+                list.push(schema);
+            }
         }
         self
     }
 
-    fn add_role(&mut self, spec: super::RoleSpec, set: Option<&'static str>) {
-        let roles = Arc::make_mut(&mut self.roles);
-        let sets = Arc::make_mut(&mut self.role_sets);
-        if let Some(conflict) = super::tokens::merge_role(roles, sets, spec, set) {
-            super::theme::report(&[conflict]);
-        }
-    }
-
-    /// The roles listed ([`Registry::roles`]), as data.
-    pub fn role_specs(&self) -> &[super::RoleSpec] {
-        &self.roles
-    }
-
-    /// The set that listed each of [`Registry::role_specs`], in order
-    /// (`None`: the app's components).
-    pub(crate) fn role_sets(&self) -> &[Option<&'static str>] {
-        &self.role_sets
+    /// The component look schemas registered ([`Registry::look_schemas`]).
+    pub fn registered_look_schemas(&self) -> &[super::ComponentLookSchema] {
+        &self.look_schemas
     }
 
     /// The files [`Registry::assets`] and [`Registry::assets_for`] ship, for

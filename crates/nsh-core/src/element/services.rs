@@ -284,6 +284,25 @@ pub(crate) fn render_canvas(
     (answer, Action::RenderCanvas(Box::new(request), slot))
 }
 
+/// Captures `window`'s content area (or `rect` in logical content points).
+pub(crate) fn capture_window(
+    window: crate::NodeId,
+    rect: Option<crate::geometry::Bounds<crate::geometry::Points>>,
+) -> (
+    Answer<Result<crate::desktop::WindowCaptureImage, super::JsError>>,
+    Action,
+) {
+    let (answer, slot) = Answer::new();
+    (
+        answer,
+        Action::CaptureWindow {
+            window,
+            rect,
+            answer: slot,
+        },
+    )
+}
+
 /// The color the user picks on the screen (none when cancelled).
 pub(crate) fn pick_screen_color() -> (Answer<Option<crate::Hsla>>, Action) {
     let (answer, slot) = Answer::new();

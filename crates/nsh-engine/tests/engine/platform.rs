@@ -1091,14 +1091,14 @@ fn macos_props_apply_on_macos_through_the_mount() {
     assert!(backdrops.contains(&MacOsBackdrop::default()));
     assert_eq!(
         macos.iter().find_map(|style| style.glass_tint_color),
-        Some(Color(0xff00_00ff))
+        Some(Color::from_srgb_u32(0xff00_00ff))
     );
     // Another platform ignores `macos={{…}}`; the style itself is the same.
     let linux = styles(Os::Linux);
     assert!(linux.iter().all(|style| style.macos_backdrop.is_none()));
     assert_eq!(
         linux.iter().find_map(|style| style.glass_tint_color),
-        Some(Color(0xff00_00ff))
+        Some(Color::from_srgb_u32(0xff00_00ff))
     );
 }
 
@@ -1120,9 +1120,9 @@ fn platform_classes_follow_the_os() {
                 _ => None,
             })
     };
-    assert_eq!(background(Os::Ios), Some(Color(0xff00_00ff)));
-    assert_eq!(background(Os::Android), Some(Color(0x00ff_00ff)));
-    assert_eq!(background(Os::Web), Some(Color(0x0000_ffff)));
+    assert_eq!(background(Os::Ios), Some(Color::from_srgb_u32(0xff00_00ff)));
+    assert_eq!(background(Os::Android), Some(Color::from_srgb_u32(0x00ff_00ff)));
+    assert_eq!(background(Os::Web), Some(Color::from_srgb_u32(0x0000_ffff)));
 }
 
 const SELECT_NAME_APP: &str = r##"import { mount, platform, Text } from "nsh";

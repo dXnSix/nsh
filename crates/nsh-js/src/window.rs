@@ -27,7 +27,7 @@ use nsh_core::{
         WindowMode, WindowOptions, WindowPlacement, WindowRequest, WindowState,
     },
     element::{JsError, JsOwned, codes},
-    geometry::{Edges, Points},
+    geometry::{Bounds, Edges, Point, Points, Size},
 };
 use rquickjs::qjs;
 
@@ -447,6 +447,7 @@ const METHODS: &[(&CStr, c_int)] = &[
     (c"setPlacement", 1),
     (c"center", 1),
     (c"requestAttention", 1),
+    (c"capture", 1),
     (c"on", 2),
 ];
 
@@ -568,6 +569,7 @@ unsafe extern "C" fn ref_call(
             let critical = truthy(cx, critical);
             request(WindowRequest::RequestAttention { critical })
         }
+        "capture" => capture(cx, id, a0),
         "on" => on(cx, id, a0, arg(argc, argv, 1)),
         _ => UNDEFINED,
     }
@@ -603,6 +605,136 @@ fn bounds_arg(cx: *mut JsContext, v: JsValue) -> Result<WindowFrame, String> {
     free(cx, size);
     free(cx, animated);
     Ok(frame)
+}
+
+/// `WindowRef.capture(options?)`: captures the window's content area (or
+/// `options.rect` in logical points) as a PNG `data:` URI.
+fn capture(cx: *mut JsContext, id: NodeId, options: JsValue) -> JsValue {
+    crate::web::js::rejecting(cx, capture_inner(cx, id, options))
+}
+
+fn capture_inner(cx: *mut JsContext, id: NodeId, options: JsValue) -> JsValue {
+    let rect = if nullish(options) {
+        None
+    } else {
+        // SAFETY: an inline tag check.
+        if !unsafe { qjs::JS_IsObject(options) } {
+            return type_error(cx, "WindowRef.capture: options must be an object");
+        }
+        let rect_val = get(cx, options, c"rect");
+        if is_exception(rect_val) {
+            return rect_val;
+        }
+        let parsed = if nullish(rect_val) {
+            Ok(None)
+        } else {
+            capture_rect_arg(cx, rect_val).map(Some)
+        };
+        free(cx, rect_val);
+        match parsed {
+            Ok(r) => r,
+            Err(CaptureArgError::Type(msg)) => {
+                return type_error(cx, &format!("WindowRef.capture: {msg}"));
+            }
+            Err(CaptureArgError::Value(msg)) => {
+                return throw(cx, JsError::Error(format!("WindowRef.capture: {msg}")));
+            }
+        }
+    };
+    if !windows_supported(cx) {
+        return throw(
+            cx,
+            JsError::Error(
+                "WindowRef.capture: window capture is only available on desktops".into(),
+            )
+            .with_code(codes::UNAVAILABLE),
+        );
+    }
+    let is_pending = windows(cx)
+        .pending
+        .borrow()
+        .as_ref()
+        .is_some_and(|(pending, _, _)| *pending == id);
+    if is_pending || !is_open(cx, id) {
+        return throw(
+            cx,
+            JsError::Error("WindowRef.capture: the window is closed".into()),
+        );
+    }
+    let call = crate::components::next_call(cx);
+    let promise = crate::components::promise(cx, call);
+    if is_exception(promise) {
+        return promise;
+    }
+    match dom::push_op(cx, Op::CaptureWindow { id, call, rect }) {
+        Ok(()) => promise,
+        Err(e) => {
+            free(cx, promise);
+            e
+        }
+    }
+}
+
+enum CaptureArgError {
+    Type(String),
+    Value(String),
+}
+
+/// Decodes `options.rect` as canonical `Bounds` (`{ origin: { x, y }, size: { width, height } }`)
+/// or flat `{ x, y, width, height }`.
+fn capture_rect_arg(cx: *mut JsContext, v: JsValue) -> Result<Bounds<Points>, CaptureArgError> {
+    // SAFETY: an inline tag check.
+    if !unsafe { qjs::JS_IsObject(v) } {
+        return Err(CaptureArgError::Type(
+            "`rect` must be a Bounds object ({ origin: { x, y }, size: { width, height } })".into(),
+        ));
+    }
+    let read_num = |obj: JsValue, key: &CStr, label: &str| -> Result<f64, CaptureArgError> {
+        let field = get(cx, obj, key);
+        let n = as_number(cx, field);
+        free(cx, field);
+        n.ok_or_else(|| CaptureArgError::Type(format!("`{label}` must be a number")))
+    };
+    let origin = get(cx, v, c"origin");
+    let size = get(cx, v, c"size");
+    let result = if !nullish(origin) || !nullish(size) {
+        // SAFETY: inline tag checks.
+        let nested_ok = unsafe { qjs::JS_IsObject(origin) && qjs::JS_IsObject(size) };
+        if !nested_ok {
+            Err(CaptureArgError::Type(
+                "`rect` requires `origin` and `size` objects".into(),
+            ))
+        } else {
+            let x = read_num(origin, c"x", "rect.origin.x")?;
+            let y = read_num(origin, c"y", "rect.origin.y")?;
+            let width = read_num(size, c"width", "rect.size.width")?;
+            let height = read_num(size, c"height", "rect.size.height")?;
+            Ok((x, y, width, height))
+        }
+    } else {
+        let x = read_num(v, c"x", "rect.x")?;
+        let y = read_num(v, c"y", "rect.y")?;
+        let width = read_num(v, c"width", "rect.width")?;
+        let height = read_num(v, c"height", "rect.height")?;
+        Ok((x, y, width, height))
+    };
+    free(cx, origin);
+    free(cx, size);
+    let (x, y, width, height) = result?;
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+        return Err(CaptureArgError::Value(
+            "rect coordinates must be finite numbers".into(),
+        ));
+    }
+    if width <= 0.0 || height <= 0.0 {
+        return Err(CaptureArgError::Value(
+            "rect must have positive width and height".into(),
+        ));
+    }
+    Ok(Bounds::new(
+        Point::new(Points(x as f32), Points(y as f32)),
+        Size::new(Points(width as f32), Points(height as f32)),
+    ))
 }
 
 /// `WindowRef.state()` (owned; tracked).
@@ -833,7 +965,8 @@ pub(crate) fn platform_event(cx: *mut JsContext, id: NodeId, event: &WindowEvent
             }
         }
         // The root's: `Application`'s listeners hear them from the core.
-        WindowEvent::QuitRequest | WindowEvent::Reopen => {}
+        // Capture answers are consumed by the core.
+        WindowEvent::QuitRequest | WindowEvent::Reopen | WindowEvent::Capture { .. } => {}
     }
     let r = reactive::finish_value(cx, UNDEFINED);
     if is_exception(r) {
@@ -1967,6 +2100,81 @@ mod tests {
                     throw new Error("expected null / 0 in detached effect");
                 }
             });
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn desktop_window_ref_capture_queues_op_and_rejects_invalid_or_closed() {
+        let host = desktop_host();
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { Window, currentWindow } from "nsh/desktop";
+            import { element } from "nsh:rt";
+
+            globalThis.__win = null;
+            mount(() =>
+                Window({
+                    id: "main",
+                    children: () => {
+                        globalThis.__win = currentWindow();
+                        return element("view");
+                    },
+                })
+            );
+            "#,
+        )
+        .unwrap();
+
+        let main_id = opened_window_id(&host, "main");
+        host.eval_source(
+            r#"
+            globalThis.__pFull = globalThis.__win.capture();
+            globalThis.__pCrop = globalThis.__win.capture({
+                rect: { origin: { x: 10, y: 20 }, size: { width: 100, height: 50 } },
+            });
+            globalThis.__emptyErr = null;
+            globalThis.__win.capture({
+                rect: { origin: { x: 0, y: 0 }, size: { width: 0, height: 50 } },
+            }).catch((e) => {
+                globalThis.__emptyErr = String(e?.message ?? e);
+            });
+            "#,
+        )
+        .unwrap();
+
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let captures: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::CaptureWindow { id, call, rect } => Some((*id, *call, *rect)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            captures.len(),
+            2,
+            "expected full + crop capture ops: {captures:?}"
+        );
+        assert_eq!(captures[0].0, main_id);
+        assert_eq!(captures[0].2, None);
+        assert_eq!(captures[1].0, main_id);
+        assert_eq!(
+            captures[1].2,
+            Some(nsh_core::geometry::Bounds::new(
+                nsh_core::geometry::Point::new(Points(10.0), Points(20.0)),
+                nsh_core::geometry::Size::new(Points(100.0), Points(50.0)),
+            ))
+        );
+
+        host.eval_source(
+            r#"
+            if (!globalThis.__emptyErr || !globalThis.__emptyErr.includes("positive width and height")) {
+                throw new Error(`expected empty-rect rejection, got ${globalThis.__emptyErr}`);
+            }
             "#,
         )
         .unwrap();

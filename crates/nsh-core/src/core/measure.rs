@@ -345,6 +345,15 @@ impl<M: TextEngine> Core<M> {
             if node.layout.is_some_and(|l| self.layout.displays_none(l)) {
                 continue;
             }
+            #[cfg(feature = "inspect")]
+            if let Some(overridden) = node
+                .dev
+                .as_deref()
+                .and_then(|dev| dev.layer.text.as_deref())
+            {
+                text.push_str(overridden);
+                continue;
+            }
             if node.kind == Kind::RawText {
                 text.push_str(&node.text);
             }

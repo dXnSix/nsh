@@ -1,6 +1,6 @@
 //! The writer: what the old reader made of a `cssVars` theme, as a theme
 //! document in the format (`nsh_theme::ThemeDocument`), by the rules of
-//! `docs/dev/theme-format.md`, section 12.
+//! `docs/dev/theme-format.md`, section 11.
 
 use nsh_theme::{
     Color, Context, Diagnostic, Duration, Easing, EasingKeyword, Font, GradientStop, LineHeight,
@@ -62,7 +62,7 @@ pub(super) fn document(
 
     // Rule 1 and 2: each token's kind, and its values in both appearances.
     let mut literals: Vec<(String, Literal)> = Vec::new();
-    // Declared, and given no value; and left out for rule 8.
+    // Declared, and given no value; and left out for rule 7.
     let mut no_value: Vec<&str> = Vec::new();
     let mut failed: FxHashSet<&str> = FxHashSet::default();
     for name in &names {
@@ -257,19 +257,6 @@ pub(super) fn document(
         document.insert_modifier(name, modifier);
     }
 
-    // Rule 6: the roles, onto the tokens written.
-    let mut roles: Vec<(&str, &str)> = old.under.roles().collect();
-    roles.sort_unstable();
-    for (role, token) in roles {
-        if document.token(token).is_some() {
-            document.set_role(role, token);
-        } else {
-            inexpressible(
-                pointer(&["roles", role]),
-                format!("the role `{role}` is mapped onto `{token}`, which is no token; left out"),
-            );
-        }
-    }
     let mut recovered: Vec<String> = recovered.into_keys().map(str::to_owned).collect();
     recovered.sort_unstable();
     (document, recovered)
@@ -442,7 +429,7 @@ fn value_type(old: &Old, name: &str) -> Option<ValueType> {
 
 /// The value of `name` as a `ty` in the format's form (rule 2), in the
 /// dark appearance (`dark`) or the light one. `Ok(None)`: `store` has none;
-/// `Err`: the format can't express it (rule 8).
+/// `Err`: the format can't express it (rule 7).
 pub(super) fn value_of(
     store: &Store,
     name: &str,
@@ -492,7 +479,7 @@ pub(super) fn rgba(c: Rgba) -> Color {
 
 /// A packed color (`0xRRGGBBAA`) as the format's.
 pub(super) fn packed(c: crate::Color) -> Color {
-    let v = c.0;
+    let v = c.to_srgb_u32();
     Color::rgba((v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 

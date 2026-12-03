@@ -63,6 +63,7 @@ mod js_signal;
 pub(crate) mod json_host;
 mod keyboard;
 pub(crate) mod keys;
+pub mod look;
 pub(crate) mod menus;
 pub(crate) mod module;
 mod once;
@@ -90,8 +91,6 @@ pub mod theme_convert;
 mod theme_format_describe;
 #[cfg(test)]
 mod theme_format_layers;
-#[cfg(test)]
-mod theme_format_roles;
 #[cfg(test)]
 mod theme_format_signals;
 #[cfg(test)]
@@ -137,7 +136,7 @@ pub use nsh_macros::{
     methods, module, native_components, native_module, theme_keys,
 };
 /// The theme format's types the runtime takes and gives (`nsh-theme`).
-pub use nsh_theme::{Diagnostic, Patch, RoleDeclaration, ThemeDocument, ValueType};
+pub use nsh_theme::{Diagnostic, Patch, ThemeDocument, ValueType};
 
 // The core's parts of `nsh_base`'s navigation and dialogs.
 #[doc(hidden)]
@@ -223,6 +222,11 @@ pub use self::{
     js_signal::JsSignal,
     json_host::from_json,
     keyboard::Keyboard,
+    look::{
+        ComponentLookSchema, CoreLook, CoreLookProvider, LookAxisSchema, LookFieldSchema,
+        LookFieldType, clear_look_provider, core_look, core_look_for, core_look_schemas,
+        provide_look_provider, set_look_provider, use_look_provider,
+    },
     module::{
         Constant, ConstantValue, Function, FunctionCall, FunctionKind, FunctionSpec, Module,
         ModuleCx, ModuleFuture, ModuleParam, ModuleSpec, Overload, OverloadSpec, SyncCall,
@@ -262,10 +266,7 @@ pub use self::{
     },
     token_info::TokenInfo,
     token_keys::{TokenError, TokenKey, TokenValue},
-    tokens::{
-        CubicBezier, FONT_MONO, FONT_SANS, FontRole, ModifierAxis, NumberRole, Role, RoleSpec,
-        RoleValue, Token, Tokens, role,
-    },
+    tokens::{CubicBezier, FONT_MONO, FONT_SANS, ModifierAxis, Token, Tokens},
     ts_alias::TsAlias,
     value::{
         InContext, JsValue, NodeRef, PropEnum, PropError, SharedString, TsType, TsTypes,

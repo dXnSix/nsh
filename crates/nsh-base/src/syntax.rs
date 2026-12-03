@@ -10,9 +10,9 @@
 //! without highlighting again. What maps to nothing keeps the code's own
 //! color (the app's).
 //!
-//! A kind's color is the theme's for its role where the theme has one
-//! (`syntax-keyword`: [`crate::role::SYNTAX_KEYWORD`]), else the palette's
-//! own ([`Palette`]). The tokens do not change with the theme, only the
+//! A kind's color is the theme's where it has one
+//! ([`crate::BaseLook::syntax_keyword`], the token `syntax-keyword`), else
+//! the palette's own ([`Palette`]). The tokens do not change with the theme, only the
 //! spans' styles: what styles spans does it in a reactive scope, which
 //! reading the palette subscribes to the theme.
 
@@ -22,7 +22,6 @@ use nsh_core::{element::StyleRefinement, prelude::*};
 pub(crate) use self::syntect_syntaxes::load_async;
 #[cfg(feature = "highlight")]
 pub(crate) use self::syntect_syntaxes::{Parse, find_syntax, loaded, plain, scope_token, syntaxes};
-use crate::role;
 
 /// What a span of code is, colored alike (as Allsum's `--hl-*` tokens
 /// color highlight.js's classes).
@@ -89,24 +88,24 @@ impl Default for Palette {
 
 #[cfg_attr(not(feature = "highlight"), allow(dead_code))]
 impl Palette {
-    /// The palette the theme gives now: each kind the theme's color for
-    /// its role (`syntax-comment` … `syntax-type`, and `diff-deleted` for
-    /// a diff's removed lines: the token the app's theme maps the role
-    /// onto, else the one of that name), else Allsum's. Reading it
-    /// subscribes to those roles' tokens: the scope that styles spans with
-    /// it makes them again when one of them changes.
+    /// The palette the theme gives now: each kind [`crate::BaseLook`]'s color
+    /// for it (`syntax_comment` … `syntax_type`, and `diff_deleted` for a
+    /// diff's removed lines), else Allsum's. Reading it subscribes to the
+    /// theme: the scope that styles spans with it makes them again when the
+    /// look changes.
     pub(crate) fn of_theme() -> Self {
         let own = Palette::default();
-        let color = |role, own| nsh_core::element::role(role).map_or(own, AdaptiveColor::from);
+        let look = crate::theme();
+        let color = |opt: Option<nsh_core::Hsla>, own| opt.map_or(own, AdaptiveColor::from);
         Palette {
-            comment: color(role::SYNTAX_COMMENT, own.comment),
-            keyword: color(role::SYNTAX_KEYWORD, own.keyword),
-            string: color(role::SYNTAX_STRING, own.string),
-            number: color(role::SYNTAX_NUMBER, own.number),
-            title: color(role::SYNTAX_FUNCTION, own.title),
-            attr: color(role::SYNTAX_PROPERTY, own.attr),
-            built: color(role::SYNTAX_TYPE, own.built),
-            deletion: color(role::DIFF_DELETED, own.deletion),
+            comment: color(look.syntax_comment, own.comment),
+            keyword: color(look.syntax_keyword, own.keyword),
+            string: color(look.syntax_string, own.string),
+            number: color(look.syntax_number, own.number),
+            title: color(look.syntax_function, own.title),
+            attr: color(look.syntax_property, own.attr),
+            built: color(look.syntax_type, own.built),
+            deletion: color(look.diff_deleted, own.deletion),
         }
     }
 }

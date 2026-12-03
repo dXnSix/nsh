@@ -2492,7 +2492,7 @@ fn the_apps_appearance_overrides_the_systems() {
             .flat_map(|b| &b.items)
             .rev()
             .find_map(|i| match i {
-                MountItem::ViewStyle { style, .. } if style.background_color.0 & 0xff == 0xff => {
+                MountItem::ViewStyle { style, .. } if style.background_color.alpha() >= 1.0 => {
                     Some(style.background_color)
                 }
                 _ => None,
@@ -2501,7 +2501,7 @@ fn the_apps_appearance_overrides_the_systems() {
     // Dark from the start, though the system is light.
     let first = until(&rx, |b| shows(b, "scheme dark"));
     assert!(first.iter().any(|b| shows(b, "scheme dark")));
-    assert_eq!(background(&first), Some(nsh_core::Color(0x0000_00ff)));
+    assert_eq!(background(&first), Some(nsh_core::Color::from_srgb_u32(0x0000_00ff)));
     assert!(first.iter().flat_map(|b| &b.items).any(|i| matches!(
         i,
         MountItem::Appearance {
@@ -2511,7 +2511,7 @@ fn the_apps_appearance_overrides_the_systems() {
     // `setColorScheme` switches at once.
     let later = until(&rx, |b| shows(b, "scheme light"));
     assert!(later.iter().any(|b| shows(b, "scheme light")), "{later:?}");
-    assert_eq!(background(&later), Some(nsh_core::Color(0xffff_ffff)));
+    assert_eq!(background(&later), Some(nsh_core::Color::from_srgb_u32(0xffff_ffff)));
 }
 
 const TOKENS: &str = r#"import { mount, setModifier, Text, token } from "nsh";
@@ -3759,8 +3759,8 @@ fn a_base_switch_reports_the_next_value_and_styles_its_parts() {
         .find_map(|b| view_props(b, wifi))
         .unwrap();
     assert_eq!(state(&props).checked, Some(Checked::True));
-    assert_eq!(style(&after, wifi).background_color.0, 0x0000_ffff);
-    assert_eq!(style(&after, track).background_color.0, 0x00ff_00ff);
+    assert_eq!(style(&after, wifi).background_color.to_srgb_u32(), 0x0000_ffff);
+    assert_eq!(style(&after, track).background_color.to_srgb_u32(), 0x00ff_00ff);
     assert_eq!(style(&after, thumb).transform.ops()[0].value, 6.0);
     assert!(after.iter().all(|b| view_props(b, thumb).is_none()));
 
@@ -3910,8 +3910,8 @@ fn a_base_checkbox_reports_the_next_value_and_styles_its_indicator() {
     assert_eq!(state(&props).checked, Some(Checked::Mixed));
     assert!(view_props(&first, mark).is_none());
     let mixed = std::slice::from_ref(&first);
-    assert_eq!(style(mixed, all).background_color.0, 0xffff_00ff);
-    assert_eq!(style(mixed, mark).background_color.0, 0xff00_00ff);
+    assert_eq!(style(mixed, all).background_color.to_srgb_u32(), 0xffff_00ff);
+    assert_eq!(style(mixed, mark).background_color.to_srgb_u32(), 0xff00_00ff);
     assert_eq!(
         view_props(&first, kept)
             .unwrap()
@@ -3930,8 +3930,8 @@ fn a_base_checkbox_reports_the_next_value_and_styles_its_indicator() {
     let after = until(&rx, |b| shows(b, "Changes: true"));
     let props = after.iter().rev().find_map(|b| view_props(b, all)).unwrap();
     assert_eq!(state(&props).checked, Some(Checked::True));
-    assert_eq!(style(&after, all).background_color.0, 0x0000_ffff);
-    assert_eq!(style(&after, mark).background_color.0, 0x00ff_00ff);
+    assert_eq!(style(&after, all).background_color.to_srgb_u32(), 0x0000_ffff);
+    assert_eq!(style(&after, mark).background_color.to_srgb_u32(), 0x00ff_00ff);
     assert!(after.iter().any(|b| shows(b, "✓")));
     assert!(after.iter().all(|b| view_props(b, mark).is_none()));
 
@@ -3955,7 +3955,7 @@ fn a_base_checkbox_reports_the_next_value_and_styles_its_indicator() {
     )));
     let off_mark = style(mixed, indicator(off));
     assert_eq!(off_mark.opacity, 0.5);
-    assert_eq!(off_mark.background_color.0, 0x00ff_00ff);
+    assert_eq!(off_mark.background_color.to_srgb_u32(), 0x00ff_00ff);
 }
 
 const BASE_RADIO: &str = r##"import { mount, signal, Text, View } from "nsh";
@@ -4080,12 +4080,12 @@ fn a_base_radio_asks_to_be_checked_and_its_group_holds_no_value() {
     assert_eq!(props.accessibility.label.as_deref(), Some("Basic"));
     assert_eq!(state(&props).checked, Some(Checked::True));
     assert!(state(&props).selected);
-    assert_eq!(style(initial, a).background_color.0, 0x0000_ffff);
-    assert_eq!(style(initial, dot_a).background_color.0, 0x00ff_00ff);
+    assert_eq!(style(initial, a).background_color.to_srgb_u32(), 0x0000_ffff);
+    assert_eq!(style(initial, dot_a).background_color.to_srgb_u32(), 0x00ff_00ff);
     let props = view_props(&first, b).unwrap();
     assert_eq!(state(&props).checked, Some(Checked::False));
     assert!(!state(&props).selected);
-    assert_eq!(style(initial, dot_b).background_color.0, 0);
+    assert_eq!(style(initial, dot_b).background_color.to_srgb_u32(), 0);
     // The dot is a part of the radio, no second element.
     assert!(view_props(&first, dot_a).is_none());
 
@@ -4099,9 +4099,9 @@ fn a_base_radio_asks_to_be_checked_and_its_group_holds_no_value() {
     let now = |view| after.iter().rev().find_map(|batch| view_props(batch, view));
     assert_eq!(state(&now(b).unwrap()).checked, Some(Checked::True));
     assert_eq!(state(&now(a).unwrap()).checked, Some(Checked::False));
-    assert_eq!(style(&after, b).background_color.0, 0x0000_ffff);
-    assert_eq!(style(&after, dot_b).background_color.0, 0x00ff_00ff);
-    assert_eq!(style(&after, dot_a).background_color.0, 0);
+    assert_eq!(style(&after, b).background_color.to_srgb_u32(), 0x0000_ffff);
+    assert_eq!(style(&after, dot_b).background_color.to_srgb_u32(), 0x00ff_00ff);
+    assert_eq!(style(&after, dot_a).background_color.to_srgb_u32(), 0);
 
     // A checked radio cannot uncheck itself: a press on it reports
     // nothing, so the next change the app sees is `a`'s.
@@ -4256,13 +4256,13 @@ fn a_base_tab_reports_presses_and_its_list_holds_no_value() {
     assert_eq!(props.accessibility.label.as_deref(), Some("Overview"));
     assert!(state(&props).selected);
     assert_eq!(state(&props).checked, None);
-    assert_eq!(style(initial, a).background_color.0, 0x0000_ffff);
-    assert_eq!(style(initial, marker_a).background_color.0, 0x00ff_00ff);
+    assert_eq!(style(initial, a).background_color.to_srgb_u32(), 0x0000_ffff);
+    assert_eq!(style(initial, marker_a).background_color.to_srgb_u32(), 0x00ff_00ff);
     let props = view_props(&first, b).unwrap();
     assert_eq!(props.accessibility.role, AccessibilityRole::Tab);
     assert!(!state(&props).selected);
-    assert_eq!(style(initial, b).background_color.0, 0);
-    assert_eq!(style(initial, marker_b).background_color.0, 0);
+    assert_eq!(style(initial, b).background_color.to_srgb_u32(), 0);
+    assert_eq!(style(initial, marker_b).background_color.to_srgb_u32(), 0);
     // The marker is a part of the tab, no second element.
     assert!(view_props(&first, marker_a).is_none());
 
@@ -4275,10 +4275,10 @@ fn a_base_tab_reports_presses_and_its_list_holds_no_value() {
     let now = |view| after.iter().rev().find_map(|batch| view_props(batch, view));
     assert!(state(&now(b).unwrap()).selected);
     assert!(!state(&now(a).unwrap()).selected);
-    assert_eq!(style(&after, b).background_color.0, 0x0000_ffff);
-    assert_eq!(style(&after, marker_b).background_color.0, 0x00ff_00ff);
-    assert_eq!(style(&after, a).background_color.0, 0);
-    assert_eq!(style(&after, marker_a).background_color.0, 0);
+    assert_eq!(style(&after, b).background_color.to_srgb_u32(), 0x0000_ffff);
+    assert_eq!(style(&after, marker_b).background_color.to_srgb_u32(), 0x00ff_00ff);
+    assert_eq!(style(&after, a).background_color.to_srgb_u32(), 0);
+    assert_eq!(style(&after, marker_a).background_color.to_srgb_u32(), 0);
 
     // The selected tab reports its presses too (the app may scroll its
     // content to the top).
@@ -4721,11 +4721,11 @@ fn a_base_toggle_reports_the_next_value_and_its_group_roves_without_pressing() {
     assert_eq!(italic.accessibility.label.as_deref(), Some("Italic"));
     assert_eq!(pressed(&batches, b), Some(Checked::True));
     assert_eq!(pressed(&batches, a), Some(Checked::False));
-    assert_eq!(style(&batches, b).background_color.0, 0x0000_ffff);
-    assert_eq!(style(&batches, a).background_color.0, 0);
+    assert_eq!(style(&batches, b).background_color.to_srgb_u32(), 0x0000_ffff);
+    assert_eq!(style(&batches, a).background_color.to_srgb_u32(), 0);
     let (mark_a, mark_b) = (mark(&batches, a), mark(&batches, b));
-    assert_eq!(style(&batches, mark_b).background_color.0, 0x00ff_00ff);
-    assert_eq!(style(&batches, mark_a).background_color.0, 0);
+    assert_eq!(style(&batches, mark_b).background_color.to_srgb_u32(), 0x00ff_00ff);
+    assert_eq!(style(&batches, mark_a).background_color.to_srgb_u32(), 0);
     // The mark is a part of the toggle, no second element.
     assert!(props(&batches, mark_a).is_none());
 
@@ -4736,14 +4736,14 @@ fn a_base_toggle_reports_the_next_value_and_its_group_roves_without_pressing() {
         .dispatch_event(a, EventKind::Press, EventPayload::None);
     batches.extend(until(&rx, |batch| shows(batch, "Log: a:true")));
     assert_eq!(pressed(&batches, a), Some(Checked::True));
-    assert_eq!(style(&batches, a).background_color.0, 0x0000_ffff);
-    assert_eq!(style(&batches, mark_a).background_color.0, 0x00ff_00ff);
+    assert_eq!(style(&batches, a).background_color.to_srgb_u32(), 0x0000_ffff);
+    assert_eq!(style(&batches, mark_a).background_color.to_srgb_u32(), 0x00ff_00ff);
     engine
         .control()
         .dispatch_event(b, EventKind::Press, EventPayload::None);
     batches.extend(until(&rx, |batch| shows(batch, "Log: a:true,b:false")));
     assert_eq!(pressed(&batches, b), Some(Checked::False));
-    assert_eq!(style(&batches, mark_b).background_color.0, 0);
+    assert_eq!(style(&batches, mark_b).background_color.to_srgb_u32(), 0);
 
     // Disabled: no presses, dimmed for screen readers.
     let disabled = props(&batches, c).unwrap();
@@ -5100,9 +5100,9 @@ fn a_base_accordion_reports_its_value_and_says_what_is_expanded() {
     assert_eq!(panel.accessibility.role, AccessibilityRole::Region);
     assert_eq!(panel.accessibility.label.as_deref(), Some("Shipping"));
     // The open trigger's look: `aria-expanded:` and `expandedStyle`.
-    assert_eq!(style(initial, a).background_color.0, 0x0000_00ff);
+    assert_eq!(style(initial, a).background_color.to_srgb_u32(), 0x0000_00ff);
     assert_eq!(style(initial, a).opacity, 0.5);
-    assert_eq!(style(initial, b).background_color.0, 0xffff_ffff);
+    assert_eq!(style(initial, b).background_color.to_srgb_u32(), 0xffff_ffff);
     // Disabled: no presses, dimmed for screen readers.
     assert!(props(c).accessibility.state.disabled);
     assert!(!first.items.iter().any(|i| matches!(
@@ -5119,8 +5119,8 @@ fn a_base_accordion_reports_its_value_and_says_what_is_expanded() {
     let now = |view| props_in(&after, view).expect("props");
     assert_eq!(now(b).accessibility.state.expanded, Some(true));
     assert_eq!(now(a).accessibility.state.expanded, Some(false));
-    assert_eq!(style(&after, b).background_color.0, 0x0000_00ff);
-    assert_eq!(style(&after, a).background_color.0, 0xffff_ffff);
+    assert_eq!(style(&after, b).background_color.to_srgb_u32(), 0x0000_00ff);
+    assert_eq!(style(&after, a).background_color.to_srgb_u32(), 0xffff_ffff);
 
     // The open item's trigger closes it: an empty value.
     engine
@@ -5273,7 +5273,7 @@ fn a_slots_props_are_the_apps_elements_own_and_live() {
     assert_eq!(trigger.focusable, Some(true));
     assert_eq!(trigger.accessibility.state.expanded, Some(false));
     assert_eq!(listens(initial, toggle), Some(true));
-    assert_eq!(style(initial, toggle).background_color.0, 0xffff_ffff);
+    assert_eq!(style(initial, toggle).background_color.to_srgb_u32(), 0xffff_ffff);
     // A press: the component's listener and the app's both run.
     press(toggle);
     let after = until(&rx, |b| shows(b, "Presses: 1"));
@@ -5281,14 +5281,14 @@ fn a_slots_props_are_the_apps_elements_own_and_live() {
     // Pressed and focused: its own classes.
     engine.control().set_states(toggle, state::PRESSED);
     let pressed = until(&rx, |b| {
-        style(std::slice::from_ref(b), toggle).background_color.0 == 0xff00_00ff
+        style(std::slice::from_ref(b), toggle).background_color.to_srgb_u32() == 0xff00_00ff
     });
-    assert_eq!(style(&pressed, toggle).background_color.0, 0xff00_00ff);
+    assert_eq!(style(&pressed, toggle).background_color.to_srgb_u32(), 0xff00_00ff);
     engine.control().set_states(toggle, state::FOCUSED);
     let focused = until(&rx, |b| {
-        style(std::slice::from_ref(b), toggle).background_color.0 == 0x00ff_00ff
+        style(std::slice::from_ref(b), toggle).background_color.to_srgb_u32() == 0x00ff_00ff
     });
-    assert_eq!(style(&focused, toggle).background_color.0, 0x00ff_00ff);
+    assert_eq!(style(&focused, toggle).background_color.to_srgb_u32(), 0x00ff_00ff);
     engine.control().set_states(toggle, 0);
     // Disabled by the component: its `disabled:` classes, no presses
     // mounted, disabled for screen readers.
@@ -5402,7 +5402,7 @@ fn a_popovers_trigger_is_styled_while_open() {
             })
     };
     let closed = style(std::slice::from_ref(&first)).expect("styled");
-    assert_eq!(closed.background_color.0, 0xffff_ffff);
+    assert_eq!(closed.background_color.to_srgb_u32(), 0xffff_ffff);
     assert_eq!(closed.opacity, 1.0);
     let press = || {
         engine
@@ -5412,13 +5412,13 @@ fn a_popovers_trigger_is_styled_while_open() {
     press();
     let opened = until(&rx, |b| shows(b, "Body"));
     let open = style(&opened).expect("restyled");
-    assert_eq!(open.background_color.0, 0x0000_00ff);
+    assert_eq!(open.background_color.to_srgb_u32(), 0x0000_00ff);
     assert_eq!(open.opacity, 0.5);
     press();
     let closed = until(&rx, |b| {
         style(std::slice::from_ref(b)).is_some_and(|s| s.opacity == 1.0)
     });
-    assert_eq!(style(&closed).unwrap().background_color.0, 0xffff_ffff);
+    assert_eq!(style(&closed).unwrap().background_color.to_srgb_u32(), 0xffff_ffff);
 }
 
 const TOGGLE: &str = r##"import { mount, signal, Text, View } from "nsh";
@@ -5499,7 +5499,7 @@ fn a_toggle_is_styled_while_pressed() {
             })
     };
     let off = style(first).expect("styled");
-    assert_eq!(off.background_color.0, 0xffff_ffff);
+    assert_eq!(off.background_color.to_srgb_u32(), 0xffff_ffff);
     assert_eq!(off.opacity, 1.0);
     // The core sets the state: the platform is not asked to report it.
     assert!(!first.iter().flat_map(|b| &b.items).any(|i| matches!(
@@ -5516,12 +5516,12 @@ fn a_toggle_is_styled_while_pressed() {
     let pressed = until(&rx, |b| shows(b, "Bold on"));
     assert_eq!(props(&pressed, "bold").1.state.pressed, Some(Checked::True));
     let on = style(&pressed).expect("restyled");
-    assert_eq!(on.background_color.0, 0x0000_00ff);
+    assert_eq!(on.background_color.to_srgb_u32(), 0x0000_00ff);
     assert_eq!(on.opacity, 0.5);
     press();
     let released = until(&rx, |b| shows(b, "Bold off"));
     let off = style(&released).expect("restyled");
-    assert_eq!(off.background_color.0, 0xffff_ffff);
+    assert_eq!(off.background_color.to_srgb_u32(), 0xffff_ffff);
     assert_eq!(off.opacity, 1.0);
 }
 
@@ -5957,7 +5957,7 @@ fn a_base_progress_shows_the_apps_value_in_its_indicator() {
             .flat_map(|b| b.items.iter())
             .find_map(|i| match i {
                 MountItem::ViewStyle { id, style } if *id == indicator => {
-                    Some(style.background_color.0)
+                    Some(style.background_color.to_srgb_u32())
                 }
                 _ => None,
             }),
@@ -6093,7 +6093,7 @@ fn a_base_slider_moves_the_nearer_thumb_and_tells_screen_readers_each_value() {
         .items
         .iter()
         .find_map(|i| match i {
-            MountItem::ViewStyle { id, style } if style.background_color.0 == 0x00ff_00ff => {
+            MountItem::ViewStyle { id, style } if style.background_color.to_srgb_u32() == 0x00ff_00ff => {
                 Some(*id)
             }
             _ => None,
@@ -7677,7 +7677,7 @@ fn a_base_plot_draws_its_marks_from_the_rows() {
     let [(_, grid), (_, area), (line, price), (_, avg)] = &latest[..] else {
         panic!("four marks: {latest:?}")
     };
-    let (red, blue, green) = (Color(0xff00_00ff), Color(0x0000_ffff), Color(0x00ff_00ff));
+    let (red, blue, green) = (Color::from_srgb_u32(0xff00_00ff), Color::from_srgb_u32(0x0000_ffff), Color::from_srgb_u32(0x00ff_00ff));
     // The grid: its own stroke and dashes, a line across at each value
     // (on the middle of a pixel row), 40 at the top.
     assert_eq!(grid.ops[0], CanvasOp::StrokeStyle(Paint::Color(green)));
@@ -7696,7 +7696,7 @@ fn a_base_plot_draws_its_marks_from_the_rows() {
     // The area: its fill, the price line and down to the bottom edge.
     assert_eq!(
         area.ops[0],
-        CanvasOp::FillStyle(Paint::Color(Color(0x0000_ff80)))
+        CanvasOp::FillStyle(Paint::Color(blue.with_alpha_value(0.5)))
     );
     assert_eq!(
         &points(&area.ops)[..5],
@@ -7985,12 +7985,12 @@ fn base_plot_marks_draw_the_edges_of_their_data() {
     // Dark: the grid's `currentColor` is the plot's dark text color.
     assert_eq!(
         grid.ops[0],
-        CanvasOp::StrokeStyle(Paint::Color(nsh_core::Color(0xffff_ffff)))
+        CanvasOp::StrokeStyle(Paint::Color(nsh_core::Color::from_srgb_u32(0xffff_ffff)))
     ); // `stroke-chart-1`: the theme's first chart color (dark), opaque.
     let CanvasOp::StrokeStyle(Paint::Color(c)) = chart.ops[0] else {
         panic!("{:?}", chart.ops[0])
     };
-    assert!(c.0 & 0xff == 0xff && c != nsh_core::Color(0xffff_ffff));
+    assert!(c.alpha() >= 1.0 && c != nsh_core::Color::from_srgb_u32(0xffff_ffff));
 
     // Wider: the marks drawn again for the new width.
     let wider = test_view(&batches, "wider");
@@ -8304,7 +8304,7 @@ fn base_plot_marks_have_parts_of_their_own_and_the_tooltip_stays_inside() {
             end: point(px(100.0), px(100.0)),
         }
     );
-    assert_eq!(gradient.stops[0].1, Color(0xff00_00ff));
+    assert_eq!(gradient.stops[0].1, Color::from_srgb_u32(0xff00_00ff));
     let style = all
         .iter()
         .flat_map(|b| b.items.iter())
@@ -8339,8 +8339,8 @@ fn base_plot_marks_have_parts_of_their_own_and_the_tooltip_stays_inside() {
         ids.dedup();
         ids.len()
     };
-    assert_eq!(backgrounds(&all, Color(0xff00_00ff)), 1);
-    assert!(backgrounds(&all, Color(0xffff_ffff)) >= 1);
+    assert_eq!(backgrounds(&all, Color::from_srgb_u32(0xff00_00ff)), 1);
+    assert!(backgrounds(&all, Color::from_srgb_u32(0xffff_ffff)) >= 1);
 
     let plot = test_view(&all, "plot");
     let hover = |x: f32, y: f32| {
@@ -8548,7 +8548,7 @@ fn base_plot_pie_draws_a_slice_per_row_and_follows_the_pointer() {
     // The slices' classes come a turn after the rows.
     let mut all = until_drawn(&rx, |d| {
         d.ops
-            .contains(&CanvasOp::FillStyle(Paint::Color(Color(0x0000_ffff))))
+            .contains(&CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x0000_ffff))))
     });
     all.extend(until(&rx, |_| false));
     let drawings = plot_drawings(&all);
@@ -8588,7 +8588,7 @@ fn base_plot_pie_draws_a_slice_per_row_and_follows_the_pointer() {
     ));
     assert_eq!(
         ring.ops[0],
-        CanvasOp::FillStyle(Paint::Color(Color(0x9999_99ff)))
+        CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x9999_99ff)))
     );
     // The first slice: a quarter from 12 o'clock (1 of 1 + 1 + 2), its rim
     // animated (the lift), the pad 0.1 wide at the rim (0.05 each side)
@@ -8623,12 +8623,12 @@ fn base_plot_pie_draws_a_slice_per_row_and_follows_the_pointer() {
             _ => None,
         })
     };
-    assert_eq!(fill(a), Some(Color(0xff00_00ff)));
-    assert_eq!(fill(b), Some(Color(0x00ff_00ff)));
-    assert_eq!(fill(c), Some(Color(0x0000_ffff)));
+    assert_eq!(fill(a), Some(Color::from_srgb_u32(0xff00_00ff)));
+    assert_eq!(fill(b), Some(Color::from_srgb_u32(0x00ff_00ff)));
+    assert_eq!(fill(c), Some(Color::from_srgb_u32(0x0000_ffff)));
     assert!(
         a.ops
-            .contains(&CanvasOp::StrokeStyle(Paint::Color(Color(0xffff_ffff))))
+            .contains(&CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(0xffff_ffff))))
     );
     assert!(a.ops.contains(&CanvasOp::Fill(None, FillRule::NonZero)));
     // The gauge: the upper half, from 9 o'clock, between 10 and 20.
@@ -9035,7 +9035,7 @@ fn base_plot_sankey_layout() {
     // The nodes' classes come a turn after the rows.
     let mut all = until_drawn(&rx, |d| {
         d.ops
-            .contains(&CanvasOp::FillStyle(Paint::Color(Color(0x0000_ffff))))
+            .contains(&CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x0000_ffff))))
     });
     all.extend(until(&rx, |_| false));
     let clipped =
@@ -9080,14 +9080,14 @@ fn base_plot_sankey_layout() {
     assert_eq!(
         shapes,
         [
-            ([c(0.0), c(4.0), c(10.0), c(96.0)], Some(Color(0xff00_00ff))),
+            ([c(0.0), c(4.0), c(10.0), c(96.0)], Some(Color::from_srgb_u32(0xff00_00ff))),
             (
                 [c(190.0), c(0.0), c(10.0), c(72.0)],
-                Some(Color(0x00ff_00ff))
+                Some(Color::from_srgb_u32(0x00ff_00ff))
             ),
             (
                 [c(190.0), c(80.0), c(10.0), c(24.0)],
-                Some(Color(0x0000_ffff))
+                Some(Color::from_srgb_u32(0x0000_ffff))
             ),
         ]
     );
@@ -9106,11 +9106,11 @@ fn base_plot_sankey_layout() {
         [
             (
                 &[(10.0, 4.0), (190.0, 0.0), (190.0, 72.0), (10.0, 76.0)][..],
-                Some(Color(0x9999_99ff))
+                Some(Color::from_srgb_u32(0x9999_99ff))
             ),
             (
                 &[(10.0, 76.0), (190.0, 80.0), (190.0, 104.0), (10.0, 100.0)][..],
-                Some(Color(0x9999_99ff))
+                Some(Color::from_srgb_u32(0x9999_99ff))
             ),
         ]
     );
@@ -9156,7 +9156,7 @@ fn base_plot_sankey_layout() {
             end: point(px(176.0), px(50.0)),
         }
     );
-    assert_eq!(gradient.stops[0].1, Color(0xff00_00ff));
+    assert_eq!(gradient.stops[0].1, Color::from_srgb_u32(0xff00_00ff));
 }
 
 const BASE_PLOT_SANKEY_HOVER: &str = r##"import { mount, signal, Text, View } from "nsh";
@@ -9857,8 +9857,8 @@ fn base_plot_radial_line_draws_a_radar_and_follows_the_pointer_by_angle() {
     // line's red fill, and the smooth line.
     let latest = plot_drawings(&all);
     let paints = |d: &nsh_core::canvas::Drawing, op: &CanvasOp| d.ops.contains(op);
-    let green = CanvasOp::StrokeStyle(Paint::Color(Color(0x00ff_00ff)));
-    let red = CanvasOp::FillStyle(Paint::Color(Color(0xff00_0080)));
+    let green = CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(0x00ff_00ff)));
+    let red = CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff00_0080)));
     let pick = |keep: &dyn Fn(&nsh_core::canvas::Drawing) -> bool| {
         latest.iter().filter(|(_, d)| keep(d)).collect::<Vec<_>>()
     };
@@ -9873,7 +9873,7 @@ fn base_plot_radial_line_draws_a_radar_and_follows_the_pointer_by_angle() {
     // spoke out from the center at each.
     assert_eq!(
         grid.ops[0],
-        CanvasOp::StrokeStyle(Paint::Color(Color(0x00ff_00ff)))
+        CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(0x00ff_00ff)))
     );
     let rings = path_points(&grid.ops);
     near(
@@ -9895,12 +9895,12 @@ fn base_plot_radial_line_draws_a_radar_and_follows_the_pointer_by_angle() {
     // (10, 5, 10 and 0 of 0 to 10) and back to its first point.
     assert_eq!(
         a.ops[0],
-        CanvasOp::FillStyle(Paint::Color(Color(0xff00_0080)))
+        CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff00_0080)))
     );
     let line = line_ops(&a.ops);
     assert_eq!(
         line[0],
-        CanvasOp::StrokeStyle(Paint::Color(Color(0xff00_00ff)))
+        CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(0xff00_00ff)))
     );
     near(
         &path_points(line),
@@ -10219,7 +10219,7 @@ fn base_plot_pie_labels_sit_outside_the_ring_with_leader_lines() {
             .find(|(_, d)| {
                 drawn_arcs(&d.ops).is_empty()
                     && d.ops
-                        .contains(&CanvasOp::StrokeStyle(Paint::Color(Color(color))))
+                        .contains(&CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(color))))
             })
             .unwrap_or_else(|| panic!("a line stroked in {color:#x}"))
     };
@@ -10423,7 +10423,7 @@ fn base_plot_bars_stand_in_bands_and_stack() {
     // `s`. The y scale: 60 - value.
     assert_eq!(
         a.ops[0],
-        CanvasOp::FillStyle(Paint::Color(Color(0xff00_00ff)))
+        CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff00_00ff)))
     );
     assert_eq!(
         bar_rects(&a.ops),
@@ -10532,7 +10532,7 @@ fn base_plot_bars_stand_in_bands_and_stack() {
         .iter()
         .flat_map(|b| b.items.iter())
         .find_map(|i| match i {
-            MountItem::ViewStyle { id, style } if style.background_color == Color(0xeeee_eeff) => {
+            MountItem::ViewStyle { id, style } if style.background_color == Color::from_srgb_u32(0xeeee_eeff) => {
                 Some(*id)
             }
             _ => None,
@@ -10709,7 +10709,7 @@ fn base_plot_bars_and_rules_span_a_base_per_row() {
     );
     assert!(
         wick.ops
-            .contains(&CanvasOp::StrokeStyle(Paint::Color(Color(0x0000_ffff))))
+            .contains(&CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(0x0000_ffff))))
     );
     assert!(
         wick.ops
@@ -10803,7 +10803,7 @@ fn base_plot_dots_place_size_and_hover() {
             _ => None,
         })
         .collect();
-    assert_eq!(fills, [Color(0x00ff_00ff), Color(0xff00_00ff)]);
+    assert_eq!(fills, [Color::from_srgb_u32(0x00ff_00ff), Color::from_srgb_u32(0xff00_00ff)]);
     // The others fade with the hover: an alpha the animator reads.
     assert!(
         bubbles
@@ -10845,7 +10845,7 @@ fn base_plot_dots_place_size_and_hover() {
         .iter()
         .flat_map(|b| b.items.iter())
         .find_map(|i| match i {
-            MountItem::ViewStyle { id, style } if style.background_color == Color(0x0000_ffff) => {
+            MountItem::ViewStyle { id, style } if style.background_color == Color::from_srgb_u32(0x0000_ffff) => {
                 Some(*id)
             }
             _ => None,
@@ -10943,9 +10943,9 @@ fn base_plot_cells_place_color_and_hover() {
     // green, mixed in OKLab.
     assert_eq!(
         fills[..3],
-        [Color(0x9900_00ff), Color(0xffff_ffff), Color(0x0066_00ff)]
+        [Color::from_srgb_u32(0x9900_00ff), Color::from_srgb_u32(0xffff_ffff), Color::from_srgb_u32(0x0066_00ff)]
     );
-    let mid = nsh_core::Hsla::from(Color(0xffff_ffff)).mix_oklab(Color(0x0066_00ff).into(), 0.5);
+    let mid = nsh_core::Hsla::from(Color::from_srgb_u32(0xffff_ffff)).mix_oklab(Color::from_srgb_u32(0x0066_00ff).into(), 0.5);
     assert_eq!(fills[3], Color::from(mid));
     // The axes' labels: the categories.
     for text in ["Jan", "Feb", "Mar", "2024", "2023"] {
@@ -10956,7 +10956,7 @@ fn base_plot_cells_place_color_and_hover() {
     let blue = all
         .iter()
         .flat_map(|b| b.items.iter())
-        .filter(|i| matches!(i, MountItem::ViewStyle { style, .. } if style.background_color == Color(0x0000_ffff)))
+        .filter(|i| matches!(i, MountItem::ViewStyle { style, .. } if style.background_color == Color::from_srgb_u32(0x0000_ffff)))
         .count();
     assert_eq!(blue, 2, "the red and green cells' labels");
 
@@ -10980,7 +10980,7 @@ fn base_plot_cells_place_color_and_hover() {
         .iter()
         .flat_map(|b| b.items.iter())
         .find_map(|i| match i {
-            MountItem::ViewStyle { id, style } if style.background_color == Color(0x00ff_ffff) => {
+            MountItem::ViewStyle { id, style } if style.background_color == Color::from_srgb_u32(0x00ff_ffff) => {
                 Some(*id)
             }
             _ => None,
@@ -11051,17 +11051,17 @@ fn base_plot_colors_marks_through_an_ordinal_scale() {
         canvas::{CanvasOp, Paint},
     };
     let (red, green, blue, gray) = (
-        Color(0xff00_00ff),
-        Color(0x00ff_00ff),
-        Color(0x0000_ffff),
-        Color(0x9999_99ff),
+        Color::from_srgb_u32(0xff00_00ff),
+        Color::from_srgb_u32(0x00ff_00ff),
+        Color::from_srgb_u32(0x0000_ffff),
+        Color::from_srgb_u32(0x9999_99ff),
     );
     let (_engine, rx) = start(BASE_PLOT_COLOR_SCALE);
     // The bars' function answers a turn after the rows.
     let mut all = until_drawn(&rx, |d| {
         !bar_rects(&d.ops).is_empty()
             && d.ops
-                .contains(&CanvasOp::FillStyle(Paint::Color(Color(0x00ff_00ff))))
+                .contains(&CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x00ff_00ff))))
     });
     all.extend(until(&rx, |_| false));
     let drawings = plot_drawings(&all);
@@ -11119,7 +11119,7 @@ fn base_plot_colors_marks_through_an_ordinal_scale() {
         panic!("three lines: {lines:?}")
     };
     assert_eq!((own, plots), (blue, green));
-    assert_eq!(plain, Color(0x3333_33ff));
+    assert_eq!(plain, Color::from_srgb_u32(0x3333_33ff));
     let area = drawings
         .iter()
         .find(|(_, d)| {
@@ -11232,7 +11232,7 @@ fn base_plot_axis_labels_the_ticks_of_its_scale() {
         .iter()
         .flat_map(|b| b.items.iter())
         .filter_map(|i| match i {
-            MountItem::ViewStyle { id, style } if style.background_color == Color(0xff00_00ff) => {
+            MountItem::ViewStyle { id, style } if style.background_color == Color::from_srgb_u32(0xff00_00ff) => {
                 Some(*id)
             }
             _ => None,
@@ -11256,7 +11256,7 @@ fn base_plot_axis_labels_the_ticks_of_its_scale() {
         .iter()
         .flat_map(|b| b.items.iter())
         .find_map(|i| match i {
-            MountItem::ViewStyle { id, style } if style.background_color == Color(0x00ff_00ff) => {
+            MountItem::ViewStyle { id, style } if style.background_color == Color::from_srgb_u32(0x00ff_00ff) => {
                 Some(*id)
             }
             _ => None,

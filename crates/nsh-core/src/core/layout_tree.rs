@@ -1022,7 +1022,7 @@ where
         let mut at = self.tree.parent(node);
         while let Some(n) = at {
             let fill = self.tree.nodes[key(n)].role.fill;
-            if fill.0 & 0xff == 0xff {
+            if fill.alpha() >= 1.0 {
                 return Some(fill);
             }
             at = self.tree.parent(n);
@@ -1264,6 +1264,7 @@ mod tests {
         // A node's style is shared, not kept in it ([`super::LayoutTree::share`]).
         let node = std::mem::size_of::<super::LayoutNode<u64>>();
         eprintln!("LayoutNode {node} B");
-        assert!(node <= 850, "LayoutNode grew to {node} bytes");
+        // Wide-gamut `Color` (`[f32; 4]`) adds 12 bytes over packed `u32`.
+        assert!(node <= 864, "LayoutNode grew to {node} bytes");
     }
 }

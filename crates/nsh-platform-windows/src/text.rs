@@ -4420,7 +4420,7 @@ mod tests {
         let code = ResolvedTextStyle {
             font_size: px(13.0),
             background: Some(nsh_core::TextBackground {
-                color: Color(0xeeee_eeff),
+                color: Color::from_srgb_u32(0xeeee_eeff),
                 radius: px(4.0),
                 node: 4,
                 top: Default::default(),

@@ -20,8 +20,8 @@ use std::{
 use rustc_hash::FxHashMap;
 
 use super::{
-    AdaptiveColor, Environment, Memo, Owner, Role, RoleValue, Signal, SignalEquals, Token, Tokens,
-    cleanup, computed,
+    AdaptiveColor, Environment, Memo, Owner, Signal, SignalEquals, Token, Tokens, cleanup,
+    computed,
     reactive::with_data,
     signal_with,
     task::{
@@ -47,11 +47,9 @@ pub(crate) struct Ambient {
     env: Option<EnvSignals>,
     tokens: Option<Signal<Arc<Tokens>>>,
     /// A signal per token name a Rust reader read outside a
-    /// [`super::ThemeScope`] ([`token`], [`super::TokenKey::get`], [`role`]),
+    /// [`super::ThemeScope`] ([`token`], [`super::TokenKey::get`]),
     /// set when that token's value changes.
     token_signals: FxHashMap<Box<str>, Signal<()>>,
-    /// Set when a resolved role mapping changes.
-    roles_signal: Option<Signal<()>>,
     globals: FxHashMap<TypeId, Box<dyn Any>>,
     /// The insets of the screens or modals components are on, by host.
     insets: FxHashMap<NodeId, Signal<EdgeInsets>>,
@@ -299,15 +297,9 @@ impl super::Runtime {
 
     /// The design tokens now: what read them whole ([`tokens`]) runs
     /// again, and of the readers of single tokens ([`token`],
-    /// [`super::TokenKey::get`], [`role`]) those of the names `changed`
-    /// names, and those that went through a role when `roles_moved` (a
-    /// role mapping changed). `changed` `None`: every reader.
-    pub(crate) fn set_tokens(
-        &self,
-        tokens: Arc<Tokens>,
-        changed: Option<&[String]>,
-        roles_moved: bool,
-    ) {
+    /// [`super::TokenKey::get`]) those of the names `changed` names.
+    /// `changed` `None`: every reader.
+    pub(crate) fn set_tokens(&self, tokens: Arc<Tokens>, changed: Option<&[String]>) {
         let _entered = self.enter();
         let signal = with_data(|d| d.ambient.tokens);
         super::batch(|| {
@@ -327,11 +319,6 @@ impl super::Runtime {
             });
             for signal in names {
                 signal.set(());
-            }
-            if (roles_moved || changed.is_none())
-                && let Some(roles) = with_data(|d| d.ambient.roles_signal)
-            {
-                roles.set(());
             }
         });
     }
@@ -747,21 +734,6 @@ pub fn token(name: &str) -> Option<Token> {
     with_token(name, |token| token.cloned())
 }
 
-/// What `role` draws with where it is read: the token a theme maps it
-/// onto, else the one of its own name ([`Tokens::role`]). Outside a
-/// [`super::ThemeScope`], reading it subscribes to that token and to the
-/// role mappings alone.
-pub fn role<V: RoleValue>(role: Role<V>) -> Option<V> {
-    if let Some(scope) = super::theme_scope::ScopeTokens::nearest() {
-        return scope.role(role);
-    }
-    track_roles();
-    let tokens = surface_tokens_untracked();
-    let name = tokens.role_target(role.name())?;
-    track_token(name);
-    tokens.typed_role(role, name)
-}
-
 /// `f` of token `name` where it is read, subscribing as [`token`] does.
 pub(super) fn with_token<R>(name: &str, f: impl FnOnce(Option<&Token>) -> R) -> R {
     if let Some(scope) = super::theme_scope::ScopeTokens::nearest() {
@@ -779,19 +751,6 @@ fn track_token(name: &str) {
         None => {
             let signal = Owner::detached().run(|| signal_with((), SignalEquals::Never));
             with_data(|d| d.ambient.token_signals.insert(name.into(), signal));
-            signal
-        }
-    };
-    signal.with(|_| ());
-}
-
-/// Subscribes what runs to the role mappings.
-fn track_roles() {
-    let signal = match with_data(|d| d.ambient.roles_signal) {
-        Some(signal) => signal,
-        None => {
-            let signal = Owner::detached().run(|| signal_with((), SignalEquals::Never));
-            with_data(|d| d.ambient.roles_signal = Some(signal));
             signal
         }
     };
@@ -1214,6 +1173,16 @@ pub(crate) fn render_canvas(
     answer
 }
 
+/// Captures `window`'s content area (or `rect` in logical content points).
+pub(crate) fn capture_window(
+    window: crate::NodeId,
+    rect: Option<crate::geometry::Bounds<crate::geometry::Points>>,
+) -> Answer<Result<crate::desktop::WindowCaptureImage, super::JsError>> {
+    let (answer, action) = super::services::capture_window(window, rect);
+    act(action);
+    answer
+}
+
 /// Whether the platform lets the user pick a color on the screen
 /// ([`pick_screen_color`]): macOS and browsers with an `EyeDropper`.
 pub fn can_pick_screen_color() -> bool {
@@ -1546,16 +1515,57 @@ pub fn dev_node(id: crate::NodeId) -> Answer<Option<crate::inspect::DevDetail>> 
     answer
 }
 
-/// Puts `layer` over node `id`'s authored classes, style and states, or
-/// takes the layer away (`None`), restoring exactly what the node's own
-/// code set (dev tools, feature `inspect`: [`crate::inspect::DevOverride`]).
-/// Applied before the next commit lays out; answers whether the node
-/// exists. To await in a task.
+/// Puts `layer` over node `id`'s authored classes, style, text, host props
+/// and states, or takes the layer away (`None`), restoring exactly what the
+/// node's own code set (dev tools, feature `inspect`:
+/// [`crate::inspect::DevOverride`]). Applied before the next commit lays out;
+/// answers whether the node exists. To await in a task.
 #[cfg(feature = "inspect")]
 pub fn dev_override(id: crate::NodeId, layer: Option<crate::inspect::DevOverride>) -> Answer<bool> {
     let (answer, slot) = Answer::new();
     act(Action::Inspect(crate::inspect::Request::Override(
         id, layer, slot,
+    )));
+    answer
+}
+
+/// Like [`dev_override`], restricted to nodes inside desktop window `window`
+/// (`Window.open`'s `id`): returns `false` without mutating if the window is
+/// not open or `id` belongs to another window. To await in a task.
+#[cfg(feature = "inspect")]
+pub fn dev_override_in_window(
+    window: impl Into<String>,
+    id: crate::NodeId,
+    layer: Option<crate::inspect::DevOverride>,
+) -> Answer<bool> {
+    let (answer, slot) = Answer::new();
+    act(Action::Inspect(crate::inspect::Request::OverrideInWindow(
+        window.into(),
+        id,
+        layer,
+        slot,
+    )));
+    answer
+}
+
+/// Post-layout bounds (`(id, Bounds<Points>)` in window coordinates) for nodes
+/// inside desktop window `window` (`Window.open`'s `id`), filtered to `ids`
+/// when provided, answered in the next commit after layout. To await in a task.
+#[cfg(feature = "inspect")]
+pub fn dev_window_boxes(
+    window: impl Into<String>,
+    ids: Option<Vec<crate::NodeId>>,
+) -> Answer<
+    Vec<(
+        crate::NodeId,
+        crate::geometry::Bounds<crate::geometry::Points>,
+    )>,
+> {
+    let (answer, slot) = Answer::new();
+    act(Action::Inspect(crate::inspect::Request::WindowBoxes(
+        window.into(),
+        ids,
+        slot,
     )));
     answer
 }

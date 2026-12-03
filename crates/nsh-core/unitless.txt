@@ -107,9 +107,10 @@ ops::Command::RenderCanvas.scale                                 # pixels per po
 core::Core::scroll_listener ->                                   # time and a zoom scale factor (the sizes it gives are typed)
 core::Core::set_font_scale(scale)                                # a font scale factor
 core::Core::set_zoom(scale)                                      # a zoom scale factor
-css::Color::with_alpha(factor)                                   # an opacity factor
 desktop::menu_icon::fade(opacity)                                # an opacity factor
 desktop::menu_icon::want(scale)                                  # device pixels per point, a ratio
+desktop::window::WindowCaptureImage.scale_factor                 # device pixels per point, a ratio
+desktop::window::capture_crop_rect(scale)                        # device pixels per point, a ratio
 desktop::window_state::Display.refresh_rate                     # a refresh rate (Hz)
 desktop::window_state::Display.scale_factor                     # device pixels per point, a ratio
 desktop::window_state::WindowState.scale_factor                 # device pixels per point, a ratio
@@ -288,7 +289,34 @@ shader::NavShaderSpec.duration                                   # time (millise
 shader::builtins(scale)                                          # pixels per point, a ratio
 shader::builtins(time)                                           # time
 shape::SMOOTHING                                                 # a corner smoothing factor
+style::Color::alpha ->                                           # color components (straight alpha, 0..=1)
+style::Color::from_display_p3(a)                                 # color components
+style::Color::from_display_p3(b)                                 # color components
+style::Color::from_display_p3(g)                                 # color components
+style::Color::from_display_p3(r)                                 # color components
+style::Color::from_extended_srgb(a)                              # color components
+style::Color::from_extended_srgb(b)                              # color components
+style::Color::from_extended_srgb(g)                              # color components
+style::Color::from_extended_srgb(r)                              # color components
+style::Color::from_linear_srgb(a)                                # color components
+style::Color::from_linear_srgb(b)                                # color components
+style::Color::from_linear_srgb(g)                                # color components
+style::Color::from_linear_srgb(r)                                # color components
+style::Color::from_oklch(a)                                      # color components
+style::Color::from_oklch(c)                                      # color components
+style::Color::from_oklch(h_deg)                                  # color components (hue angle in degrees)
+style::Color::from_oklch(l)                                      # color components
+style::Color::from_srgb_f32(a)                                   # color components
+style::Color::from_srgb_f32(b)                                   # color components
+style::Color::from_srgb_f32(g)                                   # color components
+style::Color::from_srgb_f32(r)                                   # color components
+style::Color::to_display_p3_f32 ->                               # color components
+style::Color::to_extended_srgb_f32 ->                            # color components
+style::Color::to_extended_srgb_f64 ->                            # color components
 style::Color::to_f64 ->                                          # color components
+style::Color::to_linear_srgb_f32 ->                              # color components
+style::Color::with_alpha(factor)                                 # an opacity factor
+style::Color::with_alpha_value(alpha)                            # color components (straight alpha, 0..=1)
 style::LineHeight::Em.0                                          # a multiple of the element's font size
 style::LineHeight::Multiple.0                                    # a multiple of the font size
 style::PropertyValue::Easing.0                                   # easing curve coordinates (unit square)
@@ -470,7 +498,6 @@ element::style::Styled::scale_y(scale)                                # a scale 
 element::style::Styled::sepia(amount)                                 # a filter amount (1 leaves the image as it is)
 element::style::Styled::transform_step(amount)                        # a transform operand (any of its kinds' units)
 element::tokens::Tokens::number ->                                    # a design token: a generic number (a radius, a size, a ratio)
-element::tokens::NumberRole                                           # a role reading a design token's generic number (a radius, a size, a ratio)
 element::tokens::Token::Number.0                                      # a design token: a generic number (a radius, a size, a ratio)
 element::tokens::CubicBezier.0                                   # easing curve coordinates (unit square)
 element::theme_values::Typography.font_weight                    # a font weight (1..1000)
@@ -490,9 +517,14 @@ element::rows::RowAccessor::values_now ->                             # the app'
 style::TextStyle.line_height_em                                  # a line-height length in multiples of the element font size
 inspect::DevProp::Number.0                                       # a JS number as the app passed it to a component (dev tools)
 runtime::design::PictureAsk.scale                                # pixels per point, a ratio
+runtime::design::PictureBatchAsk.scale                           # pixels per point, a ratio
 runtime::design::PictureOptions.scale                            # pixels per point, a ratio
+runtime::design::PictureBatchOptions.scale                       # pixels per point, a ratio
+runtime::design::plan_chunks(scale)                              # pixels per point, a ratio
 runtime::design::DesignViewport.x                                # wire JSON viewport origin x (points)
 runtime::design::DesignViewport.y                                # wire JSON viewport origin y (points)
 runtime::design::DesignViewport.width                            # wire JSON viewport width (points)
 runtime::design::DesignViewport.height                           # wire JSON viewport height (points)
 runtime::design::DesignViewport.scale                            # pixels per point, a ratio
+tailwind::describe::ClassResolution.resolved_px                  # wire JSON point/pixel length resolved from a utility class
+tailwind::describe::ClassResolution.resolved_number              # unitless numeric value resolved from a utility class (opacity, font-weight, line-height multiple)

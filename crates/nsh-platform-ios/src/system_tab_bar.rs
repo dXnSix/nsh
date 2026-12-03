@@ -446,11 +446,11 @@ mod tests {
     fn the_tint_is_the_cores_hex_color() {
         assert_eq!(
             parse_tint(Some(&json!("#26251E"))),
-            Some(nsh_core::Color(0x26251eff))
+            Some(nsh_core::Color::from_srgb_u32(0x26251eff))
         );
         assert_eq!(
             parse_tint(Some(&json!("#EDECE600"))),
-            Some(nsh_core::Color(0xedece600))
+            Some(nsh_core::Color::from_srgb_u32(0xedece600))
         );
         assert_eq!(parse_tint(Some(&json!(null))), None);
         assert_eq!(parse_tint(Some(&json!("primary"))), None);

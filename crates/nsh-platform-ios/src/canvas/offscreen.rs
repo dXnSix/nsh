@@ -229,7 +229,7 @@ mod tests {
 
     #[test]
     fn a_drawing_paints_y_down_at_its_scale() {
-        let red = Paint::Color(Color(0xff00_00ff));
+        let red = Paint::Color(Color::from_srgb_u32(0xff00_00ff));
         let ops = vec![
             CanvasOp::FillStyle(red),
             CanvasOp::FillRect([
@@ -256,10 +256,10 @@ mod tests {
         // shadow's middle is at (35, 30) points, (70, 60) pixels.
         let c = Num::Const;
         let ops = vec![
-            CanvasOp::ShadowColor(Color(0xff0000ff)),
+            CanvasOp::ShadowColor(Color::from_srgb_u32(0xff0000ff)),
             CanvasOp::ShadowBlur(Points(0.0)),
             CanvasOp::ShadowOffset(Point::new(Points(20.0), Points(15.0))),
-            CanvasOp::FillStyle(Paint::Color(Color(0x000000ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x000000ff))),
             CanvasOp::FillRect([c(10.0), c(10.0), c(10.0), c(10.0)]),
         ];
         let image = job(ops, (200, 80), 2.0).paint().unwrap();

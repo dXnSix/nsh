@@ -82,7 +82,7 @@ impl ResolvedKey {
                 0
             },
             inherited_color: if has_current {
-                inherited_color.map_or(0, |c| c.0)
+                inherited_color.map_or(0, Color::to_srgb_u32)
             } else {
                 0
             },
@@ -1209,9 +1209,10 @@ impl<M: TextEngine> Core<M> {
         if let Some(i) = inline {
             i.apply_defaults(&mut style, current);
         }
+        let rem = crate::geometry::px(self.tailwind.theme().rem);
         let apply = |s: &mut Style| {
             if let Some(i) = inline {
-                i.apply(s);
+                i.apply_with_rem(s, rem);
                 s.apply_current_color(current);
             }
         };
@@ -1255,6 +1256,7 @@ impl<M: TextEngine> Core<M> {
         names: Option<Box<str>>,
         list: Option<Vec<Box<str>>>,
     ) {
+        self.install_theme();
         // The names it has, resolved again (the tokens or a scope changed).
         let again = names.is_none() && list.is_none();
         let node = &mut self.nodes[key as usize];
@@ -1396,14 +1398,18 @@ impl<M: TextEngine> Core<M> {
         self.tailwind.set_theme(theme);
         self.resolved_styles.clear();
         self.components.merges.clear();
-        let keys: Vec<Key> = self
+        let keys: Vec<(Key, bool)> = self
             .nodes
             .iter()
-            .filter(|(_, n)| n.class_names.is_some())
-            .map(|(k, _)| k as Key)
+            .filter(|(_, n)| n.class_names.is_some() || n.inline_style.reads_rem())
+            .map(|(k, n)| (k as Key, n.class_names.is_some()))
             .collect();
-        for key in keys {
-            self.set_classes(key, None, None);
+        for (key, has_classes) in keys {
+            if has_classes {
+                self.set_classes(key, None, None);
+            } else {
+                self.restyle(key);
+            }
         }
         #[cfg(feature = "inspect")]
         self.restyle_overrides();
@@ -1499,6 +1505,8 @@ impl<M: TextEngine> Core<M> {
         ),
     ) {
         let app = self.app_class_list(id, &class);
+        #[cfg(feature = "inspect")]
+        self.sync_dev_host_own(id, own.clone(), Some(app.clone()));
         let user = self.merge_user(Some(app), outer);
         let list = self.merge_user(own, user);
         if let Ok(key) = self.key(id) {
@@ -1515,6 +1523,7 @@ impl<M: TextEngine> Core<M> {
         key: Option<Key>,
         classes: &str,
     ) -> (std::rc::Rc<ClassList>, bool) {
+        self.install_theme();
         let (list, fresh) = self.tailwind.get(classes);
         let Some(scope) = key
             .map(|key| self.nodes[key as usize].token_scope)
@@ -1536,6 +1545,12 @@ impl<M: TextEngine> Core<M> {
         }
         scope.cache.insert(classes.into(), scoped.clone());
         (scoped, fresh)
+    }
+
+    /// Test helper: inspect the surface's Tailwind cache entry for `classes`.
+    #[cfg(test)]
+    pub(crate) fn test_classes(&mut self, classes: &str) -> (std::rc::Rc<ClassList>, bool) {
+        self.tailwind.get(classes)
     }
 
     /// `Prop::ScopeTokens`: view `key` and the views in it are drawn with
@@ -1647,6 +1662,15 @@ impl<M: TextEngine> Core<M> {
         }
         if own && let Some(entry) = self.components.app_classes.get(&id).cloned() {
             self.set_app_classes(id, entry);
+        }
+        #[cfg(feature = "inspect")]
+        if own
+            && let Some(base) = self.nodes[key as usize]
+                .dev
+                .as_deref()
+                .map(|dev| dev.base.clone())
+        {
+            self.set_class_list(key, base);
         }
     }
 
@@ -2352,10 +2376,20 @@ impl<M: TextEngine> Core<M> {
             let id = node.id;
             self.ch_styled.push((key, id));
         }
-        // A dev tool's declarations, last.
+        // A dev tool's declarations, last (wins over both classes and `inline_style` / `inst.app_style`).
         #[cfg(feature = "inspect")]
-        if let Some(dev) = self.nodes[key as usize].dev.as_deref() {
-            dev.layer.style.apply(&mut style);
+        if let Some(dev) = self.nodes[key as usize].dev.as_deref()
+            && !dev.layer.style.is_empty()
+        {
+            let current = inline_color(&dev.layer.style)
+                .or(style.text.color)
+                .or(self.nodes[key as usize].inherited_color)
+                .unwrap_or(Color::BLACK);
+            dev.layer.style.apply_defaults(&mut style, current);
+            dev.layer
+                .style
+                .apply_with_rem(&mut style, crate::geometry::px(self.tailwind.theme().rem));
+            style.apply_current_color(current);
         }
         // In a terminal, a box's fill decides its layout (a band or a
         // line, [`terminal_layout::Surface`]): the fill it rests with does,
@@ -2518,6 +2552,7 @@ impl<M: TextEngine> Core<M> {
                 },
             };
             let rtl = cx.rtl;
+            let rem = crate::geometry::px(self.tailwind.theme().rem);
             if has_inline {
                 let text_color = classes.current_color(&cx, &data, current);
                 inline.apply_defaults(style, text_color);
@@ -2531,7 +2566,7 @@ impl<M: TextEngine> Core<M> {
                     style,
                     props,
                     |s| {
-                        inline.apply(s);
+                        inline.apply_with_rem(s, rem);
                         s.apply_current_color(text_color);
                         if let Some(space) = self.space_of(key) {
                             space.apply(s, true, rtl);
@@ -2563,12 +2598,13 @@ impl<M: TextEngine> Core<M> {
             // Without classes it reads no position: the bits it was styled
             // at before are no longer kept up to date (`known_position`).
             self.nodes[key as usize].position_used = 0;
+            let rem = crate::geometry::px(self.tailwind.theme().rem);
             let node = &self.nodes[key as usize];
             let current = inline_color(&node.inline_style)
                 .or(node.inherited_color)
                 .unwrap_or(Color::BLACK);
             node.inline_style.apply_defaults(style, current);
-            node.inline_style.apply(style);
+            node.inline_style.apply_with_rem(style, rem);
             style.apply_current_color(current);
             if let Some(space) = self.space_of(key) {
                 space.apply(style, true, self.resolved_rtl(key));

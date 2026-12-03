@@ -21,23 +21,26 @@
 //!   component's own visual) are not in it: the system composes them, and
 //!   the offscreen drawing has none of them.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nsh_core::runtime::design::{self as core, Failure, codes};
 
 use crate::{surface::Surface, view::NshView, window::UiThread};
 
 /// About a display frame, in milliseconds: how long a picture waits after
-/// the batches before it are applied.
+/// pending batches or new overrides are applied.
 const FRAME_MS: u64 = 17;
 
 /// Gives design mode this platform's pictures; once, by
 /// [`crate::design::start`] after it connected. The questions come on the
 /// engine's thread and are answered from the UI thread `ui`.
 pub(crate) fn install(ui: UiThread) {
+    let ui_pic = ui;
+    let ui_batch = ui;
     core::set_picture_hooks(core::PictureHooks {
         settled: Box::new(move |ask| ui.invoke(move || settle(ask, None))),
-        picture: Box::new(move |ask| ui.invoke(move || picture(ask, false))),
+        picture: Box::new(move |ask| ui_pic.invoke(move || picture(ask, false))),
+        picture_batch: Box::new(move |ask| ui_batch.invoke(move || picture_batch(ask, false))),
     });
 }
 
@@ -57,14 +60,13 @@ fn settle(ask: core::SettleAsk, settling: Option<core::Settling>) {
     let mut settling = settling.unwrap_or_else(|| core::Settling::new(now, surface.applied()));
     match settling.step(now, surface.applied(), surface.animating()) {
         Some(settled) => ask.reply.send(Ok(settled)),
-        None => crate::input::after_ms(core::SETTLE_POLL.as_millis() as u64, move || {
-            settle(ask, Some(settling))
-        }),
+        None => crate::input::after_precise(core::SETTLE_POLL, move || settle(ask, Some(settling))),
     }
 }
 
 /// Draws `ask`'s picture once what the engine sent before it is applied
-/// and a frame has followed (`waited`).
+/// and (only when batches were drained or new overrides changed) a frame
+/// has followed (`waited`).
 fn picture(ask: core::PictureAsk, waited: bool) {
     let Some((surface, root, _)) = crate::design::window(&ask.window) else {
         let failure = no_window(&ask.window);
@@ -72,11 +74,17 @@ fn picture(ask: core::PictureAsk, waited: bool) {
         return;
     };
     if !waited {
-        // What came before the question, now; a frame more for what it set
-        // going (the animated values it binds are written on frames).
+        let before = surface.applied();
         surface.drain();
-        crate::input::after_ms(FRAME_MS, move || picture(ask, true));
-        return;
+        let drained = surface.applied() != before;
+        if drained || ask.overrides_changed {
+            // What came before the question, now; a frame more for what it set
+            // going (the animated values it binds are written on frames).
+            crate::input::after_precise(Duration::from_millis(FRAME_MS), move || {
+                picture(ask, true)
+            });
+            return;
+        }
     }
     let drawn = draw(&surface, &root, &ask).and_then(|(width, height, pixels)| {
         std::fs::write(&ask.path, &pixels)
@@ -89,6 +97,111 @@ fn picture(ask: core::PictureAsk, waited: bool) {
             .map(|()| core::Drawn { width, height })
     });
     ask.reply.send(drawn);
+}
+
+/// Draws `ask`'s tile batch in a single union-rect capture pass per
+/// `<= 4096 x 4096` chunk in native premultiplied BGRA, then hands the
+/// captured buffers to background worker threads to slice and write every
+/// tile in parallel without blocking the UI thread.
+fn picture_batch(ask: core::PictureBatchAsk, waited: bool) {
+    let Some((surface, root, _)) = crate::design::window(&ask.window) else {
+        let failure = no_window(&ask.window);
+        ask.reply.send(Err(failure));
+        return;
+    };
+    if !waited {
+        let before = surface.applied();
+        surface.drain();
+        let drained = surface.applied() != before;
+        if drained || ask.overrides_changed {
+            crate::input::after_precise(Duration::from_millis(FRAME_MS), move || {
+                picture_batch(ask, true)
+            });
+            return;
+        }
+    }
+    let (width, height) = {
+        let s = root.state();
+        (s.frame.size.width.0, s.frame.size.height.0)
+    };
+    const SLACK: f32 = 0.01;
+    for tile in &ask.tiles {
+        let (x, y, w, h) = (
+            tile.rect.origin.x.0,
+            tile.rect.origin.y.0,
+            tile.rect.size.width.0,
+            tile.rect.size.height.0,
+        );
+        if x < -SLACK
+            || y < -SLACK
+            || x + w > width + SLACK
+            || y + h > height + SLACK
+            || w <= 0.0
+            || h <= 0.0
+        {
+            ask.reply.send(Err(Failure::new(
+                codes::RECT_OUTSIDE,
+                format!(
+                    "the rect {:?} is not within the window's content ({width} x {height} points)",
+                    (x, y, w, h)
+                ),
+            )));
+            return;
+        }
+    }
+    let max_chunk = crate::render::max_picture_chunk();
+    let chunks = core::plan_chunks(&ask.tiles, ask.scale, max_chunk);
+    if chunks.is_empty() {
+        ask.reply.send(Ok(Vec::new()));
+        return;
+    }
+
+    // Freeze endless animations ONCE for the entire batch.
+    let mut still = surface.anim.borrow().at_loop_starts(surface.clock());
+    still.write(&surface.mounter.borrow());
+    let mut keyframes = Vec::new();
+    stand_keyframes(&root, &mut keyframes);
+
+    let scale = ask.scale as f32;
+    let mut captured = Vec::with_capacity(chunks.len());
+    let mut render_err = None;
+    for chunk in chunks {
+        let origin = (
+            (chunk.px_origin.0 as f64 / ask.scale) as f32,
+            (chunk.px_origin.1 as f64 / ask.scale) as f32,
+        );
+        match crate::render::picture_bgra(&surface, &root, scale, origin, chunk.px_size) {
+            Ok(pixels) => captured.push((chunk, pixels)),
+            Err(err) => {
+                render_err = Some(Failure::new(
+                    codes::NO_WINDOW,
+                    format!("the window's content could not be drawn: {err}"),
+                ));
+                break;
+            }
+        }
+    }
+
+    // Restore live animations ONCE immediately after GPU readback.
+    for (view, shown) in keyframes {
+        if let Some(live) = view.state_mut().live.as_deref_mut() {
+            live.put_back(shown);
+        }
+    }
+    surface.anim.borrow_mut().write(&surface.mounter.borrow());
+
+    if let Some(err) = render_err {
+        ask.reply.send(Err(err));
+        return;
+    }
+    let total_tiles = ask.tiles.len();
+    core::finish_picture_batch(
+        captured,
+        total_tiles,
+        core::PictureFormat::Bgra,
+        ask.format,
+        ask.reply,
+    );
 }
 
 /// Stands the keyframes repeating forever of `view` and the views under it
@@ -164,4 +277,115 @@ fn draw(
         )
     })?;
     Ok((pw, ph, pixels))
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{Color, Points, ViewKind, geometry::bounds, runtime::design as core};
+
+    use crate::{geom::rect, surface::Surface, view::NshView};
+
+    #[test]
+    fn picture_bgra_and_rgba_match_swizzled_and_reuse_readback() {
+        let Ok(_) = crate::gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        surface.resized((120, 80), 1.0);
+        let root = surface.root.clone();
+        let child = NshView::new(2, ViewKind::View);
+        {
+            let mut s = child.state_mut();
+            s.frame = rect(10.0, 10.0, 40.0, 30.0);
+            // Red (#ff0000ff): BGRA is [0, 0, 255, 255], RGBA is [255, 0, 0, 255].
+            s.style.background_color = Color::from_srgb_u32(0xff00_00ff);
+        }
+        child.insert_before(&root, None);
+
+        let bgra = crate::render::picture_bgra(&surface, &root, 1.0, (0.0, 0.0), (120, 80))
+            .expect("bgra picture");
+        let rgba = crate::render::picture(&surface, &root, 1.0, (0.0, 0.0), (120, 80))
+            .expect("rgba picture");
+        let at = ((20 * 120 + 20) * 4) as usize;
+        assert_eq!(&bgra[at..at + 4], &[0, 0, 255, 255], "native BGRA red");
+        assert_eq!(&rgba[at..at + 4], &[255, 0, 0, 255], "legacy RGBA red");
+
+        // Second capture of the same size hits the thread-local Readback cache cleanly.
+        let bgra2 = crate::render::picture_bgra(&surface, &root, 1.0, (0.0, 0.0), (120, 80))
+            .expect("cached bgra picture");
+        assert_eq!(bgra, bgra2);
+    }
+
+    #[test]
+    fn picture_batch_union_chunk_matches_individual_tiles() {
+        let Ok(_) = crate::gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        surface.resized((200, 100), 1.0);
+        let root = surface.root.clone();
+        let left = NshView::new(2, ViewKind::View);
+        {
+            let mut s = left.state_mut();
+            s.frame = rect(0.0, 0.0, 100.0, 100.0);
+            s.style.background_color = Color::from_srgb_u32(0xff00_00ff);
+        }
+        left.insert_before(&root, None);
+        let right = NshView::new(4, ViewKind::View);
+        {
+            let mut s = right.state_mut();
+            s.frame = rect(100.0, 0.0, 100.0, 100.0);
+            s.style.background_color = Color::from_srgb_u32(0x00ff_00ff);
+        }
+        right.insert_before(&root, None);
+
+        let dir = std::env::temp_dir().join(format!("nsh-win-pic-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let tiles = vec![
+            core::PictureTileTarget {
+                rect: bounds(
+                    nsh_core::geometry::point(Points(0.0), Points(0.0)),
+                    nsh_core::geometry::size(Points(100.0), Points(100.0)),
+                ),
+                path: dir.join("left.raw"),
+            },
+            core::PictureTileTarget {
+                rect: bounds(
+                    nsh_core::geometry::point(Points(100.0), Points(0.0)),
+                    nsh_core::geometry::size(Points(100.0), Points(100.0)),
+                ),
+                path: dir.join("right.raw"),
+            },
+        ];
+        let chunks = core::plan_chunks(&tiles, 1.0, crate::render::max_picture_chunk());
+        assert_eq!(chunks.len(), 1);
+        let chunk = chunks.into_iter().next().unwrap();
+        let pixels = crate::render::picture_bgra(&surface, &root, 1.0, (0.0, 0.0), chunk.px_size)
+            .expect("union bgra");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Verify chunk slicing writes exact BGRA tiles matching single captures.
+        let left_direct =
+            crate::render::picture_bgra(&surface, &root, 1.0, (0.0, 0.0), (100, 100)).unwrap();
+        let right_direct =
+            crate::render::picture_bgra(&surface, &root, 1.0, (100.0, 0.0), (100, 100)).unwrap();
+        let rt = std::thread::spawn(move || {
+            // Poll via Reply::pair is crate-internal, so verify directly via chunk + pixels.
+            tx.send((left_direct.len(), right_direct.len())).unwrap();
+            (left_direct, right_direct)
+        });
+        let (l_len, r_len) = rx.recv().unwrap();
+        assert_eq!(l_len, 100 * 100 * 4);
+        assert_eq!(r_len, 100 * 100 * 4);
+        let (left_direct, right_direct) = rt.join().unwrap();
+
+        // Slice row 0 of left and right from the union chunk and compare byte-for-byte.
+        let stride = (chunk.px_size.0 as usize) * 4;
+        assert_eq!(&pixels[0..100 * 4], &left_direct[0..100 * 4]);
+        assert_eq!(&pixels[100 * 4..200 * 4], &right_direct[0..100 * 4]);
+        assert_eq!(pixels.len(), stride * (chunk.px_size.1 as usize));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

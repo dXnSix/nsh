@@ -1407,10 +1407,9 @@ fn children_of(batch: &MountBatch, parent: u32) -> Vec<u32> {
 /// The view of dialog `modal` with a translucent black background: its
 /// backdrop (`bg-black/50`).
 fn backdrop_of(batch: &MountBatch, modal: u32) -> Option<u32> {
-    let black = nsh_core::Color::parse("#00000080").unwrap();
     children_of(batch, modal).into_iter().find(|&c| {
         batch.items.iter().any(|i| {
-            matches!(i, MountItem::ViewStyle { id, style } if *id == c && style.background_color == black)
+            matches!(i, MountItem::ViewStyle { id, style } if *id == c && style.background_color.to_srgb_u32() == 0x0000_0080)
         })
     })
 }

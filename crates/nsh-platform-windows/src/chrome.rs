@@ -395,14 +395,19 @@ pub(crate) fn frame_changed(surface: &Surface, hwnd: HWND) {
 pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
     let hwnd = surface.hwnd();
     if hwnd.is_invalid() {
+        if let DesktopCommand::CaptureWindow { id, .. } = command {
+            crate::capture::answer_error(surface, ROOT_ID, *id, "the window is not available");
+        }
         return;
     }
     // The embedding app owns its window and the shell's integration: only
-    // context menus, and the labels of the menus the view makes, work
-    // there.
+    // context menus, window capture, and the labels of the menus the view makes,
+    // work there.
     if !top_level(hwnd) {
         match command {
-            DesktopCommand::PopupMenu { .. } | DesktopCommand::SetMenuLabels(_) => {}
+            DesktopCommand::PopupMenu { .. }
+            | DesktopCommand::SetMenuLabels(_)
+            | DesktopCommand::CaptureWindow { .. } => {}
             DesktopCommand::RegisterGlobalShortcut { id, .. } => {
                 crate::global_shortcut::answer(surface, *id, false);
                 return;
@@ -472,6 +477,9 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         }
         DesktopCommand::UnregisterGlobalShortcut(id) => {
             crate::global_shortcut::unregister(surface, *id)
+        }
+        DesktopCommand::CaptureWindow { id, rect } => {
+            crate::capture::capture_command(surface, ROOT_ID, hwnd, None, *id, *rect);
         }
     }
 }
@@ -1834,7 +1842,7 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
             (false, true, true, true) => Some(Color::rgba(0xff, 0xff, 0xff, 0x0c)),
         };
         let foreground = if code == HTCLOSE && hovered {
-            Color(0xffff_ffff)
+            Color::from_srgb_u32(0xffff_ffff)
         } else {
             let alpha = if !enabled || (shell.inactive.get() && !hovered) {
                 0x70

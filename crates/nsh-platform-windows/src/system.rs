@@ -225,9 +225,9 @@ pub(crate) fn window_background(surface: &Surface) -> Color {
     if surface.transparent() {
         Color::TRANSPARENT
     } else if dark(surface) {
-        Color(0x0a0a_0aff)
+        Color::from_srgb_u32(0x0a0a_0aff)
     } else {
-        Color(0xffff_ffff)
+        Color::from_srgb_u32(0xffff_ffff)
     }
 }
 
@@ -708,7 +708,7 @@ fn accent(dark: bool) -> Color {
     let (light, dark_shade) = ACCENT
         .with(Cell::get)
         // Windows 11's default blue.
-        .unwrap_or((Color(0x005f_b8ff), Color(0x60cd_ffff)));
+        .unwrap_or((Color::from_srgb_u32(0x005f_b8ff), Color::from_srgb_u32(0x60cd_ffff)));
     if dark { dark_shade } else { light }
 }
 
@@ -813,7 +813,16 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         }
         Command::SetClipboardImage(uri) => match clipboard::decode_data_uri(uri) {
             Some(("image/png", bytes)) => {
-                if !set_clipboard_bytes(png_format(), &bytes) {
+                use windows::Win32::System::Ole::CF_DIB;
+                let dib = png_to_cf_dib(&bytes);
+                let ok = match dib.as_deref() {
+                    Some(dib) => set_clipboard_formats(&[
+                        (png_format(), &bytes),
+                        (u32::from(CF_DIB.0), dib),
+                    ]),
+                    None => set_clipboard_bytes(png_format(), &bytes),
+                };
+                if !ok {
                     log::debug!("windows: cannot set the clipboard");
                 }
             }
@@ -1336,17 +1345,18 @@ fn draw_shadow(cx: &DrawCx<'_>, r: Bounds<Points>, radius: f32, dy: f32, alpha: 
 }
 
 fn with_alpha(c: Color, alpha: f32) -> Color {
-    Color((c.0 & 0xffff_ff00) | (alpha.clamp(0.0, 1.0) * 255.0).round() as u32)
+    c.with_alpha_value(alpha)
 }
 
 /// `c` mixed with `other` by `t` (0 is `c`).
 fn mix(c: Color, other: Color, t: f32) -> Color {
+    let (a, b) = (c.to_srgb_u32(), other.to_srgb_u32());
     let ch = |v: u32, s: u32| ((v >> s) & 0xff) as f32;
     let part = |s: u32| {
-        let v = ch(c.0, s) + (ch(other.0, s) - ch(c.0, s)) * t;
+        let v = ch(a, s) + (ch(b, s) - ch(a, s)) * t;
         (v.round().clamp(0.0, 255.0) as u32) << s
     };
-    Color(part(24) | part(16) | part(8) | part(0))
+    Color::from_srgb_u32(part(24) | part(16) | part(8) | part(0))
 }
 
 /// Windows 11's colors for dialogs in the light or dark theme.
@@ -1373,41 +1383,41 @@ impl Palette {
     fn new(dark: bool) -> Palette {
         if dark {
             Palette {
-                scrim: Color(0x0000_0080),
-                card: Color(0x2b2b_2bff),
-                footer: Color(0x2020_20ff),
-                stroke: Color(0x0000_0066),
-                text: Color(0xffff_ffff),
-                secondary: Color(0xc5c5_c5ff),
-                button: Color(0x3737_37ff),
-                button_hover: Color(0x3d3d_3dff),
-                button_pressed: Color(0x3030_30ff),
-                button_stroke: Color(0x4444_44ff),
+                scrim: Color::from_srgb_u32(0x0000_0080),
+                card: Color::from_srgb_u32(0x2b2b_2bff),
+                footer: Color::from_srgb_u32(0x2020_20ff),
+                stroke: Color::from_srgb_u32(0x0000_0066),
+                text: Color::from_srgb_u32(0xffff_ffff),
+                secondary: Color::from_srgb_u32(0xc5c5_c5ff),
+                button: Color::from_srgb_u32(0x3737_37ff),
+                button_hover: Color::from_srgb_u32(0x3d3d_3dff),
+                button_pressed: Color::from_srgb_u32(0x3030_30ff),
+                button_stroke: Color::from_srgb_u32(0x4444_44ff),
                 accent: accent(true),
-                accent_text: Color(0x0000_00ff),
-                critical: Color(0xd134_38ff),
-                focus: Color(0xffff_ffff),
-                separator: Color(0x3d3d_3dff),
-                row_hover: Color(0xffff_ff0f),
+                accent_text: Color::from_srgb_u32(0x0000_00ff),
+                critical: Color::from_srgb_u32(0xd134_38ff),
+                focus: Color::from_srgb_u32(0xffff_ffff),
+                separator: Color::from_srgb_u32(0x3d3d_3dff),
+                row_hover: Color::from_srgb_u32(0xffff_ff0f),
             }
         } else {
             Palette {
-                scrim: Color(0x0000_004d),
-                card: Color(0xffff_ffff),
-                footer: Color(0xf3f3_f3ff),
-                stroke: Color(0x0000_0024),
-                text: Color(0x1a1a_1aff),
-                secondary: Color(0x5d5d_5dff),
-                button: Color(0xfbfb_fbff),
-                button_hover: Color(0xf6f6_f6ff),
-                button_pressed: Color(0xf0f0_f0ff),
-                button_stroke: Color(0xe0e0_e0ff),
+                scrim: Color::from_srgb_u32(0x0000_004d),
+                card: Color::from_srgb_u32(0xffff_ffff),
+                footer: Color::from_srgb_u32(0xf3f3_f3ff),
+                stroke: Color::from_srgb_u32(0x0000_0024),
+                text: Color::from_srgb_u32(0x1a1a_1aff),
+                secondary: Color::from_srgb_u32(0x5d5d_5dff),
+                button: Color::from_srgb_u32(0xfbfb_fbff),
+                button_hover: Color::from_srgb_u32(0xf6f6_f6ff),
+                button_pressed: Color::from_srgb_u32(0xf0f0_f0ff),
+                button_stroke: Color::from_srgb_u32(0xe0e0_e0ff),
                 accent: accent(false),
-                accent_text: Color(0xffff_ffff),
-                critical: Color(0xc42b_1cff),
-                focus: Color(0x0000_00e4),
-                separator: Color(0xe5e5_e5ff),
-                row_hover: Color(0x0000_000a),
+                accent_text: Color::from_srgb_u32(0xffff_ffff),
+                critical: Color::from_srgb_u32(0xc42b_1cff),
+                focus: Color::from_srgb_u32(0x0000_00e4),
+                separator: Color::from_srgb_u32(0xe5e5_e5ff),
+                row_hover: Color::from_srgb_u32(0x0000_000a),
             }
         }
     }
@@ -1985,7 +1995,7 @@ impl Hosted for DialogItem {
                         cx,
                         *r,
                         BUTTON_RADIUS,
-                        with_alpha(c, (c.0 & 0xff) as f32 / 255.0 * a),
+                        c.with_alpha(a),
                     );
                 }
                 match style {
@@ -1995,7 +2005,7 @@ impl Hosted for DialogItem {
             } else {
                 let accent = Some(i) == self.default;
                 let (fill, text) = match style {
-                    DialogButtonStyle::Destructive => (p.critical, Color(0xffff_ffff)),
+                    DialogButtonStyle::Destructive => (p.critical, Color::from_srgb_u32(0xffff_ffff)),
                     _ if accent => (p.accent, p.accent_text),
                     _ => (p.button, p.text),
                 };
@@ -2462,6 +2472,42 @@ pub(crate) fn clipboard_image() -> Option<Vec<u8>> {
         .or_else(|| clipboard_bytes(u32::from(CF_DIB.0)).and_then(|dib| bmp_file(&dib)))
 }
 
+/// Converts encoded PNG bytes into a packed 32-bit bottom-up BGRA `CF_DIB`
+/// buffer (`BITMAPINFOHEADER` + pixel data) so legacy Win32 apps paste images
+/// cleanly alongside modern apps reading the `"PNG"` format.
+pub(crate) fn png_to_cf_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
+    let rgba = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let bi_width = i32::try_from(width).ok()?;
+    let bi_height = i32::try_from(height).ok()?;
+    let pixel_bytes = width.checked_mul(height)?.checked_mul(4)?;
+    let mut dib = Vec::with_capacity(40 + pixel_bytes as usize);
+    // BITMAPINFOHEADER (40 bytes, little-endian, BI_RGB = 0, positive height = bottom-up).
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&bi_width.to_le_bytes()); // biWidth
+    dib.extend_from_slice(&bi_height.to_le_bytes()); // biHeight
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression (BI_RGB)
+    dib.extend_from_slice(&pixel_bytes.to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+    for y in (0..height).rev() {
+        for x in 0..width {
+            let [r, g, b, a] = rgba.get_pixel(x, y).0;
+            dib.extend_from_slice(&[b, g, r, a]);
+        }
+    }
+    Some(dib)
+}
+
 /// A BMP file of a packed device-independent bitmap (`CF_DIB`): the file
 /// header, which says where the pixels start, before it.
 fn bmp_file(dib: &[u8]) -> Option<Vec<u8>> {
@@ -2640,8 +2686,8 @@ mod tests {
         palette[4..8].copy_from_slice(&[0x99, 0xeb, 0xff, 0]);
         palette[16..20].copy_from_slice(&[0x00, 0x5a, 0x9e, 0]);
         let (light, dark) = accent_shades(&palette);
-        assert_eq!(light, Color(0x005a_9eff));
-        assert_eq!(dark, Color(0x99eb_ffff));
+        assert_eq!(light, Color::from_srgb_u32(0x005a_9eff));
+        assert_eq!(dark, Color::from_srgb_u32(0x99eb_ffff));
     }
 
     #[test]
@@ -2789,10 +2835,53 @@ mod tests {
 
     #[test]
     fn colors() {
-        assert_eq!(with_alpha(Color(0x1020_30ff), 0.0), Color(0x1020_3000));
+        assert_eq!(with_alpha(Color::from_srgb_u32(0x1020_30ff), 0.0), Color::from_srgb_u32(0x1020_3000));
         assert_eq!(
-            mix(Color(0x0000_00ff), Color(0xffff_ffff), 0.5),
-            Color(0x8080_80ff)
+            mix(Color::from_srgb_u32(0x0000_00ff), Color::from_srgb_u32(0xffff_ffff), 0.5),
+            Color::from_srgb_u32(0x8080_80ff)
         );
+    }
+
+    #[test]
+    fn clipboard_png_to_cf_dib_preserves_dimensions_and_bgra_bottom_up_pixels() {
+        // 2x2 RGBA PNG:
+        // top row (y=0):    red (255, 0, 0, 255), green (0, 255, 0, 200)
+        // bottom row (y=1): blue (0, 0, 255, 128), white (255, 255, 255, 255)
+        let img = image::RgbaImage::from_raw(
+            2,
+            2,
+            vec![
+                255, 0, 0, 255, 0, 255, 0, 200, // y=0
+                0, 0, 255, 128, 255, 255, 255, 255, // y=1
+            ],
+        )
+        .expect("valid image");
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode png");
+
+        let dib = png_to_cf_dib(png.get_ref()).expect("valid CF_DIB");
+        assert_eq!(dib.len(), 40 + 2 * 2 * 4);
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(dib[12..14].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(dib[16..20].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(dib[20..24].try_into().unwrap()), 16);
+
+        // Bottom-up BGRA rows: row y=1 first, then row y=0.
+        assert_eq!(
+            &dib[40..],
+            &[
+                255, 0, 0, 128, 255, 255, 255, 255, // y=1: blue, white in BGRA
+                0, 0, 255, 255, 0, 255, 0, 200, // y=0: red, green in BGRA
+            ]
+        );
+
+        // Also round-trips through `bmp_file` -> `clipboard::image_size`.
+        let bmp = bmp_file(&dib).expect("valid bmp");
+        assert_eq!(clipboard::image_size(&bmp), Some((2, 2)));
+        assert!(png_to_cf_dib(b"not a png").is_none());
     }
 }

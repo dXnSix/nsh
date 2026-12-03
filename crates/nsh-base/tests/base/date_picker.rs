@@ -739,7 +739,7 @@ fn a_presets_description_is_a_second_line_read_after_its_label() {
         // Its own class over the button's text styles.
         assert_eq!(
             screen.span_style("text:Oct 19 - 25").unwrap().color,
-            nsh_core::Color(0xff00_00ff),
+            nsh_core::Color::from_srgb_u32(0xff00_00ff),
             "{os:?}"
         );
         // A preset without one is its label alone: no view for it.
@@ -794,7 +794,7 @@ fn a_presets_description_takes_its_buttons_text_styles_without_a_class() {
         for line in ["text:Last week", "text:Oct 19 - 25"] {
             assert_eq!(
                 screen.span_style(line).unwrap().color,
-                nsh_core::Color(0x00ff_00ff),
+                nsh_core::Color::from_srgb_u32(0x00ff_00ff),
                 "{os:?} {line}"
             );
         }

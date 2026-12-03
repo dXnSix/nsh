@@ -193,7 +193,7 @@ nsh theme check --patch <FILE> --app <DIR>
 
 `nsh theme convert` converts an old theme, one with `cssVars`, to a theme document: it writes the document to `NEW` (`-o`), else to standard output, and what it reports to standard error. `--over <BASE>` converts an app's old theme over the old library default it extended, so that the document is complete, the base's tokens and the app's together; `--over nsh/base` names `nsh/base`'s old default, which `nsh` keeps. It exits with 1 on any error, and writes the output either way.
 
-`nsh theme check` reads a theme document, resolves it at its defaults and under every combination of one context per modifier (a reference cycle is reported with the picks that make it), and checks its roles: against the roles of the core, `nsh/base` and Tailwind's classes, or with `--app <DIR>` those the app's UI sets register (its Rust crates are described for them). With `--patch`, `FILE` is an override patch, checked against the app's active document (`nsh.json`'s `"theme"`, else its UI sets'); `--patch` needs `--app`. It prints each diagnostic as `<severity> <code> <pointer>: <message>` and exits with 1 on any error or unmapped required role (`role-unmapped`), else 0.
+`nsh theme check` reads a theme document, resolves it at its defaults and under every combination of one context per modifier (a reference cycle is reported with the picks that make it). With `--patch`, `FILE` is an override patch, checked against the active document of the app `--app <DIR>` names (`nsh.json`'s `"theme"`, else its UI sets', for which its Rust crates are described); `--patch` needs `--app`. It prints each diagnostic as `<severity> <code> <pointer>: <message>` and exits with 1 on any error, else 0.
 
 ## nsh build
 

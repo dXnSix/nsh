@@ -144,7 +144,7 @@ impl Grid {
             page: if dark {
                 Color::BLACK
             } else {
-                Color(0xffff_ffff)
+                Color::from_srgb_u32(0xffff_ffff)
             },
             ..self
         }
@@ -560,7 +560,7 @@ pub(crate) enum Splitter {
 fn icon_layer(tree: &impl Tree, node: NodeId) -> bool {
     let role = tree.role(node);
     let style = tree.style(node);
-    let filled = ((role.interactive && role.fill.0 & 0xff == 0xff)
+    let filled = ((role.interactive && role.fill.alpha() >= 1.0)
         || role.animated_fill
         || (round(style, role, None) && outlined(role, style)))
         && !left_out(style, LeftOut::IfIcon);
@@ -727,7 +727,7 @@ fn pin(tree: &impl Tree, node: NodeId) -> bool {
         && bare(tree, node)
         && !role.control
         && role.radius * 2.0 >= w.min(h) - EPSILON
-        && ((saturated(role.fill) && role.fill.0 & 0xff > 0x80)
+        && ((saturated(role.fill) && role.fill.to_srgb_u32() & 0xff > 0x80)
             || (!style.position.is_out_of_flow()
                 && leads_first(tree, node)
                 && stands_out(tree, node, role.fill)))
@@ -737,7 +737,7 @@ fn pin(tree: &impl Tree, node: NodeId) -> bool {
 /// gray series' key on a card): its L* over the backdrop, blended, at
 /// least [`DOT_CONTRAST`] from the backdrop's.
 fn stands_out(tree: &impl Tree, node: NodeId, fill: Color) -> bool {
-    if fill.0 & 0xff == 0 {
+    if fill.is_transparent() {
         return false;
     }
     let back = tree.backdrop(node).unwrap_or_else(|| tree.page());
@@ -1410,7 +1410,7 @@ fn surface(role: Role, backdrop: Color) -> Option<Surface> {
     let shown = blend(role.fill, backdrop);
     let differs = (lightness(shown) - lightness(backdrop)).abs() >= 1.5
         // Its hue is the fill's own, a translucent accent wash's too.
-        || (saturated(role.fill) && shown.0 | 0xff != backdrop.0 | 0xff);
+        || (saturated(role.fill) && shown.opaque() != backdrop.opaque());
     if !differs {
         return None;
     }
@@ -1446,7 +1446,7 @@ fn lightness(c: Color) -> f32 {
 
 /// Whether `c` is saturated: its channels 51 (a fifth) or more apart.
 fn saturated(c: Color) -> bool {
-    let v = c.0;
+    let v = c.to_srgb_u32();
     let ch = [(v >> 24) & 0xff, (v >> 16) & 0xff, (v >> 8) & 0xff];
     ch.iter().max().unwrap_or(&0) - ch.iter().min().unwrap_or(&0) >= 51
 }
@@ -3361,7 +3361,7 @@ fn blank_edges(
     // and no words three Cells or more wide, its mark in the middle) has
     // its own blank column each side, so slots side by side touch.
     let slot = role.control
-        && role.fill.0 & 0xff == 0
+        && role.fill.is_transparent()
         && !role.animated_fill
         && holds_glyphs(tree, node)
         && !holds_words(tree, node)

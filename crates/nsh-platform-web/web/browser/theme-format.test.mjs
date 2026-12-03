@@ -2,7 +2,7 @@
 // (`docs/dev/theme-format.md`) with the same results as nsh-js: the calls
 // and results of nsh-engine's `theme_format_ts` (`crates/nsh-engine/tests/
 // engine/theme_format_ts.rs`), through the page's `browser/environment.js`
-// and the module's ops 402 / 414 (`token`, `role`), 403 (the bundle's
+// and the module's ops 402 (`token`), 403 (the bundle's
 // setup), 406 (`setTheme`), 409 (`updateTheme`), 410 (`resetTheme`), 411
 // (a `ThemeScope`'s tokens), 415 to 417 (`setModifier`, `modifier`,
 // `modifiers`) and 418 to 421 (`tokens.*`).
@@ -27,8 +27,8 @@ const module = path ? await WebAssembly.compile(await readFile(path)) : null;
 const wasmOnly = { skip: !module };
 
 /** The app's theme of `theme_format_ts` (`CONFIG`): primitives, semantic
- * tokens referring to them, one token of each value type, two modifiers
- * and two role mappings. */
+ * tokens referring to them, one token of each value type and two
+ * modifiers. */
 const THEME = {
   name: "Test",
   tokens: {
@@ -57,7 +57,6 @@ const THEME = {
     density: { default: "regular", contexts: { regular: {}, compact: { space: 8 } } },
   },
   resolutionOrder: ["density", "colorMode"],
-  roles: { background: "surface", foreground: "text" },
 };
 
 /** `theme_format_ts`'s `with_overrides`: the app's `"themeOverrides"`. */
@@ -138,24 +137,16 @@ test("token() gives each value type in its canonical form", wasmOnly, async () =
 });
 
 test("a top-level read gives the app's document and overrides from the setup on", wasmOnly, async () => {
-  const { api: { role, token, tokens }, env, turn, close } = await start({ setup: false });
+  const { api: { token, tokens }, env, turn, close } = await start({ setup: false });
   try {
-    const read = () => [token("surface"), token("label"), role("background"), tokens.get("space")?.value, token("ease"),
+    const read = () => [token("surface"), token("label"), tokens.get("space")?.value, token("ease"),
       tokens.names().length].join(" ");
     // As the entry's module runs: its setup, then its top-level code,
     // before the core took the theme.
     env.setup(null, JSON.stringify({ document: THEME, overrides: OVERRIDES }), null, null);
     const top = read();
     turn();
-    assert.deepEqual([top, read()], ["#fcfcfc Yes #fcfcfc 12 ease-in 19", "#fcfcfc Yes #fcfcfc 12 ease-in 19"]);
-  } finally { close(); }
-});
-
-test("role() gives the token the document maps it onto, else the token of its name", wasmOnly, async () => {
-  const { api: { role }, close } = await start();
-  try {
-    assert.equal(`background ${role("background")}; foreground ${role("foreground")}; primary ${role("primary")}`,
-      "background #fcfcfc; foreground #202020; primary undefined");
+    assert.deepEqual([top, read()], ["#fcfcfc Yes 12 ease-in 19", "#fcfcfc Yes 12 ease-in 19"]);
   } finally { close(); }
 });
 
@@ -352,43 +343,18 @@ test("setTheme keeps the picks the new document has, and overrides win over a pi
   } finally { close(); }
 });
 
-test("a role-only patch reaches what read the role, once", wasmOnly, async () => {
-  const { api: { role, token, updateTheme }, reactive, turn, close } = await start();
-  try {
-    let runs = 0, dispose;
-    reactive.root(stop => { dispose = stop; reactive.effect(() => { role("background"); runs += 1; }); });
-    const before = runs;
-    const said = updateTheme({ roles: { background: "text" } });
-    turn();
-    assert.equal(`${said.length} ${role("background")} ${token("surface")} ${runs - before}`, "0 #202020 #fcfcfc 1");
-    dispose();
-  } finally { close(); }
-});
-
-test("a role mapped onto a token of the wrong type is returned and left out", wasmOnly, async () => {
-  const { api: { role, updateTheme }, turn, close } = await start();
-  try {
-    const said = updateTheme({ roles: { background: "space", popover: "space" } });
-    const listed = said.map(d => `${d.severity} ${d.code} ${d.pointer}`).join(", ");
-    turn();
-    assert.equal(`${listed}; ${role("background")} ${role("popover")}`,
-      "error role-type /roles/background, error role-type /roles/popover; #fcfcfc undefined");
-  } finally { close(); }
-});
-
 test("a ThemeScope reads its patch and its picks over the app's", wasmOnly, async () => {
-  const { api: { role, token }, env, reactive, close } = await start();
+  const { api: { token }, env, reactive, close } = await start();
   try {
     const shown = [];
     let dispose;
     reactive.root(stop => {
       dispose = stop;
-      shown.push(`out ${token("surface")} ${token("text")} ${role("background")}`);
+      shown.push(`out ${token("surface")} ${token("text")}`);
       env.inScope({ theme: { values: { surface: "#ff0000" } }, modifiers: { colorMode: "dark" } },
-        () => shown.push(`in ${token("surface")} ${token("text")} ${role("background")}`));
-      env.inScope({ theme: { roles: { background: "text" } } }, () => shown.push(`mapped ${role("background")}`));
+        () => shown.push(`in ${token("surface")} ${token("text")}`));
     });
-    assert.deepEqual(shown, ["out #fcfcfc #202020 #fcfcfc", "in #ff0000 #eeeeee #ff0000", "mapped #202020"]);
+    assert.deepEqual(shown, ["out #fcfcfc #202020", "in #ff0000 #eeeeee"]);
     dispose();
   } finally { close(); }
 });

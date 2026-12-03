@@ -57,8 +57,8 @@ use crate::{
     desktop::{
         self, CloseReason, DesktopCommand, Display, DisplayId, LaunchAtLoginError, MenuAction,
         MenuBarMode, MenuRole, Shortcut, TrayTitlePlacement, TrayTitleRun, WindowAttributes,
-        WindowCloseCause, WindowEvent, WindowFrame, WindowKind, WindowMode, WindowOptions,
-        WindowPlacement, WindowPosition, WindowRequest, WindowState,
+        WindowCaptureImage, WindowCloseCause, WindowEvent, WindowFrame, WindowKind, WindowMode,
+        WindowOptions, WindowPlacement, WindowPosition, WindowRequest, WindowState,
     },
     geometry::{Bounds, Edges, Point, Points, Size},
     keymap::When,
@@ -434,6 +434,30 @@ impl WindowRef {
         self.command(DesktopCommand::Request(WindowRequest::RequestAttention {
             critical,
         }));
+    }
+
+    /// Captures this window's content area (or `rect` in logical content
+    /// points, origin at top-left) as a PNG `data:` URI (TS:
+    /// `WindowRef.capture`). Rejects with
+    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` off desktops, or with an error
+    /// when the window is closed/hidden or the crop rect is empty.
+    pub fn capture(
+        &self,
+        rect: Option<Bounds<Points>>,
+    ) -> Answer<Result<WindowCaptureImage, super::JsError>> {
+        let window = match self.target {
+            Target::Main => crate::ROOT_ID,
+            Target::Own(element) => match element.node() {
+                Some(node) => node,
+                None => {
+                    let (answer, slot) = Answer::new();
+                    slot.borrow_mut()
+                        .deliver(Err(super::JsError::Error("the window is closed".into())));
+                    return answer;
+                }
+            },
+        };
+        super::ambient::capture_window(window, rect)
     }
 
     /// Runs `f` with what changed whenever `changed` finds a change between
@@ -830,8 +854,10 @@ impl IntoElement for Window {
                                 }
                             }
                             WindowEvent::Closed { cause } => close(*cause),
-                            // The root's ([`Core`](crate::Core) hears them).
-                            WindowEvent::QuitRequest | WindowEvent::Reopen => {}
+                            // The root's ([`Core`](crate::Core) hears them) and capture answers.
+                            WindowEvent::QuitRequest
+                            | WindowEvent::Reopen
+                            | WindowEvent::Capture { .. } => {}
                         }
                     }),
                 ));

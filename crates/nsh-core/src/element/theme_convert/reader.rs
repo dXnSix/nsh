@@ -1311,7 +1311,7 @@ fn substituted(
             return Err(LeftOut::about(name, ": var() names no `--` variable"));
         };
         match resolve_color(var, vars, base, dark, seen)? {
-            Some(c) => out.push_str(&format!("#{:08x}", Color::from(c).0)),
+            Some(c) => out.push_str(&format!("#{:08x}", Color::from(c).to_srgb_u32())),
             None => match fallback {
                 Some(f) => out.push_str(f),
                 None => {

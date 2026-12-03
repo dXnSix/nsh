@@ -153,7 +153,7 @@ text size in place of the system's (`None` follows the system's again): `locale(
 follow at once ([Device and environment](./device-and-environment.md#in-an-embedding-app)).
 
 `AppView::set_theme_overrides(Some(json))` puts your app's brand over the app's [theme](./tailwind.md#theme-tokens): a
-theme patch, `{ "values": { token: value }, "roles": { role: token } }` as
+theme patch, `{ "values": { token: value } }` as
 [`updateTheme`](../modules/nsh.md#updatetheme-resettheme) takes one, whose values win over the app's theme, the contexts
 it picks (light and dark alike) and its own overrides, for tokens the app's theme declares, while the app's others
 stay; classes such as `bg-primary` restyle at once, and apps loaded later start with it (`None` clears it and gives the

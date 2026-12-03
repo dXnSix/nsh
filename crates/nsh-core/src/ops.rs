@@ -4335,6 +4335,17 @@ pub enum Op {
         /// What to render.
         request: Box<crate::canvas::render::RenderRequest>,
     },
+    /// `WindowRef.capture`: capture window `id`'s content area (optionally
+    /// cropped to `rect` in logical content points); JS promise `call` settles
+    /// with [`crate::desktop::WindowCaptureImage`] or rejects with an error.
+    CaptureWindow {
+        /// The window's root node (`ROOT_ID` for the main window).
+        id: NodeId,
+        /// The JS promise's call number.
+        call: u32,
+        /// Optional crop region in window content logical points.
+        rect: Option<Bounds<Points>>,
+    },
     /// What a canvas draws (replaces the previous drawing).
     Draw {
         /// The canvas.

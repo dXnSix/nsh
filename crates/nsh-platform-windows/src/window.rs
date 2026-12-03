@@ -909,7 +909,7 @@ pub(crate) fn fill_background(surface: &Surface, hwnd: HWND) {
 /// DWM shows of the window where no frame of its swap chain covers it.
 pub(crate) fn fill(hwnd: HWND, color: nsh_core::Color) {
     // `Color` is 0xRRGGBBAA; a GDI color is 0x00BBGGRR.
-    let color = color.0;
+    let color = color.to_srgb_u32();
     // SAFETY: a plain GDI call; the brush is freed below.
     let brush = unsafe {
         CreateSolidBrush(COLORREF(

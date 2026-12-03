@@ -17,7 +17,7 @@ use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
 fn hex(c: nsh_core::Hsla) -> String {
-    format!("#{:08x}", Color::from(c).0)
+    format!("#{:08x}", Color::from(c).to_srgb_u32())
 }
 
 fn start<C: Component<Props = ()>>(ui_sets: Vec<Registry>) -> Headless {
@@ -59,10 +59,9 @@ fn theme_is_made_once_per_change_and_follows_the_tokens() {
     app.wait_for("text:primary #123456ff same true").unwrap();
 }
 
-/// A design system's document mapping `popover` onto its `surface-overlay`.
+/// A design system's document declaring `popover` directly without `primary`.
 const DS: &str = r##"{
-    "tokens": { "surface-overlay": { "kind": "color", "value": "#0a0b0c" } },
-    "roles": { "popover": "surface-overlay" }
+    "tokens": { "popover": { "kind": "color", "value": "#0a0b0c" } }
 }"##;
 
 #[component]
@@ -73,16 +72,15 @@ fn Fields() -> impl IntoElement {
     })
 }
 
-/// Under a registered document, `theme()` reads the tokens its roles are
-/// mapped onto, and a role the document neither maps nor has a token of
-/// reads nothing: transparent, not the default theme's (nsh-base's roles
-/// resolve in the active document alone).
+/// Without a `BaseLookProvider`, `theme()` reads matching token names from the
+/// active document and falls back to `BaseLook::default()` for any unset field.
 #[test]
-fn under_a_document_theme_reads_its_roles() {
+fn under_a_document_theme_reads_matching_tokens_with_neutral_defaults() {
     let mut ds = Registry::new();
     ds.theme_document(DS);
     let mut app = start::<Fields>(vec![nsh_base::registry(), ds]);
-    app.wait_for("text:popover #0a0b0cff primary #00000000")
+    let default_primary = hex(nsh_base::BaseLook::default().primary);
+    app.wait_for(&format!("text:popover #0a0b0cff primary {default_primary}"))
         .unwrap();
 }
 
@@ -90,15 +88,14 @@ fn under_a_document_theme_reads_its_roles() {
 /// modifier: `theme().radius` is its value in the context picked, and
 /// follows a pick.
 const RADII: &str = r##"{
-    "tokens": { "corner": { "kind": "number", "value": 8 } },
+    "tokens": { "radius": { "kind": "number", "value": 8 } },
     "modifiers": {
         "colorMode": {
             "default": "light",
-            "contexts": { "light": {}, "dark": { "corner": 12 } }
+            "contexts": { "light": {}, "dark": { "radius": 12 } }
         }
     },
-    "resolutionOrder": ["colorMode"],
-    "roles": { "radius": "corner" }
+    "resolutionOrder": ["colorMode"]
 }"##;
 
 #[component]

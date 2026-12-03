@@ -45,6 +45,18 @@ impl EngineContext {
             .and_then(|value| value.downcast::<T>().ok())
     }
 
+    /// This context with a look provider `provider` of trait/type `P`,
+    /// replacing one it had.
+    pub fn with_look_provider<P: ?Sized + Send + Sync + 'static>(self, provider: Arc<P>) -> Self {
+        self.with(super::look::LookProviderSlot::new(provider))
+    }
+
+    /// Its look provider `P`, if it has one.
+    pub fn look_provider<P: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<P>> {
+        self.get::<super::look::LookProviderSlot<P>>()
+            .map(|slot| slot.get())
+    }
+
     /// Makes it the current thread's until the guard drops: what
     /// [`engine_context`] reads there (the engine does this on its thread).
     pub fn enter(&self) -> EngineContextGuard {

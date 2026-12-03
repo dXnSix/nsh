@@ -1278,8 +1278,8 @@ fn typed_part_styles_reach_line_numbers_of_one_part_and_of_two() {
 
     let app = start_component::<Numbered>("def");
     let color = |selector: &str| app.screen().span_style(selector).unwrap().color;
-    assert_eq!(color("id:editor >> text:1"), Color(0x0000_ffff));
-    assert_eq!(color("id:editor >> text:2"), Color(0xff00_00ff));
+    assert_eq!(color("id:editor >> text:1"), Color::from_srgb_u32(0x0000_ffff));
+    assert_eq!(color("id:editor >> text:2"), Color::from_srgb_u32(0xff00_00ff));
 }
 
 /// Typed decoration styles reach their range's text (`style`) and their
@@ -1327,9 +1327,9 @@ fn typed_decoration_styles_reach_their_text_and_rows_the_later_winning() {
 
     let app = start_component::<Decorated>("ghi");
     let color = |selector: &str| app.screen().span_style(selector).unwrap().color;
-    assert_eq!(color("id:editor >> text:abc"), Color(0xff00_00ff));
-    assert_ne!(color("id:editor >> text: and "), Color(0xff00_00ff));
-    assert_eq!(color("id:editor >> text:xyz"), Color(0x0000_ffff));
-    assert_eq!(color("id:editor >> text:def"), Color(0x00ff_00ff));
-    assert_eq!(color("id:editor >> text:ghi"), Color(0x0000_ffff));
+    assert_eq!(color("id:editor >> text:abc"), Color::from_srgb_u32(0xff00_00ff));
+    assert_ne!(color("id:editor >> text: and "), Color::from_srgb_u32(0xff00_00ff));
+    assert_eq!(color("id:editor >> text:xyz"), Color::from_srgb_u32(0x0000_ffff));
+    assert_eq!(color("id:editor >> text:def"), Color::from_srgb_u32(0x00ff_00ff));
+    assert_eq!(color("id:editor >> text:ghi"), Color::from_srgb_u32(0x0000_ffff));
 }

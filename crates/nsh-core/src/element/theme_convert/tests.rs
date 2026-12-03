@@ -453,25 +453,6 @@ fn rule_5_a_whole_var_becomes_a_reference() {
 }
 
 #[test]
-fn rule_5_a_var_naming_a_role_refers_to_its_token() {
-    // Over a document that maps `popover` onto `surface`, `var(--popover)`
-    // names `surface`.
-    let (document, _) = converted(
-        r##"{ "cssVars": { "light": { "card": "var(--popover)", "ink": "#222222" } } }"##,
-        Some(DECLARED),
-    );
-    assert_eq!(
-        document.token("card").unwrap().value,
-        Value::reference("surface")
-    );
-    assert_eq!(document.token("ink").unwrap().value, hex("#222222"));
-    assert_eq!(
-        document.roles.get("popover").map(String::as_str),
-        Some("surface")
-    );
-}
-
-#[test]
 fn rule_5_a_font_or_boolean_var_refers_to_its_token() {
     // The old reader copied no font (`var()` copied colors and numbers):
     // it left `font-heading` out, and now it refers to `font-sans`.
@@ -559,37 +540,6 @@ fn rule_5_refusal_a_var_whose_target_a_context_changes_stays_its_value() {
     assert_eq!(forest.get("ring"), Some(&hex("#2563eb")));
     let compact = resolved(&document, false, &[("density", "compact")]);
     assert_eq!(compact.get("radius-card"), Some(&Value::Number(8.0)));
-}
-
-#[test]
-fn rule_6_roles_are_copied() {
-    let (document, _) = converted(DECLARED, None);
-    assert_eq!(
-        document.roles.get("popover").map(String::as_str),
-        Some("surface")
-    );
-    let (document, _) = converted(
-        r##"{ "cssVars": { "light": { "surface": "#ffffff" } }, "roles": { "card": "surface" } }"##,
-        None,
-    );
-    assert_eq!(
-        document.roles.get("card").map(String::as_str),
-        Some("surface")
-    );
-}
-
-#[test]
-fn rule_6_refusal_a_role_onto_no_token_is_reported() {
-    let (document, diagnostics) = converted(
-        r##"{ "cssVars": { "light": { "surface": "#ffffff" } }, "roles": { "card": "nothing" } }"##,
-        None,
-    );
-    assert!(document.roles.is_empty());
-    assert!(mentions(
-        &diagnostics,
-        code::LEFT_OUT,
-        "the theme has no token `nothing`"
-    ));
 }
 
 #[test]
@@ -792,7 +742,7 @@ fn rounded(c: Hsla) -> Color {
 }
 
 fn packed(c: crate::Color) -> Color {
-    let v = c.0;
+    let v = c.to_srgb_u32();
     Color::rgba((v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
@@ -967,14 +917,6 @@ fn equivalence_font_and_boolean_vars() {
             }
         }"##,
         None,
-    );
-}
-
-#[test]
-fn equivalence_a_role_var_over_a_declared_base() {
-    assert_equivalent(
-        r##"{ "cssVars": { "light": { "card": "var(--popover)", "ink": "#222222" } } }"##,
-        Some(DECLARED),
     );
 }
 

@@ -1,6 +1,6 @@
 //! The Rust types of a theme's value types, and their conversions from and
 //! to `nsh-theme`'s literals: the one mapping that [`super::Token`],
-//! [`super::TokenKey`], [`super::Tokens::get_as`] and [`super::Role`] use.
+//! [`super::TokenKey`] and [`super::Tokens::get_as`] use.
 //!
 //! | Value type | Rust type |
 //! | --- | --- |
@@ -36,10 +36,10 @@ use crate::{
 };
 
 /// The TypeScript type of a resolved value of `value_type` as TS reads it
-/// (`token()`, `role()`, `tokens.get`): the value's canonical JSON form
+/// (`token()`, `tokens.get`): the value's canonical JSON form
 /// (`docs/dev/theme-format.md`; `nsh_theme::Value::to_json`), references
 /// resolved, a compound's members at their default left out. The one
-/// mapping `.nsh/types` (`tokens.d.ts`, `roles.d.ts`) and nsh-js's
+/// mapping `.nsh/types` (`tokens.d.ts`) and nsh-js's
 /// declarations type a value type with.
 ///
 /// | Value type | TypeScript |
@@ -413,12 +413,12 @@ pub(crate) fn token_of(value: &Value) -> Option<Token> {
 // To `nsh-theme`'s literals: what a patch built from typed values holds.
 
 fn theme_color(color: Hsla) -> nsh_theme::Color {
-    let c = Color::from(color).0;
+    let c = Color::from(color).to_srgb_u32();
     nsh_theme::Color::rgba((c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 
 fn theme_packed(color: Color) -> nsh_theme::Color {
-    let c = color.0;
+    let c = color.to_srgb_u32();
     nsh_theme::Color::rgba((c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 
@@ -551,10 +551,8 @@ pub(crate) fn value_of(token: &Token) -> Value {
 /// let patch = Patch::new()
 ///     .value("radius-card", 12.0)
 ///     .value("primary", nsh_core::color::Hsla::from(rgb(0x3e63dd)))
-///     .key(CARD, 14.0)
-///     .role("popover", "surface-overlay");
+///     .key(CARD, 14.0);
 /// assert_eq!(patch.values.len(), 2);
-/// assert_eq!(patch.roles.len(), 1);
 /// ```
 pub trait PatchValues: Sized {
     /// With token `name` set to `value`; a later entry for the name
@@ -567,20 +565,11 @@ pub trait PatchValues: Sized {
     fn key<V: super::TokenValue>(self, key: super::TokenKey<V>, value: V) -> Self {
         self.value(key.name(), value)
     }
-
-    /// With role `role` mapped onto token `token`.
-    #[must_use]
-    fn role(self, role: impl Into<String>, token: impl Into<String>) -> Self;
 }
 
 impl PatchValues for nsh_theme::Patch {
     fn value<V: super::TokenValue>(mut self, name: impl Into<String>, value: V) -> Self {
         self.set(name, &value_of(&value.into_token()));
-        self
-    }
-
-    fn role(mut self, role: impl Into<String>, token: impl Into<String>) -> Self {
-        self.set_role(role, token);
         self
     }
 }

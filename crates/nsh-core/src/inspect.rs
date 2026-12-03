@@ -210,12 +210,19 @@ pub struct DevOverride {
     /// them with [`Self::replace_class`].
     pub class: String,
     /// `class` replaces the node's classes rather than adding to them.
+    /// On a Rust component's host node, replaces only the user's classes
+    /// while preserving the component's own lowered styles.
     pub replace_class: bool,
     /// Declarations applied after the node's classes and `style`.
     pub style: crate::StylePatch,
     /// Interaction states shown as if the platform reported them
     /// ([`crate::tailwind::state`]: hovered, pressed, focused, ...).
     pub states: u16,
+    /// Live `<Text>` / raw-text content override (`None`: authored text).
+    pub text: Option<String>,
+    /// Rust host component prop overrides applied via `Core::set_component_prop`
+    /// (`None`: authored props).
+    pub props: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// A node's dev state: made by an override, never before.
@@ -224,6 +231,14 @@ pub(crate) struct NodeDev {
     pub(crate) layer: DevOverride,
     /// The classes the node's own code last set, under the layer.
     pub(crate) base: Option<std::rc::Rc<crate::tailwind::ClassList>>,
+    /// Whether this node hosts a Rust component.
+    pub(crate) is_host: bool,
+    /// On a Rust component's host node: its own lowered `ClassList` (plus any
+    /// internal `app_class` / intermediate rooted styles), excluding the user's
+    /// classes on the host.
+    pub(crate) host_own: Option<std::rc::Rc<crate::tailwind::ClassList>>,
+    /// Rust host component prop names currently overridden by `layer.props`.
+    pub(crate) overridden_props: Vec<&'static str>,
 }
 
 /// A node's box from its last layout, before rounding.
@@ -349,6 +364,22 @@ pub(crate) enum Request {
         NodeId,
         Option<DevOverride>,
         crate::element::AnswerSlot<bool>,
+    ),
+    /// A layer over a node restricted to the named desktop window (`Window.open`
+    /// id): applied when queued so the commit lays it out; answers `false`
+    /// without mutating if the window is closed or the node is outside it.
+    OverrideInWindow(
+        String,
+        NodeId,
+        Option<DevOverride>,
+        crate::element::AnswerSlot<bool>,
+    ),
+    /// Post-layout bounds (`page` origin + `frame` size) for nodes inside the
+    /// named desktop window, filtered to `ids` when provided.
+    WindowBoxes(
+        String,
+        Option<Vec<NodeId>>,
+        crate::element::AnswerSlot<Vec<(NodeId, Bounds<Points>)>>,
     ),
     /// The script's: answered by the engine ([`ScriptSources`]).
     Source(NodeId, crate::element::AnswerSlot<Option<DevSource>>),

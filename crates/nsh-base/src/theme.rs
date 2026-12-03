@@ -1,29 +1,12 @@
-//! The theme of NSH apps' UI: shadcn/ui's design tokens, as roles. The
-//! surfaces (`background`, `card`, `popover`, `primary`, `secondary`,
-//! `muted`, `accent`), each with the color of what is drawn on it
-//! (`-foreground`), `destructive`, `border`, `input`, `ring`, the charts'
-//! colors (`chart-1` to `chart-5`), the sidebar's (`sidebar`, ...) and the
-//! corner radius (`radius`) are the fields of [`Theme`], with its fonts,
-//! Tailwind's `font-sans` and `font-mono`, which the default leaves to the
-//! system. Each field reads its role ([`role`]).
+//! The visual look of `nsh/base`'s built-in components (`Editor`, `TextView`,
+//! `RichEditor`, `DiffView`, `Terminal`, `Toast`, `Scrollbar`, and terminal
+//! looks of the controls).
 //!
-//! A theme is a theme document (`docs/dev/theme-format.md`). `nsh/base`'s
-//! registry gives its default, [`DEFAULT_THEME`] (shadcn's `neutral`, its
-//! dark values in the `colorMode` modifier's `dark` context), as the
-//! fallback theme document (`Registry::fallback_theme_document`): the
-//! active document of an app whose own theme and sets have none. An app's
-//! theme (`nsh.json`'s `"theme"`) is a document of its own: it names its
-//! tokens as it likes and maps `nsh/base`'s roles onto them (`roles`).
-//!
-//! The core keeps the active document's values as design tokens
-//! ([`Tokens`]), which Tailwind classes name (`bg-primary`,
-//! `rounded-(--radius)`) and TS reads (`token()` of `nsh`). [`theme()`]
-//! reads each field through its role, in the active document alone, as any
-//! library's roles resolve: the token the document maps it onto, else the
-//! token of its name. A role that resolves to nothing reads transparent
-//! for a color and 0 for `radius`. The components that draw a look of their
-//! own read it: `Editor`, `TextView`, `RichEditor`, `DiffView`, `Terminal`,
-//! `Toast`, the scroll bar and the terminal looks of the controls.
+//! Components read [`theme()`], which queries the active
+//! [`BaseLookProvider`] via [`nsh_core::element::use_look_provider`]. When no
+//! `BaseLookProvider` is installed, [`theme()`] falls back to reading matching
+//! token names from the active [`Tokens`] store (with [`BaseLook::default()`]
+//! — clean neutral shadcn-light defaults — for any unset field).
 
 use std::{
     cell::{OnceCell, RefCell},
@@ -32,26 +15,19 @@ use std::{
 };
 
 use nsh_core::{
-    color::{Hsla, transparent_black},
+    color::{Hsla, rgb, rgba},
     element::{
-        Memo, Owner, Patch, PatchValues, Role, RoleValue, SharedString, Tokens, computed,
-        scope_tokens, try_global, untracked,
+        ComponentLookSchema, LookFieldSchema, LookFieldType, Memo, Owner, SharedString, Token,
+        Tokens, computed, scope_tokens, token, try_global, use_look_provider,
     },
     geometry::{Points, px},
 };
 
 /// The default theme document (`docs/dev/theme-format.md`): shadcn/ui's
 /// `neutral` theme, light by default, with its dark values in the
-/// `colorMode` modifier's `dark` context. Converted once from shadcn's
-/// `cssVars` file with `nsh theme convert`; `nsh/base` registers it as the
+/// `colorMode` modifier's `dark` context. `nsh/base` registers it as the
 /// fallback theme document.
 pub const DEFAULT_THEME: &str = include_str!("default-theme.json");
-
-/// The default theme: [`DEFAULT_THEME`] in its default contexts (light).
-static DEFAULT: LazyLock<Theme> = LazyLock::new(|| {
-    let tokens = Arc::new(resolve(DEFAULT_THEME));
-    Theme::read(&*tokens, tokens.clone())
-});
 
 /// A theme file that does not parse.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,21 +41,352 @@ impl std::fmt::Display for ThemeError {
 
 impl std::error::Error for ThemeError {}
 
-/// The theme the app is drawn with (reading it subscribes: a new theme
-/// reaches what read it). Each field is its role's value in the active
-/// document ([`role`]): the token the document maps the role onto, else the
-/// token of its name; transparent for a color and 0 for `radius` when it
-/// resolves to nothing.
+/// Compatibility alias for [`BaseLook`].
+pub type Theme = BaseLook;
+
+/// Provider trait for `nsh/base`'s visual look (`nsh/base::Base`).
 ///
-/// Outside a [`nsh_core::element::ThemeScope`] it is a memo over its role
-/// reads: what read it runs again when the value or the mapping of one of
-/// its roles changes, and not when a token none of them reads does. In a
-/// scope it is the scope's, made once per change of the scope's tokens.
-/// Outside an engine (a unit test of a component's model) it is the
-/// default theme.
-pub fn theme() -> Arc<Theme> {
+/// Design systems (such as a custom look runtime) implement this trait and
+/// register an `Arc<dyn BaseLookProvider>` with
+/// [`nsh_core::element::provide_look_provider`] or
+/// [`nsh_core::element::Root::look_provider`].
+pub trait BaseLookProvider: Send + Sync + 'static {
+    /// Returns the current [`BaseLook`] for `nsh/base` components.
+    fn base(&self) -> Arc<BaseLook>;
+}
+
+/// The visual look of `nsh/base`'s built-in components: shadcn/ui's semantic
+/// palette, corner radius, font families, and optional editor/diff/syntax
+/// accent colors.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BaseLook {
+    /// The app's background.
+    pub background: Hsla,
+    /// Text and icons on [`BaseLook::background`].
+    pub foreground: Hsla,
+    /// Cards.
+    pub card: Hsla,
+    /// Text on [`BaseLook::card`].
+    pub card_foreground: Hsla,
+    /// Popovers, menus, tooltips.
+    pub popover: Hsla,
+    /// Text on [`BaseLook::popover`].
+    pub popover_foreground: Hsla,
+    /// The main action.
+    pub primary: Hsla,
+    /// Text on [`BaseLook::primary`].
+    pub primary_foreground: Hsla,
+    /// Secondary actions.
+    pub secondary: Hsla,
+    /// Text on [`BaseLook::secondary`].
+    pub secondary_foreground: Hsla,
+    /// Muted surfaces.
+    pub muted: Hsla,
+    /// Secondary text: hints, captions, placeholders.
+    pub muted_foreground: Hsla,
+    /// What is hovered or focused: menu items, list rows.
+    pub accent: Hsla,
+    /// Text on [`BaseLook::accent`].
+    pub accent_foreground: Hsla,
+    /// Destructive actions and errors.
+    pub destructive: Hsla,
+    /// Borders and dividers.
+    pub border: Hsla,
+    /// The borders of inputs.
+    pub input: Hsla,
+    /// Focus rings.
+    pub ring: Hsla,
+    /// A chart's first series.
+    pub chart_1: Hsla,
+    /// A chart's second series.
+    pub chart_2: Hsla,
+    /// A chart's third series.
+    pub chart_3: Hsla,
+    /// A chart's fourth series.
+    pub chart_4: Hsla,
+    /// A chart's fifth series.
+    pub chart_5: Hsla,
+    /// The sidebar.
+    pub sidebar: Hsla,
+    /// Text on [`BaseLook::sidebar`].
+    pub sidebar_foreground: Hsla,
+    /// The sidebar's main action.
+    pub sidebar_primary: Hsla,
+    /// Text on [`BaseLook::sidebar_primary`].
+    pub sidebar_primary_foreground: Hsla,
+    /// What is hovered or focused in the sidebar.
+    pub sidebar_accent: Hsla,
+    /// Text on [`BaseLook::sidebar_accent`].
+    pub sidebar_accent_foreground: Hsla,
+    /// The sidebar's borders.
+    pub sidebar_border: Hsla,
+    /// Focus rings in the sidebar.
+    pub sidebar_ring: Hsla,
+    /// The corner radius.
+    pub radius: Points,
+    /// The app's default sans font family (`None`: system default).
+    pub font_sans: Option<SharedString>,
+    /// The monospaced font family (`None`: system default).
+    pub font_mono: Option<SharedString>,
+    /// The highlight of a selection ([`BaseLook::selection`] draws `primary` at 22 % when `None`).
+    pub selection: Option<Hsla>,
+    /// Status color for success (`[!TIP]` alerts in `TextView`).
+    pub success: Option<Hsla>,
+    /// Status color for warnings (`Editor` warning diagnostics, `[!WARNING]` alerts).
+    pub warning: Option<Hsla>,
+    /// Status color for info (`Editor` info diagnostics, `[!NOTE]` alerts).
+    pub info: Option<Hsla>,
+    /// Search match and `<mark>` highlight color.
+    pub highlight: Option<Hsla>,
+    /// Diff added lines color.
+    pub diff_added: Option<Hsla>,
+    /// Diff deleted lines color.
+    pub diff_deleted: Option<Hsla>,
+    /// Syntax highlighting color for comments.
+    pub syntax_comment: Option<Hsla>,
+    /// Syntax highlighting color for keywords.
+    pub syntax_keyword: Option<Hsla>,
+    /// Syntax highlighting color for strings.
+    pub syntax_string: Option<Hsla>,
+    /// Syntax highlighting color for numbers and constants.
+    pub syntax_number: Option<Hsla>,
+    /// Syntax highlighting color for functions and classes.
+    pub syntax_function: Option<Hsla>,
+    /// Syntax highlighting color for properties and attributes.
+    pub syntax_property: Option<Hsla>,
+    /// Syntax highlighting color for types and tags.
+    pub syntax_type: Option<Hsla>,
+}
+
+/// Neutral shadcn-light default look.
+static DEFAULT: LazyLock<Arc<BaseLook>> = LazyLock::new(|| Arc::new(BaseLook::neutral_light()));
+
+impl Default for BaseLook {
+    /// Clean neutral shadcn-light defaults.
+    fn default() -> Self {
+        Self::neutral_light()
+    }
+}
+
+impl BaseLook {
+    /// Clean neutral shadcn-light palette (matching `default-theme.json` light mode).
+    pub fn neutral_light() -> Self {
+        Self {
+            background: rgb(0xffffff).into(),
+            foreground: rgb(0x0a0a0a).into(),
+            card: rgb(0xffffff).into(),
+            card_foreground: rgb(0x0a0a0a).into(),
+            popover: rgb(0xffffff).into(),
+            popover_foreground: rgb(0x0a0a0a).into(),
+            primary: rgb(0x171717).into(),
+            primary_foreground: rgb(0xfafafa).into(),
+            secondary: rgb(0xf5f5f5).into(),
+            secondary_foreground: rgb(0x171717).into(),
+            muted: rgb(0xf5f5f5).into(),
+            muted_foreground: rgb(0x737373).into(),
+            accent: rgb(0xf5f5f5).into(),
+            accent_foreground: rgb(0x171717).into(),
+            destructive: rgb(0xe7000b).into(),
+            border: rgb(0xe5e5e5).into(),
+            input: rgb(0xe5e5e5).into(),
+            ring: rgb(0xa1a1a1).into(),
+            chart_1: rgb(0xd4d4d4).into(),
+            chart_2: rgb(0x737373).into(),
+            chart_3: rgb(0x525252).into(),
+            chart_4: rgb(0x404040).into(),
+            chart_5: rgb(0x262626).into(),
+            sidebar: rgb(0xfafafa).into(),
+            sidebar_foreground: rgb(0x0a0a0a).into(),
+            sidebar_primary: rgb(0x171717).into(),
+            sidebar_primary_foreground: rgb(0xfafafa).into(),
+            sidebar_accent: rgb(0xf5f5f5).into(),
+            sidebar_accent_foreground: rgb(0x171717).into(),
+            sidebar_border: rgb(0xe5e5e5).into(),
+            sidebar_ring: rgb(0xa1a1a1).into(),
+            radius: px(10.0),
+            font_sans: None,
+            font_mono: None,
+            selection: None,
+            success: None,
+            warning: None,
+            info: None,
+            highlight: None,
+            diff_added: None,
+            diff_deleted: None,
+            syntax_comment: None,
+            syntax_keyword: None,
+            syntax_string: None,
+            syntax_number: None,
+            syntax_function: None,
+            syntax_property: None,
+            syntax_type: None,
+        }
+    }
+
+    /// Clean neutral shadcn-dark palette (matching `default-theme.json` dark mode).
+    pub fn neutral_dark() -> Self {
+        Self {
+            background: rgb(0x0a0a0a).into(),
+            foreground: rgb(0xfafafa).into(),
+            card: rgb(0x171717).into(),
+            card_foreground: rgb(0xfafafa).into(),
+            popover: rgb(0x171717).into(),
+            popover_foreground: rgb(0xfafafa).into(),
+            primary: rgb(0xe5e5e5).into(),
+            primary_foreground: rgb(0x171717).into(),
+            secondary: rgb(0x262626).into(),
+            secondary_foreground: rgb(0xfafafa).into(),
+            muted: rgb(0x262626).into(),
+            muted_foreground: rgb(0xa1a1a1).into(),
+            accent: rgb(0x262626).into(),
+            accent_foreground: rgb(0xfafafa).into(),
+            destructive: rgb(0xff6467).into(),
+            border: rgba(0xffffff1a).into(),
+            input: rgba(0xffffff26).into(),
+            ring: rgb(0x737373).into(),
+            chart_1: rgb(0xd4d4d4).into(),
+            chart_2: rgb(0x737373).into(),
+            chart_3: rgb(0x525252).into(),
+            chart_4: rgb(0x404040).into(),
+            chart_5: rgb(0x262626).into(),
+            sidebar: rgb(0x171717).into(),
+            sidebar_foreground: rgb(0xfafafa).into(),
+            sidebar_primary: rgb(0x1447e6).into(),
+            sidebar_primary_foreground: rgb(0xfafafa).into(),
+            sidebar_accent: rgb(0x262626).into(),
+            sidebar_accent_foreground: rgb(0xfafafa).into(),
+            sidebar_border: rgba(0xffffff1a).into(),
+            sidebar_ring: rgb(0x737373).into(),
+            radius: px(10.0),
+            font_sans: None,
+            font_mono: None,
+            selection: None,
+            success: None,
+            warning: None,
+            info: None,
+            highlight: None,
+            diff_added: None,
+            diff_deleted: None,
+            syntax_comment: None,
+            syntax_keyword: None,
+            syntax_string: None,
+            syntax_number: None,
+            syntax_function: None,
+            syntax_property: None,
+            syntax_type: None,
+        }
+    }
+
+    /// Reads a [`BaseLook`] directly from matching token names in `tokens`,
+    /// falling back to [`BaseLook::default()`] for any field not declared in
+    /// `tokens`.
+    pub fn from_tokens(tokens: &Tokens) -> Self {
+        Self::read(
+            |name| tokens.color(name),
+            |name| tokens.number(name),
+            |name| tokens.font(name).cloned(),
+        )
+    }
+
+    /// Reads a [`BaseLook`] through reactive per-token reads
+    /// ([`nsh_core::element::token`]), subscribing only to the token names
+    /// that `BaseLook` uses.
+    fn from_ambient_tokens() -> Self {
+        Self::read(
+            |name| match token(name) {
+                Some(Token::Color(c)) => Some(c),
+                _ => None,
+            },
+            |name| match token(name) {
+                Some(Token::Number(n)) => Some(n),
+                _ => None,
+            },
+            |name| match token(name) {
+                Some(Token::Font(f)) => Some(f),
+                _ => None,
+            },
+        )
+    }
+
+    fn read(
+        color: impl Fn(&str) -> Option<Hsla>,
+        number: impl Fn(&str) -> Option<f32>,
+        font: impl Fn(&str) -> Option<Arc<str>>,
+    ) -> Self {
+        let base = Self::default();
+        Self {
+            background: color("background").unwrap_or(base.background),
+            foreground: color("foreground").unwrap_or(base.foreground),
+            card: color("card").unwrap_or(base.card),
+            card_foreground: color("card-foreground").unwrap_or(base.card_foreground),
+            popover: color("popover").unwrap_or(base.popover),
+            popover_foreground: color("popover-foreground").unwrap_or(base.popover_foreground),
+            primary: color("primary").unwrap_or(base.primary),
+            primary_foreground: color("primary-foreground").unwrap_or(base.primary_foreground),
+            secondary: color("secondary").unwrap_or(base.secondary),
+            secondary_foreground: color("secondary-foreground").unwrap_or(base.secondary_foreground),
+            muted: color("muted").unwrap_or(base.muted),
+            muted_foreground: color("muted-foreground").unwrap_or(base.muted_foreground),
+            accent: color("accent").unwrap_or(base.accent),
+            accent_foreground: color("accent-foreground").unwrap_or(base.accent_foreground),
+            destructive: color("destructive").unwrap_or(base.destructive),
+            border: color("border").unwrap_or(base.border),
+            input: color("input").unwrap_or(base.input),
+            ring: color("ring").unwrap_or(base.ring),
+            chart_1: color("chart-1").unwrap_or(base.chart_1),
+            chart_2: color("chart-2").unwrap_or(base.chart_2),
+            chart_3: color("chart-3").unwrap_or(base.chart_3),
+            chart_4: color("chart-4").unwrap_or(base.chart_4),
+            chart_5: color("chart-5").unwrap_or(base.chart_5),
+            sidebar: color("sidebar").unwrap_or(base.sidebar),
+            sidebar_foreground: color("sidebar-foreground").unwrap_or(base.sidebar_foreground),
+            sidebar_primary: color("sidebar-primary").unwrap_or(base.sidebar_primary),
+            sidebar_primary_foreground: color("sidebar-primary-foreground")
+                .unwrap_or(base.sidebar_primary_foreground),
+            sidebar_accent: color("sidebar-accent").unwrap_or(base.sidebar_accent),
+            sidebar_accent_foreground: color("sidebar-accent-foreground")
+                .unwrap_or(base.sidebar_accent_foreground),
+            sidebar_border: color("sidebar-border").unwrap_or(base.sidebar_border),
+            sidebar_ring: color("sidebar-ring").unwrap_or(base.sidebar_ring),
+            radius: number("radius").map(px).unwrap_or(base.radius),
+            font_sans: font("font-sans").map(SharedString::from),
+            font_mono: font("font-mono").map(SharedString::from),
+            selection: color("selection"),
+            success: color("success"),
+            warning: color("warning"),
+            info: color("info"),
+            highlight: color("highlight"),
+            diff_added: color("diff-added"),
+            diff_deleted: color("diff-deleted"),
+            syntax_comment: color("syntax-comment"),
+            syntax_keyword: color("syntax-keyword"),
+            syntax_string: color("syntax-string"),
+            syntax_number: color("syntax-number"),
+            syntax_function: color("syntax-function"),
+            syntax_property: color("syntax-property"),
+            syntax_type: color("syntax-type"),
+        }
+    }
+
+    /// The highlight of a selection: [`BaseLook::selection`] if set, else
+    /// `primary` at 22 %.
+    pub fn selection(&self) -> Hsla {
+        self.selection.unwrap_or_else(|| self.primary.opacity(0.22))
+    }
+}
+
+/// The active [`BaseLook`] for `nsh/base` components.
+///
+/// Reads [`use_look_provider::<dyn BaseLookProvider>()`] first. When no
+/// provider is installed, falls back to matching token names in the active
+/// [`Tokens`] store (scoped under [`nsh_core::element::ThemeScope`] when
+/// present), else [`BaseLook::default()`].
+pub fn theme() -> Arc<BaseLook> {
+    if let Some(provider) = use_look_provider::<dyn BaseLookProvider>() {
+        return provider.base();
+    }
     let Some(surface) = surface_theme() else {
-        return Arc::new(Theme::default());
+        return DEFAULT.clone();
     };
     match scope_tokens() {
         Some(tokens) => scoped(tokens),
@@ -87,470 +394,125 @@ pub fn theme() -> Arc<Theme> {
     }
 }
 
-/// The surface's theme memo, made on its first read (`None` outside an
+/// The surface's fallback look memo, made on its first read (`None` outside an
 /// engine).
 #[derive(Default)]
-struct SurfaceTheme(Rc<OnceCell<Memo<Arc<Theme>>>>);
+struct SurfaceTheme(Rc<OnceCell<Memo<Arc<BaseLook>>>>);
 
-/// The memo of the surface's theme: its fields read through their roles
-/// ([`nsh_core::element::role()`]), each read subscribing to its token and
-/// the role mappings alone. Made once per surface, under no owner, so no
-/// scope is around its reads.
-fn surface_theme() -> Option<Memo<Arc<Theme>>> {
+fn surface_theme() -> Option<Memo<Arc<BaseLook>>> {
     let cell = try_global::<SurfaceTheme>()?.with_untracked(|g| g.0.clone());
     Some(*cell.get_or_init(|| {
-        Owner::detached().run(|| {
-            computed(|| {
-                let tokens = untracked(nsh_core::element::tokens);
-                Arc::new(Theme::read(&Ambient, tokens))
-            })
-        })
+        Owner::detached().run(|| computed(|| Arc::new(BaseLook::from_ambient_tokens())))
     }))
 }
 
 thread_local! {
-    /// The theme of the scope tokens last read: [`theme()`] makes one only
-    /// when they change.
-    static SCOPED: RefCell<Option<Arc<Theme>>> = const { RefCell::new(None) };
+    /// Cached `(tokens, look)` for the most recent `ThemeScope` fallback read.
+    static SCOPED: RefCell<Option<(Arc<Tokens>, Arc<BaseLook>)>> = const { RefCell::new(None) };
 }
 
-/// The theme of a scope's `tokens`.
-fn scoped(tokens: Arc<Tokens>) -> Arc<Theme> {
+fn scoped(tokens: Arc<Tokens>) -> Arc<BaseLook> {
     SCOPED.with_borrow_mut(|current| match current {
-        Some(theme) if Arc::ptr_eq(&theme.tokens, &tokens) => theme.clone(),
+        Some((prev, look)) if Arc::ptr_eq(prev, &tokens) => look.clone(),
         _ => {
-            let theme = Arc::new(Theme::read(&*tokens, tokens.clone()));
-            *current = Some(theme.clone());
-            theme
+            let look = Arc::new(BaseLook::from_tokens(&tokens));
+            *current = Some((tokens, look.clone()));
+            look
         }
     })
 }
 
-/// What a theme's fields are read from: tokens, or the surface's ambient
-/// role reads.
-trait ReadRole {
-    /// What `role` reads, `None` when it resolves to nothing.
-    fn read<V: RoleValue>(&self, role: Role<V>) -> Option<V>;
-}
-
-impl ReadRole for Tokens {
-    fn read<V: RoleValue>(&self, role: Role<V>) -> Option<V> {
-        self.role(role)
-    }
-}
-
-/// The surface's roles, each read subscribing to its token alone.
-struct Ambient;
-
-impl ReadRole for Ambient {
-    fn read<V: RoleValue>(&self, role: Role<V>) -> Option<V> {
-        nsh_core::element::role(role)
-    }
-}
-
-/// What a color role that resolves to nothing reads.
-const TRANSPARENT: Hsla = transparent_black();
-
-macro_rules! theme {
-    ($( $(#[doc = $doc:literal])* $name:ident = $key:literal => $role:ident ),* $(,)?) => {
-        /// The roles `nsh-base`'s theme and components draw with: shadcn/ui's
-        /// tokens and the components' own colors, each declared with its
-        /// value type, none required. An app's theme document maps them
-        /// onto its tokens (its `roles`); without a mapping each reads the
-        /// token of its name in the active document. The ones the core and
-        /// the platforms' own controls draw with too
-        /// ([`nsh_core::element::role`]: `POPOVER`, `PRIMARY`, …) are the
-        /// same roles, as a role is its name.
-        pub mod role {
-            use nsh_core::element::FontRole;
-
-            /// The roles of the theme's colors.
-            mod colors {
-                use nsh_core::element::Role;
-
-                #[allow(unused_imports)]
-                use super::super::Theme;
-
-                nsh_core::roles! {
-                    $( $(#[doc = $doc])* pub $role: Role = $key, )*
-                }
-            }
-            pub use colors::{ $( $role ),* };
-
-            /// The app's default font family.
-            ///
-            /// Name `font-sans`.
-            pub const FONT_SANS: FontRole = nsh_core::element::role::FONT_SANS;
-
-            /// The roles beside the theme's fields.
-            mod more {
-                use nsh_core::element::{FontRole, NumberRole, Role};
-
-                #[allow(unused_imports)]
-                use super::super::Theme;
-
-                nsh_core::roles! {
-                    /// The corner radius.
-                    ///
-                    /// Name `radius`.
-                    pub RADIUS: NumberRole = "radius",
-                    /// The monospaced font family.
-                    ///
-                    /// Name `font-mono`.
-                    pub FONT_MONO: FontRole = "font-mono",
-                    /// The highlight of a selection ([`Theme::selection`] draws
-                    /// `primary` at 22 % when the theme has none).
-                    ///
-                    /// Name `selection`.
-                    pub SELECTION: Role = "selection",
-                    /// What succeeded: a `[!TIP]` alert in a `TextView`. No token
-                    /// of the default theme: the component draws its own green
-                    /// when the theme has none.
-                    ///
-                    /// Name `success`.
-                    pub SUCCESS: Role = "success",
-                    /// What to watch out for: an `Editor`'s warning diagnostics, a
-                    /// `[!WARNING]` alert in a `TextView`. No token of the default
-                    /// theme: each draws its own amber when the theme has none.
-                    ///
-                    /// Name `warning`.
-                    pub WARNING: Role = "warning",
-                    /// What is worth knowing: an `Editor`'s info diagnostics, a
-                    /// `[!NOTE]` alert in a `TextView`. No token of the default
-                    /// theme: each draws its own blue when the theme has none.
-                    ///
-                    /// Name `info`.
-                    pub INFO: Role = "info",
-                    /// What is marked: an `Editor`'s search matches, marked text
-                    /// (`<mark>`) in a `TextView`. No token of the
-                    /// default theme: each draws its own yellow when the theme has
-                    /// none. The components draw it translucent; the token is the
-                    /// solid color.
-                    ///
-                    /// Name `highlight`.
-                    pub HIGHLIGHT: Role = "highlight",
-                    /// A diff's added lines: a `DiffView`'s row tint, indicators,
-                    /// changed words and file counts. No token of the default
-                    /// theme: the view draws its own green when the theme has
-                    /// none. The view draws the tints translucent; the token is
-                    /// the solid color.
-                    ///
-                    /// Name `diff-added`.
-                    pub DIFF_ADDED: Role = "diff-added",
-                    /// A diff's deleted lines, as [`DIFF_ADDED`] its added ones:
-                    /// the view draws its own red when the theme has none.
-                    ///
-                    /// Name `diff-deleted`.
-                    pub DIFF_DELETED: Role = "diff-deleted",
-                    /// Comments in highlighted code: an `Editor`'s, a `DiffView`'s
-                    /// and a `TextView`'s code blocks'. No token of the default
-                    /// theme, as none of the `SYNTAX_*` roles has: the highlighter
-                    /// draws its own palette where the theme has none.
-                    ///
-                    /// Name `syntax-comment`.
-                    pub SYNTAX_COMMENT: Role = "syntax-comment",
-                    /// Keywords, the words of operators, headings.
-                    ///
-                    /// Name `syntax-keyword`.
-                    pub SYNTAX_KEYWORD: Role = "syntax-keyword",
-                    /// Strings, regular expressions, escapes.
-                    ///
-                    /// Name `syntax-string`.
-                    pub SYNTAX_STRING: Role = "syntax-string",
-                    /// Numbers, constants and literals.
-                    ///
-                    /// Name `syntax-number`.
-                    pub SYNTAX_NUMBER: Role = "syntax-number",
-                    /// Names of functions and classes.
-                    ///
-                    /// Name `syntax-function`.
-                    pub SYNTAX_FUNCTION: Role = "syntax-function",
-                    /// Attributes, parameters, properties and keys.
-                    ///
-                    /// Name `syntax-property`.
-                    pub SYNTAX_PROPERTY: Role = "syntax-property",
-                    /// Types, built-ins and tags.
-                    ///
-                    /// Name `syntax-type`.
-                    pub SYNTAX_TYPE: Role = "syntax-type",
-                }
-            }
-            pub use more::{
-                RADIUS, FONT_MONO, SELECTION, SUCCESS, WARNING, INFO, HIGHLIGHT, DIFF_ADDED, DIFF_DELETED, SYNTAX_COMMENT, SYNTAX_KEYWORD, SYNTAX_STRING, SYNTAX_NUMBER, SYNTAX_FUNCTION, SYNTAX_PROPERTY, SYNTAX_TYPE,
-            };
-
-            /// Every role `nsh-base`'s theme and components draw with, with
-            /// its value type and doc: what its registry lists for the
-            /// toolchain and the core's checks (`Registry::roles`), which
-            /// types TS's `role()` from them.
-            pub fn all() -> Vec<nsh_core::element::RoleSpec> {
-                let mut all = colors::all();
-                all.push(FONT_SANS.declaration(" The app's default font family.\n", false));
-                all.extend(more::all());
-                all
-            }
-        }
-
-        /// A theme: shadcn/ui's colors, its radius and fonts, each a single
-        /// value read through its role ([`role`]), and the tokens it was
-        /// made of, which [`Theme::color`], [`Theme::number`] and
-        /// [`Theme::font`] read by name. Two themes are equal when their
-        /// fields are.
-        #[derive(Debug, Clone)]
-        #[non_exhaustive]
-        pub struct Theme {
-            $(
-                $(#[doc = $doc])*
-                #[doc = concat!("\n\nRole `", $key, "`.")]
-                pub $name: Hsla,
-            )*
-            /// The corner radius (0 when its role resolves to nothing).
-            ///
-            /// Role `radius`.
-            pub radius: Points,
-            /// The app's font family, which text is drawn with unless it
-            /// sets its own (`None`: the system's): Tailwind's `--font-sans`,
-            /// which a theme may set.
-            ///
-            /// Role `font-sans`.
-            pub font_sans: Option<SharedString>,
-            /// The monospaced font family (`None`: the system's): Tailwind's
-            /// `--font-mono`.
-            ///
-            /// Role `font-mono`.
-            pub font_mono: Option<SharedString>,
-            /// The `selection` role's color, if it resolves to one.
-            selection: Option<Hsla>,
-            tokens: Arc<Tokens>,
-        }
-
-        impl Theme {
-            /// The theme whose fields `roles` reads, made of `tokens`.
-            fn read(roles: &impl ReadRole, tokens: Arc<Tokens>) -> Self {
-                let color = |role: Role| roles.read(role).unwrap_or(TRANSPARENT);
-                Theme {
-                    $( $name: color(role::$role), )*
-                    radius: px(roles.read(role::RADIUS).unwrap_or(0.0)),
-                    font_sans: roles.read(role::FONT_SANS).map(SharedString::from),
-                    font_mono: roles.read(role::FONT_MONO).map(SharedString::from),
-                    selection: roles.read(role::SELECTION),
-                    tokens,
-                }
-            }
-        }
-
-        impl PartialEq for Theme {
-            fn eq(&self, other: &Self) -> bool {
-                $( self.$name == other.$name && )*
-                    self.radius == other.radius
-                    && self.font_sans == other.font_sans
-                    && self.font_mono == other.font_mono
-                    && self.selection == other.selection
-            }
-        }
+/// The component look schema exported by `nsh/base` (`"nsh/base"`, `"Base"`).
+pub fn look_schemas() -> Vec<ComponentLookSchema> {
+    let field = |name: &str, field_type: LookFieldType, doc: &str| LookFieldSchema {
+        name: name.into(),
+        field_type,
+        doc: Some(doc.into()),
     };
+    vec![ComponentLookSchema {
+        library: crate::SPECIFIER.into(),
+        component: "Base".into(),
+        axes: Vec::new(),
+        fields: vec![
+            field("background", LookFieldType::Color, "The app's background."),
+            field("foreground", LookFieldType::Color, "Text and icons on background."),
+            field("card", LookFieldType::Color, "Card surfaces."),
+            field("cardForeground", LookFieldType::Color, "Text on card surfaces."),
+            field("popover", LookFieldType::Color, "Popovers, menus, and tooltips."),
+            field("popoverForeground", LookFieldType::Color, "Text on popover surfaces."),
+            field("primary", LookFieldType::Color, "Primary action surface."),
+            field("primaryForeground", LookFieldType::Color, "Text on primary surfaces."),
+            field("secondary", LookFieldType::Color, "Secondary action surface."),
+            field("secondaryForeground", LookFieldType::Color, "Text on secondary surfaces."),
+            field("muted", LookFieldType::Color, "Muted surfaces."),
+            field("mutedForeground", LookFieldType::Color, "Secondary text, hints, and captions."),
+            field("accent", LookFieldType::Color, "Hovered or focused surfaces."),
+            field("accentForeground", LookFieldType::Color, "Text on accented surfaces."),
+            field("destructive", LookFieldType::Color, "Destructive actions and errors."),
+            field("border", LookFieldType::Color, "Borders and dividers."),
+            field("input", LookFieldType::Color, "Input borders."),
+            field("ring", LookFieldType::Color, "Focus rings."),
+            field("chart1", LookFieldType::Color, "Chart first series."),
+            field("chart2", LookFieldType::Color, "Chart second series."),
+            field("chart3", LookFieldType::Color, "Chart third series."),
+            field("chart4", LookFieldType::Color, "Chart fourth series."),
+            field("chart5", LookFieldType::Color, "Chart fifth series."),
+            field("sidebar", LookFieldType::Color, "Sidebar background."),
+            field("sidebarForeground", LookFieldType::Color, "Text on sidebar surfaces."),
+            field("sidebarPrimary", LookFieldType::Color, "Sidebar primary action."),
+            field("sidebarPrimaryForeground", LookFieldType::Color, "Text on sidebar primary."),
+            field("sidebarAccent", LookFieldType::Color, "Sidebar hovered or focused surface."),
+            field("sidebarAccentForeground", LookFieldType::Color, "Text on sidebar accent."),
+            field("sidebarBorder", LookFieldType::Color, "Sidebar borders."),
+            field("sidebarRing", LookFieldType::Color, "Sidebar focus rings."),
+            field("radius", LookFieldType::Number, "Base corner radius."),
+            field("fontSans", LookFieldType::Font, "Default sans font family."),
+            field("fontMono", LookFieldType::Font, "Monospaced font family."),
+            field("selection", LookFieldType::Color, "Text selection highlight."),
+            field("success", LookFieldType::Color, "Success status color."),
+            field("warning", LookFieldType::Color, "Warning status color."),
+            field("info", LookFieldType::Color, "Informational status color."),
+            field("highlight", LookFieldType::Color, "Search match and mark highlight."),
+            field("diffAdded", LookFieldType::Color, "Diff added lines color."),
+            field("diffDeleted", LookFieldType::Color, "Diff deleted lines color."),
+            field("syntaxComment", LookFieldType::Color, "Syntax comment color."),
+            field("syntaxKeyword", LookFieldType::Color, "Syntax keyword color."),
+            field("syntaxString", LookFieldType::Color, "Syntax string color."),
+            field("syntaxNumber", LookFieldType::Color, "Syntax number color."),
+            field("syntaxFunction", LookFieldType::Color, "Syntax function color."),
+            field("syntaxProperty", LookFieldType::Color, "Syntax property color."),
+            field("syntaxType", LookFieldType::Color, "Syntax type color."),
+        ],
+    }]
 }
 
-theme! {
-    /// The app's background.
-    background = "background" => BACKGROUND,
-    /// Text and icons on [`Theme::background`].
-    foreground = "foreground" => FOREGROUND,
-    /// Cards.
-    card = "card" => CARD,
-    /// Text on [`Theme::card`].
-    card_foreground = "card-foreground" => CARD_FOREGROUND,
-    /// Popovers, menus, tooltips.
-    popover = "popover" => POPOVER,
-    /// Text on [`Theme::popover`].
-    popover_foreground = "popover-foreground" => POPOVER_FOREGROUND,
-    /// The main action.
-    primary = "primary" => PRIMARY,
-    /// Text on [`Theme::primary`].
-    primary_foreground = "primary-foreground" => PRIMARY_FOREGROUND,
-    /// Secondary actions.
-    secondary = "secondary" => SECONDARY,
-    /// Text on [`Theme::secondary`].
-    secondary_foreground = "secondary-foreground" => SECONDARY_FOREGROUND,
-    /// Muted surfaces.
-    muted = "muted" => MUTED,
-    /// Secondary text: hints, captions, placeholders.
-    muted_foreground = "muted-foreground" => MUTED_FOREGROUND,
-    /// What is hovered or focused: menu items, list rows.
-    accent = "accent" => ACCENT,
-    /// Text on [`Theme::accent`].
-    accent_foreground = "accent-foreground" => ACCENT_FOREGROUND,
-    /// Destructive actions and errors.
-    destructive = "destructive" => DESTRUCTIVE,
-    /// Borders and dividers.
-    border = "border" => BORDER,
-    /// The borders of inputs.
-    input = "input" => INPUT,
-    /// Focus rings.
-    ring = "ring" => RING,
-    /// A chart's first series.
-    chart_1 = "chart-1" => CHART_1,
-    /// A chart's second series.
-    chart_2 = "chart-2" => CHART_2,
-    /// A chart's third series.
-    chart_3 = "chart-3" => CHART_3,
-    /// A chart's fourth series.
-    chart_4 = "chart-4" => CHART_4,
-    /// A chart's fifth series.
-    chart_5 = "chart-5" => CHART_5,
-    /// The sidebar.
-    sidebar = "sidebar" => SIDEBAR,
-    /// Text on [`Theme::sidebar`].
-    sidebar_foreground = "sidebar-foreground" => SIDEBAR_FOREGROUND,
-    /// The sidebar's main action.
-    sidebar_primary = "sidebar-primary" => SIDEBAR_PRIMARY,
-    /// Text on [`Theme::sidebar_primary`].
-    sidebar_primary_foreground = "sidebar-primary-foreground" => SIDEBAR_PRIMARY_FOREGROUND,
-    /// What is hovered or focused in the sidebar.
-    sidebar_accent = "sidebar-accent" => SIDEBAR_ACCENT,
-    /// Text on [`Theme::sidebar_accent`].
-    sidebar_accent_foreground = "sidebar-accent-foreground" => SIDEBAR_ACCENT_FOREGROUND,
-    /// The sidebar's borders.
-    sidebar_border = "sidebar-border" => SIDEBAR_BORDER,
-    /// Focus rings in the sidebar.
-    sidebar_ring = "sidebar-ring" => SIDEBAR_RING,
-}
-
-impl Default for Theme {
-    /// The default theme ([`DEFAULT_THEME`]) in its default contexts
-    /// (light).
-    fn default() -> Self {
-        DEFAULT.clone()
-    }
-}
-
-impl Theme {
-    /// The color named `name` in the tokens the theme was made of (any the
-    /// document declares). [`theme()`]'s follows its roles alone: read a
-    /// token no role reads where it is used, with
-    /// [`nsh_core::element::token`].
-    pub fn color(&self, name: &str) -> Option<Hsla> {
-        self.tokens.color(name)
-    }
-
-    /// The highlight of a selection, the one every component draws: the
-    /// color the `selection` role reads if it resolves to one, else
-    /// `primary` at 22 %.
-    pub fn selection(&self) -> Hsla {
-        self.selection.unwrap_or_else(|| self.primary.opacity(0.22))
-    }
-
-    /// The number named `name` in the tokens the theme was made of.
-    pub fn number(&self, name: &str) -> Option<f32> {
-        self.tokens.number(name)
-    }
-
-    /// The font family named `name` in the tokens the theme was made of
-    /// (its sans and mono ones are [`Theme::font_sans`] and
-    /// [`Theme::font_mono`]).
-    pub fn font(&self, name: &str) -> Option<Arc<str>> {
-        self.tokens.font(name).cloned()
-    }
-
-    /// Sets the color token `name` (a field when a role reads it).
-    pub fn set_color(&mut self, name: &str, color: Hsla) {
-        self.edit(Patch::new().value(name, color));
-    }
-
-    /// Sets the number token `name` (`radius` sets its field).
-    pub fn set_number(&mut self, name: &str, value: f32) {
-        self.edit(Patch::new().value(name, value));
-    }
-
-    /// Sets the font family token `name`.
-    pub fn set_font(&mut self, name: &str, family: impl Into<Arc<str>>) {
-        self.edit(Patch::new().value(name, family.into()));
-    }
-
-    /// The design tokens it was made of.
-    pub fn tokens(&self) -> &Tokens {
-        &self.tokens
-    }
-
-    /// The design tokens it was made of.
-    pub fn into_tokens(self) -> Tokens {
-        Arc::unwrap_or_clone(self.tokens)
-    }
-
-    /// Changes the tokens with `patch`, and the fields with them: its
-    /// tokens resolved again with `patch` after every patch they were
-    /// resolved with, so earlier edits hold. A patch never adds a token the
-    /// document doesn't declare.
-    fn edit(&mut self, patch: Patch) {
-        let (tokens, _) = self.tokens.scoped(None, Some(patch));
-        *self = Self::read(&*tokens, tokens.clone());
-    }
-}
-
-impl From<Theme> for Tokens {
-    fn from(theme: Theme) -> Self {
-        theme.into_tokens()
-    }
-}
-
-/// The tokens of theme document `text`, its default contexts picked.
-fn resolve(text: &str) -> Tokens {
-    let read = nsh_theme::read(text);
-    Tokens::resolve(Arc::new(read.document), Default::default(), Vec::new()).0
-}
-
-/// The roles `nsh-base` lists for the toolchain ([`role::all`]): every
-/// constant of [`role`], once, with what it reads and its doc.
 #[cfg(test)]
-mod listed_roles {
-    use nsh_core::element::{ValueType, description::SetDescription};
+mod tests {
+    use nsh_core::element::description::SetDescription;
 
-    use super::role;
+    use super::*;
 
     #[test]
-    fn every_role_is_listed_once_with_its_kind() {
-        let all = role::all();
-        let mut names: Vec<&str> = all.iter().map(|spec| spec.name.as_str()).collect();
-        // The theme's 31 colors, its radius and two fonts, the selection,
-        // and the 13 roles of its components' own colors.
-        assert_eq!(names.len(), 31 + 3 + 1 + 13);
-        names.sort_unstable();
-        let listed = names.len();
-        names.dedup();
-        assert_eq!(names.len(), listed, "a role is listed twice");
-        let kind = |name: &str| {
-            all.iter()
-                .find(|spec| spec.name == name)
-                .map(|spec| spec.value_type)
-        };
-        assert_eq!(kind(role::POPOVER.name()), Some(ValueType::Color));
-        assert_eq!(kind(role::WARNING.name()), Some(ValueType::Color));
-        assert_eq!(kind(role::SYNTAX_KEYWORD.name()), Some(ValueType::Color));
-        assert_eq!(kind(role::RADIUS.name()), Some(ValueType::Number));
-        assert_eq!(kind(role::FONT_SANS.name()), Some(ValueType::Font));
-        assert_eq!(kind(role::FONT_MONO.name()), Some(ValueType::Font));
-        // Each says what it is for.
-        assert!(all.iter().all(|spec| spec.doc.is_some()));
+    fn base_look_schema_is_registered_on_registry() {
+        let described = SetDescription::of(&crate::registry()).unwrap();
+        assert_eq!(described.look_schemas.len(), 1);
+        let schema = &described.look_schemas[0];
+        assert_eq!(schema.library, "nsh/base");
+        assert_eq!(schema.component, "Base");
+        assert!(schema.axes.is_empty());
+        assert_eq!(schema.fields.len(), 31 + 3 + 1 + 13);
+        assert!(schema.fields.iter().any(|f| f.name == "background" && f.field_type == LookFieldType::Color));
+        assert!(schema.fields.iter().any(|f| f.name == "radius" && f.field_type == LookFieldType::Number));
+        assert!(schema.fields.iter().any(|f| f.name == "fontSans" && f.field_type == LookFieldType::Font));
+        assert!(schema.fields.iter().any(|f| f.name == "fontMono" && f.field_type == LookFieldType::Font));
     }
 
     #[test]
-    fn the_registry_describes_them() {
-        let described = SetDescription::of(&crate::registry()).unwrap();
-        assert_eq!(described.roles.len(), role::all().len());
-        let popover = described
-            .roles
-            .iter()
-            .find(|r| r.name == "popover")
-            .unwrap();
-        assert_eq!(popover.value_type, ValueType::Color);
-        let doc = popover.doc.as_deref().unwrap_or_default();
-        assert!(!doc.contains("Name `"), "{doc}");
-        let warning = described
-            .roles
-            .iter()
-            .find(|r| r.name == "warning")
-            .unwrap();
-        let doc = warning.doc.as_deref().unwrap_or_default();
-        assert!(doc.starts_with("What to watch out for"), "{doc}");
+    fn default_base_look_has_neutral_shadcn_light_values() {
+        let look = BaseLook::default();
+        assert_eq!(look.background, rgb(0xffffff).into());
+        assert_eq!(look.primary, rgb(0x171717).into());
+        assert_eq!(look.radius, px(10.0));
+        assert_eq!(look.selection(), look.primary.opacity(0.22));
     }
 }

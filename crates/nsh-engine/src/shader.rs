@@ -1370,7 +1370,7 @@ mod tests {
                return vec4f(0.0, 0.0, 1.0, 0.5);\n\
              }",
             &[
-                ("color", UniformValue::Color(Color(0xff0000ff))),
+                ("color", UniformValue::Color(Color::from_srgb_u32(0xff0000ff))),
                 ("split", UniformValue::Number(0.5)),
             ],
         )));
@@ -1474,7 +1474,7 @@ mod tests {
                 view.set_layer(Some(layer(
                     "struct Uniforms { color: vec4f }\n\
                      fn shade(uv: vec2f) -> vec4f { return uniforms.color * fract(nsh.time + uv.x); }",
-                    &[("color", UniformValue::Color(Color(0xff0000ff)))],
+                    &[("color", UniformValue::Color(Color::from_srgb_u32(0xff0000ff)))],
                 )));
                 prepare(&mut view, &renderer);
                 view
@@ -1521,7 +1521,7 @@ mod tests {
                    if (uv.x < 0.5) { return uniforms.color; }\n\
                    return vec4f(0.0, 0.0, 1.0, 0.5);\n\
                  }",
-                &[("color", UniformValue::Color(Color(color)))],
+                &[("color", UniformValue::Color(Color::from_srgb_u32(color)))],
             )
         };
         view.set_layer(Some(split(0xff0000ff)));
@@ -1950,7 +1950,7 @@ mod tests {
                    if (uv.x < 0.5) { return uniforms.color; }\n\
                    return vec4f(0.0, 0.0, 1.0, 0.5);\n\
                  }",
-                &[("color", UniformValue::Color(Color(color)))],
+                &[("color", UniformValue::Color(Color::from_srgb_u32(color)))],
             )
         };
         view.set_layer(Some(split(0xff0000ff)));

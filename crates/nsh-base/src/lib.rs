@@ -96,7 +96,7 @@ pub use crate::emoji_picker::EMOJI_DATA;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub const MATH_FONTS: &[u8] = include_bytes!("../fonts/katex.pack.zst");
-mod theme;
+pub mod theme;
 mod time_field;
 mod title_bar;
 mod toast;
@@ -259,7 +259,7 @@ pub use crate::{
         TextViewMath, TextViewPart, TextViewParts, TextViewProps, TextViewSelectionEvent,
         TextViewStyles, TextViewTaskPressEvent, text_view,
     },
-    theme::{DEFAULT_THEME, Theme, ThemeError, role, theme},
+    theme::{BaseLook, BaseLookProvider, DEFAULT_THEME, Theme, ThemeError, look_schemas, theme},
     time_field::{
         HourCycle, TimeField, TimeFieldElement, TimeFieldEvent, TimeFieldProps,
         TimeFieldSegmentEntry, TimeOfDay, TimePrecision, TimeSegment, time_field,
@@ -325,9 +325,8 @@ pub fn registry_of(parts: impl IntoIterator<Item = parts::Part>) -> Registry {
         // The default theme, the document drawn with when neither the app
         // nor another set has one.
         .fallback_theme_document(theme::DEFAULT_THEME)
-        // The roles the theme and the components draw with, for TS's
-        // `role()`.
-        .roles(theme::role::all());
+        // The component look schema for `nsh/base::Base`.
+        .look_schemas(theme::look_schemas());
     registry
 }
 

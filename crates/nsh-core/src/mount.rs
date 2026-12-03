@@ -1222,6 +1222,60 @@ pub struct MountBatch {
     pub items: Vec<MountItem>,
 }
 
+impl MountBatch {
+    /// Drops superseded `WindowRequest::SetContentSize` axes across multiple drained
+    /// [`MountBatch`]es so rapid `sizeToContent` updates (such as live drag-resize) apply only
+    /// the latest size per window instead of replaying every intermediate window resize
+    /// synchronously.
+    ///
+    /// Single-batch drains are left untouched so intra-batch command ordering is preserved.
+    pub fn coalesce_content_size_requests<'a>(
+        batches: impl DoubleEndedIterator<Item = &'a mut MountBatch>,
+    ) {
+        let mut batches: Vec<&mut MountBatch> = batches.collect();
+        if batches.len() <= 1 {
+            return;
+        }
+        let mut seen: std::collections::HashMap<NodeId, (bool, bool)> =
+            std::collections::HashMap::new();
+        for batch in batches.iter_mut().rev() {
+            let mut batch_seen: std::collections::HashMap<NodeId, (bool, bool)> =
+                std::collections::HashMap::new();
+            batch.items.retain_mut(|item| {
+                let MountItem::Command {
+                    id,
+                    command: Command::Desktop(desktop),
+                } = item
+                else {
+                    return true;
+                };
+                let crate::desktop::DesktopCommand::Request(
+                    crate::desktop::WindowRequest::SetContentSize { width, height },
+                ) = desktop.as_mut()
+                else {
+                    return true;
+                };
+                let (later_w, later_h) = seen.get(id).copied().unwrap_or((false, false));
+                if later_w {
+                    *width = None;
+                }
+                if later_h {
+                    *height = None;
+                }
+                let entry = batch_seen.entry(*id).or_insert((false, false));
+                entry.0 |= width.is_some();
+                entry.1 |= height.is_some();
+                width.is_some() || height.is_some()
+            });
+            for (id, (w, h)) in batch_seen {
+                let entry = seen.entry(id).or_insert((false, false));
+                entry.0 |= w;
+                entry.1 |= h;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1289,6 +1343,59 @@ mod tests {
         assert_eq!(
             ScrollBehavior::default().snap_target(px(10.0), px(10.0), 1.0, px(300.0), px(2000.0)),
             None
+        );
+    }
+
+    #[test]
+    fn coalesce_content_size_requests_keeps_only_latest_per_window_across_batches() {
+        use crate::ROOT_ID;
+        use crate::desktop::{DesktopCommand, WindowRequest};
+        use crate::geometry::Points;
+
+        let make_batch = |id: NodeId, w: Option<f32>, h: Option<f32>| MountBatch {
+            items: vec![MountItem::Command {
+                id,
+                command: Command::Desktop(Box::new(DesktopCommand::Request(
+                    WindowRequest::SetContentSize {
+                        width: w.map(Points),
+                        height: h.map(Points),
+                    },
+                ))),
+            }],
+        };
+
+        let mut batches = [
+            make_batch(ROOT_ID, Some(700.0), Some(500.0)),
+            make_batch(ROOT_ID, Some(720.0), Some(510.0)),
+            make_batch(9, Some(300.0), None),
+            make_batch(ROOT_ID, Some(900.0), None),
+        ];
+        MountBatch::coalesce_content_size_requests(batches.iter_mut());
+
+        let sizes: Vec<(NodeId, Option<f32>, Option<f32>)> = batches
+            .iter()
+            .flat_map(|b| b.items.iter())
+            .filter_map(|item| match item {
+                MountItem::Command {
+                    id,
+                    command: Command::Desktop(d),
+                } => match d.as_ref() {
+                    DesktopCommand::Request(WindowRequest::SetContentSize { width, height }) => {
+                        Some((*id, width.map(|p| p.0), height.map(|p| p.0)))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            sizes,
+            vec![
+                (ROOT_ID, None, Some(510.0)),
+                (9, Some(300.0), None),
+                (ROOT_ID, Some(900.0), None),
+            ]
         );
     }
 }

@@ -1106,18 +1106,18 @@ fn refusal(diagnostics: &[nsh_core::element::Diagnostic]) -> nsh_base::ThemeErro
 
 /// The light `background` of `nsh-base`'s default theme: what a role that
 /// resolves to nothing draws.
-const BACKGROUND_LIGHT: nsh_core::Color = nsh_core::Color(0xffff_ffff);
+const BACKGROUND_LIGHT: nsh_core::Color = nsh_core::Color::from_srgb_u32(0xffff_ffff);
 
 /// The window background `tokens` give: for an app with a theme of its own
-/// (`Tokens::is_themed`), the current value of its `background` role, in
-/// whatever context the app picked (`colorMode`'s `light` or `dark`), or
-/// the default theme's light one when the role resolves to nothing;
-/// `None` (the system's) otherwise.
+/// (`Tokens::is_themed`), `BaseLookProvider::base().background` if installed,
+/// else the `background` token, else the default light background; `None`
+/// (the system's) otherwise.
 pub(crate) fn theme_background(tokens: &nsh_core::element::Tokens) -> Option<nsh_core::Color> {
     tokens.is_themed().then(|| {
-        tokens
-            .role(nsh_base::role::BACKGROUND)
-            .map_or(BACKGROUND_LIGHT, nsh_core::Color::from)
+        nsh_core::element::use_look_provider::<dyn nsh_base::BaseLookProvider>()
+            .map(|p| nsh_core::Color::from(p.base().background))
+            .or_else(|| tokens.color("background").map(nsh_core::Color::from))
+            .unwrap_or(BACKGROUND_LIGHT)
     })
 }
 

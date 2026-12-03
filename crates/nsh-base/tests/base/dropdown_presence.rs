@@ -31,7 +31,7 @@ use nsh_testing::Headless;
 
 /// The popup's own background (`bg-black`), which tells it from the views
 /// inside it.
-const POPUP: Color = Color(0x0000_00ff);
+const POPUP: Color = Color::from_srgb_u32(0x0000_00ff);
 
 /// What the platform was sent: the opacities of each view's styles in
 /// order, whether it takes presses, and which view is the popup.

@@ -720,7 +720,9 @@ impl Parts {
                 if offset > 0.0 {
                     list.push(BoxShadow {
                         spread: px(offset),
-                        color: self.ring_offset_color.unwrap_or(Color(0xffff_ffff)),
+                        color: self
+                            .ring_offset_color
+                            .unwrap_or(Color::from_srgb_u32(0xffff_ffff)),
                         inset: self.ring_inset,
                         ..BoxShadow::default()
                     });
@@ -1037,7 +1039,7 @@ fn color_value(theme: &Theme, v: &str) -> Option<(Color, bool)> {
         let a = arbitrary(base)?;
         let a = arbitrary_hinted(&a, "color").unwrap_or(&a).to_string();
         let c = css::color(&a)?;
-        (c, (c.0 & 0xff) != 0xff)
+        (c, c.alpha() < 1.0)
     } else {
         (theme.color(base)?, false)
     };
@@ -1070,7 +1072,7 @@ fn mixed(c: Color, alpha: f32) -> Color {
 
 /// `c` with alpha `alpha` (CSS's `oklab(from c l a b / alpha)`).
 fn alpha_of(c: Color, alpha: f32) -> Color {
-    Color(c.0 & 0xffff_ff00 | (alpha.clamp(0.0, 1.0) * 255.0).round() as u32)
+    c.with_alpha_value(alpha)
 }
 
 /// An alpha modifier (`/50`, `/2.5`, `/[0.3]`, `/[30%]`).
@@ -1328,6 +1330,7 @@ fn valid(decls: Vec<Decl>) -> Option<Vec<Decl>> {
             p.is_some_and(|p| p.0 < 0.0) || em.is_some_and(|e| e.0 < 0.0)
         }
         PropertyValue::Dimension(d) => d.into_raw().value() < 0.0,
+        PropertyValue::Rem(r) => r.0 < 0.0,
         PropertyValue::Lpa(d) => d.into_raw().value() < 0.0,
         PropertyValue::Lp(d) => d.into_raw().value() < 0.0,
         PropertyValue::OptLp(d) => d.is_some_and(|d| d.into_raw().value() < 0.0),
@@ -1496,9 +1499,31 @@ static NEGATIVE: &[&str] = &[
 
 use StyleKey as K;
 
-/// Utilities without a value.
-fn keyword(u: &str) -> Option<Vec<Decl>> {
-    let d = match u {
+/// Defines [`KEYWORDS`] and [`keyword`] from a single table so reflection
+/// cannot drift from the runtime parser.
+macro_rules! define_keywords {
+    (
+        $(
+            $($name:literal)|+ => $body:expr $(,)?
+        )*
+    ) => {
+        /// Every static keyword accepted by [`keyword`].
+        pub(crate) const KEYWORDS: &[&str] = &[
+            $( $($name,)+ )*
+        ];
+
+        /// Utilities without a value.
+        fn keyword(u: &str) -> Option<Vec<Decl>> {
+            let d = match u {
+                $( $($name)|+ => $body, )*
+                _ => return None,
+            };
+            Some(vec![d])
+        }
+    };
+}
+
+define_keywords! {
         // Display and position.
         // A CSS flex container is a row; views without the class keep
         // React Native's column.
@@ -1914,9 +1939,6 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
         "object-fill" => sets(K::ObjectFit, "fill"),
         "object-none" => sets(K::ObjectFit, "none"),
         "object-scale-down" => sets(K::ObjectFit, "scale-down"),
-        _ => return None,
-    };
-    Some(vec![d])
 }
 
 /// `outline-<style>`: the style, and a medium width unless a width
@@ -2002,7 +2024,7 @@ fn filter(backdrop: bool, slot: u8, f: Filter) -> Decl {
 }
 
 /// Prefixed utilities, longest prefixes first where they overlap.
-static PREFIXES: &[(&str, Handler)] = &[
+pub(crate) static PREFIXES: &[(&str, Handler)] = &[
     // Spacing.
     ("px", |t, v, n| {
         one(spacing(K::PaddingHorizontal, t, v, n, false)?)
@@ -2794,6 +2816,41 @@ static PREFIXES: &[(&str, Handler)] = &[
     }),
     ("tint", |t, v, _| one(setc(K::TintColor, color(t, v)?))),
     ("accent", |t, v, _| one(setc(K::AccentColor, color(t, v)?))),
+];
+
+/// Bare forms without a value accepted by [`bare`] with the default theme.
+pub(crate) const BARE_KEYWORDS: &[&str] = &[
+    "shadow",
+    "drop-shadow",
+    "ring",
+    "inset-ring",
+    "border",
+    "border-x",
+    "border-y",
+    "border-t",
+    "border-r",
+    "border-b",
+    "border-l",
+    "border-s",
+    "border-e",
+    "outline",
+    "rounded",
+    "rounded-t",
+    "rounded-r",
+    "rounded-b",
+    "rounded-l",
+    "rounded-tl",
+    "rounded-tr",
+    "rounded-br",
+    "rounded-bl",
+    "rounded-s",
+    "rounded-e",
+    "rounded-ss",
+    "rounded-se",
+    "rounded-ee",
+    "rounded-es",
+    "blur",
+    "backdrop-blur",
 ];
 
 /// Forms without a value: `shadow`, `ring`, `border`, `rounded`, ...

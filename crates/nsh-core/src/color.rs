@@ -123,7 +123,7 @@ impl Rgba {
     /// The packed form styles store (`From<Rgba> for Color`, usable in
     /// `const`s: the color of a `BoxShadow` constant).
     pub const fn to_packed(self) -> Color {
-        Color::rgba(byte(self.r), byte(self.g), byte(self.b), byte(self.a))
+        Color::rgba(byte(self.r), byte(self.g), byte(self.b), 255).with_alpha_value(self.a)
     }
 
     /// The color in HSLA (`From<Rgba> for Hsla`, usable in `const`s:
@@ -186,7 +186,7 @@ impl From<Hsla> for Rgba {
 /// `0xRRGGBBAA`, rounded (GPUI truncates).
 impl From<Rgba> for u32 {
     fn from(c: Rgba) -> Self {
-        Color::from(c).0
+        Color::from(c).to_srgb_u32()
     }
 }
 
@@ -198,7 +198,7 @@ impl From<Rgba> for Color {
 
 impl From<Color> for Rgba {
     fn from(c: Color) -> Self {
-        Rgba::from_packed(c.0)
+        Rgba::from_packed(c.to_srgb_u32())
     }
 }
 
@@ -210,7 +210,7 @@ impl From<Hsla> for Color {
 
 impl From<Color> for Hsla {
     fn from(c: Color) -> Self {
-        Rgba::from_packed(c.0).to_hsla()
+        Rgba::from_packed(c.to_srgb_u32()).to_hsla()
     }
 }
 
@@ -666,7 +666,7 @@ impl Hsla {
     /// `#RRGGBB`, or `#RRGGBBAA` when not opaque (gpui-kit's `to_hex`;
     /// rounded).
     pub fn to_hex(&self) -> String {
-        let Color(c) = Color::from(*self);
+        let c = Color::from(*self).to_srgb_u32();
         if c & 0xff == 0xff {
             format!("#{:06X}", c >> 8)
         } else {
@@ -710,12 +710,125 @@ impl TryFrom<&'_ str> for Hsla {
     }
 }
 
-/// sRGB's transfer function undone: an sRGB channel as linear light.
-pub(crate) fn srgb_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 {
+/// Exact linear-light sRGB lookup table for every 8-bit sRGB channel `0..=255`,
+/// enabling `const fn Color::rgba` and `const fn Color::from_srgb_u32`.
+#[allow(clippy::excessive_precision)]
+pub(crate) const SRGB_U8_TO_LINEAR: [f32; 256] = [
+    0.0_f32, 0.0003035269910469651_f32, 0.0006070539820939302_f32, 0.0009105809731408954_f32, 0.0012141079641878605_f32, 0.0015176349552348256_f32, 0.0018211619462817907_f32, 0.002124688820913434_f32,
+    0.002428215928375721_f32, 0.002731743035838008_f32, 0.0030352699104696512_f32, 0.0033465358428657055_f32, 0.0036765073891729116_f32, 0.004024717025458813_f32, 0.0043914420530200005_f32, 0.004776953719556332_f32,
+    0.005181516986340284_f32, 0.005605392158031464_f32, 0.0060488334856927395_f32, 0.006512091029435396_f32, 0.006995410658419132_f32, 0.007499032188206911_f32, 0.00802319310605526_f32, 0.008568125776946545_f32,
+    0.009134058840572834_f32, 0.009721217676997185_f32, 0.01032982300966978_f32, 0.010960094630718231_f32, 0.011612244881689548_f32, 0.012286488898098469_f32, 0.012983032502233982_f32, 0.013702083379030228_f32,
+    0.014443844556808472_f32, 0.015208516269922256_f32, 0.01599629409611225_f32, 0.016807377338409424_f32, 0.017641955986618996_f32, 0.018500221893191338_f32, 0.019382363185286522_f32, 0.020288564264774323_f32,
+    0.021219011396169662_f32, 0.022173885256052017_f32, 0.02315336838364601_f32, 0.024157634004950523_f32, 0.02518686093389988_f32, 0.026241222396492958_f32, 0.027320893481373787_f32, 0.028426039963960648_f32,
+    0.02955683507025242_f32, 0.03071344457566738_f32, 0.03189603239297867_f32, 0.03310476616024971_f32, 0.03433980792760849_f32, 0.03560131415724754_f32, 0.0368894524872303_f32, 0.0382043719291687_f32,
+    0.039546236395835876_f32, 0.040915198624134064_f32, 0.0423114113509655_f32, 0.04373503103852272_f32, 0.045186202973127365_f32, 0.04666508734226227_f32, 0.04817182570695877_f32, 0.04970656707882881_f32,
+    0.05126946419477463_f32, 0.052860651165246964_f32, 0.054480280727148056_f32, 0.05612849444150925_f32, 0.057805437594652176_f32, 0.05951124429702759_f32, 0.06124605983495712_f32, 0.06301002204418182_f32,
+    0.06480327248573303_f32, 0.06662594527006149_f32, 0.06847817450761795_f32, 0.07036010175943375_f32, 0.07227185368537903_f32, 0.07421357184648514_f32, 0.07618539035320282_f32, 0.07818742841482162_f32,
+    0.0802198275923729_f32, 0.08228271454572678_f32, 0.08437621593475342_f32, 0.08650046586990356_f32, 0.08865559101104736_f32, 0.09084171801805496_f32, 0.09305896610021591_f32, 0.09530746936798096_f32,
+    0.09758735448122025_f32, 0.09989873319864273_f32, 0.10224173963069916_f32, 0.10461649298667908_f32, 0.10702310502529144_f32, 0.1094617173075676_f32, 0.1119324341416359_f32, 0.11443538218736649_f32,
+    0.11697067320346832_f32, 0.11953843384981155_f32, 0.12213877588510513_f32, 0.12477181851863861_f32, 0.12743768095970154_f32, 0.13013647496700287_f32, 0.13286831974983215_f32, 0.13563333451747894_f32,
+    0.1384316235780716_f32, 0.14126329123973846_f32, 0.1441284716129303_f32, 0.14702726900577545_f32, 0.14995978772640228_f32, 0.15292616188526154_f32, 0.15592646598815918_f32, 0.15896083414554596_f32,
+    0.16202938556671143_f32, 0.16513219475746155_f32, 0.16826939582824707_f32, 0.17144110798835754_f32, 0.17464740574359894_f32, 0.177888423204422_f32, 0.18116424977779388_f32, 0.18447498977184296_f32,
+    0.18782077729701996_f32, 0.19120168685913086_f32, 0.1946178376674652_f32, 0.19806931912899017_f32, 0.2015562504529953_f32, 0.20507873594760895_f32, 0.20863686501979828_f32, 0.21223075687885284_f32,
+    0.2158605307340622_f32, 0.2195262312889099_f32, 0.22322797775268555_f32, 0.22696590423583984_f32, 0.23074007034301758_f32, 0.2345506101846695_f32, 0.23839759826660156_f32, 0.24228115379810333_f32,
+    0.24620135128498077_f32, 0.25015830993652344_f32, 0.2541521191596985_f32, 0.2581828832626343_f32, 0.262250691652298_f32, 0.26635563373565674_f32, 0.2704978287220001_f32, 0.2746773362159729_f32,
+    0.278894305229187_f32, 0.28314876556396484_f32, 0.28744086623191833_f32, 0.29177066683769226_f32, 0.29613828659057617_f32, 0.30054381489753723_f32, 0.3049873411655426_f32, 0.30946895480155945_f32,
+    0.31398874521255493_f32, 0.3185468018054962_f32, 0.32314324378967285_f32, 0.3277781307697296_f32, 0.33245155215263367_f32, 0.33716365694999695_f32, 0.34191444516181946_f32, 0.3467040956020355_f32,
+    0.35153263807296753_f32, 0.35640016198158264_f32, 0.3613068163394928_f32, 0.3662526309490204_f32, 0.37123769521713257_f32, 0.3762621581554413_f32, 0.3813260495662689_f32, 0.38642945885658264_f32,
+    0.391572505235672_f32, 0.39675524830818176_f32, 0.4019778072834015_f32, 0.40724024176597595_f32, 0.4125426411628723_f32, 0.41788509488105774_f32, 0.4232676923274994_f32, 0.42869052290916443_f32,
+    0.43415367603302_f32, 0.43965721130371094_f32, 0.44520121812820435_f32, 0.4507858157157898_f32, 0.4564110338687897_f32, 0.4620770215988159_f32, 0.4677838087081909_f32, 0.4735315144062042_f32,
+    0.4793201982975006_f32, 0.48514994978904724_f32, 0.49102088809013367_f32, 0.4969330132007599_f32, 0.5028864741325378_f32, 0.5088813304901123_f32, 0.5149176716804504_f32, 0.5209956169128418_f32,
+    0.5271151661872864_f32, 0.5332764387130737_f32, 0.5394794940948486_f32, 0.5457245111465454_f32, 0.5520114302635193_f32, 0.5583404302597046_f32, 0.5647115111351013_f32, 0.5711248517036438_f32,
+    0.577580451965332_f32, 0.5840784311294556_f32, 0.5906188488006592_f32, 0.5972018241882324_f32, 0.6038273572921753_f32, 0.6104955673217773_f32, 0.6172065734863281_f32, 0.6239604353904724_f32,
+    0.6307571530342102_f32, 0.6375969052314758_f32, 0.6444796919822693_f32, 0.6514056324958801_f32, 0.6583748459815979_f32, 0.6653873324394226_f32, 0.672443151473999_f32, 0.6795424818992615_f32,
+    0.68668532371521_f32, 0.693871796131134_f32, 0.7011018991470337_f32, 0.7083758115768433_f32, 0.7156935334205627_f32, 0.7230551242828369_f32, 0.7304607629776001_f32, 0.7379104495048523_f32,
+    0.7454042434692383_f32, 0.7529422044754028_f32, 0.7605245113372803_f32, 0.7681511640548706_f32, 0.7758222222328186_f32, 0.7835378050804138_f32, 0.791297972202301_f32, 0.7991027235984802_f32,
+    0.8069522976875305_f32, 0.8148465752601624_f32, 0.8227857351303101_f32, 0.8307698965072632_f32, 0.838798999786377_f32, 0.8468732237815857_f32, 0.8549926280975342_f32, 0.8631572127342224_f32,
+    0.8713670969009399_f32, 0.8796223998069763_f32, 0.8879231214523315_f32, 0.8962693810462952_f32, 0.9046611785888672_f32, 0.9130986332893372_f32, 0.9215818643569946_f32, 0.9301108717918396_f32,
+    0.9386857151985168_f32, 0.9473065137863159_f32, 0.9559733271598816_f32, 0.9646862745285034_f32, 0.9734452962875366_f32, 0.9822505712509155_f32, 0.9911020994186401_f32, 1.0_f32,
+];
+
+type Vec3 = [f64; 3];
+type Mat3 = [[f64; 3]; 3];
+
+#[inline]
+fn mat3_mul(m: &Mat3, v: Vec3) -> Vec3 {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+const SRGB_TO_XYZ: Mat3 = [
+    [506752.0 / 1228815.0, 87881.0 / 245763.0, 12673.0 / 70218.0],
+    [87098.0 / 409605.0, 175762.0 / 245763.0, 12673.0 / 175545.0],
+    [7918.0 / 409605.0, 87881.0 / 737289.0, 1001167.0 / 1053270.0],
+];
+
+const XYZ_TO_SRGB: Mat3 = [
+    [12831.0 / 3959.0, -329.0 / 214.0, -1974.0 / 3959.0],
+    [-851781.0 / 878810.0, 1648619.0 / 878810.0, 36519.0 / 878810.0],
+    [705.0 / 12673.0, -2585.0 / 12673.0, 705.0 / 667.0],
+];
+
+const P3_TO_XYZ: Mat3 = [
+    [608311.0 / 1250200.0, 189793.0 / 714400.0, 198249.0 / 1000160.0],
+    [35783.0 / 156275.0, 247089.0 / 357200.0, 198249.0 / 2500400.0],
+    [0.0, 32229.0 / 714400.0, 5220557.0 / 5000800.0],
+];
+
+const XYZ_TO_P3: Mat3 = [
+    [446124.0 / 178915.0, -333277.0 / 357830.0, -72051.0 / 178915.0],
+    [-14852.0 / 17905.0, 63121.0 / 35810.0, 423.0 / 17905.0],
+    [11844.0 / 330415.0, -50337.0 / 660830.0, 316169.0 / 330415.0],
+];
+
+const A98_TO_XYZ: Mat3 = [
+    [573536.0 / 994567.0, 263643.0 / 1420810.0, 187206.0 / 994567.0],
+    [591459.0 / 1989134.0, 6239551.0 / 9945670.0, 374412.0 / 4972835.0],
+    [53769.0 / 1989134.0, 351524.0 / 4972835.0, 4929758.0 / 4972835.0],
+];
+
+const REC2020_TO_XYZ: Mat3 = [
+    [63426534.0 / 99577255.0, 20160776.0 / 139408157.0, 47086771.0 / 278816314.0],
+    [26158966.0 / 99577255.0, 472592308.0 / 697040785.0, 8267143.0 / 139408157.0],
+    [0.0, 19567812.0 / 697040785.0, 295819943.0 / 278816314.0],
+];
+
+const PROPHOTO_TO_XYZ_D50: Mat3 = [
+    [0.797_760_489_672_052_6, 0.135_185_837_175_740_3, 0.031_349_349_581_525_7],
+    [0.288_071_128_229_293_2, 0.711_843_217_810_102_6, 0.000_085_653_960_605_1],
+    [0.0, 0.0, 0.825_104_6],
+];
+
+const D50_TO_D65: Mat3 = [
+    [0.955_473_421_488_075, -0.023_098_454_948_764_9, 0.063_259_243_200_570_1],
+    [-0.028_369_709_333_863_7, 1.009_995_398_081_304_3, 0.021_041_441_191_917_3],
+    [0.012_314_014_864_481_998, -0.020_507_649_298_898_964, 1.330_365_926_242_124],
+];
+
+const D50_WHITE: Vec3 = [0.3457 / 0.3585, 1.0, (1.0 - 0.3457 - 0.3585) / 0.3585];
+
+/// Extended sRGB transfer function undone (signed, preserving out-of-range values).
+#[inline]
+pub(crate) fn srgb_decode_extended_f64(c: f64) -> f64 {
+    let abs = c.abs();
+    if abs <= 0.040_45 {
         c / 12.92
     } else {
-        ((c + 0.055) / 1.055).powf(2.4)
+        c.signum() * ((abs + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Extended sRGB transfer function applied (signed, preserving out-of-range values).
+#[inline]
+pub(crate) fn srgb_encode_extended_f64(x: f64) -> f64 {
+    let abs = x.abs();
+    if abs <= 0.003_130_8 {
+        12.92 * x
+    } else {
+        x.signum() * (1.055 * abs.powf(1.0 / 2.4) - 0.055)
     }
 }
 
@@ -723,41 +836,287 @@ pub(crate) fn srgb_to_linear(c: f32) -> f32 {
 /// transfer function).
 pub(crate) fn linear_to_srgb(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
-    if x <= 0.003_130_8 {
-        12.92 * x
+    srgb_encode_extended_f64(x as f64) as f32
+}
+
+#[inline]
+fn signed_gamma(c: f64, exp: f64) -> f64 {
+    c.signum() * c.abs().powf(exp)
+}
+
+fn rec2020_decode(c: f64) -> f64 {
+    const ALPHA: f64 = 1.099_296_826_809_44;
+    const BETA: f64 = 0.018_053_968_510_807;
+    let abs = c.abs();
+    if abs < BETA * 4.5 {
+        c / 4.5
     } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
+        c.signum() * ((abs + ALPHA - 1.0) / ALPHA).powf(1.0 / 0.45)
+    }
+}
+
+fn prophoto_decode(c: f64) -> f64 {
+    if c.abs() <= 16.0 / 512.0 {
+        c / 16.0
+    } else {
+        signed_gamma(c, 1.8)
+    }
+}
+
+fn lab_to_xyz_d50([l, a, b]: Vec3) -> Vec3 {
+    const K: f64 = 24389.0 / 27.0;
+    const E: f64 = 216.0 / 24389.0;
+    let f1 = (l + 16.0) / 116.0;
+    let f0 = a / 500.0 + f1;
+    let f2 = f1 - b / 200.0;
+    let x = if f0.powi(3) > E {
+        f0.powi(3)
+    } else {
+        (116.0 * f0 - 16.0) / K
+    };
+    let y = if l > K * E {
+        ((l + 16.0) / 116.0).powi(3)
+    } else {
+        l / K
+    };
+    let z = if f2.powi(3) > E {
+        f2.powi(3)
+    } else {
+        (116.0 * f2 - 16.0) / K
+    };
+    [x * D50_WHITE[0], y * D50_WHITE[1], z * D50_WHITE[2]]
+}
+
+/// CSS Color 4 HWB (hue in degrees, whiteness and blackness in `0..=1`) to sRGB.
+pub(crate) fn hwb_to_srgb(h_deg: f32, w: f32, b: f32) -> (f32, f32, f32) {
+    let sum = w + b;
+    if sum >= 1.0 {
+        let gray = w / sum;
+        return (gray, gray, gray);
+    }
+    let (r, g, bl) = hsl_to_rgb(h_deg.rem_euclid(360.0), 1.0, 0.5);
+    let scale = 1.0 - sum;
+    (r * scale + w, g * scale + w, bl * scale + w)
+}
+
+/// Linear sRGB (`scRGB`) to OKLab (Björn Ottosson's matrices, in `f64`).
+#[inline]
+pub(crate) fn linear_srgb_to_oklab_f64(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
+    let m = (0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b).cbrt();
+    let s = (0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b).cbrt();
+    (
+        0.210_454_255_3 * l + 0.793_617_785_0 * m - 0.004_072_046_8 * s,
+        1.977_998_495_1 * l - 2.428_592_205_0 * m + 0.450_593_709_9 * s,
+        0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766_0 * s,
+    )
+}
+
+/// OKLab to linear sRGB (`scRGB`, unclamped, in `f64`).
+#[inline]
+pub(crate) fn oklab_to_linear_srgb_f64(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
+    let l_ = l + 0.396_337_777_4 * a + 0.215_803_757_3 * b;
+    let m_ = l - 0.105_561_345_8 * a - 0.063_854_172_8 * b;
+    let s_ = l - 0.089_484_177_5 * a - 1.291_485_548_0 * b;
+    let (l3, m3, s3) = (l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_);
+    (
+        4.076_741_662_1 * l3 - 3.307_711_591_3 * m3 + 0.230_969_929_2 * s3,
+        -1.268_438_004_6 * l3 + 2.609_757_401_1 * m3 - 0.341_319_396_5 * s3,
+        -0.004_196_086_3 * l3 - 0.703_418_614_7 * m3 + 1.707_614_701_0 * s3,
+    )
+}
+
+/// Display P3 (gamma-encoded) to extended linear sRGB (`scRGB`).
+pub(crate) fn display_p3_to_linear_srgb(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let lin = [
+        srgb_decode_extended_f64(r as f64),
+        srgb_decode_extended_f64(g as f64),
+        srgb_decode_extended_f64(b as f64),
+    ];
+    let xyz = mat3_mul(&P3_TO_XYZ, lin);
+    let srgb = mat3_mul(&XYZ_TO_SRGB, xyz);
+    (srgb[0] as f32, srgb[1] as f32, srgb[2] as f32)
+}
+
+/// Extended linear sRGB (`scRGB`) to Display P3 (gamma-encoded).
+pub(crate) fn linear_srgb_to_display_p3(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let xyz = mat3_mul(&SRGB_TO_XYZ, [r as f64, g as f64, b as f64]);
+    let p3_lin = mat3_mul(&XYZ_TO_P3, xyz);
+    (
+        srgb_encode_extended_f64(p3_lin[0]) as f32,
+        srgb_encode_extended_f64(p3_lin[1]) as f32,
+        srgb_encode_extended_f64(p3_lin[2]) as f32,
+    )
+}
+
+/// Converts a CSS Color 4 `color(<space> ...)` space or `lab` / `lch` to
+/// extended linear sRGB (`scRGB`).
+pub(crate) fn css_space_to_linear_srgb(space: &str, c: Vec3) -> Option<(f32, f32, f32)> {
+    let lin = match space {
+        "srgb" => [
+            srgb_decode_extended_f64(c[0]),
+            srgb_decode_extended_f64(c[1]),
+            srgb_decode_extended_f64(c[2]),
+        ],
+        "srgb-linear" => c,
+        "display-p3" => {
+            let p3 = c.map(srgb_decode_extended_f64);
+            mat3_mul(&XYZ_TO_SRGB, mat3_mul(&P3_TO_XYZ, p3))
+        }
+        "a98-rgb" => {
+            let a98 = c.map(|v| signed_gamma(v, 563.0 / 256.0));
+            mat3_mul(&XYZ_TO_SRGB, mat3_mul(&A98_TO_XYZ, a98))
+        }
+        "prophoto-rgb" => {
+            let pp = c.map(prophoto_decode);
+            let xyz_d50 = mat3_mul(&PROPHOTO_TO_XYZ_D50, pp);
+            mat3_mul(&XYZ_TO_SRGB, mat3_mul(&D50_TO_D65, xyz_d50))
+        }
+        "rec2020" => {
+            let r2020 = c.map(rec2020_decode);
+            mat3_mul(&XYZ_TO_SRGB, mat3_mul(&REC2020_TO_XYZ, r2020))
+        }
+        "xyz" | "xyz-d65" => mat3_mul(&XYZ_TO_SRGB, c),
+        "xyz-d50" => mat3_mul(&XYZ_TO_SRGB, mat3_mul(&D50_TO_D65, c)),
+        "lab" => {
+            let xyz_d50 = lab_to_xyz_d50(c);
+            mat3_mul(&XYZ_TO_SRGB, mat3_mul(&D50_TO_D65, xyz_d50))
+        }
+        "lch" => {
+            let rad = c[2].to_radians();
+            let xyz_d50 = lab_to_xyz_d50([c[0], c[1] * rad.cos(), c[1] * rad.sin()]);
+            mat3_mul(&XYZ_TO_SRGB, mat3_mul(&D50_TO_D65, xyz_d50))
+        }
+        _ => return None,
+    };
+    Some((lin[0] as f32, lin[1] as f32, lin[2] as f32))
+}
+
+#[inline]
+fn in_srgb_gamut(r: f64, g: f64, b: f64) -> bool {
+    (0.0..=1.0).contains(&r) && (0.0..=1.0).contains(&g) && (0.0..=1.0).contains(&b)
+}
+
+#[inline]
+fn delta_e_ok(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
+    let dl = a.0 - b.0;
+    let da = a.1 - b.1;
+    let db = a.2 - b.2;
+    (dl * dl + da * da + db * db).sqrt()
+}
+
+/// CSS Color 4 perceptual OKLCH chroma-reduction gamut mapping from extended
+/// linear sRGB (`scRGB`) to gamma-encoded sRGB in `0.0..=1.0`.
+///
+/// Colors already inside sRGB (`[0.0, 1.0]^3`) take a zero-iteration fast path.
+/// Out-of-gamut P3 / Rec. 2020 / OKLCH colors reduce OKLCH chroma while
+/// preserving perceptual lightness and hue.
+pub(crate) fn gamut_map_to_srgb_f64(lr: f32, lg: f32, lb: f32) -> (f64, f64, f64) {
+    let (r, g, b) = (lr as f64, lg as f64, lb as f64);
+    if in_srgb_gamut(r, g, b) {
+        return (
+            srgb_encode_extended_f64(r).clamp(0.0, 1.0),
+            srgb_encode_extended_f64(g).clamp(0.0, 1.0),
+            srgb_encode_extended_f64(b).clamp(0.0, 1.0),
+        );
+    }
+
+    let origin = linear_srgb_to_oklab_f64(r, g, b);
+    let l = origin.0;
+    if l <= 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    if l >= 1.0 {
+        return (1.0, 1.0, 1.0);
+    }
+
+    const JND: f64 = 0.02;
+    const EPSILON: f64 = 1e-4;
+
+    let clip_lin = |cr: f64, cg: f64, cb: f64| {
+        (cr.clamp(0.0, 1.0), cg.clamp(0.0, 1.0), cb.clamp(0.0, 1.0))
+    };
+    let encode = |cr: f64, cg: f64, cb: f64| {
+        (
+            srgb_encode_extended_f64(cr).clamp(0.0, 1.0),
+            srgb_encode_extended_f64(cg).clamp(0.0, 1.0),
+            srgb_encode_extended_f64(cb).clamp(0.0, 1.0),
+        )
+    };
+
+    let c_clipped = clip_lin(r, g, b);
+    if delta_e_ok(origin, linear_srgb_to_oklab_f64(c_clipped.0, c_clipped.1, c_clipped.2)) < JND {
+        return encode(c_clipped.0, c_clipped.1, c_clipped.2);
+    }
+
+    let chroma = origin.1.hypot(origin.2);
+    if chroma <= EPSILON {
+        let (gr, gg, gb) = oklab_to_linear_srgb_f64(l, 0.0, 0.0);
+        let (cr, cg, cb) = clip_lin(gr, gg, gb);
+        return encode(cr, cg, cb);
+    }
+    let cos_h = origin.1 / chroma;
+    let sin_h = origin.2 / chroma;
+
+    let mut min = 0.0_f64;
+    let mut max = chroma;
+    let mut min_in_gamut = true;
+    let mut best = c_clipped;
+
+    while max - min > EPSILON {
+        let mid = 0.5 * (min + max);
+        let cand_lab = (l, mid * cos_h, mid * sin_h);
+        let (cr, cg, cb) = oklab_to_linear_srgb_f64(cand_lab.0, cand_lab.1, cand_lab.2);
+        if min_in_gamut && in_srgb_gamut(cr, cg, cb) {
+            min = mid;
+            best = (cr, cg, cb);
+            continue;
+        }
+        let clipped = clip_lin(cr, cg, cb);
+        let e = delta_e_ok(
+            cand_lab,
+            linear_srgb_to_oklab_f64(clipped.0, clipped.1, clipped.2),
+        );
+        if e < JND {
+            best = clipped;
+            if JND - e < EPSILON {
+                return encode(clipped.0, clipped.1, clipped.2);
+            }
+            min_in_gamut = false;
+            min = mid;
+        } else {
+            max = mid;
+        }
+    }
+
+    if min_in_gamut {
+        let (cr, cg, cb) = oklab_to_linear_srgb_f64(l, min * cos_h, min * sin_h);
+        let (cr, cg, cb) = clip_lin(cr, cg, cb);
+        encode(cr, cg, cb)
+    } else {
+        encode(best.0, best.1, best.2)
     }
 }
 
 /// sRGB to OKLab (Björn Ottosson's matrices).
 pub(crate) fn rgb_to_oklab(c: Rgba) -> (f32, f32, f32) {
-    let (r, g, b) = (
-        srgb_to_linear(c.r),
-        srgb_to_linear(c.g),
-        srgb_to_linear(c.b),
+    let (l, a, b) = linear_srgb_to_oklab_f64(
+        srgb_decode_extended_f64(c.r as f64),
+        srgb_decode_extended_f64(c.g as f64),
+        srgb_decode_extended_f64(c.b as f64),
     );
-    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
-    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
-    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
-    (
-        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
-        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
-        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
-    )
+    (l as f32, a as f32, b as f32)
 }
 
 /// OKLab to sRGB channels in `0..=1` (clamped before the transfer
-/// function, as CSS's `oklch()` and `oklab()` are).
+/// function, used by `Hsla::mix_oklab`).
 pub(crate) fn oklab_to_rgb(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
-    let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b;
-    let m_ = l - 0.105_561_346 * a - 0.063_854_17 * b;
-    let s_ = l - 0.089_484_18 * a - 1.291_485_5 * b;
-    let (l3, m3, s3) = (l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_);
-    let r = 4.076_741_7 * l3 - 3.307_711_6 * m3 + 0.230_969_94 * s3;
-    let g = -1.268_438 * l3 + 2.609_757_4 * m3 - 0.341_319_38 * s3;
-    let bl = -0.004_196_086_3 * l3 - 0.703_418_6 * m3 + 1.707_614_7 * s3;
-    (linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(bl))
+    let (r, g, bl) = oklab_to_linear_srgb_f64(l as f64, a as f64, b as f64);
+    (
+        linear_to_srgb(r as f32),
+        linear_to_srgb(g as f32),
+        linear_to_srgb(bl as f32),
+    )
 }
 
 #[cfg(test)]
@@ -765,7 +1124,7 @@ mod tests {
     use super::*;
 
     fn packed(c: impl Into<Color>) -> u32 {
-        c.into().0
+        c.into().to_srgb_u32()
     }
 
     #[test]
@@ -773,13 +1132,13 @@ mod tests {
         // Every 24-bit color through HSLA and back (alpha is a plain
         // division and multiplication; checked on its own below).
         for rgb in 0..=0xff_ffffu32 {
-            let c = Color(rgb << 8 | 0xff);
-            assert_eq!(packed(Hsla::from(c)), c.0, "{c:?}");
+            let c = Color::from_srgb_u32(rgb << 8 | 0xff);
+            assert_eq!(packed(Hsla::from(c)), c.to_srgb_u32(), "{c:?}");
         }
         for a in 0..=0xffu32 {
-            let c = Color(0x3366_9900 | a);
-            assert_eq!(packed(Hsla::from(c)), c.0);
-            assert_eq!(packed(Rgba::from(c)), c.0);
+            let c = Color::from_srgb_u32(0x3366_9900 | a);
+            assert_eq!(packed(Hsla::from(c)), c.to_srgb_u32());
+            assert_eq!(packed(Rgba::from(c)), c.to_srgb_u32());
         }
     }
 
@@ -816,7 +1175,7 @@ mod tests {
             let css = Color::parse(&format!("hsl({h} {s}% {l}% / {a})")).unwrap();
             assert_eq!(
                 packed(hsla(h / 360.0, s / 100.0, l / 100.0, a)),
-                css.0,
+                css.to_srgb_u32(),
                 "{h} {s} {l} {a}"
             );
         }
@@ -830,15 +1189,16 @@ mod tests {
     #[test]
     fn opacity_packs_as_the_packed_alpha_did() {
         for a in 0..=0xffu32 {
-            let c = Color(0x3366_9900 | a);
+            let c = Color::from_srgb_u32(0x3366_9900 | a);
             for step in 0..=100 {
                 let f = step as f32 / 100.0;
                 let (now, before) = (Color::from(Hsla::from(c).opacity(f)), c.with_alpha(f));
-                assert_eq!(now.0 >> 8, before.0 >> 8);
+                let (now_u, before_u) = (now.to_srgb_u32(), before.to_srgb_u32());
+                assert_eq!(now_u >> 8, before_u >> 8);
                 if a == 0xff {
-                    assert_eq!(now, before, "{f}");
+                    assert_eq!(now_u, before_u, "{f}");
                 } else {
-                    assert!((now.0 & 0xff).abs_diff(before.0 & 0xff) <= 1, "{c:?} {f}");
+                    assert!((now_u & 0xff).abs_diff(before_u & 0xff) <= 1, "{c:?} {f}");
                 }
             }
         }

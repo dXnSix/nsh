@@ -1420,8 +1420,8 @@ fn backgrounds<C: Component<Props = ()>>(idiom: Idiom) -> Vec<nsh_core::Color> {
 fn a_terminals_command_rows_leave_the_highlight_to_the_terminal() {
     // The terminal bands the highlighted row itself (its projected
     // focus): the app's row look would paint a band beside it.
-    const RED: nsh_core::Color = nsh_core::Color(0xff0000ff);
-    const GREEN: nsh_core::Color = nsh_core::Color(0x00ff00ff);
+    const RED: nsh_core::Color = nsh_core::Color::from_srgb_u32(0xff0000ff);
+    const GREEN: nsh_core::Color = nsh_core::Color::from_srgb_u32(0x00ff00ff);
     let desktop = backgrounds::<Painted>(Idiom::Desktop);
     assert!(desktop.contains(&RED), "{desktop:?}");
     let terminal = backgrounds::<Painted>(Idiom::Terminal);
@@ -1497,7 +1497,7 @@ fn a_terminals_pagination_is_a_row_of_words_two_cells_apart() {
 /// charge.
 #[component]
 fn Low() -> impl IntoElement {
-    let red = nsh_core::Color(0xff0000ff);
+    let red = nsh_core::Color::from_srgb_u32(0xff0000ff);
     view().child(
         progress()
             .value(50.0)
@@ -1520,7 +1520,7 @@ fn a_terminals_progress_bar_takes_the_indicators_color() {
             .color
     };
     let red = start::<Low>(Idiom::Terminal);
-    assert_eq!(filled(&red), nsh_core::Color(0xff0000ff));
+    assert_eq!(filled(&red), nsh_core::Color::from_srgb_u32(0xff0000ff));
     // Without one, the terminal's accent.
     let plain = start::<Bar>(Idiom::Terminal);
     assert_eq!(filled(&plain), terminal::ACCENT.into());

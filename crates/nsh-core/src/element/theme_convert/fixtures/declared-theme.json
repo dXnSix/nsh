@@ -42,7 +42,6 @@
     "shadow-raised": { "kind": "shadow", "path": "shadows.raised" },
     "background-image-hero": { "kind": "gradient", "path": "gradients.hero" }
   },
-  "roles": { "popover": "surface" },
   "modifiers": {
     "contrast": {
       "default": "high",

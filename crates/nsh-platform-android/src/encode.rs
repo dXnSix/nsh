@@ -969,37 +969,25 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
     e
 }
 
-/// The roles alerts and action sheets are drawn in (`SystemUi.java`'s
-/// order): the dialog, its title, its message, its buttons and a
-/// destructive action, each with the default theme's light value
-/// (`nsh-base`'s, neutral), which a role that resolves to nothing takes.
-const DIALOG_ROLES: [(nsh_core::element::Role, Color); 5] = [
-    (nsh_core::element::role::POPOVER, Color(0xffff_ffff)),
-    (
-        nsh_core::element::role::POPOVER_FOREGROUND,
-        Color(0x0a0a_0aff),
-    ),
-    (
-        nsh_core::element::role::MUTED_FOREGROUND,
-        Color(0x7373_73ff),
-    ),
-    (nsh_core::element::role::PRIMARY, Color(0x1717_17ff)),
-    (nsh_core::element::role::DESTRUCTIVE, Color(0xe700_0bff)),
-];
-
 /// The colors `Mounter.java` keeps for `SystemUi.dialog` (op 27), as ARGB:
-/// for each of [`DIALOG_ROLES`], its light and its dark slot. Both hold the
-/// role's current value, in whatever context the app picked (`colorMode`'s
-/// `light` or `dark`); a role that resolves to nothing holds its light
-/// default in both. An app without a theme of its own (the core says so:
-/// `Tokens::is_themed`) keeps the system's colors: 0 in every slot.
-fn dialog_colors(tokens: &nsh_core::element::Tokens) -> [i32; 2 * DIALOG_ROLES.len()] {
-    let mut colors = [0; 2 * DIALOG_ROLES.len()];
+/// dialog surface, title, message, primary button, and destructive action,
+/// each in both light and dark slots from [`nsh_core::element::core_look_for`].
+/// An app without a theme of its own (`Tokens::is_themed`) keeps the system's
+/// colors: 0 in every slot.
+fn dialog_colors(tokens: &nsh_core::element::Tokens) -> [i32; 10] {
+    let mut colors = [0; 10];
     if !tokens.is_themed() {
         return colors;
     }
-    for (slots, (role, light)) in colors.as_chunks_mut::<2>().0.iter_mut().zip(DIALOG_ROLES) {
-        let color = tokens.role(role).map_or(light, Color::from);
+    let look = nsh_core::element::core_look_for(tokens);
+    let palette = [
+        Color::from(look.popover),
+        Color::from(look.popover_foreground),
+        Color::from(look.muted_foreground),
+        Color::from(look.primary),
+        Color::from(look.destructive),
+    ];
+    for (slots, color) in colors.as_chunks_mut::<2>().0.iter_mut().zip(palette) {
         slots.fill(argb(color));
     }
     colors
@@ -2266,24 +2254,23 @@ mod tests {
         tokens
     }
 
-    /// The dialog roles' slots (op 27): each resolved role's current value
-    /// in both its light and its dark slot, the token the theme maps it
-    /// onto in the context picked; a role that resolves to nothing its
-    /// light default in both; an app without a theme of its own the
-    /// system's colors (0).
+    /// The dialog colors' slots (op 27): each the look's current value, in
+    /// the context picked, in both its light and its dark slot; one the
+    /// theme has no token of its light default in both; an app without a
+    /// theme of its own the system's colors (0).
     #[test]
-    fn the_dialog_roles_fill_both_slots_with_their_current_value() {
+    fn the_dialog_colors_fill_both_slots_with_their_current_value() {
         // Its `colorMode` in context `mode`.
         let json = |mode: &str| {
             r##"{
                 "tokens": {
                     "sheet": { "kind": "color", "value": "#123456" },
+                    "popover": { "kind": "color", "value": "{sheet}" },
                     "primary": { "kind": "color", "value": "#ff0000" }
                 },
                 "modifiers": { "colorMode": { "default": "MODE", "contexts": {
                     "light": {}, "dark": { "sheet": "#654321" } } } },
-                "resolutionOrder": ["colorMode"],
-                "roles": { "popover": "sheet" }
+                "resolutionOrder": ["colorMode"]
             }"##
             .replace("MODE", mode)
         };
@@ -2292,7 +2279,7 @@ mod tests {
             assert_eq!(
                 dialog_colors(&tokens_of(&json(mode))),
                 [
-                    // `popover`, mapped onto `sheet`.
+                    // `popover`, which refers to `sheet`.
                     argb(sheet),
                     argb(sheet),
                     // `popover-foreground` and `muted-foreground`: none.
@@ -2300,7 +2287,7 @@ mod tests {
                     argb(0x0a0a0a),
                     argb(0x737373),
                     argb(0x737373),
-                    // `primary`, the token of its name.
+                    // `primary`.
                     argb(0xff0000),
                     argb(0xff0000),
                     // `destructive`: none.

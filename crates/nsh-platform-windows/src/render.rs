@@ -75,14 +75,11 @@ use crate::{
 };
 
 /// A color as Direct2D's (straight alpha; Direct2D premultiplies).
+/// Passes extended-range sRGB floats directly so Direct2D consumes
+/// wide-gamut colors cleanly without altering in-gamut sRGB surfaces.
 pub(crate) fn color_f(c: Color) -> D2D1_COLOR_F {
-    let (r, g, b, a) = c.to_f64();
-    D2D1_COLOR_F {
-        r: r as f32,
-        g: g as f32,
-        b: b as f32,
-        a: a as f32,
-    }
+    let (r, g, b, a) = c.to_extended_srgb_f32();
+    D2D1_COLOR_F { r, g, b, a }
 }
 
 /// A rectangle as Direct2D's.
@@ -1535,14 +1532,16 @@ impl Readback {
         Ok(bitmap)
     }
 
-    /// `rect` of `source` (a bitmap of `dc`'s device) read back into its
-    /// pixels, rows packed: premultiplied BGRA.
-    pub(crate) fn read(
+    /// `rect` of `source` (a bitmap of `dc`'s device) read back into `out`,
+    /// rows packed: premultiplied BGRA. Reuses the cached CPU-readable staging
+    /// bitmap when its size and device generation match.
+    pub(crate) fn read_into(
         &mut self,
         dc: &ID2D1DeviceContext,
         source: &ID2D1Bitmap1,
         rect: D2D_RECT_U,
-    ) -> windows::core::Result<&Pixels> {
+        out: &mut Vec<u8>,
+    ) -> windows::core::Result<(u32, u32)> {
         let size = (rect.right - rect.left, rect.bottom - rect.top);
         let key = BitmapKey(size, 1.0f32.to_bits(), gfx::generation());
         let read = match &self.read {
@@ -1559,20 +1558,40 @@ impl Readback {
             }
         };
         let (width, height) = size;
-        let data = &mut self.pixels.data;
-        data.clear();
+        out.clear();
+        let row_bytes = (width as usize) * 4;
+        let total = row_bytes * (height as usize);
+        out.reserve(total);
         // SAFETY: COM calls on bitmaps of the live device; the mapped memory
         // is copied before `Unmap`.
         unsafe {
             read.CopyFromBitmap(Some(&D2D_POINT_2U { x: 0, y: 0 }), source, Some(&rect))?;
             let mapped = read.Map(D2D1_MAP_OPTIONS_READ)?;
-            data.reserve((width * height * 4) as usize);
-            for row in 0..height {
-                let start = mapped.bits.add((row * mapped.pitch) as usize);
-                data.extend_from_slice(std::slice::from_raw_parts(start, (width * 4) as usize));
+            if mapped.pitch as usize == row_bytes {
+                out.extend_from_slice(std::slice::from_raw_parts(mapped.bits, total));
+            } else {
+                for row in 0..height {
+                    let start = mapped.bits.add((row * mapped.pitch) as usize);
+                    out.extend_from_slice(std::slice::from_raw_parts(start, row_bytes));
+                }
             }
             read.Unmap()?;
         }
+        Ok((width, height))
+    }
+
+    /// `rect` of `source` (a bitmap of `dc`'s device) read back into its
+    /// pixels, rows packed: premultiplied BGRA.
+    pub(crate) fn read(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        source: &ID2D1Bitmap1,
+        rect: D2D_RECT_U,
+    ) -> windows::core::Result<&Pixels> {
+        let mut data = std::mem::take(&mut self.pixels.data);
+        let result = self.read_into(dc, source, rect, &mut data);
+        self.pixels.data = data;
+        let (width, height) = result?;
         self.pixels.width = width;
         self.pixels.height = height;
         Ok(&self.pixels)
@@ -2509,17 +2528,29 @@ pub(crate) fn snapshot(
     )
 }
 
+#[cfg(feature = "dev")]
+thread_local! {
+    /// Cached Direct2D render target + CPU staging bitmap for design pictures,
+    /// avoiding repeated GPU/staging allocations across captures on this UI thread.
+    static PICTURE_READBACK: RefCell<Readback> = RefCell::new(Readback::default());
+}
+
+/// Largest union-chunk dimension (in pixels) safe to rasterize in a single
+/// Direct2D offscreen pass on the current device.
+#[cfg(feature = "dev")]
+pub(crate) fn max_picture_chunk() -> u32 {
+    let cap = nsh_core::runtime::design::MAX_BATCH_CHUNK_PX;
+    gfx::get().map_or(cap, |g| gfx::largest_texture(&g).min(cap))
+}
+
 /// Draws `root` (the root view of a window of the app's own) for a design
 /// tool's picture ([`crate::picture`]): its content from `origin` (points
 /// from its top left), `size` pixels at `scale` pixels a point, over
 /// transparent pixels (alpha 0 where nothing is drawn: no window background
-/// and no caption buttons), as RGBA rows, premultiplied, top row first, no
-/// padding. It is drawn in tiles no larger than the device's largest
-/// bitmap, so a picture may be larger than any one texture. Composed items
-/// (web views, components' own visuals) are not in it: the system
-/// composes them.
+/// and no caption buttons), as native premultiplied **BGRA** rows, top row
+/// first, no padding. Reuses the thread-local [`Readback`] GPU/staging cache.
 #[cfg(feature = "dev")]
-pub(crate) fn picture(
+pub(crate) fn picture_bgra(
     surface: &Rc<Surface>,
     root: &NshView,
     scale: f32,
@@ -2529,15 +2560,46 @@ pub(crate) fn picture(
     let gfx = gfx::get()?;
     let largest = gfx::largest_texture(&gfx);
     let (pw, ph) = size;
+    // Fast single-pass path (every <= 4096x4096 union chunk): read directly
+    // from the cached staging bitmap into the returned Vec without an extra clone.
+    if pw <= largest && ph <= largest {
+        let target = PICTURE_READBACK.with_borrow_mut(|rb| rb.target(&gfx.dc, (pw, ph), scale))?;
+        draw_picture_tile(
+            surface,
+            &gfx,
+            &target,
+            scale,
+            root,
+            origin,
+            (pw as f32 / scale, ph as f32 / scale),
+        )?;
+        let mut out = Vec::with_capacity(pw as usize * ph as usize * 4);
+        PICTURE_READBACK.with_borrow_mut(|rb| {
+            rb.read_into(
+                &gfx.dc,
+                &target,
+                D2D_RECT_U {
+                    left: 0,
+                    top: 0,
+                    right: pw,
+                    bottom: ph,
+                },
+                &mut out,
+            )
+        })?;
+        return Ok(out);
+    }
+
     let mut out = vec![0u8; pw as usize * ph as usize * 4];
-    let mut readback = Readback::default();
+    let mut tile_buf = Vec::new();
     let mut ty = 0;
     while ty < ph {
         let th = (ph - ty).min(largest);
         let mut tx = 0;
         while tx < pw {
             let tw = (pw - tx).min(largest);
-            let target = readback.target(&gfx.dc, (tw, th), scale)?;
+            let target =
+                PICTURE_READBACK.with_borrow_mut(|rb| rb.target(&gfx.dc, (tw, th), scale))?;
             let at = (origin.0 + tx as f32 / scale, origin.1 + ty as f32 / scale);
             draw_picture_tile(
                 surface,
@@ -2548,35 +2610,48 @@ pub(crate) fn picture(
                 at,
                 (tw as f32 / scale, th as f32 / scale),
             )?;
-            let pixels = readback.read(
-                &gfx.dc,
-                &target,
-                D2D_RECT_U {
-                    left: 0,
-                    top: 0,
-                    right: tw,
-                    bottom: th,
-                },
-            )?;
+            PICTURE_READBACK.with_borrow_mut(|rb| {
+                rb.read_into(
+                    &gfx.dc,
+                    &target,
+                    D2D_RECT_U {
+                        left: 0,
+                        top: 0,
+                        right: tw,
+                        bottom: th,
+                    },
+                    &mut tile_buf,
+                )
+            })?;
             let row_bytes = tw as usize * 4;
             for row in 0..th as usize {
-                let from = &pixels.data[row * row_bytes..(row + 1) * row_bytes];
+                let from = &tile_buf[row * row_bytes..(row + 1) * row_bytes];
                 let start = ((ty as usize + row) * pw as usize + tx as usize) * 4;
-                let into = &mut out[start..start + row_bytes];
-                for (to, bgra) in into
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(from.as_chunks::<4>().0)
-                {
-                    *to = [bgra[2], bgra[1], bgra[0], bgra[3]];
-                }
+                out[start..start + row_bytes].copy_from_slice(from);
             }
             tx += tw;
         }
         ty += th;
     }
     Ok(out)
+}
+
+/// Draws `root` (the root view of a window of the app's own) for a design
+/// tool's legacy single `picture()` call ([`crate::picture`]), returning
+/// premultiplied RGBA rows, top row first, no padding.
+#[cfg(feature = "dev")]
+pub(crate) fn picture(
+    surface: &Rc<Surface>,
+    root: &NshView,
+    scale: f32,
+    origin: (f32, f32),
+    size: (u32, u32),
+) -> windows::core::Result<Vec<u8>> {
+    let mut pixels = picture_bgra(surface, root, scale, origin, size)?;
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Ok(pixels)
 }
 
 /// One tile of [`picture`]: `root`'s content from `at` (points), `size`
@@ -2674,7 +2749,7 @@ mod tests {
         let v = view(parent, id, ViewKind::View, rect(0.0, 0.0, 16.0, 16.0));
         {
             let mut s = v.state_mut();
-            s.style.background_color = Color(0x3366_ccff);
+            s.style.background_color = Color::from_srgb_u32(0x3366_ccff);
             s.style.border_radius = Points(2.0);
             s.style.opacity = 0.5;
         }
@@ -2848,7 +2923,7 @@ mod tests {
             unsafe {
                 cx.dc.FillRectangle(
                     &rect_f(0.0, 0.0, size.0, size.1),
-                    cx.solid(Color(0xff0000ff)),
+                    cx.solid(Color::from_srgb_u32(0xff0000ff)),
                 );
             }
         }
@@ -2866,7 +2941,7 @@ mod tests {
         let root = surface.root.clone();
         let boxed = |id, frame, color| {
             let v = view(Some(&root), id, ViewKind::View, frame);
-            v.state_mut().style.background_color = Color(color);
+            v.state_mut().style.background_color = Color::from_srgb_u32(color);
             v
         };
         let a = boxed(2, rect(10.0, 10.0, 50.0, 30.0), 0xcc2244ff);
@@ -2874,7 +2949,7 @@ mod tests {
         let effects = Effects {
             box_shadows: vec![BoxShadow {
                 blur: Points(12.0),
-                color: Color(0x0000_0080),
+                color: Color::from_srgb_u32(0x0000_0080),
                 ..BoxShadow::default()
             }],
             ..Effects::default()
@@ -2892,7 +2967,7 @@ mod tests {
         // A move, a new color and a removal.
         a.state_mut().frame = rect(30.0, 70.0, 50.0, 30.0);
         a.moved();
-        b.state_mut().style.background_color = Color(0xeeaa22ff);
+        b.state_mut().style.background_color = Color::from_srgb_u32(0xeeaa22ff);
         b.changed();
         c.unparent();
         let damage = surface.take_damage().expect("the changed views' areas");
@@ -2932,7 +3007,7 @@ mod tests {
             gfx.dc.SetTarget(&back);
             gfx.dc.BeginDraw();
             gfx.dc.SetTransform(&Matrix3x2::identity());
-            gfx.dc.Clear(Some(&color_f(Color(0xff00_00ff))));
+            gfx.dc.Clear(Some(&color_f(Color::from_srgb_u32(0xff00_00ff))));
             if old_way {
                 let mut cx = DrawCx::new(gfx, 1.0, false, 0.0).unwrap();
                 cx.push_clip_geometry(&rects_geometry(gfx, areas).unwrap(), union_rect(areas));
@@ -2994,12 +3069,12 @@ mod tests {
             rect(60.0, 40.0, 100.0, 60.0),
         );
         let menu = view(Some(&host), 4, ViewKind::View, rect(0.0, 0.0, 100.0, 60.0));
-        menu.state_mut().style.background_color = Color(0x2244ccff);
+        menu.state_mut().style.background_color = Color::from_srgb_u32(0x2244ccff);
         menu.state_mut().style.effects = Some(std::sync::Arc::new(Effects {
             box_shadows: vec![BoxShadow {
                 blur: Points(16.0),
                 offset_y: Points(8.0),
-                color: Color(0x0000_00cc),
+                color: Color::from_srgb_u32(0x0000_00cc),
                 ..BoxShadow::default()
             }],
             ..Effects::default()
@@ -3039,7 +3114,7 @@ mod tests {
         let root = surface.root.clone();
         let boxed = |id, frame, color| {
             let v = view(Some(&root), id, ViewKind::View, frame);
-            v.state_mut().style.background_color = Color(color);
+            v.state_mut().style.background_color = Color::from_srgb_u32(color);
             v
         };
         // Translucent, as a glass ground over the backdrop.
@@ -3049,9 +3124,9 @@ mod tests {
         draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
         let _ = surface.take_damage();
 
-        a.state_mut().style.background_color = Color(0x22cc4440);
+        a.state_mut().style.background_color = Color::from_srgb_u32(0x22cc4440);
         a.changed();
-        b.state_mut().style.background_color = Color(0x88888840);
+        b.state_mut().style.background_color = Color::from_srgb_u32(0x88888840);
         b.changed();
         let areas = changed_areas(&surface, size);
         assert_eq!(areas.len(), 2, "two areas apart: {areas:?}");
@@ -3090,7 +3165,7 @@ mod tests {
             );
             {
                 let mut s = card.state_mut();
-                s.style.background_color = Color(0xffff_ff40);
+                s.style.background_color = Color::from_srgb_u32(0xffff_ff40);
                 s.style.border_radius = Points(12.0);
                 s.style.windows_backdrop = Some(nsh_core::WindowsBackdrop::default());
             }
@@ -3130,7 +3205,7 @@ mod tests {
         let uniform = view(Some(&root), 2, ViewKind::View, rect(10.0, 10.0, 40.0, 30.0));
         {
             let mut s = uniform.state_mut();
-            s.style.background_color = Color(0x224488ff);
+            s.style.background_color = Color::from_srgb_u32(0x224488ff);
             s.style.border_radius = Points(8.0);
         }
         let into = target(&gfx, size);
@@ -3144,7 +3219,7 @@ mod tests {
         let differing = view(Some(&root), 2, ViewKind::View, rect(10.0, 10.0, 40.0, 30.0));
         {
             let mut s = differing.state_mut();
-            s.style.background_color = Color(0x224488ff);
+            s.style.background_color = Color::from_srgb_u32(0x224488ff);
             s.style.border_radius = Points(8.0);
             s.style.corner_radius.top_right = Some(Points(2.0));
         }
@@ -3175,14 +3250,14 @@ mod tests {
         );
         {
             let mut s = parent.state_mut();
-            s.style.background_color = Color(0x224488ff);
+            s.style.background_color = Color::from_srgb_u32(0x224488ff);
             s.style.border_radius = Points(12.0);
             s.style.borders.widths = Edges::all(Points(2.0));
-            s.style.borders.colors = [Color(0x112233ff); 4];
+            s.style.borders.colors = [Color::from_srgb_u32(0x112233ff); 4];
             s.style.effects = Some(std::sync::Arc::new(Effects {
                 box_shadows: vec![BoxShadow {
                     blur: Points(8.0),
-                    color: Color(0x0000_0080),
+                    color: Color::from_srgb_u32(0x0000_0080),
                     ..BoxShadow::default()
                 }],
                 ..Effects::default()
@@ -3194,21 +3269,21 @@ mod tests {
             ViewKind::View,
             rect(30.0, 30.0, 40.0, 30.0),
         );
-        near.state_mut().style.background_color = Color(0xee2222ff);
+        near.state_mut().style.background_color = Color::from_srgb_u32(0xee2222ff);
         let far = view(
             Some(&parent),
             6,
             ViewKind::View,
             rect(110.0, 40.0, 30.0, 30.0),
         );
-        far.state_mut().style.background_color = Color(0x2222eeff);
+        far.state_mut().style.background_color = Color::from_srgb_u32(0x2222eeff);
 
         let back = target(&gfx, size);
         draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
         // The near child changes; the damage around it also meets the
         // parent's own background and border, and stops short of the far
         // child.
-        near.state_mut().style.background_color = Color(0xee8822ff);
+        near.state_mut().style.background_color = Color::from_srgb_u32(0xee8822ff);
         // Around the near child (world 50..90 × 50..80), short of the far
         // child (110..140).
         let areas = [rect_f(48.0, 48.0, 44.0, 34.0)];
@@ -3242,14 +3317,14 @@ mod tests {
         );
         {
             let mut s = parent.state_mut();
-            s.style.background_color = Color(0x224488ff);
+            s.style.background_color = Color::from_srgb_u32(0x224488ff);
             s.style.border_radius = Points(10.0);
             s.style.borders.widths = Edges::all(Points(2.0));
-            s.style.borders.colors = [Color(0x112233ff); 4];
+            s.style.borders.colors = [Color::from_srgb_u32(0x112233ff); 4];
             s.style.effects = Some(std::sync::Arc::new(Effects {
                 box_shadows: vec![BoxShadow {
                     blur: Points(8.0),
-                    color: Color(0x0000_0080),
+                    color: Color::from_srgb_u32(0x0000_0080),
                     ..BoxShadow::default()
                 }],
                 ..Effects::default()
@@ -3263,11 +3338,11 @@ mod tests {
             ViewKind::View,
             rect(150.0, 20.0, 40.0, 30.0),
         );
-        child.state_mut().style.background_color = Color(0xee2222ff);
+        child.state_mut().style.background_color = Color::from_srgb_u32(0xee2222ff);
 
         let back = target(&gfx, size);
         draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
-        child.state_mut().style.background_color = Color(0x22ee22ff);
+        child.state_mut().style.background_color = Color::from_srgb_u32(0x22ee22ff);
         // The child's whole area (world 170..210 × 40..70), which misses
         // the parent's own area and its shadow's outset.
         let areas = [rect_f(168.0, 38.0, 44.0, 34.0)];
@@ -3309,11 +3384,11 @@ mod tests {
         );
         {
             let mut s = parent.state_mut();
-            s.style.background_color = Color(0x224488ff);
+            s.style.background_color = Color::from_srgb_u32(0x224488ff);
             s.style.effects = Some(std::sync::Arc::new(Effects {
                 box_shadows: vec![BoxShadow {
                     blur: Points(8.0),
-                    color: Color(0x0000_0080),
+                    color: Color::from_srgb_u32(0x0000_0080),
                     ..BoxShadow::default()
                 }],
                 ..Effects::default()
@@ -3325,7 +3400,7 @@ mod tests {
             ViewKind::View,
             rect(30.0, 30.0, 30.0, 20.0),
         );
-        child.state_mut().style.background_color = Color(0xee2222ff);
+        child.state_mut().style.background_color = Color::from_srgb_u32(0xee2222ff);
 
         let back = target(&gfx, size);
         draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
@@ -3361,25 +3436,25 @@ mod tests {
             ViewKind::View,
             rect(150.0, 50.0, 40.0, 40.0),
         );
-        sibling.state_mut().style.background_color = Color(0x2222eeff);
+        sibling.state_mut().style.background_color = Color::from_srgb_u32(0x2222eeff);
         let parent = view(
             Some(&root),
             4,
             ViewKind::View,
             rect(20.0, 20.0, 100.0, 60.0),
         );
-        parent.state_mut().style.background_color = Color(0x224488ff);
+        parent.state_mut().style.background_color = Color::from_srgb_u32(0x224488ff);
         let child = view(
             Some(&parent),
             6,
             ViewKind::View,
             rect(100.0, 40.0, 80.0, 20.0),
         );
-        child.state_mut().style.background_color = Color(0xeeee22ff);
+        child.state_mut().style.background_color = Color::from_srgb_u32(0xeeee22ff);
 
         let back = target(&gfx, size);
         draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
-        sibling.state_mut().style.background_color = Color(0x22ee22ff);
+        sibling.state_mut().style.background_color = Color::from_srgb_u32(0x22ee22ff);
         // Over the sibling only: the parent's own area (and shadow) is
         // elsewhere, the overflowing child is here.
         let areas = [rect_f(149.0, 49.0, 42.0, 42.0)];
@@ -3410,7 +3485,7 @@ mod tests {
             );
             {
                 let mut s = parent.state_mut();
-                s.style.background_color = Color(0x224488ff);
+                s.style.background_color = Color::from_srgb_u32(0x224488ff);
                 s.style.border_radius = Points(16.0);
                 s.style.overflow_hidden = true;
             }
@@ -3420,11 +3495,11 @@ mod tests {
                 ViewKind::View,
                 rect(10.0, 10.0, 140.0, 80.0),
             );
-            child.state_mut().style.background_color = Color(0xee2222ff);
+            child.state_mut().style.background_color = Color::from_srgb_u32(0xee2222ff);
             let back = target(&gfx, size);
             draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
             assert!(surface.take_damage().is_none(), "the first frame is whole");
-            child.state_mut().style.background_color = Color(0x22ee22ff);
+            child.state_mut().style.background_color = Color::from_srgb_u32(0x22ee22ff);
             let areas = changed_areas(&surface, size);
             fill_with_damage_and_compare_whole(&surface, &gfx, &back, size, &areas);
         }
@@ -3438,7 +3513,7 @@ mod tests {
             let parent = view(Some(&root), 2, ViewKind::View, rect(20.0, 20.0, 80.0, 40.0));
             {
                 let mut s = parent.state_mut();
-                s.style.background_color = Color(0x224488ff);
+                s.style.background_color = Color::from_srgb_u32(0x224488ff);
                 s.style.opacity = 0.5;
             }
             let child = view(
@@ -3447,11 +3522,11 @@ mod tests {
                 ViewKind::View,
                 rect(120.0, 20.0, 30.0, 30.0),
             );
-            child.state_mut().style.background_color = Color(0xee2222ff);
+            child.state_mut().style.background_color = Color::from_srgb_u32(0xee2222ff);
             let back = target(&gfx, size);
             draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
             assert!(surface.take_damage().is_none(), "the first frame is whole");
-            child.state_mut().style.background_color = Color(0x22ee22ff);
+            child.state_mut().style.background_color = Color::from_srgb_u32(0x22ee22ff);
             let areas = changed_areas(&surface, size);
             fill_with_damage_and_compare_whole(&surface, &gfx, &back, size, &areas);
         }
@@ -3464,7 +3539,7 @@ mod tests {
             let parent = view(Some(&root), 2, ViewKind::View, rect(20.0, 20.0, 60.0, 40.0));
             {
                 let mut s = parent.state_mut();
-                s.style.background_color = Color(0x224488ff);
+                s.style.background_color = Color::from_srgb_u32(0x224488ff);
                 s.style.transform.push(TransformKind::TranslateX, 100.0);
                 s.style.transform.push(TransformKind::Scale, 1.5);
             }
@@ -3474,11 +3549,11 @@ mod tests {
                 ViewKind::View,
                 rect(200.0, 20.0, 20.0, 20.0),
             );
-            child.state_mut().style.background_color = Color(0xee2222ff);
+            child.state_mut().style.background_color = Color::from_srgb_u32(0xee2222ff);
             let back = target(&gfx, size);
             draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
             assert!(surface.take_damage().is_none(), "the first frame is whole");
-            child.state_mut().style.background_color = Color(0x22ee22ff);
+            child.state_mut().style.background_color = Color::from_srgb_u32(0x22ee22ff);
             let areas = changed_areas(&surface, size);
             fill_with_damage_and_compare_whole(&surface, &gfx, &back, size, &areas);
         }
@@ -3492,7 +3567,7 @@ mod tests {
             let projected = view(Some(&root), 2, ViewKind::View, rect(20.0, 20.0, 80.0, 50.0));
             {
                 let mut s = projected.state_mut();
-                s.style.background_color = Color(0x224488ff);
+                s.style.background_color = Color::from_srgb_u32(0x224488ff);
                 s.style.transform.push(TransformKind::Perspective, 600.0);
                 s.style.transform.push(TransformKind::RotateY, 30.0);
             }
@@ -3504,18 +3579,18 @@ mod tests {
             )
             .state_mut()
             .style
-            .background_color = Color(0xee2222ff);
+            .background_color = Color::from_srgb_u32(0xee2222ff);
             let sibling = view(
                 Some(&root),
                 6,
                 ViewKind::View,
                 rect(150.0, 20.0, 50.0, 50.0),
             );
-            sibling.state_mut().style.background_color = Color(0x2222eeff);
+            sibling.state_mut().style.background_color = Color::from_srgb_u32(0x2222eeff);
             let back = target(&gfx, size);
             draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
             assert!(surface.take_damage().is_none(), "the first frame is whole");
-            sibling.state_mut().style.background_color = Color(0x22ee22ff);
+            sibling.state_mut().style.background_color = Color::from_srgb_u32(0x22ee22ff);
             let areas = changed_areas(&surface, size);
             fill_with_damage_and_compare_whole(&surface, &gfx, &back, size, &areas);
         }
@@ -3528,7 +3603,7 @@ mod tests {
             let blended = view(Some(&root), 2, ViewKind::View, rect(20.0, 20.0, 80.0, 50.0));
             {
                 let mut s = blended.state_mut();
-                s.style.background_color = Color(0x224488ff);
+                s.style.background_color = Color::from_srgb_u32(0x224488ff);
                 s.style.blend_mode = BlendMode::Multiply;
             }
             let child = view(
@@ -3537,11 +3612,11 @@ mod tests {
                 ViewKind::View,
                 rect(10.0, 10.0, 60.0, 30.0),
             );
-            child.state_mut().style.background_color = Color(0xee2222ff);
+            child.state_mut().style.background_color = Color::from_srgb_u32(0xee2222ff);
             let back = target(&gfx, size);
             draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
             assert!(surface.take_damage().is_none(), "the first frame is whole");
-            child.state_mut().style.background_color = Color(0x22ee22ff);
+            child.state_mut().style.background_color = Color::from_srgb_u32(0x22ee22ff);
             let areas = changed_areas(&surface, size);
             fill_with_damage_and_compare_whole(&surface, &gfx, &back, size, &areas);
         }
@@ -3565,21 +3640,21 @@ mod tests {
             ViewKind::View,
             rect(20.0, 20.0, 100.0, 60.0),
         );
-        parent.state_mut().style.background_color = Color(0x224488ff);
+        parent.state_mut().style.background_color = Color::from_srgb_u32(0x224488ff);
         let child = view(
             Some(&parent),
             4,
             ViewKind::View,
             rect(20.0, 10.0, 50.0, 30.0),
         );
-        child.state_mut().style.background_color = Color(0xee2222ff);
+        child.state_mut().style.background_color = Color::from_srgb_u32(0xee2222ff);
         // Inside the child: the item covers part of what changed.
         let item: Rc<dyn Hosted> = Rc::new(RedItem);
         parent.set_native(&item, rect(40.0, 15.0, 20.0, 15.0));
 
         let back = target(&gfx, size);
         draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
-        child.state_mut().style.background_color = Color(0x22ee22ff);
+        child.state_mut().style.background_color = Color::from_srgb_u32(0x22ee22ff);
         // The child's whole box (world 40..90 × 30..60), nothing more.
         let areas = [rect_f(39.0, 29.0, 52.0, 32.0)];
         fill_with_damage_and_compare_whole(&surface, &gfx, &back, size, &areas);
@@ -3604,7 +3679,7 @@ mod tests {
         surface.resized(size, 1.0);
         let root = surface.root.clone();
         let behind = view(Some(&root), 2, ViewKind::View, rect(0.0, 0.0, 280.0, 150.0));
-        behind.state_mut().style.background_color = Color(0x334455ff);
+        behind.state_mut().style.background_color = Color::from_srgb_u32(0x334455ff);
         let mut warnings = Vec::new();
         let mut reader_layer = || {
             let shader = nsh_core::shader::Shader::compile(
@@ -3630,12 +3705,12 @@ mod tests {
             ViewKind::View,
             rect(150.0, 20.0, 40.0, 30.0),
         );
-        child.state_mut().style.background_color = Color(0x22ee22ff);
+        child.state_mut().style.background_color = Color::from_srgb_u32(0x22ee22ff);
 
         let back = target(&gfx, size);
         draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
         assert!(surface.take_damage().is_none(), "the first frame is whole");
-        child.state_mut().style.background_color = Color(0xee2222ff);
+        child.state_mut().style.background_color = Color::from_srgb_u32(0xee2222ff);
         let areas = [rect_f(168.0, 38.0, 44.0, 34.0)];
         let (partial, whole, fresh) = backdrop_pixels(&surface, &gfx, &back, size, &areas);
         assert_eq!(partial.len(), 1, "the parent reads its backdrop once");
@@ -3650,7 +3725,7 @@ mod tests {
         surface.resized(size, 1.0);
         let root = surface.root.clone();
         let behind = view(Some(&root), 2, ViewKind::View, rect(0.0, 0.0, 280.0, 150.0));
-        behind.state_mut().style.background_color = Color(0x334455ff);
+        behind.state_mut().style.background_color = Color::from_srgb_u32(0x334455ff);
         let mut warnings = Vec::new();
         let mut reader_layer = || {
             let shader = nsh_core::shader::Shader::compile(
@@ -3681,12 +3756,12 @@ mod tests {
             ViewKind::View,
             rect(100.0, 20.0, 30.0, 20.0),
         );
-        leaf.state_mut().style.background_color = Color(0x22ee22ff);
+        leaf.state_mut().style.background_color = Color::from_srgb_u32(0x22ee22ff);
 
         let back = target(&gfx, size);
         draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
         assert!(surface.take_damage().is_none(), "the first frame is whole");
-        leaf.state_mut().style.background_color = Color(0xee2222ff);
+        leaf.state_mut().style.background_color = Color::from_srgb_u32(0xee2222ff);
         // Over the leaf outside both readers' boxes.
         let areas = [rect_f(268.0, 38.0, 34.0, 24.0)];
         let (partial, whole, fresh) = backdrop_pixels(&surface, &gfx, &back, size, &areas);
@@ -3746,7 +3821,7 @@ mod tests {
             &canvas,
             Arc::new(Drawing {
                 ops: vec![
-                    CanvasOp::FillStyle(Paint::Color(Color(0xcc2244ff))),
+                    CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xcc2244ff))),
                     CanvasOp::FillRect([
                         Num::Slot(0),
                         Num::Const(10.0),
@@ -3820,7 +3895,7 @@ mod tests {
             rect(0.0, 100.0, 200.0, 40.0),
         );
         let cell = view(Some(&row), 6, ViewKind::View, rect(10.0, 10.0, 50.0, 20.0));
-        cell.state_mut().style.background_color = Color(0x3366_ccff);
+        cell.state_mut().style.background_color = Color::from_srgb_u32(0x3366_ccff);
         let back = target(&gfx, size);
         let partial = || {
             let damage = surface.take_damage();
@@ -3873,7 +3948,7 @@ mod tests {
         let mut id = 4;
         for _ in 0..5 {
             let row = view(Some(&hidden), id, ViewKind::View, none);
-            row.state_mut().style.background_color = Color(0x3366_ccff);
+            row.state_mut().style.background_color = Color::from_srgb_u32(0x3366_ccff);
             view(Some(&row), id + 2, ViewKind::Text, none);
             id += 4;
         }
@@ -3888,7 +3963,7 @@ mod tests {
             ViewKind::View,
             rect(10.0, 10.0, 40.0, 40.0),
         );
-        child.state_mut().style.background_color = Color(0x3366_ccff);
+        child.state_mut().style.background_color = Color::from_srgb_u32(0x3366_ccff);
         assert_eq!(views_drawn(&surface, &gfx, size), 3);
         // Unless the box clips it away.
         hidden.state_mut().style.overflow_hidden = true;
@@ -4005,7 +4080,7 @@ mod tests {
                 ViewKind::View,
                 rect(0.0, 40.0 * i as f32, 200.0, 40.0),
             );
-            row.state_mut().style.background_color = Color(0x3366_ccff);
+            row.state_mut().style.background_color = Color::from_srgb_u32(0x3366_ccff);
             view(
                 Some(&row),
                 6 + 4 * i,
@@ -4175,7 +4250,7 @@ mod tests {
             {
                 let mut s = line.state_mut();
                 s.style.borders.widths.left = Points(2.0);
-                s.style.borders.colors = [Color(0xff0000ff); 4];
+                s.style.borders.colors = [Color::from_srgb_u32(0xff0000ff); 4];
                 s.style.borders.style = nsh_core::BorderStyle::Dashed;
             }
             let into = target(&gfx, size);
@@ -4201,7 +4276,7 @@ mod tests {
                 surface.resized(size, scale);
                 let root = surface.root.clone();
                 let button = view(Some(&root), 2, ViewKind::View, rect(10.0, 10.0, 40.0, 40.0));
-                button.state_mut().style.background_color = Color(0xddddddff);
+                button.state_mut().style.background_color = Color::from_srgb_u32(0xddddddff);
                 if transformed {
                     let mut s = button.state_mut();
                     s.style.transform.push(TransformKind::TranslateY, -1.0);
@@ -4219,7 +4294,7 @@ mod tests {
                 );
                 {
                     let mut s = icon.state_mut();
-                    s.style.tint_color = Some(Color(0xff0000ff));
+                    s.style.tint_color = Some(Color::from_srgb_u32(0xff0000ff));
                     s.image = Some(crate::image::ImageState::loaded_for_test(
                         (18.0 * scale).ceil() as u32,
                         18.0,

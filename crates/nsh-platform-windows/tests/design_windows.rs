@@ -149,6 +149,18 @@ const contents: Record<string, () => unknown> = {
       <View style={{ marginLeft: 16300, marginTop: 10, width: 50, height: 50, backgroundColor: "#ff0000" }} />
     </View>
   ),
+  wide: () => (
+    <View style={{ width: 2600, height: 852, backgroundColor: "#f8fafc", flexDirection: "row", padding: 16 }}>
+      <View style={{ width: 600, height: 820, backgroundColor: "#ffffff", borderRadius: 12, boxShadow: "0 4px 12px rgba(0,0,0,0.12)", padding: 16 }}>
+        <Text style={{ fontSize: 20 }}>{"Wide Profile Card"}</Text>
+        <View style={{ marginTop: 16, width: 200, height: 40, backgroundColor: "#2563eb", borderRadius: 8 }} />
+      </View>
+      <View style={{ marginLeft: 24, width: 1920, height: 820, backgroundColor: "#e2e8f0", borderRadius: 12, padding: 24 }}>
+        <View style={{ width: 400, height: 200, backgroundColor: "#ff0000" }} />
+        <View style={{ marginTop: 20, marginLeft: 1400, width: 400, height: 200, backgroundColor: "#00ff00" }} />
+      </View>
+    </View>
+  ),
 };
 
 const windows: Record<string, { close(): void }> = {};
@@ -194,7 +206,18 @@ const steps: Record<string, (m: any) => Promise<unknown>> = {
   },
   picture: async (m) => {
     try {
-      return { picture: await design.picture(m.window, m.options) };
+      const t = Date.now();
+      const picture = await design.picture(m.window, m.options);
+      return { picture, ms: Date.now() - t };
+    } catch (e: any) {
+      return { code: e.code ?? String(e.message) };
+    }
+  },
+  pictureBatch: async (m) => {
+    try {
+      const t = Date.now();
+      const batch = await design.pictureBatch(m.window, m.options);
+      return { batch, ms: Date.now() - t };
     } catch (e: any) {
       return { code: e.code ?? String(e.message) };
     }
@@ -941,6 +964,145 @@ mod tool {
         assert!(!hidden_instance(hidden["layers"].as_array().unwrap()));
     }
 
+    fn picture_batch(app: &mut App) {
+        let dir = app.dir.clone();
+        // Native premultiplied BGRA by default on `box` (100x80):
+        // red box at (10,10,40,30) -> BGRA [0, 0, 255, 255]; green at (60,40,10,10) -> BGRA [0, 255, 0, 255].
+        let p0 = dir.join("batch-bgra-0.raw");
+        let p1 = dir.join("batch-bgra-1.raw");
+        let reply = app.ask(
+            "pictureBatch",
+            json!({
+                "window": "box",
+                "options": {
+                    "scale": 1,
+                    "tiles": [
+                        { "rect": { "x": 0, "y": 0, "width": 50, "height": 80 }, "path": p0.to_string_lossy() },
+                        { "rect": { "x": 50, "y": 0, "width": 50, "height": 80 }, "path": p1.to_string_lossy() },
+                    ]
+                }
+            }),
+        );
+        let batch = &reply["batch"];
+        let tiles = batch["tiles"].as_array().unwrap();
+        assert_eq!(tiles.len(), 2, "{reply}");
+        assert_eq!(
+            (tiles[0]["width"].as_u64(), tiles[0]["height"].as_u64()),
+            (Some(50), Some(80))
+        );
+        assert_eq!(
+            (tiles[1]["width"].as_u64(), tiles[1]["height"].as_u64()),
+            (Some(50), Some(80))
+        );
+        assert!(!batch["layers"].as_array().unwrap().is_empty());
+        assert!(!batch["modules"].as_array().unwrap().is_empty());
+        let bgra0 = std::fs::read(&p0).unwrap();
+        let bgra1 = std::fs::read(&p1).unwrap();
+        assert_eq!(pixel(&bgra0, 50, 20, 20), [0, 0, 255, 255], "BGRA red tile");
+        assert_eq!(
+            pixel(&bgra1, 50, 15, 45),
+            [0, 255, 0, 255],
+            "BGRA green tile"
+        );
+
+        // includeLayers: false + format: "rgba"
+        let p2 = dir.join("batch-rgba-0.raw");
+        let reply_nl = app.ask(
+            "pictureBatch",
+            json!({
+                "window": "box",
+                "options": {
+                    "scale": 1,
+                    "includeLayers": false,
+                    "format": "rgba",
+                    "tiles": [
+                        { "rect": { "x": 10, "y": 10, "width": 40, "height": 30 }, "path": p2.to_string_lossy() },
+                    ]
+                }
+            }),
+        );
+        let batch_nl = &reply_nl["batch"];
+        assert_eq!(batch_nl["layers"], json!([]));
+        assert_eq!(batch_nl["modules"], json!([]));
+        let rgba2 = std::fs::read(&p2).unwrap();
+        assert!(
+            rgba2
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [255, 0, 0, 255])
+        );
+
+        // 2600x852 12-tile window: benchmark single-pass pictureBatch vs 12x serial picture.
+        app.ask("open", json!({ "ids": ["wide"] }));
+        let xs = [
+            (0, 514),
+            (510, 516),
+            (1022, 516),
+            (1534, 516),
+            (2046, 516),
+            (2558, 42),
+        ];
+        let ys = [(0, 514), (510, 342)];
+        let mut batch_tiles = Vec::new();
+        for (ry, &(y, h)) in ys.iter().enumerate() {
+            for (rx, &(x, w)) in xs.iter().enumerate() {
+                let idx = ry * xs.len() + rx;
+                batch_tiles.push(json!({
+                    "rect": { "x": x, "y": y, "width": w, "height": h },
+                    "path": dir.join(format!("wide-batch-{idx}.raw")).to_string_lossy(),
+                }));
+            }
+        }
+        // Warm up Readback once, then time 3 trials of single-pass batch vs 12x legacy serial.
+        let _ = app.ask(
+            "pictureBatch",
+            json!({
+                "window": "wide",
+                "options": { "scale": 1, "includeLayers": false, "tiles": batch_tiles }
+            }),
+        );
+        let mut batch_times = Vec::new();
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            let r = app.ask(
+                "pictureBatch",
+                json!({
+                    "window": "wide",
+                    "options": { "scale": 1, "includeLayers": false, "tiles": batch_tiles }
+                }),
+            );
+            assert_eq!(r["batch"]["tiles"].as_array().unwrap().len(), 12, "{r}");
+            batch_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut serial_times = Vec::new();
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            for (ry, &(y, h)) in ys.iter().enumerate() {
+                for (rx, &(x, w)) in xs.iter().enumerate() {
+                    let idx = ry * xs.len() + rx;
+                    let r = app.ask(
+                        "picture",
+                        json!({
+                            "window": "wide",
+                            "options": {
+                                "scale": 1,
+                                "rect": { "x": x, "y": y, "width": w, "height": h },
+                                "path": dir.join(format!("wide-serial-{idx}.raw")).to_string_lossy(),
+                            }
+                        }),
+                    );
+                    assert!(r.get("picture").is_some(), "{r}");
+                }
+            }
+            serial_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "design_windows: wide 2600x852 (12 tiles) pictureBatch={batch_times:.1?} ms vs serial picture()={serial_times:.1?} ms"
+        );
+        app.ask("close", json!({ "id": "wide" }));
+    }
+
     fn settle(app: &mut App) {
         let ms = |v: &Value| v["ms"].as_f64().unwrap();
         let quiet = app.ask("settleQuiet", json!({}));
@@ -1470,8 +1632,9 @@ mod tool {
             RandomState::new().hash_one(std::process::id())
         });
         let mut ran = 0;
-        let cases: [Case; 14] = [
+        let cases: [Case; 15] = [
             ("pictures", pictures),
+            ("picture-batch", picture_batch),
             ("settle", settle),
             ("loops", loops),
             ("keyframes", keyframes),

@@ -187,7 +187,7 @@ mod tests {
 
     #[test]
     fn a_drawing_paints_y_down_at_its_scale() {
-        let red = Paint::Color(Color(0xff00_00ff));
+        let red = Paint::Color(Color::from_srgb_u32(0xff00_00ff));
         // The top half red, the rest transparent.
         let ops = vec![
             CanvasOp::FillStyle(red),

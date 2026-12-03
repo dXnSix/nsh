@@ -156,14 +156,13 @@ fn the_runners_warnings_name_the_file_and_the_pointer() {
         ),
     ]);
     let root = root_config(&dir, &config(&dir), &workspace).unwrap();
-    let mut kit = Registry::ui_set("kit/native");
-    kit.roles([nsh_core::element::Role::<nsh_core::Hsla>::new("banner").declaration("", true)]);
+    let kit = Registry::ui_set("kit/native");
     let warned = theme_warnings(&root, &[SetDescription::from(&kit)]).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     for prefix in [
         "theme.json#/tokens/brand: bad-value: ",
+        "theme.json#/roles: unknown-member: ",
         "nsh.json#/themeOverrides/values/nope: undeclared-token: ",
-        "theme.json#/roles/banner: role-unmapped: ",
     ] {
         assert!(
             warned.iter().any(|w| w.starts_with(prefix)),
@@ -218,10 +217,7 @@ fn nsh_init_prints_a_theme_it_cannot_read() {
         "{warnings:?}"
     );
     let names: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
-    assert_eq!(
-        names,
-        ["nsh/tokens.d.ts", "nsh/modifiers.d.ts", "nsh/roles.d.ts"]
-    );
+    assert_eq!(names, ["nsh/tokens.d.ts", "nsh/modifiers.d.ts"]);
     // The sets' document meanwhile: `nsh/base`'s fallback.
     assert!(
         files[0].1.contains("\"primary\": string;"),

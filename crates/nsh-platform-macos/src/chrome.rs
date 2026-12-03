@@ -592,10 +592,13 @@ fn place_traffic_lights(surface: &Surface, id: NodeId, bar: &TitleBar, window: &
 /// the main window's attributes and requests.
 pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
     match command {
-        // The main window's: its attributes and requests.
+        // The main window's: its attributes, requests and captures.
         DesktopCommand::OpenWindow(_)
         | DesktopCommand::SetAttributes(_)
-        | DesktopCommand::Request(_) => crate::window::command(surface, ROOT_ID, None, command),
+        | DesktopCommand::Request(_)
+        | DesktopCommand::CaptureWindow { .. } => {
+            crate::window::command(surface, ROOT_ID, None, command)
+        }
         // As the Quit item: the standalone runner stops and returns, also
         // with its window kept hidden; an embedding app keeps its own
         // lifecycle.

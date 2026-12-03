@@ -52,7 +52,9 @@ pub(crate) fn find_all(
 }
 
 /// The text replacing match `range` (`$1`, `${name}` expanded for regexes;
-/// `$$` is a `$`). A plain query's replacement is `with` as written.
+/// `$$` is a `$`). A plain query's replacement is `with` as written. When
+/// `search.preserve_case` is set, the replacement's casing adapts to the
+/// matched text (after regex capture expansion).
 pub(crate) fn replacement(
     buffer: &Buffer,
     range: Range<usize>,
@@ -60,19 +62,25 @@ pub(crate) fn replacement(
     compiled: &mut Compiled,
     with: &str,
 ) -> String {
-    if !search.regex {
-        return with.to_owned();
-    }
-    let Ok(Some(regex)) = compiled.get(search) else {
-        return with.to_owned();
+    let replaced = if !search.regex {
+        with.to_owned()
+    } else if let Ok(Some(regex)) = compiled.get(search) {
+        // The lines the match is on are all the context `^`, `$` and `\b` look
+        // at (lines end at '\n'), so the regex sees what it saw in the whole text
+        // without building it again for every replacement.
+        let start = buffer.line_start(buffer.line_of(range.start));
+        let end = buffer.line_end(buffer.line_of(range.end));
+        let context = buffer.slice(start..end.max(range.end));
+        expand(&regex, &context, range.start - start, with)
+    } else {
+        with.to_owned()
     };
-    // The lines the match is on are all the context `^`, `$` and `\b` look
-    // at (lines end at '\n'), so the regex sees what it saw in the whole text
-    // without building it again for every replacement.
-    let start = buffer.line_start(buffer.line_of(range.start));
-    let end = buffer.line_end(buffer.line_of(range.end));
-    let context = buffer.slice(start..end.max(range.end));
-    expand(&regex, &context, range.start - start, with)
+    if search.preserve_case {
+        let matched = buffer.slice(range);
+        apply_preserve_case(&matched, &replaced)
+    } else {
+        replaced
+    }
 }
 
 /// What replacing each of `matches` (found by `search`) with `with` does:
@@ -89,17 +97,153 @@ pub(crate) fn replace_all(
         Ok(Some(regex)) if search.regex => Some(regex),
         _ => None,
     };
-    let text = regex.as_ref().map(|_| buffer.text());
+    let text = (regex.is_some() || search.preserve_case).then(|| buffer.text());
     matches
         .iter()
         .map(|range| {
-            let replaced = match (&regex, &text) {
+            let mut replaced = match (&regex, &text) {
                 (Some(regex), Some(text)) => expand(regex, text, range.start, with),
                 _ => with.to_owned(),
             };
+            if search.preserve_case
+                && let Some(matched) = text.as_deref().and_then(|t| t.get(range.clone()))
+            {
+                replaced = apply_preserve_case(matched, &replaced);
+            }
             (range.clone(), replaced)
         })
         .collect()
+}
+
+/// Adjusts `replacement`'s casing to match the casing pattern of `matched`
+/// (VS Code Preserve Case / `AB` semantics):
+/// - If `matched` is empty, `replacement` is empty, or `matched` has no cased
+///   characters, returns `replacement` unchanged.
+/// - If all cased characters in `matched` are uppercase (`URL`, `FOO_BAR`),
+///   returns `replacement.to_uppercase()`.
+/// - If all cased characters in `matched` are lowercase (`url`, `foo_bar`),
+///   returns `replacement.to_lowercase()`.
+/// - If `matched` is Title Case (`Url`, `Button`), uppercases the first cased
+///   character of `replacement` and lowercases the rest (or title-cases each
+///   whitespace-separated word when both `matched` and `replacement` are
+///   multi-word).
+/// - Otherwise (mixed / `camelCase` / `PascalCase`, e.g. `fooBar` vs `FooBar`),
+///   applies the case of `matched`'s first cased character to `replacement`'s
+///   first cased character, keeping the rest of `replacement` intact.
+pub(crate) fn apply_preserve_case(matched: &str, replacement: &str) -> String {
+    if matched.is_empty() || replacement.is_empty() {
+        return replacement.to_owned();
+    }
+
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut first_cased_upper = None;
+    let mut rest_all_lower = true;
+
+    for c in matched.chars() {
+        if c.is_uppercase() {
+            has_upper = true;
+            if first_cased_upper.is_none() {
+                first_cased_upper = Some(true);
+            } else {
+                rest_all_lower = false;
+            }
+        } else if c.is_lowercase() {
+            has_lower = true;
+            if first_cased_upper.is_none() {
+                first_cased_upper = Some(false);
+            }
+        }
+    }
+
+    let Some(first_upper) = first_cased_upper else {
+        return replacement.to_owned();
+    };
+
+    if has_upper && !has_lower {
+        return replacement.to_uppercase();
+    }
+    if has_lower && !has_upper {
+        return replacement.to_lowercase();
+    }
+    if first_upper && rest_all_lower {
+        return title_case_single(replacement);
+    }
+    if is_multi_word_title_case(matched) && replacement.chars().any(char::is_whitespace) {
+        return title_case_words(replacement);
+    }
+    apply_first_cased(replacement, first_upper)
+}
+
+fn title_case_single(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut titled = false;
+    for c in s.chars() {
+        if !titled && (c.is_uppercase() || c.is_lowercase()) {
+            out.extend(c.to_uppercase());
+            titled = true;
+        } else {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out
+}
+
+fn is_multi_word_title_case(s: &str) -> bool {
+    let mut cased_words = 0usize;
+    for word in s.split_whitespace() {
+        let mut first_upper = None;
+        for c in word.chars() {
+            if c.is_uppercase() {
+                if first_upper.is_none() {
+                    first_upper = Some(true);
+                } else {
+                    return false;
+                }
+            } else if c.is_lowercase() && first_upper.is_none() {
+                return false;
+            }
+        }
+        if first_upper == Some(true) {
+            cased_words += 1;
+        }
+    }
+    cased_words >= 2
+}
+
+fn title_case_words(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut word_titled = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            out.push(c);
+            word_titled = false;
+        } else if !word_titled && (c.is_uppercase() || c.is_lowercase()) {
+            out.extend(c.to_uppercase());
+            word_titled = true;
+        } else {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out
+}
+
+fn apply_first_cased(s: &str, upper: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut done = false;
+    for c in s.chars() {
+        if !done && (c.is_uppercase() || c.is_lowercase()) {
+            if upper {
+                out.extend(c.to_uppercase());
+            } else {
+                out.extend(c.to_lowercase());
+            }
+            done = true;
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The index of the first match at or after `offset` (wrapping to 0).
@@ -459,5 +603,174 @@ mod tests {
         let scope = [9..12, 2..6];
         assert_eq!(within(matches.clone(), &scope), vec![3..5, 9..9, 10..12]);
         assert_eq!(within(matches, &[]), Vec::<Range<usize>>::new());
+    }
+
+    #[test]
+    fn preserve_case_defaults_to_false() {
+        assert!(!EditorSearch::default().preserve_case);
+        assert!(!EditorSearch::new("foo").preserve_case);
+    }
+
+    #[test]
+    fn apply_preserve_case_patterns() {
+        // ALL CAPS
+        assert_eq!(apply_preserve_case("URL", "uri"), "URI");
+        assert_eq!(apply_preserve_case("FOO_BAR", "baz_qux"), "BAZ_QUX");
+        assert_eq!(apply_preserve_case("A", "bar"), "BAR");
+
+        // all lower
+        assert_eq!(apply_preserve_case("url", "URI"), "uri");
+        assert_eq!(apply_preserve_case("foo_bar", "BAZ_QUX"), "baz_qux");
+        assert_eq!(apply_preserve_case("a", "BAR"), "bar");
+
+        // Title Case (single-word and multi-word)
+        assert_eq!(apply_preserve_case("Url", "uri"), "Uri");
+        assert_eq!(apply_preserve_case("Url", "URI"), "Uri");
+        assert_eq!(apply_preserve_case("Button", "CARD"), "Card");
+        assert_eq!(
+            apply_preserve_case("Hello World", "good morning"),
+            "Good Morning"
+        );
+        assert_eq!(
+            apply_preserve_case("Hello World", "GOOD MORNING"),
+            "Good Morning"
+        );
+
+        // camelCase & PascalCase
+        assert_eq!(apply_preserve_case("fooBar", "BazQux"), "bazQux");
+        assert_eq!(apply_preserve_case("fooBar", "bazQux"), "bazQux");
+        assert_eq!(apply_preserve_case("FooBar", "bazQux"), "BazQux");
+        assert_eq!(apply_preserve_case("FooBar", "BazQux"), "BazQux");
+        assert_eq!(
+            apply_preserve_case("getUserName", "FetchProfile"),
+            "fetchProfile"
+        );
+        assert_eq!(
+            apply_preserve_case("GetUserName", "fetchProfile"),
+            "FetchProfile"
+        );
+
+        // Unicode
+        assert_eq!(apply_preserve_case("ÉCOLE", "collège"), "COLLÈGE");
+        assert_eq!(apply_preserve_case("école", "COLLÈGE"), "collège");
+        assert_eq!(apply_preserve_case("École", "COLLÈGE"), "Collège");
+        assert_eq!(apply_preserve_case("éCole", "Collège"), "collège");
+        assert_eq!(apply_preserve_case("ÉCole", "collège"), "Collège");
+
+        // Empty, digits, punctuation, and uncased scripts leave replacement unchanged
+        assert_eq!(apply_preserve_case("", "Bar"), "Bar");
+        assert_eq!(apply_preserve_case("URL", ""), "");
+        assert_eq!(apply_preserve_case("12345", "Bar"), "Bar");
+        assert_eq!(apply_preserve_case("---_...", "Bar"), "Bar");
+        assert_eq!(apply_preserve_case("世界", "Bar"), "Bar");
+    }
+
+    #[test]
+    fn replacement_and_replace_all_with_preserve_case() {
+        let buffer = Buffer::new("URL url Url fooBar FooBar");
+
+        // preserve_case = true on plain literal search (single replacement & replace_all)
+        let mut s = search("url");
+        s.preserve_case = true;
+        let mut compiled = Compiled::default();
+        let matches = find_all(&buffer, &s, &mut compiled, 10).unwrap();
+        assert_eq!(matches, vec![0..3, 4..7, 8..11]);
+        assert_eq!(
+            replacement(&buffer, matches[0].clone(), &s, &mut compiled, "uri"),
+            "URI"
+        );
+        assert_eq!(
+            replacement(&buffer, matches[1].clone(), &s, &mut compiled, "URI"),
+            "uri"
+        );
+        assert_eq!(
+            replacement(&buffer, matches[2].clone(), &s, &mut compiled, "URI"),
+            "Uri"
+        );
+        let edits = replace_all(&buffer, &matches, &s, &mut compiled, "uri");
+        assert_eq!(
+            edits,
+            vec![
+                (0..3, "URI".to_owned()),
+                (4..7, "uri".to_owned()),
+                (8..11, "Uri".to_owned()),
+            ]
+        );
+
+        // preserve_case = true on camelCase / PascalCase
+        let mut camel = search("foobar");
+        camel.preserve_case = true;
+        let camel_matches = find_all(&buffer, &camel, &mut compiled, 10).unwrap();
+        let camel_edits = replace_all(&buffer, &camel_matches, &camel, &mut compiled, "BazQux");
+        assert_eq!(
+            camel_edits,
+            vec![(12..18, "bazQux".to_owned()), (19..25, "BazQux".to_owned()),]
+        );
+
+        // preserve_case = false keeps exact replacement casing
+        let plain = search("url");
+        let plain_edits = replace_all(&buffer, &matches, &plain, &mut compiled, "Uri");
+        assert_eq!(
+            plain_edits,
+            vec![
+                (0..3, "Uri".to_owned()),
+                (4..7, "Uri".to_owned()),
+                (8..11, "Uri".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn regex_capture_replacement_with_preserve_case() {
+        let buffer = Buffer::new("OLD_ITEM old_item Old_item");
+        let mut re = search(r"old_(?P<item>\w+)");
+        re.regex = true;
+        re.preserve_case = true;
+        let mut compiled = Compiled::default();
+        let matches = find_all(&buffer, &re, &mut compiled, 10).unwrap();
+        assert_eq!(matches.len(), 3);
+
+        // Single replacement applies preserve_case after capture expansion
+        assert_eq!(
+            replacement(
+                &buffer,
+                matches[0].clone(),
+                &re,
+                &mut compiled,
+                "new_${item}"
+            ),
+            "NEW_ITEM"
+        );
+        assert_eq!(
+            replacement(
+                &buffer,
+                matches[1].clone(),
+                &re,
+                &mut compiled,
+                "NEW_${item}"
+            ),
+            "new_item"
+        );
+        assert_eq!(
+            replacement(
+                &buffer,
+                matches[2].clone(),
+                &re,
+                &mut compiled,
+                "NEW_${item}"
+            ),
+            "New_item"
+        );
+
+        // Batch replace_all with regex captures + preserve_case
+        let edits = replace_all(&buffer, &matches, &re, &mut compiled, "new_$1");
+        assert_eq!(
+            edits,
+            vec![
+                (0..8, "NEW_ITEM".to_owned()),
+                (9..17, "new_item".to_owned()),
+                (18..26, "New_item".to_owned()),
+            ]
+        );
     }
 }

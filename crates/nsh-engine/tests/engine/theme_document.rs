@@ -2,9 +2,10 @@
 //! theme document. Documents are never merged: the first set's is active,
 //! the other's unused, and the app's own document replaces both. Typed keys
 //! read the active document's tokens and `update_tokens` changes them;
-//! `nsh-base`'s `theme()` draws through the roles the document maps
-//! (`popover` is the design system's `surface-overlay`); an embedding app's
-//! overrides are a patch over the active document.
+//! `nsh-base`'s `theme()` reads the tokens of its fields' names, which the
+//! document refers to its own (`popover` is the design system's
+//! `surface-overlay`); an embedding app's overrides are a patch over the
+//! active document.
 
 use std::time::Duration;
 
@@ -21,8 +22,9 @@ use crate::ChannelSink;
 const DS: &str = r##"{
     "tokens": {
         "surface-overlay": { "kind": "color", "value": "#111111" },
-        "action": { "kind": "color", "value": "#222222" } },
-    "roles": { "popover": "surface-overlay", "primary": "action" }
+        "action": { "kind": "color", "value": "#222222" },
+        "popover": { "kind": "color", "value": "{surface-overlay}" },
+        "primary": { "kind": "color", "value": "{action}" } }
 }"##;
 
 const ODDS: &str = r##"{
@@ -30,13 +32,14 @@ const ODDS: &str = r##"{
 }"##;
 
 /// The app's document: both sets' tokens, its own values, the design
-/// system's roles.
+/// system's references.
 const APP: &str = r##"{
     "tokens": {
         "surface-overlay": { "kind": "color", "value": "#333333" },
         "action": { "kind": "color", "value": "#444444" },
-        "odds-up": { "kind": "color", "value": "#00ff00" } },
-    "roles": { "popover": "surface-overlay", "primary": "action" }
+        "odds-up": { "kind": "color", "value": "#00ff00" },
+        "popover": { "kind": "color", "value": "{surface-overlay}" },
+        "primary": { "kind": "color", "value": "{action}" } }
 }"##;
 
 const OVERLAY: TokenKey<nsh_core::Hsla> = TokenKey::new("surface-overlay");
@@ -45,7 +48,7 @@ const UP: TokenKey<nsh_core::Hsla> = TokenKey::new("odds-up");
 
 fn hex(c: Option<impl Into<AdaptiveColor>>) -> String {
     c.map_or("none".to_owned(), |c| {
-        format!("{:06x}", Color::from(c.into().light).0 >> 8)
+        format!("{:06x}", Color::from(c.into().light).to_srgb_u32() >> 8)
     })
 }
 
@@ -150,14 +153,13 @@ fn the_first_sets_document_is_active_and_the_others_unused() {
 }
 
 #[test]
-fn the_apps_document_replaces_the_sets_and_base_draws_through_its_roles() {
+fn the_apps_document_replaces_the_sets_and_base_draws_with_its_tokens() {
     let (_engine, rx) = start(true, None);
     let seen = texts(&rx);
     assert_eq!(
         seen,
         [
-            // The app's document; `primary` is a role it maps onto
-            // `action`.
+            // The app's document; its `primary` refers to `action`.
             "overlay 333333 action 444444 up 00ff00 popover 333333 primary 444444",
             // `update_tokens` changes the token the key sets.
             "overlay 333333 action 0000ff up 00ff00 popover 333333 primary 0000ff",
@@ -166,10 +168,10 @@ fn the_apps_document_replaces_the_sets_and_base_draws_through_its_roles() {
 }
 
 /// The embedding app's overrides are a patch over the active document: a
-/// value recolors its token and the role mapped onto it; a name the
+/// value recolors its token and the one that refers to it; a name the
 /// document lacks is left out.
 #[test]
-fn the_hosts_overrides_recolor_a_token_and_the_role_mapped_onto_it() {
+fn the_hosts_overrides_recolor_a_token_and_the_one_referring_to_it() {
     let (_engine, rx) = start(
         true,
         Some(r##"{ "values": { "surface-overlay": "#abcdef", "brand": "#000000" } }"##),

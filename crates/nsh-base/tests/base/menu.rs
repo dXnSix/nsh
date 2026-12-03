@@ -137,7 +137,7 @@ fn start_on(root: Root, os: Os) -> App {
                     seen.backgrounds
                         .entry(*id)
                         .or_default()
-                        .push(style.background_color.0);
+                        .push(style.background_color.to_srgb_u32());
                     touched.push(*id);
                 }
                 _ => {}

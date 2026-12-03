@@ -369,7 +369,10 @@ impl AnimatedNode {
                 Output::Colors(
                     colors
                         .iter()
-                        .map(|c| crate::style::Color::from(if dark { c.dark } else { c.light }).0)
+                        .map(|c| {
+                            crate::style::Color::from(if dark { c.dark } else { c.light })
+                                .to_srgb_u32()
+                        })
                         .collect(),
                 )
             }

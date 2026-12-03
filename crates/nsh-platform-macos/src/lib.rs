@@ -30,6 +30,7 @@ mod app;
 mod blur;
 mod box_none;
 mod canvas;
+mod capture;
 mod chrome;
 mod decor;
 #[cfg(feature = "dev")]

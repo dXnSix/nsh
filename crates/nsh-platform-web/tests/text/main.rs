@@ -43,7 +43,7 @@ mod encode {
     }
 
     pub(crate) fn css_color(c: Color) -> String {
-        format!("#{:08x}", c.0)
+        format!("#{:08x}", c.to_srgb_u32())
     }
 
     pub(crate) fn css_transform(_: &Transform, value: impl Fn(usize) -> Option<f32>) -> String {

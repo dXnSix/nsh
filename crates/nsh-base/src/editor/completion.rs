@@ -455,6 +455,61 @@ struct Menu {
     kinds: bool,
 }
 
+/// Whether typing `text` at the primary caret (which must be empty) ended with
+/// one of `triggers` in the buffer.
+pub(crate) fn match_trigger<S: AsRef<str>>(
+    st: &State,
+    triggers: &[S],
+    text: &str,
+) -> Option<String> {
+    let primary = st.selections.primary();
+    if !primary.is_empty() {
+        return None;
+    }
+    let caret = primary.head;
+    triggers
+        .iter()
+        .map(AsRef::as_ref)
+        .find(|t| {
+            !t.is_empty()
+                && text.ends_with(t.chars().next_back().unwrap_or(' '))
+                && caret >= t.len()
+                && st.buffer.slice(caret - t.len()..caret) == *t
+        })
+        .map(str::to_owned)
+}
+
+/// Resolves an explicit completion item `range` (authored at `request_pos`)
+/// into current buffer byte offsets after `range_delta` UTF-16 code units were
+/// inserted (`> 0`) or deleted (`< 0`) within the session's word.
+pub(crate) fn resolve_item_range(
+    st: &State,
+    range: EditorRange,
+    request_pos: EditorPosition,
+    range_delta: i64,
+) -> Range<usize> {
+    let (mut start, mut end) = if range.start <= range.end {
+        (range.start, range.end)
+    } else {
+        (range.end, range.start)
+    };
+    if range_delta != 0 {
+        if start.line == request_pos.line && start.column > request_pos.column {
+            start.column = ((start.column as i64) + range_delta).max(0) as u32;
+        }
+        if end.line == request_pos.line && end.column >= request_pos.column {
+            let min_col = if start.line == end.line {
+                start.column as i64
+            } else {
+                0
+            };
+            end.column = ((end.column as i64) + range_delta).max(min_col) as u32;
+        }
+    }
+    let (a, b) = (st.offset_of(start), st.offset_of(end));
+    a.min(b)..a.max(b)
+}
+
 /// A completion session.
 #[derive(Debug)]
 struct Session {
@@ -462,6 +517,13 @@ struct Session {
     id: u32,
     /// Where the query starts.
     query_start: usize,
+    /// The primary caret position when the active request was issued.
+    request_pos: EditorPosition,
+    /// The primary caret's UTF-16 column after the last observed edit or move.
+    last_caret_col: u32,
+    /// Net UTF-16 column delta from edits inside the session's word since
+    /// `request_pos`.
+    range_delta: i64,
     trigger: EditorCompletionTrigger,
     /// The buffer's version the session was last checked at.
     version: u64,
@@ -629,26 +691,14 @@ impl Ed {
         }
         let next = {
             let st = self.st.borrow();
-            let inner = self.completion.inner.borrow();
+            let mut inner = self.completion.inner.borrow_mut();
             let primary = st.selections.primary();
             let caret = primary.head;
             let last = text.chars().next_back();
-            let trigger = (primary.is_empty())
-                .then(|| {
-                    self.props
-                        .completion_trigger_characters
-                        .with_untracked(|all| {
-                            all.iter()
-                                .find(|t| {
-                                    !t.is_empty()
-                                        && caret >= t.len()
-                                        && st.buffer.slice(caret - t.len()..caret) == t.as_str()
-                                        && text.ends_with(t.chars().next_back().unwrap_or(' '))
-                                })
-                                .map(|t| t.to_string())
-                        })
-                })
-                .flatten();
+            let trigger = self
+                .props
+                .completion_trigger_characters
+                .with_untracked(|all| match_trigger(&st, all, text));
             if let Some(character) = trigger {
                 Next::Request(
                     caret,
@@ -657,11 +707,16 @@ impl Ed {
                     false,
                 )
             } else if last.is_some_and(|c| st.language.is_word_char(c)) && primary.is_empty() {
-                match &inner.session {
+                match &mut inner.session {
                     Some(s) if holds(&st, s.query_start) => {
                         match s.menu.as_ref().is_some_and(|m| m.incomplete) {
                             true => Next::Request(s.query_start, s.trigger, None, true),
-                            false => Next::Refine,
+                            false => {
+                                let now_col = st.position(caret).column;
+                                s.range_delta += (now_col as i64) - (s.last_caret_col as i64);
+                                s.last_caret_col = now_col;
+                                Next::Refine
+                            }
                         }
                     }
                     _ => {
@@ -708,15 +763,21 @@ impl Ed {
         self.hide_inline_completion();
         let keep = {
             let st = self.st.borrow();
-            let inner = self.completion.inner.borrow();
-            match &inner.session {
+            let mut inner = self.completion.inner.borrow_mut();
+            match &mut inner.session {
                 None => return,
                 Some(s) => {
                     let caret = st.primary_head();
-                    changes.iter().all(|c| c.range.start >= s.query_start)
+                    let ok = changes.iter().all(|c| c.range.start >= s.query_start)
                         && holds(&st, s.query_start)
                         // A word deleted back to its start was given up.
-                        && !(s.trigger == EditorCompletionTrigger::Typing && caret == s.query_start)
+                        && !(s.trigger == EditorCompletionTrigger::Typing && caret == s.query_start);
+                    if ok {
+                        let now_col = st.position(caret).column;
+                        s.range_delta += (now_col as i64) - (s.last_caret_col as i64);
+                        s.last_caret_col = now_col;
+                    }
+                    ok
                 }
             }
         };
@@ -747,10 +808,16 @@ impl Ed {
         self.hide_inline_completion();
         let keep = {
             let st = self.st.borrow();
-            let inner = self.completion.inner.borrow();
-            match &inner.session {
+            let mut inner = self.completion.inner.borrow_mut();
+            match &mut inner.session {
                 None => return,
-                Some(s) => holds(&st, s.query_start),
+                Some(s) => {
+                    let ok = holds(&st, s.query_start);
+                    if ok {
+                        s.last_caret_col = st.position(st.primary_head()).column;
+                    }
+                    ok
+                }
             }
         };
         match keep {
@@ -783,16 +850,23 @@ impl Ed {
             inner.last_id += 1;
             let id = inner.last_id;
             let caret = st.primary_head();
+            let request_pos = st.position(caret);
             let version = st.buffer.version();
             match &mut inner.session {
                 Some(s) if again => {
                     s.id = id;
+                    s.request_pos = request_pos;
+                    s.last_caret_col = request_pos.column;
+                    s.range_delta = 0;
                     s.version = version;
                 }
                 _ => {
                     inner.session = Some(Session {
                         id,
                         query_start,
+                        request_pos,
+                        last_caret_col: request_pos.column,
+                        range_delta: 0,
                         trigger,
                         version,
                         menu: None,
@@ -802,7 +876,7 @@ impl Ed {
             EditorCompletionRequest {
                 id,
                 offset: utf16_offset(&st.buffer, caret),
-                position: st.position(caret),
+                position: request_pos,
                 query: st.buffer.slice(query_start..caret),
                 query_start: utf16_offset(&st.buffer, query_start),
                 trigger,
@@ -986,10 +1060,7 @@ impl Ed {
             let item = menu.items[hit.index].clone();
             let caret = st.primary_head();
             let range = match item.range {
-                Some(r) => {
-                    let (a, b) = (st.offset_of(r.start), st.offset_of(r.end));
-                    a.min(b)..a.max(b)
-                }
+                Some(r) => resolve_item_range(&st, r, s.request_pos, s.range_delta),
                 None => s.query_start..caret,
             };
             let text = item
@@ -1750,6 +1821,81 @@ mod tests {
         assert_eq!(
             edits,
             vec![(0..2, "foo".to_string()), (3..5, "foo".to_string())]
+        );
+    }
+
+    #[test]
+    fn trigger_characters_match_hyphen_colon_and_slash_in_tsx() {
+        let triggers = [".", "<", "\"", "'", "`", "{", "-", ":", "/"];
+
+        let mut st = state(r#"<View class="gap-" />"#);
+        caret(&mut st, 17); // right after `-`
+        assert_eq!(match_trigger(&st, &triggers, "-"), Some("-".to_string()));
+
+        let mut st = state(r#"<View class="hover:" />"#);
+        caret(&mut st, 19); // right after `:`
+        assert_eq!(match_trigger(&st, &triggers, ":"), Some(":".to_string()));
+
+        let mut st = state(r#"<View class="hover:bg-surface-panel1/" />"#);
+        caret(&mut st, 37); // right after `/`
+        assert_eq!(match_trigger(&st, &triggers, "/"), Some("/".to_string()));
+
+        // Word characters after a trigger keep the session alive locally.
+        let mut st = state(r#"<View class="hover:bg-surface" />"#);
+        let after_hyphen = 22;
+        caret(&mut st, 29); // after `surface`
+        assert!(holds(&st, after_hyphen));
+
+        // Multi-byte UTF-8 text does not falsely match or panic on ASCII triggers.
+        let mut st = state("č");
+        caret(&mut st, "č".len());
+        assert_eq!(match_trigger(&st, &triggers, "č"), None);
+    }
+
+    #[test]
+    fn explicit_range_replaces_full_token_and_tracks_typing_and_backspace() {
+        // 1. Trigger `-` in `class="gap-"`, explicit range covers `gap-` (cols 13..17).
+        let mut st = state(r#"<View class="gap-" />"#);
+        let req_pos = EditorPosition::new(0, 17);
+        let item_range = EditorRange::new(EditorPosition::new(0, 13), req_pos);
+        caret(&mut st, 17);
+        let resolved = resolve_item_range(&st, item_range, req_pos, 0);
+        let edits = completion_edits(&st, resolved, "gap-gap4");
+        st.editing(1, |e| e.replace(edits));
+        assert_eq!(st.buffer.text(), r#"<View class="gap-gap4" />"#);
+
+        // 2. User types `ga` after `-` (delta = +2) before accepting item whose
+        //    range was computed at `gap-`: full `gap-ga` is replaced cleanly
+        //    without duplicating `gap-` or leaving trailing `ga`.
+        let mut st = state(r#"<View class="gap-ga" />"#);
+        caret(&mut st, 19);
+        let resolved = resolve_item_range(&st, item_range, req_pos, 2);
+        let edits = completion_edits(&st, resolved, "gap-gap4");
+        st.editing(1, |e| e.replace(edits));
+        assert_eq!(st.buffer.text(), r#"<View class="gap-gap4" />"#);
+
+        // 3. User backspaces `a` from `gap-ga` (delta = -1) before accepting
+        //    item whose range was computed at `gap-ga`: closing `"` stays intact.
+        let mut st = state(r#"<View class="gap-g" />"#);
+        let req_pos_ga = EditorPosition::new(0, 19);
+        let range_ga = EditorRange::new(EditorPosition::new(0, 13), req_pos_ga);
+        caret(&mut st, 18);
+        let resolved = resolve_item_range(&st, range_ga, req_pos_ga, -1);
+        let edits = completion_edits(&st, resolved, "gap-gap4");
+        st.editing(1, |e| e.replace(edits));
+        assert_eq!(st.buffer.text(), r#"<View class="gap-gap4" />"#);
+
+        // 4. Variant + multi-hyphen token `hover:bg-surface-` -> `hover:bg-surface-panel1`.
+        let mut st = state(r#"<View class="hover:bg-surface-pan" />"#);
+        let req_pos_var = EditorPosition::new(0, 30); // right after `hover:bg-surface-`
+        let range_var = EditorRange::new(EditorPosition::new(0, 13), req_pos_var);
+        caret(&mut st, 33); // after `pan` (delta = +3)
+        let resolved = resolve_item_range(&st, range_var, req_pos_var, 3);
+        let edits = completion_edits(&st, resolved, "hover:bg-surface-panel1");
+        st.editing(1, |e| e.replace(edits));
+        assert_eq!(
+            st.buffer.text(),
+            r#"<View class="hover:bg-surface-panel1" />"#
         );
     }
 }

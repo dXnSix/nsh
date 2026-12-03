@@ -1,7 +1,7 @@
 //! The design tokens classes resolve against: Tailwind CSS v4.1's default
 //! theme (`theme.css`) in points (1rem = 16pt), extended by the app's
-//! `nsh.json` (`"tailwind": { ... }`), and the app's theme, read through
-//! roles by the namespaces of [`NAMESPACES`] ([`ClassTokens`]).
+//! `nsh.json` (`"tailwind": { ... }`), and the app's theme tokens directly
+//! indexed by `ValueType` ([`ClassTokens`]).
 
 use std::{
     fmt::Write,
@@ -70,34 +70,38 @@ pub struct Theme {
     tokens: Option<Arc<ClassTokens>>,
 }
 
-/// One of Tailwind's theme namespaces (`docs/dev/theme-format.md`,
-/// TW-ROLES): the utilities whose value it is, the prefix of the roles they
-/// read and the value types those roles may resolve to. `<utility>-<n>`
-/// reads the role `<role><n>` (`rounded-card`: `radius-card`).
+/// One of Tailwind's theme namespaces: the utilities whose value it is, the
+/// optional token prefix stripped for convenience (`radius-card` → `rounded-card`),
+/// and the value types it accepts.
 #[derive(Debug)]
 pub(crate) struct Namespace {
     /// The utilities (`rounded`, `rounded-t`, …).
     pub(crate) utilities: &'static [&'static str],
-    /// The roles' prefix (`radius-`).
-    pub(crate) role: &'static str,
-    /// The value types its roles may resolve to; a role resolving to
-    /// another is skipped for this namespace.
+    /// The optional token prefix stripped when serving names (`radius-`).
+    pub(crate) prefix: &'static str,
+    /// The value types its utilities accept.
     pub(crate) accepts: &'static [ValueType],
 }
 
 const RADIUS: usize = 0;
 const SPACING: usize = 1;
 const TEXT: usize = 2;
+const FONT: usize = 3;
+const FONT_WEIGHT: usize = 4;
 const TRACKING: usize = 5;
+const LEADING: usize = 6;
 const BLUR: usize = 7;
+const DURATION: usize = 8;
+const EASE: usize = 9;
 const SHADOW: usize = 10;
+const BG_IMAGE: usize = 11;
 /// The bare colors' row after [`NAMESPACES`]: `<utility>-<n>[/alpha]`
-/// reads the color role `<n>`, whatever the utility.
+/// reads the color token `<n>`, whatever the utility.
 const COLOR: usize = NAMESPACES.len();
 /// The rows a name can be served in: each namespace's, then the colors'.
 const ROWS: usize = COLOR + 1;
 
-/// Tailwind's theme namespaces as the theme's roles serve them (TW-ROLES).
+/// Tailwind's theme namespaces as the theme's tokens serve them.
 /// The rows sharing a utility are tried in their order here (`font-<n>`: a
 /// font, then a weight). The bare colors are no row of it: any utility
 /// reads one ([`COLOR`]).
@@ -120,7 +124,7 @@ pub(crate) const NAMESPACES: &[Namespace] = &[
             "rounded-es",
             "rounded-ee",
         ],
-        role: "radius-",
+        prefix: "radius-",
         accepts: &[ValueType::Number],
     },
     Namespace {
@@ -185,71 +189,60 @@ pub(crate) const NAMESPACES: &[Namespace] = &[
             "scroll-pb",
             "scroll-pl",
         ],
-        role: "spacing-",
+        prefix: "spacing-",
         accepts: &[ValueType::Number],
     },
     Namespace {
         utilities: &["text"],
-        role: "text-",
+        prefix: "text-",
         accepts: &[ValueType::Typography, ValueType::Number],
     },
     Namespace {
         utilities: &["font"],
-        role: "font-",
+        prefix: "font-",
         accepts: &[ValueType::Font],
     },
     Namespace {
         utilities: &["font"],
-        role: "font-weight-",
+        prefix: "font-weight-",
         accepts: &[ValueType::Number],
     },
     Namespace {
         utilities: &["tracking"],
-        role: "tracking-",
+        prefix: "tracking-",
         accepts: &[ValueType::Number],
     },
     Namespace {
         utilities: &["leading"],
-        role: "leading-",
+        prefix: "leading-",
         accepts: &[ValueType::Number],
     },
     Namespace {
         utilities: &["blur", "backdrop-blur"],
-        role: "blur-",
+        prefix: "blur-",
         accepts: &[ValueType::Number, ValueType::Blur],
     },
     Namespace {
         utilities: &["duration", "delay"],
-        role: "duration-",
+        prefix: "duration-",
         accepts: &[ValueType::Duration],
     },
     Namespace {
         utilities: &["ease"],
-        role: "ease-",
+        prefix: "ease-",
         accepts: &[ValueType::Easing],
     },
     Namespace {
         utilities: &["shadow"],
-        role: "shadow-",
+        prefix: "shadow-",
         accepts: &[ValueType::Shadow],
     },
     Namespace {
         utilities: &["bg"],
-        role: "background-image-",
+        prefix: "background-image-",
         accepts: &[ValueType::Gradient],
     },
 ];
-
-/// [`NAMESPACES`] as role patterns, which the core checks and resolves a
-/// theme's role mappings against (`nsh_theme::check_roles`,
-/// `nsh_theme::resolve_role`): a mapping such as `radius-card` is known and
-/// type-checked without any set declaring it.
-pub(crate) fn role_patterns() -> Vec<nsh_theme::RolePattern> {
-    NAMESPACES
-        .iter()
-        .map(|ns| nsh_theme::RolePattern::new(ns.role, ns.accepts))
-        .collect()
-}
 
 /// The rows a class of `utility` (`rounded-t`, `text`; without a minus)
 /// reads, in their precedence (TW-ROLES): its namespaces, then a color,
@@ -282,33 +275,28 @@ fn unit(row: usize) -> &'static str {
     }
 }
 
-/// The app's theme as classes read it: a copy of the token map and of the
-/// resolved roles (`crate::element::Tokens`), and per row of
-/// [`NAMESPACES`] (and the bare colors) the names its roles serve.
+/// The app's theme as classes read it: a copy of the token map
+/// (`crate::element::Tokens`), and per row of [`NAMESPACES`] (and bare colors)
+/// the class suffix names served directly by matching tokens.
 ///
-/// A namespaced class reads the role of its namespaced name, resolved as
-/// [`crate::element::Tokens::role_by_name`] resolves it: the token a theme
-/// maps it onto, else the token of its own name, of a type its namespace
-/// accepts (`rounded-card` reads `radius-card`; `bg-popover` the color role
-/// `popover`; `shadow-raised` `shadow-raised`). A variable (`bg-(--popover)`)
-/// reads the role of its name, whatever its type. The theme wins over
-/// Tailwind's built-in value of a class (`shadow-md`), as Tailwind 4's
-/// `@theme` does.
+/// Every declared token is served directly into the rows matching its
+/// [`ValueType`], under both its full name and (when prefixed) stripped of the
+/// namespace's prefix (`gap-gap2` matches token `gap2` or `spacing-gap2`;
+/// `rounded-default` matches `radius-default` or `default`; `text-h1` matches
+/// typography token `h1` or `text-h1`). A variable (`p-(--acme.space.md)`,
+/// `bg-(--brand/primary)`) reads any token by exact name whose `ValueType` fits
+/// the utility. The theme wins over Tailwind's built-in value of a class
+/// (`shadow-md`), as Tailwind 4's `@theme` does.
 ///
 /// A class is parsed with the values of now, one rule each; when the tokens
-/// change, only the classes that read one whose value or mapping changed
-/// are parsed again ([`super::deps::THEME`]).
+/// change, only the classes that read a changed token are parsed again
+/// ([`super::deps::THEME`]).
 #[derive(Debug, Clone)]
 pub(crate) struct ClassTokens {
     /// The tokens by name.
     values: FxHashMap<Box<str>, Token>,
-    /// Each role that resolves to a token, by the role's name, with the
-    /// token's: every role a layer maps and every token's own name, as
-    /// [`crate::element::Tokens::role_by_name`] resolves them.
-    roles: FxHashMap<Box<str>, Box<str>>,
-    /// Per row (each of [`NAMESPACES`], then [`COLOR`]): each name `<n>`
-    /// whose role resolves to a token of a type the row accepts, with that
-    /// token's name.
+    /// Per row (each of [`NAMESPACES`], then [`COLOR`]): each class suffix `<n>`
+    /// served by a token of a type the row accepts, mapped to that token's name.
     rows: Vec<FxHashMap<Box<str>, Box<str>>>,
     /// The served names by their last segment (`foreground` for
     /// `muted-foreground`), with the rows serving each (a bit per row): a
@@ -321,7 +309,6 @@ impl Default for ClassTokens {
     fn default() -> Self {
         Self {
             values: FxHashMap::default(),
-            roles: FxHashMap::default(),
             rows: vec![FxHashMap::default(); ROWS],
             by_last: FxHashMap::default(),
         }
@@ -329,9 +316,9 @@ impl Default for ClassTokens {
 }
 
 impl PartialEq for ClassTokens {
-    /// The same tokens and roles: the rows follow from them.
+    /// The same tokens: the rows follow from them.
     fn eq(&self, other: &Self) -> bool {
-        self.values == other.values && self.roles == other.roles
+        self.values == other.values
     }
 }
 
@@ -339,45 +326,60 @@ static DEFAULT_TOKENS: LazyLock<Arc<ClassTokens>> =
     LazyLock::new(|| Arc::new(ClassTokens::new(&crate::element::Tokens::default())));
 
 impl ClassTokens {
-    /// The classes' view of `theme`: its tokens, its resolved roles and the
-    /// names each namespace serves. Once per change, never per class.
+    /// The classes' view of `theme`: its tokens and the names each namespace
+    /// serves directly by `ValueType`. Once per change, never per class.
     pub(crate) fn new(theme: &crate::element::Tokens) -> Self {
         let values: FxHashMap<Box<str>, Token> = theme
             .iter()
             .map(|(name, token)| (name.into(), token.clone()))
             .collect();
-        // Each token's own name and each mapped role, as a role.
-        let mapped = theme.roles().map(|(role, _)| role);
-        let roles: FxHashMap<Box<str>, Box<str>> = theme
-            .iter()
-            .map(|(name, _)| name)
-            .chain(mapped)
-            .filter_map(|role| {
-                let token = theme.role_target(role)?;
-                values
-                    .contains_key(token)
-                    .then(|| (role.into(), token.into()))
-            })
-            .collect();
         let mut rows: Vec<FxHashMap<Box<str>, Box<str>>> = vec![FxHashMap::default(); ROWS];
-        for (role, token) in &roles {
-            let ty = values[token].value_type();
-            let mut serve = |row: usize, name: &str| {
-                if !name.is_empty() && !name.ends_with('-') && !name.contains('/') {
-                    rows[row].insert(name.into(), token.clone());
+        let valid_suffix =
+            |name: &str| !name.is_empty() && !name.ends_with('-') && !name.contains('/');
+
+        // First pass: serve every token under its full name into all rows
+        // whose ValueType accepts it directly.
+        for (tok, token) in &values {
+            let ty = token.value_type();
+            let mut serve_if_absent = |row: usize, name: &str| {
+                if valid_suffix(name) {
+                    rows[row].entry(name.into()).or_insert_with(|| tok.clone());
                 }
             };
-            for (row, namespace) in NAMESPACES.iter().enumerate() {
-                if let Some(name) = role.strip_prefix(namespace.role)
-                    && namespace.accepts.contains(&ty)
-                {
-                    serve(row, name);
+            match ty {
+                ValueType::Color => serve_if_absent(COLOR, tok),
+                ValueType::Number => {
+                    for row in [SPACING, RADIUS, TRACKING, LEADING, FONT_WEIGHT, BLUR] {
+                        serve_if_absent(row, tok);
+                    }
                 }
-            }
-            if ty == ValueType::Color {
-                serve(COLOR, role);
+                ValueType::Typography => serve_if_absent(TEXT, tok),
+                ValueType::Font => serve_if_absent(FONT, tok),
+                ValueType::Shadow => serve_if_absent(SHADOW, tok),
+                ValueType::Blur => serve_if_absent(BLUR, tok),
+                ValueType::Duration => serve_if_absent(DURATION, tok),
+                ValueType::Easing => serve_if_absent(EASE, tok),
+                ValueType::Gradient => serve_if_absent(BG_IMAGE, tok),
+                _ => {}
             }
         }
+
+        // Second pass: serve prefix-stripped aliases (e.g. `radius-default` ->
+        // `default` in RADIUS, `spacing-gap2` -> `gap2` in SPACING, `text-h1`
+        // -> `h1` in TEXT, `text-caption` -> `caption` in TEXT). Explicitly
+        // prefixed tokens win over unprefixed tokens of the same suffix.
+        for (tok, token) in &values {
+            let ty = token.value_type();
+            for (row, namespace) in NAMESPACES.iter().enumerate() {
+                if namespace.accepts.contains(&ty)
+                    && let Some(stripped) = tok.strip_prefix(namespace.prefix)
+                    && valid_suffix(stripped)
+                {
+                    rows[row].insert(stripped.into(), tok.clone());
+                }
+            }
+        }
+
         let mut by_last: FxHashMap<Box<str>, Vec<(Box<str>, u32)>> = FxHashMap::default();
         for (row, names) in rows.iter().enumerate() {
             for name in names.keys() {
@@ -391,7 +393,6 @@ impl ClassTokens {
         }
         ClassTokens {
             values,
-            roles,
             rows,
             by_last,
         }
@@ -402,15 +403,9 @@ impl ClassTokens {
         self.values.keys().map(|n| &**n)
     }
 
-    /// The token the role `role` reads.
-    fn target(&self, role: &str) -> Option<&str> {
-        self.roles.get(role).map(|token| &**token)
-    }
-
     /// Whether every class that names something in `self` names the same
     /// in `other` and the other way round: the same tokens with the same
-    /// types, the same variables and the same names in each row (only
-    /// values, and the tokens roles resolve to, may differ).
+    /// types and the same names in each row (only values may differ).
     pub(crate) fn same_names(&self, other: &ClassTokens) -> bool {
         let same_tokens = self.values.len() == other.values.len()
             && self.values.iter().all(|(name, token)| {
@@ -423,7 +418,6 @@ impl ClassTokens {
             a.len() == b.len() && a.keys().all(|name| b.contains_key(name))
         };
         same_tokens
-            && same_keys(&self.roles, &other.roles)
             && self
                 .rows
                 .iter()
@@ -433,8 +427,7 @@ impl ClassTokens {
 
     /// What a class may read differently in `other`, which has the same
     /// names ([`ClassTokens::same_names`]): the keys ([`token_key`]) of
-    /// the tokens whose value differs, and of the tokens a role resolved to
-    /// before and resolves to now where those differ (a role-only patch).
+    /// the tokens whose value differs.
     pub(crate) fn changed(&self, other: &ClassTokens) -> FxHashSet<u64> {
         let mut changed = FxHashSet::default();
         for (name, token) in &self.values {
@@ -442,19 +435,13 @@ impl ClassTokens {
                 changed.insert(token_key(name));
             }
         }
-        for role in self.roles.keys().chain(other.roles.keys()) {
-            let (before, now) = (self.target(role), other.target(role));
-            if before != now {
-                changed.extend(before.into_iter().chain(now).map(token_key));
-            }
-        }
         changed
     }
 
-    /// `utility` (no variants, no `!`) read through the theme's roles
-    /// (TW-ROLES): of the namespaced roles and the bare colors it names,
-    /// the longer utility first, and at one utility in its rows' precedence
-    /// ([`row_order`]); a role of a type its row doesn't take is skipped.
+    /// `utility` (no variants, no `!`) read directly from the theme's tokens:
+    /// of the namespaced tokens and the bare colors it names, the longer
+    /// utility first, and at one utility in its rows' precedence
+    /// ([`row_order`]); a token of a type its row doesn't take is skipped.
     /// `None` when the theme serves none of them, which costs one hash
     /// lookup and no allocation. The token read is added to `read`
     /// ([`token_key`]).
@@ -501,7 +488,10 @@ impl ClassTokens {
                 if rows & (1 << row) == 0 || !(modifier.is_empty() || takes_modifier(row)) {
                     continue;
                 }
-                if let Some(decls) = self.declarations(theme, row, prefix, name, modifier, read) {
+                if let Some(token) = self.rows[row].get(name)
+                    && let Some(decls) =
+                        self.declarations_for_token(theme, row, prefix, token, modifier, read)
+                {
                     return Some(decls);
                 }
             }
@@ -509,21 +499,71 @@ impl ClassTokens {
         None
     }
 
-    /// What `<prefix>-<name><modifier>` declares when `row` serves `name`
-    /// (`modifier` empty or `/…`, which only [`takes_modifier`]'s rows
+    /// Direct variable syntax `<prefix>-(--<token_name>)[/<modifier>]` without
+    /// an explicit CSS type hint, resolving any token in `self.values`
+    /// (including names containing `.` or `/`) whose [`ValueType`] fits one of
+    /// the utility's rows. Handles compound tokens (`Typography`, `Font`,
+    /// `Shadow`, `Blur`, `Duration`, `Easing`, `Gradient`) as well as `Color`
+    /// and `Number`.
+    pub(crate) fn variable_class(
+        &self,
+        theme: &Theme,
+        utility: &str,
+        read: &mut Vec<u64>,
+    ) -> Option<Vec<Decl>> {
+        let open = utility.find("-(")?;
+        let prefix = &utility[..open];
+        if prefix.is_empty() {
+            return None;
+        }
+        let rest = &utility[open + 2..];
+        let close = rest.find(')')?;
+        let inner = &rest[..close];
+        // Hinted syntax like `(color:--foo)` or `(family-name:--foo)` is
+        // handled by `variables()` so hints are respected verbatim.
+        if inner.contains(':') {
+            return None;
+        }
+        let token_name = inner.strip_prefix("--")?;
+        let tail = &rest[close + 1..];
+        if !tail.is_empty() && !tail.starts_with('/') {
+            return None;
+        }
+        let value = self.values.get(token_name)?;
+        let ty = value.value_type();
+        let unsigned = prefix.strip_prefix('-').unwrap_or(prefix);
+        for row in row_order(unsigned) {
+            let accepts = if row == COLOR {
+                ty == ValueType::Color
+            } else {
+                NAMESPACES[row].accepts.contains(&ty)
+            };
+            if !accepts || !(tail.is_empty() || takes_modifier(row)) {
+                continue;
+            }
+            if let Some(decls) =
+                self.declarations_for_token(theme, row, prefix, token_name, tail, read)
+            {
+                return Some(decls);
+            }
+        }
+        None
+    }
+
+    /// What `<prefix>-<name><modifier>` declares when `row` resolves to
+    /// `token` (`modifier` empty or `/…`, which only [`takes_modifier`]'s rows
     /// get): the token's value as the utility's arbitrary value for a
-    /// number or a color, and as declarations for a compound (TW-COMPOUNDS)
-    /// and the other types. `None` when the utility takes no such value.
-    fn declarations(
+    /// number or a color, and as declarations for a compound and the other
+    /// types. `None` when the utility takes no such value.
+    fn declarations_for_token(
         &self,
         theme: &Theme,
         row: usize,
         prefix: &str,
-        name: &str,
+        token: &str,
         modifier: &str,
         read: &mut Vec<u64>,
     ) -> Option<Vec<Decl>> {
-        let token = self.rows[row].get(name)?;
         let value = self.values.get(token)?;
         let negative = prefix.starts_with('-');
         let decls = match value {
@@ -534,7 +574,10 @@ impl ClassTokens {
             _ if negative => return None,
             Token::Color(c) => super::utilities::parse(
                 theme,
-                &format!("{prefix}-[color:#{:08x}]{modifier}", Color::from(*c).0),
+                &format!(
+                    "{prefix}-[color:#{:08x}]{modifier}",
+                    Color::from(*c).to_srgb_u32()
+                ),
             )?,
             Token::Typography(style) => {
                 let mut decls = typography(style)?;
@@ -578,9 +621,8 @@ impl ClassTokens {
     /// Tailwind 4's shorthand of `[var(--name)]`) replaced by the values of
     /// the tokens they read, as arbitrary values: `bg-(--popover)/50` is
     /// `bg-[color:#fafafaff]/50`, `rounded-(--radius)` `rounded-[12px]`. A
-    /// variable reads the role of its name: the token it is mapped onto,
-    /// else the token of that name. `None` when it names none, or one its
-    /// hint takes no value of. The tokens read are added to `read`.
+    /// variable reads the token of its exact name. `None` when it names none,
+    /// or one its hint takes no value of. The tokens read are added to `read`.
     pub(crate) fn variables(&self, utility: &str, read: &mut Vec<u64>) -> Option<String> {
         // A number is a length in pixels, except to the utilities that
         // take a factor (`scale-(--press)`).
@@ -595,8 +637,8 @@ impl ClassTokens {
                 Some((h, v)) => (Some(h), v),
                 None => (None, inner),
             };
-            let name = self.target(var.strip_prefix("--")?)?;
-            let token = &self.values[name];
+            let name = var.strip_prefix("--")?;
+            let token = self.values.get(name)?;
             out.push('[');
             // A gradient by its variable, as Tailwind reads an image
             // (`bg-(image:--background-image-hero)`): the value alone,
@@ -611,7 +653,7 @@ impl ClassTokens {
             }
             match token {
                 Token::Color(c) if hint.is_none_or(|h| h == "color") => {
-                    let _ = write!(out, "#{:08x}", Color::from(*c).0);
+                    let _ = write!(out, "#{:08x}", Color::from(*c).to_srgb_u32());
                 }
                 Token::Gradient(_) if let Some(g) = gradient => {
                     out.push_str(&g.css().replace(' ', "_"));
@@ -748,11 +790,11 @@ impl Default for Theme {
         let mut colors: FxHashMap<Box<str>, Color> = FxHashMap::default();
         for (name, shades) in super::palette::PALETTE.iter() {
             for (shade, rgba) in super::palette::SHADES.iter().zip(shades) {
-                colors.insert(format!("{name}-{shade}").into(), Color(*rgba));
+                colors.insert(format!("{name}-{shade}").into(), Color::from_srgb_u32(*rgba));
             }
         }
-        colors.insert("black".into(), Color(0x0000_00ff));
-        colors.insert("white".into(), Color(0xffff_ffff));
+        colors.insert("black".into(), Color::from_srgb_u32(0x0000_00ff));
+        colors.insert("white".into(), Color::from_srgb_u32(0xffff_ffff));
         colors.insert("transparent".into(), Color::TRANSPARENT);
         let text_shadow = |s: &str| -> Vec<TextShadow> {
             shadows(s)
@@ -1243,7 +1285,7 @@ mod tests {
     #[test]
     fn defaults_and_extension() {
         let t = Theme::default();
-        assert_eq!(t.color("blue-500"), Some(Color(0x2b7f_ffff)));
+        assert_eq!(t.color("blue-500"), Some(Color::from_srgb_u32(0x2b7f_ffff)));
         assert_eq!(t.text["sm"], (14.0, Some(1.25 / 0.875)));
         assert_eq!(t.shadows["md"].len(), 2);
         let t = Theme::from_json(
@@ -1251,8 +1293,8 @@ mod tests {
                  "breakpoints": { "tablet": 600 }, "spacing": 8 }"##,
         )
         .unwrap();
-        assert_eq!(t.color("brand-500"), Some(Color(0x7c3a_edff)));
-        assert_eq!(t.color("brand"), Some(Color(0x0000_00ff)));
+        assert_eq!(t.color("brand-500"), Some(Color::from_srgb_u32(0x7c3a_edff)));
+        assert_eq!(t.color("brand"), Some(Color::from_srgb_u32(0x0000_00ff)));
         assert!(t.color("accent").is_some());
         assert_eq!(t.spacing, 8.0);
         assert_eq!(t.breakpoints[0].0.as_ref(), "tablet");

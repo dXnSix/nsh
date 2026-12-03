@@ -108,6 +108,21 @@ setTimeout(async () => {
   for (let i = 0; i < 5 && (await design.layers("card")) !== null; i++);
   out.whole = await design.picture("card", { scale: 2, path: dir + "/card.raw" });
   out.part = await design.picture("card", { scale: 1.5, path: dir + "/part.raw", rect: { x: 10, y: 20, width: 40, height: 30 } });
+  out.batch = await design.pictureBatch("card", {
+    scale: 1,
+    tiles: [
+      { rect: { x: 0, y: 0, width: 150, height: 200 }, path: dir + "/batch-0.raw" },
+      { rect: { x: 150, y: 0, width: 150, height: 200 }, path: dir + "/batch-1.raw" },
+    ],
+  });
+  out.batchNoLayers = await design.pictureBatch("card", {
+    scale: 1,
+    includeLayers: false,
+    format: "rgba",
+    tiles: [
+      { rect: { x: 10, y: 20, width: 40, height: 30 }, path: dir + "/batch-nl.raw" },
+    ],
+  });
   out.layersAfter = await design.layers("card");
 
   out.errors = {
@@ -236,6 +251,34 @@ fn hooks(state: Arc<Shared>) -> PictureHooks {
                     .reply
                     .send(Err(Failure::new(codes::PATH, e.to_string()))),
             }
+        }),
+        picture_batch: Box::new(move |ask| {
+            for tile in &ask.tiles {
+                let r = tile.rect;
+                if r.origin.x.0 + r.size.width.0 > CONTENT.0
+                    || r.origin.y.0 + r.size.height.0 > CONTENT.1
+                {
+                    ask.reply
+                        .send(Err(Failure::new(codes::RECT_OUTSIDE, "outside")));
+                    return;
+                }
+            }
+            let chunks = design::plan_chunks(&ask.tiles, ask.scale, design::MAX_BATCH_CHUNK_PX);
+            let captured: Vec<_> = chunks
+                .into_iter()
+                .map(|chunk| {
+                    let bytes = (chunk.px_size.0 as usize) * (chunk.px_size.1 as usize) * 4;
+                    (chunk, vec![0x7f; bytes])
+                })
+                .collect();
+            let total_tiles = ask.tiles.len();
+            design::finish_picture_batch(
+                captured,
+                total_tiles,
+                design::PictureFormat::Bgra,
+                ask.format,
+                ask.reply,
+            );
         }),
     }
 }
@@ -419,7 +462,7 @@ fn in_a_design_host() {
     let _ = std::fs::remove_dir_all(&dir);
     let (line, column) = place(CARD, "<Text");
     let app = APP
-        .replace("__DIR__", &dir.to_string_lossy())
+        .replace("__DIR__", &dir.to_string_lossy().replace('\\', "/"))
         .replace("__CARD_KEY__", &format!("Card.tsx:{line}:{column}"));
     let (tx, rx) = crossbeam_channel::unbounded();
     let (engine, mut bundle) = start(
@@ -535,6 +578,28 @@ fn in_a_design_host() {
     );
     assert_eq!(read["whole"]["modules"], json!(["App.tsx", "Card.tsx"]));
     assert_eq!(read["part"]["layers"], read["whole"]["layers"]);
+    // `pictureBatch` returns ordered tile results, layers/modules by default,
+    // and skips layers/modules when `includeLayers: false`.
+    assert_eq!(read["batch"]["tiles"].as_array().unwrap().len(), 2);
+    assert_eq!(read["batch"]["tiles"][0]["width"], 150);
+    assert_eq!(read["batch"]["tiles"][0]["height"], 200);
+    assert_eq!(read["batch"]["layers"], read["whole"]["layers"]);
+    assert_eq!(read["batch"]["modules"], read["whole"]["modules"]);
+    assert_eq!(
+        std::fs::metadata(dir.join("batch-0.raw")).unwrap().len(),
+        150 * 200 * 4
+    );
+    assert_eq!(
+        std::fs::metadata(dir.join("batch-1.raw")).unwrap().len(),
+        150 * 200 * 4
+    );
+    assert_eq!(read["batchNoLayers"]["tiles"].as_array().unwrap().len(), 1);
+    assert_eq!(read["batchNoLayers"]["layers"], json!([]));
+    assert_eq!(read["batchNoLayers"]["modules"], json!([]));
+    assert_eq!(
+        std::fs::metadata(dir.join("batch-nl.raw")).unwrap().len(),
+        40 * 30 * 4
+    );
     // `layers()` had read the card up to date before; the pictures left its
     // "since the last call" as it was: nothing changed since.
     assert!(read["layersBefore"]["roots"].get("").is_some(), "{read}");

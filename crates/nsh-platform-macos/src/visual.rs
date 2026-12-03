@@ -1,6 +1,7 @@
 //! Effects beyond classic view styles, as Core Animation layers of a view:
 //! layered and inset box shadows, gradient backgrounds, outlines, a
-//! brightness veil, `mixBlendMode` and a backdrop (an `NSVisualEffectView`
+//! brightness veil, element-level `blur()` and multi-`drop-shadow()` Core Image
+//! filters, `mixBlendMode` and a backdrop (an `NSVisualEffectView`
 //! blurring what the window shows behind the view: Core Animation's
 //! `backgroundFilters` do nothing in AppKit windows): its material from
 //! `macos={{ backdrop }}`, or core's popover material; or, for
@@ -19,7 +20,7 @@
 //! In-process renderings (`shot`) do not show outer shadows; a design
 //! tool's pictures draw them (`picture.rs`), finding their holders by name.
 
-use std::cell::Cell;
+use std::{cell::Cell, ffi::CStr, sync::OnceLock};
 
 use nsh_core::{
     BlendMode, BorderStyle, BoxShadow, ClipInset, Color, CornerRadii, Filter, GlassEffect,
@@ -28,17 +29,20 @@ use nsh_core::{
     geometry::{Points, px},
 };
 use objc2::{
-    DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    DefinedClass as _, Encode, MainThreadMarker, MainThreadOnly, define_class,
+    encode::{Encoding, RefEncode},
+    msg_send,
     rc::{Allocated, Retained},
-    runtime::{AnyClass, AnyObject},
+    runtime::{AnyClass, AnyObject, ClassBuilder, Sel},
+    sel,
 };
 use objc2_app_kit::{
     NSColor, NSResponder, NSUserInterfaceItemIdentification as _, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindowOrderingMode,
 };
-use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::CGMutablePath;
+use objc2_core_foundation::{CFRetained, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{CGColor, CGMutablePath};
 use objc2_foundation::{
     NSArray, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSString, ns_string,
 };
@@ -118,6 +122,9 @@ pub(crate) struct Visual {
     mask_image: Option<Retained<CAGradientLayer>>,
     /// `clipPath`'s shape layer.
     clip: Option<Retained<CAShapeLayer>>,
+    /// Whether Core Image `filters` are currently attached to the view's own
+    /// layer (multi-`drop-shadow()` or element-level `blur()`).
+    has_layer_filters: bool,
 }
 
 /// What draws a view's backdrop.
@@ -485,14 +492,81 @@ fn set_glass_tint(view: &NSView, tint: Option<Color>) {
     let _: () = unsafe { msg_send![view, setTintColor: color.as_deref()] };
 }
 
+/// Maximum Gaussian standard deviation (in points) passed to Core Image
+/// layer filters so huge values cannot exhaust tile memory.
+const MAX_LAYER_BLUR_SIGMA: f64 = 256.0;
+
+/// One visible `Filter::DropShadow` entry in CSS order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DropShadowSpec {
+    pub(crate) offset_x: f32,
+    pub(crate) offset_y: f32,
+    pub(crate) blur: f32,
+    pub(crate) color: Color,
+}
+
+/// One step in a `CALayer`'s Core Image `filters` chain, in CSS order
+/// (the first entry applies first).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum LayerFilterStep {
+    /// Element-level Gaussian blur (`CIGaussianBlur`), with CSS standard
+    /// deviation in points.
+    Blur(f32),
+    /// Alpha-silhouette drop shadow (`NshDropShadowFilter`).
+    DropShadow(DropShadowSpec),
+}
+
+/// How a view's `Filter::Blur` and `Filter::DropShadow` entries are realized
+/// on macOS.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LayerFilterPlan {
+    /// Neither native `CALayer` shadow nor Core Image layer filters.
+    None,
+    /// Fast path: a single visible `Filter::DropShadow` with no layer-level
+    /// `Filter::Blur`, rendered by `CALayer`'s native `shadow*` properties
+    /// (zero Core Image overhead, stays out-of-process in Window Server).
+    NativeShadow(DropShadowSpec),
+    /// Core Image path: multiple `Filter::DropShadow` entries, any
+    /// element-level `Filter::Blur`, or a combination of both, evaluated in
+    /// CSS order via `CALayer.filters` with `layerUsesCoreImageFilters = true`.
+    CoreImage(Vec<LayerFilterStep>),
+}
+
+/// Clamps a CSS `blur(radius)` standard deviation (points) to a finite, safe
+/// Core Image `inputRadius`.
+pub(crate) fn clamp_blur_sigma(radius: f32) -> f64 {
+    if radius.is_finite() && radius > 0.0 {
+        f64::from(radius).min(MAX_LAYER_BLUR_SIGMA)
+    } else {
+        0.0
+    }
+}
+
+/// Converts a CSS `drop-shadow(..., blur, ...)` length (twice the Gaussian
+/// standard deviation) into a clamped Core Animation / Core Image sigma.
+pub(crate) fn drop_shadow_sigma(blur: f32) -> f64 {
+    if blur.is_finite() && blur > 0.0 {
+        (f64::from(blur) / 2.0).min(MAX_LAYER_BLUR_SIGMA)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_coord(v: f32) -> f64 {
+    if v.is_finite() { f64::from(v) } else { 0.0 }
+}
+
 /// Whether `style` has effects that draw outside the box (they need an
 /// unclipped layer, so clipping moves to a content view).
 pub(crate) fn draws_outside(style: &ViewStyle) -> bool {
     style.outline.is_visible()
-        || style
-            .effects
-            .as_ref()
-            .is_some_and(|e| e.box_shadows.iter().any(|s| !s.inset && s.is_visible()))
+        || has_outer_shadow(style)
+        || has_layer_blur(style)
+        || style.effects.as_ref().is_some_and(|e| {
+            e.filters
+                .iter()
+                .any(|f| matches!(*f, Filter::DropShadow { color, .. } if !color.is_transparent()))
+        })
 }
 
 /// Whether `style` has a visible outer box shadow.
@@ -503,12 +577,13 @@ pub(crate) fn has_outer_shadow(style: &ViewStyle) -> bool {
         .is_some_and(|e| e.box_shadows.iter().any(|s| !s.inset && s.is_visible()))
 }
 
-/// The view's drop shadow filter, if any (it follows the content's shape):
-/// one is drawn, the widest of the chain's (the last of equals).
-pub(crate) fn drop_shadow(style: &ViewStyle) -> Option<(f32, f32, f32, Color)> {
-    style
-        .effects
-        .as_ref()?
+/// All visible `drop-shadow()` filters of `style` in CSS order (first
+/// applies first, matching Web / Windows / Linux semantics).
+pub(crate) fn drop_shadows(style: &ViewStyle) -> Vec<DropShadowSpec> {
+    let Some(effects) = style.effects.as_ref() else {
+        return Vec::new();
+    };
+    effects
         .filters
         .iter()
         .filter_map(|f| match *f {
@@ -517,10 +592,72 @@ pub(crate) fn drop_shadow(style: &ViewStyle) -> Option<(f32, f32, f32, Color)> {
                 offset_y,
                 blur,
                 color,
-            } => Some((offset_x.0, offset_y.0, blur.0, color)),
+            } if !color.is_transparent() => Some(DropShadowSpec {
+                offset_x: offset_x.0,
+                offset_y: offset_y.0,
+                blur: blur.0,
+                color,
+            }),
             _ => None,
         })
-        .max_by(|a, b| a.2.total_cmp(&b.2))
+        .collect()
+}
+
+/// Whether `style` has an element-level `Filter::Blur` with positive radius.
+pub(crate) fn has_layer_blur(style: &ViewStyle) -> bool {
+    style.effects.as_ref().is_some_and(|e| {
+        e.filters
+            .iter()
+            .any(|f| matches!(*f, Filter::Blur(r) if r.0.is_finite() && r.0 > 0.0))
+    })
+}
+
+/// Decides how `style`'s `Filter::Blur` and `Filter::DropShadow` entries
+/// should be rendered on macOS.
+///
+/// When `is_image` is `true`, `Filter::Blur` is skipped here because
+/// [`crate::image`] already bakes `nsh_core::blur_radius` into the decoded
+/// bitmap/SVG pixels (preventing double-blurring).
+pub(crate) fn plan_layer_filters(style: &ViewStyle, is_image: bool) -> LayerFilterPlan {
+    if is_image || !has_layer_blur(style) {
+        let shadows = drop_shadows(style);
+        return match shadows.as_slice() {
+            [] => LayerFilterPlan::None,
+            [only] => LayerFilterPlan::NativeShadow(*only),
+            _ => LayerFilterPlan::CoreImage(
+                shadows
+                    .into_iter()
+                    .map(LayerFilterStep::DropShadow)
+                    .collect(),
+            ),
+        };
+    }
+    let Some(effects) = style.effects.as_ref() else {
+        return LayerFilterPlan::None;
+    };
+    let mut steps = Vec::new();
+    for f in &effects.filters {
+        match *f {
+            Filter::Blur(r) if r.0.is_finite() && r.0 > 0.0 => {
+                steps.push(LayerFilterStep::Blur(r.0));
+            }
+            Filter::DropShadow {
+                offset_x,
+                offset_y,
+                blur,
+                color,
+            } if !color.is_transparent() => {
+                steps.push(LayerFilterStep::DropShadow(DropShadowSpec {
+                    offset_x: offset_x.0,
+                    offset_y: offset_y.0,
+                    blur: blur.0,
+                    color,
+                }));
+            }
+            _ => {}
+        }
+    }
+    LayerFilterPlan::CoreImage(steps)
 }
 
 /// `clip`'s outline in a box of `size`, as a path
@@ -566,6 +703,7 @@ impl Visual {
             backdrop,
             mask_image,
             clip,
+            has_layer_filters,
         } = self;
         shadows.is_none()
             && insets.is_none()
@@ -575,12 +713,15 @@ impl Visual {
             && backdrop.is_none()
             && mask_image.is_none()
             && clip.is_none()
+            && !*has_layer_filters
     }
 
     /// Shapes the effect layers of `view` (in its own `layer`) after
-    /// `style`; `filled`: an opaque fill layer covers the box; `corner`: the
-    /// decoration's corner mask when it is on `layer` (see [`Self::set_masks`]);
-    /// `heading`: the size a running layout animation takes the box to.
+    /// `style`; `image`: an `<Image>` view whose `Filter::Blur` is already
+    /// baked into its pixels; `filled`: an opaque fill layer covers the box;
+    /// `corner`: the decoration's corner mask when it is on `layer` (see
+    /// [`Self::set_masks`]); `heading`: the size a running layout animation
+    /// takes the box to.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply(
         &mut self,
@@ -590,6 +731,7 @@ impl Visual {
         local: CGRect,
         radii: CornerRadii,
         text: bool,
+        image: bool,
         filled: bool,
         corner: Option<&CALayer>,
         heading: Option<CGSize>,
@@ -611,7 +753,7 @@ impl Visual {
                 && effects.is_some_and(|e| {
                     e.background_images
                         .iter()
-                        .any(|g| g.stops.iter().all(|s| s.color.0 & 0xff == 0xff))
+                        .any(|g| g.stops.iter().all(|s| s.color.alpha() >= 1.0))
                 });
         self.set_shadows(layer, &outer, local, radii, covered);
         // Text draws in the layer's own contents, below every sublayer:
@@ -636,6 +778,7 @@ impl Visual {
                 .product::<f32>()
         });
         self.set_veil(layer, brightness, local, radii);
+        self.set_layer_filters(view, layer, style, image);
         let blur = effects.map_or(0.0, |e| {
             e.backdrop_filters
                 .iter()
@@ -656,6 +799,86 @@ impl Visual {
             local,
             corner,
         );
+    }
+
+    /// Applies `Filter::DropShadow` and element-level `Filter::Blur` to
+    /// `layer`: a single drop shadow uses `CALayer`'s fast native shadow,
+    /// while multiple drop shadows or any layer blur use `CALayer.filters`
+    /// with `NSView.layerUsesCoreImageFilters = true`.
+    fn set_layer_filters(
+        &mut self,
+        view: &NshView,
+        layer: &CALayer,
+        style: &ViewStyle,
+        is_image: bool,
+    ) {
+        let plan = plan_layer_filters(style, is_image);
+        let scale = crate::view::backing_scale_of(view.ns()).max(1.0);
+        self.apply_layer_filters_to_layer(layer, &plan, scale, |enabled| {
+            set_uses_core_image_filters(view.ns(), enabled);
+        });
+    }
+
+    /// Applies `plan` directly to `layer`, notifying `set_uses_ci` whenever
+    /// Core Image layer filtering turns on or off.
+    fn apply_layer_filters_to_layer(
+        &mut self,
+        layer: &CALayer,
+        plan: &LayerFilterPlan,
+        scale: CGFloat,
+        set_uses_ci: impl FnOnce(bool),
+    ) {
+        match plan {
+            LayerFilterPlan::None => {
+                clear_native_drop_shadow(layer);
+                if self.has_layer_filters {
+                    // SAFETY: clearing `CALayer.filters` before turning off
+                    // `layerUsesCoreImageFilters`.
+                    unsafe { layer.setFilters(None) };
+                    set_uses_ci(false);
+                    self.has_layer_filters = false;
+                }
+            }
+            LayerFilterPlan::NativeShadow(spec) => {
+                if self.has_layer_filters {
+                    // SAFETY: clearing `CALayer.filters` before turning off
+                    // `layerUsesCoreImageFilters`.
+                    unsafe { layer.setFilters(None) };
+                    set_uses_ci(false);
+                    self.has_layer_filters = false;
+                }
+                apply_native_drop_shadow(layer, *spec);
+            }
+            LayerFilterPlan::CoreImage(steps) => {
+                let filters = build_core_image_filters(steps);
+                if !filters.is_empty() {
+                    clear_native_drop_shadow(layer);
+                    // AppKit requires `layerUsesCoreImageFilters = true` before
+                    // `CALayer.filters` is set on a layer-backed `NSView`.
+                    set_uses_ci(true);
+                    layer.setContentsScale(scale.max(1.0));
+                    // SAFETY: every element is a public `CIFilter` instance.
+                    unsafe { layer.setFilters(Some(&NSArray::from_retained_slice(&filters))) };
+                    self.has_layer_filters = true;
+                } else {
+                    if self.has_layer_filters {
+                        // SAFETY: clearing `CALayer.filters`.
+                        unsafe { layer.setFilters(None) };
+                        set_uses_ci(false);
+                        self.has_layer_filters = false;
+                    }
+                    // Defensive fallback if Core Image were unavailable at runtime.
+                    if let Some(spec) = steps.iter().rev().find_map(|s| match *s {
+                        LayerFilterStep::DropShadow(spec) => Some(spec),
+                        LayerFilterStep::Blur(_) => None,
+                    }) {
+                        apply_native_drop_shadow(layer, spec);
+                    } else {
+                        clear_native_drop_shadow(layer);
+                    }
+                }
+            }
+        }
     }
 
     /// `clip-path` and `mask-image`, on the view's own layer, so they cover
@@ -1236,10 +1459,10 @@ fn cast(
     l.setPath(Some(content));
     // SAFETY: an immutable Core Animation constant.
     l.setFillRule(unsafe { kCAFillRuleEvenOdd });
-    l.setFillColor(cg_color(Color(s.color.0 | 0xff)).as_deref());
+    l.setFillColor(cg_color(s.color.opaque()).as_deref());
     l.setShadowPath(Some(path));
-    l.setShadowColor(cg_color(Color(s.color.0 | 0xff)).as_deref());
-    l.setShadowOpacity((s.color.0 & 0xff) as f32 / 255.0);
+    l.setShadowColor(cg_color(s.color.opaque()).as_deref());
+    l.setShadowOpacity(s.color.alpha());
     l.setShadowOffset(CGSize::new(x as CGFloat, y as CGFloat));
     // CSS blur is twice the Gaussian's deviation; Core Animation's radius
     // is close to the deviation.
@@ -1354,7 +1577,7 @@ fn shape_gradient(g: &CAGradientLayer, gradient: &Gradient, size: CGSize) {
                     .chain(stops[..i].iter().rev())
                     .map(|(n, _)| *n)
                     .find(|n| !n.is_transparent());
-                neighbor.map_or(c, |n| Color(n.0 & 0xffff_ff00))
+                neighbor.map_or(c, |n| n.with_alpha_value(0.0))
             } else {
                 c
             };
@@ -1462,6 +1685,361 @@ fn shape_gradient_geometry(
     }
 }
 
+/// Applies a single `Filter::DropShadow` directly to `layer` using Core
+/// Animation's native shadow (follows content alpha when `shadowPath` is
+/// `None`).
+fn apply_native_drop_shadow(layer: &CALayer, spec: DropShadowSpec) {
+    layer.setShadowColor(cg_color(spec.color.opaque()).as_deref());
+    layer.setShadowOpacity(spec.color.alpha());
+    layer.setShadowOffset(CGSize::new(
+        sanitize_coord(spec.offset_x),
+        sanitize_coord(spec.offset_y),
+    ));
+    layer.setShadowRadius(drop_shadow_sigma(spec.blur));
+    layer.setShadowPath(None);
+}
+
+/// Clears any native `CALayer` drop shadow on `layer`.
+fn clear_native_drop_shadow(layer: &CALayer) {
+    layer.setShadowOpacity(0.0);
+    layer.setShadowPath(None);
+}
+
+/// Toggles AppKit's `NSView.layerUsesCoreImageFilters` (required before
+/// attaching Core Image `filters` to a layer-backed view's `CALayer`).
+fn set_uses_core_image_filters(view: &NSView, enabled: bool) {
+    if view.respondsToSelector(sel!(setLayerUsesCoreImageFilters:)) {
+        // SAFETY: `NSView`'s public `layerUsesCoreImageFilters` setter
+        // (macOS 10.9+), called on the main thread.
+        let _: () = unsafe { msg_send![view, setLayerUsesCoreImageFilters: enabled] };
+    }
+}
+
+/// Builds the ordered array of public `CIFilter` objects (`CIGaussianBlur` and
+/// `NshDropShadowFilter`) for `steps`.
+fn build_core_image_filters(steps: &[LayerFilterStep]) -> Vec<Retained<AnyObject>> {
+    let mut out = Vec::with_capacity(steps.len());
+    for (index, step) in steps.iter().enumerate() {
+        let filter = match *step {
+            LayerFilterStep::Blur(radius) => make_gaussian_blur(radius, index),
+            LayerFilterStep::DropShadow(spec) => make_drop_shadow_filter(spec, index),
+        };
+        if let Some(filter) = filter {
+            out.push(filter);
+        }
+    }
+    out
+}
+
+/// Creates a public `CIGaussianBlur` filter with clamped `inputRadius` (points).
+fn make_gaussian_blur(radius: f32, index: usize) -> Option<Retained<AnyObject>> {
+    let class = AnyClass::get(c"CIFilter")?;
+    // SAFETY: `CIFilter` is a public Core Image class; `filterWithName:`
+    // returns an autoreleased filter or `nil`.
+    let filter: Option<Retained<AnyObject>> =
+        unsafe { msg_send![class, filterWithName: ns_string!("CIGaussianBlur")] };
+    let filter = filter?;
+    let sigma = clamp_blur_sigma(radius);
+    let value = NSNumber::new_f64(sigma);
+    let name = NSString::from_str(&format!("nsh.blur.{index}"));
+    // SAFETY: `setDefaults`, `setName:`, and `setValue:forKey:` with
+    // `inputRadius` (`NSNumber`) are public `CIFilter` APIs.
+    unsafe {
+        let _: () = msg_send![&*filter, setDefaults];
+        let _: () = msg_send![&*filter, setName: &*name];
+        let _: () = msg_send![&*filter, setValue: &*value, forKey: ns_string!("inputRadius")];
+    }
+    Some(filter)
+}
+
+/// Opaque `_NSZone` pointer type for `copyWithZone:` (matches Foundation's
+/// `^{_NSZone=}` Objective-C encoding without enabling extra `objc2-foundation`
+/// features).
+#[repr(C)]
+struct ObjCZone {
+    _priv: [u8; 0],
+}
+
+// SAFETY: Matches Objective-C's `struct _NSZone *` (`^{_NSZone=}`).
+unsafe impl RefEncode for ObjCZone {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("_NSZone", &[]));
+}
+
+/// Returns a raw pointer to ivar `name` of type `T` on an `NshDropShadowFilter`.
+///
+/// # Safety
+/// `obj` must be an instance of `NshDropShadowFilter` and `name` must be
+/// registered on that class with exact type `T`.
+unsafe fn ivar_ptr<T: Encode>(obj: &AnyObject, name: &CStr) -> *mut T {
+    let ivar = obj
+        .class()
+        .instance_variable(name)
+        .expect("NshDropShadowFilter ivar");
+    // SAFETY: caller guarantees `name` is registered with exact type `T`.
+    unsafe { ivar.load_ptr::<T>(obj) }
+}
+
+/// Replaces `obj`'s retained `inputImage` ivar with `image` (retaining before
+/// releasing so self-assignment and `nil` are safe).
+///
+/// # Safety
+/// `obj` must be an instance of `NshDropShadowFilter`, and `image` must be
+/// `null` or a valid Objective-C `CIImage` pointer.
+unsafe fn set_input_image_ptr(obj: &AnyObject, image: *mut AnyObject) {
+    // SAFETY: retain incoming before releasing previous.
+    unsafe {
+        if !image.is_null() {
+            let _: *mut AnyObject = msg_send![image, retain];
+        }
+        let slot = ivar_ptr::<*mut AnyObject>(obj, c"inputImage");
+        let old = *slot;
+        *slot = image;
+        if !old.is_null() {
+            let _: () = msg_send![old, release];
+        }
+    }
+}
+
+/// Registers (once) a dynamic `CIFilter` subclass (`NshDropShadowFilter`) that
+/// implements CSS `drop-shadow(dx dy blur color)` using public Core Image
+/// operations (`CISourceInCompositing`, `imageByApplyingGaussianBlurWithSigma:`,
+/// `imageByApplyingTransform:`, `imageByCompositingOverImage:`).
+fn drop_shadow_filter_class() -> Option<&'static AnyClass> {
+    static CLASS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
+    *CLASS.get_or_init(|| {
+        if let Some(existing) = AnyClass::get(c"NshDropShadowFilter") {
+            return Some(existing);
+        }
+        let superclass = AnyClass::get(c"CIFilter")?;
+        let mut builder = ClassBuilder::new(c"NshDropShadowFilter", superclass)?;
+        builder.add_ivar::<*mut AnyObject>(c"inputImage");
+        builder.add_ivar::<f64>(c"_offsetX");
+        builder.add_ivar::<f64>(c"_offsetY");
+        builder.add_ivar::<f64>(c"_sigma");
+        builder.add_ivar::<f64>(c"_r");
+        builder.add_ivar::<f64>(c"_g");
+        builder.add_ivar::<f64>(c"_b");
+        builder.add_ivar::<f64>(c"_a");
+
+        unsafe extern "C-unwind" fn get_input_image(this: &AnyObject, _cmd: Sel) -> *mut AnyObject {
+            // SAFETY: `inputImage` was registered as `*mut AnyObject`.
+            let ptr = unsafe { *ivar_ptr::<*mut AnyObject>(this, c"inputImage") };
+            if ptr.is_null() {
+                return std::ptr::null_mut();
+            }
+            // SAFETY: `ptr` is a retained `CIImage` held by this filter.
+            let retained: Option<Retained<AnyObject>> = unsafe { Retained::retain(ptr) };
+            retained.map_or(std::ptr::null_mut(), Retained::autorelease_return)
+        }
+
+        unsafe extern "C-unwind" fn set_input_image(
+            this: &AnyObject,
+            _cmd: Sel,
+            image: *mut AnyObject,
+        ) {
+            // SAFETY: `this` is `NshDropShadowFilter` and `image` is a valid `CIImage` or `nil`.
+            unsafe { set_input_image_ptr(this, image) };
+        }
+
+        unsafe extern "C-unwind" fn input_keys(_this: &AnyObject, _cmd: Sel) -> *mut AnyObject {
+            let keys: Retained<NSArray<NSString>> =
+                NSArray::from_slice(&[ns_string!("inputImage")]);
+            Retained::autorelease_return(keys).cast::<AnyObject>()
+        }
+
+        unsafe extern "C-unwind" fn output_image(this: &AnyObject, _cmd: Sel) -> *mut AnyObject {
+            // SAFETY: all ivars were registered on `NshDropShadowFilter`.
+            let (input_ptr, offset_x, offset_y, sigma, r, g, b, a) = unsafe {
+                (
+                    *ivar_ptr::<*mut AnyObject>(this, c"inputImage"),
+                    *ivar_ptr::<f64>(this, c"_offsetX"),
+                    *ivar_ptr::<f64>(this, c"_offsetY"),
+                    *ivar_ptr::<f64>(this, c"_sigma"),
+                    *ivar_ptr::<f64>(this, c"_r"),
+                    *ivar_ptr::<f64>(this, c"_g"),
+                    *ivar_ptr::<f64>(this, c"_b"),
+                    *ivar_ptr::<f64>(this, c"_a"),
+                )
+            };
+            // SAFETY: `input_ptr` is retained by `this` for the duration of this call.
+            let Some(input) = (unsafe { input_ptr.as_ref() }) else {
+                return std::ptr::null_mut();
+            };
+            let (Some(ci_color_cls), Some(ci_image_cls), Some(ci_filter_cls)) = (
+                AnyClass::get(c"CIColor"),
+                AnyClass::get(c"CIImage"),
+                AnyClass::get(c"CIFilter"),
+            ) else {
+                return std::ptr::null_mut();
+            };
+            let cg = CGColor::new_srgb(r, g, b, a);
+            // SAFETY: public Core Image classes and selectors.
+            let ci_color: Option<Retained<AnyObject>> =
+                unsafe { msg_send![ci_color_cls, colorWithCGColor: &*cg] };
+            let Some(ci_color) = ci_color else {
+                return std::ptr::null_mut();
+            };
+            // SAFETY: `imageWithColor:` takes a `CIColor` and returns an infinite `CIImage`.
+            let solid: Option<Retained<AnyObject>> =
+                unsafe { msg_send![ci_image_cls, imageWithColor: &*ci_color] };
+            let Some(solid) = solid else {
+                return std::ptr::null_mut();
+            };
+            // Porter-Duff `source-in` colors `input`'s alpha silhouette with `color`
+            // while keeping a finite extent equal to `input.extent`.
+            // SAFETY: `CISourceInCompositing` is a built-in Core Image filter.
+            let source_in: Option<Retained<AnyObject>> = unsafe {
+                msg_send![ci_filter_cls, filterWithName: ns_string!("CISourceInCompositing")]
+            };
+            let Some(source_in) = source_in else {
+                return std::ptr::null_mut();
+            };
+            // SAFETY: `inputImage` and `inputBackgroundImage` are standard `CIImage` keys.
+            let silhouette: Option<Retained<AnyObject>> = unsafe {
+                let _: () =
+                    msg_send![&*source_in, setValue: &*solid, forKey: ns_string!("inputImage")];
+                let _: () = msg_send![
+                    &*source_in,
+                    setValue: input,
+                    forKey: ns_string!("inputBackgroundImage")
+                ];
+                msg_send![&*source_in, outputImage]
+            };
+            let Some(mut shadow) = silhouette else {
+                return std::ptr::null_mut();
+            };
+            if sigma > 0.0 {
+                // SAFETY: `imageByApplyingGaussianBlurWithSigma:` takes `double` (macOS 10.12+).
+                let blurred: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![&*shadow, imageByApplyingGaussianBlurWithSigma: sigma] };
+                if let Some(blurred) = blurred {
+                    shadow = blurred;
+                }
+            }
+            if offset_x != 0.0 || offset_y != 0.0 {
+                // Core Image uses a bottom-left (Y-up) coordinate system while CSS /
+                // flipped AppKit views use Y-down, so positive `offset_y` shifts down.
+                let transform = CGAffineTransform {
+                    a: 1.0,
+                    b: 0.0,
+                    c: 0.0,
+                    d: 1.0,
+                    tx: offset_x,
+                    ty: -offset_y,
+                };
+                // SAFETY: `imageByApplyingTransform:` takes `CGAffineTransform`.
+                let shifted: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![&*shadow, imageByApplyingTransform: transform] };
+                if let Some(shifted) = shifted {
+                    shadow = shifted;
+                }
+            }
+            // SAFETY: composites original `input` over `shadow` (`CISourceOverCompositing`).
+            let out: Option<Retained<AnyObject>> =
+                unsafe { msg_send![input, imageByCompositingOverImage: &*shadow] };
+            out.map_or(std::ptr::null_mut(), Retained::autorelease_return)
+        }
+
+        unsafe extern "C-unwind" fn copy_with_zone(
+            this: &AnyObject,
+            _cmd: Sel,
+            zone: *mut ObjCZone,
+        ) -> *mut AnyObject {
+            let Some(superclass) = AnyClass::get(c"CIFilter") else {
+                return std::ptr::null_mut();
+            };
+            // SAFETY: `this` is an `NshDropShadowFilter` whose superclass is `CIFilter`;
+            // `copyWithZone:` returns a +1 retained copy.
+            let copy: *mut AnyObject =
+                unsafe { msg_send![super(this, superclass), copyWithZone: zone] };
+            // SAFETY: `copy` is a freshly allocated `NshDropShadowFilter` or `nil`.
+            let Some(copy_ref) = (unsafe { copy.as_ref() }) else {
+                return std::ptr::null_mut();
+            };
+            // SAFETY: copy `inputImage` (safely retaining before releasing any
+            // super-copied value) and all seven scalar shadow ivars.
+            unsafe {
+                let img = *ivar_ptr::<*mut AnyObject>(this, c"inputImage");
+                set_input_image_ptr(copy_ref, img);
+                for name in [
+                    c"_offsetX",
+                    c"_offsetY",
+                    c"_sigma",
+                    c"_r",
+                    c"_g",
+                    c"_b",
+                    c"_a",
+                ] {
+                    *ivar_ptr::<f64>(copy_ref, name) = *ivar_ptr::<f64>(this, name);
+                }
+            }
+            copy
+        }
+
+        unsafe extern "C-unwind" fn dealloc(this: &AnyObject, _cmd: Sel) {
+            // SAFETY: release held `inputImage` before delegating to `[super dealloc]`.
+            unsafe {
+                set_input_image_ptr(this, std::ptr::null_mut());
+                if let Some(superclass) = AnyClass::get(c"CIFilter") {
+                    let _: () = msg_send![super(this, superclass), dealloc];
+                }
+            }
+        }
+
+        // SAFETY: selectors and function pointer signatures match `CIFilter` / `NSObject`.
+        unsafe {
+            builder.add_method(
+                sel!(inputImage),
+                get_input_image as unsafe extern "C-unwind" fn(_, _) -> _,
+            );
+            builder.add_method(
+                sel!(setInputImage:),
+                set_input_image as unsafe extern "C-unwind" fn(_, _, _),
+            );
+            builder.add_method(
+                sel!(inputKeys),
+                input_keys as unsafe extern "C-unwind" fn(_, _) -> _,
+            );
+            builder.add_method(
+                sel!(outputImage),
+                output_image as unsafe extern "C-unwind" fn(_, _) -> _,
+            );
+            builder.add_method(
+                sel!(copyWithZone:),
+                copy_with_zone as unsafe extern "C-unwind" fn(_, _, _) -> _,
+            );
+            builder.add_method(sel!(dealloc), dealloc as unsafe extern "C-unwind" fn(_, _));
+        }
+        Some(builder.register())
+    })
+}
+
+/// Instantiates one `NshDropShadowFilter` configured for `spec`.
+fn make_drop_shadow_filter(spec: DropShadowSpec, index: usize) -> Option<Retained<AnyObject>> {
+    let class = drop_shadow_filter_class()?;
+    // SAFETY: `class` is our registered `CIFilter` subclass `NshDropShadowFilter`.
+    let filter: Option<Retained<AnyObject>> = unsafe {
+        let allocated: Allocated<AnyObject> = msg_send![class, alloc];
+        msg_send![allocated, init]
+    };
+    let filter = filter?;
+    let (r, g, b, a) = spec.color.to_f64();
+    let name = NSString::from_str(&format!("nsh.dropShadow.{index}"));
+    // SAFETY: all seven ivars were registered as `f64` on `NshDropShadowFilter`,
+    // and `setName:` is inherited from `CIFilter`.
+    unsafe {
+        let _: () = msg_send![&*filter, setName: &*name];
+        *ivar_ptr::<f64>(&filter, c"_offsetX") = sanitize_coord(spec.offset_x);
+        *ivar_ptr::<f64>(&filter, c"_offsetY") = sanitize_coord(spec.offset_y);
+        *ivar_ptr::<f64>(&filter, c"_sigma") = drop_shadow_sigma(spec.blur);
+        *ivar_ptr::<f64>(&filter, c"_r") = r;
+        *ivar_ptr::<f64>(&filter, c"_g") = g;
+        *ivar_ptr::<f64>(&filter, c"_b") = b;
+        *ivar_ptr::<f64>(&filter, c"_a") = a;
+    }
+    Some(filter)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1523,7 +2101,7 @@ mod tests {
             offset_y: px(1.0),
             blur: px(2.0),
             spread: px(0.0),
-            color: Color(0x0000_0014),
+            color: Color::from_srgb_u32(0x0000_0014),
             inset: false,
         };
         let mut visual = Visual::default();
@@ -1618,5 +2196,328 @@ mod tests {
             backdrop_kind(&tinted, 0.0, false, true),
             Some(BackdropKind::Glass)
         );
+    }
+
+    fn style_with_filters(filters: Vec<Filter>) -> ViewStyle {
+        ViewStyle {
+            effects: Some(Arc::new(nsh_core::Effects {
+                filters,
+                ..nsh_core::Effects::default()
+            })),
+            ..ViewStyle::default()
+        }
+    }
+
+    fn shadow_filter(x: f32, y: f32, blur: f32, color: Color) -> Filter {
+        Filter::DropShadow {
+            offset_x: px(x),
+            offset_y: px(y),
+            blur: px(blur),
+            color,
+        }
+    }
+
+    /// All visible `Filter::DropShadow` entries are preserved in CSS order
+    /// (not reduced to a single widest shadow), while transparent entries are
+    /// skipped.
+    #[test]
+    fn drop_shadows_preserves_multiple_visible_entries_in_order() {
+        assert!(drop_shadows(&ViewStyle::default()).is_empty());
+
+        let s1 = shadow_filter(0.0, 2.0, 4.0, Color::from_srgb_u32(0x1122_3380));
+        let hidden = shadow_filter(4.0, 4.0, 20.0, Color::from_srgb_u32(0x0000_0000));
+        let s2 = shadow_filter(6.0, 10.0, 16.0, Color::from_srgb_u32(0xff00_00cc));
+        let s3 = shadow_filter(-2.0, 0.0, 2.0, Color::from_srgb_u32(0x00ff_00ff));
+        let style = style_with_filters(vec![
+            s1,
+            Filter::Brightness(0.9),
+            hidden,
+            s2,
+            Filter::Blur(px(3.0)),
+            s3,
+        ]);
+
+        let list = drop_shadows(&style);
+        assert_eq!(
+            list,
+            vec![
+                DropShadowSpec {
+                    offset_x: 0.0,
+                    offset_y: 2.0,
+                    blur: 4.0,
+                    color: Color::from_srgb_u32(0x1122_3380),
+                },
+                DropShadowSpec {
+                    offset_x: 6.0,
+                    offset_y: 10.0,
+                    blur: 16.0,
+                    color: Color::from_srgb_u32(0xff00_00cc),
+                },
+                DropShadowSpec {
+                    offset_x: -2.0,
+                    offset_y: 0.0,
+                    blur: 2.0,
+                    color: Color::from_srgb_u32(0x00ff_00ff),
+                },
+            ]
+        );
+    }
+
+    /// `draws_outside` accounts for visible `Filter::DropShadow` and positive
+    /// `Filter::Blur` so shadow/blur spread is not clipped to the layout box.
+    #[test]
+    fn draws_outside_detects_drop_shadows_and_layer_blurs() {
+        assert!(!draws_outside(&ViewStyle::default()));
+        assert!(!draws_outside(&style_with_filters(vec![
+            Filter::Blur(px(0.0)),
+            Filter::Blur(px(-4.0)),
+            Filter::Brightness(0.8),
+            Filter::Opacity(0.5),
+            shadow_filter(2.0, 2.0, 8.0, Color::from_srgb_u32(0x0000_0000)),
+        ])));
+
+        let one_shadow = style_with_filters(vec![shadow_filter(0.0, 4.0, 8.0, Color::BLACK)]);
+        assert!(draws_outside(&one_shadow));
+
+        let multi_shadow = style_with_filters(vec![
+            shadow_filter(0.0, 1.0, 2.0, Color::from_srgb_u32(0x0000_0040)),
+            shadow_filter(0.0, 8.0, 24.0, Color::from_srgb_u32(0x0000_0080)),
+        ]);
+        assert!(draws_outside(&multi_shadow));
+
+        let blurred = style_with_filters(vec![Filter::Blur(px(4.0))]);
+        assert!(draws_outside(&blurred));
+        assert!(has_layer_blur(&blurred));
+        assert!(!has_layer_blur(&one_shadow));
+    }
+
+    /// Single drop shadow uses the fast native `CALayer` shadow path; multiple
+    /// drop shadows or any element-level blur use Core Image in CSS order;
+    /// `<Image>` skips `Filter::Blur` to prevent double-blurring with `image.rs`.
+    #[test]
+    fn plan_layer_filters_handles_fast_path_multi_shadow_blur_and_image_guard() {
+        let s1 = DropShadowSpec {
+            offset_x: 0.0,
+            offset_y: 2.0,
+            blur: 6.0,
+            color: Color::from_srgb_u32(0x0000_0060),
+        };
+        let s2 = DropShadowSpec {
+            offset_x: 4.0,
+            offset_y: 8.0,
+            blur: 16.0,
+            color: Color::from_srgb_u32(0x1122_3399),
+        };
+
+        // Empty / invisible -> None.
+        assert_eq!(
+            plan_layer_filters(&ViewStyle::default(), false),
+            LayerFilterPlan::None
+        );
+
+        // Single drop shadow (plus a transparent one) -> fast NativeShadow path.
+        let single = style_with_filters(vec![
+            shadow_filter(s1.offset_x, s1.offset_y, s1.blur, s1.color),
+            shadow_filter(10.0, 10.0, 10.0, Color::from_srgb_u32(0x0000_0000)),
+        ]);
+        assert_eq!(
+            plan_layer_filters(&single, false),
+            LayerFilterPlan::NativeShadow(s1)
+        );
+        assert_eq!(
+            plan_layer_filters(&single, true),
+            LayerFilterPlan::NativeShadow(s1)
+        );
+
+        // Multiple drop shadows -> CoreImage preserving order for both views & images.
+        let multi = style_with_filters(vec![
+            shadow_filter(s1.offset_x, s1.offset_y, s1.blur, s1.color),
+            shadow_filter(s2.offset_x, s2.offset_y, s2.blur, s2.color),
+        ]);
+        let expected_multi = LayerFilterPlan::CoreImage(vec![
+            LayerFilterStep::DropShadow(s1),
+            LayerFilterStep::DropShadow(s2),
+        ]);
+        assert_eq!(plan_layer_filters(&multi, false), expected_multi);
+        assert_eq!(plan_layer_filters(&multi, true), expected_multi);
+
+        // Layer blur on non-image -> CoreImage([Blur]); on image -> None (no double-blur).
+        let blur_only = style_with_filters(vec![Filter::Blur(px(5.0))]);
+        assert_eq!(
+            plan_layer_filters(&blur_only, false),
+            LayerFilterPlan::CoreImage(vec![LayerFilterStep::Blur(5.0)])
+        );
+        assert_eq!(
+            plan_layer_filters(&blur_only, true),
+            LayerFilterPlan::None,
+            "image views already bake Filter::Blur in image.rs"
+        );
+
+        // Mixed blur + single drop shadow:
+        // - Non-image keeps exact CSS order in CoreImage.
+        // - Image skips blur and drops back to fast NativeShadow.
+        let blur_then_shadow = style_with_filters(vec![
+            Filter::Blur(px(3.0)),
+            shadow_filter(s1.offset_x, s1.offset_y, s1.blur, s1.color),
+        ]);
+        assert_eq!(
+            plan_layer_filters(&blur_then_shadow, false),
+            LayerFilterPlan::CoreImage(vec![
+                LayerFilterStep::Blur(3.0),
+                LayerFilterStep::DropShadow(s1),
+            ])
+        );
+        assert_eq!(
+            plan_layer_filters(&blur_then_shadow, true),
+            LayerFilterPlan::NativeShadow(s1)
+        );
+
+        // Reverse order preserved for non-image: shadow first, then blur.
+        let shadow_then_blur = style_with_filters(vec![
+            shadow_filter(s1.offset_x, s1.offset_y, s1.blur, s1.color),
+            Filter::Blur(px(3.0)),
+        ]);
+        assert_eq!(
+            plan_layer_filters(&shadow_then_blur, false),
+            LayerFilterPlan::CoreImage(vec![
+                LayerFilterStep::DropShadow(s1),
+                LayerFilterStep::Blur(3.0),
+            ])
+        );
+
+        // Image with blur + 2 drop shadows skips blur, keeps both drop shadows.
+        let image_blur_multi = style_with_filters(vec![
+            Filter::Blur(px(6.0)),
+            shadow_filter(s1.offset_x, s1.offset_y, s1.blur, s1.color),
+            shadow_filter(s2.offset_x, s2.offset_y, s2.blur, s2.color),
+        ]);
+        assert_eq!(plan_layer_filters(&image_blur_multi, true), expected_multi);
+    }
+
+    #[test]
+    fn blur_and_drop_shadow_sigmas_clamp_cleanly() {
+        assert_eq!(clamp_blur_sigma(0.0), 0.0);
+        assert_eq!(clamp_blur_sigma(-5.0), 0.0);
+        assert_eq!(clamp_blur_sigma(f32::NAN), 0.0);
+        assert_eq!(clamp_blur_sigma(f32::INFINITY), 0.0);
+        assert_eq!(clamp_blur_sigma(8.0), 8.0);
+        assert_eq!(clamp_blur_sigma(1000.0), MAX_LAYER_BLUR_SIGMA);
+
+        // CSS drop-shadow blur is 2 * sigma.
+        assert_eq!(drop_shadow_sigma(0.0), 0.0);
+        assert_eq!(drop_shadow_sigma(-2.0), 0.0);
+        assert_eq!(drop_shadow_sigma(f32::NAN), 0.0);
+        assert_eq!(drop_shadow_sigma(12.0), 6.0);
+        assert_eq!(drop_shadow_sigma(1000.0), MAX_LAYER_BLUR_SIGMA);
+    }
+
+    /// `NshDropShadowFilter` produces a non-null `outputImage` whose extent
+    /// expands for offset and blur, and preserves its configuration across
+    /// `copyWithZone:` (used by Core Animation when snapshotting `layer.filters`).
+    #[test]
+    fn drop_shadow_ci_filter_renders_and_copies() {
+        let Some(ci_image_cls) = AnyClass::get(c"CIImage") else {
+            return;
+        };
+        let Some(ci_color_cls) = AnyClass::get(c"CIColor") else {
+            return;
+        };
+        let spec = DropShadowSpec {
+            offset_x: 6.0,
+            offset_y: 8.0,
+            blur: 10.0,
+            color: Color::from_srgb_u32(0x0000_00aa),
+        };
+        let filter = make_drop_shadow_filter(spec, 0).expect("NshDropShadowFilter");
+        let cg = CGColor::new_srgb(1.0, 0.0, 0.0, 1.0);
+        // SAFETY: public Core Image classes and selectors.
+        let red: Retained<AnyObject> = unsafe {
+            let color: Retained<AnyObject> = msg_send![ci_color_cls, colorWithCGColor: &*cg];
+            let infinite: Retained<AnyObject> = msg_send![ci_image_cls, imageWithColor: &*color];
+            let rect = CGRect::new(CGPoint::ZERO, CGSize::new(20.0, 20.0));
+            msg_send![&*infinite, imageByCroppingToRect: rect]
+        };
+        // SAFETY: copying and evaluating our `CIFilter` subclass.
+        let (out_extent, copy_out): (CGRect, Option<Retained<AnyObject>>) = unsafe {
+            let _: () = msg_send![&*filter, setValue: &*red, forKey: ns_string!("inputImage")];
+            let out: Retained<AnyObject> = msg_send![&*filter, outputImage];
+            let extent: CGRect = msg_send![&*out, extent];
+            let copied: Retained<AnyObject> = msg_send![&*filter, copy];
+            let copy_out: Option<Retained<AnyObject>> = msg_send![&*copied, outputImage];
+            (extent, copy_out)
+        };
+        assert!(
+            out_extent.size.width > 20.0 && out_extent.size.height > 20.0,
+            "drop shadow should expand extent beyond 20x20: {out_extent:?}"
+        );
+        assert!(
+            copy_out.is_some(),
+            "copied filter should still produce outputImage"
+        );
+    }
+
+    /// Transitions between native shadow, Core Image filter chain, and cleared
+    /// state leave no stale `shadowOpacity` or `CALayer.filters`.
+    #[test]
+    fn layer_filter_transitions_clear_and_toggle_cleanly() {
+        let layer = CALayer::new();
+        let mut visual = Visual::default();
+        let mut uses_ci_events = Vec::new();
+
+        let s1 = DropShadowSpec {
+            offset_x: 0.0,
+            offset_y: 2.0,
+            blur: 4.0,
+            color: Color::from_srgb_u32(0x0000_0080),
+        };
+        let s2 = DropShadowSpec {
+            offset_x: 4.0,
+            offset_y: 6.0,
+            blur: 12.0,
+            color: Color::from_srgb_u32(0xff00_00ff),
+        };
+
+        // 1) Native single drop shadow.
+        visual.apply_layer_filters_to_layer(&layer, &LayerFilterPlan::NativeShadow(s1), 2.0, |v| {
+            uses_ci_events.push(v)
+        });
+        assert!(layer.shadowOpacity() > 0.0);
+        assert!(layer.filters().is_none());
+        assert!(visual.is_empty());
+        assert!(uses_ci_events.is_empty());
+
+        // 2) Upgrade to multi-drop-shadow + blur (CoreImage).
+        visual.apply_layer_filters_to_layer(
+            &layer,
+            &LayerFilterPlan::CoreImage(vec![
+                LayerFilterStep::DropShadow(s1),
+                LayerFilterStep::DropShadow(s2),
+                LayerFilterStep::Blur(3.0),
+            ]),
+            2.0,
+            |v| uses_ci_events.push(v),
+        );
+        assert_eq!(layer.shadowOpacity(), 0.0);
+        assert_eq!(layer.filters().map(|f| f.count()), Some(3));
+        assert!(!visual.is_empty());
+        assert_eq!(uses_ci_events, vec![true]);
+
+        // 3) Downgrade back to single drop shadow (fast path).
+        visual.apply_layer_filters_to_layer(&layer, &LayerFilterPlan::NativeShadow(s2), 2.0, |v| {
+            uses_ci_events.push(v)
+        });
+        assert!(layer.shadowOpacity() > 0.0);
+        assert!(layer.filters().is_none());
+        assert!(visual.is_empty());
+        assert_eq!(uses_ci_events, vec![true, false]);
+
+        // 4) Clear completely.
+        visual.apply_layer_filters_to_layer(&layer, &LayerFilterPlan::None, 2.0, |v| {
+            uses_ci_events.push(v)
+        });
+        assert_eq!(layer.shadowOpacity(), 0.0);
+        assert!(layer.filters().is_none());
+        assert!(visual.is_empty());
+        assert_eq!(uses_ci_events, vec![true, false]);
     }
 }

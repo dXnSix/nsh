@@ -167,11 +167,8 @@ export function A(p: { on: boolean }) {
             tailwind.set_tokens(tokens);
             tailwind
         };
-        let found = check(
-            source,
-            SourceType::tsx(),
-            &themed(nsh_base::Theme::default().tokens()),
-        );
+        let default_tokens = crate::types::tests_support::tokens_of(nsh_base::DEFAULT_THEME);
+        let found = check(source, SourceType::tsx(), &themed(&default_tokens));
         let names: Vec<&str> = found.iter().map(|u| u.class.as_str()).collect();
         assert_eq!(names, ["bg-chart-up", "rounded-(--radius-card)"]);
         // The app's own theme document (`nsh.json` `"theme"`) names its own.

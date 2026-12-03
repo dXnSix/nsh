@@ -170,6 +170,9 @@ pub(crate) fn start(mtm: MainThreadMarker) {
         picture: Box::new(|ask| {
             dispatch2::DispatchQueue::main().exec_async(move || picture(ask, 0));
         }),
+        picture_batch: Box::new(|ask| {
+            dispatch2::DispatchQueue::main().exec_async(move || picture_batch(ask, 0));
+        }),
     });
     ACTIVE.store(true, Ordering::Relaxed);
     treat_app(mtm);
@@ -380,7 +383,8 @@ const PICTURE_WAITS: u32 = 200;
 const FRAME_MS: u64 = 17;
 
 /// Draws `ask`'s picture once the batches sent before it are applied (the
-/// overrides it put on among them) and a frame has followed them.
+/// overrides it put on among them) and (only when batches were waiting or
+/// new overrides changed) a frame has followed them.
 fn picture(ask: core::PictureAsk, waited: u32) {
     let Some((_, content, surface)) = target(&ask.window) else {
         let failure = no_window(&ask.window);
@@ -388,14 +392,17 @@ fn picture(ask: core::PictureAsk, waited: u32) {
         return;
     };
     if waited < PICTURE_WAITS {
-        let (next, after) = if surface.batches_waiting() {
-            (waited + 1, core::SETTLE_POLL.as_millis() as u64)
-        } else {
+        if surface.batches_waiting() {
+            crate::surface::after(core::SETTLE_POLL.as_millis() as u64, move || {
+                picture(ask, waited + 1)
+            });
+            return;
+        }
+        if waited > 0 || ask.overrides_changed {
             // A frame more: what the batches changed is laid out and shown.
-            (PICTURE_WAITS, FRAME_MS)
-        };
-        crate::surface::after(after, move || picture(ask, next));
-        return;
+            crate::surface::after(FRAME_MS, move || picture(ask, PICTURE_WAITS));
+            return;
+        }
     }
     let rect = ask.rect.map(|r| {
         NSRect::new(
@@ -419,6 +426,38 @@ fn picture(ask: core::PictureAsk, waited: u32) {
                 })
         });
     ask.reply.send(drawn);
+}
+
+/// Draws `ask`'s batch of tiles in one `CATransaction` per `<= 4096 x 4096`
+/// union chunk and hands the pixel buffers to background worker threads for
+/// parallel slicing and disk writing.
+fn picture_batch(ask: core::PictureBatchAsk, waited: u32) {
+    let Some((_, content, surface)) = target(&ask.window) else {
+        let failure = no_window(&ask.window);
+        ask.reply.send(Err(failure));
+        return;
+    };
+    if waited < PICTURE_WAITS {
+        if surface.batches_waiting() {
+            crate::surface::after(core::SETTLE_POLL.as_millis() as u64, move || {
+                picture_batch(ask, waited + 1)
+            });
+            return;
+        }
+        if waited > 0 || ask.overrides_changed {
+            crate::surface::after(FRAME_MS, move || picture_batch(ask, PICTURE_WAITS));
+            return;
+        }
+    }
+    match crate::picture::draw_batch(&content, ask.scale, &ask.tiles, ask.format, Some(&surface)) {
+        Ok(captured) => {
+            let total_tiles = ask.tiles.len();
+            core::finish_picture_batch(captured, total_tiles, ask.format, ask.format, ask.reply);
+        }
+        Err((code, message)) => {
+            ask.reply.send(Err(core::Failure::new(code, message)));
+        }
+    }
 }
 
 /// The waiting input, one message at a time: handling one may run a
@@ -564,6 +603,7 @@ fn pointer(
         "down" => (NSEventType::LeftMouseDown, 1.0),
         "up" => (NSEventType::LeftMouseUp, 0.0),
         "drag" => (NSEventType::LeftMouseDragged, 1.0),
+        "leave" => (NSEventType::MouseExited, 0.0),
         _ => (NSEventType::MouseMoved, 0.0),
     };
     let Some(event) = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
@@ -609,6 +649,9 @@ fn pointer(
             if let Some(view) = PRESSED.take() {
                 view.mouseUp(&event);
             }
+        }
+        "leave" => {
+            content.mouseExited(&event);
         }
         _ => {
             if let Some(hit) = hit {

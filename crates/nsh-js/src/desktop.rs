@@ -1438,6 +1438,12 @@ export interface WindowRef {
   /** Asks for the user's attention (the Dock's icon bounces, the taskbar
    * button flashes); `critical` until the user activates the app. */
   requestAttention(options?: { critical?: boolean }): void;
+  /** Captures the window's content area (or `options.rect` in logical content
+   * points, origin at top-left) as a PNG `data:` URI. Rejects with
+   * `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where window capture is unavailable,
+   * or with an `Error` if the window is hidden/closed or the clamped crop rect
+   * is empty. */
+  capture(options?: WindowCaptureOptions): Promise<WindowCaptureImage>;
   /** Listens to it; returns a function that stops. A listener registered
    * while a component renders goes with the component. */
   on(event: "closePress", listener: (event: { reason: CloseReason }) => void): () => void;
@@ -1446,6 +1452,22 @@ export interface WindowRef {
   on(event: "modeChange", listener: (event: { mode: WindowMode; minimized: boolean }) => void): () => void;
   on(event: "boundsChange", listener: (event: { bounds: Bounds }) => void): () => void;
   on(event: "displayChange", listener: (event: { display: Display }) => void): () => void;
+}
+
+export interface WindowCaptureOptions {
+  /** Optional crop region in window content logical points (origin at top-left). Omitted captures the entire content area. */
+  rect?: Bounds;
+}
+
+export interface WindowCaptureImage {
+  /** Base64 PNG `data:image/png;base64,...` URL ready for `<Image>`, `CanvasRenderingContext2D.drawImage`, and `Clipboard.writeImage`. */
+  url: string;
+  /** Encoded image width in physical pixels. */
+  width: number;
+  /** Encoded image height in physical pixels. */
+  height: number;
+  /** Backing scale factor (device pixels per logical point) used when capturing. */
+  scaleFactor: number;
 }
 
 /** What the platform reports of a window. Rectangles are in points, in
@@ -1772,5 +1794,22 @@ mod tests {
             on(9);
             assert_eq!(calls(), 4);
         });
+    }
+
+    #[test]
+    fn desktop_dts_declares_window_ref_capture() {
+        let defs = crate::type_definitions(&[]);
+        let dts = defs
+            .iter()
+            .find(|(path, _)| path == "nsh/desktop.d.ts")
+            .map(|(_, content)| content.as_str())
+            .expect("nsh/desktop.d.ts generated");
+        assert!(
+            dts.contains("capture(options?: WindowCaptureOptions): Promise<WindowCaptureImage>;")
+        );
+        assert!(dts.contains("export interface WindowCaptureOptions"));
+        assert!(dts.contains("rect?: Bounds;"));
+        assert!(dts.contains("export interface WindowCaptureImage"));
+        assert!(dts.contains("scaleFactor: number;"));
     }
 }

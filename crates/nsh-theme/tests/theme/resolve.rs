@@ -1,11 +1,10 @@
 //! Modifiers and `resolutionOrder`, references (chains, cycles, member
-//! types, mismatches), the layers (MODEL-RESOLVE's cases (a)–(f)), patches
-//! and roles.
+//! types, mismatches), the layers (MODEL-RESOLVE's cases (a)–(f)) and patches.
 
 use nsh_theme::{
     Color, Context, Duration, Easing, EasingKeyword, Font, LineHeight, Member, Patch, Resolved,
-    RoleDeclaration, RolePattern, Selection, ThemeDocument, Token, Value, ValueType, check_roles,
-    read, read_patch, resolve, resolve_role, write, write_patch,
+    Selection, ThemeDocument, Token, Value, ValueType, read, read_patch, resolve, write,
+    write_patch,
 };
 
 use super::{clean, codes, one, sorted};
@@ -43,13 +42,7 @@ const EXAMPLE: &str = r##"{
             "compact": { "space-3": 8, "leading-body": 16 }
         } }
     },
-    "resolutionOrder": ["colorMode", "accent", "density"],
-    "roles": {
-        "primary": "intent-primary-bg",
-        "primary-foreground": "intent-primary-fg",
-        "background": "surface-app",
-        "foreground": "text-primary"
-    }
+    "resolutionOrder": ["colorMode", "accent", "density"]
 }"##;
 
 fn example() -> ThemeDocument {
@@ -246,7 +239,6 @@ fn a_second_listing_in_resolution_order_is_ignored() {
 fn json_member_order_never_decides() {
     let reordered = r##"{
         "resolutionOrder": ["colorMode", "accent", "density"],
-        "roles": { "foreground": "text-primary", "background": "surface-app", "primary-foreground": "intent-primary-fg", "primary": "intent-primary-bg" },
         "modifiers": {
             "density": { "contexts": { "compact": { "leading-body": 16, "space-3": 8 }, "regular": {} }, "default": "regular" },
             "accent": { "contexts": { "cyan": { "intent-primary-bg": "{cyan-9}" }, "blue": { "intent-primary-bg": "{blue-9}" } }, "default": "blue" },
@@ -426,7 +418,7 @@ fn e_an_empty_selection_gives_the_defaults() {
 }
 
 #[test]
-fn f_changed_lists_the_tokens_and_roles_that_differ() {
+fn f_changed_lists_the_tokens_that_differ() {
     let document = example();
     let light = quiet(&document, &Selection::new(), &[]);
     let dark = quiet(&document, &pick(&[("colorMode", "dark")]), &[]);
@@ -444,18 +436,7 @@ fn f_changed_lists_the_tokens_and_roles_that_differ() {
             "shadow-focus"
         ]
     );
-    assert_eq!(changes.roles, ["primary", "background", "foreground"]);
     assert!(light.changed(&light).is_empty());
-
-    let remap = patch(r#"{ "roles": { "primary": "intent-primary-fg" } }"#);
-    let remapped = quiet(&document, &Selection::new(), &[&remap]);
-    let changes = light.changed(&remapped);
-    assert!(changes.tokens.is_empty());
-    assert_eq!(changes.roles, ["primary"]);
-    assert_eq!(
-        remapped.roles.get("primary").map(String::as_str),
-        Some("intent-primary-fg")
-    );
 }
 
 #[test]
@@ -466,12 +447,9 @@ fn f_changed_lists_names_one_side_lacks() {
         "ring",
         Token::new(ValueType::Color, Value::reference("blue-9")),
     );
-    document.set_role("ring", "ring");
-    document.remove_role("foreground");
     let after = quiet(&document, &Selection::new(), &[]);
     let changes = before.changed(&after);
     assert_eq!(changes.tokens, ["ring"]);
-    assert_eq!(changes.roles, ["foreground", "ring"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -721,7 +699,6 @@ fn a_patch_built_with_integer_json_round_trips() {
         "text-body",
         serde_json::json!({ "fontSize": 15, "fontWeight": 500, "lineHeight": "18px" }),
     );
-    app.set_role("primary", "intent-primary-fg");
     assert!(app.check(&document).is_empty());
     let written = write_patch(&app);
     let (again, diagnostics) = read_patch(&written);
@@ -769,16 +746,16 @@ fn a_long_chain_and_a_long_ring_resolve_without_recursion() {
 // Patches
 
 #[test]
-fn read_patch_reads_values_and_roles() {
+fn read_patch_reads_values_and_warns_on_unknown() {
     let (patch, diagnostics) = read_patch(
-        r##"{ "values": { "surface-app": "#FF0000", "space-3": 10, "space-3": 11 }, "roles": { "primary": "intent-primary-fg", "x": 1 }, "extra": true }"##,
+        r##"{ "values": { "surface-app": "#FF0000", "space-3": 10, "space-3": 11 }, "roles": { "primary": "intent-primary-fg" }, "extra": true }"##,
     );
     assert_eq!(
         sorted(&diagnostics),
         [
-            ("bad-value", "/roles/x".to_owned()),
             ("duplicate-member", "/values/space-3".to_owned()),
             ("unknown-member", "/extra".to_owned()),
+            ("unknown-member", "/roles".to_owned()),
         ]
     );
     assert_eq!(
@@ -786,10 +763,6 @@ fn read_patch_reads_values_and_roles() {
         Some(&serde_json::json!("#FF0000"))
     );
     assert_eq!(patch.values.get("space-3"), Some(&serde_json::json!(10.0)));
-    assert_eq!(
-        patch.roles.get("primary").map(String::as_str),
-        Some("intent-primary-fg")
-    );
     for text in ["", "[]", "{", "null"] {
         let (patch, diagnostics) = read_patch(text);
         assert_eq!(codes(&diagnostics), ["not-a-document"]);
@@ -801,7 +774,7 @@ fn read_patch_reads_values_and_roles() {
 
 #[test]
 fn write_patch_round_trips() {
-    let text = r##"{ "values": { "surface-app": "#ff0000", "space-3": 10.0, "text-body": { "fontSize": 15, "lineHeight": "18px" } }, "roles": { "primary": "intent-primary-fg" } }"##;
+    let text = r##"{ "values": { "surface-app": "#ff0000", "space-3": 10.0, "text-body": { "fontSize": 15, "lineHeight": "18px" } } }"##;
     let first = patch(text);
     let written = write_patch(&first);
     let second = patch(&written);
@@ -826,8 +799,7 @@ fn patch_check_is_the_one_validator() {
                 "text-primary": "{missing}",
                 "space-3": 4,
                 "text-body": { "fontSize": 15, "textCase": "upper" }
-            },
-            "roles": { "accent": "missing-token", "primary": "intent-primary-fg" }
+            }
         }"##,
     );
     let diagnostics = app.check(&document);
@@ -836,7 +808,6 @@ fn patch_check_is_the_one_validator() {
         [
             ("bad-value", "/values/surface-app".to_owned()),
             ("reference-missing", "/values/text-primary".to_owned()),
-            ("role-token-missing", "/roles/accent".to_owned()),
             ("undeclared-token", "/values/brand-new".to_owned()),
             ("unknown-member", "/values/text-body/textCase".to_owned()),
         ]
@@ -847,11 +818,6 @@ fn patch_check_is_the_one_validator() {
     assert_eq!(resolved.get("surface-app"), Some(&hex("#fcfcfc")));
     assert_eq!(resolved.get("text-primary"), Some(&hex("#202020")));
     assert_eq!(resolved.get("space-3"), Some(&Value::Number(4.0)));
-    assert_eq!(resolved.roles.get("accent"), None);
-    assert_eq!(
-        resolved.roles.get("primary").map(String::as_str),
-        Some("intent-primary-fg")
-    );
 }
 
 #[test]
@@ -859,28 +825,18 @@ fn an_override_of_a_name_b_lacks_applies_again_when_a_is_active() {
     let a = example();
     let b = clean(r##"{ "tokens": { "surface-app": { "kind": "color", "value": "#000000" } } }"##)
         .document;
-    let app = patch(
-        r##"{ "values": { "surface-app": "#ff0000", "gray-1": "#00ff00" }, "roles": { "background": "gray-1" } }"##,
-    );
+    let app = patch(r##"{ "values": { "surface-app": "#ff0000", "gray-1": "#00ff00" } }"##);
 
     let on_a = quiet(&a, &Selection::new(), &[&app]);
     assert_eq!(on_a.get("gray-1"), Some(&hex("#00ff00")));
-    assert_eq!(
-        on_a.roles.get("background").map(String::as_str),
-        Some("gray-1")
-    );
 
     assert_eq!(
         sorted(&app.check(&b)),
-        [
-            ("role-token-missing", "/roles/background".to_owned()),
-            ("undeclared-token", "/values/gray-1".to_owned())
-        ]
+        [("undeclared-token", "/values/gray-1".to_owned())]
     );
     let on_b = quiet(&b, &Selection::new(), &[&app]);
     assert_eq!(on_b.get("surface-app"), Some(&hex("#ff0000")));
     assert!(on_b.get("gray-1").is_none());
-    assert!(on_b.roles.is_empty());
 
     let again = quiet(&a, &Selection::new(), &[&app]);
     assert_eq!(again, on_a);
@@ -897,9 +853,7 @@ fn a_later_patch_wins_and_merge_keeps_one_entry_per_name() {
 
     let mut merged = app.clone();
     merged.merge(&host);
-    merged.merge(&patch(
-        r##"{ "values": { "space-3": 2 }, "roles": { "primary": "white" } }"##,
-    ));
+    merged.merge(&patch(r##"{ "values": { "space-3": 2 } }"##));
     assert_eq!(
         merged.values.keys().collect::<Vec<_>>(),
         ["surface-app", "space-3"]
@@ -908,7 +862,6 @@ fn a_later_patch_wins_and_merge_keeps_one_entry_per_name() {
     assert_eq!(resolved.get("surface-app"), Some(&hex("#222222")));
     assert_eq!(resolved.get("space-3"), Some(&Value::Number(2.0)));
     merged.remove_value("space-3");
-    merged.remove_role("primary");
     assert_eq!(
         quiet(&document, &Selection::new(), &[&merged]).get("space-3"),
         Some(&Value::Number(12.0))
@@ -921,7 +874,6 @@ fn typed_values_set_in_a_patch_resolve() {
     let mut app = Patch::new();
     app.set("leading-body", &Value::Number(30.0));
     app.set("intent-primary-bg", &Value::reference("cyan-9"));
-    app.set_role("primary", "intent-primary-bg");
     assert!(app.check(&document).is_empty());
     let resolved = quiet(&document, &Selection::new(), &[&app]);
     assert_eq!(resolved.get("intent-primary-bg"), Some(&hex("#00a2c7")));
@@ -931,203 +883,16 @@ fn typed_values_set_in_a_patch_resolve() {
     assert_eq!(t.line_height, Some(Member::Value(LineHeight::Px(30.0))));
 }
 
-// ---------------------------------------------------------------------------
-// Roles
-
-fn library() -> Vec<RoleDeclaration> {
-    vec![
-        RoleDeclaration::new("primary", ValueType::Color).with_doc("The main action's background."),
-        RoleDeclaration::new("background", ValueType::Color).with_required(true),
-        RoleDeclaration::new("font-body", ValueType::Font),
-        RoleDeclaration::new("radius", ValueType::Number),
-    ]
-}
-
-fn tailwind() -> Vec<RolePattern> {
-    vec![
-        RolePattern::new("radius-", &[ValueType::Number]),
-        RolePattern::new("shadow-", &[ValueType::Shadow]),
-        RolePattern::new(
-            "text-",
-            &[ValueType::Color, ValueType::Typography, ValueType::Number],
-        ),
-    ]
-}
-
-#[test]
-fn a_role_resolves_through_its_layers() {
-    let document = example();
-    let (roles, patterns) = (library(), tailwind());
-    assert_eq!(
-        resolve_role("primary", &document, &[], &roles, &patterns).as_deref(),
-        Some("intent-primary-bg")
-    );
-    let first = patch(r#"{ "roles": { "primary": "cyan-9" } }"#);
-    let second = patch(r#"{ "roles": { "primary": "blue-9" } }"#);
-    assert_eq!(
-        resolve_role("primary", &document, &[&first], &roles, &patterns).as_deref(),
-        Some("cyan-9")
-    );
-    assert_eq!(
-        resolve_role("primary", &document, &[&first, &second], &roles, &patterns).as_deref(),
-        Some("blue-9")
-    );
-    let resolved = quiet(&document, &Selection::new(), &[&first, &second]);
-    assert_eq!(
-        resolved.roles.get("primary").map(String::as_str),
-        Some("blue-9")
-    );
-    assert!(check_roles(&document, &[&first, &second], &resolved, &roles, &patterns).is_empty());
-}
-
-#[test]
-fn a_wrong_typed_patch_mapping_over_a_valid_document_mapping_reads_the_document_s() {
-    let document = example();
-    let (roles, patterns) = (library(), tailwind());
-    let app = patch(r#"{ "roles": { "primary": "space-3" } }"#);
-    assert!(app.check(&document).is_empty());
-    assert_eq!(
-        resolve_role("primary", &document, &[&app], &roles, &patterns).as_deref(),
-        Some("intent-primary-bg")
-    );
-    let resolved = quiet(&document, &Selection::new(), &[&app]);
-    let diagnostics = check_roles(&document, &[&app], &resolved, &roles, &patterns);
-    assert_eq!(
-        sorted(&diagnostics),
-        [("role-type", "/roles/primary".to_owned())]
-    );
-    assert!(diagnostics[0].message.contains("Patch 1"));
-}
-
-#[test]
-fn a_role_without_a_mapping_reads_the_token_of_its_own_name() {
-    let mut document = example();
-    document.insert_token("radius", Token::new(ValueType::Number, Value::Number(6.0)));
-    let (roles, patterns) = (library(), tailwind());
-    assert_eq!(
-        resolve_role("radius", &document, &[], &roles, &patterns).as_deref(),
-        Some("radius")
-    );
-    assert_eq!(
-        resolve_role("white", &document, &[], &roles, &patterns).as_deref(),
-        Some("white")
-    );
-    assert_eq!(
-        resolve_role("nothing", &document, &[], &roles, &patterns),
-        None
-    );
-
-    document.insert_token(
-        "radius",
-        Token::new(ValueType::Color, Value::Color(Color::rgb(0, 0, 0))),
-    );
-    assert_eq!(
-        resolve_role("radius", &document, &[], &roles, &patterns),
-        None
-    );
-    let resolved = quiet(&document, &Selection::new(), &[]);
-    let diagnostics = check_roles(&document, &[], &resolved, &roles, &patterns);
-    assert_eq!(
-        sorted(&diagnostics),
-        [("role-type", "/tokens/radius".to_owned())]
-    );
-}
-
-#[test]
-fn tailwind_patterns_check_role_families() {
-    let document = example();
-    let (roles, patterns) = (library(), tailwind());
-    let resolved = quiet(&document, &Selection::new(), &[]);
-
-    let mut clean_doc = document.clone();
-    clean_doc.set_role("radius-card", "space-3");
-    clean_doc.set_role("text-title", "text-body");
-    clean_doc.set_role("brand", "blue-9");
-    assert!(check_roles(&clean_doc, &[], &resolved, &roles, &patterns).is_empty());
-    assert_eq!(
-        resolve_role("radius-card", &clean_doc, &[], &roles, &patterns).as_deref(),
-        Some("space-3")
-    );
-
-    let mut wrong = document.clone();
-    wrong.set_role("shadow-card", "gray-1");
-    let diagnostics = check_roles(&wrong, &[], &resolved, &roles, &patterns);
-    assert_eq!(
-        sorted(&diagnostics),
-        [("role-type", "/roles/shadow-card".to_owned())]
-    );
-    assert_eq!(
-        resolve_role("shadow-card", &wrong, &[], &roles, &patterns),
-        None
-    );
-
-    let mut unknown = document.clone();
-    unknown.set_role("gutter", "space-3");
-    let diagnostics = check_roles(&unknown, &[], &resolved, &roles, &patterns);
-    assert_eq!(
-        sorted(&diagnostics),
-        [("role-unknown", "/roles/gutter".to_owned())]
-    );
-    assert!(diagnostics[0].severity == nsh_theme::Severity::Warning);
-    assert_eq!(
-        resolve_role("gutter", &unknown, &[], &roles, &patterns).as_deref(),
-        Some("space-3")
-    );
-}
-
-#[test]
-fn a_required_role_that_resolves_to_nothing_is_role_unmapped() {
-    let document =
-        clean(r##"{ "tokens": { "gray-1": { "kind": "color", "value": "#fff" } } }"##).document;
-    let resolved = quiet(&document, &Selection::new(), &[]);
-    let diagnostics = check_roles(&document, &[], &resolved, &library(), &[]);
-    assert_eq!(
-        sorted(&diagnostics),
-        [("role-unmapped", "/roles/background".to_owned())]
-    );
-    let mut mapped = document.clone();
-    mapped.set_role("background", "gray-1");
-    assert!(check_roles(&mapped, &[], &resolved, &library(), &[]).is_empty());
-}
-
-#[test]
-fn check_roles_does_not_report_role_token_missing_again() {
-    let mut document = example();
-    document.set_role("background", "gone");
-    document.insert_token(
-        "background",
-        Token::new(ValueType::Color, Value::reference("gray-1")),
-    );
-    assert_eq!(codes(&nsh_theme::check(&document)), ["role-token-missing"]);
-    let app = patch(r#"{ "roles": { "primary": "also-gone" } }"#);
-    let resolved = quiet(&document, &Selection::new(), &[&app]);
-    assert!(check_roles(&document, &[&app], &resolved, &library(), &tailwind()).is_empty());
-    // The refused mappings fall through: the patch's to the document's, the
-    // document's to the token of the role's own name.
-    assert_eq!(
-        resolve_role("primary", &document, &[&app], &library(), &[]).as_deref(),
-        Some("intent-primary-bg")
-    );
-    assert_eq!(
-        resolve_role("background", &document, &[], &library(), &[]).as_deref(),
-        Some("background")
-    );
-    assert_eq!(resolved.roles.get("background"), None);
-}
-
 #[test]
 fn no_input_panics() {
-    let declarations = library();
-    let patterns = tailwind();
-    let app = patch(r##"{ "values": { "gray-1": "#000" }, "roles": { "primary": "white" } }"##);
+    let app = patch(r##"{ "values": { "gray-1": "#000" } }"##);
     for end in 0..=EXAMPLE.len() {
         let read = read(&EXAMPLE[..end]);
-        let resolved = resolve(
+        let _ = resolve(
             &read.document,
             &pick(&[("colorMode", "dark"), ("accent", "nope")]),
             &[&app],
         );
-        check_roles(&read.document, &[&app], &resolved, &declarations, &patterns);
         let _ = write(&read.document);
         let (p, _) = read_patch(&EXAMPLE[..end]);
         let _ = p.check(&read.document);
@@ -1146,8 +911,7 @@ fn no_input_panics() {
             .with_context("y", Context::new().with("zz", Value::Boolean(true))),
     );
     document.resolution_order = vec!["m".to_owned(), "m".to_owned(), "q".to_owned()];
-    let resolved = resolve(&document, &Selection::new(), &[]);
-    check_roles(&document, &[], &resolved, &declarations, &patterns);
+    let _ = resolve(&document, &Selection::new(), &[]);
     assert!(!nsh_theme::check(&document).is_empty());
     let _ = read(&write(&document));
 }

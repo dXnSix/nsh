@@ -389,8 +389,8 @@ impl Animator {
 /// A bound color: animated colors are `0xRRGGBBAA` values.
 fn color(value: AnimationValue) -> Color {
     match value {
-        AnimationValue::Color(c) => Color(c),
-        other => Color(other.number() as u32),
+        AnimationValue::Color(c) => Color::from_srgb_u32(c),
+        other => Color::from_srgb_u32(other.number() as u32),
     }
 }
 

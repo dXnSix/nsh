@@ -114,7 +114,7 @@ fn classes_in_a_scope_take_its_appearance() {
         .iter()
         .flat_map(|b| &b.items)
         .filter_map(|i| match i {
-            MountItem::ViewStyle { style, .. } if style.background_color.0 & 0xff == 0xff => {
+            MountItem::ViewStyle { style, .. } if style.background_color.alpha() >= 1.0 => {
                 Some(style.background_color)
             }
             _ => None,
@@ -123,7 +123,7 @@ fn classes_in_a_scope_take_its_appearance() {
     // The view around the scope, the scope, the view in it.
     assert_eq!(
         backgrounds,
-        [Color(0xffff_ffff), Color(0x0000_00ff), Color(0x0000_00ff)]
+        [Color::from_srgb_u32(0xffff_ffff), Color::from_srgb_u32(0x0000_00ff), Color::from_srgb_u32(0x0000_00ff)]
     );
     // The platform shows its own controls in the scope's view dark.
     assert!(batches.iter().flat_map(|b| &b.items).any(|i| matches!(
@@ -223,13 +223,13 @@ fn at(rx: &crossbeam_channel::Receiver<MountBatch>, step: &str) -> (Vec<String>,
         .iter()
         .flat_map(|b| &b.items)
         .filter_map(|i| match i {
-            MountItem::ViewStyle { style, .. } if style.background_color.0 & 0xff == 0xff => {
+            MountItem::ViewStyle { style, .. } if style.background_color.alpha() >= 1.0 => {
                 Some(style.background_color)
             }
             _ => None,
         })
         .collect();
-    colors.sort_by_key(|c| c.0);
+    colors.sort_by_key(|c| c.to_srgb_u32());
     (texts, colors)
 }
 
@@ -252,7 +252,7 @@ fn what_a_scope_renders_reads_and_draws_its_tokens() {
     );
     assert_eq!(
         colors,
-        [Color(0x00ff_00ff), Color(0x7c3a_edff), Color(0x7c3a_edff)]
+        [Color::from_srgb_u32(0x00ff_00ff), Color::from_srgb_u32(0x7c3a_edff), Color::from_srgb_u32(0x7c3a_edff)]
     );
     // The scope's patch changes: only what it holds follows.
     let (texts, colors) = at(&rx, "step 1");
@@ -264,7 +264,7 @@ fn what_a_scope_renders_reads_and_draws_its_tokens() {
             "swatch db2777"
         ]
     );
-    assert_eq!(colors, [Color(0xdb27_77ff), Color(0xdb27_77ff)]);
+    assert_eq!(colors, [Color::from_srgb_u32(0xdb27_77ff), Color::from_srgb_u32(0xdb27_77ff)]);
     // The app's patch changes a token the scope leaves alone: it reaches
     // into it, over the inner scope's context too.
     let (texts, _) = at(&rx, "step 2");
@@ -287,5 +287,5 @@ fn what_a_scope_renders_reads_and_draws_its_tokens() {
             "swatch 00ff00"
         ]
     );
-    assert_eq!(colors, [Color(0x0044_00ff), Color(0x00ff_00ff)]);
+    assert_eq!(colors, [Color::from_srgb_u32(0x0044_00ff), Color::from_srgb_u32(0x00ff_00ff)]);
 }

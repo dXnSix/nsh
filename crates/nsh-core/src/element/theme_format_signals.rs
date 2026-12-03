@@ -1,6 +1,6 @@
 //! Per-name signals (CORE-SIGNALS, B8): outside a `ThemeScope`, a Rust
 //! reader of a token reruns only when that token changes, through
-//! `token`, `TokenKey::get` and `role`, and a reader of the whole store
+//! `token` and `TokenKey::get`, and a reader of the whole store
 //! whenever any token does.
 
 use std::{cell::Cell, rc::Rc};
@@ -9,7 +9,7 @@ use super::theme_format_store::bare_core;
 use crate::{
     Core,
     core::tests::FakeEngine,
-    element::{Patch, PatchValues, TokenKey, create_root, reactive::render_effect, role, token},
+    element::{Patch, PatchValues, TokenKey, create_root, reactive::render_effect, token},
 };
 
 const DOCUMENT: &str = r##"{
@@ -22,8 +22,7 @@ const DOCUMENT: &str = r##"{
   "modifiers": {
     "m": { "default": "x", "contexts": { "x": {}, "y": { "a": 10, "surface": "#000000" } } }
   },
-  "resolutionOrder": ["m"],
-  "roles": { "popover": "surface" }
+  "resolutionOrder": ["m"]
 }"##;
 
 fn themed() -> Core<FakeEngine> {
@@ -89,30 +88,6 @@ fn a_typed_key_reader_reruns_only_when_its_token_changes() {
     pick(&mut c, "y");
     assert_eq!((a.get(), b.get()), (2, 1));
     assert_eq!(seen.get(), 10.0);
-}
-
-#[test]
-fn a_role_reader_reruns_when_its_tokens_value_or_its_mapping_changes() {
-    let mut c = themed();
-    let popover = runs(&c, || {
-        let _ = role(role::POPOVER);
-    });
-    let b = runs(&c, || {
-        let _ = token("b");
-    });
-    // The token it reads changes.
-    pick(&mut c, "y");
-    assert_eq!((popover.get(), b.get()), (2, 1));
-    // Its mapping changes.
-    c.update_tokens(Patch::new().role("popover", "overlay"));
-    c.install_theme();
-    assert_eq!((popover.get(), b.get()), (3, 1));
-    // The token it read before changes: it reads `overlay` now.
-    pick(&mut c, "x");
-    assert_eq!((popover.get(), b.get()), (3, 1));
-    c.update_tokens(Patch::new().value("overlay", crate::Hsla::from(crate::color::rgb(0x123456))));
-    c.install_theme();
-    assert_eq!((popover.get(), b.get()), (4, 1));
 }
 
 #[test]

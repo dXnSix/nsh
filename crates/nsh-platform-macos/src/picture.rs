@@ -133,8 +133,9 @@ pub(crate) fn draw(
 }
 
 /// Renders `layer` (of a view `flipped` or not, `height` points tall) into
-/// `pixels`, `rect` of it at `scale`, top row first.
-fn render(
+/// `pixels`, `rect` of it at `scale`, top row first, in `format`.
+#[allow(clippy::too_many_arguments)]
+fn render_with_format(
     layer: &CALayer,
     pixels: &mut [u8],
     (pw, ph): (usize, usize),
@@ -142,8 +143,9 @@ fn render(
     flipped: bool,
     rect: CGRect,
     height: CGFloat,
+    format: nsh_core::runtime::design::PictureFormat,
 ) {
-    let Some(context) = rgba_context(pixels, pw, ph) else {
+    let Some(context) = bitmap_context(pixels, pw, ph, format) else {
         return;
     };
     let c = Some(&*context);
@@ -162,9 +164,140 @@ fn render(
     layer.renderInContext(&context);
 }
 
-/// An sRGB RGBA context over `pixels` (`pw * ph * 4` bytes, rows from the
-/// top), which must outlive it.
-fn rgba_context(pixels: &mut [u8], pw: usize, ph: usize) -> Option<CFRetained<CGContext>> {
+/// Renders `layer` (of a view `flipped` or not, `height` points tall) into
+/// `pixels`, `rect` of it at `scale`, top row first (premultiplied RGBA).
+fn render(
+    layer: &CALayer,
+    pixels: &mut [u8],
+    (pw, ph): (usize, usize),
+    scale: f64,
+    flipped: bool,
+    rect: CGRect,
+    height: CGFloat,
+) {
+    render_with_format(
+        layer,
+        pixels,
+        (pw, ph),
+        scale,
+        flipped,
+        rect,
+        height,
+        nsh_core::runtime::design::PictureFormat::Rgba,
+    );
+}
+
+/// Draws a batch of tiles of `content` at `scale` in one `CATransaction` with
+/// one `Shadows::stand_in` and one `CALayer::renderInContext:` per
+/// `<= 4096 x 4096` union chunk, directly into `format` (native premultiplied
+/// BGRA when `PictureFormat::Bgra`).
+pub(crate) fn draw_batch(
+    content: &NSView,
+    scale: f64,
+    tiles: &[nsh_core::runtime::design::PictureTileTarget],
+    format: nsh_core::runtime::design::PictureFormat,
+    surface: Option<&Rc<Surface>>,
+) -> Result<Vec<(nsh_core::runtime::design::TileChunk, Vec<u8>)>, Failed> {
+    use nsh_core::runtime::design::{self as core, codes};
+    let bounds = content.bounds();
+    let (width, height) = (bounds.size.width, bounds.size.height);
+    const SLACK: CGFloat = 0.01;
+    for tile in tiles {
+        let (x, y, w, h) = (
+            f64::from(tile.rect.origin.x.0),
+            f64::from(tile.rect.origin.y.0),
+            f64::from(tile.rect.size.width.0),
+            f64::from(tile.rect.size.height.0),
+        );
+        if x < -SLACK
+            || y < -SLACK
+            || x + w > width + SLACK
+            || y + h > height + SLACK
+            || w <= 0.0
+            || h <= 0.0
+        {
+            return Err((
+                codes::RECT_OUTSIDE,
+                format!(
+                    "the rect {:?} is not within the window's content ({width} x {height} points)",
+                    (x, y, w, h)
+                ),
+            ));
+        }
+    }
+    let chunks = core::plan_chunks(tiles, scale, core::MAX_BATCH_CHUNK_PX);
+    if chunks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let layer = content.layer().ok_or((
+        codes::NO_WINDOW,
+        "the window's content has no layer".to_owned(),
+    ))?;
+    content.layoutSubtreeIfNeeded();
+    let flipped = content.isFlipped();
+
+    // One transaction for all union chunks: animations, shadow stand-ins, and
+    // masked shader views are prepared and restored once.
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    crate::synth::order_by_z(&layer);
+    crate::shader::display_tree(&layer);
+    if let Some(s) = surface {
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        let mut still = s.anim.borrow().at_loop_starts(now);
+        still.write(&s.mounter.borrow());
+        crate::shader::display_tree(&layer);
+    }
+    let shadows = Shadows::stand_in(&layer, scale);
+    let hidden = content
+        .window()
+        .map(|w| crate::shader::hide_masked(&w))
+        .unwrap_or_default();
+
+    let mut captured = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let pw = chunk.px_size.0 as usize;
+        let ph = chunk.px_size.1 as usize;
+        let chunk_rect = CGRect::new(
+            CGPoint::new(
+                chunk.px_origin.0 as CGFloat / scale,
+                chunk.px_origin.1 as CGFloat / scale,
+            ),
+            CGSize::new(pw as CGFloat / scale, ph as CGFloat / scale),
+        );
+        let high_scale = HighScale::stand_in(content, &layer, chunk_rect, height, flipped, scale);
+        let mut pixels = vec![0u8; pw * ph * 4];
+        render_with_format(
+            &layer,
+            &mut pixels,
+            (pw, ph),
+            scale,
+            flipped,
+            chunk_rect,
+            height,
+            format,
+        );
+        high_scale.put_back();
+        captured.push((chunk, pixels));
+    }
+
+    hidden.iter().for_each(|c| c.setHidden(false));
+    shadows.put_back();
+    if let Some(s) = surface {
+        s.anim.borrow_mut().write(&s.mounter.borrow());
+    }
+    CATransaction::commit();
+    Ok(captured)
+}
+
+/// An sRGB bitmap context over `pixels` (`pw * ph * 4` bytes, rows from the
+/// top) in `format`, which must outlive it.
+fn bitmap_context(
+    pixels: &mut [u8],
+    pw: usize,
+    ph: usize,
+    format: nsh_core::runtime::design::PictureFormat,
+) -> Option<CFRetained<CGContext>> {
     use objc2_core_graphics::{
         CGBitmapContextCreate, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo,
         kCGColorSpaceSRGB,
@@ -172,8 +305,16 @@ fn rgba_context(pixels: &mut [u8], pw: usize, ph: usize) -> Option<CFRetained<CG
     debug_assert_eq!(pixels.len(), pw * ph * 4);
     // SAFETY: a constant of CoreGraphics.
     let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
-    // SAFETY: `pixels` holds `pw * ph` RGBA pixels and outlives the
-    // context, which the callers drop first.
+    let bitmap_info = match format {
+        nsh_core::runtime::design::PictureFormat::Bgra => {
+            CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0
+        }
+        nsh_core::runtime::design::PictureFormat::Rgba => {
+            CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0
+        }
+    };
+    // SAFETY: `pixels` holds `pw * ph` 32-bit pixels and outlives the context,
+    // which the callers drop first.
     unsafe {
         CGBitmapContextCreate(
             pixels.as_mut_ptr().cast(),
@@ -182,9 +323,20 @@ fn rgba_context(pixels: &mut [u8], pw: usize, ph: usize) -> Option<CFRetained<CG
             8,
             pw * 4,
             Some(&space),
-            CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+            bitmap_info,
         )
     }
+}
+
+/// An sRGB RGBA context over `pixels` (`pw * ph * 4` bytes, rows from the
+/// top), which must outlive it.
+fn rgba_context(pixels: &mut [u8], pw: usize, ph: usize) -> Option<CFRetained<CGContext>> {
+    bitmap_context(
+        pixels,
+        pw,
+        ph,
+        nsh_core::runtime::design::PictureFormat::Rgba,
+    )
 }
 
 /// `image` as sRGB RGBA pixels (colour matched), for comparing with a

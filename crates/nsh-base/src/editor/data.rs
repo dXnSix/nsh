@@ -90,6 +90,10 @@ pub struct EditorSearch {
     /// The scope stays while this stays on, carried through edits.
     #[prop(default)]
     pub in_selection: bool,
+    /// Preserves the casing pattern of each matched string when replacing
+    /// (ALL CAPS, all lower, Title Case, camelCase).
+    #[prop(default)]
+    pub preserve_case: bool,
 }
 
 impl EditorSearch {

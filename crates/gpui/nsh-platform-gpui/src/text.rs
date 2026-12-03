@@ -2609,7 +2609,7 @@ pub(crate) fn draw_shadow(cx: &mut DrawCx<'_>, state: &ViewState) {
     let Some(layout) = drawn.layout.downcast::<GpuiLayout>() else {
         return;
     };
-    if shadow.color.0 & 0xff == 0 || layout.glyphs.is_empty() || cx.culled() {
+    if shadow.color.is_transparent() || layout.glyphs.is_empty() || cx.culled() {
         return;
     }
     let (ox, oy) = (
@@ -2707,7 +2707,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
             None
         } else {
             let c = animated.unwrap_or(style(g.style).color);
-            if c.0 & 0xff == 0 {
+            if c.is_transparent() {
                 continue;
             }
             Some(cx.color(c))
@@ -2796,7 +2796,7 @@ fn stroke(
         return;
     }
     let color = over.unwrap_or(style.decoration_color.unwrap_or(style.color));
-    if color.0 & 0xff == 0 {
+    if color.is_transparent() {
         return;
     }
     let pixels = |v: f32| (v / px1).round().max(1.0) * px1;
@@ -4294,7 +4294,7 @@ pub(crate) mod tests {
         let code = ResolvedTextStyle {
             font_size: Points(13.0),
             background: Some(nsh_core::TextBackground {
-                color: Color(0xeeee_eeff),
+                color: Color::from_srgb_u32(0xeeee_eeff),
                 radius: Points(4.0),
                 node: 4,
                 top: Default::default(),
@@ -4312,7 +4312,7 @@ pub(crate) mod tests {
         // The code's own font: lower than the line, around its baseline.
         assert!(x > 0.0 && x + w < size.width.0, "{rects:?}");
         assert!(y >= 0.0 && h < l.lines[0].info.height.0 + 0.01, "{rects:?}");
-        assert_eq!((r, c), (4.0, Color(0xeeee_eeff)));
+        assert_eq!((r, c), (4.0, Color::from_srgb_u32(0xeeee_eeff)));
         // Wrapped: a box on each line the span reaches.
         let (_, layout) = layout_of(&engine, &t, Some(w * 0.7));
         let l = layout.downcast::<GpuiLayout>().unwrap();

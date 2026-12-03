@@ -929,7 +929,7 @@ impl Driver for Remote {
             selector: selector.into(),
         })?;
         Ok(ResolvedTextStyle {
-            color: nsh_core::Color(span.color),
+            color: nsh_core::Color::from_srgb_u32(span.color),
             font_size: nsh_core::Points(span.font_size),
             font_weight: span.font_weight,
             line_height: nsh_core::Points(span.line_height),
@@ -941,7 +941,7 @@ impl Driver for Remote {
                 line_through: span.line_through,
             },
             background: span.background.map(|color| nsh_core::TextBackground {
-                color: nsh_core::Color(color),
+                color: nsh_core::Color::from_srgb_u32(color),
                 radius: nsh_core::Points::ZERO,
                 node: 0,
                 top: Default::default(),

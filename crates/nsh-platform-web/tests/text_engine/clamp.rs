@@ -81,7 +81,7 @@ fn a_clamped_line_links_only_the_characters_it_shows() {
     let mut events = EventMask::default();
     events.set(EventKind::Press, true);
     let link_style = ResolvedTextStyle {
-        color: Color(0x0000_ffff),
+        color: Color::from_srgb_u32(0x0000_ffff),
         ..Default::default()
     };
     // (characters before the link, the link's, how many of the link show)

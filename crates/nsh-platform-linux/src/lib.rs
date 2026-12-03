@@ -22,6 +22,7 @@ mod animation;
 mod app;
 mod audio;
 mod canvas;
+mod capture;
 mod chrome;
 mod decor;
 #[cfg(feature = "dev")]

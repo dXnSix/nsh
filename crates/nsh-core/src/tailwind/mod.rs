@@ -24,6 +24,7 @@
 
 mod describe;
 pub(crate) mod palette;
+pub mod reflect;
 mod theme;
 mod utilities;
 
@@ -33,11 +34,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use self::utilities::Parts;
 pub use self::{
-    describe::{ClassInfo, ClassTarget, describe},
+    describe::{ClassInfo, ClassResolution, ClassTarget, describe, describe_resolved},
     theme::{Theme, ThemeError},
 };
 pub(crate) use self::{
-    theme::{ClassTokens, role_patterns},
+    theme::ClassTokens,
     utilities::{Decl, Len, Part, PropDecl},
 };
 use crate::{
@@ -1238,12 +1239,15 @@ fn parse_token(theme: &Theme, token: &str, read: &mut Vec<u64>) -> Option<Token>
         return Some(token);
     }
     let Some(decls) = utilities::parse(theme, utility) else {
-        // Variables (`bg-(--primary)`) read the theme's roles.
+        // Variables (`bg-(--primary)`, `p-(--acme.space.md)`, `text-(--heading.h1)`)
+        // read the theme's tokens directly.
         if !utility.contains('(') {
             return None;
         }
         return themed(&cond, &rank, important, read, |read| {
-            utilities::parse(theme, &tokens.variables(utility, read)?)
+            tokens
+                .variable_class(theme, utility, read)
+                .or_else(|| utilities::parse(theme, &tokens.variables(utility, read)?))
         });
     };
     if cond.pseudo() && cond.pseudo_color(&decls).is_none() {
@@ -1258,24 +1262,27 @@ fn parse_token(theme: &Theme, token: &str, read: &mut Vec<u64>) -> Option<Token>
     }))
 }
 
+/// Accepted static rendering-hint utilities that do nothing natively.
+pub(crate) const IGNORED_KEYWORDS: &[&str] = &[
+    "antialiased",
+    "subpixel-antialiased",
+    "isolation-auto",
+    "appearance-none",
+    "appearance-auto",
+    "will-change-auto",
+    "will-change-scroll",
+    "will-change-contents",
+    "will-change-transform",
+];
+
 /// Utilities whose CSS is a rendering hint or what every native view
 /// already is: accepted, and they do nothing (`box-border` is preflight's
 /// `box-sizing`, NSH's only one).
 fn ignored(utility: &str) -> bool {
-    matches!(
-        utility,
-        "antialiased"
-            | "subpixel-antialiased"
-            | "isolation-auto"
-            | "appearance-none"
-            | "appearance-auto"
-            | "will-change-auto"
-            | "will-change-scroll"
-            | "will-change-contents"
-            | "will-change-transform"
-    ) || utility
-        .strip_prefix("will-change-[")
-        .is_some_and(|v| v.len() > 1 && v.ends_with(']'))
+    IGNORED_KEYWORDS.contains(&utility)
+        || utility
+            .strip_prefix("will-change-[")
+            .is_some_and(|v| v.len() > 1 && v.ends_with(']'))
 }
 
 /// A class reading the theme (`bg-primary`, `rounded-(--radius)`): one
@@ -1323,255 +1330,282 @@ fn data_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// States supported by `group-<state>:` variants, shared with reflection.
+pub(crate) const GROUP_VARIANT_STATES: &[(&str, u16, Key)] = &[
+    ("hover", state::HOVERED, rank::HOVER),
+    ("active", state::PRESSED, rank::ACTIVE),
+    ("focus", state::FOCUSED, rank::FOCUS),
+    ("focus-visible", state::FOCUS_VISIBLE, rank::FOCUS_VISIBLE),
+    ("focus-within", state::FOCUS_WITHIN, rank::FOCUS_WITHIN),
+    ("disabled", state::DISABLED, rank::DISABLED),
+    ("selected", state::SELECTED, rank::SELECTED),
+    ("checked", state::CHECKED, rank::CHECKED),
+    ("indeterminate", state::INDETERMINATE, rank::INDETERMINATE),
+    ("aria-busy", state::BUSY, rank::ARIA_BUSY),
+    ("aria-checked", state::CHECKED, rank::ARIA_CHECKED),
+    ("aria-expanded", state::EXPANDED, rank::EXPANDED),
+    ("aria-invalid", state::INVALID, rank::ARIA_INVALID),
+    ("aria-pressed", state::ARIA_PRESSED, rank::ARIA_PRESSED),
+    ("aria-selected", state::SELECTED, rank::ARIA_SELECTED),
+];
+
+/// Defines [`STATIC_VARIANTS`] and [`static_variant`] from a single table so
+/// reflection cannot drift from the runtime parser.
+macro_rules! define_static_variants {
+    (
+        |$cond:ident, $states:ident|
+        $(
+            $name:literal => $body:block
+        )*
+    ) => {
+        /// Every non-parameterized variant accepted by [`variant`].
+        pub(crate) const STATIC_VARIANTS: &[&str] = &[
+            $( $name, )*
+        ];
+
+        fn static_variant(v: &str, $cond: &mut Condition) -> Option<Key> {
+            use state::*;
+            let $states = |cond: &mut Condition, s: u16| {
+                cond.states |= s;
+            };
+            Some(match v {
+                $( $name => $body )*
+                _ => return None,
+            })
+        }
+    };
+}
+
+define_static_variants! {
+    |cond, states|
+    "selection" => {
+        cond.selection = true;
+        rank::SELECTION
+    }
+    "placeholder" => {
+        cond.placeholder = true;
+        rank::PLACEHOLDER
+    }
+    "first" => {
+        cond.position |= position::FIRST;
+        rank::FIRST
+    }
+    "last" => {
+        cond.position |= position::LAST;
+        rank::LAST
+    }
+    "only" => {
+        cond.position |= position::ONLY;
+        rank::ONLY
+    }
+    "odd" => {
+        cond.position |= position::ODD;
+        rank::ODD
+    }
+    "even" => {
+        cond.position |= position::EVEN;
+        rank::EVEN
+    }
+    "checked" => {
+        states(cond, CHECKED);
+        rank::CHECKED
+    }
+    "indeterminate" => {
+        states(cond, INDETERMINATE);
+        rank::INDETERMINATE
+    }
+    "selected" => {
+        states(cond, SELECTED);
+        rank::SELECTED
+    }
+    "focus-within" => {
+        states(cond, FOCUS_WITHIN);
+        rank::FOCUS_WITHIN
+    }
+    "hover" => {
+        states(cond, HOVERED);
+        rank::HOVER
+    }
+    "focus" => {
+        states(cond, FOCUSED);
+        rank::FOCUS
+    }
+    "focus-visible" => {
+        states(cond, FOCUS_VISIBLE);
+        rank::FOCUS_VISIBLE
+    }
+    "active" => {
+        states(cond, PRESSED);
+        rank::ACTIVE
+    }
+    "enabled" => {
+        cond.not_states |= DISABLED;
+        rank::ENABLED
+    }
+    "disabled" => {
+        states(cond, DISABLED);
+        rank::DISABLED
+    }
+    "aria-busy" => {
+        states(cond, BUSY);
+        rank::ARIA_BUSY
+    }
+    "aria-checked" => {
+        states(cond, CHECKED);
+        rank::ARIA_CHECKED
+    }
+    "aria-expanded" => {
+        states(cond, EXPANDED);
+        rank::EXPANDED
+    }
+    "aria-invalid" => {
+        states(cond, INVALID);
+        rank::ARIA_INVALID
+    }
+    "aria-pressed" => {
+        states(cond, ARIA_PRESSED);
+        rank::ARIA_PRESSED
+    }
+    "aria-selected" => {
+        states(cond, SELECTED);
+        rank::ARIA_SELECTED
+    }
+    "motion-safe" => {
+        cond.reduce_motion = Some(false);
+        rank::MOTION_SAFE
+    }
+    "motion-reduce" => {
+        cond.reduce_motion = Some(true);
+        rank::MOTION_REDUCE
+    }
+    "portrait" => {
+        cond.landscape = Some(false);
+        rank::PORTRAIT
+    }
+    "landscape" => {
+        cond.landscape = Some(true);
+        rank::LANDSCAPE
+    }
+    "ltr" => {
+        cond.rtl = Some(false);
+        rank::LTR
+    }
+    "rtl" => {
+        cond.rtl = Some(true);
+        rank::RTL
+    }
+    "dark" => {
+        cond.dark = Some(true);
+        rank::DARK
+    }
+    "ios" => {
+        cond.platform = Some(Platform::Ios);
+        rank::IOS
+    }
+    "android" => {
+        cond.platform = Some(Platform::Android);
+        rank::ANDROID
+    }
+    "web" => {
+        cond.platform = Some(Platform::Web);
+        rank::WEB
+    }
+    "pointer-coarse" => {
+        cond.pointer = Some(Pointer::Coarse);
+        rank::POINTER_COARSE
+    }
+    "pointer-fine" => {
+        cond.pointer = Some(Pointer::Fine);
+        rank::POINTER_FINE
+    }
+    "terminal" => {
+        cond.terminal = Some(true);
+        rank::TERMINAL
+    }
+}
+
 /// Applies variant `v` to `cond`; returns its place in Tailwind's order.
 fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
-    use state::*;
-    let states = |cond: &mut Condition, s: u16| {
-        cond.states |= s;
-    };
     // Tailwind registers `group-*` first, then the pseudo-elements, then
     // the structural pseudo-classes: later ones win over earlier ones.
-    Some(match v {
-        "selection" => {
-            cond.selection = true;
-            rank::SELECTION
+    if let Some(key) = static_variant(v, cond) {
+        return Some(key);
+    }
+    // `data-range-start`: Tailwind 4's boolean form, `[data-range-start]`.
+    if let Some(name) = v.strip_prefix("data-").filter(|n| data_name(n)) {
+        if !cond.data.iter().any(|d| **d == *name) {
+            cond.data.push(name.into());
         }
-        "placeholder" => {
-            cond.placeholder = true;
-            rank::PLACEHOLDER
-        }
-        "first" => {
-            cond.position |= position::FIRST;
-            rank::FIRST
-        }
-        "last" => {
-            cond.position |= position::LAST;
-            rank::LAST
-        }
-        "only" => {
-            cond.position |= position::ONLY;
-            rank::ONLY
-        }
-        "odd" => {
-            cond.position |= position::ODD;
-            rank::ODD
-        }
-        "even" => {
-            cond.position |= position::EVEN;
-            rank::EVEN
-        }
-        "checked" => {
-            states(cond, CHECKED);
-            rank::CHECKED
-        }
-        "indeterminate" => {
-            states(cond, INDETERMINATE);
-            rank::INDETERMINATE
-        }
-        "selected" => {
-            states(cond, SELECTED);
-            rank::SELECTED
-        }
-        "focus-within" => {
-            states(cond, FOCUS_WITHIN);
-            rank::FOCUS_WITHIN
-        }
-        "hover" => {
-            states(cond, HOVERED);
-            rank::HOVER
-        }
-        "focus" => {
-            states(cond, FOCUSED);
-            rank::FOCUS
-        }
-        "focus-visible" => {
-            states(cond, FOCUS_VISIBLE);
-            rank::FOCUS_VISIBLE
-        }
-        "active" => {
-            states(cond, PRESSED);
-            rank::ACTIVE
-        }
-        "enabled" => {
-            cond.not_states |= DISABLED;
-            rank::ENABLED
-        }
-        "disabled" => {
-            states(cond, DISABLED);
-            rank::DISABLED
-        }
-        "aria-busy" => {
-            states(cond, BUSY);
-            rank::ARIA_BUSY
-        }
-        "aria-checked" => {
-            states(cond, CHECKED);
-            rank::ARIA_CHECKED
-        }
-        "aria-expanded" => {
-            states(cond, EXPANDED);
-            rank::EXPANDED
-        }
-        "aria-invalid" => {
-            states(cond, INVALID);
-            rank::ARIA_INVALID
-        }
-        "aria-pressed" => {
-            states(cond, ARIA_PRESSED);
-            rank::ARIA_PRESSED
-        }
-        "aria-selected" => {
-            states(cond, SELECTED);
-            rank::ARIA_SELECTED
-        }
-        "motion-safe" => {
-            cond.reduce_motion = Some(false);
-            rank::MOTION_SAFE
-        }
-        "motion-reduce" => {
-            cond.reduce_motion = Some(true);
-            rank::MOTION_REDUCE
-        }
-        "portrait" => {
-            cond.landscape = Some(false);
-            rank::PORTRAIT
-        }
-        "landscape" => {
-            cond.landscape = Some(true);
-            rank::LANDSCAPE
-        }
-        "ltr" => {
-            cond.rtl = Some(false);
-            rank::LTR
-        }
-        "rtl" => {
-            cond.rtl = Some(true);
-            rank::RTL
-        }
-        "dark" => {
-            cond.dark = Some(true);
-            rank::DARK
-        }
-        "ios" => {
-            cond.platform = Some(Platform::Ios);
-            rank::IOS
-        }
-        "android" => {
-            cond.platform = Some(Platform::Android);
-            rank::ANDROID
-        }
-        "web" => {
-            cond.platform = Some(Platform::Web);
-            rank::WEB
-        }
-        "pointer-coarse" => {
-            cond.pointer = Some(Pointer::Coarse);
-            rank::POINTER_COARSE
-        }
-        "pointer-fine" => {
-            cond.pointer = Some(Pointer::Fine);
-            rank::POINTER_FINE
-        }
-        "terminal" => {
-            cond.terminal = Some(true);
-            rank::TERMINAL
-        }
-        v => {
-            // `data-range-start`: Tailwind 4's boolean form, `[data-range-start]`.
-            if let Some(name) = v.strip_prefix("data-").filter(|n| data_name(n)) {
-                if !cond.data.iter().any(|d| **d == *name) {
-                    cond.data.push(name.into());
-                }
-                return Some(Key::data(name));
+        return Some(Key::data(name));
+    }
+    if let Some(rest) = v.strip_prefix("group-") {
+        // `group-hover`, `group-hover/item`.
+        let (s, name) = match rest.split_once('/') {
+            Some((s, n)) => (s, n),
+            None => (rest, ""),
+        };
+        if let Some(data) = s.strip_prefix("data-").filter(|n| data_name(n)) {
+            let entry = cond.group.get_or_insert_with(|| (name.into(), 0));
+            if *entry.0 != *name {
+                return None;
             }
-            if let Some(rest) = v.strip_prefix("group-") {
-                // `group-hover`, `group-hover/item`.
-                let (s, name) = match rest.split_once('/') {
-                    Some((s, n)) => (s, n),
-                    None => (rest, ""),
-                };
-                if let Some(data) = s.strip_prefix("data-").filter(|n| data_name(n)) {
-                    let entry = cond.group.get_or_insert_with(|| (name.into(), 0));
-                    if *entry.0 != *name {
-                        return None;
-                    }
-                    if !cond.group_data.iter().any(|d| **d == *data) {
-                        cond.group_data.push(data.into());
-                    }
-                    let mut group = Rank::default();
-                    group.add_group(&Key::data(data), name);
-                    return group.0.pop();
-                }
-                let (bit, inner) = match s {
-                    "hover" => (HOVERED, rank::HOVER),
-                    "active" => (PRESSED, rank::ACTIVE),
-                    "focus" => (FOCUSED, rank::FOCUS),
-                    "focus-visible" => (FOCUS_VISIBLE, rank::FOCUS_VISIBLE),
-                    "focus-within" => (FOCUS_WITHIN, rank::FOCUS_WITHIN),
-                    "disabled" => (DISABLED, rank::DISABLED),
-                    "selected" => (SELECTED, rank::SELECTED),
-                    "checked" => (CHECKED, rank::CHECKED),
-                    "indeterminate" => (INDETERMINATE, rank::INDETERMINATE),
-                    "aria-busy" => (BUSY, rank::ARIA_BUSY),
-                    "aria-checked" => (CHECKED, rank::ARIA_CHECKED),
-                    "aria-expanded" => (EXPANDED, rank::EXPANDED),
-                    "aria-invalid" => (INVALID, rank::ARIA_INVALID),
-                    "aria-pressed" => (ARIA_PRESSED, rank::ARIA_PRESSED),
-                    "aria-selected" => (SELECTED, rank::ARIA_SELECTED),
-                    _ => return None,
-                };
-                let entry = cond.group.get_or_insert_with(|| (name.into(), 0));
-                if *entry.0 != *name {
-                    return None;
-                }
-                entry.1 |= bit;
-                let mut group = Rank::default();
-                group.add_group(&inner, name);
-                return group.0.pop();
+            if !cond.group_data.iter().any(|d| **d == *data) {
+                cond.group_data.push(data.into());
             }
-            // Breakpoints: `md:`, `max-md:`, `min-[600px]:`, `max-[600px]:`.
-            let (max, name) = match v.strip_prefix("max-") {
-                Some(n) => (true, n),
-                None => (false, v.strip_prefix("min-").unwrap_or(v)),
-            };
-            // Tailwind orders breakpoints by their unit's name, then by
-            // their value (`max-*` widest first).
-            let (width, unit, value) =
-                match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
-                    Some(arbitrary) => {
-                        let arbitrary = arbitrary.trim();
-                        let digits = arbitrary
-                            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-                            .unwrap_or(arbitrary.len());
-                        let unit = BREAKPOINT_UNITS
-                            .iter()
-                            .position(|u| *u == &arbitrary[digits..])?;
-                        let value = crate::css::number(&arbitrary[..digits])?;
-                        (crate::css::length(arbitrary)?, unit, value)
-                    }
-                    None => {
-                        let b = theme.breakpoints.iter().find(|b| *b.0 == *name)?;
-                        match b.2 {
-                            true => (b.1, 3, b.1 / theme.rem),
-                            false => (b.1, 2, b.1),
-                        }
-                    }
-                };
-            let thousandths = (f64::from(value) * 1000.0).round() as i64;
-            let key = |order, value| Key {
-                order,
-                unit: unit as u8,
-                value,
-                name: None,
-            };
-            if max {
-                cond.max_width = Some(cond.max_width.map_or(width, |w| w.min(width)));
-                key(rank::MAX, -thousandths)
-            } else {
-                cond.min_width = Some(cond.min_width.map_or(width, |w| w.max(width)));
-                key(rank::MIN, thousandths)
+            let mut group = Rank::default();
+            group.add_group(&Key::data(data), name);
+            return group.0.pop();
+        }
+        let &(_, bit, ref inner) = GROUP_VARIANT_STATES.iter().find(|(k, _, _)| *k == s)?;
+        let entry = cond.group.get_or_insert_with(|| (name.into(), 0));
+        if *entry.0 != *name {
+            return None;
+        }
+        entry.1 |= bit;
+        let mut group = Rank::default();
+        group.add_group(inner, name);
+        return group.0.pop();
+    }
+    // Breakpoints: `md:`, `max-md:`, `min-[600px]:`, `max-[600px]:`.
+    let (max, name) = match v.strip_prefix("max-") {
+        Some(n) => (true, n),
+        None => (false, v.strip_prefix("min-").unwrap_or(v)),
+    };
+    // Tailwind orders breakpoints by their unit's name, then by
+    // their value (`max-*` widest first).
+    let (width, unit, value) = match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
+        Some(arbitrary) => {
+            let arbitrary = arbitrary.trim();
+            let digits = arbitrary
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .unwrap_or(arbitrary.len());
+            let unit = BREAKPOINT_UNITS
+                .iter()
+                .position(|u| *u == &arbitrary[digits..])?;
+            let value = crate::css::number(&arbitrary[..digits])?;
+            (crate::css::length(arbitrary)?, unit, value)
+        }
+        None => {
+            let b = theme.breakpoints.iter().find(|b| *b.0 == *name)?;
+            match b.2 {
+                true => (b.1, 3, b.1 / theme.rem),
+                false => (b.1, 2, b.1),
             }
         }
+    };
+    let thousandths = (f64::from(value) * 1000.0).round() as i64;
+    let key = |order, value| Key {
+        order,
+        unit: unit as u8,
+        value,
+        name: None,
+    };
+    Some(if max {
+        cond.max_width = Some(cond.max_width.map_or(width, |w| w.min(width)));
+        key(rank::MAX, -thousandths)
+    } else {
+        cond.min_width = Some(cond.min_width.map_or(width, |w| w.max(width)));
+        key(rank::MIN, thousandths)
     })
 }
 

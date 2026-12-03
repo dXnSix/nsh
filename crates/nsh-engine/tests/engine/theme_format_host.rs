@@ -1,5 +1,5 @@
 //! The embedding app's theme on a native host, in the theme format
-//! (`docs/dev/theme-format.md`, sections 8 and 9): the host layer, one
+//! (`docs/dev/theme-format.md`, sections 7 and 8): the host layer, one
 //! patch above the app's own overrides, which
 //! `EngineControl::set_theme_overrides` (a patch's text) and
 //! `EngineControl::set_tokens` (typed values) each replace whole and either
@@ -123,7 +123,7 @@ fn codes(diagnostics: &[nsh_engine::Diagnostic]) -> Vec<&'static str> {
 
 /// A patch of `brand`'s color, typed.
 fn brand(rgb: u32) -> Patch {
-    Patch::new().value("brand", Hsla::from(Color((rgb << 8) | 0xff)))
+    Patch::new().value("brand", Hsla::from(Color::from_srgb_u32((rgb << 8) | 0xff)))
 }
 
 /// Sent before the start, the host's patch is in the first render, over
@@ -161,8 +161,8 @@ fn set_theme_overrides_replaces_the_layer_and_none_clears_it() {
 }
 
 /// `set_theme_overrides` returns what reading the patch said: text that is
-/// no patch is refused whole and changes nothing; a patch with a bad entry
-/// is taken without it. A value for a name the app's document does not
+/// no patch is refused whole and changes nothing; a patch with a member
+/// the format lacks (`roles` was one before) is taken without it. A value for a name the app's document does not
 /// declare is left out (`undeclared-token`, logged by the core).
 #[test]
 fn set_theme_overrides_returns_its_diagnostics_and_text_that_is_no_patch_changes_nothing() {
@@ -181,7 +181,7 @@ fn set_theme_overrides_returns_its_diagnostics_and_text_that_is_no_patch_changes
     let said = control.set_theme_overrides(Some(
         r##"{ "values": { "ink": "#00ff00", "nothing": "#ffffff" }, "roles": { "primary": 5 }, "extra": 1 }"##,
     ));
-    assert_eq!(codes(&said), ["bad-value", "unknown-member"]);
+    assert_eq!(codes(&said), ["unknown-member", "unknown-member"]);
     assert_eq!(last_text(&rx).as_deref(), Some("#123456 #00ff00 #444444"));
 }
 

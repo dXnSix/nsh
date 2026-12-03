@@ -576,7 +576,7 @@ mod tests {
             // No Direct3D device, not even WARP.
             return;
         }
-        let red = Paint::Color(Color(0xff00_00ff));
+        let red = Paint::Color(Color::from_srgb_u32(0xff00_00ff));
         let ops = vec![
             CanvasOp::FillStyle(red),
             CanvasOp::FillRect([
@@ -661,7 +661,7 @@ mod tests {
         if gfx::get().is_err() {
             return;
         }
-        let red = Paint::Color(Color(0xff00_00ff));
+        let red = Paint::Color(Color::from_srgb_u32(0xff00_00ff));
         // Slot 0 is the rectangle's x: unset, it is 0.
         let ops = vec![
             CanvasOp::FillStyle(red),
@@ -691,7 +691,7 @@ mod tests {
             return;
         }
         let ops = vec![
-            CanvasOp::FillStyle(Paint::Color(Color(0x00ff_00ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x00ff_00ff))),
             CanvasOp::FillRect([
                 Num::Const(0.0),
                 Num::Const(0.0),
@@ -711,7 +711,7 @@ mod tests {
             return;
         }
         let ops = vec![
-            CanvasOp::FillStyle(Paint::Color(Color(0xff00_00ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff00_00ff))),
             CanvasOp::FillRect([
                 Num::Const(0.0),
                 Num::Const(0.0),

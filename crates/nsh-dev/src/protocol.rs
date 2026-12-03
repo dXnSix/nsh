@@ -38,6 +38,12 @@ pub const WS_PATH: &str = "/ws";
 /// only ([`AttachRequest`]).
 pub const ATTACH_PATH: &str = "/attach";
 
+/// Loopback HTTP POST endpoint (`{ "files": string[] }`) that local tools
+/// (such as a visual design host) call immediately after writing source files so the
+/// dev server triggers an instant incremental rebuild without waiting for OS
+/// file-watch latency or debounce.
+pub const NOTIFY_PATH: &str = "/__nsh_notify";
+
 /// Default dev-server port.
 pub const DEFAULT_PORT: u16 = 8790;
 

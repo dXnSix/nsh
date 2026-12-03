@@ -23,7 +23,7 @@ impl Hue {
             .enumerate()
             .min_by_key(|(_, s)| s.abs_diff(shade))
             .map_or(0, |(i, _)| i);
-        Color(PALETTE[self.0 as usize].1[i]).into()
+        Color::from_srgb_u32(PALETTE[self.0 as usize].1[i]).into()
     }
 
     /// Its Tailwind name (`"sky"`).

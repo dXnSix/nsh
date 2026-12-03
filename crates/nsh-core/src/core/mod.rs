@@ -33,6 +33,7 @@ mod touch;
 mod views;
 mod watch;
 mod web_evaluation;
+mod window_capture;
 
 /// The most network image checks [`Core`] remembers for its canvases; past
 /// it, it starts over.
@@ -2957,6 +2958,10 @@ impl<M: TextEngine> Core<M> {
                 self.start_js_canvas_render(call, *request);
                 Ok(())
             }
+            Op::CaptureWindow { id, call, rect } => {
+                self.start_js_window_capture(id, call, rect);
+                Ok(())
+            }
             Op::Rust(op) => {
                 self.run_rust(op);
                 Ok(())
@@ -4210,6 +4215,7 @@ impl<M: TextEngine> Core<M> {
                         && !matches!(
                             **desktop,
                             crate::desktop::DesktopCommand::PopupMenu { .. }
+                                | crate::desktop::DesktopCommand::CaptureWindow { .. }
                                 | crate::desktop::DesktopCommand::Request(
                                     crate::desktop::WindowRequest::SetContentSize { .. }
                                 )
@@ -4928,6 +4934,8 @@ impl<M: TextEngine> Core<M> {
         if node.classes.is_some()
             || node.spaced
             || node.inline_style.reads_current_color()
+            || (node.inline_style.reads_rem()
+                && self.tailwind.theme().rem != crate::geometry::REM_SIZE.0)
             || overridden
         {
             self.restyle(key);
@@ -6232,7 +6240,7 @@ impl<M: TextEngine> Core<M> {
                 return Ok(());
             }
             Prop::RustProp(name, value) => {
-                if !self.set_component_prop(id, name, value) {
+                if !self.set_authored_component_prop(id, name, value) {
                     log::warn!(target: "js", "a Rust component's prop on node {id}, which hosts none");
                 }
                 return Ok(());
@@ -8802,7 +8810,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Marks the text block containing `key` (or `key` itself) for rebuild.
-    fn mark_text_block(&mut self, mut key: Key) {
+    pub(super) fn mark_text_block(&mut self, mut key: Key) {
         loop {
             let node = &self.nodes[key as usize];
             if !node.inline {
@@ -9235,7 +9243,7 @@ impl<M: TextEngine> Core<M> {
         let Some(component) = node.component.as_mut() else {
             return;
         };
-        let value = accent.map(|Color(c)| crate::JsonValue::from(format!("#{c:08X}")));
+        let value = accent.map(|c| crate::JsonValue::from(format!("#{:08X}", c.to_srgb_u32())));
         let at = component
             .props
             .iter()
@@ -9528,6 +9536,15 @@ impl<M: TextEngine> Core<M> {
         parts: &mut TextAttachments<'_>,
         in_press: bool,
     ) {
+        #[cfg(feature = "inspect")]
+        if let Some(text) = self.nodes[key as usize]
+            .dev
+            .as_deref()
+            .and_then(|dev| dev.layer.text.as_deref())
+        {
+            out.push(text, style);
+            return;
+        }
         if let Some(text) = self.folded_text(key) {
             out.push(text, style);
         }
@@ -9537,7 +9554,17 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             match child.kind {
-                Kind::RawText => out.push(&child.text, style),
+                Kind::RawText => {
+                    #[cfg(feature = "inspect")]
+                    let text = child
+                        .dev
+                        .as_deref()
+                        .and_then(|dev| dev.layer.text.as_deref())
+                        .unwrap_or(&child.text);
+                    #[cfg(not(feature = "inspect"))]
+                    let text = &child.text;
+                    out.push(text, style);
+                }
                 Kind::Text => {
                     let start = out.len_utf16();
                     let mut inner = style.inherit(&child.text_style);
@@ -10514,7 +10541,7 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(style) = self.part_resolved(key, classes::Part::Header) {
             let background = style.view.background_color;
-            config.background_color = (background.0 & 0xff != 0).then_some(background);
+            config.background_color = (!background.is_transparent()).then_some(background);
             config.title_color = style.text.color;
             config.tint_color = style.view.tint_color;
         }
@@ -13199,7 +13226,7 @@ fn span_vertical_padding(node: &Node) -> (Points, Points) {
 
 /// The background a nested text's view style gives its characters.
 fn span_background(style: &ViewStyle, node: NodeId) -> Option<crate::text::TextBackground> {
-    (style.background_color.0 & 0xff != 0).then_some(crate::text::TextBackground {
+    (!style.background_color.is_transparent()).then_some(crate::text::TextBackground {
         color: style.background_color,
         radius: style.border_radius.max(Points::ZERO),
         node,

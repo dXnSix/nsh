@@ -21,7 +21,6 @@ use super::{
 };
 use crate::{
     link_hint::{HintAt, link_hint},
-    role,
     terminal::is_terminal,
     theme::theme,
 };
@@ -2313,19 +2312,19 @@ fn code_span(span: Text) -> Text {
 }
 
 /// The color of an alert of kind `alert`. A note, a tip and a warning take
-/// the theme's `info`, `success` and `warning` ([`role::INFO`],
-/// [`role::SUCCESS`], [`role::WARNING`]: the token the app's theme maps the
-/// role onto, else the one of that name) when it has one, else GitHub's
-/// alert colors, as shadcn's tokens have no status colors. An important one
+/// the theme's `info`, `success` and `warning` ([`crate::BaseLook::info`]
+/// and so on) when it has one, else GitHub's alert colors, as shadcn's
+/// tokens have no status colors. An important one
 /// is GitHub's purple, a caution the theme's `destructive`.
 fn alert_color(alert: Alert) -> AdaptiveColor {
-    let themed = |role, own| nsh_core::element::role(role).map_or(own, AdaptiveColor::from);
+    let look = theme();
+    let themed = |opt: Option<nsh_core::Hsla>, own| opt.map_or(own, AdaptiveColor::from);
     match alert {
-        Alert::Note => themed(role::INFO, AdaptiveColor::rgb(0x0969da, 0x4493f8)),
-        Alert::Tip => themed(role::SUCCESS, AdaptiveColor::rgb(0x1a7f37, 0x3fb950)),
+        Alert::Note => themed(look.info, AdaptiveColor::rgb(0x0969da, 0x4493f8)),
+        Alert::Tip => themed(look.success, AdaptiveColor::rgb(0x1a7f37, 0x3fb950)),
         Alert::Important => AdaptiveColor::rgb(0x8250df, 0xab7df8),
-        Alert::Warning => themed(role::WARNING, AdaptiveColor::rgb(0x9a6700, 0xd29922)),
-        Alert::Caution => theme().destructive.into(),
+        Alert::Warning => themed(look.warning, AdaptiveColor::rgb(0x9a6700, 0xd29922)),
+        Alert::Caution => look.destructive.into(),
     }
 }
 
@@ -2333,10 +2332,10 @@ fn alert_color(alert: Alert) -> AdaptiveColor {
 /// marker's yellow, where the theme has no `highlight` ([`mark_color`]).
 const HIGHLIGHT: AdaptiveColor = AdaptiveColor::rgb(0xfde047, 0xca8a04);
 
-/// Highlighted text's color: the theme's `highlight` ([`role::HIGHLIGHT`]),
-/// else the view's own yellow.
+/// Highlighted text's color: [`crate::BaseLook::highlight`], else the view's
+/// own yellow.
 fn mark_color() -> AdaptiveColor {
-    nsh_core::element::role(role::HIGHLIGHT).map_or(HIGHLIGHT, AdaptiveColor::from)
+    theme().highlight.map_or(HIGHLIGHT, AdaptiveColor::from)
 }
 
 /// The theme's monospaced font (`font-mono`), else the system's.

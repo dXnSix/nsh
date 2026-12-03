@@ -524,6 +524,32 @@ pub(crate) fn compile_hot_with_context(
         &crate::ui_sets(),
         context,
     )?;
+    finish_hot_build(hot, start)
+}
+
+/// Incremental [`compile_hot_with_context`] backed by a persistent
+/// [`nsh_bundler::HotCache`] and optional changed-file hints.
+pub(crate) fn compile_hot_cached_with_context(
+    cache: &mut nsh_bundler::HotCache,
+    entry: &Path,
+    context: Option<&BuildContext>,
+    changed_files: &[PathBuf],
+) -> Result<(Built, nsh_bundler::HotBundle), BuildError> {
+    let start = Instant::now();
+    let hot = cache.bundle(
+        entry,
+        crate::entry::app_dir_override(),
+        &crate::ui_sets(),
+        context,
+        changed_files,
+    )?;
+    finish_hot_build(hot, start)
+}
+
+fn finish_hot_build(
+    hot: nsh_bundler::HotBundle,
+    start: Instant,
+) -> Result<(Built, nsh_bundler::HotBundle), BuildError> {
     let (code, source_map) = hot.script();
     let bytecode = nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &crate::ui_sets())?;
     let built = Built {

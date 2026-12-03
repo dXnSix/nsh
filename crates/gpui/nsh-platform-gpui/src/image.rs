@@ -877,7 +877,7 @@ impl Image {
                 }
             }
             let [b, g, r] = first?;
-            Some(Color(u32::from_be_bytes([r, g, b, 0xff])))
+            Some(Color::from_srgb_u32(u32::from_be_bytes([r, g, b, 0xff])))
         })
     }
 }

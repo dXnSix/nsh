@@ -15,49 +15,286 @@ use crate::{
     },
     element::PropEnum,
     geometry::{
-        AbsoluteLength, Corners, DefiniteLength, Edges, Percentage, Point, Points, REM_SIZE, Size,
-        percentage, point, px,
+        AbsoluteLength, Corners, DefiniteLength, Edges, Percentage, Point, Points, REM_SIZE, Rems,
+        Size, percentage, point, px,
     },
     grid,
     transform::{Transform, TransformKind},
 };
 
-/// An sRGB color packed as `0xRRGGBBAA`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct Color(pub u32);
+/// An extended-range linear sRGB (`scRGB`) color.
+///
+/// Channels `r`, `g`, `b` are linear light and may fall outside `0.0..=1.0` to
+/// represent wide-gamut colors (Display P3, Rec. 2020, OKLCH, Lab) losslessly.
+/// `a` is straight alpha clamped to `0.0..=1.0`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Color {
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+}
+
+#[inline]
+const fn canon_channel(v: f32) -> f32 {
+    if v.is_nan() || v.is_infinite() || v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+#[inline]
+const fn canon_alpha(a: f32) -> f32 {
+    if a.is_nan() || a <= 0.0 {
+        0.0
+    } else if a >= 1.0 {
+        1.0
+    } else {
+        a
+    }
+}
+
+#[inline]
+fn canon_bits(v: f32) -> u32 {
+    if v == 0.0 || !v.is_finite() {
+        0.0_f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+impl PartialEq for Color {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        canon_bits(self.r) == canon_bits(other.r)
+            && canon_bits(self.g) == canon_bits(other.g)
+            && canon_bits(self.b) == canon_bits(other.b)
+            && canon_bits(self.a) == canon_bits(other.a)
+    }
+}
+
+impl Eq for Color {}
+
+impl std::hash::Hash for Color {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u32(canon_bits(self.r));
+        state.write_u32(canon_bits(self.g));
+        state.write_u32(canon_bits(self.b));
+        state.write_u32(canon_bits(self.a));
+    }
+}
 
 impl Color {
     /// Fully transparent.
-    pub const TRANSPARENT: Color = Color(0);
+    pub const TRANSPARENT: Color = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
     /// Opaque black.
-    pub const BLACK: Color = Color(0x0000_00ff);
+    pub const BLACK: Color = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
 
-    /// Creates a color from 8-bit components.
+    /// Creates a color from 8-bit sRGB components.
     #[inline]
     pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
-        Color((r as u32) << 24 | (g as u32) << 16 | (b as u32) << 8 | a as u32)
+        Color {
+            r: crate::color::SRGB_U8_TO_LINEAR[r as usize],
+            g: crate::color::SRGB_U8_TO_LINEAR[g as usize],
+            b: crate::color::SRGB_U8_TO_LINEAR[b as usize],
+            a: a as f32 / 255.0,
+        }
     }
 
-    /// Returns `(r, g, b, a)` in `0.0..=1.0`.
+    /// Creates a color from packed 8-bit sRGB `0xRRGGBBAA`.
+    #[inline]
+    pub const fn from_srgb_u32(packed: u32) -> Color {
+        Color::rgba(
+            (packed >> 24) as u8,
+            ((packed >> 16) & 0xff) as u8,
+            ((packed >> 8) & 0xff) as u8,
+            (packed & 0xff) as u8,
+        )
+    }
+
+    /// Creates a color from gamma-encoded sRGB channels clamped to `0.0..=1.0`.
+    #[inline]
+    pub fn from_srgb_f32(r: f32, g: f32, b: f32, a: f32) -> Color {
+        let clamp = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        Color::from_extended_srgb(clamp(r), clamp(g), clamp(b), a)
+    }
+
+    /// Creates a color from extended-range gamma-encoded sRGB channels (values
+    /// may fall outside `0.0..=1.0` for wide-gamut colors).
+    #[inline]
+    pub fn from_extended_srgb(r: f32, g: f32, b: f32, a: f32) -> Color {
+        use crate::color::srgb_decode_extended_f64;
+        Color::from_linear_srgb(
+            srgb_decode_extended_f64(canon_channel(r) as f64) as f32,
+            srgb_decode_extended_f64(canon_channel(g) as f64) as f32,
+            srgb_decode_extended_f64(canon_channel(b) as f64) as f32,
+            a,
+        )
+    }
+
+    /// Creates a color directly from extended-range linear sRGB (`scRGB`) channels.
+    #[inline]
+    pub const fn from_linear_srgb(r: f32, g: f32, b: f32, a: f32) -> Color {
+        Color {
+            r: canon_channel(r),
+            g: canon_channel(g),
+            b: canon_channel(b),
+            a: canon_alpha(a),
+        }
+    }
+
+    /// Creates a color from gamma-encoded Display P3 channels.
+    #[inline]
+    pub fn from_display_p3(r: f32, g: f32, b: f32, a: f32) -> Color {
+        let (lr, lg, lb) = crate::color::display_p3_to_linear_srgb(
+            canon_channel(r),
+            canon_channel(g),
+            canon_channel(b),
+        );
+        Color::from_linear_srgb(lr, lg, lb, a)
+    }
+
+    /// Creates a color from OKLCH (`l` in `0..=1`, `c >= 0`, `h_deg` in degrees).
+    #[inline]
+    pub fn from_oklch(l: f32, c: f32, h_deg: f32, a: f32) -> Color {
+        let l = canon_channel(l).clamp(0.0, 1.0);
+        let c = canon_channel(c).max(0.0);
+        let rad = (canon_channel(h_deg) as f64).to_radians();
+        let (lr, lg, lb) = crate::color::oklab_to_linear_srgb_f64(
+            l as f64,
+            c as f64 * rad.cos(),
+            c as f64 * rad.sin(),
+        );
+        Color::from_linear_srgb(lr as f32, lg as f32, lb as f32, a)
+    }
+
+    /// Creates a color from OKLab (`l` in `0..=1`, `a`, `b`, `alpha`).
+    #[inline]
+    pub(crate) fn from_oklab(l: f32, a: f32, b: f32, alpha: f32) -> Color {
+        let l = canon_channel(l).clamp(0.0, 1.0);
+        let (lr, lg, lb) = crate::color::oklab_to_linear_srgb_f64(
+            l as f64,
+            canon_channel(a) as f64,
+            canon_channel(b) as f64,
+        );
+        Color::from_linear_srgb(lr as f32, lg as f32, lb as f32, alpha)
+    }
+
+    /// Perceptually gamut-mapped (CSS Color 4 OKLCH chroma reduction) 8-bit
+    /// sRGB packed as `0xRRGGBBAA` for 8-bit/legacy consumers.
+    #[inline]
+    pub fn to_srgb_u32(self) -> u32 {
+        let (r, g, b, a) = self.to_f64();
+        let byte = |v: f64| ((v as f32).clamp(0.0, 1.0) * 255.0_f32).round() as u32;
+        (byte(r) << 24) | (byte(g) << 16) | (byte(b) << 8) | byte(a)
+    }
+
+    /// Returns perceptually gamut-mapped gamma-encoded sRGB `(r, g, b, a)` in
+    /// `0.0..=1.0`.
     #[inline]
     pub fn to_f64(self) -> (f64, f64, f64, f64) {
-        let c = self.0;
+        let (r, g, b) = crate::color::gamut_map_to_srgb_f64(self.r, self.g, self.b);
+        (r, g, b, self.a as f64)
+    }
+
+    /// Returns extended-range gamma-encoded sRGB `(r, g, b, a)` (unclamped
+    /// `r, g, b` for wide-gamut renderers such as Direct2D / Core Graphics).
+    #[inline]
+    pub fn to_extended_srgb_f32(self) -> (f32, f32, f32, f32) {
+        let (r, g, b, a) = self.to_extended_srgb_f64();
+        (r as f32, g as f32, b as f32, a as f32)
+    }
+
+    /// Returns extended-range gamma-encoded sRGB `(r, g, b, a)` in `f64`
+    /// precision (matches Apple `kCGColorSpaceExtendedSRGB`).
+    #[inline]
+    pub fn to_extended_srgb_f64(self) -> (f64, f64, f64, f64) {
+        use crate::color::srgb_encode_extended_f64;
         (
-            (c >> 24) as f64 / 255.0,
-            ((c >> 16) & 0xff) as f64 / 255.0,
-            ((c >> 8) & 0xff) as f64 / 255.0,
-            (c & 0xff) as f64 / 255.0,
+            srgb_encode_extended_f64(self.r as f64),
+            srgb_encode_extended_f64(self.g as f64),
+            srgb_encode_extended_f64(self.b as f64),
+            self.a as f64,
         )
+    }
+
+    /// Returns the stored extended-range linear sRGB (`scRGB`) channels.
+    #[inline]
+    pub const fn to_linear_srgb_f32(self) -> (f32, f32, f32, f32) {
+        (self.r, self.g, self.b, self.a)
+    }
+
+    /// Returns gamma-encoded Display P3 `(r, g, b, a)`.
+    #[inline]
+    pub fn to_display_p3_f32(self) -> (f32, f32, f32, f32) {
+        let (r, g, b) = crate::color::linear_srgb_to_display_p3(self.r, self.g, self.b);
+        (r, g, b, self.a)
+    }
+
+    /// Returns `true` if this color falls outside the standard sRGB gamut
+    /// (allowing `2e-4` linear-light tolerance for rounding).
+    #[inline]
+    pub fn is_wide_gamut(self) -> bool {
+        const EPS: f32 = 2e-4;
+        self.r < -EPS
+            || self.r > 1.0 + EPS
+            || self.g < -EPS
+            || self.g > 1.0 + EPS
+            || self.b < -EPS
+            || self.b > 1.0 + EPS
     }
 
     /// Returns true if the alpha component is zero.
     #[inline]
     pub const fn is_transparent(self) -> bool {
-        self.0 & 0xff == 0
+        self.a <= 0.0
     }
 
-    /// Parses a CSS color: hex, `rgb()` / `rgba()`, `hsl()` / `hsla()`,
-    /// `oklch()`, `oklab()` or a CSS named color.
+    /// The color with its alpha multiplied by `factor` (clamped to `0.0..=1.0`).
+    #[inline]
+    pub fn with_alpha(self, factor: f32) -> Color {
+        Color {
+            a: canon_alpha(self.a * canon_alpha(factor)),
+            ..self
+        }
+    }
+
+    /// The color with its alpha replaced by `alpha` (clamped to `0.0..=1.0`).
+    #[inline]
+    pub const fn with_alpha_value(self, alpha: f32) -> Color {
+        Color {
+            a: canon_alpha(alpha),
+            ..self
+        }
+    }
+
+    /// The same RGB channels with full opacity (`a = 1.0`).
+    #[inline]
+    pub const fn opaque(self) -> Color {
+        Color { a: 1.0, ..self }
+    }
+
+    /// Returns the straight alpha component in `0.0..=1.0`.
+    #[inline]
+    pub const fn alpha(self) -> f32 {
+        self.a
+    }
+
+    /// Parses a CSS Color 4 color: hex, `rgb()` / `rgba()`, `hsl()` / `hsla()`,
+    /// `hwb()`, `lab()`, `lch()`, `oklch()`, `oklab()`, `color(...)`,
+    /// `color-mix()`, or a CSS named color.
     pub fn parse(s: &str) -> Option<Color> {
         crate::css::color(s)
     }
@@ -1229,7 +1466,7 @@ impl TextStyle {
         {
             return None;
         }
-        let color = self.shadow_color.unwrap_or(Color(0x0000_0055));
+        let color = self.shadow_color.unwrap_or(Color::from_srgb_u32(0x0000_0055));
         if color.is_transparent() {
             return None;
         }
@@ -1569,8 +1806,8 @@ fn env_points(v: StyleValue<'_>) -> Points {
     }
 }
 
-/// A padding edge: its length and its `env()` term.
-fn padding_edge(v: StyleValue<'_>) -> Result<(LengthPercentage, Option<EnvVar>), StyleError> {
+/// A padding edge: its length (points, percentage, or `rem`) and its `env()` term.
+fn padding_edge_value(v: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
     if let StyleValue::Str(s) = v
         && let Some(env) = env_length(s)
     {
@@ -1579,20 +1816,26 @@ fn padding_edge(v: StyleValue<'_>) -> Result<(LengthPercentage, Option<EnvVar>),
         if length < 0.0 {
             return Err(StyleError::InvalidValue);
         }
-        return Ok((LengthPercentage::length(length), var));
+        return Ok(match var {
+            Some(var) => PropertyValue::EnvLength(env_points(v), var),
+            None => PropertyValue::Lp(LengthPercentage::length(length)),
+        });
     }
-    Ok((lp_or_zero(v)?, None))
+    lp_or_zero_value(v)
 }
 
-/// A margin edge: its length and its `env()` term.
-fn margin_edge(v: StyleValue<'_>) -> Result<(LengthPercentageAuto, Option<EnvVar>), StyleError> {
+/// A margin edge: its length (points, percentage, `rem`, or `auto`) and its `env()` term.
+fn margin_edge_value(v: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
     if let StyleValue::Str(s) = v
         && let Some(env) = env_length(s)
     {
         let (length, var) = env?;
-        return Ok((LengthPercentageAuto::length(length), var));
+        return Ok(match var {
+            Some(var) => PropertyValue::EnvLength(env_points(v), var),
+            None => PropertyValue::Lpa(LengthPercentageAuto::length(length)),
+        });
     }
-    Ok((lpa_or_zero(v)?, None))
+    lpa_or_zero_value(v)
 }
 
 /// Properties named by start and end (`marginStart`, `borderTopEndRadius`
@@ -2045,6 +2288,9 @@ pub enum PropertyValue {
     OptLpa(Option<LengthPercentageAuto>),
     /// [`PropertyValue::Lp`] or unset (`paddingStart`).
     OptLp(Option<LengthPercentage>),
+    /// A length in `rem` units, resolved against the active theme's `rem`
+    /// (default `16` points) when the style applies.
+    Rem(Rems),
     /// Points (`borderWidth`, `borderRadius`, `outlineWidth`).
     Points(Points),
     /// Points or unset (`fontSize`, a corner's radius).
@@ -2173,6 +2419,7 @@ impl std::hash::Hash for PropertyValue {
             PropertyValue::Number(n) | PropertyValue::Ms(n) => n.hash(state),
             PropertyValue::Points(p) => OrderedFloat(p.0).hash(state),
             PropertyValue::OptPoints(p) => p.map(|p| OrderedFloat(p.0)).hash(state),
+            PropertyValue::Rem(r) => OrderedFloat(r.0).hash(state),
             PropertyValue::Color(c) => c.hash(state),
             PropertyValue::Bool(b) => b.hash(state),
             PropertyValue::OptBool(b) => b.hash(state),
@@ -2212,10 +2459,16 @@ pub enum StyleDecl {
 }
 
 impl StyleDecl {
-    /// Applies the declaration to `style`.
+    /// Applies the declaration to `style`, resolving `rem` lengths against the
+    /// default [`REM_SIZE`] (`16` points).
     pub fn apply(&self, style: &mut Style) -> Result<(), StyleError> {
+        self.apply_with_rem(style, REM_SIZE)
+    }
+
+    /// Applies the declaration to `style`, resolving `rem` lengths against `rem`.
+    pub fn apply_with_rem(&self, style: &mut Style, rem: Points) -> Result<(), StyleError> {
         match self {
-            StyleDecl::Set(key, value) => style.apply_value(*key, value),
+            StyleDecl::Set(key, value) => style.apply_value_with_rem(*key, value, rem),
             StyleDecl::SetTransform(property, steps) => style.set_transform(*property, steps),
             StyleDecl::Transform(kind, amount, node) => {
                 // The bound steps are the list's last part: they go at its end.
@@ -2380,12 +2633,31 @@ impl StylePatch {
             .any(|d| matches!(d, StyleDecl::Set(k, _) if *k == key))
     }
 
-    /// Applies every declaration to `style`, in order.
+    /// Applies every declaration to `style`, in order, resolving `rem`
+    /// lengths against [`REM_SIZE`].
     pub fn apply(&self, style: &mut Style) {
+        self.apply_with_rem(style, REM_SIZE);
+    }
+
+    /// Applies every declaration to `style`, in order, resolving `rem`
+    /// lengths against `rem`.
+    pub fn apply_with_rem(&self, style: &mut Style, rem: Points) {
         for decl in &self.decls {
             // Declarations were checked when they were recorded.
-            let _ = decl.apply(style);
+            let _ = decl.apply_with_rem(style, rem);
         }
+    }
+
+    /// Whether any declaration in this patch uses a `rem` length (so the node
+    /// must restyle if the theme's root `rem` changes).
+    pub fn reads_rem(&self) -> bool {
+        self.decls.iter().any(|d| {
+            matches!(
+                d,
+                StyleDecl::Set(_, PropertyValue::Rem(_))
+                    | StyleDecl::Default(_, PropertyValue::Rem(_))
+            )
+        })
     }
 
     /// Applies the values the style gives properties that nothing sets
@@ -2516,6 +2788,7 @@ pub enum StyleError {
 enum Len {
     Px(f32),
     Pct(f32),
+    Rem(f32),
     Auto,
 }
 
@@ -2524,11 +2797,28 @@ impl Len {
         match v {
             StyleValue::Number(n) => Ok(Len::Px(n)),
             StyleValue::Str("auto") => Ok(Len::Auto),
-            StyleValue::Str(s) => s
-                .strip_suffix('%')
-                .and_then(|p| p.trim().parse::<f32>().ok())
-                .map(|p| Len::Pct(p / 100.0))
-                .ok_or(StyleError::InvalidValue),
+            StyleValue::Str(s) => {
+                let s = s.trim();
+                if let Some(p) = s.strip_suffix('%') {
+                    return p
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|n| n.is_finite())
+                        .map(|p| Len::Pct(p / 100.0))
+                        .ok_or(StyleError::InvalidValue);
+                }
+                if let Some(r) = s.strip_suffix("rem") {
+                    return r
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|n| n.is_finite())
+                        .map(Len::Rem)
+                        .ok_or(StyleError::InvalidValue);
+                }
+                Err(StyleError::InvalidValue)
+            }
             StyleValue::Null => Ok(Len::Auto),
         }
     }
@@ -2537,6 +2827,7 @@ impl Len {
         match self {
             Len::Px(v) => Dimension::length(v),
             Len::Pct(v) => Dimension::percent(v),
+            Len::Rem(r) => Dimension::length(r * REM_SIZE.0),
             Len::Auto => Dimension::auto(),
         }
     }
@@ -2545,6 +2836,7 @@ impl Len {
         match self {
             Len::Px(v) => LengthPercentageAuto::length(v),
             Len::Pct(v) => LengthPercentageAuto::percent(v),
+            Len::Rem(r) => LengthPercentageAuto::length(r * REM_SIZE.0),
             Len::Auto => LengthPercentageAuto::auto(),
         }
     }
@@ -2553,6 +2845,7 @@ impl Len {
         match self {
             Len::Px(v) => Ok(LengthPercentage::length(v)),
             Len::Pct(v) => Ok(LengthPercentage::percent(v)),
+            Len::Rem(r) => Ok(LengthPercentage::length(r * REM_SIZE.0)),
             Len::Auto => Err(StyleError::InvalidValue),
         }
     }
@@ -2568,25 +2861,67 @@ fn dimension(value: StyleValue<'_>) -> Result<Dimension, StyleError> {
     })
 }
 
+fn dimension_value(value: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
+    match value {
+        StyleValue::Str("min-content") => Ok(PropertyValue::Dimension(Dimension::min_content())),
+        StyleValue::Str("max-content") => Ok(PropertyValue::Dimension(Dimension::max_content())),
+        StyleValue::Str("fit-content") => Ok(PropertyValue::Dimension(Dimension::fit_content())),
+        value => match Len::parse(value)? {
+            Len::Rem(r) => Ok(PropertyValue::Rem(Rems(r))),
+            len => Ok(PropertyValue::Dimension(len.dim())),
+        },
+    }
+}
+
+fn lpa_value(v: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
+    match Len::parse(v)? {
+        Len::Rem(r) => Ok(PropertyValue::Rem(Rems(r))),
+        len => Ok(PropertyValue::Lpa(len.lpa())),
+    }
+}
+
+fn min_len_value(v: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
+    match v {
+        StyleValue::Null => Ok(PropertyValue::Lpa(LengthPercentageAuto::length(0.0))),
+        v => lpa_value(v),
+    }
+}
+
 /// A zero-default length: `null` resets to 0 rather than `auto`.
-fn lp_or_zero(v: StyleValue<'_>) -> Result<LengthPercentage, StyleError> {
+fn lp_or_zero_value(v: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
     match v {
-        StyleValue::Null => Ok(LengthPercentage::length(0.0)),
-        v => Len::parse(v)?.lp(),
+        StyleValue::Null => Ok(PropertyValue::Lp(LengthPercentage::length(0.0))),
+        v => match Len::parse(v)? {
+            Len::Rem(r) => Ok(PropertyValue::Rem(Rems(r))),
+            len => Ok(PropertyValue::Lp(len.lp()?)),
+        },
     }
 }
 
-fn opt_lpa(v: StyleValue<'_>) -> Result<Option<LengthPercentageAuto>, StyleError> {
+fn lpa_or_zero_value(v: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
     match v {
-        StyleValue::Null => Ok(None),
-        v => Ok(Some(Len::parse(v)?.lpa())),
+        StyleValue::Null => Ok(PropertyValue::Lpa(LengthPercentageAuto::length(0.0))),
+        v => lpa_value(v),
     }
 }
 
-fn opt_lp(v: StyleValue<'_>) -> Result<Option<LengthPercentage>, StyleError> {
+fn opt_lpa_value(v: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
     match v {
-        StyleValue::Null => Ok(None),
-        v => Ok(Some(Len::parse(v)?.lp()?)),
+        StyleValue::Null => Ok(PropertyValue::OptLpa(None)),
+        v => match Len::parse(v)? {
+            Len::Rem(r) => Ok(PropertyValue::Rem(Rems(r))),
+            len => Ok(PropertyValue::OptLpa(Some(len.lpa()))),
+        },
+    }
+}
+
+fn opt_lp_value(v: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
+    match v {
+        StyleValue::Null => Ok(PropertyValue::OptLp(None)),
+        v => match Len::parse(v)? {
+            Len::Rem(r) => Ok(PropertyValue::Rem(Rems(r))),
+            len => Ok(PropertyValue::OptLp(Some(len.lp()?))),
+        },
     }
 }
 
@@ -2628,24 +2963,6 @@ fn current_bits(key: StyleKey) -> Option<u16> {
     }
     let bit = CURRENT_KEYS.iter().position(|k| *k == key)?;
     Some(1 << bit)
-}
-
-/// A minimum size: unset is 0, as in Yoga, so that flex items shrink
-/// without measuring their content (React Native's layout, NSH's
-/// default); `auto` is CSS's automatic minimum, which keeps a flex item
-/// from shrinking below its content's min-content size.
-fn min_len(v: StyleValue<'_>) -> Result<LengthPercentageAuto, StyleError> {
-    match v {
-        StyleValue::Null => Ok(LengthPercentageAuto::length(0.0)),
-        v => Ok(Len::parse(v)?.lpa()),
-    }
-}
-
-fn lpa_or_zero(v: StyleValue<'_>) -> Result<LengthPercentageAuto, StyleError> {
-    match v {
-        StyleValue::Null => Ok(LengthPercentageAuto::length(0.0)),
-        v => Ok(Len::parse(v)?.lpa()),
-    }
 }
 
 fn number(v: StyleValue<'_>, default: f32) -> Result<f32, StyleError> {
@@ -3140,7 +3457,7 @@ impl StyleKey {
                 PropertyValue::Number(of(number(value, 0.0)?))
             }
             K::Opacity => PropertyValue::Number(of(number(value, 1.0)?.clamp(0.0, 1.0))),
-            K::FlexBasis | K::Width | K::Height => PropertyValue::Dimension(dimension(value)?),
+            K::FlexBasis | K::Width | K::Height => dimension_value(value)?,
             K::JustifyContent | K::AlignContent => {
                 PropertyValue::AlignContent(align_content(value)?)
             }
@@ -3149,9 +3466,9 @@ impl StyleKey {
                 StyleValue::Str("auto") => None,
                 v => align_items(v)?,
             }),
-            K::MinWidth | K::MinHeight => PropertyValue::Lpa(min_len(value)?),
+            K::MinWidth | K::MinHeight => min_len_value(value)?,
             K::MaxWidth | K::MaxHeight | K::Top | K::Right | K::Bottom | K::Left => {
-                PropertyValue::Lpa(Len::parse(value)?.lpa())
+                lpa_value(value)?
             }
             K::AspectRatio => PropertyValue::OptNumber(match value {
                 StyleValue::Str(s) => aspect_ratio(s)?.map(of),
@@ -3163,21 +3480,15 @@ impl StyleKey {
             | K::MarginTop
             | K::MarginRight
             | K::MarginBottom
-            | K::MarginLeft => match margin_edge(value)? {
-                (_, Some(var)) => PropertyValue::EnvLength(env_points(value), var),
-                (v, None) => PropertyValue::Lpa(v),
-            },
+            | K::MarginLeft => margin_edge_value(value)?,
             K::Padding
             | K::PaddingHorizontal
             | K::PaddingVertical
             | K::PaddingTop
             | K::PaddingRight
             | K::PaddingBottom
-            | K::PaddingLeft => match padding_edge(value)? {
-                (_, Some(var)) => PropertyValue::EnvLength(env_points(value), var),
-                (v, None) => PropertyValue::Lp(v),
-            },
-            K::Gap | K::RowGap | K::ColumnGap => PropertyValue::Lp(lp_or_zero(value)?),
+            | K::PaddingLeft => padding_edge_value(value)?,
+            K::Gap | K::RowGap | K::ColumnGap => lp_or_zero_value(value)?,
             K::BorderWidth
             | K::BorderTopWidth
             | K::BorderRightWidth
@@ -3193,10 +3504,8 @@ impl StyleKey {
                 Some("rtl") => Some(true),
                 Some(_) => return Err(StyleError::InvalidValue),
             }),
-            K::MarginStart | K::MarginEnd | K::Start | K::End => {
-                PropertyValue::OptLpa(opt_lpa(value)?)
-            }
-            K::PaddingStart | K::PaddingEnd => PropertyValue::OptLp(opt_lp(value)?),
+            K::MarginStart | K::MarginEnd | K::Start | K::End => opt_lpa_value(value)?,
+            K::PaddingStart | K::PaddingEnd => opt_lp_value(value)?,
             K::BorderStartWidth | K::BorderEndWidth => {
                 PropertyValue::OptPoints(opt_points(value)?.map(|w| w.max(Points::ZERO)))
             }
@@ -3840,19 +4149,68 @@ impl Style {
 
     /// Sets property `key` to `value`, parsed before ([`StyleKey::parse_value`])
     /// or made typed (classes, Rust's styles). A value of another property's
-    /// kind is rejected.
+    /// kind is rejected. `rem` lengths resolve against [`REM_SIZE`].
     pub fn apply_value(&mut self, key: StyleKey, value: &PropertyValue) -> Result<(), StyleError> {
+        self.apply_value_with_rem(key, value, REM_SIZE)
+    }
+
+    /// Sets property `key` to `value`, resolving `rem` lengths against `rem`.
+    pub fn apply_value_with_rem(
+        &mut self,
+        key: StyleKey,
+        value: &PropertyValue,
+        rem: Points,
+    ) -> Result<(), StyleError> {
         use PropertyValue as V;
         use StyleKey as K;
         if !self.pending.current_values.is_empty() {
             self.pending.current_values.retain(|(k, _)| *k != key);
         }
         match value {
-            V::Default => return self.apply_value(key, &key.default_value()),
+            V::Default => return self.apply_value_with_rem(key, &key.default_value(), rem),
             V::Deferred(text, probe) => {
-                self.apply_value(key, probe)?;
+                self.apply_value_with_rem(key, probe, rem)?;
                 self.pending.current_values.push((key, text.clone()));
                 return Ok(());
+            }
+            V::Rem(r) => {
+                let pts = r.to_points(rem).0;
+                let resolved = match key {
+                    K::FlexBasis | K::Width | K::Height => V::Dimension(Dimension::length(pts)),
+                    K::MinWidth
+                    | K::MinHeight
+                    | K::MaxWidth
+                    | K::MaxHeight
+                    | K::Top
+                    | K::Right
+                    | K::Bottom
+                    | K::Left
+                    | K::Margin
+                    | K::MarginHorizontal
+                    | K::MarginVertical
+                    | K::MarginTop
+                    | K::MarginRight
+                    | K::MarginBottom
+                    | K::MarginLeft => V::Lpa(LengthPercentageAuto::length(pts)),
+                    K::Padding
+                    | K::PaddingHorizontal
+                    | K::PaddingVertical
+                    | K::PaddingTop
+                    | K::PaddingRight
+                    | K::PaddingBottom
+                    | K::PaddingLeft
+                    | K::Gap
+                    | K::RowGap
+                    | K::ColumnGap => V::Lp(LengthPercentage::length(pts)),
+                    K::MarginStart | K::MarginEnd | K::Start | K::End => {
+                        V::OptLpa(Some(LengthPercentageAuto::length(pts)))
+                    }
+                    K::PaddingStart | K::PaddingEnd => {
+                        V::OptLp(Some(LengthPercentage::length(pts)))
+                    }
+                    _ => return Err(StyleError::InvalidValue),
+                };
+                return self.apply_value_with_rem(key, &resolved, rem);
             }
             _ => {}
         }
@@ -4376,7 +4734,10 @@ mod tests {
         s.set("stroke", StyleValue::Str("currentColor")).unwrap();
         s.set("strokeWidth", StyleValue::Str("2px")).unwrap();
         s.set("strokeDasharray", StyleValue::Str("4, 2 1")).unwrap();
-        assert_eq!(s.paint.fill, Some(SvgPaint::Color(Color(0xff00_00ff))));
+        assert_eq!(
+            s.paint.fill,
+            Some(SvgPaint::Color(Color::from_srgb_u32(0xff00_00ff)))
+        );
         assert_eq!(s.paint.stroke, Some(SvgPaint::CurrentColor));
         assert_eq!(s.paint.stroke_width, Some(px(2.0)));
         assert_eq!(
@@ -4579,13 +4940,19 @@ mod tests {
 
     #[test]
     fn parse_colors() {
-        assert_eq!(Color::parse("#fff"), Some(Color(0xffff_ffff)));
-        assert_eq!(Color::parse("#f008"), Some(Color(0xff00_0088)));
-        assert_eq!(Color::parse("#123456"), Some(Color(0x1234_56ff)));
-        assert_eq!(Color::parse("#12345678"), Some(Color(0x1234_5678)));
-        assert_eq!(Color::parse("rgb(255, 0, 10)"), Some(Color(0xff00_0aff)));
-        assert_eq!(Color::parse("rgba(0,0,0,0.5)"), Some(Color(0x0000_0080)));
-        assert_eq!(Color::parse("white"), Some(Color(0xffff_ffff)));
+        assert_eq!(Color::parse("#fff"), Some(Color::from_srgb_u32(0xffff_ffff)));
+        assert_eq!(Color::parse("#f008"), Some(Color::from_srgb_u32(0xff00_0088)));
+        assert_eq!(Color::parse("#123456"), Some(Color::from_srgb_u32(0x1234_56ff)));
+        assert_eq!(Color::parse("#12345678"), Some(Color::from_srgb_u32(0x1234_5678)));
+        assert_eq!(
+            Color::parse("rgb(255, 0, 10)"),
+            Some(Color::from_srgb_u32(0xff00_0aff))
+        );
+        assert_eq!(
+            Color::parse("rgba(0,0,0,0.5)").map(Color::to_srgb_u32),
+            Some(0x0000_0080)
+        );
+        assert_eq!(Color::parse("white"), Some(Color::from_srgb_u32(0xffff_ffff)));
         assert_eq!(Color::parse("#12"), None);
         assert_eq!(Color::parse("nope"), None);
     }
@@ -4852,7 +5219,10 @@ mod tests {
                 );
                 assert_eq!(s.layout.border.top, LengthPercentage::length(5.0));
                 assert_eq!(s.layout.border.left, LengthPercentage::length(2.0));
-                let (red, blue) = (Color(0xff00_00ff), Color(0x0000_ffff));
+                let (red, blue) = (
+                    Color::from_srgb_u32(0xff00_00ff),
+                    Color::from_srgb_u32(0x0000_ffff),
+                );
                 assert_eq!(s.view.borders.colors, [blue, blue, blue, red]);
             },
         );
@@ -5187,7 +5557,7 @@ mod tests {
 
     #[test]
     fn current_color_written_out_is_the_text_color() {
-        let text = Color(0x1234_56ff);
+        let text = Color::from_srgb_u32(0x1234_56ff);
         let mut s = Style::default();
         let mut patch = StylePatch::default();
         for (key, value) in [
@@ -5207,7 +5577,7 @@ mod tests {
         assert_eq!(s.view.background_color, text);
         assert_eq!(
             s.view.borders.colors,
-            [Color(0xff00_00ff), text, text, text]
+            [Color::from_srgb_u32(0xff00_00ff), text, text, text]
         );
         assert_eq!(s.view.outline.color, text);
         assert_eq!(s.text.decoration_color, Some(text));
@@ -5234,9 +5604,10 @@ mod tests {
 
     #[test]
     fn current_color_inside_values_is_the_text_color() {
-        let text = Color(0x1234_56ff);
+        let text = Color::from_srgb_u32(0x1234_56ff);
         let close = |a: Color, b: u32| {
-            (0..4).all(|i| ((a.0 >> (i * 8)) & 0xff).abs_diff((b >> (i * 8)) & 0xff) <= 1)
+            let a = a.to_srgb_u32();
+            (0..4).all(|i| ((a >> (i * 8)) & 0xff).abs_diff((b >> (i * 8)) & 0xff) <= 1)
         };
         let mut s = Style::default();
         let mut set = |key: &str, value: &str| s.set(key, StyleValue::Str(value));
@@ -5278,12 +5649,12 @@ mod tests {
                 _ => Color::TRANSPARENT,
             })
             .collect();
-        assert_eq!(shadow_colors, [text, text, Color(0xff00_00ff)]);
+        assert_eq!(shadow_colors, [text, text, Color::from_srgb_u32(0xff00_00ff)]);
         assert!(close(effects.box_shadows[0].color, 0x1234_5680));
         assert!(
             close(s.view.background_color, 0x899a_abff),
             "{:x}",
-            s.view.background_color.0
+            s.view.background_color.to_srgb_u32()
         );
         // A style with a `drop-shadow()` that names no color reads it.
         let mut patch = StylePatch::default();
@@ -5321,11 +5692,12 @@ mod tests {
         .unwrap();
         let layer = s.view.effects.as_ref().unwrap().box_shadows[0];
         assert_eq!((layer.offset_y, layer.blur), (px(6.0), px(18.0)));
-        assert_eq!(layer.color.0 >> 8, 0x00ff00);
+        let layer_packed = layer.color.to_srgb_u32();
+        assert_eq!(layer_packed >> 8, 0x00ff00);
         assert!(
-            (0x7e..=0x81).contains(&(layer.color.0 & 0xff)),
+            (0x7e..=0x81).contains(&(layer_packed & 0xff)),
             "{:x}",
-            layer.color.0
+            layer_packed
         );
     }
 
@@ -5343,8 +5715,8 @@ mod tests {
         assert_eq!(s.text.shadow_color, Color::parse("red"));
         // A layer without a color is the text color, filled in once known.
         s.set("textShadow", StyleValue::Str("0 1px 2px")).unwrap();
-        s.apply_current_color(Color(0x1234_56ff));
-        assert_eq!(s.text.shadow_color, Some(Color(0x1234_56ff)));
+        s.apply_current_color(Color::from_srgb_u32(0x1234_56ff));
+        assert_eq!(s.text.shadow_color, Some(Color::from_srgb_u32(0x1234_56ff)));
         assert_eq!(
             s.set("textShadow", StyleValue::Str("inset 0 1px red")),
             Err(StyleError::InvalidValue)
@@ -5528,7 +5900,10 @@ mod tests {
         let mut s = Style::default();
         assert_eq!(s.view.glass_tint_color, None);
         s.set("glassTintColor", StyleValue::Str("#ff0000")).unwrap();
-        assert_eq!(s.view.glass_tint_color, Some(Color(0xff00_00ff)));
+        assert_eq!(
+            s.view.glass_tint_color,
+            Some(Color::from_srgb_u32(0xff00_00ff))
+        );
         s.set(
             "glassTintColor",
             StyleValue::Str("color-mix(in srgb, #00ff00 50%, transparent)"),
@@ -5580,5 +5955,63 @@ mod tests {
         );
         s.set("width", StyleValue::Str("50%")).unwrap();
         assert_eq!(s.layout.size.width, Dimension::percent(0.5));
+    }
+
+    #[test]
+    fn inline_rem_parses_and_resolves() {
+        let mut s = Style::default();
+        let mut patch = StylePatch::default();
+        patch.set(&mut s, "padding", StyleValue::Str("1.5rem")).unwrap();
+        patch.set(&mut s, "width", StyleValue::Str("10rem")).unwrap();
+        patch.set(&mut s, "height", StyleValue::Str("4rem")).unwrap();
+        patch.set(&mut s, "gap", StyleValue::Str("0.5rem")).unwrap();
+        patch.set(&mut s, "marginTop", StyleValue::Str("2rem")).unwrap();
+        patch.set(&mut s, "minWidth", StyleValue::Str("3rem")).unwrap();
+        patch.set(&mut s, "maxHeight", StyleValue::Str("20rem")).unwrap();
+        patch.set(&mut s, "top", StyleValue::Str("0.25rem")).unwrap();
+        patch.set(&mut s, "marginStart", StyleValue::Str("1rem")).unwrap();
+        patch.set(&mut s, "paddingEnd", StyleValue::Str("0.75rem")).unwrap();
+        assert!(patch.reads_rem());
+
+        // Default REM_SIZE = 16pt.
+        assert_eq!(s.layout.padding.top, LengthPercentage::length(24.0));
+        assert_eq!(s.layout.size.width, Dimension::length(160.0));
+        assert_eq!(s.layout.size.height, Dimension::length(64.0));
+        assert_eq!(s.layout.gap.width, LengthPercentage::length(8.0));
+        assert_eq!(s.layout.margin.top, LengthPercentageAuto::length(32.0));
+        assert_eq!(s.layout.min_size.width, LengthPercentageAuto::length(48.0));
+        assert_eq!(s.layout.max_size.height, LengthPercentageAuto::length(320.0));
+        assert_eq!(s.layout.inset.top, LengthPercentageAuto::length(4.0));
+        assert_eq!(s.logical.margin[0], Some(LengthPercentageAuto::length(16.0)));
+        assert_eq!(s.logical.padding[1], Some(LengthPercentage::length(12.0)));
+
+        // Custom theme rem = 20pt.
+        let mut custom = Style::default();
+        patch.apply_with_rem(&mut custom, px(20.0));
+        assert_eq!(custom.layout.padding.top, LengthPercentage::length(30.0));
+        assert_eq!(custom.layout.size.width, Dimension::length(200.0));
+        assert_eq!(custom.layout.size.height, Dimension::length(80.0));
+        assert_eq!(custom.layout.gap.width, LengthPercentage::length(10.0));
+        assert_eq!(custom.layout.margin.top, LengthPercentageAuto::length(40.0));
+        assert_eq!(custom.layout.min_size.width, LengthPercentageAuto::length(60.0));
+        assert_eq!(custom.layout.max_size.height, LengthPercentageAuto::length(400.0));
+        assert_eq!(custom.layout.inset.top, LengthPercentageAuto::length(5.0));
+        assert_eq!(custom.logical.margin[0], Some(LengthPercentageAuto::length(20.0)));
+        assert_eq!(custom.logical.padding[1], Some(LengthPercentage::length(15.0)));
+
+        // Invalid rem values are rejected.
+        assert_eq!(
+            s.set("padding", StyleValue::Str("abcrem")),
+            Err(StyleError::InvalidValue)
+        );
+        assert_eq!(
+            s.set("width", StyleValue::Str("NaNrem")),
+            Err(StyleError::InvalidValue)
+        );
+
+        // Generated TypeScript declarations expose `${number}rem`.
+        let dts = crate::js::style::declarations();
+        assert!(dts.contains(r#"export type DimensionValue = number | `${number}%` | `${number}rem` | "auto";"#));
+        assert!(dts.contains(r#"export type LengthValue = number | `${number}%` | `${number}rem`;"#));
     }
 }

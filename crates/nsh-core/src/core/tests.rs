@@ -1528,7 +1528,7 @@ fn span_backgrounds_style_their_characters() {
     assert_eq!(text.text, "a bc d");
     let backgrounds: Vec<_> = text.spans.iter().map(|s| s.style.background).collect();
     let red = Some(crate::text::TextBackground {
-        color: Color(0xff00_00ff),
+        color: Color::from_srgb_u32(0xff00_00ff),
         radius: Points(4.0),
         node: 4,
         top: Default::default(),
@@ -1541,7 +1541,7 @@ fn span_backgrounds_style_their_characters() {
     // The view draws the block's background.
     assert_eq!(
         view_style_of(&batch, 2).unwrap().background_color,
-        Color(0x00ff_00ff)
+        Color::from_srgb_u32(0x00ff_00ff)
     );
 
     // A new color draws again without measuring again.
@@ -1556,7 +1556,7 @@ fn span_backgrounds_style_their_characters() {
     let text = text_item(&batch).unwrap();
     assert_eq!(
         text.spans[1].style.background.map(|b| (b.color, b.radius)),
-        Some((Color(0x0000_ffff), Points(0.0)))
+        Some((Color::from_srgb_u32(0x0000_ffff), Points(0.0)))
     );
     assert!(frame_of(&batch, 2).is_none());
 
@@ -1708,7 +1708,7 @@ fn hidden_spans_keep_their_place_and_stay_out_of_copies() {
     let batch = c.commit().unwrap();
     let text = text_item(&batch).unwrap();
     assert!(!text.has_hidden());
-    assert_eq!(text.spans[1].style.color, Color(0xff00_00ff));
+    assert_eq!(text.spans[1].style.color, Color::from_srgb_u32(0xff00_00ff));
     assert_eq!(text.links.len(), 1);
     assert!(frame_of(&batch, 2).is_none());
 }
@@ -1898,7 +1898,7 @@ fn background_boxes_join_pieces_of_one_span() {
     let mut t = AttributedText::default();
     let plain = ResolvedTextStyle::default();
     let bg = |node| crate::text::TextBackground {
-        color: Color(0xff00_00ff),
+        color: Color::from_srgb_u32(0xff00_00ff),
         radius: Points(3.0),
         node,
         top: Points::ZERO,
@@ -2302,7 +2302,7 @@ fn colors_drawn_from_the_text_keep_its_typesetting() {
     let batch = color(&mut c, 14, "rgba(255, 0, 0, 0.5)");
     assert_eq!(batch.items.len(), 1, "only the text: {:?}", batch.items);
     let (text, layout, moved) = mounted(&batch).expect("the new text mounted");
-    assert_eq!(text.spans[1].style.color, Color(0xff00_0080));
+    assert_eq!(text.spans[1].style.color.to_srgb_u32(), 0xff00_0080);
     assert!(Arc::ptr_eq(&layout.0, &first.0), "the layout drawn before");
     assert_eq!(moved, content);
     assert_eq!(counts(&c), before, "no typesetting, measuring or layout");
@@ -2397,7 +2397,7 @@ fn hidden_words_are_typeset_again_where_colors_are_typeset() {
 fn spans_differing_only_in_colors_are_told_apart_from_other_changes() {
     let style = ResolvedTextStyle::default();
     let red = ResolvedTextStyle {
-        color: Color(0xff00_00ff),
+        color: Color::from_srgb_u32(0xff00_00ff),
         ..style
     };
     let text = |words: &[(&str, ResolvedTextStyle)]| {
@@ -2429,7 +2429,7 @@ fn spans_differing_only_in_colors_are_told_apart_from_other_changes() {
         decoration_color: color,
         ..underlined
     };
-    let green = Some(Color(0x00ff_00ff));
+    let green = Some(Color::from_srgb_u32(0x00ff_00ff));
     assert!(text(&[("ab", lined(None))]).same_but_colors(&text(&[("ab", lined(green))])));
     // Hidden characters keep their place: a run hidden or shown again is
     // only drawn differently, as one recolored.
@@ -2442,7 +2442,7 @@ fn spans_differing_only_in_colors_are_told_apart_from_other_changes() {
 fn recolored_ranges_are_the_characters_drawn_otherwise() {
     let style = ResolvedTextStyle::default();
     let red = ResolvedTextStyle {
-        color: Color(0xff00_00ff),
+        color: Color::from_srgb_u32(0xff00_00ff),
         ..style
     };
     let bold = ResolvedTextStyle {
@@ -6264,7 +6264,7 @@ fn an_input_takes_its_caret_and_selection_colors_apart() {
             _ => None,
         })
     };
-    let (red, blue) = (Color(0xff00_00ff), Color(0x0000_ffff));
+    let (red, blue) = (Color::from_srgb_u32(0xff00_00ff), Color::from_srgb_u32(0x0000_ffff));
     assert_eq!(
         colors(
             "",
@@ -8504,7 +8504,7 @@ fn right_to_left_classes_stay_physical() {
     let v = view_style_of(&batch, 6).unwrap();
     assert_eq!(v.borders.widths.left, px(4.0));
     assert_eq!(v.borders.widths.right, px(0.0));
-    assert_eq!(v.borders.colors[3], Color(0xfb2c_36ff));
+    assert_eq!(v.borders.colors[3], Color::from_srgb_u32(0xfb2c_36ff));
     assert_eq!(v.corner_radius.top_left, Some(px(8.0)));
     assert_eq!(v.corner_radius.top_right, None);
     // Back to left to right, the same.
@@ -8768,16 +8768,16 @@ fn borders_and_rings_without_a_color_are_the_inherited_text_color() {
     );
     let batch = c.commit().unwrap();
     let v = view_style_of(&batch, 4).unwrap();
-    assert_eq!(v.borders.colors, [Color(0xffff_ffff); 4]);
+    assert_eq!(v.borders.colors, [Color::from_srgb_u32(0xffff_ffff); 4]);
     assert_eq!(
         v.effects.as_ref().unwrap().box_shadows[0].color,
-        Color(0xffff_ffff)
+        Color::from_srgb_u32(0xffff_ffff)
     );
     // An inline style's border is too, as in CSS; a side whose color it sets
     // keeps that.
     assert_eq!(
         view_style_of(&batch, 5).unwrap().borders.colors,
-        [Color(0xffff_ffff); 4]
+        [Color::from_srgb_u32(0xffff_ffff); 4]
     );
     apply(
         &mut c,
@@ -8804,10 +8804,10 @@ fn borders_and_rings_without_a_color_are_the_inherited_text_color() {
     assert_eq!(
         view_style_of(&batch, 6).unwrap().borders.colors,
         [
-            Color(0x0000_ffff),
-            Color(0xffff_ffff),
-            Color(0xffff_ffff),
-            Color(0xffff_ffff)
+            Color::from_srgb_u32(0x0000_ffff),
+            Color::from_srgb_u32(0xffff_ffff),
+            Color::from_srgb_u32(0xffff_ffff),
+            Color::from_srgb_u32(0xffff_ffff)
         ]
     );
     // The ancestor's color changes: so do the borders'.
@@ -8815,11 +8815,11 @@ fn borders_and_rings_without_a_color_are_the_inherited_text_color() {
     let batch = c.commit().unwrap();
     assert_eq!(
         view_style_of(&batch, 4).unwrap().borders.colors[0],
-        Color(0xfb2c_36ff)
+        Color::from_srgb_u32(0xfb2c_36ff)
     );
     assert_eq!(
         view_style_of(&batch, 5).unwrap().borders.colors[0],
-        Color(0xfb2c_36ff)
+        Color::from_srgb_u32(0xfb2c_36ff)
     );
     // Moved under a view of no color: black.
     apply(
@@ -8872,10 +8872,10 @@ fn shadow_layers_without_a_color_are_the_text_color() {
             .collect::<Vec<_>>()
     };
     let batch = c.commit().unwrap();
-    assert_eq!(colors(&batch), [Color(0xff00_00ff), Color(0x0000_ffff)]);
+    assert_eq!(colors(&batch), [Color::from_srgb_u32(0xff00_00ff), Color::from_srgb_u32(0x0000_ffff)]);
     c.apply(class_op(2, "text-[#00ff00]")).unwrap();
     let batch = c.commit().unwrap();
-    assert_eq!(colors(&batch), [Color(0x00ff_00ff), Color(0x0000_ffff)]);
+    assert_eq!(colors(&batch), [Color::from_srgb_u32(0x00ff_00ff), Color::from_srgb_u32(0x0000_ffff)]);
 }
 
 #[test]
@@ -8915,11 +8915,11 @@ fn current_color_written_out_follows_the_text_color() {
         (style.background_color, stop)
     };
     let batch = c.commit().unwrap();
-    let red = Color(0xff00_00ff);
+    let red = Color::from_srgb_u32(0xff00_00ff);
     assert_eq!(background(&batch), (red, red));
     c.apply(class_op(2, "text-[#00ff00]")).unwrap();
     let batch = c.commit().unwrap();
-    let green = Color(0x00ff_00ff);
+    let green = Color::from_srgb_u32(0x00ff_00ff);
     assert_eq!(background(&batch), (green, green));
 }
 
@@ -8981,7 +8981,7 @@ fn state_styles_take_the_text_color_and_a_flex_row() {
     c.commit();
     c.set_states(2, crate::tailwind::state::PRESSED);
     let v = view_style_of(&c.commit().unwrap(), 2).unwrap();
-    assert_eq!(v.borders.colors, [Color(0xff00_00ff); 4]);
+    assert_eq!(v.borders.colors, [Color::from_srgb_u32(0xff00_00ff); 4]);
 }
 
 #[test]
@@ -9640,7 +9640,7 @@ fn glass_tint_updates_and_removal_keeps_effects() {
     };
     c.apply(style(Some("#ff0000"))).unwrap();
     let mounted = view_style_of(&c.commit().unwrap(), 2).unwrap();
-    assert_eq!(mounted.glass_tint_color, Some(Color(0xff00_00ff)));
+    assert_eq!(mounted.glass_tint_color, Some(Color::from_srgb_u32(0xff00_00ff)));
     assert_eq!(mounted.glass_effect, crate::GlassEffect::Regular);
     // A new color updates the native tint.
     c.apply(style(Some("#00ff00"))).unwrap();
@@ -9648,7 +9648,7 @@ fn glass_tint_updates_and_removal_keeps_effects() {
         view_style_of(&c.commit().unwrap(), 2)
             .unwrap()
             .glass_tint_color,
-        Some(Color(0x00ff_00ff))
+        Some(Color::from_srgb_u32(0x00ff_00ff))
     );
     // The style without the key resets it; the glass and blur effects stay.
     c.apply(style(None)).unwrap();
@@ -9665,7 +9665,7 @@ fn classes_style_views_and_inline_styles_win() {
     let batch = c.commit().unwrap();
     assert_eq!(frame_of(&batch, 2).unwrap().size.width.0, 80.0);
     let v = view_style_of(&batch, 2).unwrap();
-    assert_eq!(v.background_color, Color(0x2b7f_ffff));
+    assert_eq!(v.background_color, Color::from_srgb_u32(0x2b7f_ffff));
     assert_eq!(v.border_radius, px(8.0));
     // The inline style applies over the classes, and survives a class change.
     c.apply(style_op(
@@ -9676,13 +9676,13 @@ fn classes_style_views_and_inline_styles_win() {
     let batch = c.commit().unwrap();
     assert_eq!(
         view_style_of(&batch, 2).unwrap().background_color,
-        Color(0xff00_00ff)
+        Color::from_srgb_u32(0xff00_00ff)
     );
     c.apply(class_op(2, "w-24 h-10 bg-green-500")).unwrap();
     let batch = c.commit().unwrap();
     assert_eq!(frame_of(&batch, 2).unwrap().size.width.0, 96.0);
     let v = view_style_of(&batch, 2).unwrap();
-    assert_eq!(v.background_color, Color(0xff00_00ff));
+    assert_eq!(v.background_color, Color::from_srgb_u32(0xff00_00ff));
     assert_eq!(v.border_radius, px(0.0));
     // Same classes again: nothing to do.
     c.apply(class_op(2, "w-24 h-10 bg-green-500")).unwrap();
@@ -9706,7 +9706,7 @@ fn important_classes_win_over_inline_styles() {
     ))
     .unwrap();
     let v = view_style_of(&c.commit().unwrap(), 2).unwrap();
-    assert_eq!(v.background_color, Color(0x2b7f_ffff));
+    assert_eq!(v.background_color, Color::from_srgb_u32(0x2b7f_ffff));
     // Not important: the inline style wins.
     assert_eq!(v.opacity, 0.8);
     // The important scale still composes with the plain translation.
@@ -9853,7 +9853,7 @@ fn the_apps_appearance_wins_over_the_systems() {
     let mut c = core();
     view_with_classes(&mut c, 2, "bg-white dark:bg-black");
     let background = |batch: &MountBatch| view_style_of(batch, 2).map(|s| s.background_color);
-    assert_eq!(background(&c.commit().unwrap()), Some(Color(0xffff_ffff)));
+    assert_eq!(background(&c.commit().unwrap()), Some(Color::from_srgb_u32(0xffff_ffff)));
     let appearance = |c: &mut Core<FakeEngine>, a| {
         apply(
             c,
@@ -9865,7 +9865,7 @@ fn the_apps_appearance_wins_over_the_systems() {
     };
     appearance(&mut c, Appearance::Dark);
     let batch = c.commit().unwrap();
-    assert_eq!(background(&batch), Some(Color(0x0000_00ff)));
+    assert_eq!(background(&batch), Some(Color::from_srgb_u32(0x0000_00ff)));
     assert!(batch.items.iter().any(|i| matches!(
         i,
         MountItem::Appearance {
@@ -9880,9 +9880,9 @@ fn the_apps_appearance_wins_over_the_systems() {
         ..Default::default()
     });
     appearance(&mut c, Appearance::Light);
-    assert_eq!(background(&c.commit().unwrap()), Some(Color(0xffff_ffff)));
+    assert_eq!(background(&c.commit().unwrap()), Some(Color::from_srgb_u32(0xffff_ffff)));
     appearance(&mut c, Appearance::System);
-    assert_eq!(background(&c.commit().unwrap()), Some(Color(0x0000_00ff)));
+    assert_eq!(background(&c.commit().unwrap()), Some(Color::from_srgb_u32(0x0000_00ff)));
 }
 
 #[test]
@@ -9894,19 +9894,19 @@ fn pointer_and_terminal_restyle_natively() {
         "bg-white pointer-fine:bg-black terminal:bg-red-500",
     );
     let background = |batch: &MountBatch| view_style_of(batch, 2).map(|s| s.background_color);
-    assert_eq!(background(&c.commit().unwrap()), Some(Color(0xffff_ffff)));
+    assert_eq!(background(&c.commit().unwrap()), Some(Color::from_srgb_u32(0xffff_ffff)));
     c.set_class_environment(crate::tailwind::ClassEnvironment {
         pointer: crate::tailwind::Pointer::Fine,
         ..Default::default()
     });
-    assert_eq!(background(&c.commit().unwrap()), Some(Color(0x0000_00ff)));
+    assert_eq!(background(&c.commit().unwrap()), Some(Color::from_srgb_u32(0x0000_00ff)));
     c.set_class_environment(crate::tailwind::ClassEnvironment {
         pointer: crate::tailwind::Pointer::Fine,
         terminal: true,
         ..Default::default()
     });
     let red = background(&c.commit().unwrap()).unwrap();
-    assert_ne!(red, Color(0x0000_00ff));
+    assert_ne!(red, Color::from_srgb_u32(0x0000_00ff));
 }
 
 #[test]
@@ -9916,7 +9916,7 @@ fn dark_mode_and_breakpoints_restyle_natively() {
     let batch = c.commit().unwrap();
     assert_eq!(
         view_style_of(&batch, 2).unwrap().background_color,
-        Color(0xffff_ffff)
+        Color::from_srgb_u32(0xffff_ffff)
     );
     c.set_class_environment(crate::tailwind::ClassEnvironment {
         dark: true,
@@ -9925,7 +9925,7 @@ fn dark_mode_and_breakpoints_restyle_natively() {
     let batch = c.commit().unwrap();
     assert_eq!(
         view_style_of(&batch, 2).unwrap().background_color,
-        Color(0x0000_00ff)
+        Color::from_srgb_u32(0x0000_00ff)
     );
     // A wide window crosses `md`: the padding changes, the child moves.
     apply(
@@ -10016,7 +10016,7 @@ fn press_and_group_states() {
     let batch = c.commit().unwrap();
     assert_eq!(
         view_style_of(&batch, 2).unwrap().background_color,
-        Color(0xe4e4_e7ff)
+        Color::from_srgb_u32(0xe4e4_e7ff)
     );
     assert_eq!(view_style_of(&batch, 3).unwrap().opacity, 0.5);
     c.set_states(2, 0);
@@ -10103,7 +10103,7 @@ fn a_cancelled_press_resets_active_and_drops_its_release() {
     let batch = c.commit().unwrap();
     assert_eq!(
         view_style_of(&batch, 2).unwrap().background_color,
-        Color(0xe4e4_e7ff)
+        Color::from_srgb_u32(0xe4e4_e7ff)
     );
     apply(
         &mut c,
@@ -10123,7 +10123,7 @@ fn a_cancelled_press_resets_active_and_drops_its_release() {
     )));
     assert_eq!(
         view_style_of(&batch, 2).unwrap().background_color,
-        Color(0xffff_ffff)
+        Color::from_srgb_u32(0xffff_ffff)
     );
     // The platform still reporting it pressed changes nothing.
     c.set_states(2, crate::tailwind::state::PRESSED);
@@ -10173,7 +10173,7 @@ fn a_press_is_cancelled_after_other_nodes_were_freed() {
     let batch = c.commit().unwrap();
     assert_eq!(
         view_style_of(&batch, 6).unwrap().background_color,
-        Color(0xffff_ffff)
+        Color::from_srgb_u32(0xffff_ffff)
     );
 }
 
@@ -10196,7 +10196,7 @@ fn release_states_after_holds_pressed_across_touch_end_hover_and_cancellation() 
 
     let due = c.next_state_timer().expect("impulse deadline scheduled");
     let style = view_style_of(&c.commit().unwrap(), 2).unwrap();
-    assert_eq!(style.background_color, Color(0xe4e4_e7ff));
+    assert_eq!(style.background_color, Color::from_srgb_u32(0xe4e4_e7ff));
 
     // Concurrent hover update (`Surface::revisit`) and a late `hold_pressed(None)`
     // keep the `PRESSED` impulse alive while updating `HOVERED`.
@@ -10206,7 +10206,7 @@ fn release_states_after_holds_pressed_across_touch_end_hover_and_cancellation() 
     assert_eq!(c.next_state_timer(), Some(due));
     let style = view_style_of(&c.commit().unwrap(), 2).unwrap();
     assert_eq!(style.opacity, 0.9);
-    assert_eq!(style.background_color, Color(0xe4e4_e7ff));
+    assert_eq!(style.background_color, Color::from_srgb_u32(0xe4e4_e7ff));
 
     // Not expired before `due`; expires at `due`, keeping `HOVERED`.
     assert!(!c.expire_state_timers(due - Duration::from_millis(1)));
@@ -10215,7 +10215,7 @@ fn release_states_after_holds_pressed_across_touch_end_hover_and_cancellation() 
     assert_eq!(c.next_state_timer(), None);
     let style = view_style_of(&c.commit().unwrap(), 2).unwrap();
     assert_eq!(style.opacity, 0.9);
-    assert_eq!(style.background_color, Color(0xffff_ffff));
+    assert_eq!(style.background_color, Color::from_srgb_u32(0xffff_ffff));
 
     // 2. `Command::CancelPress` clears an active impulse immediately and rejects
     //    any post-cancel `release_states_after` until the next press begins.
@@ -10226,7 +10226,7 @@ fn release_states_after_holds_pressed_across_touch_end_hover_and_cancellation() 
         view_style_of(&c.commit().unwrap(), 2)
             .unwrap()
             .background_color,
-        Color(0xe4e4_e7ff)
+        Color::from_srgb_u32(0xe4e4_e7ff)
     );
     apply(
         &mut c,
@@ -10240,7 +10240,7 @@ fn release_states_after_holds_pressed_across_touch_end_hover_and_cancellation() 
         view_style_of(&c.commit().unwrap(), 2)
             .unwrap()
             .background_color,
-        Color(0xffff_ffff)
+        Color::from_srgb_u32(0xffff_ffff)
     );
     c.release_states_after(2, state::HOVERED, Duration::from_millis(64));
     assert_eq!(c.next_state_timer(), None);
@@ -10259,7 +10259,7 @@ fn release_states_after_holds_pressed_across_touch_end_hover_and_cancellation() 
         view_style_of(&c.commit().unwrap(), 2)
             .unwrap()
             .background_color,
-        Color(0xe4e4_e7ff)
+        Color::from_srgb_u32(0xe4e4_e7ff)
     );
     c.release_states_after(2, 0, Duration::ZERO);
     assert_eq!(c.next_state_timer(), None);
@@ -10267,7 +10267,7 @@ fn release_states_after_holds_pressed_across_touch_end_hover_and_cancellation() 
         view_style_of(&c.commit().unwrap(), 2)
             .unwrap()
             .background_color,
-        Color(0xffff_ffff)
+        Color::from_srgb_u32(0xffff_ffff)
     );
 
     // 4. `reduce_motion` flushes any active impulses immediately.
@@ -10284,7 +10284,7 @@ fn release_states_after_holds_pressed_across_touch_end_hover_and_cancellation() 
         view_style_of(&c.commit().unwrap(), 2)
             .unwrap()
             .background_color,
-        Color(0xffff_ffff)
+        Color::from_srgb_u32(0xffff_ffff)
     );
 }
 
@@ -10355,7 +10355,7 @@ fn untracked_states_are_forgotten() {
     let batch = c.commit().unwrap();
     assert_eq!(
         view_style_of(&batch, 2).unwrap().background_color,
-        Color(0xffff_ffff)
+        Color::from_srgb_u32(0xffff_ffff)
     );
 }
 
@@ -10379,7 +10379,7 @@ fn inputs_report_their_focus_to_the_views_around_them() {
     let batch = c.commit().unwrap();
     assert_eq!(
         view_style_of(&batch, 2).unwrap().background_color,
-        Color(0x0000_00ff)
+        Color::from_srgb_u32(0x0000_00ff)
     );
 }
 
@@ -10426,9 +10426,9 @@ fn host_foreground_is_inherited_without_resizing_the_viewport() {
     };
     let mut colors = [None; 2];
     for (host, appearance, inherited) in [
-        (host(), Appearance::Light, Color(0x1111_11ff)),
-        (None, Appearance::Light, Color(0x0000_00ff)),
-        (host(), Appearance::Light, Color(0x1111_11ff)),
+        (host(), Appearance::Light, Color::from_srgb_u32(0x1111_11ff)),
+        (None, Appearance::Light, Color::from_srgb_u32(0x0000_00ff)),
+        (host(), Appearance::Light, Color::from_srgb_u32(0x1111_11ff)),
     ] {
         c.set_host_patch(host);
         c.set_appearance(appearance);
@@ -10440,7 +10440,7 @@ fn host_foreground_is_inherited_without_resizing_the_viewport() {
                 colors[index] = Some(text.spans[0].style.color);
             }
         }
-        assert_eq!(colors, [Some(inherited), Some(Color(0x0000_ffff))]);
+        assert_eq!(colors, [Some(inherited), Some(Color::from_srgb_u32(0x0000_ffff))]);
         assert_eq!(c.measure(2).unwrap().frame, rect(0.0, 0.0, 320.0, 480.0));
     }
 }
@@ -10482,7 +10482,7 @@ fn text_inherits_from_views_and_classes_set_props() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(text.spans[0].style.color, Color(0xffff_ffff));
+    assert_eq!(text.spans[0].style.color, Color::from_srgb_u32(0xffff_ffff));
     assert_eq!(text.spans[0].style.font_size, Points(18.0));
     assert_eq!(text.spans[0].style.font_weight, 700);
     assert_eq!(text.align, TextAlign::Center);
@@ -10490,7 +10490,7 @@ fn text_inherits_from_views_and_classes_set_props() {
     // A container's text style change reaches the text inside.
     c.apply(class_op(2, "text-black text-lg")).unwrap();
     let batch = c.commit().unwrap();
-    assert!(batch.items.iter().any(|i| matches!(i, MountItem::Text { id: 3, text, .. } if text.spans[0].style.color == Color(0x0000_00ff))));
+    assert!(batch.items.iter().any(|i| matches!(i, MountItem::Text { id: 3, text, .. } if text.spans[0].style.color == Color::from_srgb_u32(0x0000_00ff))));
 }
 
 #[test]
@@ -10583,8 +10583,8 @@ fn selection_classes_reach_the_texts_inside() {
     };
     // Tailwind's `& *::selection`: the view's reaches the texts in it; a
     // text's own wins.
-    assert_eq!(highlight(&batch, 3), Some(Some(Color(0xfb2c_36ff))));
-    assert_eq!(highlight(&batch, 5), Some(Some(Color(0x2b7f_ffff))));
+    assert_eq!(highlight(&batch, 3), Some(Some(Color::from_srgb_u32(0xfb2c_36ff))));
+    assert_eq!(highlight(&batch, 5), Some(Some(Color::from_srgb_u32(0x2b7f_ffff))));
     c.apply(class_op(2, "")).unwrap();
     let batch = c.commit().unwrap();
     assert_eq!(highlight(&batch, 3), Some(None));
@@ -10601,7 +10601,7 @@ fn a_view_selection_color_reaches_the_texts_inside() {
         id: 2,
         prop: Prop::SelectionColor(color),
     };
-    let mut ops = vec![view_color(Some(Color(0x00ff_00ff)))];
+    let mut ops = vec![view_color(Some(Color::from_srgb_u32(0x00ff_00ff)))];
     for (id, classes) in [(3, "select-text"), (5, "select-text selection:bg-blue-500")] {
         ops.extend([
             Op::Create { id, tag: Tag::Text },
@@ -10630,15 +10630,15 @@ fn a_view_selection_color_reaches_the_texts_inside() {
             _ => None,
         })
     };
-    assert_eq!(highlight(&batch, 3), Some(Some(Color(0x00ff_00ff))));
-    assert_eq!(highlight(&batch, 5), Some(Some(Color(0x2b7f_ffff))));
+    assert_eq!(highlight(&batch, 3), Some(Some(Color::from_srgb_u32(0x00ff_00ff))));
+    assert_eq!(highlight(&batch, 5), Some(Some(Color::from_srgb_u32(0x2b7f_ffff))));
     // Changing the view's reaches them; without it the class's is left.
-    c.apply(view_color(Some(Color(0x0000_ffff)))).unwrap();
+    c.apply(view_color(Some(Color::from_srgb_u32(0x0000_ffff)))).unwrap();
     let batch = c.commit().unwrap();
-    assert_eq!(highlight(&batch, 3), Some(Some(Color(0x0000_ffff))));
+    assert_eq!(highlight(&batch, 3), Some(Some(Color::from_srgb_u32(0x0000_ffff))));
     c.apply(view_color(None)).unwrap();
     let batch = c.commit().unwrap();
-    assert_eq!(highlight(&batch, 3), Some(Some(Color(0xfb2c_36ff))));
+    assert_eq!(highlight(&batch, 3), Some(Some(Color::from_srgb_u32(0xfb2c_36ff))));
 }
 
 #[test]
@@ -10871,15 +10871,15 @@ fn sibling_positions() {
     let batch = c.commit().unwrap();
     assert_eq!(
         view_style_of(&batch, 3).unwrap().background_color,
-        Color(0x00c9_50ff)
+        Color::from_srgb_u32(0x00c9_50ff)
     );
     assert_eq!(
         view_style_of(&batch, 4).unwrap().background_color,
-        Color(0xfb2c_36ff)
+        Color::from_srgb_u32(0xfb2c_36ff)
     );
     assert_eq!(
         view_style_of(&batch, 5).unwrap().background_color,
-        Color(0x2b7f_ffff)
+        Color::from_srgb_u32(0x2b7f_ffff)
     );
     // Removing the last child makes the middle one last.
     c.apply(Op::Remove {
@@ -10890,7 +10890,7 @@ fn sibling_positions() {
     let batch = c.commit().unwrap();
     assert_eq!(
         view_style_of(&batch, 4).unwrap().background_color,
-        Color(0x2b7f_ffff)
+        Color::from_srgb_u32(0x2b7f_ffff)
     );
 }
 
@@ -10941,9 +10941,9 @@ fn a_wrapper_passes_its_position_to_its_children() {
         add_row(&mut c, row, None);
     }
     let batch = c.commit().unwrap();
-    let green = Color(0x00c9_50ff);
-    let red = Color(0xfb2c_36ff);
-    let blue = Color(0x2b7f_ffff);
+    let green = Color::from_srgb_u32(0x00c9_50ff);
+    let red = Color::from_srgb_u32(0xfb2c_36ff);
+    let blue = Color::from_srgb_u32(0x2b7f_ffff);
     let bg = |batch: &MountBatch, id| view_style_of(batch, id).unwrap().background_color;
     assert_eq!(bg(&batch, 11), green);
     assert_eq!(bg(&batch, 21), red);
@@ -11019,8 +11019,8 @@ fn content_classed_after_mounting_follows_its_wrapper() {
     }
     let batch = c.commit().unwrap();
     let bg = |batch: &MountBatch, id| view_style_of(batch, id).unwrap().background_color;
-    assert_eq!(bg(&batch, 11), Color(0x00c9_50ff));
-    assert_eq!(bg(&batch, 21), Color(0x2b7f_ffff));
+    assert_eq!(bg(&batch, 11), Color::from_srgb_u32(0x00c9_50ff));
+    assert_eq!(bg(&batch, 21), Color::from_srgb_u32(0x2b7f_ffff));
     // A plain view first: the first row's content is no longer first.
     apply(
         &mut c,
@@ -11038,7 +11038,7 @@ fn content_classed_after_mounting_follows_its_wrapper() {
         ],
     );
     let batch = c.commit().unwrap();
-    assert_eq!(bg(&batch, 11), Color(0xfb2c_36ff));
+    assert_eq!(bg(&batch, 11), Color::from_srgb_u32(0xfb2c_36ff));
 }
 
 /// Wrappers in wrappers pass the outer one's place down, and content
@@ -11111,7 +11111,7 @@ fn nested_wrappers_pass_the_outer_position() {
     let batch = c.commit().unwrap();
     assert_eq!(
         view_style_of(&batch, 12).unwrap().background_color,
-        Color(0xfb2c_36ff),
+        Color::from_srgb_u32(0xfb2c_36ff),
         "the outer wrapper is second"
     );
     // View 3 leaves: the outer wrapper is first.
@@ -11123,7 +11123,7 @@ fn nested_wrappers_pass_the_outer_position() {
     let batch = c.commit().unwrap();
     assert_eq!(
         view_style_of(&batch, 12).unwrap().background_color,
-        Color(0x00c9_50ff)
+        Color::from_srgb_u32(0x00c9_50ff)
     );
 }
 
@@ -11175,13 +11175,13 @@ fn text_inherits_a_rows_positional_classes() {
     add_row(&mut c, 10);
     add_row(&mut c, 20);
     let batch = c.commit().unwrap();
-    assert_eq!(color(&batch, 11), Some(Color(0x0000_00ff)));
-    assert_eq!(color(&batch, 21), Some(Color(0xffff_ffff)));
+    assert_eq!(color(&batch, 11), Some(Color::from_srgb_u32(0x0000_00ff)));
+    assert_eq!(color(&batch, 21), Some(Color::from_srgb_u32(0xffff_ffff)));
     // A row after it: the label of the row that was last turns back.
     add_row(&mut c, 30);
     let batch = c.commit().unwrap();
-    assert_eq!(color(&batch, 21), Some(Color(0x0000_00ff)));
-    assert_eq!(color(&batch, 31), Some(Color(0xffff_ffff)));
+    assert_eq!(color(&batch, 21), Some(Color::from_srgb_u32(0x0000_00ff)));
+    assert_eq!(color(&batch, 31), Some(Color::from_srgb_u32(0xffff_ffff)));
 }
 
 #[test]
@@ -11359,12 +11359,12 @@ fn active_style_applies_while_pressed_and_not_disabled() {
     c.set_states(2, state::PRESSED);
     let batch = c.commit().unwrap();
     let style = view_style_of(&batch, 2).unwrap();
-    assert_eq!(style.background_color, Color(0xdddd_ddff));
+    assert_eq!(style.background_color, Color::from_srgb_u32(0xdddd_ddff));
     assert_eq!(style.opacity, 0.5);
     c.set_states(2, 0);
     let batch = c.commit().unwrap();
     let style = view_style_of(&batch, 2).unwrap();
-    assert_eq!(style.background_color, Color(0xffff_ffff));
+    assert_eq!(style.background_color, Color::from_srgb_u32(0xffff_ffff));
     assert_eq!(style.opacity, 0.9);
     // Disabled: no active style, the disabled one.
     apply(
@@ -11377,7 +11377,7 @@ fn active_style_applies_while_pressed_and_not_disabled() {
     c.set_states(2, state::PRESSED);
     let batch = c.commit().unwrap();
     let style = view_style_of(&batch, 2).unwrap();
-    assert_eq!(style.background_color, Color(0xffff_ffff));
+    assert_eq!(style.background_color, Color::from_srgb_u32(0xffff_ffff));
     assert_eq!(style.opacity, 0.3);
     // Removed: the classes alone.
     apply(
@@ -11396,7 +11396,7 @@ fn active_style_applies_while_pressed_and_not_disabled() {
     let batch = c.commit().unwrap();
     assert_eq!(
         view_style_of(&batch, 2).unwrap().background_color,
-        Color(0xffff_ffff)
+        Color::from_srgb_u32(0xffff_ffff)
     );
 }
 
@@ -11424,7 +11424,7 @@ fn selected_style_follows_the_accessibility_state() {
     );
     let batch = c.commit().unwrap();
     let style = view_style_of(&batch, 2).unwrap();
-    assert_eq!(style.background_color, Color(0x0000_00ff));
+    assert_eq!(style.background_color, Color::from_srgb_u32(0x0000_00ff));
     assert_eq!(style.opacity, 0.7);
     // The platform never tracks it.
     assert!(
@@ -11436,7 +11436,7 @@ fn selected_style_follows_the_accessibility_state() {
     apply(&mut c, vec![selected(false)]);
     let batch = c.commit().unwrap();
     let style = view_style_of(&batch, 2).unwrap();
-    assert_eq!(style.background_color, Color(0xffff_ffff));
+    assert_eq!(style.background_color, Color::from_srgb_u32(0xffff_ffff));
     assert_eq!(style.opacity, 1.0);
 }
 
@@ -11481,7 +11481,7 @@ fn expanded_style_follows_the_accessibility_state() {
     );
     let batch = c.commit().unwrap();
     let trigger = view_style_of(&batch, 2).unwrap();
-    assert_eq!(trigger.background_color, Color(0x00bc_7dff));
+    assert_eq!(trigger.background_color, Color::from_srgb_u32(0x00bc_7dff));
     assert_eq!(trigger.opacity, 0.7);
     assert_eq!(
         view_style_of(&batch, 3).unwrap().transform.ops()[0].value,
@@ -11496,7 +11496,7 @@ fn expanded_style_follows_the_accessibility_state() {
     apply(&mut c, vec![state(Some(false))]);
     let batch = c.commit().unwrap();
     let trigger = view_style_of(&batch, 2).unwrap();
-    assert_eq!(trigger.background_color, Color(0xe4e4_e7ff));
+    assert_eq!(trigger.background_color, Color::from_srgb_u32(0xe4e4_e7ff));
     assert_eq!(trigger.opacity, 1.0);
     assert!(view_style_of(&batch, 3).unwrap().transform.ops().is_empty());
 }
@@ -11544,7 +11544,7 @@ fn pressed_style_and_aria_variants_follow_the_accessibility_state() {
     apply(&mut c, vec![state(pressed(Some(Checked::True)))]);
     let batch = c.commit().unwrap();
     let toggle = view_style_of(&batch, 2).unwrap();
-    assert_eq!(toggle.background_color, Color(0x00bc_7dff));
+    assert_eq!(toggle.background_color, Color::from_srgb_u32(0x00bc_7dff));
     assert_eq!(toggle.opacity, 0.7);
     assert_eq!(
         view_style_of(&batch, 3).unwrap().transform.ops()[0].value,
@@ -11561,7 +11561,7 @@ fn pressed_style_and_aria_variants_follow_the_accessibility_state() {
         apply(&mut c, vec![state(pressed(off))]);
         let batch = c.commit().unwrap();
         let toggle = view_style_of(&batch, 2).unwrap();
-        assert_eq!(toggle.background_color, Color(0xe4e4_e7ff), "{off:?}");
+        assert_eq!(toggle.background_color, Color::from_srgb_u32(0xe4e4_e7ff), "{off:?}");
         assert_eq!(toggle.opacity, 1.0, "{off:?}");
         apply(&mut c, vec![state(pressed(Some(Checked::True)))]);
         c.commit().unwrap();
@@ -11652,7 +11652,7 @@ fn aria_invalid_classes_follow_the_accessibility_state() {
     let batch = c.commit().unwrap();
     assert_eq!(
         view_style_of(&batch, 2).unwrap().background_color,
-        Color(0x0000_00ff)
+        Color::from_srgb_u32(0x0000_00ff)
     );
     assert!(!batch.items.iter().any(|i| matches!(
         i,
@@ -11663,7 +11663,7 @@ fn aria_invalid_classes_follow_the_accessibility_state() {
     let batch = c.commit().unwrap();
     assert_eq!(
         view_style_of(&batch, 2).unwrap().background_color,
-        Color(0xffff_ffff)
+        Color::from_srgb_u32(0xffff_ffff)
     );
 }
 
@@ -11925,7 +11925,7 @@ fn checked_style_follows_the_accessibility_state() {
     );
     let batch = c.commit().unwrap();
     let track = view_style_of(&batch, 2).unwrap();
-    assert_eq!(track.background_color, Color(0x00bc_7dff));
+    assert_eq!(track.background_color, Color::from_srgb_u32(0x00bc_7dff));
     assert_eq!(track.opacity, 0.7);
     assert_eq!(
         view_style_of(&batch, 3).unwrap().transform.ops()[0].value,
@@ -11940,7 +11940,7 @@ fn checked_style_follows_the_accessibility_state() {
     apply(&mut c, vec![state(Some(Checked::Mixed), true)]);
     let batch = c.commit().unwrap();
     let track = view_style_of(&batch, 2).unwrap();
-    assert_eq!(track.background_color, Color(0xe4e4_e7ff));
+    assert_eq!(track.background_color, Color::from_srgb_u32(0xe4e4_e7ff));
     assert_eq!(track.opacity, 0.5);
     assert!(view_style_of(&batch, 3).unwrap().transform.ops().is_empty());
 }
@@ -11989,7 +11989,7 @@ fn indeterminate_style_follows_the_accessibility_state() {
     );
     let batch = c.commit().unwrap();
     let mixed = view_style_of(&batch, 2).unwrap();
-    assert_eq!(mixed.background_color, Color(0x0000_00ff));
+    assert_eq!(mixed.background_color, Color::from_srgb_u32(0x0000_00ff));
     assert_eq!(mixed.opacity, 0.7);
     assert_eq!(view_style_of(&batch, 3).unwrap().opacity, 0.5);
     // The platform never tracks it.
@@ -12002,7 +12002,7 @@ fn indeterminate_style_follows_the_accessibility_state() {
     apply(&mut c, vec![state(Some(Checked::True))]);
     let batch = c.commit().unwrap();
     let checked = view_style_of(&batch, 2).unwrap();
-    assert_eq!(checked.background_color, Color(0x00bc_7dff));
+    assert_eq!(checked.background_color, Color::from_srgb_u32(0x00bc_7dff));
     assert_eq!(checked.opacity, 1.0);
     assert_eq!(view_style_of(&batch, 3).unwrap().opacity, 1.0);
 }
@@ -12075,7 +12075,7 @@ fn projected_data_attributes_style_a_part_and_the_group_inside_it() {
     apply(&mut c, vec![data(&["range-start"])]);
     let batch = c.commit().unwrap();
     let day = view_style_of(&batch, 2).unwrap();
-    assert_eq!(day.background_color, Color(0x0000_00ff));
+    assert_eq!(day.background_color, Color::from_srgb_u32(0x0000_00ff));
     assert_eq!(day.opacity, 1.0);
     assert_eq!(
         view_style_of(&batch, 3).unwrap().transform.ops()[0].value,
@@ -12099,7 +12099,7 @@ fn projected_data_attributes_style_a_part_and_the_group_inside_it() {
     let batch = c.commit().unwrap();
     assert_eq!(
         view_style_of(&batch, 2).unwrap().background_color,
-        Color(0xffff_ffff)
+        Color::from_srgb_u32(0xffff_ffff)
     );
     assert!(view_style_of(&batch, 3).unwrap().transform.ops().is_empty());
 }
@@ -13377,7 +13377,7 @@ fn texts_inside_attachments_take_the_color_of_the_text_around() {
             _ => None,
         })
     };
-    let (red, green, blue) = (Color(0xff00_00ff), Color(0x00ff_00ff), Color(0x0000_ffff));
+    let (red, green, blue) = (Color::from_srgb_u32(0xff00_00ff), Color::from_srgb_u32(0x00ff_00ff), Color::from_srgb_u32(0x0000_ffff));
     let batch = c.commit().unwrap();
     let chip = style_of(&batch, 7).expect("the chip's text");
     assert_eq!(chip.color, red);
@@ -13394,12 +13394,12 @@ fn texts_inside_attachments_take_the_color_of_the_text_around() {
     let batch = c.commit().unwrap();
     assert_eq!(
         style_of(&batch, 7).map(|s| s.color),
-        Some(Color(0xffff_00ff))
+        Some(Color::from_srgb_u32(0xffff_00ff))
     );
     // The one with a color of its own keeps it (and is not sent again).
     assert_ne!(
         style_of(&batch, 10).map(|s| s.color),
-        Some(Color(0xffff_00ff))
+        Some(Color::from_srgb_u32(0xffff_00ff))
     );
 }
 
@@ -16985,7 +16985,7 @@ mod components {
         let batch = c.commit().unwrap();
         assert_eq!(
             view_style_of(&batch, 6).unwrap().background_color,
-            Color(0x0000_00ff)
+            Color::from_srgb_u32(0x0000_00ff)
         );
         c.set_states(6, 0);
         c.commit();
@@ -17477,7 +17477,7 @@ mod components {
         assert_eq!(background(&batch), Some(Color::from(rgb(0xfafafa))));
         c.set_states(2, crate::tailwind::state::PRESSED);
         let batch = c.commit().unwrap();
-        assert_eq!(background(&batch), Some(Color(0xff0000ff)));
+        assert_eq!(background(&batch), Some(Color::from_srgb_u32(0xff0000ff)));
     }
 
     /// A selected state whose style is the app's (as `nsh_base::Button`'s).
@@ -20674,7 +20674,7 @@ mod components {
             .child(text(move || format!("render {}", shown.get())))
             .child(view().h(px(10.0)).on_press(move |_: &()| {
                 let image = crate::element::Painter::new()
-                    .fill_color(crate::Color(0xff00_00ff))
+                    .fill_color(crate::Color::from_srgb_u32(0xff00_00ff))
                     .fill_rect(0.0, 0.0, 30.0, 20.0)
                     .render(
                         crate::Size::new(px(30.0), px(20.0)),
@@ -23571,11 +23571,11 @@ mod painter {
         let [styled, plain] = &drawings[..] else {
             panic!("{drawings:?}")
         };
-        let green = crate::style::Color(0x00ff_00ff);
+        let green = crate::style::Color::from_srgb_u32(0x00ff_00ff);
         assert_eq!(styled.ops[0], CanvasOp::FillStyle(Paint::Color(green)));
         assert_eq!(
             styled.ops[1],
-            CanvasOp::StrokeStyle(Paint::Color(crate::style::Color(0xff00_00ff)))
+            CanvasOp::StrokeStyle(Paint::Color(crate::style::Color::from_srgb_u32(0xff00_00ff)))
         );
         assert_eq!(styled.ops[2], CanvasOp::LineWidth(Num::Const(3.0)));
         assert_eq!(styled.ops[3], CanvasOp::LineDash([px(2.0), px(1.0)].into()));
@@ -23635,7 +23635,7 @@ mod painter {
                 _ => None,
             })
             .collect();
-        assert_eq!(fills[0], Paint::Color(crate::style::Color(0x00ff_00ff)));
+        assert_eq!(fills[0], Paint::Color(crate::style::Color::from_srgb_u32(0x00ff_00ff)));
         let Paint::Gradient(g) = &fills[1] else {
             panic!("{fills:?}")
         };
@@ -23759,7 +23759,7 @@ mod painter {
         };
         assert_eq!(scale(small), (2.0, 2.0));
         assert_eq!(scale(large), (4.0, 4.0));
-        let green = crate::style::Color(0x00ff_00ff);
+        let green = crate::style::Color::from_srgb_u32(0x00ff_00ff);
         assert!(
             small
                 .ops
@@ -25499,7 +25499,7 @@ mod views {
             let batch = c.commit().unwrap();
             assert!(batch.items.iter().any(|i| matches!(i,
                 MountItem::Text { id, text, .. }
-                    if *id == line && text.text == "bad" && text.spans[0].style.color == crate::Color(0xff0000ff)
+                    if *id == line && text.text == "bad" && text.spans[0].style.color == crate::Color::from_srgb_u32(0xff0000ff)
             )));
             assert!(batch.items.iter().any(|i| matches!(i,
                 MountItem::AccessibilityLabel { id, label } if *id == line && label.as_deref() == Some("bad")
@@ -25509,7 +25509,7 @@ mod views {
             let batch = c.commit().expect("the new run resets the bound values");
             assert!(batch.items.iter().any(|i| matches!(i,
                 MountItem::Text { id, text, .. }
-                    if *id == line && text.text == "fine" && text.spans[0].style.color == crate::Color(0x808080ff)
+                    if *id == line && text.text == "fine" && text.spans[0].style.color == crate::Color::from_srgb_u32(0x808080ff)
             )), "the reused text resets its content and color: {:?}", batch.items);
             assert!(batch.items.iter().any(|i| matches!(i,
                 MountItem::AccessibilityLabel { id, label } if *id == line && label.as_deref() == Some("fine")
@@ -26587,16 +26587,16 @@ mod views {
             let host = root_host(&batch);
             let expected = [
                 Some(if dark {
-                    Color(0x00ff00ff)
+                    Color::from_srgb_u32(0x00ff00ff)
                 } else {
-                    Color(0xff0000ff)
+                    Color::from_srgb_u32(0xff0000ff)
                 }),
                 None,
                 Some(Color::TRANSPARENT),
                 Some(if dark {
-                    Color(0xffff00ff)
+                    Color::from_srgb_u32(0xffff00ff)
                 } else {
-                    Color(0x0000ffff)
+                    Color::from_srgb_u32(0x0000ffff)
                 }),
             ];
             for (step, tint) in expected.into_iter().enumerate() {
@@ -26752,12 +26752,12 @@ mod views {
         let batch = c.commit().unwrap();
         let host = root_host(&batch);
         let style = view_style_of(&batch, host).unwrap();
-        assert_eq!(style.background_color, crate::style::Color(0x0000_ffff));
+        assert_eq!(style.background_color, crate::style::Color::from_srgb_u32(0x0000_ffff));
         assert_eq!(style.opacity, 1.0);
         c.component_event(host, EventKind::Press, &EventPayload::None);
         let batch = c.commit().unwrap();
         let style = view_style_of(&batch, host).unwrap();
-        assert_eq!(style.background_color, crate::style::Color(0xff00_00ff));
+        assert_eq!(style.background_color, crate::style::Color::from_srgb_u32(0xff00_00ff));
         assert_eq!(style.opacity, 0.5);
         let _ = Rc::new(());
     }
@@ -27818,20 +27818,20 @@ mod views {
         };
         let background =
             |batch: &MountBatch, id| view_style_of(batch, id).map(|s| s.background_color);
-        assert_eq!(background(&batch, plain), Some(crate::Color(0x0000ffff)));
+        assert_eq!(background(&batch, plain), Some(crate::Color::from_srgb_u32(0x0000ffff)));
         assert_eq!(
             background(&batch, selected),
-            Some(crate::Color(0x00ff00ff)),
+            Some(crate::Color::from_srgb_u32(0x00ff00ff)),
             "selected:"
         );
         c.set_states(plain, PRESSED | HOVERED);
         let batch = c.commit().unwrap();
         let style = view_style_of(&batch, plain).expect("restyled");
-        assert_eq!(style.background_color, crate::Color(0xff0000ff), "active:");
+        assert_eq!(style.background_color, crate::Color::from_srgb_u32(0xff0000ff), "active:");
         assert_eq!(style.opacity, 0.5, "hover:");
         c.set_states(plain, 0);
         let batch = c.commit().unwrap();
-        assert_eq!(background(&batch, plain), Some(crate::Color(0x0000ffff)));
+        assert_eq!(background(&batch, plain), Some(crate::Color::from_srgb_u32(0x0000ffff)));
     }
 
     /// A key a test names: the id goes on the key's root, as TSX's
@@ -28036,16 +28036,16 @@ mod views {
             })
         };
         let first = config(&c.commit().unwrap()).expect("a screen");
-        assert_eq!(first.background_color, Some(crate::Color(0xffffffff)));
-        assert_eq!(first.title_color, Some(crate::Color(0x00ff00ff)));
-        assert_eq!(first.tint_color, Some(crate::Color(0x0000ffff)));
+        assert_eq!(first.background_color, Some(crate::Color::from_srgb_u32(0xffffffff)));
+        assert_eq!(first.title_color, Some(crate::Color::from_srgb_u32(0x00ff00ff)));
+        assert_eq!(first.tint_color, Some(crate::Color::from_srgb_u32(0x0000ffff)));
         // Dark appearance: the theme color switches natively.
         c.set_class_environment(crate::tailwind::ClassEnvironment {
             dark: true,
             ..Default::default()
         });
         let dark = config(&c.commit().unwrap()).expect("restyled");
-        assert_eq!(dark.background_color, Some(crate::Color(0x000000ff)));
+        assert_eq!(dark.background_color, Some(crate::Color::from_srgb_u32(0x000000ff)));
     }
 
     /// A screen whose header hairline follows `SHADOW`.
@@ -35383,7 +35383,7 @@ mod renders {
         let id = heading(&c);
         let style = view_style_of(&batch, id).unwrap();
         // The app's background wins; the view's own border stays.
-        assert_eq!(style.background_color, Color(0xffff_ffff));
+        assert_eq!(style.background_color, Color::from_srgb_u32(0xffff_ffff));
         assert_eq!(style.borders.widths.to_array().map(|w| w.0), [2.0; 4]);
         // Dark: the app's dark variant.
         c.set_class_environment(crate::tailwind::ClassEnvironment {
@@ -35393,7 +35393,7 @@ mod renders {
         let batch = c.commit().unwrap();
         assert_eq!(
             view_style_of(&batch, id).unwrap().background_color,
-            Color(0x0000_00ff)
+            Color::from_srgb_u32(0x0000_00ff)
         );
         // Another class from the app: applied again, on the same node.
         apply(&mut c, vec![card_class("bg-red-500 dark:bg-white")]);
@@ -35401,7 +35401,7 @@ mod renders {
         assert_eq!(heading(&c), id);
         assert_eq!(
             view_style_of(&batch, id).unwrap().background_color,
-            Color(0xffff_ffff)
+            Color::from_srgb_u32(0xffff_ffff)
         );
         // None: the view's own.
         apply(
@@ -51987,7 +51987,7 @@ mod theme_roles {
     use super::*;
     use crate::{
         Prop,
-        element::{Registry, Root, Tokens, role},
+        element::{Registry, Root, Tokens},
         platform::Os,
         prelude::*,
     };
@@ -52019,22 +52019,39 @@ mod theme_roles {
     }
 
     #[test]
-    fn the_tab_bar_takes_the_color_its_role_maps_onto() {
+    fn the_tab_bar_takes_the_color_from_core_look_provider() {
+        struct CustomLook;
+        impl crate::element::CoreLookProvider for CustomLook {
+            fn core(&self) -> crate::element::CoreLook {
+                crate::element::CoreLook {
+                    primary: rgb(0x123456).into(),
+                    ..Default::default()
+                }
+            }
+        }
         let mut c = core();
         c.set_environment(crate::element::Environment {
             os: Os::Ios,
             ..Default::default()
         });
-        let mut tokens = crate::element::tokens::sample();
-        tokens.set_color("action", rgb(0x123456));
-        c.set_test_tokens(tokens.with_role(role::PRIMARY, "action"));
+        c.set_look_provider::<dyn crate::element::CoreLookProvider>(Arc::new(CustomLook));
         c.mount_root(&Root::of::<Bar>());
         assert_eq!(tint(&mut c), Some(serde_json::json!("#123456")));
     }
 
     #[test]
-    fn text_takes_the_font_its_role_maps_onto() {
+    fn text_takes_the_font_from_core_look_provider() {
+        struct CustomFont;
+        impl crate::element::CoreLookProvider for CustomFont {
+            fn core(&self) -> crate::element::CoreLook {
+                crate::element::CoreLook {
+                    font_sans: Some(Arc::from("Inter")),
+                    ..Default::default()
+                }
+            }
+        }
         let mut c = core();
+        c.set_look_provider::<dyn crate::element::CoreLookProvider>(Arc::new(CustomFont));
         apply(
             &mut c,
             vec![
@@ -52060,9 +52077,8 @@ mod theme_roles {
         );
         c.commit();
         let mut tokens = crate::element::tokens::sample();
-        tokens.set_font("font-body", "Inter");
         tokens.set_font(crate::element::FONT_SANS, "Helvetica");
-        c.set_test_tokens(tokens.with_role(role::FONT_SANS, "font-body"));
+        c.set_test_tokens(tokens);
         let text = text_item(&c.commit().unwrap()).unwrap();
         assert_eq!(
             text.spans[0].style.font_family,
@@ -52142,7 +52158,7 @@ mod reactive_shadow {
         BoxShadow {
             offset_y: px(y),
             blur: px(2.0 * y),
-            color: Color(rgba),
+            color: Color::from_srgb_u32(rgba),
             ..Default::default()
         }
     }
@@ -52786,8 +52802,8 @@ mod scope_appearance {
     use super::*;
     use crate::{platform::Appearance, tailwind::ClassEnvironment};
 
-    const WHITE: Color = Color(0xffff_ffff);
-    const BLACK: Color = Color(0x0000_00ff);
+    const WHITE: Color = Color::from_srgb_u32(0xffff_ffff);
+    const BLACK: Color = Color::from_srgb_u32(0x0000_00ff);
 
     fn child(c: &mut Core<FakeEngine>, parent: NodeId, id: NodeId, classes: &str) {
         apply(
@@ -53030,7 +53046,7 @@ mod theme_scope {
             .items
             .iter()
             .filter_map(|i| match i {
-                MountItem::ViewStyle { style, .. } if style.background_color != Color(0) => {
+                MountItem::ViewStyle { style, .. } if style.background_color != Color::from_srgb_u32(0) => {
                     Some(style.background_color)
                 }
                 _ => None,
@@ -53043,8 +53059,8 @@ mod theme_scope {
         SCHEME.with(Cell::get).unwrap().set(scheme);
     }
 
-    const WHITE: Color = Color(0xffff_ffff);
-    const BLACK: Color = Color(0x0000_00ff);
+    const WHITE: Color = Color::from_srgb_u32(0xffff_ffff);
+    const BLACK: Color = Color::from_srgb_u32(0x0000_00ff);
 
     #[test]
     fn what_a_scope_holds_reads_and_draws_its_appearance() {
@@ -53095,10 +53111,10 @@ mod scope_tokens {
     use super::*;
     use crate::element::{AdaptiveColor, Tokens};
 
-    const VIOLET: Color = Color(0x7c3a_edff);
-    const PINK: Color = Color(0xdb27_77ff);
+    const VIOLET: Color = Color::from_srgb_u32(0x7c3a_edff);
+    const PINK: Color = Color::from_srgb_u32(0xdb27_77ff);
     /// The sample theme's `primary`, light.
-    const PRIMARY: Color = Color(0x1717_17ff);
+    const PRIMARY: Color = Color::from_srgb_u32(0x1717_17ff);
 
     fn child(c: &mut Core<FakeEngine>, parent: NodeId, id: NodeId, classes: &str) {
         apply(
@@ -53118,7 +53134,8 @@ mod scope_tokens {
     /// The surface's tokens with `primary` a color of the scope's own.
     fn with_primary(c: &Core<FakeEngine>, color: Color) -> Option<Arc<Tokens>> {
         let mut tokens = (**c.tokens()).clone();
-        tokens.set_color("primary", AdaptiveColor::rgb(color.0 >> 8, color.0 >> 8));
+        let rgb = color.to_srgb_u32() >> 8;
+        tokens.set_color("primary", AdaptiveColor::rgb(rgb, rgb));
         Some(Arc::new(tokens))
     }
 
@@ -53241,8 +53258,8 @@ mod scope_tokens {
         let violet = with_primary(&c, VIOLET);
         scope(&mut c, 2, violet);
         let batch = c.commit().unwrap();
-        assert_eq!(background(&batch, 5), Some(Color(0x0000_ffff)));
-        assert_eq!(background(&batch, 4), Some(Color(0x00ff_00ff)));
+        assert_eq!(background(&batch, 5), Some(Color::from_srgb_u32(0x0000_ffff)));
+        assert_eq!(background(&batch, 4), Some(Color::from_srgb_u32(0x00ff_00ff)));
         assert!(background(&batch, 3).is_none_or(|color| color == VIOLET));
         // `border` is the surface's again in the scope: its list is shared.
         let (shared, _) = c.tailwind.get("bg-border");
@@ -53297,7 +53314,7 @@ mod theme_scope_tokens {
     fn hex(tokens: &Tokens, name: &str) -> String {
         tokens.color(name).map_or_else(
             || "none".into(),
-            |c| format!("{:06x}", Color::from(c).0 >> 8),
+            |c| format!("{:06x}", Color::from(c).to_srgb_u32() >> 8),
         )
     }
 
@@ -53358,7 +53375,7 @@ mod theme_scope_tokens {
             .items
             .iter()
             .filter_map(|i| match i {
-                MountItem::ViewStyle { style, .. } if style.background_color != Color(0) => {
+                MountItem::ViewStyle { style, .. } if style.background_color != Color::from_srgb_u32(0) => {
                     Some(style.background_color)
                 }
                 _ => None,
@@ -53374,9 +53391,9 @@ mod theme_scope_tokens {
         c.commit().unwrap()
     }
 
-    const PRIMARY: Color = Color(0x1717_17ff);
-    const VIOLET: Color = Color(0x7c3a_edff);
-    const PINK: Color = Color(0xdb27_77ff);
+    const PRIMARY: Color = Color::from_srgb_u32(0x1717_17ff);
+    const VIOLET: Color = Color::from_srgb_u32(0x7c3a_edff);
+    const PINK: Color = Color::from_srgb_u32(0xdb27_77ff);
 
     #[test]
     fn what_a_scope_holds_reads_and_draws_its_tokens() {
@@ -53424,7 +53441,7 @@ mod theme_scope_tokens {
         // the inner one sets both and says nothing new.
         assert_eq!(texts(&batch), ["0000ff ff0000 none", "7c3aed ff0000 none"]);
         // Only the reader outside is drawn in another color.
-        assert_eq!(backgrounds(&batch), [Color(0x0000_ffff)]);
+        assert_eq!(backgrounds(&batch), [Color::from_srgb_u32(0x0000_ffff)]);
     }
 }
 
@@ -55050,13 +55067,13 @@ fn svg_drawn_as_an_image_carries_its_text_color() {
         })
     };
     let batch = c.commit().unwrap();
-    assert_eq!(color_of(&batch, 3), Some(Some(Color(0xfb2c_36ff))));
+    assert_eq!(color_of(&batch, 3), Some(Some(Color::from_srgb_u32(0xfb2c_36ff))));
     assert_eq!(color_of(&batch, 4), Some(None));
     // The ancestor's color changes: the svg's is sent again.
     c.apply(class_op(2, "text-blue-500")).unwrap();
     let batch = c.commit().unwrap();
     let blue = color_of(&batch, 3).flatten().unwrap();
-    assert_ne!(blue, Color(0xfb2c_36ff));
+    assert_ne!(blue, Color::from_srgb_u32(0xfb2c_36ff));
     assert_eq!(color_of(&batch, 4), None);
 }
 
@@ -55932,15 +55949,16 @@ mod scope_part_classes {
     use super::*;
     use crate::element::{AdaptiveColor, Tokens};
 
-    const VIOLET: Color = Color(0x7c3a_edff);
-    const PINK: Color = Color(0xdb27_77ff);
+    const VIOLET: Color = Color::from_srgb_u32(0x7c3a_edff);
+    const PINK: Color = Color::from_srgb_u32(0xdb27_77ff);
     /// The sample theme's `primary`, light.
-    const PRIMARY: Color = Color(0x1717_17ff);
+    const PRIMARY: Color = Color::from_srgb_u32(0x1717_17ff);
 
     /// The surface's tokens with `primary` a color of the scope's own.
     fn with_primary(c: &Core<FakeEngine>, color: Color) -> Option<Arc<Tokens>> {
         let mut tokens = (**c.tokens()).clone();
-        tokens.set_color("primary", AdaptiveColor::rgb(color.0 >> 8, color.0 >> 8));
+        let rgb = color.to_srgb_u32() >> 8;
+        tokens.set_color("primary", AdaptiveColor::rgb(rgb, rgb));
         Some(Arc::new(tokens))
     }
 
@@ -56374,7 +56392,7 @@ mod part_class_tokens {
         page(&mut c, "bg-[#112233]");
         assert_eq!(
             header(c.commit()).map(|h| h.0),
-            Some(Some(Color(0x1122_33ff)))
+            Some(Some(Color::from_srgb_u32(0x1122_33ff)))
         );
         c.set_test_tokens(with_primary(rgb(0x00ff00).into()));
         assert_eq!(header(c.commit()), None);
@@ -56520,7 +56538,7 @@ mod layout_kept_by_restyle {
         let batch = c.commit().unwrap();
         assert_eq!(
             view_style_of(&batch, 2).unwrap().background_color,
-            Color(0x0000_ffff)
+            Color::from_srgb_u32(0x0000_ffff)
         );
         assert_eq!(frames(&batch), [] as [NodeId; 0]);
     }
@@ -58239,8 +58257,8 @@ mod positional_regressions {
 
         // The sole element in the second parent is still both first and last.
         let only = &c.nodes[c.key(6).unwrap() as usize];
-        assert_eq!(only.view_style.background_color, Color(0x2b7f_ffff));
-        assert_eq!(only.text_style.color, Some(Color(0xffff_ffff)));
+        assert_eq!(only.view_style.background_color, Color::from_srgb_u32(0x2b7f_ffff));
+        assert_eq!(only.text_style.color, Some(Color::from_srgb_u32(0xffff_ffff)));
     }
 
     #[test]
@@ -58402,9 +58420,11 @@ fn node_record_sizes() {
     let node = std::mem::size_of::<super::Node>();
     eprintln!("Node {node} B");
     // nshx: upstream's 600, 8 bytes more for the fork's theme scopes
-    // (`appearance`, `scoped_dark`, `token_scope`) and 8 for a dev tool's
-    // layer (`dev`) where `inspect` is on.
-    let fork = 8 + if cfg!(feature = "inspect") { 8 } else { 0 };
+    // (`appearance`, `scoped_dark`, `token_scope`), 8 for a dev tool's
+    // layer (`dev`) where `inspect` is on, and 48 for wide-gamut `Color`
+    // (`[f32; 4]` instead of `u32` on `inherited_color`, `color_used`,
+    // `resting_fill`, plus alignment).
+    let fork = 8 + 48 + if cfg!(feature = "inspect") { 8 } else { 0 };
     assert!(node <= 600 + fork, "Node grew to {node} bytes");
 }
 
@@ -60507,4 +60527,75 @@ fn bench_measure_list_row() {
     .unwrap();
     c.commit();
     run(&c, "in-flight");
+}
+
+#[test]
+fn inline_rem_layout_resolves_against_default_and_custom_theme_rem() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+            style_op(
+                2,
+                &[
+                    ("padding", StyleValue::Str("1.5rem")),
+                    ("width", StyleValue::Str("10rem")),
+                    ("gap", StyleValue::Str("0.5rem")),
+                ],
+            ),
+            style_op(3, &[("height", StyleValue::Number(10.0))]),
+            style_op(4, &[("height", StyleValue::Number(10.0))]),
+        ],
+    );
+    let batch = c.commit().expect("default rem layout");
+    let frame_of = |batch: &MountBatch, target: NodeId| {
+        batch.items.iter().find_map(|item| match item {
+            MountItem::Frame { id, frame } if *id == target => Some(*frame),
+            _ => None,
+        })
+    };
+    let box_frame = frame_of(&batch, 2).expect("box frame");
+    let child1 = frame_of(&batch, 3).expect("child 1 frame");
+    let child2 = frame_of(&batch, 4).expect("child 2 frame");
+    // Default theme.rem = 16pt -> width=160, padding=24, gap=8.
+    assert_eq!(box_frame.size.width, Points(160.0));
+    assert_eq!(child1.origin, point(px(24.0), px(24.0)));
+    assert_eq!(child2.origin, point(px(24.0), px(24.0 + 10.0 + 8.0)));
+
+    // Custom theme.rem = 20pt -> width=200, padding=30, gap=10.
+    c.set_tailwind_theme(r#"{"rem": 20}"#);
+    let batch2 = c.commit().expect("custom rem layout");
+    let box_frame2 = frame_of(&batch2, 2).expect("box frame 2");
+    let child1_2 = frame_of(&batch2, 3).expect("child 1 frame 2");
+    let child2_2 = frame_of(&batch2, 4).expect("child 2 frame 2");
+    assert_eq!(box_frame2.size.width, Points(200.0));
+    assert_eq!(child1_2.origin, point(px(30.0), px(30.0)));
+    assert_eq!(child2_2.origin, point(px(30.0), px(30.0 + 10.0 + 10.0)));
 }

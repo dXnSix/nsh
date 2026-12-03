@@ -28,7 +28,7 @@ use crate::{
         caught,
         responder::ResponderEl,
         services::FetchFailure,
-        tokens::{RoleTable, ThemeLayers},
+        tokens::ThemeLayers,
         view,
         virtual_list::{self, RowFn, SeparatorFn, VirtualListEl},
     },
@@ -300,6 +300,10 @@ pub(super) struct Instance {
     pub(super) root_test_id_applied: Option<Arc<str>>,
     /// Its view's root binds props (not only styles).
     root_binds_attrs: bool,
+    /// The app's authored Rust prop values (`Prop::RustProp`), kept in dev
+    /// builds so `DevOverride.props` can cleanly restore base values on clear.
+    #[cfg(feature = "inspect")]
+    pub(super) authored_props: FxHashMap<&'static str, Option<AnyValue>>,
 }
 
 /// The test id among `attrs`' props.
@@ -431,6 +435,8 @@ impl Instance {
             root_insets_applied: (None, None),
             root_test_id_applied: None,
             root_binds_attrs: false,
+            #[cfg(feature = "inspect")]
+            authored_props: FxHashMap::default(),
         }
     }
 }
@@ -877,10 +883,6 @@ pub(super) struct ThemeState {
     app: Arc<Patch>,
     /// The embedding app's patch, over the app's.
     host: Option<Arc<Patch>>,
-    /// The roles the layers' mappings are checked and resolved against:
-    /// the core's own and the served sets' declarations, and Tailwind's
-    /// patterns, collected when the sets are given.
-    roles: Arc<RoleTable>,
     /// The last resolve, and the document it resolved.
     resolved: Arc<nsh_theme::Resolved>,
     resolved_document: Option<Arc<ThemeDocument>>,
@@ -918,6 +920,7 @@ impl ThemeState {
 pub(super) struct Components {
     pub(super) web_evaluations: super::web_evaluation::Evaluations,
     pub(super) canvas_renders: super::canvas_render::Renders,
+    pub(super) window_captures: super::window_capture::Captures,
     registry: Registry,
     /// The specs of the components made by type (not by name from the
     /// registry), one per type.
@@ -1243,6 +1246,7 @@ impl Default for Components {
             host_inbox: Default::default(),
             web_evaluations: Default::default(),
             canvas_renders: Default::default(),
+            window_captures: Default::default(),
             fetches: FxHashMap::default(),
             fetch_requests: Vec::new(),
             next_fetch: 1,
@@ -1301,7 +1305,7 @@ impl Components {
         components.runtime.set_environment(components.environment);
         components
             .runtime
-            .set_tokens(components.tokens.clone(), None, true);
+            .set_tokens(components.tokens.clone(), None);
         components
     }
 
@@ -1383,13 +1387,19 @@ impl<M: TextEngine> Core<M> {
     /// first op. Runs the sets' setup functions ([`Registry::setup`]).
     pub fn set_components(&mut self, registry: Registry) {
         self.take_sets_document(&registry);
-        self.take_sets_roles(&registry);
         {
             let _entered = self.components.runtime.enter();
             registry.run_setups();
         }
         self.components.registry = registry;
         self.install_theme();
+    }
+
+    /// Registers a surface-level look provider `P` on this core's reactive
+    /// runtime.
+    pub fn set_look_provider<P: ?Sized + Send + Sync + 'static>(&mut self, provider: Arc<P>) {
+        let _entered = self.components.runtime.enter();
+        crate::element::set_look_provider::<P>(provider);
     }
 
     /// The document `registry`'s sets make active, logging the ones it
@@ -1401,19 +1411,6 @@ impl<M: TextEngine> Core<M> {
         state.sets_own = !registry.theme_documents().is_empty();
         if !same_document(state.sets.as_ref(), document.as_ref()) {
             state.sets = document;
-            state.pending = true;
-        }
-    }
-
-    /// The roles `registry`'s sets declare, with the core's own: what the
-    /// theme's mappings are checked and resolved against from the next
-    /// install on. A role two of them declare with different value types
-    /// logs `role-conflict`, and the first is kept.
-    fn take_sets_roles(&mut self, registry: &Registry) {
-        let table = RoleTable::of(registry.role_specs(), registry.role_sets());
-        let state = &mut self.components.theme;
-        if *state.roles != table {
-            state.roles = Arc::new(table);
             state.pending = true;
         }
     }
@@ -1432,7 +1429,6 @@ impl<M: TextEngine> Core<M> {
         if self.components.theme.sets.is_none() {
             self.take_sets_document(&registry);
         }
-        self.take_sets_roles(&registry);
         self.components.registry = registry;
         self.install_theme();
         self.make_by_name();
@@ -1650,7 +1646,6 @@ impl<M: TextEngine> Core<M> {
                 let app = Arc::make_mut(&mut state.app);
                 for name in names {
                     app.remove_value(name);
-                    app.remove_role(name);
                 }
             }
         }
@@ -1837,29 +1832,22 @@ impl<M: TextEngine> Core<M> {
             document,
             selection: state.selection.clone(),
             patches,
-            roles: state.roles.clone(),
         });
         let resolved = Arc::new(nsh_theme::resolve(
             &layers.document,
             &layers.selection,
             &layers.patch_refs(),
         ));
-        let mut changes = resolved.changed(&state.resolved);
+        let changes = resolved.changed(&state.resolved);
         let mut tokens =
             Tokens::from_resolved(&resolved, layers, Some((&self.components.tokens, &changes)));
-        // The roles as the declarations type them (`resolve_role`): a
-        // wrong-typed mapping over a good one changes nothing.
-        let (roles, roles_moved) = tokens.changed_roles(&self.components.tokens, &changes.tokens);
-        changes.roles = roles;
         // A missing reference was said when the document or the patch was
-        // read; a cycle the layers form, and what the role checks find
-        // (every channel comes here), are said once per document.
-        let checked = tokens.check_roles(&resolved);
+        // read; a cycle the layers form (every channel comes here) is said
+        // once per document.
         let fresh: Vec<Diagnostic> = resolved
             .diagnostics
             .iter()
             .filter(|d| d.code != nsh_theme::code::REFERENCE_MISSING)
-            .chain(&checked)
             .filter(|d| {
                 state
                     .logged
@@ -1874,16 +1862,17 @@ impl<M: TextEngine> Core<M> {
         let tokens = Arc::new(tokens);
         let same = *tokens == *self.components.tokens
             && tokens.is_themed() == self.components.tokens.is_themed();
-        {
+        let font = {
             let _entered = self.components.runtime.enter();
             self.components.tokens = tokens;
             let changed = &self.components.theme.changes.tokens;
-            self.components.runtime.set_tokens(
-                self.components.tokens.clone(),
-                Some(changed.as_slice()),
-                roles_moved,
-            );
-        }
+            self.components
+                .runtime
+                .set_tokens(self.components.tokens.clone(), Some(changed.as_slice()));
+            crate::element::core_look_for(&self.components.tokens)
+                .font_sans
+                .map(|f| crate::style::FontFamily::new(&f))
+        };
         if same {
             return false;
         }
@@ -1893,11 +1882,6 @@ impl<M: TextEngine> Core<M> {
             crate::ROOT_ID,
             Command::Tokens(self.components.tokens.clone()),
         ));
-        let font = self
-            .components
-            .tokens
-            .role(crate::element::role::FONT_SANS)
-            .map(|f| crate::style::FontFamily::new(&f));
         self.set_default_font(font);
         self.class_tokens_changed();
         true
@@ -1913,6 +1897,7 @@ impl<M: TextEngine> Core<M> {
             self.set_app_theme(root.theme_ref(), root.theme_overrides_ref());
         }
         let _entered = self.components.runtime.enter();
+        root.install_look_providers();
         let Some(id) = self.make_component(root.element(), |_, _| {}) else {
             return log::error!("the root is not a component");
         };
@@ -3003,6 +2988,33 @@ impl<M: TextEngine> Core<M> {
         if let Ok(k) = self.key(host) {
             self.lay_out_through(k);
         }
+    }
+
+    /// `$name` on a host from the app (`Prop::RustProp`): records the authored
+    /// value in dev builds so live overrides can restore it cleanly, and skips
+    /// clobbering a prop that is currently overridden by a dev layer.
+    pub(super) fn set_authored_component_prop(
+        &mut self,
+        host: NodeId,
+        name: &'static str,
+        value: Option<AnyValue>,
+    ) -> bool {
+        #[cfg(feature = "inspect")]
+        {
+            let Some(inst) = self.components.instances.get_mut(&host) else {
+                return false;
+            };
+            inst.authored_props.insert(name, value.clone());
+            if let Ok(key) = self.key(host)
+                && self.nodes[key as usize]
+                    .dev
+                    .as_deref()
+                    .is_some_and(|dev| dev.overridden_props.contains(&name))
+            {
+                return true;
+            }
+        }
+        self.set_component_prop(host, name, value)
     }
 
     /// `$name` on a host: a prop of its component.
@@ -4248,35 +4260,9 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Sets node `id`'s classes: `style` lowered, then `user` (a host's).
-    pub(super) fn apply_styles(
-        &mut self,
-        id: NodeId,
-        style: &StyleRefinement,
-        old_style: &StyleRefinement,
-        old: Classes,
-        user: Option<std::rc::Rc<ClassList>>,
-    ) -> Classes {
-        let own = if style == old_style {
-            old.0.clone()
-        } else if style.is_empty() {
-            None
-        } else {
-            Some(self.components.lowered(style))
-        };
-        if !same(&own, &old.0) || !same(&user, &old.1) {
-            let list = self.merge_user(own.clone(), user.clone());
-            if let Ok(key) = self.key(id) {
-                self.set_class_list(key, list);
-            }
-        }
-        (own, user)
-    }
-
-    /// [`Self::apply_styles`] for an element of a view: the app's classes
-    /// it carries (`class`, [`crate::element::Element::app_class`]) go after its
-    /// own styles, then `outer` (a root's: what the views and the app give
-    /// its host).
+    /// Sets node `id`'s classes for an element of a view: `style` lowered, then
+    /// the app's classes it carries (`class`, [`crate::element::Element::app_class`]),
+    /// then `outer` (a root's: what the views and the app give its host).
     pub(super) fn apply_el_styles(
         &mut self,
         id: NodeId,
@@ -4286,15 +4272,40 @@ impl<M: TextEngine> Core<M> {
         class: Option<&SharedString>,
         outer: Option<std::rc::Rc<ClassList>>,
     ) -> Classes {
+        let own = if style == old_style {
+            old.0.clone()
+        } else if style.is_empty() {
+            None
+        } else {
+            Some(self.components.lowered(style))
+        };
         let Some(class) = class.filter(|c| !c.trim().is_empty()) else {
             if !self.components.app_classes.is_empty() {
                 self.components.app_classes.remove(&id);
             }
-            return self.apply_styles(id, style, old_style, old, outer);
+            #[cfg(feature = "inspect")]
+            self.sync_dev_host_own(id, own.clone(), None);
+            if !same(&own, &old.0) || !same(&outer, &old.1) {
+                let list = self.merge_user(own.clone(), outer.clone());
+                if let Ok(key) = self.key(id) {
+                    self.set_class_list(key, list);
+                }
+            }
+            return (own, outer);
         };
         let app = self.app_class_list(id, class);
+        #[cfg(feature = "inspect")]
+        self.sync_dev_host_own(id, own.clone(), Some(app.clone()));
         let user = self.merge_user(Some(app), outer.clone());
-        let classes = self.apply_styles(id, style, old_style, old, user);
+        let classes = if !same(&own, &old.0) || !same(&user, &old.1) {
+            let list = self.merge_user(own.clone(), user.clone());
+            if let Ok(key) = self.key(id) {
+                self.set_class_list(key, list);
+            }
+            (own, user)
+        } else {
+            (own, user)
+        };
         self.components
             .app_classes
             .insert(id, (classes.0.clone(), class.clone(), outer));
@@ -7261,6 +7272,7 @@ impl<M: TextEngine> Core<M> {
             }
             Action::WebEvaluationTimeout(request) => self.timeout_web_evaluation(request),
             Action::CanvasRenderTimeout(id) => self.timeout_canvas_render(id),
+            Action::WindowCaptureTimeout(id) => self.timeout_window_capture(id),
             Action::TransitionTime(id, answer) => {
                 self.components.transition_times.push((id, answer))
             }
@@ -7588,6 +7600,11 @@ impl<M: TextEngine> Core<M> {
                 });
             }
             Action::RenderCanvas(request, answer) => self.start_canvas_render(*request, answer),
+            Action::CaptureWindow {
+                window,
+                rect,
+                answer,
+            } => self.start_window_capture(window, rect, answer),
             Action::FileRequest(request, answer) => {
                 use crate::file_dialog::FileRequest;
                 if !self.components.environment.file_requests {
@@ -8170,6 +8187,10 @@ impl<M: TextEngine> Core<M> {
                             self.quit_requested();
                             return true;
                         }
+                        crate::desktop::WindowEvent::Capture { id: req_id, result } => {
+                            self.answer_window_capture(*req_id, result);
+                            return true;
+                        }
                         _ => {}
                     }
                 }
@@ -8489,7 +8510,7 @@ impl<M: TextEngine> Core<M> {
                 let Some(request) = number("id") else {
                     return false;
                 };
-                let color = number("color").map(|packed| crate::Color(packed as u32).into());
+                let color = number("color").map(|packed| crate::Color::from_srgb_u32(packed as u32).into());
                 if let Some(answer) = self.components.screen_colors.remove(&(request as u32)) {
                     answer.borrow_mut().deliver(color);
                 }
@@ -9079,6 +9100,181 @@ impl<M: TextEngine> Core<M> {
             .get(&id)
             .cloned()
             .or_else(|| self.dev_render_prop(id))
+    }
+
+    /// The authored `class` and `classList` on host `id`, joined by a space.
+    pub(super) fn dev_host_class(&self, id: NodeId) -> Option<String> {
+        let inst = self.components.instances.get(&id)?;
+        let authored = std::iter::once(&*inst.class)
+            .chain(inst.class_list.iter().map(|c| &**c))
+            .filter(|c| !c.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        (!authored.is_empty()).then_some(authored)
+    }
+
+    /// Keeps an active `NodeDev::host_own` synchronized with a host root's
+    /// freshly lowered `own` (and internal `app_class`) before `set_class_list`
+    /// runs, including while `render_dirty` has temporarily removed `inst` or
+    /// before `Patch::Style` writes `node.classes` back.
+    pub(super) fn sync_dev_host_own(
+        &mut self,
+        id: NodeId,
+        own: Option<std::rc::Rc<ClassList>>,
+        app: Option<std::rc::Rc<ClassList>>,
+    ) {
+        let Ok(key) = self.key(id) else {
+            return;
+        };
+        if self.nodes[key as usize]
+            .dev
+            .as_deref()
+            .is_none_or(|dev| !dev.is_host)
+        {
+            return;
+        }
+        let top_host = self.nodes[key as usize].id;
+        let host_own = self.host_own_classes_from(top_host, id, own, app);
+        if let Some(dev) = self.nodes[key as usize].dev.as_deref_mut() {
+            dev.host_own = host_own;
+        }
+    }
+
+    /// The component's own lowered `ClassList` on host `id`, preserving both
+    /// reactive roots (`inst.bound`) and static roots (`inst.root`), plus any
+    /// root `app_class` and intermediate rooted component styles, while
+    /// excluding the app's user classes on `id`.
+    pub(super) fn host_own_classes(&mut self, id: NodeId) -> Option<std::rc::Rc<ClassList>> {
+        let base = self.base_of(id);
+        let (own, root_class) = {
+            let inst = self.components.instances.get(&base)?;
+            if let Some(bound) = inst.bound.get(&base) {
+                (bound.classes.0.clone(), bound.attrs.class.clone())
+            } else if let Some(root) = inst.root.as_ref() {
+                (root.classes.0.clone(), root.attrs.class.clone())
+            } else {
+                (None, None)
+            }
+        };
+        let app = root_class
+            .filter(|c| !c.trim().is_empty())
+            .map(|c| self.app_class_list(base, &c));
+        self.host_own_classes_from(id, base, own, app)
+    }
+
+    fn host_own_classes_from(
+        &mut self,
+        top_host: NodeId,
+        base: NodeId,
+        own: Option<std::rc::Rc<ClassList>>,
+        app: Option<std::rc::Rc<ClassList>>,
+    ) -> Option<std::rc::Rc<ClassList>> {
+        let mut acc = self.merge_user(own, app);
+        if base == top_host {
+            return acc;
+        }
+        // For rooted components (e.g. a component whose view's root is another
+        // component), preserve styles passed by intermediate views strictly
+        // below `top_host`, while excluding `top_host`'s own user classes.
+        let mut intermediates: Vec<(Option<std::rc::Rc<ClassList>>, Option<SharedString>)> =
+            Vec::new();
+        let mut at = Some(base);
+        while let Some(cur_id) = at {
+            if cur_id == top_host {
+                break;
+            }
+            let Some(inst) = self.components.instances.get(&cur_id) else {
+                break;
+            };
+            intermediates.push((
+                inst.user.clone(),
+                inst.given.as_ref().and_then(|g| g.class.clone()),
+            ));
+            at = inst.above;
+        }
+        for (user, given_class) in intermediates {
+            acc = self.merge_user(acc, user);
+            if let Some(class) = given_class.filter(|c| !c.trim().is_empty()) {
+                let list = self.app_class_list(top_host, &class);
+                acc = self.merge_user(acc, Some(list));
+            }
+        }
+        acc
+    }
+
+    /// Applies `next_props` to Rust component host `host` via
+    /// [`Self::set_component_prop`] and restores any previously overridden props
+    /// (`prev_keys`) that are no longer present in `next_props` back to their
+    /// authored values (or default when unset). Returns `(active_keys, changed)`.
+    pub(super) fn apply_dev_host_props(
+        &mut self,
+        host: NodeId,
+        prev_keys: &[&'static str],
+        next_props: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> (Vec<&'static str>, bool) {
+        let Some(spec) = self
+            .components
+            .instances
+            .get(&host)
+            .and_then(|inst| inst.spec.clone())
+        else {
+            return (Vec::new(), false);
+        };
+        let _entered = self.components.runtime.enter();
+        let mut active: Vec<&'static str> = Vec::new();
+        let mut changed = false;
+
+        if let Some(map) = next_props {
+            for (name, json) in map {
+                let Some(prop_spec) = spec.props.iter().find(|p| {
+                    p.name == name
+                        && p.kind == crate::element::PropKind::Value
+                        && p.decode.is_some()
+                }) else {
+                    log::warn!(
+                        target: "nsh::design",
+                        "dev override prop `{name}` is not a value prop on `{}`",
+                        spec.export
+                    );
+                    continue;
+                };
+                let decoded = if json.is_null() {
+                    None
+                } else {
+                    let decode = prop_spec.decode.expect("checked");
+                    match crate::element::json_host::decode(decode, json.clone()) {
+                        Ok(val) => Some(val),
+                        Err(e) => {
+                            log::warn!(
+                                target: "nsh::design",
+                                "dev override {}.{name}: {e}",
+                                spec.export
+                            );
+                            continue;
+                        }
+                    }
+                };
+                self.set_component_prop(host, prop_spec.name, decoded);
+                active.push(prop_spec.name);
+                changed = true;
+            }
+        }
+
+        for &prev_name in prev_keys {
+            if active.contains(&prev_name) {
+                continue;
+            }
+            let base = self
+                .components
+                .instances
+                .get(&host)
+                .and_then(|inst| inst.authored_props.get(prev_name).cloned())
+                .flatten();
+            self.set_component_prop(host, prev_name, base);
+            changed = true;
+        }
+
+        (active, changed)
     }
 }
 

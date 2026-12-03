@@ -1,7 +1,7 @@
 //! TypeScript reads and writes themes in the theme format
 //! (`docs/dev/theme-format.md`) on a native host (nsh-js).
 //!
-//! Reads (`token()`, `role()`, `tokens.*`) give resolved values in the
+//! Reads (`token()`, `tokens.*`) give resolved values in the
 //! format's canonical forms, and track by name. Writes (`setTheme`,
 //! `updateTheme`, `resetTheme`, `setModifier`) are ops the core applies
 //! with the turn's others, resolving once; `token()` reads the result from
@@ -17,7 +17,7 @@ use nsh_engine::Environment;
 use crate::components::{start_with, until};
 
 /// The app's theme: primitives, semantic tokens referring to them, one
-/// token of each value type, two modifiers and two role mappings.
+/// token of each value type and two modifiers.
 const CONFIG: &str = r##"{ "theme": {
     "name": "Test",
     "tokens": {
@@ -45,8 +45,7 @@ const CONFIG: &str = r##"{ "theme": {
         "colorMode": { "default": "light", "contexts": { "light": {}, "dark": { "gray-1": "#111111", "gray-12": "#eeeeee" } } },
         "density": { "default": "regular", "contexts": { "regular": {}, "compact": { "space": 8 } } }
     },
-    "resolutionOrder": ["density", "colorMode"],
-    "roles": { "background": "surface", "foreground": "text" }
+    "resolutionOrder": ["density", "colorMode"]
 } }"##;
 
 /// [`CONFIG`] with the app's overrides (`nsh.json`'s `"themeOverrides"`).
@@ -148,25 +147,6 @@ fn token_gives_each_value_type_in_its_canonical_form() {
          lift 1 #0000001a undefined 1 3; hero linear 135 #0090ff@0,#202020@1; \
          glass background 16; edge #202020 1 dashed; press 100ms undefined 0.2,0,0,1; \
          settle 200ms \"ease-out\"; none undefined"
-    );
-}
-
-const ROLES: &str = r##"import { mount, role, Text } from "nsh";
-
-mount(() => (
-  <Text>{`done background ${role("background")}; foreground ${role("foreground")}; primary ${role("primary")}`}</Text>
-));
-"##;
-
-/// `role()` gives the token the document maps the role onto, as
-/// `token()` gives it; a role nothing maps reads the token of its name,
-/// here none.
-#[test]
-fn role_gives_the_token_the_document_maps_it_onto() {
-    let texts = run(ROLES);
-    assert_eq!(
-        last(&texts, "done"),
-        "done background #fcfcfc; foreground #202020; primary undefined"
     );
 }
 
@@ -398,14 +378,14 @@ fn set_theme_of_an_old_cssvars_theme_keeps_the_active_document() {
         .iter()
         .flat_map(|b| &b.items)
         .filter_map(|item| match item {
-            MountItem::ViewStyle { style, .. } if style.background_color.0 & 0xff != 0 => {
+            MountItem::ViewStyle { style, .. } if !style.background_color.is_transparent() => {
                 Some(style.background_color)
             }
             _ => None,
         })
         .collect();
     drawn.dedup();
-    assert_eq!(drawn, [Color(0xfcfcfcff)]);
+    assert_eq!(drawn, [Color::from_srgb_u32(0xfcfcfcff)]);
 }
 
 const TYPE_ERRORS: &str = r##"import { mount, setTheme, signal, Text, token, updateTheme } from "nsh";
@@ -697,84 +677,6 @@ fn overrides_win_over_a_picked_context() {
     assert_eq!(last(&texts, "done"), "done #abcdef #eeeeee");
 }
 
-const ROLE_PATCH: &str = r##"import { effect, mount, role, signal, Text, token, updateTheme, View } from "nsh";
-
-const status = signal("start");
-let runs = 0;
-let before = 0;
-let said = [];
-
-function App() {
-  effect(() => {
-    role("background");
-    runs += 1;
-  });
-  return (
-    <View>
-      <Text>{`shown ${role("background")}`}</Text>
-      <Text>{status()}</Text>
-    </View>
-  );
-}
-
-// Each step runs in a turn of its own, after the core applied the one
-// before it: a write's result is read in the next turn.
-const run = (steps, i = 0) => {
-  if (i < steps.length) setTimeout(() => (steps[i](), run(steps, i + 1)), 40);
-};
-run([
-  () => {
-    before = runs;
-    said = updateTheme({ roles: { background: "text" } });
-  },
-  () => status.set(`done ${said.length} ${role("background")} ${token("surface")} ${runs - before}`),
-]);
-
-mount(() => <App />);
-"##;
-
-/// A patch that only re-maps a role reaches what read the role, once, and
-/// changes no token.
-#[test]
-fn a_role_only_patch_reaches_role_readers() {
-    let texts = run(ROLE_PATCH);
-    assert_eq!(last(&texts, "done"), "done 0 #202020 #fcfcfc 1");
-    assert_eq!(last(&texts, "shown"), "shown #202020");
-}
-
-const WRONG_TYPE: &str = r##"import { mount, role, signal, Text, updateTheme } from "nsh";
-
-const status = signal("start");
-let listed = "";
-// Each step runs in a turn of its own, after the core applied the one
-// before it: a write's result is read in the next turn.
-const run = (steps, i = 0) => {
-  if (i < steps.length) setTimeout(() => (steps[i](), run(steps, i + 1)), 40);
-};
-run([
-  () => {
-    const said = updateTheme({ roles: { background: "space", popover: "space" } });
-    listed = said.map((d) => `${d.severity} ${d.code} ${d.pointer}`).join(", ");
-  },
-  () => status.set(`done ${listed}; ${role("background")} ${role("popover")}`),
-]);
-
-mount(() => <Text>{status()}</Text>);
-"##;
-
-/// The app maps color roles onto a number token: each mapping is returned
-/// (`role-type`) and left out, so `background` reads the document's
-/// mapping and `popover`, which the document doesn't map, the token of its
-/// own name, here none.
-#[test]
-fn a_role_mapped_onto_a_token_of_the_wrong_type_is_returned_and_left_out() {
-    let texts = run(WRONG_TYPE);
-    assert_eq!(
-        last(&texts, "done"),
-        "done error role-type /roles/background, error role-type /roles/popover; #fcfcfc undefined"
-    );
-}
-
 const FIRST_RENDER: &str = r##"import { mount, Text, token } from "nsh";
 
 mount(() => <Text>{`done ${token("surface")} ${token("label")}`}</Text>);
@@ -796,14 +698,13 @@ fn the_first_render_reads_the_apps_document_and_overrides() {
     assert_eq!(texts_of(&first), ["done #fcfcfc Yes"]);
 }
 
-const TOP_LEVEL: &str = r##"import { mount, role, Text, token, tokens } from "nsh";
+const TOP_LEVEL: &str = r##"import { mount, Text, token, tokens } from "nsh";
 
 // Read as the module runs, before anything renders or the core resolved
 // the app's theme.
 const top = [
   token("surface"),
   token("label"),
-  role("background"),
   tokens.get("space")?.value,
   token("ease"),
   tokens.names().length,
@@ -824,19 +725,16 @@ fn a_top_level_read_gives_the_apps_document() {
         Some(&with_overrides()),
     );
     let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(texts_of(&first), ["done #fcfcfc Yes #fcfcfc 12 ease-in 19"]);
+    assert_eq!(texts_of(&first), ["done #fcfcfc Yes 12 ease-in 19"]);
 }
 
-const SCOPES: &str = r##"import { mount, role, Text, ThemeScope, token, View } from "nsh";
+const SCOPES: &str = r##"import { mount, Text, ThemeScope, token, View } from "nsh";
 
 mount(() => (
   <View>
-    <Text>{`out ${token("surface")} ${token("text")} ${role("background")}`}</Text>
+    <Text>{`out ${token("surface")} ${token("text")}`}</Text>
     <ThemeScope theme={{ values: { surface: "#ff0000" } }} modifiers={{ colorMode: "dark" }}>
-      <Text>{`in ${token("surface")} ${token("text")} ${role("background")}`}</Text>
-    </ThemeScope>
-    <ThemeScope theme={{ roles: { background: "text" } }}>
-      <Text>{`mapped ${role("background")}`}</Text>
+      <Text>{`in ${token("surface")} ${token("text")}`}</Text>
     </ThemeScope>
     <Text>done</Text>
   </View>
@@ -844,14 +742,12 @@ mount(() => (
 "##;
 
 /// A JS `ThemeScope` resolves its subtree with the same stack: its picks
-/// over the app's, its patch after the app's (winning over its picks), a
-/// patch that only re-maps a role reaching `role()`.
+/// over the app's, its patch after the app's (winning over its picks).
 #[test]
 fn a_theme_scope_reads_its_patch_and_its_picks() {
     let texts = run(SCOPES);
-    assert_eq!(last(&texts, "out"), "out #fcfcfc #202020 #fcfcfc");
-    assert_eq!(last(&texts, "in"), "in #ff0000 #eeeeee #ff0000");
-    assert_eq!(last(&texts, "mapped"), "mapped #202020");
+    assert_eq!(last(&texts, "out"), "out #fcfcfc #202020");
+    assert_eq!(last(&texts, "in"), "in #ff0000 #eeeeee");
 }
 
 const CLASSES: &str = r##"import { mount, resetTheme, setModifier, signal, Text, updateTheme, View } from "nsh";
@@ -879,7 +775,7 @@ fn classes_follow_the_writes() {
         .iter()
         .flat_map(|b| &b.items)
         .filter_map(|item| match item {
-            MountItem::ViewStyle { style, .. } if style.background_color.0 & 0xff != 0 => {
+            MountItem::ViewStyle { style, .. } if !style.background_color.is_transparent() => {
                 Some(style.background_color)
             }
             _ => None,
@@ -889,10 +785,10 @@ fn classes_follow_the_writes() {
     assert_eq!(
         drawn,
         [
-            Color(0xfcfcfcff),
-            Color(0x00ff00ff),
-            Color(0xfcfcfcff),
-            Color(0x111111ff)
+            Color::from_srgb_u32(0xfcfcfcff),
+            Color::from_srgb_u32(0x00ff00ff),
+            Color::from_srgb_u32(0xfcfcfcff),
+            Color::from_srgb_u32(0x111111ff)
         ]
     );
 }

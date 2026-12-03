@@ -57,7 +57,6 @@ pub(crate) fn scoped(
         }
     }
     let mut patches = layers.patches.clone();
-    let patched = patch.is_some();
     if let Some(patch) = patch {
         said.extend(patch.check(&document));
         patches.push(Arc::new(patch));
@@ -66,7 +65,6 @@ pub(crate) fn scoped(
         document,
         selection,
         patches,
-        roles: layers.roles.clone(),
     }));
     said.extend(
         resolved
@@ -75,18 +73,6 @@ pub(crate) fn scoped(
             .filter(|d| d.code != nsh_theme::code::REFERENCE_MISSING)
             .cloned(),
     );
-    // What the role checks find of the scope's patch: what they find of
-    // the stack around it was said where that was installed (checked with
-    // the scope's values, which a patch changes and never removes).
-    if patched {
-        let around_said = around.check_roles(&resolved);
-        said.extend(
-            tokens
-                .check_roles(&resolved)
-                .into_iter()
-                .filter(|d| !around_said.contains(d)),
-        );
-    }
     tokens.set_themed(around.is_themed());
     (Arc::new(tokens), said)
 }
@@ -190,7 +176,7 @@ impl JsValue for ScopeModifiers {
 }
 
 /// In TS a theme patch's object (`ThemePatch`, as `updateTheme` takes
-/// one): `{ values?, roles? }`. What it cannot read is logged and left out.
+/// one): `{ values? }`. What it cannot read is logged and left out.
 impl JsValue for Patch {
     fn ts_type(_types: &mut TsTypes) -> String {
         "ThemePatch".into()

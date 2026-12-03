@@ -2834,7 +2834,7 @@ const report = (v) => text(String(v));
             })
             .unwrap();
         assert_eq!(format!("{:?}", style.layout.flex_direction), "Row");
-        assert_eq!(style.view.background_color, nsh_core::Color(0xff00_00ff));
+        assert_eq!(style.view.background_color, nsh_core::Color::from_srgb_u32(0xff00_00ff));
         let shadow = style.view.effects.as_ref().unwrap().box_shadows[0];
         assert_eq!(
             (shadow.offset_x.0, shadow.offset_y.0, shadow.blur.0),
@@ -2870,7 +2870,7 @@ const report = (v) => text(String(v));
             })
             .unwrap();
         assert_eq!(format!("{:?}", style.layout.flex_direction), "Row");
-        assert_eq!(style.view.background_color, nsh_core::Color(0x00ff_00ff));
+        assert_eq!(style.view.background_color, nsh_core::Color::from_srgb_u32(0x00ff_00ff));
         assert_eq!(style.view.opacity, 0.5);
     }
 

@@ -19,11 +19,11 @@
 
 use serde_json::{Map, Value, json};
 
-use super::{Registry, RoleDeclaration};
+use super::{ComponentLookSchema, Registry};
 
 /// The version of the JSON format of a [`Description`]: bumped whenever
 /// what it holds or means changes.
-pub const FORMAT: u32 = 8;
+pub const FORMAT: u32 = 9;
 
 /// The version of nsh-core that writes descriptions: the version of nsh
 /// the app's crates were built with.
@@ -125,9 +125,8 @@ pub struct SetDescription {
     /// ([`Registry::theme_document`]), then its fallbacks
     /// ([`Registry::fallback_theme_document`]), marked.
     pub theme_documents: Vec<ThemeDocumentDescription>,
-    /// The roles its components draw with ([`Registry::roles`]): their
-    /// declarations, with value type, doc and `required`.
-    pub roles: Vec<RoleDeclaration>,
+    /// The component look schemas its components export ([`Registry::look_schemas`]).
+    pub look_schemas: Vec<ComponentLookSchema>,
     /// The class extensions it registers ([`Registry::class_extension`]):
     /// the methods `.nsh/types` adds to its classes' other declarations.
     pub class_extensions: Vec<ClassExtensionDescription>,
@@ -258,29 +257,28 @@ pub fn component_clash(sets: &[SetDescription]) -> Option<String> {
     None
 }
 
-/// The roles `sets` list and the core's own ([`super::role::all`]), each
-/// once, by name, as declared: every role TS's `role()` may name. `Err`
-/// names a role two sets list reading different value types.
-pub fn roles(sets: &[SetDescription]) -> Result<Vec<RoleDeclaration>, String> {
-    let core = super::role::all();
-    let mut out: Vec<RoleDeclaration> = Vec::new();
-    for role in core
+/// The component look schemas `sets` export together with NSH core's own
+/// ([`super::core_look_schemas`]), deduplicated by `(library, component)` and
+/// sorted.
+pub fn look_schemas(sets: &[SetDescription]) -> Vec<ComponentLookSchema> {
+    let mut out: Vec<ComponentLookSchema> = Vec::new();
+    for schema in super::core_look_schemas()
         .into_iter()
-        .chain(sets.iter().flat_map(|s| s.roles.iter().cloned()))
+        .chain(sets.iter().flat_map(|s| s.look_schemas.iter().cloned()))
     {
-        match out.iter().find(|r| r.name == role.name) {
-            Some(listed) if listed.value_type != role.value_type => {
-                return Err(format!(
-                    "the role `{}` is listed reading {} and {}",
-                    role.name, listed.value_type, role.value_type
-                ));
-            }
-            Some(_) => {}
-            None => out.push(role),
+        if !out
+            .iter()
+            .any(|s| s.library == schema.library && s.component == schema.component)
+        {
+            out.push(schema);
         }
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(out)
+    out.sort_by(|a, b| {
+        a.library
+            .cmp(&b.library)
+            .then_with(|| a.component.cmp(&b.component))
+    });
+    out
 }
 
 /// The document `sets` make active when the app has none of its own, as
@@ -404,7 +402,7 @@ impl SetDescription {
                         .map(|(_, json)| ThemeDocumentDescription::new(json, true)),
                 )
                 .collect(),
-            roles: registry.role_specs().to_vec(),
+            look_schemas: registry.registered_look_schemas().to_vec(),
             class_extensions: ClassExtensionDescription::of(registry),
             class_types: registry
                 .class_specs()
@@ -453,12 +451,7 @@ impl SetDescription {
                 "json": d.json,
                 "fallback": d.fallback,
             })).collect::<Vec<_>>(),
-            "roles": self.roles.iter().map(|r| json!({
-                "name": r.name,
-                "kind": r.value_type.name(),
-                "doc": r.doc,
-                "required": r.required,
-            })).collect::<Vec<_>>(),
+            "lookSchemas": self.look_schemas,
             "classExtensions": self.class_extensions.iter().map(|e| json!({
                 "class": e.class,
                 "classType": e.class_type,
@@ -555,26 +548,12 @@ impl SetDescription {
                     ))
                 })
                 .collect::<Result<Vec<_>, String>>()?,
-            roles: array(set, "roles", &at)?
+            look_schemas: array(set, "lookSchemas", &at)?
                 .iter()
                 .enumerate()
-                .map(|(i, r)| {
-                    let at = format!("{at}.roles[{i}]");
-                    let r = object(r, &at)?;
-                    let kind = string(r, "kind", &at)?;
-                    let value_type = super::ValueType::from_name(&kind)
-                        .ok_or_else(|| format!("{at}.kind: unknown kind {kind:?}"))?;
-                    let doc = match r.get("doc") {
-                        None | Some(Value::Null) => None,
-                        Some(Value::String(doc)) => Some(doc.clone()),
-                        Some(_) => return Err(format!("{at}.doc: not a string")),
-                    };
-                    let declaration = RoleDeclaration::new(string(r, "name", &at)?, value_type)
-                        .with_required(boolean(r, "required", &at)?);
-                    Ok(match doc {
-                        Some(doc) => declaration.with_doc(doc),
-                        None => declaration,
-                    })
+                .map(|(i, s)| {
+                    serde_json::from_value::<ComponentLookSchema>(s.clone())
+                        .map_err(|e| format!("{at}.lookSchemas[{i}]: {e}"))
                 })
                 .collect::<Result<Vec<_>, String>>()?,
             class_extensions: array(set, "classExtensions", &at)?
@@ -649,6 +628,8 @@ pub struct Description {
     pub nsh: String,
     /// The sets.
     pub sets: Vec<SetDescription>,
+    /// All component look schemas exported by core and the described sets.
+    pub look_schemas: Vec<ComponentLookSchema>,
 }
 
 impl Description {
@@ -662,15 +643,18 @@ impl Description {
     /// different ones have one specifier.
     #[track_caller]
     pub fn of(sets: &[Registry]) -> Description {
+        let sets: Vec<SetDescription> = Registry::served_sets_by_entry(sets)
+            .into_iter()
+            .map(|(entry, set)| SetDescription {
+                entry,
+                ..SetDescription::from(set)
+            })
+            .collect();
+        let look_schemas = look_schemas(&sets);
         Description {
             nsh: VERSION.to_owned(),
-            sets: Registry::served_sets_by_entry(sets)
-                .into_iter()
-                .map(|(entry, set)| SetDescription {
-                    entry,
-                    ..SetDescription::from(set)
-                })
-                .collect(),
+            sets,
+            look_schemas,
         }
     }
 
@@ -680,6 +664,7 @@ impl Description {
             "format": FORMAT,
             "nsh": self.nsh,
             "sets": self.sets.iter().map(SetDescription::to_value).collect::<Vec<_>>(),
+            "lookSchemas": self.look_schemas,
         })
         .to_string()
     }
@@ -704,9 +689,22 @@ impl Description {
             .enumerate()
             .map(|(i, set)| SetDescription::from_value(set, &format!("sets[{i}]")))
             .collect::<Result<Vec<_>, String>>()?;
+        let look_schemas = match doc.get("lookSchemas") {
+            Some(Value::Array(items)) => items
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    serde_json::from_value::<ComponentLookSchema>(s.clone())
+                        .map_err(|e| format!("the description.lookSchemas[{i}]: {e}"))
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+            Some(_) => return Err("the description: no list lookSchemas".to_owned()),
+            None => look_schemas(&sets),
+        };
         Ok(Description {
             nsh: string(doc, "nsh", "the description")?,
             sets,
+            look_schemas,
         })
     }
 }
@@ -915,8 +913,7 @@ mod theme_documents {
             "surface-overlay": { "kind": "color", "value": "#111111", "doc": "Popovers." },
             "radius-card": { "kind": "number", "value": 14, "doc": "Cards." },
             "font-body": { "kind": "font", "value": "Inter" }
-        },
-        "roles": { "popover": "surface-overlay" }
+        }
     }"##;
 
     fn set(specifier: &'static str, json: &'static str) -> SetDescription {
@@ -927,9 +924,11 @@ mod theme_documents {
 
     #[test]
     fn a_sets_documents_round_trip() {
+        let sets = vec![set("ds/native", DS)];
         let doc = Description {
             nsh: VERSION.into(),
-            sets: vec![set("ds/native", DS)],
+            look_schemas: look_schemas(&sets),
+            sets,
         };
         let text = doc.to_json();
         let format = format!("\"format\":{FORMAT}");
@@ -959,134 +958,84 @@ mod theme_documents {
     }
 }
 
-/// The roles a UI set lists ([`Registry::roles`]): in its description, read
-/// back from JSON, and merged with the core's for the toolchain.
+/// The component look schemas a UI set lists ([`Registry::look_schemas`]): in
+/// its description, read back from JSON, and merged with the core's for the
+/// toolchain.
 #[cfg(test)]
-mod set_roles {
+mod set_look_schemas {
     use super::*;
-    use crate::element::{NumberRole, Role, role};
+    use crate::element::{ComponentLookSchema, LookAxisSchema, LookFieldSchema, LookFieldType};
 
-    #[allow(unreachable_pub, reason = "as a UI set's crate writes its roles")]
-    mod kit {
-        use crate::element::{NumberRole, Role};
-
-        crate::roles! {
-            /// A banner's surface,
-            /// whatever the app calls it.
-            ///
-            /// Name `banner`.
-            pub BANNER: Role = "banner",
-            /// How round a chip is.
-            pub CHIP_RADIUS: NumberRole = "chip-radius",
+    fn banner_schema() -> ComponentLookSchema {
+        ComponentLookSchema {
+            library: "test/kit".into(),
+            component: "Banner".into(),
+            axes: vec![LookAxisSchema {
+                name: "tone".into(),
+                values: vec!["info".into(), "warn".into()],
+            }],
+            fields: vec![
+                LookFieldSchema {
+                    name: "background".into(),
+                    field_type: LookFieldType::Color,
+                    doc: Some("A banner's surface.".into()),
+                },
+                LookFieldSchema {
+                    name: "radius".into(),
+                    field_type: LookFieldType::Number,
+                    doc: Some("How round a banner is.".into()),
+                },
+            ],
         }
     }
 
     fn set() -> Registry {
         let mut registry = Registry::ui_set("test/kit");
-        registry.roles(kit::all());
+        registry.look_schemas([banner_schema()]);
         registry
     }
 
     #[test]
-    fn a_sets_roles_are_in_its_description() {
+    fn a_sets_look_schemas_are_in_its_description() {
         let described = SetDescription::of(&set()).unwrap();
-        assert_eq!(
-            described.roles,
-            [
-                // The doc's lines joined, without the line naming it.
-                RoleDeclaration::new("banner", crate::element::ValueType::Color)
-                    .with_doc("A banner's surface, whatever the app calls it."),
-                RoleDeclaration::new("chip-radius", crate::element::ValueType::Number)
-                    .with_doc("How round a chip is."),
-            ]
-        );
-        // The constants are what they were: a role is its name.
-        assert_eq!(kit::BANNER, Role::new("banner"));
-        assert_eq!(kit::CHIP_RADIUS, NumberRole::new("chip-radius"));
+        assert_eq!(described.look_schemas, [banner_schema()]);
     }
 
     #[test]
-    fn the_roles_survive_the_json() {
+    fn the_look_schemas_survive_the_json() {
         let registry = set();
         let json = Description::of(std::slice::from_ref(&registry)).to_json();
         let read = Description::from_json(&json).unwrap();
         assert_eq!(
-            read.sets[0].roles,
-            SetDescription::of(&registry).unwrap().roles
+            read.sets[0].look_schemas,
+            SetDescription::of(&registry).unwrap().look_schemas
         );
-        // A kind the reader does not know is refused.
-        let wrong = json.replace("\"kind\":\"number\"", "\"kind\":\"nope\"");
-        let error = Description::from_json(&wrong).unwrap_err();
-        assert!(error.contains("unknown kind"), "{error}");
-    }
-
-    #[test]
-    fn the_toolchain_has_the_cores_roles_and_every_sets_once() {
-        let mut other = Registry::ui_set("test/other");
-        // A role two sets list is one role.
-        other.roles([
-            kit::BANNER.declaration(" Another set's words for it.\n", false),
-            role::POPOVER.declaration("", false),
-        ]);
-        let sets = [
-            SetDescription::of(&set()).unwrap(),
-            SetDescription::of(&other).unwrap(),
-        ];
-        let all = roles(&sets).unwrap();
-        let names: Vec<&str> = all.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "accent",
-                "accent-foreground",
-                "banner",
-                "border",
-                "chip-radius",
-                "destructive",
-                "font-sans",
-                "muted-foreground",
-                "popover",
-                "popover-foreground",
-                "primary",
-            ]
+        assert!(
+            read.look_schemas
+                .iter()
+                .any(|s| s.library == "nsh/core" && s.component == "Core")
         );
-        let of = |name: &str| all.iter().find(|r| r.name == name).unwrap();
-        assert_eq!(of("font-sans").value_type, crate::element::ValueType::Font);
-        // The first to list a role documents it: the core, then the sets
-        // in order.
-        assert_eq!(
-            of("popover").doc.as_deref(),
-            Some("Popovers, menus, tooltips, alerts.")
-        );
-        assert_eq!(
-            of("banner").doc.as_deref(),
-            Some("A banner's surface, whatever the app calls it.")
+        assert!(
+            read.look_schemas
+                .iter()
+                .any(|s| s.library == "test/kit" && s.component == "Banner")
         );
     }
 
     #[test]
-    fn a_role_listed_with_two_kinds_is_refused() {
+    fn the_toolchain_has_the_cores_schemas_and_every_sets_once() {
         let mut other = Registry::ui_set("test/other");
-        other.roles([NumberRole::new("banner").declaration("", false)]);
+        other.look_schemas([banner_schema()]);
         let sets = [
             SetDescription::of(&set()).unwrap(),
             SetDescription::of(&other).unwrap(),
         ];
-        let error = roles(&sets).unwrap_err();
-        assert_eq!(
-            error,
-            "the role `banner` is listed reading color and number"
-        );
-        // Merged for a host, the clash is logged (`role-conflict`) and the
-        // first listing kept: a registration never panics.
-        let sets = [set(), other];
-        let merged = Registry::merged(&sets);
-        let banner = merged
-            .role_specs()
+        let all = look_schemas(&sets);
+        let keys: Vec<(&str, &str)> = all
             .iter()
-            .find(|r| r.name == "banner")
-            .unwrap();
-        assert_eq!(banner.value_type, crate::element::ValueType::Color);
+            .map(|s| (s.library.as_str(), s.component.as_str()))
+            .collect();
+        assert_eq!(keys, [("nsh/core", "Core"), ("test/kit", "Banner")]);
     }
 }
 
@@ -1168,12 +1117,12 @@ mod served {
             .unwrap();
         let error = Description::from_json(&value.to_string()).unwrap_err();
         assert_eq!(error, "sets[0] (app/a): no list componentTypes");
-        // A description of format 7, before served sets, is refused.
+        // A description of format 7, before served sets and look schemas, is refused.
         let old = json.replace(&format!("\"format\":{FORMAT}"), "\"format\":7");
         let error = Description::from_json(&old).unwrap_err();
         assert_eq!(
             error,
-            "the description is in format 7, and this nsh reads format 8"
+            format!("the description is in format 7, and this nsh reads format {FORMAT}")
         );
     }
 }

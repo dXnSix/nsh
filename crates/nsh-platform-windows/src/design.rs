@@ -448,14 +448,21 @@ fn input(message: &Value) {
     let _root = crate::app_window::enter(&surface, root);
     match kind {
         "pointer" => {
-            let (kind, held) = match body["kind"].as_str().unwrap_or("") {
+            let raw_kind = body["kind"].as_str().unwrap_or("");
+            let (kind, held) = match raw_kind {
                 "down" => (PointerKind::Down, 1),
                 "up" => (PointerKind::Up, 0),
                 "drag" => (PointerKind::Move, 1),
+                "leave" => (PointerKind::Move, 0),
                 _ => (PointerKind::Move, HELD.get()),
             };
             HELD.set(held);
-            crate::synth::pointer(&surface, kind, n("x"), n("y"), 0, held);
+            let (x, y) = if raw_kind == "leave" {
+                (-10_000.0, -10_000.0)
+            } else {
+                (n("x"), n("y"))
+            };
+            crate::synth::pointer(&surface, kind, x, y, 0, held);
         }
         "wheel" => crate::input::wheel(
             &surface,

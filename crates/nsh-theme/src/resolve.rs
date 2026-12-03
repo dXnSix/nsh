@@ -20,10 +20,7 @@ use crate::{
     diagnostic::{Diagnostic, code, pointer},
     document::{Map, ThemeDocument},
     json::Json,
-    read::{
-        RefProblem, bad_value, check_references, reference_diagnostic, role_token_missing,
-        undeclared,
-    },
+    read::{RefProblem, bad_value, check_references, reference_diagnostic, undeclared},
     value::{self, Value, ValueType},
 };
 
@@ -68,7 +65,7 @@ impl Selection {
     }
 }
 
-/// An override patch: values for declared tokens and role mappings.
+/// An override patch: values for declared tokens.
 ///
 /// A patch is stored as given, its values in their JSON form: they are read
 /// against the active document's types. [`Patch::check`] is its one
@@ -81,8 +78,6 @@ pub struct Patch {
     /// Token name → value, in its JSON form, numbers as `f64` (as
     /// [`Patch::set_value`] and `read_patch` store them).
     pub values: Map<serde_json::Value>,
-    /// Role name → token name.
-    pub roles: Map<String>,
 }
 
 impl Patch {
@@ -108,46 +103,28 @@ impl Patch {
         self.values.insert(token, value.to_json())
     }
 
-    /// Maps `role` onto `token`; a replaced mapping keeps its place.
-    pub fn set_role(
-        &mut self,
-        role: impl Into<String>,
-        token: impl Into<String>,
-    ) -> Option<String> {
-        self.roles.insert(role, token.into())
-    }
-
     /// Removes the value of `token`.
     pub fn remove_value(&mut self, token: &str) -> Option<serde_json::Value> {
         self.values.remove(token)
     }
 
-    /// Removes the mapping of `role`.
-    pub fn remove_role(&mut self, role: &str) -> Option<String> {
-        self.roles.remove(role)
-    }
-
     /// Merges `later` into this patch: its entries replace this one's for
-    /// the same token or role, new ones go last.
+    /// the same token, new ones go last.
     pub fn merge(&mut self, later: &Patch) {
         for (name, value) in later.values.iter() {
             self.values.insert(name, value.clone());
-        }
-        for (role, token) in later.roles.iter() {
-            self.roles.insert(role, token.clone());
         }
     }
 
     /// Whether the patch has no entry.
     pub fn is_empty(&self) -> bool {
-        self.values.is_empty() && self.roles.is_empty()
+        self.values.is_empty()
     }
 
     /// Checks the patch against `document`: `undeclared-token` for a value of
     /// a name the document doesn't declare (a patch never adds a name),
     /// `bad-value` for a value that doesn't fit the token's type,
-    /// `reference-missing` / `reference-type` for its references,
-    /// `role-token-missing` for a role mapped onto an undeclared token, and
+    /// `reference-missing` / `reference-type` for its references, and
     /// `unknown-member` warnings for unknown compound members. [`resolve`]
     /// skips exactly the entries this refuses.
     pub fn check(&self, document: &ThemeDocument) -> Vec<Diagnostic> {
@@ -155,16 +132,6 @@ impl Patch {
         for (name, json) in self.values.iter() {
             if let Err(Some(diagnostic)) = patch_value(document, name, json, &mut diagnostics) {
                 diagnostics.push(diagnostic);
-            }
-        }
-        for (role, token) in self.roles.iter() {
-            if !document.tokens.contains_key(token) {
-                diagnostics.push(role_token_missing(
-                    &pointer(["roles", role]),
-                    role,
-                    token,
-                    "The patch",
-                ));
             }
         }
         diagnostics
@@ -209,18 +176,13 @@ fn patch_value(
 }
 
 /// What [`resolve`] gives: every token's final value, with no reference
-/// left, the role mapping, and the diagnostics.
+/// left, and the diagnostics.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Resolved {
     /// Token name → its value, in the document's order. A token whose every
     /// entry a cycle refused, or that refers to such a token, has none.
     pub values: Map<Value>,
-    /// Role name → the token its highest mapping onto a declared token names:
-    /// the patches' `roles` (a later patch first), then the document's.
-    /// Role types are checked by [`check_roles`](crate::check_roles) and
-    /// [`resolve_role`](crate::resolve_role), which take the declarations.
-    pub roles: Map<String>,
     /// `unknown-context`, `reference-missing` and `reference-cycle`.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -231,14 +193,12 @@ pub struct Resolved {
 pub struct Changes {
     /// The token names whose values differ (or that one of the two lacks).
     pub tokens: Vec<String>,
-    /// The role names whose resolved token, or that token's value, differs.
-    pub roles: Vec<String>,
 }
 
 impl Changes {
     /// Whether nothing differs.
     pub fn is_empty(&self) -> bool {
-        self.tokens.is_empty() && self.roles.is_empty()
+        self.tokens.is_empty()
     }
 }
 
@@ -248,9 +208,8 @@ impl Resolved {
         self.values.get(name)
     }
 
-    /// The token names and role names that differ from `other`: exactly the
-    /// tokens whose values differ, and the roles whose resolved token or
-    /// value differs. This one's order first, then names only `other` has.
+    /// The token names that differ from `other`: exactly the tokens whose
+    /// values differ. This one's order first, then names only `other` has.
     pub fn changed(&self, other: &Resolved) -> Changes {
         let mut changes = Changes::default();
         for (name, value) in self.values.iter() {
@@ -261,22 +220,6 @@ impl Resolved {
         for name in other.values.keys() {
             if !self.values.contains_key(name) {
                 changes.tokens.push(name.to_owned());
-            }
-        }
-        let role_differs = |role: &str| {
-            let mine = self.roles.get(role);
-            let theirs = other.roles.get(role);
-            mine != theirs
-                || mine.is_some_and(|token| self.values.get(token) != other.values.get(token))
-        };
-        for role in self.roles.keys() {
-            if role_differs(role) {
-                changes.roles.push(role.to_owned());
-            }
-        }
-        for role in other.roles.keys() {
-            if !self.roles.contains_key(role) {
-                changes.roles.push(role.to_owned());
             }
         }
         changes
@@ -474,29 +417,8 @@ pub fn resolve(document: &ThemeDocument, selection: &Selection, patches: &[&Patc
         }
     }
 
-    // The role mapping: the highest mapping onto a declared token.
-    let mut roles = Map::new();
-    let names = document
-        .roles
-        .keys()
-        .chain(patches.iter().flat_map(|patch| patch.roles.keys()));
-    for role in names {
-        if roles.contains_key(role) {
-            continue;
-        }
-        let layers = patches
-            .iter()
-            .rev()
-            .filter_map(|patch| patch.roles.get(role))
-            .chain(document.roles.get(role));
-        if let Some(token) = layers.into_iter().find(|token| tokens.contains_key(token)) {
-            roles.insert(role, token.clone());
-        }
-    }
-
     Resolved {
         values: resolved_values,
-        roles,
         diagnostics,
     }
 }

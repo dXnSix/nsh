@@ -10,8 +10,7 @@ use crate::{
     Color, Command, Core, MountBatch, MountItem, ROOT_ID,
     core::tests::FakeEngine,
     element::{
-        Patch, PatchValues, Root, ScopeModifiers, Token, role, set_modifier, theme_scope::scoped,
-        token,
+        Patch, PatchValues, Root, ScopeModifiers, Token, set_modifier, theme_scope::scoped, token,
     },
     platform::ColorScheme,
     prelude::*,
@@ -40,8 +39,7 @@ const DOCUMENT: &str = r##"{
     "voice": { "default": "plain",
       "contexts": { "plain": {}, "loud": { "font-ui": "Impact", "label": "LOUD" } } }
   },
-  "resolutionOrder": ["density", "accent", "colorMode", "voice"],
-  "roles": { "popover": "surface" }
+  "resolutionOrder": ["density", "accent", "colorMode", "voice"]
 }"##;
 
 /// A core drawing with [`DOCUMENT`].
@@ -80,7 +78,7 @@ fn PicksWhileBuilt() -> impl IntoElement {
 /// The last background a batch sets.
 fn last_background(batch: &MountBatch) -> Option<Color> {
     batch.items.iter().rev().find_map(|i| match i {
-        MountItem::ViewStyle { style, .. } if style.background_color != Color(0) => {
+        MountItem::ViewStyle { style, .. } if style.background_color != Color::from_srgb_u32(0) => {
             Some(style.background_color)
         }
         _ => None,
@@ -93,7 +91,7 @@ fn a_pick_while_the_root_is_built_reaches_the_first_mount_batch() {
     c.commit();
     c.mount_root(&Root::of::<PicksWhileBuilt>());
     let batch = c.commit().unwrap();
-    assert_eq!(last_background(&batch), Some(Color(0x00a2_c7ff)));
+    assert_eq!(last_background(&batch), Some(Color::from_srgb_u32(0x00a2_c7ff)));
     assert_eq!(c.tokens().modifier("accent"), Some("cyan"));
 }
 
@@ -116,8 +114,8 @@ fn an_override_of_a_primitive_reaches_every_token_that_refers_to_it() {
     let mut c = themed();
     c.update_tokens(Patch::new().value("blue-9", crate::Hsla::from(crate::color::rgb(0x3e63dd))));
     c.install_theme();
-    assert_eq!(color(c.tokens(), "primary"), Some(Color(0x3e63_ddff)));
-    assert_eq!(color(c.tokens(), "ring"), Some(Color(0x3e63_ddff)));
+    assert_eq!(color(c.tokens(), "primary"), Some(Color::from_srgb_u32(0x3e63_ddff)));
+    assert_eq!(color(c.tokens(), "ring"), Some(Color::from_srgb_u32(0x3e63_ddff)));
     assert_eq!(
         sorted(&c.theme_changes().tokens),
         ["blue-9", "primary", "ring"]
@@ -149,29 +147,13 @@ fn a_modifier_switch_hands_on_exactly_what_resolve_changed() {
     c.install_theme();
     let changes = c.theme_changes().clone();
     assert_eq!(sorted(&changes.tokens), ["primary", "ring"]);
-    assert!(changes.roles.is_empty(), "{changes:?}");
     c.set_modifier("colorMode", "dark");
     c.install_theme();
     let changes = c.theme_changes().clone();
     assert_eq!(sorted(&changes.tokens), ["surface"]);
-    assert_eq!(sorted(&changes.roles), ["popover"]);
     // A pick of the context shown changes nothing.
     c.set_modifier("colorMode", "dark");
     assert!(!c.install_theme());
-}
-
-#[test]
-fn a_patch_that_only_remaps_a_role_is_a_changed_role() {
-    let mut c = themed();
-    c.update_tokens(Patch::new().role("popover", "overlay"));
-    c.install_theme();
-    let changes = c.theme_changes().clone();
-    assert!(changes.tokens.is_empty(), "{changes:?}");
-    assert_eq!(sorted(&changes.roles), ["popover"]);
-    assert_eq!(
-        c.tokens().role(role::POPOVER).map(Color::from),
-        Some(Color(0xeeee_eeff))
-    );
 }
 
 #[test]
@@ -255,25 +237,14 @@ fn ten_thousand_updates_of_one_name_leave_one_entry() {
 }
 
 #[test]
-fn a_reset_of_a_role_name_clears_its_mapping() {
+fn a_reset_of_a_token_clears_its_override() {
     let mut c = themed();
-    c.update_tokens(
-        Patch::new()
-            .role("popover", "overlay")
-            .value("surface", crate::Hsla::from(crate::color::rgb(0x111111))),
-    );
+    c.update_tokens(Patch::new().value("surface", crate::Hsla::from(crate::color::rgb(0x111111))));
     c.install_theme();
-    assert_eq!(c.tokens().role_name(role::POPOVER), "overlay");
-    // The name as a role: its mapping goes, the token `surface` stays.
-    c.reset_tokens(Some(&["popover".into()]));
-    c.install_theme();
-    assert_eq!(c.tokens().role_name(role::POPOVER), "surface");
-    assert!(c.app_patch().roles.is_empty());
-    assert_eq!(color(c.tokens(), "surface"), Some(Color(0x1111_11ff)));
-    // The name as a token.
+    assert_eq!(color(c.tokens(), "surface"), Some(Color::from_srgb_u32(0x1111_11ff)));
     c.reset_tokens(Some(&["surface".into()]));
     c.install_theme();
-    assert_eq!(color(c.tokens(), "surface"), Some(Color(0xffff_ffff)));
+    assert_eq!(color(c.tokens(), "surface"), Some(Color::from_srgb_u32(0xffff_ffff)));
     assert!(c.app_patch().is_empty());
 }
 
@@ -281,15 +252,11 @@ fn a_reset_of_a_role_name_clears_its_mapping() {
 fn a_full_reset_empties_the_patch_with_the_theme_overrides_entries() {
     let mut c = bare_core();
     assert!(
-        c.set_app_theme(
-            Some(DOCUMENT),
-            Some(r#"{ "values": { "gap": 6 }, "roles": { "popover": "overlay" } }"#),
-        )
-        .is_empty()
+        c.set_app_theme(Some(DOCUMENT), Some(r#"{ "values": { "gap": 6 } }"#))
+            .is_empty()
     );
     c.install_theme();
     assert_eq!(number(&c, "gap"), Some(6.0));
-    assert_eq!(c.tokens().role_name(role::POPOVER), "overlay");
     // Updates merge after `themeOverrides`' entries.
     c.update_tokens(Patch::new().value("gap", 7.0).value("radius-card", 12.0));
     c.install_theme();
@@ -300,7 +267,6 @@ fn a_full_reset_empties_the_patch_with_the_theme_overrides_entries() {
     assert!(c.app_patch().is_empty());
     assert_eq!(number(&c, "gap"), Some(4.0));
     assert_eq!(number(&c, "radius-card"), Some(8.0));
-    assert_eq!(c.tokens().role_name(role::POPOVER), "surface");
 }
 
 /// B7: a context may set any declared token, of any type.
@@ -364,10 +330,10 @@ fn b2_nested_scopes_keep_the_outer_patch_and_the_hosts_under_an_inner_pick() {
     );
     assert_eq!(outer.number("radius-card"), Some(20.0));
     assert_eq!(outer.number("gap"), Some(10.0));
-    assert_eq!(color(&outer, "primary"), Some(Color(0x0090_ffff)));
+    assert_eq!(color(&outer, "primary"), Some(Color::from_srgb_u32(0x0090_ffff)));
     assert_eq!(inner.number("radius-card"), Some(20.0));
     assert_eq!(inner.number("gap"), Some(10.0));
-    assert_eq!(color(&inner, "primary"), Some(Color(0x00a2_c7ff)));
+    assert_eq!(color(&inner, "primary"), Some(Color::from_srgb_u32(0x00a2_c7ff)));
     // The surface is as it was.
     assert_eq!(number(&c, "gap"), Some(4.0));
 }
@@ -387,9 +353,9 @@ fn b2_a_reference_whose_target_an_inner_scope_picks_resolves_for_its_subtree() {
         Some(&ScopeModifiers::new([("accent", "cyan")])),
         None,
     );
-    assert_eq!(color(&outer, "ring"), Some(Color(0x0090_ffff)));
-    assert_eq!(color(&inner, "primary"), Some(Color(0x1234_56ff)));
-    assert_eq!(color(&inner, "ring"), Some(Color(0x1234_56ff)));
+    assert_eq!(color(&outer, "ring"), Some(Color::from_srgb_u32(0x0090_ffff)));
+    assert_eq!(color(&inner, "primary"), Some(Color::from_srgb_u32(0x1234_56ff)));
+    assert_eq!(color(&inner, "ring"), Some(Color::from_srgb_u32(0x1234_56ff)));
     assert_eq!(inner.modifier("accent"), Some("cyan"));
     assert_eq!(outer.modifier("accent"), Some("blue"));
 }
@@ -416,7 +382,7 @@ fn a_scopes_bad_patch_entries_and_picks_are_reported_and_left_out() {
 /// The hex of a color token where it is read.
 fn hex(name: &str) -> String {
     match token(name) {
-        Some(Token::Color(c)) => format!("{:06x}", Color::from(c).0 >> 8),
+        Some(Token::Color(c)) => format!("{:06x}", Color::from(c).to_srgb_u32() >> 8),
         _ => "none".into(),
     }
 }
@@ -481,5 +447,65 @@ fn a_scopes_appearance_with_the_light_dark_pick_shows_the_dark_values() {
         "{texts:?}"
     );
     // The surface around them keeps its own.
-    assert_eq!(color(c.tokens(), "surface"), Some(Color(0xffff_ffff)));
+    assert_eq!(color(c.tokens(), "surface"), Some(Color::from_srgb_u32(0xffff_ffff)));
+}
+
+#[test]
+fn turn_1_ui_app_theme_flushes_before_class_resolution_with_no_unknown_classes() {
+    use std::sync::Arc;
+
+    use crate::{Op, Prop, Tag};
+
+    let doc_json = r##"{
+        "tokens": {
+            "surface-app": { "kind": "color", "value": "#1e293b" },
+            "inset7": { "kind": "number", "value": 28 },
+            "gap5": { "kind": "number", "value": 20 }
+        }
+    }"##;
+    let doc = Arc::new(nsh_theme::read(doc_json).document);
+    let mut c = bare_core();
+    for op in [
+        Op::SetProp {
+            id: ROOT_ID,
+            prop: Prop::UiAppTheme(Some(doc), None),
+        },
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        Op::SetProp {
+            id: 2,
+            prop: Prop::Class("bg-surface-app p-inset7 gap-gap5".into()),
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ] {
+        c.apply(op).unwrap();
+    }
+    // Pending theme was flushed before parsing the class op, so the cached
+    // entry has zero unknown classes on turn 1.
+    let (list, fresh) = c.test_classes("bg-surface-app p-inset7 gap-gap5");
+    assert!(!fresh, "class list should already be cached from turn 1");
+    assert!(list.unknown().is_empty(), "{:?}", list.unknown());
+
+    let batch = c.commit().unwrap();
+    assert_eq!(last_background(&batch), Some(Color::from_srgb_u32(0x1e29_3bff)));
+    let tokens_cmds = batch
+        .items
+        .iter()
+        .filter(|i| {
+            matches!(
+                i,
+                MountItem::Command {
+                    id: ROOT_ID,
+                    command: Command::Tokens(_)
+                }
+            )
+        })
+        .count();
+    assert_eq!(tokens_cmds, 1);
 }

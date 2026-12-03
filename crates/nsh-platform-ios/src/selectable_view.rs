@@ -309,8 +309,7 @@ fn scrolled_to(scroll: &UIScrollView, d: CGPoint) -> CGPoint {
 
 /// `color` at `alpha` of its opacity.
 fn faded(color: Color, alpha: f64) -> Color {
-    let a = (color.0 & 0xff) as f64 * alpha;
-    Color((color.0 & !0xff) | a.round().clamp(0.0, 255.0) as u32)
+    color.with_alpha(alpha as f32)
 }
 
 /// The last callback's selection and its position, including ancestor scrolling.
@@ -1617,7 +1616,7 @@ mod tests {
 
     #[test]
     fn faded_keeps_the_color() {
-        assert_eq!(faded(Color(0x0a84ffff), 0.2), Color(0x0a84ff33));
-        assert_eq!(faded(Color(0x0a84ff00), 0.2), Color(0x0a84ff00));
+        assert_eq!(faded(Color::from_srgb_u32(0x0a84ffff), 0.2), Color::from_srgb_u32(0x0a84ff33));
+        assert_eq!(faded(Color::from_srgb_u32(0x0a84ff00), 0.2), Color::from_srgb_u32(0x0a84ff00));
     }
 }

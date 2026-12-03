@@ -2847,7 +2847,10 @@ unsafe fn copy_property(cx: *mut JsContext, target: JsValue, source: JsValue, at
         if qjs::JS_GetOwnProperty(cx, &mut desc, source, atom) <= 0 {
             return;
         }
-        let flags = if desc.flags & qjs::JS_PROP_GETSET as c_int != 0 {
+        let is_getset = desc.flags
+            & (qjs::JS_PROP_GETSET | qjs::JS_PROP_HAS_GET | qjs::JS_PROP_HAS_SET) as c_int
+            != 0;
+        let flags = if is_getset {
             qjs::JS_PROP_HAS_GET | qjs::JS_PROP_HAS_SET
         } else {
             qjs::JS_PROP_HAS_VALUE | qjs::JS_PROP_HAS_WRITABLE | qjs::JS_PROP_WRITABLE
@@ -4392,6 +4395,11 @@ pub(crate) const RT_EXPORTS: &[crate::modules::Item] = &[
     (
         "anchor",
         Export::Function(crate::dev_source::anchor, 3),
+        Ts::Internal,
+    ),
+    (
+        "propOverride",
+        Export::Function(crate::dev_source::prop_override, 4),
         Ts::Internal,
     ),
 ];

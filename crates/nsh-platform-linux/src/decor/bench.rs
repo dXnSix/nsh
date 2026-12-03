@@ -46,20 +46,20 @@ fn run() {
                 {
                     let mut state = card.state_mut();
                     state.frame = crate::gtk_test::frame(0.0, 0.0, 110.0, 70.0);
-                    state.style.background_color = Color(0x3366_ccff);
+                    state.style.background_color = Color::from_srgb_u32(0x3366_ccff);
                     state.style.border_radius = Points(20.0);
                     state.style.continuous_corners = continuous;
                     if scene == "clip-border" {
                         state.style.overflow_hidden = true;
                         state.style.borders.widths = nsh_core::geometry::Edges::all(Points(2.0));
-                        state.style.borders.colors = [Color(0xffcc_00ff); 4];
+                        state.style.borders.colors = [Color::from_srgb_u32(0xffcc_00ff); 4];
                     }
                     if scene == "shadow" {
                         let mut effects = nsh_core::Effects::default();
                         effects.box_shadows.push(nsh_core::BoxShadow {
                             offset_y: Points(2.0),
                             blur: Points(8.0),
-                            color: Color(0x0000_0066),
+                            color: Color::from_srgb_u32(0x0000_0066),
                             ..Default::default()
                         });
                         state.style.effects = Some(std::sync::Arc::new(effects));
@@ -68,7 +68,7 @@ fn run() {
                 if scene == "clip-border" {
                     let child = NshView::new(ix + 101, nsh_core::ViewKind::View);
                     child.state_mut().frame = crate::gtk_test::frame(-10.0, 0.0, 80.0, 35.0);
-                    child.state_mut().style.background_color = Color(0xcc33_66ff);
+                    child.state_mut().style.background_color = Color::from_srgb_u32(0xcc33_66ff);
                     child.set_parent(&card);
                 }
                 card.set_size_request(110, 70);

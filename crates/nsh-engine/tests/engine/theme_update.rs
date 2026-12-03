@@ -21,7 +21,7 @@ fn backgrounds(batches: &[MountBatch]) -> Vec<Color> {
         .iter()
         .flat_map(|b| &b.items)
         .filter_map(|item| match item {
-            MountItem::ViewStyle { style, .. } if style.background_color.0 & 0xff != 0 => {
+            MountItem::ViewStyle { style, .. } if !style.background_color.is_transparent() => {
                 Some(style.background_color)
             }
             _ => None,
@@ -145,12 +145,12 @@ fn update_theme_and_reset_theme_change_some_tokens_while_it_runs() {
     assert_eq!(
         backgrounds(&batches),
         [
-            Color(0x123456ff),
-            Color(0x00ff00ff),
-            Color(0xffff00ff),
-            Color(0x00ffffff),
-            Color(0x123456ff),
-            Color(0xabcdefff),
+            Color::from_srgb_u32(0x123456ff),
+            Color::from_srgb_u32(0x00ff00ff),
+            Color::from_srgb_u32(0xffff00ff),
+            Color::from_srgb_u32(0x00ffffff),
+            Color::from_srgb_u32(0x123456ff),
+            Color::from_srgb_u32(0xabcdefff),
         ]
     );
 }
@@ -208,7 +208,7 @@ fn a_rust_app_updates_and_resets_its_tokens() {
     let seen = collect(&rx);
     assert_eq!(
         backgrounds(&seen),
-        [Color(0x0000ffff), Color(0xff0000ff), Color(0x0000ffff)]
+        [Color::from_srgb_u32(0x0000ffff), Color::from_srgb_u32(0xff0000ff), Color::from_srgb_u32(0x0000ffff)]
     );
 }
 

@@ -45,7 +45,10 @@ use std::{
     collections::{HashMap, VecDeque},
     io::{BufRead, BufReader, Write},
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Poll, Waker},
     time::{Duration, Instant},
 };
@@ -64,6 +67,68 @@ pub const SOCKET: &str = "NSH_DESIGN_SOCKET";
 /// tool listening on a TCP port (any process of the machine can connect to
 /// one) knows the connection is the app it started. It is never logged.
 pub const TOKEN: &str = "NSH_DESIGN_TOKEN";
+
+/// The id of the live mounted design window (`Window.open`'s `id`) targeted by
+/// direct low-latency `design.overrideNode` and `design.mountedBoxes` RPCs.
+pub const MOUNT_WINDOW: &str = "mounted";
+
+/// Callback installed by `nsh-js` on the JS engine thread to apply or clear
+/// reactive TSX component prop overrides for a source-stamped call site
+/// (`"<module>:<line>:<column>"`). Passing `None` clears overrides for `stamp`.
+/// Returns `true` when the override map accepted the update.
+pub type JsPropOverrideHook =
+    Box<dyn Fn(&str, Option<&serde_json::Map<String, JsonValue>>) -> bool>;
+
+thread_local! {
+    static JS_PROP_OVERRIDE_HOOK: std::cell::RefCell<Option<JsPropOverrideHook>> =
+        const { std::cell::RefCell::new(None) };
+    static LIVE_JS_PROP_STAMPS: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// Registers (or clears with `None`) the current thread's dev reactive TSX
+/// prop-override handler invoked by `design.overrideJsProps(stamp, props)`.
+/// Returns the previous handler, if any.
+pub fn set_js_prop_override_hook(hook: Option<JsPropOverrideHook>) -> Option<JsPropOverrideHook> {
+    LIVE_JS_PROP_STAMPS.with_borrow_mut(|stamps| stamps.clear());
+    JS_PROP_OVERRIDE_HOOK.with_borrow_mut(|slot| std::mem::replace(slot, hook))
+}
+
+/// Dispatches a `design.overrideJsProps(stamp, props)` call to the registered
+/// JS prop-override hook on the current thread. Returns `false` when no hook is
+/// registered or in builds without feature `inspect`.
+pub fn override_js_props(stamp: &str, props: Option<&serde_json::Map<String, JsonValue>>) -> bool {
+    if !cfg!(feature = "inspect") {
+        return false;
+    }
+    // Temporarily take the hook so re-entrant JS execution can never panic on
+    // a held `RefCell` borrow.
+    let hook = JS_PROP_OVERRIDE_HOOK.with_borrow_mut(Option::take);
+    let Some(hook) = hook else {
+        return false;
+    };
+    let applied = hook(stamp, props);
+    JS_PROP_OVERRIDE_HOOK.with_borrow_mut(|slot| {
+        if slot.is_none() {
+            *slot = Some(hook);
+        }
+    });
+    if applied {
+        LIVE_JS_PROP_STAMPS.with_borrow_mut(|stamps| {
+            if props.is_some() {
+                stamps.insert(stamp.to_owned());
+            } else {
+                stamps.remove(stamp);
+            }
+        });
+    }
+    applied
+}
+
+#[cfg(feature = "inspect")]
+fn has_live_js_prop_overrides() -> bool {
+    LIVE_JS_PROP_STAMPS.with_borrow(|stamps| !stamps.is_empty())
+}
 
 /// The tool's messages that are a window's input, which the platform
 /// delivers: `{"pointer":{"id","kind":"down|drag|up|move","x","y"}}` (points
@@ -208,11 +273,47 @@ fn send_line(message: &JsonValue) {
     }
 }
 
+/// Extracts the target item id from a `resizeMounted` message, if `message` is one.
+fn resize_mounted_id(message: &JsonValue) -> Option<&str> {
+    message
+        .get("resizeMounted")
+        .and_then(|v| v.get("id"))
+        .and_then(JsonValue::as_str)
+}
+
+/// Pushes `message` into the design inbox, coalescing any superseded `resizeMounted` messages so
+/// high-frequency drag-resize never builds up a FIFO backlog of stale intermediate sizes.
+fn coalesce_inbox(queue: &mut VecDeque<JsonValue>, message: JsonValue) {
+    if let Some(id) = resize_mounted_id(&message) {
+        let target = id.to_owned();
+        queue.retain(|existing| resize_mounted_id(existing) != Some(target.as_str()));
+        queue.push_back(message);
+        return;
+    }
+    if message.get("unmount").is_some() || message.get("reset").is_some() {
+        queue.retain(|existing| resize_mounted_id(existing).is_none());
+        queue.push_back(message);
+        return;
+    }
+    let superseded_id = message
+        .get("mount")
+        .or_else(|| message.get("pictureBatch"))
+        .or_else(|| message.get("picture"))
+        .and_then(|v| v.get("spec"))
+        .and_then(|s| s.get("id"))
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned);
+    if let Some(target) = superseded_id {
+        queue.retain(|existing| resize_mounted_id(existing) != Some(target.as_str()));
+    }
+    queue.push_back(message);
+}
+
 /// Hands the app a message of the tool's, from any thread.
 pub fn deliver(message: JsonValue) {
     let waiting = {
         let mut inbox = INBOX.lock().unwrap_or_else(|e| e.into_inner());
-        inbox.messages.push_back(message);
+        coalesce_inbox(&mut inbox.messages, message);
         std::mem::take(&mut inbox.waiting)
     };
     for waker in waiting {
@@ -512,6 +613,17 @@ pub struct SettleAsk {
     pub reply: Reply<Result<Settled, Failure>>,
 }
 
+/// Pixel byte order of a captured picture (always 8 bits per channel,
+/// premultiplied sRGB, rows from the top, no padding).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PictureFormat {
+    /// Native premultiplied BGRA8 (`[B, G, R, A]` per pixel).
+    #[default]
+    Bgra,
+    /// Legacy premultiplied RGBA8 (`[R, G, B, A]` per pixel).
+    Rgba,
+}
+
 /// [`picture`]'s question to the platform: once the batches the core has
 /// sent are applied and a frame has followed them, draw window `window`'s
 /// content (only `rect` of it, in the content's points from its top left,
@@ -528,9 +640,21 @@ pub struct PictureAsk {
     pub rect: Option<Bounds<Points>>,
     /// The file written.
     pub path: PathBuf,
+    /// True when `design.setOverrides` changed any node immediately before
+    /// this capture, so the platform must wait for the new layout/frame.
+    pub overrides_changed: bool,
     /// The picture's size in pixels, or why there is none
     /// ([`codes::NO_WINDOW`], [`codes::RECT_OUTSIDE`], [`codes::PATH`]).
     pub reply: Reply<Result<Drawn, Failure>>,
+}
+
+/// One tile target of [`PictureBatchAsk`] and [`PictureBatchOptions`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PictureTileTarget {
+    /// The part of the window's content to draw, in points from its top left.
+    pub rect: Bounds<Points>,
+    /// The absolute file path to write this tile's raw pixels to.
+    pub path: PathBuf,
 }
 
 /// What a platform drew ([`PictureAsk`]).
@@ -542,14 +666,405 @@ pub struct Drawn {
     pub height: u32,
 }
 
-/// The platform's part of [`settled`] and [`picture`]: each takes its
-/// question on the engine's thread and answers it later, from its main
-/// thread ([`Reply`]).
+/// One tile drawn by the platform ([`PictureBatchAsk`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrawnTile {
+    /// The file written (matching [`PictureTileTarget::path`]).
+    pub path: PathBuf,
+    /// Its width in pixels.
+    pub width: u32,
+    /// Its height in pixels.
+    pub height: u32,
+}
+
+/// [`picture_batch`]'s question to the platform: draw every tile in `tiles`
+/// of window `window` at `scale` pixels a point (in a single union-rect
+/// capture chunked at `<= 4096 x 4096` pixels), write each tile's raw
+/// premultiplied sRGB pixels in `format` to its `path` in parallel on
+/// background worker threads, and answer with the drawn tile sizes in
+/// request order.
+pub struct PictureBatchAsk {
+    /// The window's id (`Window.open`'s).
+    pub window: String,
+    /// Pixels a point.
+    pub scale: f64,
+    /// The tiles to draw and write, in request order.
+    pub tiles: Vec<PictureTileTarget>,
+    /// Output pixel byte order (`Bgra` by default, or `Rgba`).
+    pub format: PictureFormat,
+    /// True when `design.setOverrides` changed any node immediately before
+    /// this capture, so the platform must wait for the new layout/frame.
+    pub overrides_changed: bool,
+    /// The drawn tiles in request order, or why the batch failed.
+    pub reply: Reply<Result<Vec<DrawnTile>, Failure>>,
+}
+
+/// Maximum width or height (in pixels) of one union-rect capture chunk.
+pub const MAX_BATCH_CHUNK_PX: u32 = 4096;
+
+/// One requested tile positioned inside a [`TileChunk`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedTile {
+    /// Original index in [`PictureBatchAsk::tiles`].
+    pub index: usize,
+    /// Output file path.
+    pub path: PathBuf,
+    /// Horizontal offset inside the chunk's pixel buffer (pixels).
+    pub off_x: u32,
+    /// Vertical offset inside the chunk's pixel buffer (pixels).
+    pub off_y: u32,
+    /// Width of this tile (pixels).
+    pub width: u32,
+    /// Height of this tile (pixels).
+    pub height: u32,
+}
+
+/// A union-rect chunk of tiles to rasterize in a single UI-thread pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileChunk {
+    /// Chunk top-left in scaled window pixels (`(origin_x * scale, origin_y * scale)`).
+    pub px_origin: (i64, i64),
+    /// Chunk dimensions in pixels (`width`, `height`).
+    pub px_size: (u32, u32),
+    /// Tiles sliced out of this chunk.
+    pub tiles: Vec<PlannedTile>,
+}
+
+/// Partitions `tiles` at `scale` into union-rect [`TileChunk`]s whose pixel
+/// dimensions do not exceed `max_chunk_px` on either axis (unless a single
+/// tile itself exceeds `max_chunk_px`, in which case it gets its own chunk).
+pub fn plan_chunks(tiles: &[PictureTileTarget], scale: f64, max_chunk_px: u32) -> Vec<TileChunk> {
+    if tiles.is_empty() {
+        return Vec::new();
+    }
+    let max_side = i64::from(max_chunk_px.max(1));
+
+    struct TileBox {
+        index: usize,
+        x0: i64,
+        y0: i64,
+        x1: i64,
+        y1: i64,
+        width: u32,
+        height: u32,
+    }
+
+    let mut boxes: Vec<TileBox> = tiles
+        .iter()
+        .enumerate()
+        .map(|(index, t)| {
+            let x0 = (f64::from(t.rect.origin.x.0) * scale).round() as i64;
+            let y0 = (f64::from(t.rect.origin.y.0) * scale).round() as i64;
+            let width = (f64::from(t.rect.size.width.0) * scale).round().max(1.0) as u32;
+            let height = (f64::from(t.rect.size.height.0) * scale).round().max(1.0) as u32;
+            TileBox {
+                index,
+                x0,
+                y0,
+                x1: x0 + i64::from(width),
+                y1: y0 + i64::from(height),
+                width,
+                height,
+            }
+        })
+        .collect();
+    boxes.sort_by_key(|b| (b.y0, b.x0, b.index));
+
+    struct OpenChunk {
+        x0: i64,
+        y0: i64,
+        x1: i64,
+        y1: i64,
+        items: Vec<TileBox>,
+    }
+
+    let mut chunks: Vec<OpenChunk> = Vec::new();
+    for tb in boxes {
+        let mut best: Option<(usize, i64)> = None;
+        for (ci, c) in chunks.iter().enumerate() {
+            let nx0 = c.x0.min(tb.x0);
+            let ny0 = c.y0.min(tb.y0);
+            let nx1 = c.x1.max(tb.x1);
+            let ny1 = c.y1.max(tb.y1);
+            let nw = nx1 - nx0;
+            let nh = ny1 - ny0;
+            if nw <= max_side && nh <= max_side {
+                let prev_area = (c.x1 - c.x0) * (c.y1 - c.y0);
+                let growth = nw * nh - prev_area;
+                if best.is_none_or(|(_, best_growth)| growth < best_growth) {
+                    best = Some((ci, growth));
+                }
+            }
+        }
+        if let Some((ci, _)) = best {
+            let c = &mut chunks[ci];
+            c.x0 = c.x0.min(tb.x0);
+            c.y0 = c.y0.min(tb.y0);
+            c.x1 = c.x1.max(tb.x1);
+            c.y1 = c.y1.max(tb.y1);
+            c.items.push(tb);
+        } else {
+            chunks.push(OpenChunk {
+                x0: tb.x0,
+                y0: tb.y0,
+                x1: tb.x1,
+                y1: tb.y1,
+                items: vec![tb],
+            });
+        }
+    }
+
+    chunks
+        .into_iter()
+        .map(|c| {
+            let px_w = (c.x1 - c.x0).max(1) as u32;
+            let px_h = (c.y1 - c.y0).max(1) as u32;
+            let planned = c
+                .items
+                .into_iter()
+                .map(|tb| PlannedTile {
+                    index: tb.index,
+                    path: tiles[tb.index].path.clone(),
+                    off_x: (tb.x0 - c.x0) as u32,
+                    off_y: (tb.y0 - c.y0) as u32,
+                    width: tb.width,
+                    height: tb.height,
+                })
+                .collect();
+            TileChunk {
+                px_origin: (c.x0, c.y0),
+                px_size: (px_w, px_h),
+                tiles: planned,
+            }
+        })
+        .collect()
+}
+
+/// Slices a single [`PlannedTile`] out of a chunk buffer and writes it to
+/// `tile.path` in `dst_format`.
+fn slice_and_write_tile(
+    chunk_pixels: &[u8],
+    chunk_size: (u32, u32),
+    tile: &PlannedTile,
+    src_format: PictureFormat,
+    dst_format: PictureFormat,
+) -> Result<DrawnTile, Failure> {
+    let write_err = |e: std::io::Error| {
+        Failure::new(
+            codes::PATH,
+            format!("cannot write the picture to {}: {e}", tile.path.display()),
+        )
+    };
+    let (cw, ch) = chunk_size;
+    // Fast path: the tile covers the entire chunk in the same pixel format.
+    if tile.off_x == 0
+        && tile.off_y == 0
+        && tile.width == cw
+        && tile.height == ch
+        && src_format == dst_format
+    {
+        std::fs::write(&tile.path, chunk_pixels).map_err(write_err)?;
+        return Ok(DrawnTile {
+            path: tile.path.clone(),
+            width: tile.width,
+            height: tile.height,
+        });
+    }
+    let row_bytes = (tile.width as usize) * 4;
+    let chunk_stride = (cw as usize) * 4;
+    let mut out = vec![0u8; row_bytes * (tile.height as usize)];
+    if src_format == dst_format {
+        for row in 0..(tile.height as usize) {
+            let src_start =
+                ((tile.off_y as usize) + row) * chunk_stride + (tile.off_x as usize) * 4;
+            let dst_start = row * row_bytes;
+            out[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&chunk_pixels[src_start..src_start + row_bytes]);
+        }
+    } else {
+        for row in 0..(tile.height as usize) {
+            let src_start =
+                ((tile.off_y as usize) + row) * chunk_stride + (tile.off_x as usize) * 4;
+            let dst_start = row * row_bytes;
+            let src = &chunk_pixels[src_start..src_start + row_bytes];
+            let dst = &mut out[dst_start..dst_start + row_bytes];
+            for (to, from) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+            {
+                *to = [from[2], from[1], from[0], from[3]];
+            }
+        }
+    }
+    std::fs::write(&tile.path, &out).map_err(write_err)?;
+    Ok(DrawnTile {
+        path: tile.path.clone(),
+        width: tile.width,
+        height: tile.height,
+    })
+}
+
+type BatchReply = Reply<Result<Vec<DrawnTile>, Failure>>;
+
+struct BatchCompletion {
+    remaining: AtomicUsize,
+    results: Mutex<Vec<Option<Result<DrawnTile, Failure>>>>,
+    reply: Mutex<Option<BatchReply>>,
+}
+
+struct SliceJob {
+    pixels: Arc<Vec<u8>>,
+    chunk_size: (u32, u32),
+    tile: PlannedTile,
+    src_format: PictureFormat,
+    dst_format: PictureFormat,
+    completion: Arc<BatchCompletion>,
+}
+
+struct SlicePool {
+    queue: Arc<(Mutex<VecDeque<SliceJob>>, Condvar)>,
+}
+
+impl SlicePool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<SlicePool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let queue = Arc::new((Mutex::new(VecDeque::<SliceJob>::new()), Condvar::new()));
+            let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
+            for i in 0..workers {
+                let shared = queue.clone();
+                let _ = std::thread::Builder::new()
+                    .name(format!("nsh-picture-slice-{i}"))
+                    .spawn(move || {
+                        loop {
+                            let job = {
+                                let (lock, cvar) = &*shared;
+                                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if let Some(job) = q.pop_front() {
+                                        break job;
+                                    }
+                                    q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+                                }
+                            };
+                            let res = slice_and_write_tile(
+                                &job.pixels,
+                                job.chunk_size,
+                                &job.tile,
+                                job.src_format,
+                                job.dst_format,
+                            );
+                            {
+                                let mut results = job
+                                    .completion
+                                    .results
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                results[job.tile.index] = Some(res);
+                            }
+                            if job.completion.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                let reply = job
+                                    .completion
+                                    .reply
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .take();
+                                if let Some(reply) = reply {
+                                    let mut results = job
+                                        .completion
+                                        .results
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    let mut drawn = Vec::with_capacity(results.len());
+                                    let mut err = None;
+                                    for slot in results.iter_mut() {
+                                        match slot.take() {
+                                            Some(Ok(tile)) => drawn.push(tile),
+                                            Some(Err(failure)) => {
+                                                err = Some(failure);
+                                                break;
+                                            }
+                                            None => {
+                                                err = Some(Failure::new(
+                                                    codes::UNAVAILABLE,
+                                                    "missing tile result",
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    reply.send(match err {
+                                        Some(e) => Err(e),
+                                        None => Ok(drawn),
+                                    });
+                                }
+                            }
+                        }
+                    });
+            }
+            SlicePool { queue }
+        })
+    }
+
+    fn submit(&self, jobs: Vec<SliceJob>) {
+        let (lock, cvar) = &*self.queue;
+        {
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.extend(jobs);
+        }
+        cvar.notify_all();
+    }
+}
+
+/// Hands captured union-chunk pixel buffers to the background worker thread
+/// pool to slice and write every tile in parallel without blocking the UI
+/// thread, then sends the ordered results to `reply`.
+pub fn finish_picture_batch(
+    captured: Vec<(TileChunk, Vec<u8>)>,
+    total_tiles: usize,
+    src_format: PictureFormat,
+    dst_format: PictureFormat,
+    reply: Reply<Result<Vec<DrawnTile>, Failure>>,
+) {
+    if total_tiles == 0 {
+        reply.send(Ok(Vec::new()));
+        return;
+    }
+    let completion = Arc::new(BatchCompletion {
+        remaining: AtomicUsize::new(total_tiles),
+        results: Mutex::new((0..total_tiles).map(|_| None).collect()),
+        reply: Mutex::new(Some(reply)),
+    });
+    let mut jobs = Vec::with_capacity(total_tiles);
+    for (chunk, pixels) in captured {
+        let shared = Arc::new(pixels);
+        let chunk_size = chunk.px_size;
+        for tile in chunk.tiles {
+            jobs.push(SliceJob {
+                pixels: shared.clone(),
+                chunk_size,
+                tile,
+                src_format,
+                dst_format,
+                completion: completion.clone(),
+            });
+        }
+    }
+    SlicePool::global().submit(jobs);
+}
+
+/// The platform's part of [`settled`], [`picture`], and [`picture_batch`]:
+/// each takes its question on the engine's thread and answers it later,
+/// from its main thread or worker threads ([`Reply`]).
 pub struct PictureHooks {
     /// Settles a window by [`Settling`]'s rule.
     pub settled: Box<dyn Fn(SettleAsk) + Send + Sync>,
     /// Draws a window ([`PictureAsk`]).
     pub picture: Box<dyn Fn(PictureAsk) + Send + Sync>,
+    /// Draws a batch of tiles from one window ([`PictureBatchAsk`]).
+    pub picture_batch: Box<dyn Fn(PictureBatchAsk) + Send + Sync>,
 }
 
 static PICTURES: OnceLock<PictureHooks> = OnceLock::new();
@@ -701,12 +1216,144 @@ pub async fn settled(window: &str) -> Result<Settled, JsError> {
     if crate::element::dev_window(window).await.is_none() {
         return Err(no_window(window));
     }
+    // When only live `MOUNT_WINDOW` overrides are active (no offscreen picture
+    // batch overrides), the live window already committed above; skip the
+    // 50 ms–1 s offscreen capture quiet delay.
+    #[cfg(feature = "inspect")]
+    if window == MOUNT_WINDOW && layers::only_live_mounted_overrides() {
+        return Ok(Settled { timed_out: false });
+    }
     let (reply, answer) = Reply::pair();
     (hooks.settled)(SettleAsk {
         window: window.to_owned(),
         reply,
     });
     answer.await.ok_or_else(unanswered)?.map_err(Into::into)
+}
+
+/// A batch of pictures of a window ([`picture_batch`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PictureBatch {
+    /// Drawn tiles in the same order as [`PictureBatchOptions::tiles`].
+    pub tiles: Vec<DrawnTile>,
+    /// The full tree of the window's root, or empty when `include_layers` is false.
+    pub layers: Vec<JsonValue>,
+    /// The source modules used by `layers`, or empty when `include_layers` is false.
+    pub modules: Vec<String>,
+}
+
+/// How [`picture_batch`] draws.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PictureBatchOptions {
+    /// Pixels a point, above 0 (at most 16).
+    pub scale: f64,
+    /// Tiles to draw and write, in order.
+    pub tiles: Vec<PictureTileTarget>,
+    /// Instances whose key or call site contains it are left out of the
+    /// layers, as `design.layers`' `hide`.
+    pub hide: Option<String>,
+    /// Whether to extract `layers` and `modules` (default `true`).
+    pub include_layers: bool,
+    /// Output pixel byte order (default [`PictureFormat::Bgra`]).
+    pub format: PictureFormat,
+}
+
+impl PictureBatchOptions {
+    /// `{ scale, tiles: [{ rect, path }], hide?, includeLayers?, format? }`,
+    /// as the script gives them.
+    fn from_json(options: &JsonValue) -> Result<Self, JsError> {
+        let invalid = |what: &str| {
+            JsError::Type(format!("nsh/design: pictureBatch takes {what}"))
+                .with_code(codes::INVALID)
+        };
+        let scale = options["scale"]
+            .as_f64()
+            .ok_or_else(|| invalid("a scale (a number)"))?;
+        let raw_tiles = options["tiles"]
+            .as_array()
+            .ok_or_else(|| invalid("tiles (an array of { rect, path })"))?;
+        let mut tiles = Vec::with_capacity(raw_tiles.len());
+        for tile in raw_tiles {
+            let path = tile["path"]
+                .as_str()
+                .ok_or_else(|| invalid("each tile to have a path (a string)"))?;
+            let rect = &tile["rect"];
+            let n = |key: &str| {
+                rect[key].as_f64().ok_or_else(|| {
+                    invalid("each tile to have a rect of numbers: { x, y, width, height }")
+                })
+            };
+            tiles.push(PictureTileTarget {
+                rect: crate::geometry::bounds(
+                    crate::geometry::point(Points(n("x")? as f32), Points(n("y")? as f32)),
+                    crate::geometry::size(Points(n("width")? as f32), Points(n("height")? as f32)),
+                ),
+                path: PathBuf::from(path),
+            });
+        }
+        let hide = match &options["hide"] {
+            JsonValue::Null => None,
+            hide => Some(
+                hide.as_str()
+                    .ok_or_else(|| invalid("a hide that is a string"))?
+                    .to_owned(),
+            ),
+        };
+        let include_layers = match &options["includeLayers"] {
+            JsonValue::Null => true,
+            value => value
+                .as_bool()
+                .ok_or_else(|| invalid("includeLayers to be a boolean"))?,
+        };
+        let format = match &options["format"] {
+            JsonValue::Null => PictureFormat::Bgra,
+            value => match value.as_str() {
+                Some("bgra") => PictureFormat::Bgra,
+                Some("rgba") => PictureFormat::Rgba,
+                _ => return Err(invalid("format to be \"bgra\" or \"rgba\"")),
+            },
+        };
+        Ok(Self {
+            scale,
+            tiles,
+            hide,
+            include_layers,
+            format,
+        })
+    }
+
+    /// Checks scale, paths, and rects of every tile.
+    fn check(&self) -> Result<(), JsError> {
+        let invalid =
+            |what: String| JsError::Range(format!("nsh/design: {what}")).with_code(codes::INVALID);
+        if !(self.scale.is_finite() && self.scale > 0.0 && self.scale <= 16.0) {
+            return Err(invalid(format!(
+                "a picture's scale is above 0 and at most 16, not {}",
+                self.scale
+            )));
+        }
+        for tile in &self.tiles {
+            if !tile.path.is_absolute() {
+                return Err(invalid("a picture's path is absolute".to_owned()));
+            }
+            let rect = tile.rect;
+            let numbers = [
+                rect.origin.x.0,
+                rect.origin.y.0,
+                rect.size.width.0,
+                rect.size.height.0,
+            ];
+            if numbers.iter().any(|n| !n.is_finite())
+                || rect.size.width.0 <= 0.0
+                || rect.size.height.0 <= 0.0
+            {
+                return Err(invalid(
+                    "a picture's rect has a size above 0 in finite points".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Draws window `window` (`Window.open`'s `id`) as [`PictureAsk`] says,
@@ -726,7 +1373,7 @@ pub async fn picture(window: &str, options: &PictureOptions) -> Result<Picture, 
         let root = crate::element::dev_window(window)
             .await
             .ok_or_else(|| no_window(window))?;
-        let (layers, modules) = layers::window(root, options.hide.as_deref())
+        let (layers, modules, overrides_changed) = layers::window(root, options.hide.as_deref())
             .await
             .ok_or_else(|| no_window(window))?;
         let (reply, answer) = Reply::pair();
@@ -735,12 +1382,69 @@ pub async fn picture(window: &str, options: &PictureOptions) -> Result<Picture, 
             scale: options.scale,
             rect: options.rect,
             path: options.path.clone(),
+            overrides_changed,
             reply,
         });
         let drawn = answer.await.ok_or_else(unanswered)??;
         Ok(Picture {
             width: drawn.width,
             height: drawn.height,
+            layers,
+            modules,
+        })
+    }
+    #[cfg(not(feature = "inspect"))]
+    {
+        let _ = (hooks, window);
+        Err(Failure::new(codes::NOT_ACTIVE, "pictures need the dev hooks").into())
+    }
+}
+
+/// Draws a batch of tiles from window `window` (`Window.open`'s `id`) as
+/// [`PictureBatchAsk`] says, rasterizing each `<= 4096 x 4096` union chunk
+/// in one pass on the UI thread and slicing/writing all tiles in parallel on
+/// background worker threads. When `options.include_layers` is `false`,
+/// layer tree and module extraction are skipped completely.
+pub async fn picture_batch(
+    window: &str,
+    options: &PictureBatchOptions,
+) -> Result<PictureBatch, JsError> {
+    let hooks = pictures()?;
+    options.check()?;
+    #[cfg(feature = "inspect")]
+    {
+        let root = crate::element::dev_window(window)
+            .await
+            .ok_or_else(|| no_window(window))?;
+        let (layers, modules, overrides_changed) = if options.include_layers {
+            layers::window(root, options.hide.as_deref())
+                .await
+                .ok_or_else(|| no_window(window))?
+        } else {
+            let changed = layers::apply_window_overrides(root)
+                .await
+                .ok_or_else(|| no_window(window))?;
+            (Vec::new(), Vec::new(), changed)
+        };
+        if options.tiles.is_empty() {
+            return Ok(PictureBatch {
+                tiles: Vec::new(),
+                layers,
+                modules,
+            });
+        }
+        let (reply, answer) = Reply::pair();
+        (hooks.picture_batch)(PictureBatchAsk {
+            window: window.to_owned(),
+            scale: options.scale,
+            tiles: options.tiles.clone(),
+            format: options.format,
+            overrides_changed,
+            reply,
+        });
+        let tiles = answer.await.ok_or_else(unanswered)??;
+        Ok(PictureBatch {
+            tiles,
             layers,
             modules,
         })
@@ -862,6 +1566,36 @@ impl Design {
         layers::set_overrides(&overrides);
     }
 
+    /// Puts a live override on node `node_id` inside the mounted live window
+    /// (`"mounted"`), or clears it when `layer` is `null` (restoring the node's
+    /// authored classes, inline style, text and Rust host props). Never walks
+    /// the layer tree or touches offscreen picture pool windows. Returns
+    /// whether the node existed in the mounted window.
+    pub(crate) async fn override_node(node_id: f64, layer: Option<JsonValue>) -> bool {
+        layers::override_node(node_id, layer.as_ref()).await
+    }
+
+    /// Reads committed post-layout bounds (`{ id, x, y, width, height }[]`) for
+    /// nodes inside the mounted live window (`"mounted"`), filtered to `ids`
+    /// when provided (or all laid-out descendants when omitted or `null`).
+    pub(crate) async fn mounted_boxes(ids: Option<Vec<f64>>) -> JsonValue {
+        layers::mounted_boxes(ids.as_deref()).await
+    }
+
+    /// Updates or clears (`props === null`) the dev reactive prop-override map
+    /// for an inner workspace TSX component call site identified by `stamp`
+    /// (`"<module>:<line>:<column>"`). Runs synchronously on the JS engine
+    /// thread and returns `false` when no JS prop-override hook is registered
+    /// or in builds without `inspect`.
+    pub(crate) fn override_js_props(stamp: String, props: Option<JsonValue>) -> bool {
+        let map = match props {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::Object(map)) => Some(map),
+            Some(_) => return false,
+        };
+        override_js_props(&stamp, map.as_ref())
+    }
+
     /// Resolves once window `id` (`Window.open`'s) has been quiet for 50 ms
     /// (no batch applied, no animation that ends by itself running;
     /// animations that loop forever do not count), at most 1 s: `{
@@ -899,6 +1633,39 @@ impl Design {
             "modules": picture.modules,
         }))
     }
+
+    /// Draws a batch of tiles of window `id`'s content at `scale` pixels a
+    /// point into the files named in `options.tiles` (`{ rect, path }[]`) in
+    /// one union-rect capture pass per `<= 4096 x 4096` pixel chunk, slicing
+    /// and writing tiles in parallel on background worker threads. Pixels
+    /// are raw 8-bit premultiplied sRGB (`format`: `"bgra"` by default, or
+    /// `"rgba"`), rows from the top, no padding. Set `includeLayers: false`
+    /// to skip layer tree and module extraction (returns empty `layers` and
+    /// `modules`). Resolves to `{ tiles: [{ path, width, height }], layers,
+    /// modules }`. Rejects with the same error `code`s as `picture()`.
+    pub(crate) async fn picture_batch(
+        id: String,
+        options: JsonValue,
+    ) -> Result<JsonValue, JsError> {
+        let options = PictureBatchOptions::from_json(&options)?;
+        let batch = picture_batch(&id, &options).await?;
+        let tiles: Vec<JsonValue> = batch
+            .tiles
+            .into_iter()
+            .map(|t| {
+                serde_json::json!({
+                    "path": t.path.to_string_lossy(),
+                    "width": t.width,
+                    "height": t.height,
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "tiles": tiles,
+            "layers": batch.layers,
+            "modules": batch.modules,
+        }))
+    }
 }
 
 pub(crate) mod layers {
@@ -923,8 +1690,23 @@ pub(crate) mod layers {
     #[cfg(not(feature = "inspect"))]
     pub(crate) fn set_overrides(_overrides: &JsonValue) {}
 
+    #[cfg(not(feature = "inspect"))]
+    pub(crate) async fn override_node(_node_id: f64, _layer: Option<&JsonValue>) -> bool {
+        false
+    }
+
+    #[cfg(not(feature = "inspect"))]
+    pub(crate) async fn mounted_boxes(_ids: Option<&[f64]>) -> JsonValue {
+        JsonValue::Array(Vec::new())
+    }
+
     #[cfg(feature = "inspect")]
-    pub(crate) use shown::{detail, layers, set_overrides, window};
+    pub(crate) use shown::{
+        apply_window_overrides, detail, layers, mounted_boxes, only_live_mounted_overrides,
+        override_node, set_overrides, window,
+    };
+    #[cfg(all(feature = "inspect", test))]
+    pub(crate) use shown::{parse_live_override, style_patch_from_json};
 
     #[cfg(feature = "inspect")]
     mod shown {
@@ -941,19 +1723,215 @@ pub(crate) mod layers {
             NodeId,
             element::{
                 PropKind, dev_host_props, dev_instance_props, dev_instances, dev_node,
-                dev_override, dev_source, dev_tree,
+                dev_override, dev_override_in_window, dev_source, dev_tree, dev_window_boxes,
             },
             inspect::{
                 DevComponent, DevDetail, DevInstance, DevNode, DevOverride, DevProp, DevSource,
             },
+            runtime::design::MOUNT_WINDOW,
+            tailwind::state,
         };
 
-        /// An override as the tool asks for it.
-        #[derive(Clone, Debug, PartialEq)]
-        struct Layer {
-            class: String,
-            replace: bool,
-            states: u16,
+        /// Deserializes a JSON style object (or array of objects) into a
+        /// [`crate::StylePatch`], supporting numeric, string, null, structured
+        /// shadow arrays (`boxShadow`/`textShadow`), `transform` step arrays,
+        /// and `fontVariant`/`transformOrigin` arrays.
+        pub(crate) fn style_patch_from_json(value: &Value) -> crate::StylePatch {
+            fn shadow_list(key: &str, items: &[Value]) -> Option<String> {
+                let mut layers = Vec::with_capacity(items.len());
+                for item in items {
+                    let obj = item.as_object()?;
+                    let x = obj.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+                    let y = obj.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+                    let mut parts = Vec::with_capacity(6);
+                    if key == "boxShadow" && obj.get("inset").and_then(Value::as_bool) == Some(true)
+                    {
+                        parts.push("inset".to_owned());
+                    }
+                    parts.push(format!("{x}px"));
+                    parts.push(format!("{y}px"));
+                    if let Some(blur) = obj.get("blur").and_then(Value::as_f64) {
+                        parts.push(format!("{blur}px"));
+                        if key == "boxShadow"
+                            && let Some(spread) = obj.get("spread").and_then(Value::as_f64)
+                        {
+                            parts.push(format!("{spread}px"));
+                        }
+                    } else if key == "boxShadow"
+                        && let Some(spread) = obj.get("spread").and_then(Value::as_f64)
+                    {
+                        parts.push("0px".to_owned());
+                        parts.push(format!("{spread}px"));
+                    }
+                    if let Some(color) = obj.get("color").and_then(Value::as_str) {
+                        parts.push(color.to_owned());
+                    }
+                    layers.push(parts.join(" "));
+                }
+                Some(layers.join(", "))
+            }
+
+            fn transform_list(items: &[Value]) -> Option<String> {
+                let mut steps = Vec::with_capacity(items.len());
+                for item in items {
+                    let obj = item.as_object()?;
+                    for (name, arg) in obj {
+                        match arg {
+                            Value::String(s) => steps.push(format!("{name}({s})")),
+                            Value::Number(n) => {
+                                let num = n.as_f64()?;
+                                if matches!(
+                                    name.as_str(),
+                                    "translateX" | "translateY" | "translateZ" | "perspective"
+                                ) {
+                                    steps.push(format!("{name}({num}px)"));
+                                } else {
+                                    steps.push(format!("{name}({num})"));
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                Some(steps.join(" "))
+            }
+
+            fn walk(value: &Value, style: &mut crate::Style, patch: &mut crate::StylePatch) {
+                use crate::StyleValue as V;
+                match value {
+                    Value::Object(entries) => {
+                        for (key, val) in entries {
+                            if (key == "boxShadow" || key == "textShadow")
+                                && let Some(items) = val.as_array()
+                            {
+                                if let Some(css) = shadow_list(key, items)
+                                    && let Err(e) = patch.set(style, key, V::Str(&css))
+                                {
+                                    log::warn!(target: "nsh::design", "override style `{key}`: {e:?}");
+                                }
+                                continue;
+                            }
+                            if key == "transform"
+                                && let Some(items) = val.as_array()
+                            {
+                                if let Some(css) = transform_list(items)
+                                    && let Err(e) = patch.set(style, key, V::Str(&css))
+                                {
+                                    log::warn!(target: "nsh::design", "override style `{key}`: {e:?}");
+                                }
+                                continue;
+                            }
+                            if (key == "fontVariant" || key == "transformOrigin")
+                                && let Some(items) = val.as_array()
+                            {
+                                let mut words = Vec::with_capacity(items.len());
+                                for item in items {
+                                    if let Some(n) = item.as_f64() {
+                                        words.push(format!("{n}px"));
+                                    } else if let Some(s) = item.as_str() {
+                                        words.push(s.to_owned());
+                                    }
+                                }
+                                let joined = words.join(" ");
+                                if let Err(e) = patch.set(style, key, V::Str(&joined)) {
+                                    log::warn!(target: "nsh::design", "override style `{key}`: {e:?}");
+                                }
+                                continue;
+                            }
+                            let v = match val {
+                                Value::Number(n) => V::Number(n.as_f64().unwrap_or(0.0) as f32),
+                                Value::String(s) => V::Str(s),
+                                Value::Null => V::Null,
+                                _ => {
+                                    log::warn!(
+                                        target: "nsh::design",
+                                        "override style `{key}`: unsupported JSON value type"
+                                    );
+                                    continue;
+                                }
+                            };
+                            match patch.set(style, key, v) {
+                                Ok(()) => {}
+                                Err(crate::StyleError::UnknownProperty) => {
+                                    log::warn!(
+                                        target: "nsh::design",
+                                        "unsupported override style property `{key}`"
+                                    );
+                                }
+                                Err(crate::StyleError::InvalidValue) => {
+                                    log::warn!(
+                                        target: "nsh::design",
+                                        "invalid override style value for `{key}`"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Value::Array(items) => {
+                        for item in items {
+                            walk(item, style, patch);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut style = crate::Style::default();
+            let mut patch = crate::StylePatch::default();
+            walk(value, &mut style, &mut patch);
+            patch
+        }
+
+        fn parse_states(value: &Value) -> u16 {
+            match value {
+                Value::Number(n) => n.as_u64().unwrap_or(0) as u16,
+                Value::Array(items) => {
+                    let mut mask = 0u16;
+                    for item in items {
+                        let Some(name) = item.as_str() else {
+                            continue;
+                        };
+                        mask |= match name {
+                            "active" | "pressed" => state::PRESSED,
+                            "hover" | "hovered" => state::HOVERED,
+                            "focus" | "focused" => state::FOCUSED,
+                            "disabled" => state::DISABLED,
+                            "focus-within" | "focusWithin" => state::FOCUS_WITHIN,
+                            "selected" => state::SELECTED,
+                            "checked" => state::CHECKED,
+                            "indeterminate" => state::INDETERMINATE,
+                            "expanded" | "aria-expanded" => state::EXPANDED,
+                            "aria-pressed" => state::ARIA_PRESSED,
+                            "busy" | "aria-busy" => state::BUSY,
+                            "focus-visible" | "focusVisible" => state::FOCUS_VISIBLE,
+                            "invalid" | "aria-invalid" => state::INVALID,
+                            _ => 0,
+                        };
+                    }
+                    mask
+                }
+                _ => 0,
+            }
+        }
+
+        /// Parses a `LiveNodeOverride` (or `setOverrides` entry) JSON object
+        /// into a [`DevOverride`].
+        pub(crate) fn parse_live_override(value: &Value) -> DevOverride {
+            DevOverride {
+                class: value["class"].as_str().unwrap_or("").to_owned(),
+                replace_class: value
+                    .get("replaceClass")
+                    .or_else(|| value.get("replace"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                style: value
+                    .get("style")
+                    .map(style_patch_from_json)
+                    .unwrap_or_default(),
+                states: value.get("states").map(parse_states).unwrap_or(0),
+                text: value.get("text").and_then(Value::as_str).map(str::to_owned),
+                props: value.get("props").and_then(Value::as_object).cloned(),
+            }
         }
 
         #[derive(Default)]
@@ -961,15 +1939,74 @@ pub(crate) mod layers {
             /// Each root's fingerprint, as last reported.
             seen: HashMap<String, u64>,
             /// The overrides asked for, by where the element was written.
-            wanted: HashMap<String, Layer>,
-            /// The override on each node now.
-            applied: HashMap<NodeId, Layer>,
+            wanted: HashMap<String, DevOverride>,
+            /// The override on each node now (from `setOverrides`).
+            applied: HashMap<NodeId, DevOverride>,
+            /// Nodes with an active direct `MOUNT_WINDOW` live override
+            /// (`design.overrideNode`).
+            direct_overrides: HashSet<NodeId>,
             /// The overrides changed: every root is looked at again.
             dirty: bool,
         }
 
         thread_local! {
             static STATE: RefCell<State> = RefCell::default();
+        }
+
+        /// True when only direct `MOUNT_WINDOW` live overrides (`overrideNode`
+        /// or `overrideJsProps`) are active and no `setOverrides` batch
+        /// overrides exist.
+        pub(crate) fn only_live_mounted_overrides() -> bool {
+            STATE.with_borrow(|s| {
+                s.wanted.is_empty()
+                    && (!s.direct_overrides.is_empty()
+                        || super::super::has_live_js_prop_overrides())
+            })
+        }
+
+        pub(crate) async fn override_node(node_id: f64, layer: Option<&Value>) -> bool {
+            if !(node_id.is_finite() && node_id >= 0.0) {
+                return false;
+            }
+            let Ok(id) = NodeId::try_from(node_id as u64) else {
+                return false;
+            };
+            let parsed = layer.filter(|v| !v.is_null()).map(parse_live_override);
+            let is_setting = parsed.is_some();
+            let found = dev_override_in_window(MOUNT_WINDOW, id, parsed).await;
+            STATE.with_borrow_mut(|s| {
+                if is_setting && found {
+                    s.direct_overrides.insert(id);
+                } else if !is_setting {
+                    s.direct_overrides.remove(&id);
+                }
+            });
+            found
+        }
+
+        pub(crate) async fn mounted_boxes(ids: Option<&[f64]>) -> Value {
+            let filter = ids.map(|list| {
+                list.iter()
+                    .copied()
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .filter_map(|n| NodeId::try_from(n as u64).ok())
+                    .collect::<Vec<_>>()
+            });
+            let boxes = dev_window_boxes(MOUNT_WINDOW, filter).await;
+            Value::Array(
+                boxes
+                    .into_iter()
+                    .map(|(id, bounds)| {
+                        json!({
+                            "id": u64::from(id),
+                            "x": finite(bounds.origin.x),
+                            "y": finite(bounds.origin.y),
+                            "width": finite(bounds.size.width),
+                            "height": finite(bounds.size.height),
+                        })
+                    })
+                    .collect(),
+            )
         }
 
         /// The layers of a root: its nodes in tree order, and the node
@@ -990,14 +2027,7 @@ pub(crate) mod layers {
                 .as_object()
                 .into_iter()
                 .flatten()
-                .map(|(key, value)| {
-                    let layer = Layer {
-                        class: value["class"].as_str().unwrap_or("").to_owned(),
-                        replace: value["replace"].as_bool().unwrap_or(false),
-                        states: value["states"].as_u64().unwrap_or(0) as u16,
-                    };
-                    (key.clone(), layer)
-                })
+                .map(|(key, value)| (key.clone(), parse_live_override(value)))
                 .collect();
             STATE.with_borrow_mut(|s| {
                 s.wanted = wanted;
@@ -1054,27 +2084,76 @@ pub(crate) mod layers {
         /// asked for put on first and laid out, listed as [`layers`] lists
         /// a root's, and the modules they use, as stamps name them: where
         /// each layer was written, and each component instance's module.
+        /// Also reports whether any overrides actually changed (`bool`).
         /// The state of [`layers`]' "since the last call" stays as it is.
         /// `None` once the root is gone.
         pub(crate) async fn window(
             root: NodeId,
             hide: Option<&str>,
-        ) -> Option<(Vec<Value>, Vec<String>)> {
+        ) -> Option<(Vec<Value>, Vec<String>, bool)> {
+            window_with(root, hide, dev_tree, facts_by_ids, apply).await
+        }
+
+        /// Applies any pending `design.setOverrides` to `root` without
+        /// extracting the layer tree or module list (`includeLayers: false`).
+        /// When no overrides are configured or applied, returns `Some(false)`
+        /// with zero engine round-trips.
+        pub(crate) async fn apply_window_overrides(root: NodeId) -> Option<bool> {
+            let has_overrides =
+                STATE.with_borrow(|s| !s.wanted.is_empty() || !s.applied.is_empty());
+            if !has_overrides {
+                return Some(false);
+            }
             let tree = dev_tree().await;
-            let changed = {
-                let by_id: HashMap<NodeId, &DevNode> =
-                    tree.nodes.iter().map(|n| (n.id, n)).collect();
-                let shown = below(by_id.get(&root)?, &by_id);
-                let facts = facts(&shown.nodes).await;
-                apply(&shown.nodes, &facts).await
-            };
-            // The tree as the commit after the overrides lays it out.
-            let tree = if changed { dev_tree().await } else { tree };
             let by_id: HashMap<NodeId, &DevNode> = tree.nodes.iter().map(|n| (n.id, n)).collect();
             let shown = below(by_id.get(&root)?, &by_id);
-            let facts = facts(&shown.nodes).await;
-            let layers = list(&shown, &facts, hide);
-            Some((layers, modules(&shown, &facts, hide)))
+            let ids: Vec<NodeId> = shown.nodes.iter().map(|n| n.id).collect();
+            let initial_facts = facts_by_ids(ids).await;
+            let changed = apply(&shown.nodes, &initial_facts).await;
+            Some(changed)
+        }
+
+        /// Parameterized core of [`window`]: when `apply_overrides` reports
+        /// `changed == false`, reuses the already-fetched `shown` and `facts`
+        /// instead of issuing a second `facts()` round-trip.
+        async fn window_with<FT, FF, FA, TreeFut, FactsFut, ApplyFut>(
+            root: NodeId,
+            hide: Option<&str>,
+            mut fetch_tree: FT,
+            mut fetch_facts: FF,
+            mut apply_overrides: FA,
+        ) -> Option<(Vec<Value>, Vec<String>, bool)>
+        where
+            FT: FnMut() -> TreeFut,
+            TreeFut: std::future::Future<Output = crate::inspect::DevTree>,
+            FF: FnMut(Vec<NodeId>) -> FactsFut,
+            FactsFut: std::future::Future<Output = HashMap<NodeId, Facts>>,
+            FA: FnMut(&[&DevNode], &HashMap<NodeId, Facts>) -> ApplyFut,
+            ApplyFut: std::future::Future<Output = bool>,
+        {
+            let tree = fetch_tree().await;
+            let by_id: HashMap<NodeId, &DevNode> = tree.nodes.iter().map(|n| (n.id, n)).collect();
+            let shown = below(by_id.get(&root)?, &by_id);
+            let ids: Vec<NodeId> = shown.nodes.iter().map(|n| n.id).collect();
+            let initial_facts = fetch_facts(ids).await;
+            let apply_fut = apply_overrides(&shown.nodes, &initial_facts);
+            let changed = apply_fut.await;
+            if !changed {
+                let layers = list(&shown, &initial_facts, hide);
+                let mods = modules(&shown, &initial_facts, hide);
+                return Some((layers, mods, false));
+            }
+            drop(shown);
+            drop(by_id);
+            drop(tree);
+            // The tree as the commit after the overrides lays it out.
+            let tree = fetch_tree().await;
+            let by_id: HashMap<NodeId, &DevNode> = tree.nodes.iter().map(|n| (n.id, n)).collect();
+            let shown = below(by_id.get(&root)?, &by_id);
+            let ids: Vec<NodeId> = shown.nodes.iter().map(|n| n.id).collect();
+            let updated_facts = fetch_facts(ids).await;
+            let layers = list(&shown, &updated_facts, hide);
+            Some((layers, modules(&shown, &updated_facts, hide), true))
         }
 
         /// The modules `shown`'s layers were written in, and those of the
@@ -1226,9 +2305,14 @@ pub(crate) mod layers {
         /// Every node's source and instances, all asked before any is
         /// awaited: one round trip.
         async fn facts(nodes: &[&DevNode]) -> HashMap<NodeId, Facts> {
-            let asked: Vec<_> = nodes
-                .iter()
-                .map(|node| (node.id, dev_source(node.id), dev_instances(node.id)))
+            let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+            facts_by_ids(ids).await
+        }
+
+        async fn facts_by_ids(ids: Vec<NodeId>) -> HashMap<NodeId, Facts> {
+            let asked: Vec<_> = ids
+                .into_iter()
+                .map(|id| (id, dev_source(id), dev_instances(id)))
                 .collect();
             let mut out = HashMap::with_capacity(asked.len());
             for (id, source, instances) in asked {
@@ -1245,10 +2329,16 @@ pub(crate) mod layers {
 
         /// Puts on each node the override its source asks for, and takes
         /// it off the others; whether any changed.
-        async fn apply(nodes: &[&DevNode], facts: &HashMap<NodeId, Facts>) -> bool {
-            let changes: Vec<(NodeId, Option<Layer>)> = STATE.with_borrow_mut(|s| {
+        fn apply(
+            nodes: &[&DevNode],
+            facts: &HashMap<NodeId, Facts>,
+        ) -> impl std::future::Future<Output = bool> + use<> {
+            let changes: Vec<(NodeId, Option<DevOverride>)> = STATE.with_borrow_mut(|s| {
                 let mut changes = Vec::new();
                 for node in nodes {
+                    if s.direct_overrides.contains(&node.id) {
+                        continue;
+                    }
                     let wanted = facts
                         .get(&node.id)
                         .and_then(|f| f.source.as_ref())
@@ -1271,25 +2361,17 @@ pub(crate) mod layers {
                 }
                 changes
             });
-            let asked: Vec<_> = changes
-                .into_iter()
-                .map(|(id, layer)| {
-                    dev_override(
-                        id,
-                        layer.map(|l| DevOverride {
-                            class: l.class,
-                            replace_class: l.replace,
-                            states: l.states,
-                            ..DevOverride::default()
-                        }),
-                    )
-                })
-                .collect();
-            let changed = !asked.is_empty();
-            for answer in asked {
-                answer.await;
+            async move {
+                let asked: Vec<_> = changes
+                    .into_iter()
+                    .map(|(id, layer)| dev_override(id, layer))
+                    .collect();
+                let changed = !asked.is_empty();
+                for answer in asked {
+                    answer.await;
+                }
+                changed
             }
-            changed
         }
 
         /// The layers, parents before children: each node, and each
@@ -1492,6 +2574,165 @@ pub(crate) mod layers {
                 DevProp::Object => json!({ "kind": "object" }),
             }
         }
+
+        #[cfg(test)]
+        mod window_tests {
+            use std::sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            };
+
+            use super::*;
+            use crate::{
+                geometry::{Bounds, Points, point, size},
+                inspect::{DevFlags, DevTree},
+            };
+
+            fn make_tree() -> DevTree {
+                let root = DevNode {
+                    id: 1,
+                    kind: "view",
+                    parent: None,
+                    children: vec![2],
+                    component: None,
+                    given: None,
+                    place: None,
+                    class: None,
+                    test_id: None,
+                    text: None,
+                    frame: Bounds::new(
+                        point(Points(0.0), Points(0.0)),
+                        size(Points(100.0), Points(80.0)),
+                    ),
+                    page: Some(point(Points(0.0), Points(0.0))),
+                    flags: DevFlags::default(),
+                };
+                let child = DevNode {
+                    id: 2,
+                    kind: "view",
+                    parent: Some(1),
+                    children: vec![],
+                    component: None,
+                    given: None,
+                    place: None,
+                    class: Some("p-2".into()),
+                    test_id: Some(Arc::from("card")),
+                    text: None,
+                    frame: Bounds::new(
+                        point(Points(10.0), Points(10.0)),
+                        size(Points(50.0), Points(40.0)),
+                    ),
+                    page: Some(point(Points(10.0), Points(10.0))),
+                    flags: DevFlags::default(),
+                };
+                DevTree {
+                    root: 1,
+                    nodes: vec![root, child],
+                }
+            }
+
+            #[test]
+            fn window_reuses_facts_when_no_overrides_changed() {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                let tree_calls = Arc::new(AtomicUsize::new(0));
+                let facts_calls = Arc::new(AtomicUsize::new(0));
+                let tc = tree_calls.clone();
+                let fc = facts_calls.clone();
+                let result = rt.block_on(window_with(
+                    1,
+                    None,
+                    move || {
+                        tc.fetch_add(1, Ordering::SeqCst);
+                        async { make_tree() }
+                    },
+                    move |ids| {
+                        fc.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            ids.into_iter()
+                                .map(|id| {
+                                    (
+                                        id,
+                                        Facts {
+                                            source: Some(DevSource {
+                                                module: "src/Card.tsx".to_owned(),
+                                                anchor: "Card".to_owned(),
+                                                line: 4,
+                                                column: 3,
+                                            }),
+                                            instances: Vec::new(),
+                                        },
+                                    )
+                                })
+                                .collect()
+                        }
+                    },
+                    |_nodes, _facts| async { false },
+                ));
+                let (layers, modules, changed) = result.expect("root exists");
+                assert!(!changed);
+                assert_eq!(layers.len(), 1);
+                assert_eq!(modules, vec!["src/Card.tsx"]);
+                assert_eq!(
+                    tree_calls.load(Ordering::SeqCst),
+                    1,
+                    "tree must be fetched once"
+                );
+                assert_eq!(
+                    facts_calls.load(Ordering::SeqCst),
+                    1,
+                    "facts must be fetched only once when apply() reports changed == false"
+                );
+            }
+
+            #[test]
+            fn window_refetches_tree_and_facts_when_overrides_changed() {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                let tree_calls = Arc::new(AtomicUsize::new(0));
+                let facts_calls = Arc::new(AtomicUsize::new(0));
+                let tc = tree_calls.clone();
+                let fc = facts_calls.clone();
+                let result = rt.block_on(window_with(
+                    1,
+                    None,
+                    move || {
+                        tc.fetch_add(1, Ordering::SeqCst);
+                        async { make_tree() }
+                    },
+                    move |ids| {
+                        fc.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            ids.into_iter()
+                                .map(|id| {
+                                    (
+                                        id,
+                                        Facts {
+                                            source: Some(DevSource {
+                                                module: "src/Card.tsx".to_owned(),
+                                                anchor: "Card".to_owned(),
+                                                line: 4,
+                                                column: 3,
+                                            }),
+                                            instances: Vec::new(),
+                                        },
+                                    )
+                                })
+                                .collect()
+                        }
+                    },
+                    |_nodes, _facts| async { true },
+                ));
+                let (layers, modules, changed) = result.expect("root exists");
+                assert!(changed);
+                assert_eq!(layers.len(), 1);
+                assert_eq!(modules, vec!["src/Card.tsx"]);
+                assert_eq!(tree_calls.load(Ordering::SeqCst), 2);
+                assert_eq!(facts_calls.load(Ordering::SeqCst), 2);
+            }
+        }
     }
 }
 
@@ -1674,5 +2915,318 @@ mod format_tests {
         assert!(is_input(
             &json!({ "viewport": { "id": "mounted", "x": 0.0, "y": 0.0, "width": 100.0, "height": 100.0, "scale": 4.0 } })
         ));
+    }
+
+    #[test]
+    fn picture_batch_options_parsing_and_validation() {
+        let abs = std::env::temp_dir().join("tile-0.raw");
+        let abs_str = abs.to_string_lossy().into_owned();
+        let parsed = PictureBatchOptions::from_json(&json!({
+            "scale": 1.5,
+            "tiles": [{
+                "rect": { "x": 0, "y": 0, "width": 514, "height": 514 },
+                "path": abs_str,
+            }]
+        }))
+        .unwrap();
+        assert_eq!(parsed.scale, 1.5);
+        assert!(parsed.include_layers, "includeLayers defaults to true");
+        assert_eq!(
+            parsed.format,
+            PictureFormat::Bgra,
+            "format defaults to bgra"
+        );
+        assert_eq!(parsed.tiles.len(), 1);
+        parsed.check().unwrap();
+
+        let rgba_no_layers = PictureBatchOptions::from_json(&json!({
+            "scale": 1.0,
+            "includeLayers": false,
+            "format": "rgba",
+            "tiles": [{
+                "rect": { "x": 10, "y": 20, "width": 40, "height": 30 },
+                "path": abs_str,
+            }]
+        }))
+        .unwrap();
+        assert!(!rgba_no_layers.include_layers);
+        assert_eq!(rgba_no_layers.format, PictureFormat::Rgba);
+        rgba_no_layers.check().unwrap();
+
+        // Invalid format rejected.
+        assert!(
+            PictureBatchOptions::from_json(&json!({
+                "scale": 1.0,
+                "format": "argb",
+                "tiles": []
+            }))
+            .is_err()
+        );
+        // Relative path rejected on check().
+        let rel = PictureBatchOptions::from_json(&json!({
+            "scale": 1.0,
+            "tiles": [{
+                "rect": { "x": 0, "y": 0, "width": 10, "height": 10 },
+                "path": "relative.raw"
+            }]
+        }))
+        .unwrap();
+        assert!(rel.check().is_err());
+    }
+
+    #[test]
+    fn plan_chunks_merges_within_4096_and_splits_above() {
+        let dir = std::env::temp_dir();
+        let tile = |i: usize, x: f32, y: f32, w: f32, h: f32| PictureTileTarget {
+            rect: crate::geometry::bounds(
+                crate::geometry::point(Points(x), Points(y)),
+                crate::geometry::size(Points(w), Points(h)),
+            ),
+            path: dir.join(format!("t-{i}.raw")),
+        };
+        // 2600x852 component tiled in 12 512px (+2px gutter) tiles at scale 1.0 -> 1 single chunk.
+        let mut tiles = Vec::new();
+        let xs = [
+            (0.0, 514.0),
+            (510.0, 516.0),
+            (1022.0, 516.0),
+            (1534.0, 516.0),
+            (2046.0, 516.0),
+            (2558.0, 42.0),
+        ];
+        let ys = [(0.0, 514.0), (510.0, 342.0)];
+        for (ry, &(y, h)) in ys.iter().enumerate() {
+            for (rx, &(x, w)) in xs.iter().enumerate() {
+                tiles.push(tile(ry * xs.len() + rx, x, y, w, h));
+            }
+        }
+        let chunks = plan_chunks(&tiles, 1.0, MAX_BATCH_CHUNK_PX);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].px_origin, (0, 0));
+        assert_eq!(chunks[0].px_size, (2600, 852));
+        assert_eq!(chunks[0].tiles.len(), 12);
+
+        // At scale 2.0 -> 5200x1704 exceeds 4096 -> splits cleanly into 2 chunks, each <= 4096.
+        let chunks_2x = plan_chunks(&tiles, 2.0, MAX_BATCH_CHUNK_PX);
+        assert_eq!(chunks_2x.len(), 2);
+        let mut seen = 0usize;
+        for c in &chunks_2x {
+            assert!(c.px_size.0 <= MAX_BATCH_CHUNK_PX);
+            assert!(c.px_size.1 <= MAX_BATCH_CHUNK_PX);
+            seen += c.tiles.len();
+        }
+        assert_eq!(seen, 12);
+    }
+
+    #[test]
+    fn finish_picture_batch_slices_parallel_bgra_and_rgba() {
+        let dir = std::env::temp_dir().join(format!("nsh-batch-slice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 4x4 chunk in BGRA where each pixel is [x*10, y*20, 200, 255].
+        let mut pixels = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4u8 {
+            for x in 0..4u8 {
+                pixels.extend_from_slice(&[x * 10, y * 20, 200, 255]);
+            }
+        }
+        let targets = vec![
+            PictureTileTarget {
+                rect: crate::geometry::bounds(
+                    crate::geometry::point(Points(0.0), Points(0.0)),
+                    crate::geometry::size(Points(2.0), Points(2.0)),
+                ),
+                path: dir.join("tl.raw"),
+            },
+            PictureTileTarget {
+                rect: crate::geometry::bounds(
+                    crate::geometry::point(Points(2.0), Points(2.0)),
+                    crate::geometry::size(Points(2.0), Points(2.0)),
+                ),
+                path: dir.join("br.raw"),
+            },
+        ];
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        // Native BGRA (no swizzle).
+        let chunks = plan_chunks(&targets, 1.0, MAX_BATCH_CHUNK_PX);
+        assert_eq!(chunks.len(), 1);
+        let (reply, answer) = Reply::pair();
+        finish_picture_batch(
+            vec![(chunks[0].clone(), pixels.clone())],
+            targets.len(),
+            PictureFormat::Bgra,
+            PictureFormat::Bgra,
+            reply,
+        );
+        let drawn = rt.block_on(answer).unwrap().unwrap();
+        assert_eq!(drawn.len(), 2);
+        assert_eq!((drawn[0].width, drawn[0].height), (2, 2));
+        let br_bgra = std::fs::read(&targets[1].path).unwrap();
+        // Top-left pixel of BR tile is chunk (2, 2) -> [20, 40, 200, 255] in BGRA.
+        assert_eq!(&br_bgra[0..4], &[20, 40, 200, 255]);
+
+        // Swizzled RGBA.
+        let (reply, answer) = Reply::pair();
+        finish_picture_batch(
+            vec![(chunks[0].clone(), pixels)],
+            targets.len(),
+            PictureFormat::Bgra,
+            PictureFormat::Rgba,
+            reply,
+        );
+        let _ = rt.block_on(answer).unwrap().unwrap();
+        let br_rgba = std::fs::read(&targets[1].path).unwrap();
+        assert_eq!(&br_rgba[0..4], &[200, 40, 20, 255]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coalesce_inbox_drops_stale_resize_mounted_backlog() {
+        let mut queue = VecDeque::new();
+        for width in 700..850 {
+            coalesce_inbox(
+                &mut queue,
+                serde_json::json!({
+                    "resizeMounted": { "id": "item-1", "width": width, "height": 560 }
+                }),
+            );
+        }
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0]["resizeMounted"]["width"], 849);
+
+        // Another item's resize does not clobber item-1's latest resize.
+        coalesce_inbox(
+            &mut queue,
+            serde_json::json!({
+                "resizeMounted": { "id": "item-2", "width": 300, "height": 200 }
+            }),
+        );
+        assert_eq!(queue.len(), 2);
+
+        // A post-drop `pictureBatch` for item-1 evicts its superseded `resizeMounted`.
+        coalesce_inbox(
+            &mut queue,
+            serde_json::json!({
+                "pictureBatch": { "request": "b1", "spec": { "id": "item-1" } }
+            }),
+        );
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0]["resizeMounted"]["id"], "item-2");
+        assert!(queue[1].get("pictureBatch").is_some());
+
+        // `unmount` / `reset` evicts all remaining queued `resizeMounted`.
+        coalesce_inbox(&mut queue, serde_json::json!({ "unmount": {} }));
+        assert_eq!(queue.len(), 2);
+        assert!(queue[0].get("pictureBatch").is_some());
+        assert!(queue[1].get("unmount").is_some());
+    }
+
+    #[cfg(feature = "inspect")]
+    #[test]
+    fn style_patch_and_live_override_json_parsing() {
+        let patch = layers::style_patch_from_json(&json!({
+            "opacity": 0.65,
+            "width": 180,
+            "height": "48px",
+            "transform": "rotate(12deg)",
+            "boxShadow": [{ "x": 0, "y": 4, "blur": 12, "color": "#000000" }],
+            "backgroundImage": "linear-gradient(90deg, #ff0000, #0000ff)",
+        }));
+        let mut style = crate::Style::default();
+        patch.apply(&mut style);
+        assert!((style.view.opacity - 0.65).abs() < 1e-4);
+        assert!(!style.view.transform.ops().is_empty());
+        let effects = style
+            .view
+            .effects
+            .as_ref()
+            .expect("shadow & gradient effects");
+        assert!(!effects.box_shadows.is_empty());
+        assert!(!effects.background_images.is_empty());
+
+        let parsed = layers::parse_live_override(&json!({
+            "class": "w-[200px] p-4",
+            "replaceClass": true,
+            "style": { "opacity": 0.5 },
+            "text": "Hello Live",
+            "props": { "variant": "primary", "gap": 16 },
+            "states": ["hover", "disabled"],
+        }));
+        assert_eq!(parsed.class, "w-[200px] p-4");
+        assert!(parsed.replace_class);
+        assert_eq!(parsed.text.as_deref(), Some("Hello Live"));
+        assert_eq!(
+            parsed.states,
+            crate::tailwind::state::HOVERED | crate::tailwind::state::DISABLED
+        );
+        assert_eq!(
+            parsed.props.as_ref().and_then(|m| m.get("variant")),
+            Some(&json!("primary"))
+        );
+        let mut s2 = crate::Style::default();
+        parsed.style.apply(&mut s2);
+        assert!((s2.view.opacity - 0.5).abs() < 1e-4);
+    }
+
+    #[cfg(feature = "inspect")]
+    #[test]
+    fn override_js_props_hook_dispatches_and_tracks_live_state() {
+        use std::sync::{Arc, Mutex};
+
+        // Ensure clean slate.
+        set_js_prop_override_hook(None);
+        layers::set_overrides(&json!({}));
+
+        // Without a registered hook, returns false cleanly.
+        let mut props = serde_json::Map::new();
+        props.insert("title".into(), json!("Porto"));
+        assert!(!override_js_props("src/Sidebar.tsx:42:6", Some(&props)));
+        assert!(!layers::only_live_mounted_overrides());
+
+        // Register a hook and verify synchronous dispatch + clear.
+        type Call = (String, Option<serde_json::Map<String, JsonValue>>);
+        let calls: Arc<Mutex<Vec<Call>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        set_js_prop_override_hook(Some(Box::new(move |stamp, map| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((stamp.to_owned(), map.cloned()));
+            true
+        })));
+
+        assert!(override_js_props("src/Sidebar.tsx:42:6", Some(&props)));
+        assert!(
+            layers::only_live_mounted_overrides(),
+            "live JS prop override activates fast-settle flag"
+        );
+
+        // If batch `setOverrides` is non-empty, `only_live_mounted_overrides` is false.
+        layers::set_overrides(&json!({ "src/App.tsx:1:1": { "class": "p-2" } }));
+        assert!(!layers::only_live_mounted_overrides());
+        layers::set_overrides(&json!({}));
+        assert!(layers::only_live_mounted_overrides());
+
+        // Clearing the stamp clears the live-override flag.
+        assert!(override_js_props("src/Sidebar.tsx:42:6", None));
+        assert!(!layers::only_live_mounted_overrides());
+
+        let log = calls.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].0, "src/Sidebar.tsx:42:6");
+        assert_eq!(
+            log[0].1.as_ref().and_then(|m| m.get("title")),
+            Some(&json!("Porto"))
+        );
+        assert_eq!(log[1], ("src/Sidebar.tsx:42:6".to_owned(), None));
+
+        // Clean up thread-local hook.
+        set_js_prop_override_hook(None);
     }
 }

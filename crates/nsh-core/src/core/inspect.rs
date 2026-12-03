@@ -78,6 +78,12 @@ impl<M: TextEngine> Core<M> {
             answer.borrow_mut().deliver(found);
             return;
         }
+        if let Request::OverrideInWindow(window, id, layer, answer) = request {
+            // Now, restricted to the target window, so the next commit lays it out.
+            let found = self.dev_override_in_window(&window, id, layer);
+            answer.borrow_mut().deliver(found);
+            return;
+        }
         let dev = self.dev.get_or_insert_with(Box::<DevState>::default);
         if request.is_script() {
             dev.script.push(request);
@@ -146,41 +152,182 @@ impl<M: TextEngine> Core<M> {
                         .filter(|&node| self.key(node).is_ok());
                     answer.borrow_mut().deliver(root)
                 }
+                Request::WindowBoxes(window, ids, answer) => {
+                    answer
+                        .borrow_mut()
+                        .deliver(self.dev_window_boxes(&window, ids.as_deref()));
+                }
                 script => self.queue_inspect(script),
             }
         }
     }
 
-    /// Puts `layer` over node `id`'s authored classes, style and states, or
-    /// takes it away (`None`): the node is then exactly as its own code set
-    /// it. Returns whether the node exists.
+    /// Puts `layer` over node `id`'s authored classes, style, text, host props
+    /// and states, or takes it away (`None`): the node is then exactly as its
+    /// own code set it. Returns whether the node exists.
     pub fn dev_override(&mut self, id: NodeId, layer: Option<DevOverride>) -> bool {
         let Ok(key) = self.key(id) else {
             return false;
         };
+        let is_host = self.is_host(id);
+        let kind = self.nodes[key as usize].kind;
         // The classes the node's own code set: kept by its layer, else the
         // incoming list (under its state styles, when it has them).
-        let node = &mut self.nodes[key as usize];
-        let base = match node.dev.take() {
-            Some(dev) => dev.base,
-            None => match node.parts.as_deref() {
-                Some(parts) => parts.base.clone(),
-                None => node.classes.clone(),
-            },
+        let (base, prev_text, prev_props, prev_host_own) = match self.nodes[key as usize].dev.take()
+        {
+            Some(dev) => (dev.base, dev.layer.text, dev.overridden_props, dev.host_own),
+            None => {
+                let node = &self.nodes[key as usize];
+                let base = match node.parts.as_deref() {
+                    Some(parts) => parts.base.clone(),
+                    None => node.classes.clone(),
+                };
+                (base, None, Vec::new(), None)
+            }
         };
+        let new_text = layer.as_ref().and_then(|l| l.text.clone());
+        let text_changed = prev_text != new_text;
+
         if let Some(layer) = layer {
+            let host_own = if is_host {
+                self.host_own_classes(id).or(prev_host_own)
+            } else {
+                None
+            };
+            let next_props = layer.props.clone();
             self.nodes[key as usize].dev = Some(Box::new(NodeDev {
                 layer,
                 base: base.clone(),
+                is_host,
+                host_own,
+                overridden_props: Vec::new(),
             }));
+            if is_host && (!prev_props.is_empty() || next_props.is_some()) {
+                let (active_props, props_changed) =
+                    self.apply_dev_host_props(id, &prev_props, next_props.as_ref());
+                if let Some(dev) = self.nodes[key as usize].dev.as_deref_mut() {
+                    dev.overridden_props = active_props;
+                }
+                if props_changed {
+                    self.render_components();
+                }
+            }
+            // Re-read base in case `render_components()` updated the host's
+            // own classes while applying overridden props.
+            let latest_base = self.nodes[key as usize]
+                .dev
+                .as_deref()
+                .and_then(|dev| dev.base.clone());
+            // Resolved again, with the layer or without; styled again even when
+            // the classes come out the same (a layer of states or declarations
+            // only), which `set_class_list` would leave as they were.
+            self.set_class_list(key, latest_base);
+        } else {
+            self.set_class_list(key, base);
+            if is_host && !prev_props.is_empty() {
+                let (_, props_changed) = self.apply_dev_host_props(id, &prev_props, None);
+                if props_changed {
+                    self.render_components();
+                }
+            }
         }
-        // Resolved again, with the layer or without; styled again even when
-        // the classes come out the same (a layer of states or declarations
-        // only), which `set_class_list` would leave as they were.
-        self.set_class_list(key, base);
         self.update_tracking(key);
         self.restyle(key);
+        if text_changed && matches!(kind, Kind::Text | Kind::RawText) {
+            self.mark_text_block(key);
+        }
         true
+    }
+
+    /// Whether node `id` is `window_root` or a descendant of `window_root`.
+    fn node_in_window(&self, id: NodeId, window_root: NodeId) -> bool {
+        let Ok(mut key) = self.key(id) else {
+            return false;
+        };
+        let Ok(root_key) = self.key(window_root) else {
+            return false;
+        };
+        while key != NO_KEY {
+            if key == root_key {
+                return true;
+            }
+            key = self.nodes[key as usize].parent;
+        }
+        false
+    }
+
+    /// Like [`Self::dev_override`], restricted to nodes inside desktop window
+    /// `window` (`Window.open`'s `id`): returns `false` without mutating if the
+    /// window is not open or `id` belongs to another window.
+    pub fn dev_override_in_window(
+        &mut self,
+        window: &str,
+        id: NodeId,
+        layer: Option<DevOverride>,
+    ) -> bool {
+        let Some(&(window_root, _)) = self.window_ids.get(window) else {
+            return false;
+        };
+        if !self.node_in_window(id, window_root) {
+            return false;
+        }
+        self.dev_override(id, layer)
+    }
+
+    /// Post-layout bounds (`page` origin + `frame` size) for laid-out nodes
+    /// inside desktop window `window` (`Window.open`'s `id`), filtered to `ids`
+    /// when provided. Returns empty when the window is not open.
+    pub fn dev_window_boxes(
+        &self,
+        window: &str,
+        ids: Option<&[NodeId]>,
+    ) -> Vec<(NodeId, crate::geometry::Bounds<Points>)> {
+        let Some(&(window_root, _)) = self.window_ids.get(window) else {
+            return Vec::new();
+        };
+        let Ok(root_key) = self.key(window_root) else {
+            return Vec::new();
+        };
+        let box_of = |key: Key| -> Option<(NodeId, crate::geometry::Bounds<Points>)> {
+            let node = &self.nodes[key as usize];
+            if node.layout.is_none() || !valid(&node.frame) {
+                return None;
+            }
+            let page = self
+                .measure(node.id)
+                .map(|m| m.page)
+                .unwrap_or(node.frame.origin);
+            Some((node.id, crate::geometry::Bounds::new(page, node.frame.size)))
+        };
+        if let Some(ids) = ids {
+            let mut out = Vec::with_capacity(ids.len());
+            for &id in ids {
+                if !self.node_in_window(id, window_root) {
+                    continue;
+                }
+                if let Ok(key) = self.key(id)
+                    && let Some(entry) = box_of(key)
+                {
+                    out.push(entry);
+                }
+            }
+            return out;
+        }
+        let mut out = Vec::new();
+        let mut stack: Vec<Key> = self.nodes[root_key as usize]
+            .children
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        while let Some(key) = stack.pop() {
+            if let Some(entry) = box_of(key) {
+                out.push(entry);
+            }
+            let node = &self.nodes[key as usize];
+            stack.extend(node.children.iter().rev().copied());
+        }
+        out
     }
 
     /// The classes of `key` with its layer: `classes` (what its code set)
@@ -194,10 +341,22 @@ impl<M: TextEngine> Core<M> {
             return classes;
         };
         dev.base = classes.clone();
-        let (class, replace) = (dev.layer.class.clone(), dev.layer.replace_class);
-        // Parsed with the theme and tokens now (cached), as the node's own.
-        let extra = (!class.trim().is_empty()).then(|| self.tailwind.get(&class).0);
+        let (class, replace, is_host, host_own) = (
+            dev.layer.class.clone(),
+            dev.layer.replace_class,
+            dev.is_host,
+            dev.host_own.clone(),
+        );
+        // Parsed with the theme and scoped tokens now (`classes_at`), as the node's own.
+        let extra = (!class.trim().is_empty()).then(|| self.classes_at(Some(key), &class).0);
         if replace {
+            if is_host {
+                let own = host_own.or_else(|| {
+                    let id = self.nodes[key as usize].id;
+                    self.host_own_classes(id)
+                });
+                return self.merge_user(own, extra);
+            }
             return extra;
         }
         match (classes, extra) {
@@ -285,20 +444,25 @@ impl<M: TextEngine> Core<M> {
                 .or_else(|| node.component.as_deref().and_then(|c| c.name.clone())),
             given: None,
             place: None,
-            class: node
-                .class_names
-                .as_deref()
-                .map(super::classes::ClassNames::authored)
-                .filter(|class| !class.is_empty()),
+            class: self.dev_host_class(node.id).or_else(|| {
+                node.class_names
+                    .as_deref()
+                    .map(super::classes::ClassNames::authored)
+                    .filter(|class| !class.is_empty())
+            }),
             test_id: node.props.as_deref().and_then(|p| p.test_id.clone()),
-            text: match node.kind {
-                Kind::RawText => Some(node.text.as_str()),
-                // A text block or span keeps its only run without a node.
-                Kind::Text => self.folded_text(key),
-                _ => None,
-            }
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned),
+            text: node
+                .dev
+                .as_deref()
+                .and_then(|dev| dev.layer.text.as_deref())
+                .or_else(|| match node.kind {
+                    Kind::RawText => Some(node.text.as_str()),
+                    // A text block or span keeps its only run without a node.
+                    Kind::Text => self.folded_text(key),
+                    _ => None,
+                })
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned),
             frame: node.frame,
             page: self.measure(node.id).map(|m| m.page),
             flags: DevFlags {
@@ -1392,13 +1556,13 @@ mod override_tests {
         let before = shown(&c, 2).0.background_color;
         assert_eq!(shown(&c, 4).0.background_color, before);
         let mut tokens = crate::element::tokens::sample();
-        tokens.set_color("primary", crate::Color(0x0000_ffff));
+        tokens.set_color("primary", crate::Color::from_srgb_u32(0x0000_ffff));
         c.set_test_tokens(tokens);
         c.commit();
         for id in [2, 4] {
             let now = shown(&c, id).0.background_color;
             assert_ne!(now, before, "node {id}");
-            assert_eq!(now, crate::Color(0x0000_ffff), "node {id}");
+            assert_eq!(now, crate::Color::from_srgb_u32(0x0000_ffff), "node {id}");
         }
     }
 
@@ -1434,5 +1598,449 @@ mod override_tests {
         c.commit();
         assert!(!c.dev_override(2, None));
         assert!(c.dev.is_none());
+    }
+
+    #[derive(Props, Clone, PartialEq)]
+    struct ReactiveButtonProps {
+        #[prop(default)]
+        variant: crate::element::Prop<String>,
+        #[prop(default)]
+        label: crate::element::Prop<String>,
+        #[prop(default)]
+        gap: crate::element::Prop<Option<f32>>,
+    }
+
+    /// Reactive host component (like `Button`): root style lives in `inst.bound`.
+    #[component]
+    fn ReactiveButton(props: ReactiveButtonProps) -> impl IntoElement {
+        let variant = props.variant;
+        let label = props.label;
+        let gap = props.gap;
+        view()
+            .style_with(move |s| {
+                let s = s.px_4().py_2().rounded_md();
+                let s = if variant.get() == "primary" {
+                    s.bg(crate::Color::from_srgb_u32(0x0025_63eb))
+                } else {
+                    s.bg(crate::Color::from_srgb_u32(0x00e5_e7eb))
+                };
+                if let Some(g) = gap.get() {
+                    s.gap(Points(g))
+                } else {
+                    s
+                }
+            })
+            .child(text(move || label.get()))
+    }
+
+    /// Static host component: root style lives in `inst.root` (no `inst.bound`).
+    #[component]
+    fn StaticBadge() -> impl IntoElement {
+        view()
+            .p_3()
+            .bg(crate::Color::from_srgb_u32(0x0011_2233))
+            .rounded_lg()
+            .child(text("Badge"))
+    }
+
+    fn host_core() -> TestCore {
+        let mut c = core();
+        let mut registry = crate::element::Registry::default();
+        registry.register::<ReactiveButton>();
+        registry.register::<StaticBadge>();
+        c.set_components(registry);
+        c
+    }
+
+    fn js_prop<C: crate::element::Component>(
+        id: NodeId,
+        name: &'static str,
+        value: serde_json::Value,
+    ) -> Op {
+        let mut types = crate::element::TsTypes::default();
+        let specs = <C::Props as crate::element::Props>::spec(&mut types);
+        let decode = specs
+            .iter()
+            .find(|p| p.name == name)
+            .and_then(|p| p.decode)
+            .expect("prop decode");
+        let decoded = crate::element::json_host::decode(decode, value).expect("valid json prop");
+        Op::SetProp {
+            id,
+            prop: Prop::RustProp(name, Some(decoded)),
+        }
+    }
+
+    #[test]
+    fn host_replace_class_preserves_own_styles_for_bound_and_static_roots_and_scoped_tokens() {
+        let mut c = host_core();
+        // Scoped theme container with a custom primary color token.
+        let mut scoped_tokens = crate::element::tokens::sample();
+        scoped_tokens.set_color("primary", crate::Color::from_srgb_u32(0x0012_3456));
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 20,
+                    tag: Tag::View,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 20,
+                    before: None,
+                },
+                Op::SetProp {
+                    id: 20,
+                    prop: Prop::ScopeTokens(Some(std::sync::Arc::new(scoped_tokens))),
+                },
+                // Reactive host (`inst.bound`): authored user class `w-[100px]`.
+                Op::Create {
+                    id: 22,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 22,
+                    prop: Prop::Component(std::any::type_name::<ReactiveButton>().into()),
+                },
+                js_prop::<ReactiveButton>(22, "variant", serde_json::json!("secondary")),
+                js_prop::<ReactiveButton>(22, "label", serde_json::json!("Click")),
+                Op::SetProp {
+                    id: 22,
+                    prop: Prop::Class("w-[100px]".into()),
+                },
+                Op::SetProp {
+                    id: 22,
+                    prop: Prop::ClassList(vec!["opacity-90".into()]),
+                },
+                Op::Insert {
+                    parent: 20,
+                    child: 22,
+                    before: None,
+                },
+                // Static host (`inst.root`): authored user class `w-[80px]`.
+                Op::Create {
+                    id: 24,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 24,
+                    prop: Prop::Component(std::any::type_name::<StaticBadge>().into()),
+                },
+                Op::SetProp {
+                    id: 24,
+                    prop: Prop::Class("w-[80px]".into()),
+                },
+                Op::Insert {
+                    parent: 20,
+                    child: 24,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+
+        // `dev_node_light` reports host `inst.class` + `inst.class_list`.
+        let tree = c.dev_tree();
+        let reactive_node = tree.nodes.iter().find(|n| n.id == 22).unwrap();
+        assert_eq!(reactive_node.class.as_deref(), Some("w-[100px] opacity-90"));
+        let static_node = tree.nodes.iter().find(|n| n.id == 24).unwrap();
+        assert_eq!(static_node.class.as_deref(), Some("w-[80px]"));
+
+        // Baseline: both hosts have their own internal padding/bg/radius AND user width.
+        let (btn_view, btn_box) = shown(&c, 22);
+        assert_eq!(btn_box.size.width, Points(100.0));
+        assert_eq!(btn_box.padding.left, Points(16.0)); // px_4
+        assert_eq!(btn_view.background_color, crate::Color::from_srgb_u32(0x00e5_e7eb));
+        assert!(btn_view.border_radius.0 > 0.0);
+
+        let (badge_view, badge_box) = shown(&c, 24);
+        assert_eq!(badge_box.size.width, Points(80.0));
+        assert_eq!(badge_box.padding.left, Points(12.0)); // p_3
+        assert_eq!(badge_view.background_color, crate::Color::from_srgb_u32(0x0011_2233));
+
+        // `replace_class: true` on reactive host replaces ONLY user classes (`w-[100px] opacity-90`),
+        // preserves `own` (`px_4`, `py_2`, `rounded_md`), and resolves scoped `bg-primary` via `classes_at`.
+        assert!(c.dev_override(
+            22,
+            Some(DevOverride {
+                class: "w-[180px] bg-primary".into(),
+                replace_class: true,
+                ..Default::default()
+            })
+        ));
+        // `replace_class: true` with empty class on static host strips `w-[80px]` while preserving `own`.
+        assert!(c.dev_override(
+            24,
+            Some(DevOverride {
+                class: String::new(),
+                replace_class: true,
+                ..Default::default()
+            })
+        ));
+        c.commit();
+
+        let (btn_view, btn_box) = shown(&c, 22);
+        assert_eq!(btn_box.size.width, Points(180.0));
+        assert_eq!(btn_box.padding.left, Points(16.0), "own px_4 preserved");
+        assert!(btn_view.border_radius.0 > 0.0, "own rounded_md preserved");
+        assert_eq!(btn_view.opacity, 1.0, "old user opacity-90 replaced");
+        assert_eq!(
+            btn_view.background_color,
+            crate::Color::from_srgb_u32(0x0012_3456),
+            "scoped token bg-primary resolved via classes_at"
+        );
+
+        let (badge_view, badge_box) = shown(&c, 24);
+        assert_ne!(badge_box.size.width, Points(80.0), "user w-[80px] stripped");
+        assert_eq!(
+            badge_box.padding.left,
+            Points(12.0),
+            "static own p_3 preserved"
+        );
+        assert_eq!(
+            badge_view.background_color,
+            crate::Color::from_srgb_u32(0x0011_2233),
+            "static own bg preserved"
+        );
+
+        // Clear restores authored classes cleanly.
+        assert!(c.dev_override(22, None));
+        assert!(c.dev_override(24, None));
+        c.commit();
+        let (btn_view, btn_box) = shown(&c, 22);
+        assert_eq!(btn_box.size.width, Points(100.0));
+        assert_eq!(btn_view.background_color, crate::Color::from_srgb_u32(0x00e5_e7eb));
+        assert!((btn_view.opacity - 0.9).abs() < 0.01);
+        assert_eq!(shown(&c, 24).1.size.width, Points(80.0));
+    }
+
+    #[test]
+    fn host_app_style_precedence_and_live_props_and_text_override_restore_cleanly() {
+        let mut c = host_core();
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 30,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 30,
+                    prop: Prop::Component(std::any::type_name::<ReactiveButton>().into()),
+                },
+                js_prop::<ReactiveButton>(30, "variant", serde_json::json!("secondary")),
+                js_prop::<ReactiveButton>(30, "label", serde_json::json!("Submit")),
+                style_op(30, &[("opacity", StyleValue::Number(0.8))]),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 30,
+                    before: None,
+                },
+                // Standalone `<Text>` with folded run.
+                Op::Create {
+                    id: 32,
+                    tag: Tag::Text,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 32,
+                    before: None,
+                },
+                Op::CreateText {
+                    id: 34,
+                    text: "Original".into(),
+                },
+                Op::Insert {
+                    parent: 32,
+                    child: 34,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+
+        assert_eq!(shown(&c, 30).0.opacity, 0.8);
+        assert_eq!(shown(&c, 30).0.background_color, crate::Color::from_srgb_u32(0x00e5_e7eb));
+        assert_eq!(c.text_content(30), "Submit");
+        assert_eq!(c.text_content(32), "Original");
+
+        // Override inline style (wins over `inst.app_style`), host `props`, AND `replace_class: true`.
+        let mut props_map = serde_json::Map::new();
+        props_map.insert("variant".into(), serde_json::json!("primary"));
+        props_map.insert("label".into(), serde_json::json!("Save Now"));
+        props_map.insert("gap".into(), serde_json::json!(16.0));
+        assert!(c.dev_override(
+            30,
+            Some(DevOverride {
+                class: "w-[220px]".into(),
+                replace_class: true,
+                style: patch(&[("opacity", StyleValue::Number(0.4))]),
+                props: Some(props_map),
+                ..Default::default()
+            })
+        ));
+        // Override `<Text>` content live.
+        assert!(c.dev_override(
+            32,
+            Some(DevOverride {
+                text: Some("Edited Live".into()),
+                ..Default::default()
+            })
+        ));
+        c.commit();
+
+        let (btn_view, btn_box) = shown(&c, 30);
+        assert_eq!(
+            btn_view.opacity, 0.4,
+            "DevOverride.style beats inst.app_style"
+        );
+        assert_eq!(
+            btn_view.background_color,
+            crate::Color::from_srgb_u32(0x0025_63eb),
+            "reactive variant prop updated live while replace_class: true active"
+        );
+        assert_eq!(btn_box.size.width, Points(220.0));
+        assert_eq!(c.text_content(30), "Save Now");
+        assert_eq!(c.text_content(32), "Edited Live");
+        assert_eq!(
+            c.dev_tree()
+                .nodes
+                .iter()
+                .find(|n| n.id == 32)
+                .unwrap()
+                .text
+                .as_deref(),
+            Some("Edited Live")
+        );
+
+        // Underlying `Op::SetText` and `Op::SetStyle` update base without clobbering active override.
+        apply(
+            &mut c,
+            vec![
+                Op::SetText {
+                    id: 34,
+                    text: "Updated Base".into(),
+                },
+                style_op(30, &[("opacity", StyleValue::Number(0.75))]),
+            ],
+        );
+        c.commit();
+        assert_eq!(shown(&c, 30).0.opacity, 0.4);
+        assert_eq!(c.text_content(32), "Edited Live");
+
+        // Partial prop override drops `variant` -> `variant` reverts to authored `"secondary"`, `label` stays overridden.
+        let mut partial_props = serde_json::Map::new();
+        partial_props.insert("label".into(), serde_json::json!("Draft"));
+        assert!(c.dev_override(
+            30,
+            Some(DevOverride {
+                props: Some(partial_props),
+                ..Default::default()
+            })
+        ));
+        c.commit();
+        assert_eq!(shown(&c, 30).0.background_color, crate::Color::from_srgb_u32(0x00e5_e7eb));
+        assert_eq!(c.text_content(30), "Draft");
+
+        // Clear restores authored `app_style` (0.75), authored props ("Submit", "secondary"), and updated base text.
+        assert!(c.dev_override(30, None));
+        assert!(c.dev_override(32, None));
+        c.commit();
+        let (btn_view, _) = shown(&c, 30);
+        assert_eq!(btn_view.opacity, 0.75);
+        assert_eq!(btn_view.background_color, crate::Color::from_srgb_u32(0x00e5_e7eb));
+        assert_eq!(c.text_content(30), "Submit");
+        assert_eq!(c.text_content(32), "Updated Base");
+    }
+
+    #[test]
+    fn override_in_window_isolates_mount_window_and_window_boxes_returns_reflowed_bounds() {
+        let mut c = core();
+        let open_window = |win_id: NodeId, name: &str, child_id: NodeId, w: f32| -> Vec<Op> {
+            vec![
+                Op::Create {
+                    id: win_id,
+                    tag: Tag::Modal,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: win_id,
+                    before: None,
+                },
+                Op::Command {
+                    id: win_id,
+                    command: crate::Command::Desktop(Box::new(
+                        crate::desktop::DesktopCommand::OpenWindow(Box::new(
+                            crate::desktop::OpenWindow {
+                                options: crate::desktop::WindowOptions {
+                                    id: name.into(),
+                                    default_size: Some(crate::geometry::size(
+                                        Points(400.0),
+                                        Points(300.0),
+                                    )),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                        )),
+                    )),
+                },
+                Op::Create {
+                    id: child_id,
+                    tag: Tag::View,
+                },
+                Op::Insert {
+                    parent: win_id,
+                    child: child_id,
+                    before: None,
+                },
+                style_op(
+                    child_id,
+                    &[
+                        ("width", StyleValue::Number(w)),
+                        ("height", StyleValue::Number(40.0)),
+                    ],
+                ),
+            ]
+        };
+
+        apply(&mut c, open_window(100, "mounted", 102, 100.0));
+        apply(&mut c, open_window(200, "picture:0", 202, 100.0));
+        c.commit();
+
+        // Targeting a `picture:0` node through `MOUNT_WINDOW` is refused and leaves `picture:0` untouched.
+        assert!(!c.dev_override_in_window(
+            "mounted",
+            202,
+            Some(DevOverride {
+                class: "w-[250px]".into(),
+                replace_class: true,
+                ..Default::default()
+            })
+        ));
+        assert_eq!(shown(&c, 202).1.size.width, Points(100.0));
+
+        // Targeting the `mounted` node succeeds and updates its layout bounds immediately.
+        assert!(c.dev_override_in_window(
+            "mounted",
+            102,
+            Some(DevOverride {
+                style: patch(&[("width", StyleValue::Number(240.0))]),
+                ..Default::default()
+            })
+        ));
+        c.commit();
+
+        let filtered = c.dev_window_boxes("mounted", Some(&[102, 202]));
+        assert_eq!(filtered.len(), 1, "picture:0 node excluded");
+        assert_eq!(filtered[0].0, 102);
+        assert_eq!(filtered[0].1.size.width, Points(240.0));
+        assert_eq!(filtered[0].1.size.height, Points(40.0));
+
+        let all_mounted = c.dev_window_boxes("mounted", None);
+        assert_eq!(all_mounted.len(), 1);
+        assert_eq!(all_mounted[0].0, 102);
+        // `picture:0` was never touched.
+        assert_eq!(shown(&c, 202).1.size.width, Points(100.0));
     }
 }

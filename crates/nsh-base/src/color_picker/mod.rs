@@ -111,12 +111,12 @@ impl Picker {
         let formatted = SharedString::from(model.format(format));
         // The app sets back either: the color, or its text read again,
         // which the text's rounding may move off the color.
-        let read = Color::parse(&formatted).map(|c| c.0);
+        let read = Color::parse(&formatted).map(|c| c.to_srgb_u32());
         self.reported.with(|reported| {
             if reported.len() == MAX_REPORTED {
                 reported.remove(0);
             }
-            reported.push((Color::from(model.hsla()).0, read));
+            reported.push((Color::from(model.hsla()).to_srgb_u32(), read));
         });
         cx.emit(if end {
             ColorPickerEvent::ChangeEnd(model.hsla(), formatted)
@@ -187,7 +187,7 @@ pub fn ColorPicker(props: ColorPickerProps, cx: Scope<ColorPickerEvent>) -> impl
         let Some(value) = props.value.get() else {
             return;
         };
-        let packed = Color::from(value).0;
+        let packed = Color::from(value).to_srgb_u32();
         // A color reported: the app following the user, maybe behind.
         let echo = reported.with(|reported| {
             let at = reported
@@ -201,7 +201,7 @@ pub fn ColorPicker(props: ColorPickerProps, cx: Scope<ColorPickerEvent>) -> impl
         }
         reported.with(Vec::clear);
         let now = model.get_untracked();
-        if packed != Color::from(now.hsla()).0 {
+        if packed != Color::from(now.hsla()).to_srgb_u32() {
             model.set(now.follow(value));
         }
     });
@@ -736,7 +736,7 @@ pub fn ColorSlider(props: ColorSliderProps, _cx: Scope<NoEvent>) -> impl IntoEle
         let n = segments(space, channel);
         let m = ctl.picker.get();
         (0..=n)
-            .map(|k| Color::from(m.track(space, channel, k as f64 / n as f64)).0)
+            .map(|k| Color::from(m.track(space, channel, k as f64 / n as f64)).to_srgb_u32())
             .collect::<Vec<u32>>()
     });
     let segment = move |k: usize| {
@@ -758,8 +758,8 @@ pub fn ColorSlider(props: ColorSliderProps, _cx: Scope<NoEvent>) -> impl IntoEle
                 Axis::Horizontal => s.bg_linear_to_r(),
                 Axis::Vertical => s.bg_linear_to_t(),
             };
-            s.gradient_from(AdaptiveColor::from(Hsla::from(Color(from))))
-                .gradient_to(AdaptiveColor::from(Hsla::from(Color(to))))
+            s.gradient_from(AdaptiveColor::from(Hsla::from(Color::from_srgb_u32(from))))
+                .gradient_to(AdaptiveColor::from(Hsla::from(Color::from_srgb_u32(to))))
         })
     };
     let colors = view()
@@ -1010,7 +1010,9 @@ pub fn ColorSwatch(props: ColorSwatchProps, cx: Scope<ColorSwatchEvent>) -> impl
             .unwrap_or_else(black)
     };
     let selected = move || match (props.color.get(), picker) {
-        (Some(color), Some(picker)) => Color::from(color).0 == Color::from(picker.get().hsla()).0,
+        (Some(color), Some(picker)) => {
+            Color::from(color).to_srgb_u32() == Color::from(picker.get().hsla()).to_srgb_u32()
+        }
         _ => false,
     };
     view()

@@ -129,6 +129,7 @@ const HELPERS: &[&str] = &[
     "metaUrl",
     "ref",
     "anchor",
+    "propOverride",
 ];
 
 /// Prefix of generated names; apps do not use it.
@@ -354,15 +355,25 @@ pub(crate) fn transform<'a>(
         .iter()
         .zip(compiler.used)
         .filter(|(_, used)| *used)
-        .map(|(name, _)| format!("{name} as _${name}"))
+        .map(|(name, _)| {
+            if *name == "propOverride" {
+                format!("{name} as __nsh_prop_override")
+            } else {
+                format!("{name} as _${name}")
+            }
+        })
         .collect();
-    if imports.is_empty() {
+    if imports.is_empty() && head.is_empty() {
         return Ok(());
     }
-    let text = format!(
-        "import {{ {} }} from \"nsh:rt\";\n{head}",
-        imports.join(", ")
-    );
+    let text = if imports.is_empty() {
+        head
+    } else {
+        format!(
+            "import {{ {} }} from \"nsh:rt\";\n{head}",
+            imports.join(", ")
+        )
+    };
     let text = allocator.alloc_str(&text);
     let parsed = Parser::new(allocator, text, SourceType::mjs()).parse();
     if let Some(err) = parsed.diagnostics.into_iter().next() {
@@ -718,7 +729,11 @@ impl<'a> Compiler<'a, '_> {
 
     fn use_helper(&mut self, name: &str) -> String {
         self.used[helper(name)] = true;
-        format!("_${name}")
+        if name == "propOverride" {
+            "__nsh_prop_override".to_owned()
+        } else {
+            format!("_${name}")
+        }
     }
 
     /// The stamp arguments of an element written at `span` (nothing without
@@ -1350,6 +1365,12 @@ impl<'a> Compiler<'a, '_> {
         } else {
             let merge = self.use_helper("merge");
             format!("{merge}({})", parts.join(", "))
+        };
+        let props = if !stamp.is_empty() && callee != "_$list" {
+            let wrap = self.use_helper("propOverride");
+            format!("{wrap}({props}{stamp})")
+        } else {
+            props
         };
         let component = self.use_helper("component");
         format!("{component}({callee}, {props}{stamp})")
@@ -2176,7 +2197,13 @@ mod stamp_tests {
             "{code}"
         );
         assert!(
-            code.contains(r#"_$component(Card, { title: "x" }, __nsh_ha0, 2, 5)"#),
+            code.contains(
+                r#"_$component(Card, __nsh_prop_override({ title: "x" }, __nsh_ha0, 2, 5), __nsh_ha0, 2, 5)"#
+            ),
+            "{code}"
+        );
+        assert!(
+            code.contains("propOverride as __nsh_prop_override"),
             "{code}"
         );
     }
@@ -2259,19 +2286,73 @@ mod stamp_tests {
         let plain = compile(source, false);
         assert!(!plain.contains("anchor"), "{plain}");
         assert!(!plain.contains("__nsh_ha"), "{plain}");
+        assert!(!plain.contains("__nsh_prop_override"), "{plain}");
+        assert!(!plain.contains("propOverride"), "{plain}");
         let stamped = compile(source, true);
         assert!(stamped.contains("__nsh_ha0"), "{stamped}");
-        // Take the stamps out again.
+        assert!(stamped.contains("__nsh_prop_override"), "{stamped}");
+        // Take the stamps and dev prop-override wrapper out again.
         let mut unstamped = stamped
             .replace(", anchor as _$anchor", "")
+            .replace(", propOverride as __nsh_prop_override", "")
             .lines()
             .filter(|l| !l.starts_with("const __nsh_ha"))
             .collect::<Vec<_>>()
             .join("\n");
+        while let Some(at) = unstamped.find("__nsh_prop_override(") {
+            unstamped.replace_range(at..at + "__nsh_prop_override(".len(), "");
+            let stamp_at = unstamped[at..].find(", __nsh_ha").unwrap() + at;
+            let end = stamp_at + unstamped[stamp_at..].find(')').unwrap() + 1;
+            unstamped.replace_range(stamp_at..end, "");
+        }
         while let Some(at) = unstamped.find(", __nsh_ha") {
             let end = at + unstamped[at..].find(')').unwrap();
             unstamped.replace_range(at..end, "");
         }
         assert_eq!(flat(&unstamped), flat(&plain));
+    }
+
+    #[test]
+    fn dev_prop_override_wraps_custom_components_and_spreads_only_in_hot_builds() {
+        let source = "import { View, List } from \"nsh\";\n\
+                      import { Card } from \"./card\";\n\
+                      declare const extra: Record<string, unknown>;\n\
+                      export function Sidebar() {\n\
+                      \x20 return <View>\n\
+                      \x20   <Card title=\"Lisbon\" featured />\n\
+                      \x20   <Card {...extra} title=\"Porto\" />\n\
+                      \x20   <Card />\n\
+                      \x20   <List each={[]} children={() => <View />} />\n\
+                      \x20 </View>;\n\
+                      }\n";
+        let dev = flat(&compile(source, true));
+        assert!(dev.contains("propOverride as __nsh_prop_override"), "{dev}");
+        assert!(
+            dev.contains(
+                r#"_$component(Card, __nsh_prop_override({ title: "Lisbon", featured: true }, __nsh_ha0, 2, 5), __nsh_ha0, 2, 5)"#
+            ),
+            "{dev}"
+        );
+        assert!(
+            dev.contains(
+                r#"_$component(Card, __nsh_prop_override(_$merge(extra, { title: "Porto" }), __nsh_ha0, 3, 5), __nsh_ha0, 3, 5)"#
+            ),
+            "{dev}"
+        );
+        assert!(
+            dev.contains(
+                r#"_$component(Card, __nsh_prop_override({}, __nsh_ha0, 4, 5), __nsh_ha0, 4, 5)"#
+            ),
+            "{dev}"
+        );
+        // Built-in virtualized <List> is not wrapped with propOverride.
+        assert!(
+            dev.contains("_$component(_$list, { each: [], children: () =>"),
+            "{dev}"
+        );
+
+        let release = flat(&compile(source, false));
+        assert!(!release.contains("__nsh_prop_override"), "{release}");
+        assert!(!release.contains("propOverride"), "{release}");
     }
 }

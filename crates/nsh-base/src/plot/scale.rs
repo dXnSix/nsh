@@ -1260,7 +1260,7 @@ mod tests {
     /// category.
     #[test]
     fn an_ordinal_scale_maps_its_domain_in_order_and_repeats_its_range() {
-        let [red, green, blue] = [0xff0000ff, 0x00ff00ff, 0x0000ffff].map(|c| Hsla::from(Color(c)));
+        let [red, green, blue] = [0xff0000ff, 0x00ff00ff, 0x0000ffff].map(|c| Hsla::from(Color::from_srgb_u32(c)));
         let scale = OrdinalScale::new(["a", "b", "c", "d", "e"], [red, green, blue]);
         let mut met = Vec::new();
         assert_eq!(
@@ -1288,7 +1288,7 @@ mod tests {
     #[test]
     fn an_ordinal_scale_takes_unknown_categories_as_d3_does() {
         let [red, green, blue, gray] =
-            [0xff0000ff, 0x00ff00ff, 0x0000ffff, 0x999999ff].map(|c| Hsla::from(Color(c)));
+            [0xff0000ff, 0x00ff00ff, 0x0000ffff, 0x999999ff].map(|c| Hsla::from(Color::from_srgb_u32(c)));
         let fixed = OrdinalScale::new(["a"], [red, green, blue]).unknown(gray);
         let mut met = Vec::new();
         assert_eq!(
@@ -1349,7 +1349,7 @@ mod tests {
     #[test]
     fn a_sequential_scale_ramps_its_colors_in_oklab() {
         let [white, blue, gray] =
-            [0xffffffff, 0x0000ffff, 0x999999ff].map(|c| Hsla::from(Color(c)));
+            [0xffffffff, 0x0000ffff, 0x999999ff].map(|c| Hsla::from(Color::from_srgb_u32(c)));
         let mut scale = SequentialScale::new([white, blue]);
         scale.unknown = Some(gray);
         let ramp = ColorScale::from(scale.clone());
@@ -1386,7 +1386,7 @@ mod tests {
     #[test]
     fn a_diverging_scale_puts_its_pivot_in_the_middle() {
         let [red, white, green] =
-            [0xff0000ff, 0xffffffff, 0x00ff00ff].map(|c| Hsla::from(Color(c)));
+            [0xff0000ff, 0xffffffff, 0x00ff00ff].map(|c| Hsla::from(Color::from_srgb_u32(c)));
         let scale = ColorScale::from(DivergingScale::new([red, white, green]));
         // Even about 0: a loss of 4 as strong as a gain of 4.
         let domain = scale.domain(Some([-2.0, 4.0])).unwrap();

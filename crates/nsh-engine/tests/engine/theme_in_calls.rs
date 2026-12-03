@@ -125,7 +125,7 @@ fn backgrounds(batch: &MountBatch) -> Vec<Color> {
         .items
         .iter()
         .filter_map(|item| match item {
-            MountItem::ViewStyle { style, .. } if style.background_color.0 & 0xff != 0 => {
+            MountItem::ViewStyle { style, .. } if !style.background_color.is_transparent() => {
                 Some(style.background_color)
             }
             _ => None,
@@ -156,7 +156,7 @@ fn appearance(batch: &MountBatch) -> Option<Appearance> {
 #[test]
 fn a_modifier_a_class_extension_picks_before_mount_is_in_the_first_frame() {
     let first = first_frame(r#"new Builder().addTheme("dark", false);"#);
-    assert_eq!(backgrounds(&first), [Color(0x111111ff)], "{first:?}");
+    assert_eq!(backgrounds(&first), [Color::from_srgb_u32(0x111111ff)], "{first:?}");
     assert_eq!(texts(&first), ["mode dark"]);
 }
 
@@ -171,7 +171,7 @@ fn the_first_frame_is_the_one_js_s_set_modifier_gives() {
 #[test]
 fn without_the_pick_the_first_frame_shows_the_default_context() {
     let first = first_frame("new Builder();");
-    assert_eq!(backgrounds(&first), [Color(0xfcfcfcff)]);
+    assert_eq!(backgrounds(&first), [Color::from_srgb_u32(0xfcfcfcff)]);
     assert_eq!(texts(&first), ["mode light"]);
 }
 
@@ -186,7 +186,7 @@ fn an_appearance_a_class_extension_sets_before_mount_is_in_the_first_frame() {
 #[test]
 fn overrides_module_functions_write_before_mount_are_in_the_first_frame() {
     let painted = first_frame("Paint.color(\"gray-1\", 0x00ff00);");
-    assert_eq!(backgrounds(&painted), [Color(0x00ff00ff)]);
+    assert_eq!(backgrounds(&painted), [Color::from_srgb_u32(0x00ff00ff)]);
     let cleared = first_frame("Paint.color(\"gray-1\", 0x00ff00); Paint.clear();");
-    assert_eq!(backgrounds(&cleared), [Color(0xfcfcfcff)]);
+    assert_eq!(backgrounds(&cleared), [Color::from_srgb_u32(0xfcfcfcff)]);
 }

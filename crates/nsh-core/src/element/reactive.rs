@@ -1182,9 +1182,47 @@ pub fn provide_context<T: Clone + 'static>(value: T) {
     drop(replaced);
 }
 
+/// Like [`provide_context`], returning `Err(value)` when no reactive runtime is
+/// entered or there is no current owner (e.g. during `Registry::setup`).
+pub(super) fn try_provide_context<T: Clone + 'static>(value: T) -> Result<(), T> {
+    let graph = CURRENT.with(Cell::get);
+    if graph.is_null() {
+        return Err(value);
+    }
+    // SAFETY: an entered graph lives until its guard drops; no nested borrow here.
+    let result = unsafe { (*graph).provide((TypeId::of::<T>(), Rc::new(value) as Rc<dyn Any>)) };
+    match result {
+        Ok(replaced) => {
+            drop(replaced);
+            Ok(())
+        }
+        Err((_, data)) => Err(data
+            .downcast_ref::<T>()
+            .cloned()
+            .expect("context type matches")),
+    }
+}
+
 /// The nearest value of type `T` provided above the current owner.
 pub fn use_context<T: Clone + 'static>() -> Option<T> {
     let mut frame = graph().context();
+    while let Some(f) = frame {
+        if f.data.0 == TypeId::of::<T>() {
+            return f.data.1.downcast_ref::<T>().cloned();
+        }
+        frame = f.parent.clone();
+    }
+    None
+}
+
+/// Like [`use_context`], returning `None` when no reactive runtime is entered.
+pub(super) fn try_use_context<T: Clone + 'static>() -> Option<T> {
+    let graph = CURRENT.with(Cell::get);
+    if graph.is_null() {
+        return None;
+    }
+    // SAFETY: an entered graph lives until its guard drops.
+    let mut frame = unsafe { (*graph).context() };
     while let Some(f) = frame {
         if f.data.0 == TypeId::of::<T>() {
             return f.data.1.downcast_ref::<T>().cloned();

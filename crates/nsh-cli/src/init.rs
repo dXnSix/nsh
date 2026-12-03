@@ -443,8 +443,7 @@ fn write_types_of(dir: &Path, app: &Path) {
 /// `.nsh/types`' theme files for the app in `dir` whose UI sets are `sets`:
 /// `tokens.d.ts` and `modifiers.d.ts` of its active theme document (the
 /// app's `nsh.json` `"theme"`, else the sets', under `"themeOverrides"`;
-/// `nsh_bundler::app_theme`), and `roles.d.ts` of the roles the sets
-/// register. With the warnings of the theme's members, each naming its file
+/// `nsh_bundler::app_theme`). With the warnings of the theme's members, each naming its file
 /// and JSON pointer, and of a theme the build cannot read, whose types are
 /// then the sets' document's: printed, never a silent fallback.
 pub(crate) fn theme_types(
@@ -465,14 +464,6 @@ pub(crate) fn theme_types(
             nsh_bundler::read_app_theme(None, None, sets).tokens
         }
     };
-    // A role two sets list with two value types is the build's to report
-    // too; the core's roles alone meanwhile.
-    let roles = nsh_bundler::roles_declaration(sets).unwrap_or_else(|error| {
-        warnings.push(format!(
-            "the app's UI sets: {error}; .nsh/types names the core's roles alone meanwhile"
-        ));
-        nsh_bundler::roles_declaration(&[]).unwrap_or_default()
-    });
     let files = vec![
         (
             "nsh/tokens.d.ts".to_owned(),
@@ -482,7 +473,6 @@ pub(crate) fn theme_types(
             "nsh/modifiers.d.ts".to_owned(),
             nsh_bundler::modifiers_declaration(&tokens),
         ),
-        ("nsh/roles.d.ts".to_owned(), roles),
     ];
     (files, warnings)
 }

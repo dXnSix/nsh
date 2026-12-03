@@ -153,6 +153,13 @@ pub(crate) enum Action {
         Box<crate::canvas::render::RenderRequest>,
         AnswerSlot<Result<Vec<u8>, super::JsError>>,
     ),
+    /// Captures a desktop window's content area (optionally cropped to `rect`);
+    /// the captured image or failure resolves the slot.
+    CaptureWindow {
+        window: NodeId,
+        rect: Option<crate::geometry::Bounds<crate::geometry::Points>>,
+        answer: AnswerSlot<Result<crate::desktop::WindowCaptureImage, super::JsError>>,
+    },
     /// A notification's request ([`crate::notifications`]).
     Notification(NotificationAction),
     /// Reads whether the app launches at login (`None`) or turns it on
@@ -249,8 +256,8 @@ pub(crate) enum Action {
     /// Picks the context of a theme modifier: its name, the context's
     /// ([`super::set_modifier`]).
     SetModifier(Box<str>, Box<str>),
-    /// Removes these names from the app's overrides, as tokens and as
-    /// roles (`None`: every entry; [`super::reset_tokens`]).
+    /// Removes these tokens from the app's overrides (`None`: every one;
+    /// [`super::reset_tokens`]).
     ResetTokens(Option<Vec<Box<str>>>),
     /// Sets the app's translations ([`crate::i18n`]).
     Translations(crate::i18n::Translations),
@@ -284,6 +291,8 @@ pub(crate) enum Action {
     WebEvaluationTimeout(u32),
     /// An offscreen canvas render's deadline passed.
     CanvasRenderTimeout(u32),
+    /// A window capture's deadline passed.
+    WindowCaptureTimeout(u32),
     /// How long the node's transitions run with the styles of the commit
     /// the action goes out with; the time resolves the slot.
     TransitionTime(NodeId, AnswerSlot<std::time::Duration>),

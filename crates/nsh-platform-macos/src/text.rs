@@ -295,6 +295,20 @@ fn font_weight(weight: u16) -> NSFontWeight {
 }
 
 pub(crate) fn cg_color(color: Color) -> CFRetained<CGColor> {
+    if color.is_wide_gamut() {
+        let (r, g, b, a) = color.to_extended_srgb_f64();
+        let components: [CGFloat; 4] = [r, g, b, a];
+        // SAFETY: `kCGColorSpaceExtendedSRGB` is a static CFString constant, and
+        // `components` holds 4 valid `CGFloat`s matching that 3+alpha color space.
+        unsafe {
+            if let Some(space) = objc2_core_graphics::CGColorSpace::with_name(Some(
+                objc2_core_graphics::kCGColorSpaceExtendedSRGB,
+            )) && let Some(cg) = CGColor::new(Some(&space), components.as_ptr())
+            {
+                return cg;
+            }
+        }
+    }
     let (r, g, b, a) = color.to_f64();
     CGColor::new_srgb(r, g, b, a)
 }
@@ -1620,7 +1634,7 @@ pub(crate) fn prewarm() {
 // ---- Drawing (main thread) ----
 
 /// iOS's system blue: the selection's tint without `selectionColor`.
-const SYSTEM_BLUE: Color = Color(0x007a_ffff);
+const SYSTEM_BLUE: Color = Color::from_srgb_u32(0x007a_ffff);
 
 /// What a text view draws: the text, its final layout and content box.
 pub(crate) struct DrawnText {
@@ -1957,8 +1971,7 @@ fn paint(
     if let Some(range) = selected {
         // iOS tints the selection with the view's tint at about 30%.
         let tint = attributed.selection_color.unwrap_or(SYSTEM_BLUE);
-        let alpha = (tint.0 & 0xff) as f32 / 255.0 * 0.3;
-        let tint = Color((tint.0 & !0xff) | (alpha * 255.0).round() as u32);
+        let tint = tint.with_alpha(0.3);
         CGContext::set_fill_color_with_color(c, Some(&cg_color(tint)));
         // Hidden characters show no highlight, as nothing of them shows.
         for shown in attributed.visible_ranges(range.0..range.1) {
@@ -3278,7 +3291,7 @@ fn draw_glyphs(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'_>) {
                     let color = style.decoration_color.unwrap_or(style.color);
                     pieces.push((color, line.origin.x + left, line.origin.x + right));
                 }
-                if style.color.0 & 0xff == 0 {
+                if style.color.is_transparent() {
                     return;
                 }
                 if fill != Some(style.color) {
@@ -3314,7 +3327,7 @@ fn draw_underlines(cx: &CGContext, line: &LaidLine, pieces: &[(Color, CGFloat, C
     // Far past the line's own height: only the stretches' edges clip.
     let (bottom, height) = (line.origin.y - 1.0e4, 2.0e4);
     for (i, &(color, ..)) in pieces.iter().enumerate() {
-        if color.0 & 0xff == 0 || pieces[..i].iter().any(|p| p.0 == color) {
+        if color.is_transparent() || pieces[..i].iter().any(|p| p.0 == color) {
             continue;
         }
         CGContext::save_g_state(c);
@@ -3680,7 +3693,7 @@ mod tests {
             ..ResolvedTextStyle::default()
         };
         let red = ResolvedTextStyle {
-            color: nsh_core::Color(0xff00_00ff),
+            color: nsh_core::Color::from_srgb_u32(0xff00_00ff),
             ..style
         };
         let hidden = ResolvedTextStyle {
@@ -3799,7 +3812,7 @@ mod tests {
         };
         let style = |color: u32| ResolvedTextStyle {
             font_size: Points(24.0),
-            color: nsh_core::Color(color),
+            color: nsh_core::Color::from_srgb_u32(color),
             decoration: nsh_core::TextDecoration {
                 underline: true,
                 line_through: false,

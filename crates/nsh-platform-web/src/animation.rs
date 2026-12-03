@@ -105,7 +105,7 @@ fn inline_property(prop: AnimationProp) -> Option<&'static str> {
 
 fn value_css(v: AnimationValue) -> String {
     match v {
-        AnimationValue::Color(c) => css_color(Color(c)),
+        AnimationValue::Color(c) => css_color(Color::from_srgb_u32(c)),
         other => other.number().to_string(),
     }
 }

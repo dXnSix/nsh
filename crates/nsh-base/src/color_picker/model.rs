@@ -301,7 +301,7 @@ impl Model {
 
     /// The color, packed: two models show the same color when it is equal.
     pub(crate) fn packed(&self) -> u32 {
-        Color::from(self.rgba()).0
+        Color::from(self.rgba()).to_srgb_u32()
     }
 
     /// The color, opaque.

@@ -120,10 +120,9 @@ const SCOPE_SLOTS: f64 = 1_048_576.0;
 /// What changed from tokens `old` (`None`: none yet) to `new` for what read
 /// them on the page (`environment.js`'s `changedTokens`), decided as
 /// nsh-js's `install` (`env.rs`) decides it: `names`, the tokens whose
-/// values changed (a name that came or went too) and the roles mapped onto
-/// them; `whole`, the roles were mapped anew (what read a role reads
-/// another token), or there were no tokens before; `shape`, the names,
-/// their kinds or the modifiers (their contexts, the ones shown) changed.
+/// values changed (a name that came or went too); `whole`, there were no
+/// tokens before; `shape`, the names, their kinds or the modifiers (their
+/// contexts, the ones shown) changed.
 /// `None`: nothing changed.
 fn token_changes(
     old: Option<&nsh_core::element::Tokens>,
@@ -137,7 +136,7 @@ fn token_changes(
     if !values && !shape {
         return None;
     }
-    let mut changed: std::collections::BTreeSet<&str> = new
+    let changed: std::collections::BTreeSet<&str> = new
         .iter()
         .filter(|(name, token)| old.value(name) != Some(*token))
         .map(|(name, _)| name)
@@ -147,15 +146,9 @@ fn token_changes(
                 .map(|(name, _)| name),
         )
         .collect();
-    let roles: Vec<&str> = new
-        .roles()
-        .filter(|(_, token)| changed.contains(token))
-        .map(|(role, _)| role)
-        .collect();
-    changed.extend(roles);
     Some(serde_json::json!({
         "names": changed.into_iter().collect::<Vec<_>>(),
-        "whole": values && !old.same_roles(new),
+        "whole": false,
         "shape": shape,
     }))
 }
@@ -318,11 +311,9 @@ impl Runtime {
                     &registries
                 })
             }
-            // `token(name)` (402) and `role(name)` (414), as nsh-js's
-            // (`env.rs`, `read_token`): the token's value in the theme
-            // format's canonical form (`Tokens::json`); a role's, the
-            // token it resolves to (`Tokens::role_json`).
-            402 | 414 => {
+            // `token(name)` (402): the token's value in the theme format's
+            // canonical form (`Tokens::json`).
+            402 => {
                 let name = args.index(0)?.as_string().unwrap_or_default();
                 // In a `ThemeScope` with tokens, the scope's (its memo's
                 // value names them), else the surface's.
@@ -331,12 +322,7 @@ impl Runtime {
                     .as_number()
                     .and_then(|named| self.scope_tokens_named(named));
                 let tokens = scoped.unwrap_or_else(|| self.current_tokens());
-                let json = if op == 414 {
-                    tokens.role_json(&name)
-                } else {
-                    tokens.json(&name)
-                };
-                match json {
+                match tokens.json(&name) {
                     Some(json) => self.json_value(&json),
                     None => Ok(Value(0)),
                 }
@@ -379,10 +365,9 @@ impl Runtime {
             }
             // `setTheme(theme)`, as nsh-js's (`env.rs`): theme document
             // `theme` is the app's from now on, with this turn's ops; `null`
-            // gives the built-in one back. Returns the read's diagnostics
-            // and the role checks of its mappings; a text that is no
-            // document, or a theme of the old format (`legacy-format`),
-            // keeps the active document.
+            // gives the built-in one back. Returns the read's diagnostics;
+            // a text that is no document, or a theme of the old format
+            // (`legacy-format`), keeps the active document.
             406 => {
                 use nsh_core::element::JsError;
                 let value = args.index(0)?;
@@ -411,7 +396,7 @@ impl Runtime {
             // `updateTheme(patch)`, as nsh-js's (`env.rs`): the core merges
             // the theme patch into the app's one patch with this turn's
             // ops. Returns its diagnostics: what reading it and the active
-            // document refuse, and the role checks of its mappings.
+            // document refuse.
             409 => {
                 use nsh_core::element::JsError;
                 let value = args.index(0)?;

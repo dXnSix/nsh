@@ -1259,7 +1259,7 @@ fn place(view: &NshView, input: &InputState) {
             // the pointer to what is under it.
             let invisible = {
                 let config = input.config.borrow();
-                config.caret_hidden && config.style.color.0 & 0xff == 0
+                config.caret_hidden && config.style.color.is_transparent()
             };
             scroller.set_can_target(!invisible);
             let content = if invisible {
@@ -2003,7 +2003,7 @@ mod tests {
             let view = gtk::TextView::new();
             view.buffer().set_text("one");
             let config = InputConfig {
-                caret_color: Some(nsh_core::Color(0xff0000ff)),
+                caret_color: Some(nsh_core::Color::from_srgb_u32(0xff0000ff)),
                 ..Default::default()
             };
             let provider = gtk::CssProvider::new();

@@ -44,6 +44,11 @@ pub(crate) fn install() {
                 picture(ask, false);
             });
         }),
+        picture_batch: Box::new(|ask| {
+            glib::MainContext::default().invoke_with_priority(glib::Priority::DEFAULT, move || {
+                picture_batch(ask, false);
+            });
+        }),
     });
 }
 
@@ -71,8 +76,9 @@ fn settle(ask: core::SettleAsk, settling: Option<core::Settling>) {
     }
 }
 
-/// Draws `ask`'s picture once what the engine sent before it is applied and a
-/// frame has followed (`waited`).
+/// Draws `ask`'s picture once what the engine sent before it is applied and
+/// (only when batches were drained or new overrides changed) a frame has
+/// followed (`waited`).
 fn picture(ask: core::PictureAsk, waited: bool) {
     let Some((surface, root, window)) = crate::design::window(&ask.window) else {
         let failure = no_window(&ask.window);
@@ -80,11 +86,15 @@ fn picture(ask: core::PictureAsk, waited: bool) {
         return;
     };
     if !waited {
+        let before = surface.applied();
         surface.drain();
-        glib::timeout_add_local_once(Duration::from_millis(FRAME_MS), move || {
-            picture(ask, true);
-        });
-        return;
+        let drained = surface.applied() != before;
+        if drained || ask.overrides_changed {
+            glib::timeout_add_local_once(Duration::from_millis(FRAME_MS), move || {
+                picture(ask, true);
+            });
+            return;
+        }
     }
     let drawn = draw(&surface, &root, &window, &ask).and_then(|(width, height, pixels)| {
         std::fs::write(&ask.path, &pixels)
@@ -97,6 +107,36 @@ fn picture(ask: core::PictureAsk, waited: bool) {
             .map(|()| core::Drawn { width, height })
     });
     ask.reply.send(drawn);
+}
+
+/// Draws `ask`'s tile batch in one `window.allocate` + `gtk::Snapshot` and one
+/// GSK render/download per `<= 4096 x 4096` union chunk in native premultiplied
+/// BGRA (or RGBA), then slices and writes all tiles in parallel on background
+/// worker threads.
+fn picture_batch(ask: core::PictureBatchAsk, waited: bool) {
+    let Some((surface, root, window)) = crate::design::window(&ask.window) else {
+        let failure = no_window(&ask.window);
+        ask.reply.send(Err(failure));
+        return;
+    };
+    if !waited {
+        let before = surface.applied();
+        surface.drain();
+        let drained = surface.applied() != before;
+        if drained || ask.overrides_changed {
+            glib::timeout_add_local_once(Duration::from_millis(FRAME_MS), move || {
+                picture_batch(ask, true);
+            });
+            return;
+        }
+    }
+    match draw_batch(&surface, &root, &window, &ask) {
+        Ok(captured) => {
+            let total_tiles = ask.tiles.len();
+            core::finish_picture_batch(captured, total_tiles, ask.format, ask.format, ask.reply);
+        }
+        Err(err) => ask.reply.send(Err(err)),
+    }
 }
 
 /// Stands endless keyframe animations of `view` and its subtree at their first
@@ -118,19 +158,24 @@ fn stand_keyframes(view: &NshView, out: &mut Vec<(NshView, nsh_core::transition:
 }
 
 /// Renders `node` over `bounds` (`w` × `h` pixels) using `renderer` and
-/// downloads premultiplied RGBA bytes without row padding.
-fn render_rgba(
+/// downloads premultiplied pixels in `format` without row padding.
+fn render_pixels(
     renderer: &gsk::Renderer,
     node: &gsk::RenderNode,
     x: f32,
     y: f32,
     w: u32,
     h: u32,
+    format: core::PictureFormat,
 ) -> Vec<u8> {
     let bounds = graphene::Rect::new(x, y, w as f32, h as f32);
     let texture = renderer.render_texture(node, Some(&bounds));
     let mut downloader = gdk::TextureDownloader::new(&texture);
-    downloader.set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
+    let gdk_format = match format {
+        core::PictureFormat::Bgra => gdk::MemoryFormat::B8g8r8a8Premultiplied,
+        core::PictureFormat::Rgba => gdk::MemoryFormat::R8g8b8a8Premultiplied,
+    };
+    downloader.set_format(gdk_format);
     let (bytes, stride) = downloader.download_bytes();
     let row_bytes = (w as usize) * 4;
     if stride == row_bytes && bytes.len() >= row_bytes * (h as usize) {
@@ -144,6 +189,188 @@ fn render_rgba(
             .copy_from_slice(&bytes[src_start..src_start + row_bytes]);
     }
     out
+}
+
+/// Renders `node` over `bounds` (`w` × `h` pixels) using `renderer` and
+/// downloads premultiplied RGBA bytes without row padding.
+fn render_rgba(
+    renderer: &gsk::Renderer,
+    node: &gsk::RenderNode,
+    x: f32,
+    y: f32,
+    w: u32,
+    h: u32,
+) -> Vec<u8> {
+    render_pixels(renderer, node, x, y, w, h, core::PictureFormat::Rgba)
+}
+
+/// Renders `node` over `(origin_x, origin_y, pw, ph)` in `format`, tiling at
+/// [`TILE_MAX`] if either dimension exceeds it.
+fn render_region(
+    renderer: &gsk::Renderer,
+    node: &gsk::RenderNode,
+    origin_x: f32,
+    origin_y: f32,
+    pw: u32,
+    ph: u32,
+    format: core::PictureFormat,
+) -> Vec<u8> {
+    if pw <= TILE_MAX && ph <= TILE_MAX {
+        return render_pixels(renderer, node, origin_x, origin_y, pw, ph, format);
+    }
+    let full_stride = (pw as usize) * 4;
+    let mut pixels = vec![0u8; full_stride * (ph as usize)];
+    let mut ty = 0u32;
+    while ty < ph {
+        let th = (ph - ty).min(TILE_MAX);
+        let mut tx = 0u32;
+        while tx < pw {
+            let tw = (pw - tx).min(TILE_MAX);
+            let tile = render_pixels(
+                renderer,
+                node,
+                origin_x + tx as f32,
+                origin_y + ty as f32,
+                tw,
+                th,
+                format,
+            );
+            let tile_stride = (tw as usize) * 4;
+            for row in 0..(th as usize) {
+                let dst_y = (ty as usize) + row;
+                let dst_x = (tx as usize) * 4;
+                let dst = dst_y * full_stride + dst_x;
+                let src = row * tile_stride;
+                pixels[dst..dst + tile_stride].copy_from_slice(&tile[src..src + tile_stride]);
+            }
+            tx += tw;
+        }
+        ty += th;
+    }
+    pixels
+}
+
+/// Window `root`'s content drawn for a batch of tiles: 1 `window.allocate`,
+/// 1 `gtk::Snapshot`, and 1 GSK render/download per `<= 4096 x 4096` union
+/// chunk in `ask.format`.
+fn draw_batch(
+    surface: &std::rc::Rc<Surface>,
+    root: &NshView,
+    window: &gtk::Window,
+    ask: &core::PictureBatchAsk,
+) -> Result<Vec<(core::TileChunk, Vec<u8>)>, Failure> {
+    let (width, height) = {
+        let s = root.state();
+        let (fw, fh) = (s.frame.size.width.0, s.frame.size.height.0);
+        if fw > 0.0 && fh > 0.0 {
+            (fw, fh)
+        } else {
+            (window.width() as f32, window.height() as f32)
+        }
+    };
+    const SLACK: f32 = 0.01;
+    for tile in &ask.tiles {
+        let (x, y, w, h) = (
+            tile.rect.origin.x.0,
+            tile.rect.origin.y.0,
+            tile.rect.size.width.0,
+            tile.rect.size.height.0,
+        );
+        if x < -SLACK
+            || y < -SLACK
+            || x + w > width + SLACK
+            || y + h > height + SLACK
+            || w <= 0.0
+            || h <= 0.0
+        {
+            return Err(Failure::new(
+                codes::RECT_OUTSIDE,
+                format!(
+                    "the rect {:?} is not within the window's content ({width} x {height} points)",
+                    (x, y, w, h)
+                ),
+            ));
+        }
+    }
+    let chunks = core::plan_chunks(&ask.tiles, ask.scale, TILE_MAX);
+    if chunks.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Stand endless animations at the start of their current run ONCE.
+    let mut still = surface.anim.borrow().at_loop_starts(surface.now());
+    still.write(&surface.mounter.borrow());
+    let mut keyframes = Vec::new();
+    stand_keyframes(root, &mut keyframes);
+
+    let alloc_w = window.width().max(width.ceil() as i32).max(1);
+    let alloc_h = window.height().max(height.ceil() as i32).max(1);
+    window.allocate(alloc_w, alloc_h, -1, None);
+
+    // Record the scaled root into one `gsk::RenderNode` once.
+    let snapshot = gtk::Snapshot::new();
+    let scale = ask.scale as f32;
+    snapshot.scale(scale, scale);
+    if let Some(parent) = root.parent() {
+        parent.snapshot_child(root, &snapshot);
+    } else {
+        root.draw(&snapshot);
+    }
+
+    // Restore live animations before rasterizing/downloading chunks.
+    for (view, shown) in keyframes {
+        if let Some(live) = view.state_mut().live.as_deref_mut() {
+            live.put_back(shown);
+        }
+        view.changed();
+    }
+    surface.anim.borrow_mut().write(&surface.mounter.borrow());
+
+    let node = snapshot.to_node().unwrap_or_else(|| {
+        gsk::ColorNode::new(
+            &gdk::RGBA::TRANSPARENT,
+            &graphene::Rect::new(
+                0.0,
+                0.0,
+                (f64::from(width) * ask.scale).round().max(1.0) as f32,
+                (f64::from(height) * ask.scale).round().max(1.0) as f32,
+            ),
+        )
+        .upcast()
+    });
+
+    let fallback_renderer;
+    let renderer: &gsk::Renderer = if let Some(r) = window.renderer() {
+        fallback_renderer = Some(r);
+        fallback_renderer.as_ref().unwrap()
+    } else {
+        let cairo: gsk::Renderer = gsk::CairoRenderer::new().upcast();
+        cairo
+            .realize_for_display(&WidgetExt::display(window))
+            .map_err(|err| {
+                Failure::new(
+                    codes::NO_WINDOW,
+                    format!("the window has no renderer: {err}"),
+                )
+            })?;
+        fallback_renderer = Some(cairo);
+        fallback_renderer.as_ref().unwrap()
+    };
+
+    let mut captured = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let pixels = render_region(
+            renderer,
+            &node,
+            chunk.px_origin.0 as f32,
+            chunk.px_origin.1 as f32,
+            chunk.px_size.0,
+            chunk.px_size.1,
+            ask.format,
+        );
+        captured.push((chunk, pixels));
+    }
+    Ok(captured)
 }
 
 /// Window `root`'s content (or `ask.rect` of it, which must lie within it)

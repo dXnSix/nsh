@@ -523,7 +523,7 @@ fn follow_background(surface: &Surface) {
                 && s.frame.origin.x.0 + s.frame.size.width.0 >= root.size.width.0
                 && s.frame.origin.y.0 + s.frame.size.height.0 >= root.size.height.0;
             let color = s.background();
-            (fills && color.0 & 0xff == 0xff).then_some(color)
+            (fills && color.alpha() >= 1.0).then_some(color)
         });
     let color = app.unwrap_or(if !surface.standalone.get() {
         nsh_core::Color::rgba(0, 0, 0, 0)

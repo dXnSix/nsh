@@ -46,7 +46,7 @@ const VIS_ATTRS: u32 = 0b11;
 const ANALYSIS_FLAG_IS_ELLIPSIS: u8 = 1 << 1;
 
 /// iOS's system blue: the selection's tint without `selectionColor`.
-const SYSTEM_BLUE: Color = Color(0x007a_ffff);
+const SYSTEM_BLUE: Color = Color::from_srgb_u32(0x007a_ffff);
 
 /// Cap height and x height (in ems) of fonts whose tables do not say.
 const CAP_HEIGHT: f32 = 0.7;
@@ -3193,7 +3193,7 @@ mod tests {
                 };
                 t.push("\u{1F389} cd", style);
                 t.shadow = Some(nsh_core::TextShadow {
-                    color: Color(0x0000_0080),
+                    color: Color::from_srgb_u32(0x0000_0080),
                     offset_x: Points(1.0),
                     offset_y: Points(1.0),
                     radius: Points(0.0),
@@ -3448,7 +3448,7 @@ mod tests {
         let code = ResolvedTextStyle {
             font_size: Points(13.0),
             background: Some(nsh_core::TextBackground {
-                color: nsh_core::Color(0xeeee_eeff),
+                color: nsh_core::Color::from_srgb_u32(0xeeee_eeff),
                 radius: Points(4.0),
                 node: 4,
                 top: Default::default(),

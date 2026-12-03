@@ -211,6 +211,9 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::UnregisterGlobalShortcut(id) => {
             crate::global_shortcut::unregister(surface, *id)
         }
+        DesktopCommand::CaptureWindow { id, rect } => {
+            crate::capture::capture_command(surface, ROOT_ID, window(surface), *id, *rect)
+        }
     }
 }
 

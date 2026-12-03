@@ -64,28 +64,18 @@ thread_local! {
 const TURN_TIME: Duration = Duration::from_secs(2);
 
 /// The tint of a surface's alerts and action sheets for its design tokens
-/// ([`nsh_core::Command::Tokens`]) when the app has a theme of its own (the
-/// core says so: `Tokens::is_themed`), else `None` (the system's): the
-/// current value of [`role::PRIMARY`], in whatever context the app picked
-/// (`colorMode`'s `light` or `dark`), in both the light and the dark slot.
-/// A `primary` that resolves to nothing is the default theme's light one,
-/// in both.
-///
-/// [`role::PRIMARY`]: nsh_core::element::role::PRIMARY
+/// ([`nsh_core::Command::Tokens`]) when the app has a theme of its own
+/// (`Tokens::is_themed`), else `None` (the system's): `CoreLook::primary`
+/// from [`nsh_core::element::core_look_for`].
 pub(crate) fn alert_tint(
     tokens: &nsh_core::element::Tokens,
 ) -> Option<nsh_core::element::AdaptiveColor> {
     if !tokens.is_themed() {
         return None;
     }
-    let primary = tokens
-        .role(nsh_core::element::role::PRIMARY)
-        .unwrap_or_else(|| nsh_core::Color(PRIMARY_LIGHT).into());
+    let primary = nsh_core::element::core_look_for(tokens).primary;
     Some(nsh_core::element::AdaptiveColor::new(primary, primary))
 }
-
-/// The default theme's light `primary` (`nsh-base`'s, neutral), as RGBA.
-const PRIMARY_LIGHT: u32 = 0x1717_17ff;
 
 /// The color an alert tinted with `tint` ([`alert_tint`]) is given in the
 /// appearance it shows in, or `None` to keep the system's tint.
@@ -1140,18 +1130,22 @@ mod tests {
         tokens
     }
 
-    /// A theme whose `primary` maps onto `brand`, dark by default.
+    /// A theme whose `primary` refers to `brand`, dark by default.
     const BRAND: &str = r##"{
-        "tokens": { "brand": { "kind": "color", "value": "#123456" } },
+        "tokens": {
+            "brand": { "kind": "color", "value": "#123456" },
+            "primary": { "kind": "color", "value": "{brand}" } },
         "modifiers": { "colorMode": { "default": "dark", "contexts": {
             "light": {}, "dark": { "brand": "#654321" } } } },
-        "resolutionOrder": ["colorMode"],
-        "roles": { "primary": "brand" }
+        "resolutionOrder": ["colorMode"]
     }"##;
 
     /// The tint (light, dark) as RGBA.
     fn rgba(tint: nsh_core::element::AdaptiveColor) -> (u32, u32) {
-        (Color::from(tint.light).0, Color::from(tint.dark).0)
+        (
+            Color::from(tint.light).to_srgb_u32(),
+            Color::from(tint.dark).to_srgb_u32(),
+        )
     }
 
     /// A themed surface tints with `primary`'s current value, in the
@@ -1162,11 +1156,11 @@ mod tests {
         assert_eq!(tint, Some((0x654321ff, 0x654321ff)));
     }
 
-    /// A `primary` that resolves to nothing tints with the default theme's
+    /// A theme without a `primary` tints with the default theme's
     /// light one, in both slots; a surface without a theme of its own
     /// keeps the system's.
     #[test]
-    fn an_unresolved_primary_tints_with_its_light_default_and_no_theme_with_none() {
+    fn a_theme_without_a_primary_tints_with_its_light_default_and_no_theme_with_none() {
         let gray = r##"{ "tokens": { "gray": { "kind": "color", "value": "#808080" } } }"##;
         let tint = alert_tint(&tokens_of(gray, true)).map(rgba);
         assert_eq!(tint, Some((0x171717ff, 0x171717ff)));

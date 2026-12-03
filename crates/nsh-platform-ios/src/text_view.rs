@@ -352,7 +352,7 @@ define_class!(
                 .ivars()
                 .color
                 .get()
-                .or_else(|| Some(self.ivars().transition.borrow().value()?.0));
+                .or_else(|| Some(self.ivars().transition.borrow().value()?.to_srgb_u32()));
             if color.is_some() {
                 // SAFETY: no auxiliary info.
                 unsafe { CGContext::begin_transparency_layer(c, None) };
@@ -376,7 +376,7 @@ define_class!(
                 CGContext::set_blend_mode(c, objc2_core_graphics::CGBlendMode::SourceIn);
                 CGContext::set_fill_color_with_color(
                     c,
-                    crate::decor::cg_color(nsh_core::Color(color)).as_deref(),
+                    crate::decor::cg_color(nsh_core::Color::from_srgb_u32(color)).as_deref(),
                 );
                 // Wherever the text drew (glyphs may reach past the box);
                 // the clip bounds the rest.
@@ -610,7 +610,7 @@ impl TextView {
     /// Draws the whole text in `color` (an animated `color`), or in its
     /// own colors.
     pub(crate) fn set_color(&self, color: Option<nsh_core::Color>) {
-        let color = color.map(|c| c.0);
+        let color = color.map(nsh_core::Color::to_srgb_u32);
         if self.ivars().color.replace(color) != color {
             self.setNeedsDisplay();
         }

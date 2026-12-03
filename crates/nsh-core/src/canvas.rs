@@ -1593,10 +1593,10 @@ mod tests {
                 end: point(px(60.0), px(70.0)),
             }
         );
-        assert_eq!(down.stops[0], (Percentage(0.0), Color(0xff00_00ff)));
+        assert_eq!(down.stops[0], (Percentage(0.0), Color::from_srgb_u32(0xff00_00ff)));
         assert_eq!(
             down.stops[down.stops.len() - 1],
-            (Percentage(1.0), Color(0x0000_ffff))
+            (Percentage(1.0), Color::from_srgb_u32(0x0000_ffff))
         );
         let right = gradient("linear-gradient(90deg, #ff0000, #0000ff)").unwrap();
         let GradientShape::Linear { start, end } = right.shape else {
@@ -1629,7 +1629,7 @@ mod tests {
         let cut = gradient("linear-gradient(to bottom, #000000 0%, #ffffff 200%)").unwrap();
         assert_eq!(
             cut.stops[cut.stops.len() - 1],
-            (Percentage(1.0), Color(0x8080_80ff))
+            (Percentage(1.0), Color::from_srgb_u32(0x8080_80ff))
         );
         assert!(gradient("radial-gradient(#ff0000, #0000ff)").is_none());
         let circle = gradient("radial-gradient(circle, #ff0000, #0000ff)").unwrap();
@@ -1653,7 +1653,7 @@ mod tests {
         let painted = drawing.painted(
             &none,
             Color::TRANSPARENT,
-            Color(0x00ff_00ff),
+            Color::from_srgb_u32(0x00ff_00ff),
             &images,
             Size::default(),
         );
@@ -1662,7 +1662,7 @@ mod tests {
         assert_eq!(ops[0], CanvasOp::Save);
         assert_eq!(
             ops[1],
-            CanvasOp::FillStyle(Paint::Color(Color(0x00ff_00ff)))
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x00ff_00ff)))
         );
         assert_eq!(ops[2], CanvasOp::Fill(None, FillRule::NonZero));
         assert!(matches!(ops[3], CanvasOp::FillStyle(Paint::Gradient(_))));

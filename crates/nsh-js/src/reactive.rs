@@ -1340,6 +1340,19 @@ pub(crate) fn track(cx: *mut JsContext, obj: JsValue) {
     }
 }
 
+/// Whether a reactive computation is currently listening for signal reads.
+pub(crate) fn is_tracking(cx: *mut JsContext) -> bool {
+    unsafe { graph(cx) }.listener() != r::NONE
+}
+
+/// Reads signal object `obj` (borrowed), subscribing the active listener if
+/// any, and returns its current value (owned); `None` for a dead signal.
+pub(crate) fn read_signal(cx: *mut JsContext, obj: JsValue) -> Option<JsValue> {
+    let class = unsafe { graph(cx) }.data.classes.signal;
+    let id = unsafe { node_of(cx, obj, class) }?;
+    Some(r::read(Js(cx), id))
+}
+
 /// The number signal object `obj` holds (untracked), if it holds one.
 pub(crate) fn peek_number(cx: *mut JsContext, obj: JsValue) -> Option<f64> {
     let v = peek(cx, obj);

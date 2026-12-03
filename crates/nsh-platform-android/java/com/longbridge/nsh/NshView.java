@@ -337,10 +337,10 @@ public class NshView extends FrameLayout {
 
     /**
      * Overrides the app's theme with the host's: a theme patch,
-     * {@code { "values": { token: value }, "roles": { role: token } }}
-     * ({@code docs/dev/theme-format.md}, section 8, as {@code updateTheme}
+     * {@code { "values": { token: value } }}
+     * ({@code docs/dev/theme-format.md}, section 7, as {@code updateTheme}
      * takes one), the host layer above the app's theme and its own
-     * overrides. Its values and role mappings win in every context the app
+     * overrides. Its values win in every context the app
      * picks ({@code colorMode}'s {@code light} and {@code dark} alike); the
      * app's other tokens stay, so a branded host sets only what its brand
      * changes ({@code primary}, {@code radius}, ...). A host that themes both

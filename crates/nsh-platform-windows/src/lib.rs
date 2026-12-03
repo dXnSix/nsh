@@ -33,6 +33,7 @@ mod audio;
 mod backdrop;
 mod box_none;
 mod canvas;
+mod capture;
 mod chrome;
 mod compose;
 mod decor;

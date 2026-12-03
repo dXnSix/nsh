@@ -376,8 +376,7 @@ fn install(cx: *mut JsContext, tokens: Arc<Tokens>) {
     let scopes = e.scopes_signal.get();
     // SAFETY: a value the environment owns.
     let scoped = !unsafe { qjs::JS_IsUndefined(scopes) };
-    // Roles mapped onto other tokens: what read a role reads another one.
-    let whole = values && (2 * changed.len() > names || !old.same_roles(&tokens));
+    let whole = values && 2 * changed.len() > names;
     if whole && !scoped && !shape {
         return reactive::set_signal(cx, e.tokens_signal.get(), number(version as f32));
     }
@@ -489,8 +488,7 @@ fn diagnostics(cx: *mut JsContext, diagnostics: &[Diagnostic]) -> JsValue {
 /// place of its built-in one (`nsh.json`'s `"theme"`), else the UI sets';
 /// `null` gives that one back. The core activates it with this turn's ops,
 /// and `token()` reads its tokens once the core hands them on. Returns the
-/// read's diagnostics and the role checks of its mappings; a text that is
-/// no document, or one in the old format (`nsh theme convert` converts
+/// read's diagnostics; a text that is no document, or one in the old format (`nsh theme convert` converts
 /// it), keeps the active document.
 unsafe extern "C" fn set_theme(
     cx: *mut JsContext,
@@ -558,11 +556,11 @@ fn to_json_text(cx: *mut JsContext, v: JsValue) -> Result<String, JsValue> {
     crate::protocol::to_json_text(&value).map_err(|_| qjs::JS_EXCEPTION)
 }
 
-/// `updateTheme(patch)`: theme patch `patch` (`{ values, roles }`) is
+/// `updateTheme(patch)`: theme patch `patch` (`{ values }`) is
 /// merged into the app's one patch, a later entry replacing an earlier
 /// one, with this turn's ops; `token()` reads the result once the core
 /// hands it on. Returns its diagnostics: what reading it and the active
-/// document refuse, and the role checks of its mappings.
+/// document refuse.
 unsafe extern "C" fn update_theme(
     cx: *mut JsContext,
     _this: JsValue,
@@ -587,8 +585,7 @@ unsafe extern "C" fn update_theme(
     reactive::finish_value(cx, diagnostics(cx, &said))
 }
 
-/// `resetTheme(names?)`: the app's overrides of the tokens and roles
-/// `names` (none given: every one) go, with this turn's ops, so they read
+/// `resetTheme(names?)`: the app's overrides of the tokens `names` (none given: every one) go, with this turn's ops, so they read
 /// the layer below.
 unsafe extern "C" fn reset_theme(
     cx: *mut JsContext,
@@ -885,7 +882,7 @@ pub(crate) const SET_THEME_EXPORT: crate::modules::Item = (
     "setTheme",
     Export::Function(set_theme, 1),
     Ts::function(
-        "Makes theme document `theme` (its tokens with their value types, its\nmodifiers and its roles) the app's while it runs, in place of its built-in\none (`nsh.json`'s `\"theme\"`), else the UI sets', with the turn's other\ntheme writes: `token()`, classes naming tokens, `nsh/base` and Rust\ncomponents read it in the frame after the turn. `null` gives the built-in\none back. The modifier contexts picked stay picked where the new document\nhas them, and the app's overrides (`updateTheme`) stay, those\nfor names it lacks left out while it is active. A bad entry is left out;\nwhat it returns names each one, with the role checks. A text that is no\ndocument, or one of the old `cssVars` format (`nsh theme convert`\nconverts it), keeps the active document and returns its diagnostic.\nAnything but an object or `null` throws a `TypeError`.",
+        "Makes theme document `theme` (its tokens with their value types and\nits modifiers) the app's while it runs, in place of its built-in\none (`nsh.json`'s `\"theme\"`), else the UI sets', with the turn's other\ntheme writes: `token()`, classes naming tokens, `nsh/base` and Rust\ncomponents read it in the frame after the turn. `null` gives the built-in\none back. The modifier contexts picked stay picked where the new document\nhas them, and the app's overrides (`updateTheme`) stay, those\nfor names it lacks left out while it is active. A bad entry is left out;\nwhat it returns names each one. A text that is no\ndocument, or one of the old `cssVars` format (`nsh theme convert`\nconverts it), keeps the active document and returns its diagnostic.\nAnything but an object or `null` throws a `TypeError`.",
         &["(theme: Theme | null): ThemeDiagnostic[]"],
     ),
 );
@@ -895,7 +892,7 @@ pub(crate) const UPDATE_THEME_EXPORT: crate::modules::Item = (
     "updateTheme",
     Export::Function(update_theme, 1),
     Ts::function(
-        "Merges theme patch `patch` into the app's overrides while it runs, a\nlater entry replacing an earlier one for the same token or role\n(a value refused still replaces an earlier one, as a patch is kept as\ngiven), with the turn's other theme writes: `token()`, classes naming\ntokens, `nsh/base` and Rust components read the result in the frame after\nthe turn. Overrides win over the\nmodifier contexts picked, and an embedding app's still win over them. A\nvalue for a name the active document doesn't declare, or one that doesn't\nfit its type, is left out (and applies once a document that declares it is\nactive); a role mapped onto a token of a type it doesn't read is left out,\nand the role reads the layer below. What it returns names each. Anything\nbut an object throws a `TypeError`.",
+        "Merges theme patch `patch` into the app's overrides while it runs, a\nlater entry replacing an earlier one for the same token\n(a value refused still replaces an earlier one, as a patch is kept as\ngiven), with the turn's other theme writes: `token()`, classes naming\ntokens, `nsh/base` and Rust components read the result in the frame after\nthe turn. Overrides win over the\nmodifier contexts picked, and an embedding app's still win over them. A\nvalue for a name the active document doesn't declare, or one that doesn't\nfit its type, is left out (and applies once a document that declares it is\nactive). What it returns names each. Anything\nbut an object throws a `TypeError`.",
         &["(patch: ThemePatch): ThemeDiagnostic[]"],
     ),
 );
@@ -905,8 +902,8 @@ pub(crate) const RESET_THEME_EXPORT: crate::modules::Item = (
     "resetTheme",
     Export::Function(reset_theme, 1),
     Ts::function(
-        "Removes the tokens and roles `names` from the app's overrides\n(`nsh.json`'s `\"themeOverrides\"` and what `updateTheme` merged), so they\nread the layer below: the picked context's value, else the active\ndocument's; without names, every override. A reset never copies values.",
-        &["(names?: (keyof Tokens | keyof Roles)[]): void"],
+        "Removes the tokens `names` from the app's overrides\n(`nsh.json`'s `\"themeOverrides\"` and what `updateTheme` merged), so they\nread the layer below: the picked context's value, else the active\ndocument's; without names, every override. A reset never copies values.",
+        &["(names?: (keyof Tokens)[]): void"],
     ),
 );
 
@@ -920,24 +917,11 @@ unsafe extern "C" fn token(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    read_token(cx, crate::dom::string_arg(cx, arg(argc, argv, 0)), false)
+    read_token(cx, crate::dom::string_arg(cx, arg(argc, argv, 0)))
 }
 
-/// `role(name)`: what the theme role `name` draws with, as `token()` gives
-/// a token: the token a theme maps the role onto, else the token of the
-/// role's name (`Tokens::role`, by name). Reading it tracks both tokens.
-unsafe extern "C" fn role(
-    cx: *mut JsContext,
-    _this: JsValue,
-    argc: c_int,
-    argv: *mut JsValue,
-) -> JsValue {
-    read_token(cx, crate::dom::string_arg(cx, arg(argc, argv, 0)), true)
-}
-
-/// The token `name` (`role`: the one the role `name` reads) in the
-/// appearance shown, tracked.
-fn read_token(cx: *mut JsContext, name: Option<String>, role: bool) -> JsValue {
+/// The token `name` in the appearance shown, tracked.
+fn read_token(cx: *mut JsContext, name: Option<String>) -> JsValue {
     let e = env(cx);
     // The tokens of the scope around what reads them (tracked as one: a
     // change of any runs it again), else the surface's, by name.
@@ -947,27 +931,16 @@ fn read_token(cx: *mut JsContext, name: Option<String>, role: bool) -> JsValue {
     };
     let tracked = scoped.is_none();
     let tokens = scoped.unwrap_or_else(|| e.tokens.borrow().clone());
-    // A role reads the token it resolves to (`Tokens::role_json`).
-    let mapped = name
-        .as_deref()
-        .filter(|_| role)
-        .and_then(|name| tokens.mapped(name))
-        .map(str::to_owned);
     if tracked {
         reactive::track(cx, e.tokens_signal.get());
-        for name in [name.as_deref(), mapped.as_deref()].into_iter().flatten() {
+        if let Some(name) = name.as_deref() {
             reactive::track(cx, token_signal(cx, e, name));
         }
     }
     let Some(name) = name else {
         return UNDEFINED;
     };
-    let value = if role {
-        tokens.role_json(&name)
-    } else {
-        tokens.json(&name)
-    };
-    match value {
+    match tokens.json(&name) {
         Some(json) => token_value(cx, json),
         None => UNDEFINED,
     }
@@ -983,16 +956,6 @@ fn token_value(cx: *mut JsContext, json: serde_json::Value) -> JsValue {
         json => crate::host::json_to_js(cx, &json),
     }
 }
-
-/// `role` of `nsh`.
-pub(crate) const ROLE_EXPORT: crate::modules::Item = (
-    "role",
-    Export::Function(role, 1),
-    Ts::function(
-        "What the theme role `name` draws with, reactive, as `token()` gives a\ntoken: the token the app's overrides or its active theme document map the\nrole onto (`\"roles\"`), else the token of the role's name, else\n`undefined`. A component written against a role is themed by any design\nsystem: `role(\"popover\")` is `surface-overlay`'s color where the theme\nmaps it there. The names are the roles the app's UI sets list.",
-        &["<K extends keyof Roles>(name: K): Roles[K] | undefined"],
-    ),
-);
 
 /// `token` of `nsh`.
 pub(crate) const TOKEN_EXPORT: crate::modules::Item = (

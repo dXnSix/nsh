@@ -3991,35 +3991,6 @@ style id:token-ring-offset boxShadow 0 0 0 2 #ffffffff, 0 0 0 4 #138a5aff
 style id:token-inset-ring boxShadow inset 0 0 0 3 #138a5aff
 covers [nsh] token
 
-# base-role
-# A role the theme maps onto nothing: the token of its name; none while the
-# theme has no token of that name.
-tap id:case-base-role
-expect role popover #ffffff
-expect role radius 10
-expect role warning its own
-style id:themed backgroundColor #d97706ff
-# The app's overrides map it onto a token: the role reads that token.
-tap id:warn
-expect role warning #e7000b
-style id:themed backgroundColor #e7000bff
-# A mapping onto another token, which a class reads as a variable.
-tap id:map
-expect role popover #f5f5f5
-style id:classed backgroundColor #f5f5f5ff
-# The mapped tokens at the dark context, picked with the appearance.
-tap id:dark
-expect role warning #ff6467
-expect role popover #262626
-style id:classed backgroundColor #262626ff
-style id:themed backgroundColor #ff6467ff
-# `resetTheme` takes a role's name: its mapping goes, and the theme has no
-# token of that name.
-tap id:unwarn
-expect role warning its own
-style id:themed backgroundColor #d97706ff
-covers [nsh] role
-
 # base-set-theme
 # Another theme document while the app runs, in place of nsh.json's; `null`
 # gives nsh.json's back.

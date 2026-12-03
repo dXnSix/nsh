@@ -107,6 +107,7 @@ pub(crate) fn install(
         crate::dom::init(raw);
         crate::env::init(raw);
         crate::modules::install(cx, &(*state).modules);
+        crate::dev_source::register_prop_override_hook(raw);
     }
 }
 
@@ -121,6 +122,7 @@ pub(crate) fn uninstall(cx: &Ctx<'_>) {
             return;
         }
         state_system_cleanup(raw);
+        crate::dev_source::unregister_prop_override_hook(raw);
         // Unregistered first: the frees below finalize nodes and graph
         // objects, whose finalizers then only free their own data.
         let rt = qjs::JS_GetRuntime(raw);

@@ -60,7 +60,7 @@ version of the `nsh` you run; a mismatch is a build problem, not something to wo
 | `rust` | `"."`, `"native"`, or a list of crate paths | Where the crate is. With a list, each crate has its own `#[native_module]` and package name |
 | `root` | `"App"`, `"shell::Gallery"` | The component's path in the crate (in the first crate of a list). Without it the app is TSX |
 | `theme` | `"theme.json"` or the document inline | The app's theme document (`docs/dev/theme-format.md`), passed to `Root::theme`. A bad path fails the build; a document of the old format, or no JSON object, is warned of and not passed |
-| `themeOverrides` | `"overrides.json"` or the patch inline | `{ "values": {…}, "roles": {…} }` over the active document, passed to `Root::theme_overrides`. Its diagnostics are warnings naming the file and the entry |
+| `themeOverrides` | `"overrides.json"` or the patch inline | `{ "values": {…} }` over the active document, passed to `Root::theme_overrides`. Its diagnostics are warnings naming the file and the entry |
 | `appearance` | `"system"` | As in any app |
 
 `examples/gallery-rs/nsh.json` is a real one, with `"rust": "native"` and `"root": "Gallery"`. Every key is in
@@ -276,7 +276,7 @@ The compiler accepts the wrong form, and the first frame looks right. The same a
 taking `label: String` freezes the label, and a helper taking `impl IntoReactive<SharedString>` passes it through
 (`examples/gallery-rs/native/src/demos/form.rs`, `Field::hint`).
 
-`theme()` is a read too. `.bg(move || theme().primary)` follows a theme change (a new value of the role's token, the
+`theme()` is a read too. `.bg(move || theme().primary)` follows a theme change (a new value of the token, the
 theme's dark context picked); `.bg(theme().primary)` is fixed to the one value it read.
 
 ### Signals
@@ -582,18 +582,18 @@ fn card(selected: Signal<bool>) -> impl IntoElement {
 
 ### Theme tokens
 
-`nsh_base::theme()` returns `Arc<Theme>` with one value per field, an `Hsla` each: `background`, `foreground`, `card`,
+`nsh_base::theme()` returns `Arc<BaseLook>` with one value per field, an `Hsla` each: `background`, `foreground`, `card`,
 `card_foreground`, `popover`, `popover_foreground`, `primary`, `primary_foreground`, `secondary`,
 `secondary_foreground`, `muted`, `muted_foreground`, `accent`, `accent_foreground`, `destructive`, `border`, `input`,
 `ring`, `chart_1`..`chart_5`, `sidebar` and its family; plus `radius` (`Points`), `font_sans`, `font_mono`.
 
-Do not write `rgb(..)` in app code. Name the role, so a theme restyles the whole app.
+Do not write `rgb(..)` in app code. Name the field, so a theme restyles the whole app.
 
-Each field is a **role** (`nsh_base::role`): the token the active theme document maps it onto in its `roles`, else
-the token of the field's name. The app's theme document (`docs/dev/theme-format.md`) is the whole theme: start from
-nsh-base's `default-theme.json`, or name the tokens as you like and map the roles onto them. A role the document
-neither maps nor has a token of draws transparent (`radius` 0). Dark values are the document's `colorMode`
-modifier's `dark` context, which `set_modifier("colorMode", "dark")` picks.
+Each field is the active theme document's token of its name (`popover_foreground` reads `popover-foreground`), or
+comes from the app's `BaseLookProvider` when it has one. The app's theme document (`docs/dev/theme-format.md`) is the
+whole theme: start from nsh-base's `default-theme.json`, or name the tokens as you like and add the fields' names as
+references to them. A field whose token the document lacks keeps the default look's light value. Dark values are the
+document's `colorMode` modifier's `dark` context, which `set_modifier("colorMode", "dark")` picks.
 
 Custom tokens are declared in the document's `tokens` (any name, with its `kind`), and read where they are used, with
 a typed key (`TokenKey`, or `theme_keys!` for every token of the document), which follows the token:
@@ -603,7 +603,9 @@ a typed key (`TokenKey`, or `theme_keys!` for every token of the document), whic
   "tokens": {
     "surface-raised": { "kind": "color", "value": "#ffffff" },
     "up": { "kind": "color", "value": "#16a34a" },
-    "radius-card": { "kind": "number", "value": 14 }
+    "radius-card": { "kind": "number", "value": 14 },
+    "card": { "kind": "color", "value": "{surface-raised}" },
+    "popover": { "kind": "color", "value": "{surface-raised}" }
   },
   "modifiers": {
     "colorMode": {
@@ -611,8 +613,7 @@ a typed key (`TokenKey`, or `theme_keys!` for every token of the document), whic
       "contexts": { "light": {}, "dark": { "surface-raised": "#18181b", "up": "#4ade80" } }
     }
   },
-  "resolutionOrder": ["colorMode"],
-  "roles": { "popover": "surface-raised", "card": "surface-raised" }
+  "resolutionOrder": ["colorMode"]
 }
 ```
 
@@ -632,12 +633,12 @@ fn change() -> impl IntoElement {
 
 `get` returns `Option`: a misspelled token, or one of another kind, is `None`, so give a fallback that looks wrong in
 review rather than `.unwrap()`, which panics at run time. Wrap each custom token in one function of your `ui/theme`
-module. `theme().color(name)` reads the tokens the theme was made of and does not follow a token no role reads.
+module.
 
-Components of your own draw with roles of their own, not fixed token names: declare them with `nsh_core::roles!`
-(`/// doc` then `pub CHIP: Role = "chip"`, `NumberRole`, `FontRole` or `Role<Typography>` for other kinds,
-`required` after the name for one every theme must map), register them with `registry.roles(role::all())`, and read
-them with `role(role::CHIP)`. Tokens, roles and defaults are listed in `website/docs/rust.md`, "Theme".
+Components of your own that several apps use draw with a look, not fixed token names: a struct of concrete values with
+a `Default`, a provider trait (`trait ChipLookProvider: Send + Sync + 'static`), and a function that reads
+`use_look_provider::<dyn ChipLookProvider>()` and falls back on tokens or the default. Describe the looks to tools with
+`registry.look_schemas(..)`. Tokens, looks and defaults are in `website/docs/rust.md`, "Theme".
 
 ### `.app_class`
 

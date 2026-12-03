@@ -962,7 +962,7 @@ fn decode_output(r: &Reader<'_, '_>, outputs: &Value<'_>) -> compat::Result<Outp
             let color = Color::parse(&item?).ok_or_else(|| {
                 Exception::throw_type(r.cx, "interpolate: invalid color in outputRange")
             })?;
-            colors.push(color.0);
+            colors.push(color.to_srgb_u32());
         }
         Ok(Output::Colors(colors))
     } else {

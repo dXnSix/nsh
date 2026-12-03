@@ -119,7 +119,11 @@ fn name_must_be_a_string() {
 #[test]
 fn a_section_of_the_wrong_json_type_is_bad_value() {
     one(r#"{ "tokens": [] }"#, "bad-value", "/tokens");
-    one(r#"{ "tokens": {}, "roles": [] }"#, "bad-value", "/roles");
+    one(
+        r#"{ "tokens": {}, "roles": [] }"#,
+        "unknown-member",
+        "/roles",
+    );
     one(
         r#"{ "tokens": {}, "modifiers": 1 }"#,
         "bad-value",
@@ -863,29 +867,26 @@ fn an_entry_that_depends_on_a_refused_token_goes_with_it_silently() {
                 "b": { "kind": "color", "value": "{c}" },
                 "c": { "kind": "color", "value": "red" },
                 "d": { "kind": "color", "value": "#fff" }
-            },
-            "roles": { "primary": "b" }
+            }
         }"##,
         "bad-value",
         "/tokens/c",
     );
     assert_eq!(read.document.tokens.keys().collect::<Vec<_>>(), ["d"]);
-    assert!(read.document.roles.is_empty());
 }
 
 // ---------------------------------------------------------------------------
 // Pointers
 
 #[test]
-fn pointers_name_a_token_a_context_entry_and_a_role() {
+fn pointers_name_a_token_and_a_context_entry() {
     let read = nsh_theme::read(
         r##"{
             "tokens": { "a": { "kind": "color", "value": 1 }, "b": { "kind": "number", "value": 1 } },
             "modifiers": { "density": { "default": "regular", "contexts": {
                 "regular": {}, "compact": { "b": "small" }
             } } },
-            "resolutionOrder": ["density", "nope"],
-            "roles": { "primary": "missing" }
+            "resolutionOrder": ["density", "nope"]
         }"##,
     );
     assert_eq!(
@@ -897,18 +898,12 @@ fn pointers_name_a_token_a_context_entry_and_a_role() {
             ),
             ("bad-value", "/tokens/a".to_owned()),
             ("order-unknown", "/resolutionOrder/1".to_owned()),
-            ("role-token-missing", "/roles/primary".to_owned()),
         ]
     );
     for diagnostic in &read.diagnostics {
         assert!(diagnostic.is_error());
         assert!(diagnostic.message.ends_with('.'), "{}", diagnostic.message);
     }
-    assert!(
-        read.diagnostics
-            .iter()
-            .any(|d| d.message.contains("`primary`") && d.message.contains("`missing`"))
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -917,8 +912,7 @@ fn pointers_name_a_token_a_context_entry_and_a_role() {
 #[test]
 fn write_has_two_space_indentation_and_keeps_order() {
     let read = clean(
-        r##"{"name":"N","tokens":{"z":{"kind":"color","value":"#FFF"},"a":{"kind":"easing","value":[0.4,0,0.2,1.0],"doc":"D","path":"p"}},
-            "roles":{"zz":"z","aa":"a"}}"##,
+        r##"{"name":"N","tokens":{"z":{"kind":"color","value":"#FFF"},"a":{"kind":"easing","value":[0.4,0,0.2,1.0],"doc":"D","path":"p"}}}"##,
     );
     assert_eq!(
         write(&read.document),
@@ -935,10 +929,6 @@ fn write_has_two_space_indentation_and_keeps_order() {
       "path": "p",
       "doc": "D"
     }
-  },
-  "roles": {
-    "zz": "z",
-    "aa": "a"
   }
 }
 "##
@@ -997,7 +987,7 @@ fn write_keeps_the_line_height_form_and_writes_references_as_braces() {
     assert_eq!(json["tokens"]["d"]["value"], serde_json::json!("{n}"));
 }
 
-/// A document with every value type, modifiers, references and roles.
+/// A document with every value type, modifiers and references.
 pub(crate) const EVERY_TYPE: &str = r##"{
     "name": "Every type",
     "tokens": {
@@ -1033,8 +1023,7 @@ pub(crate) const EVERY_TYPE: &str = r##"{
             "compact": { "space-2": 6, "leading-body": 16, "text-title": { "fontSize": 18, "lineHeight": "22px" } }
         } }
     },
-    "resolutionOrder": ["colorMode", "density"],
-    "roles": { "background": "surface-app", "foreground": "text-primary", "font-body": "font-sans" }
+    "resolutionOrder": ["colorMode", "density"]
 }"##;
 
 #[test]
@@ -1161,8 +1150,7 @@ fn base() -> ThemeDocument {
                     "high": { "gray-12": "#000000" }
                 } }
             },
-            "resolutionOrder": ["colorMode", "contrast"],
-            "roles": { "background": "surface-app", "foreground": "text-primary" }
+            "resolutionOrder": ["colorMode", "contrast"]
         }"##,
     )
     .document
@@ -1195,13 +1183,12 @@ fn an_inserted_token_goes_last_and_a_replaced_one_keeps_its_place() {
 }
 
 #[test]
-fn removing_a_token_removes_its_context_entries_and_keeps_its_role_mappings() {
+fn removing_a_token_removes_its_context_entries() {
     let mut document = base();
     document.insert_token(
         "muted",
         Token::new(ValueType::Color, Value::Color(Color::rgb(5, 5, 5))),
     );
-    document.set_role("muted-foreground", "muted");
     document
         .modifiers
         .get_mut("colorMode")
@@ -1222,21 +1209,10 @@ fn removing_a_token_removes_its_context_entries_and_keeps_its_role_mappings() {
         .unwrap()
         .values;
     assert!(!dark.contains_key("muted"));
-    assert_eq!(
-        document.roles.get("muted-foreground").map(String::as_str),
-        Some("muted")
-    );
-    let diagnostics = check(&document);
-    assert_eq!(
-        sorted(&diagnostics),
-        [("role-token-missing", "/roles/muted-foreground".to_owned())]
-    );
+    assert!(check(&document).is_empty());
     let text = write(&document);
     assert!(!text.contains("\"muted\": \"#060606\""));
-    assert_eq!(
-        sorted(&nsh_theme::read(&text).diagnostics),
-        sorted(&diagnostics)
-    );
+    assert!(nsh_theme::read(&text).diagnostics.is_empty());
 }
 
 #[test]
@@ -1360,7 +1336,7 @@ fn a_reference_to_a_removed_token_is_reference_missing_on_check_read_and_resolve
 }
 
 #[test]
-fn context_entries_order_items_and_roles_are_editable_in_place() {
+fn context_entries_and_order_items_are_editable_in_place() {
     let mut document = base();
     let contrast = document.modifiers.get_mut("contrast").unwrap();
     contrast
@@ -1378,9 +1354,6 @@ fn context_entries_order_items_and_roles_are_editable_in_place() {
         Context::new().with("gray-12", Value::Color(Color::rgb(80, 80, 80))),
     );
     document.resolution_order.reverse();
-    document.set_role("background", "gray-1");
-    document.set_role("border", "gray-12");
-    document.remove_role("foreground");
     assert!(check(&document).is_empty());
     let text = write(&document);
     let read = clean(&text);
@@ -1396,13 +1369,6 @@ fn context_entries_order_items_and_roles_are_editable_in_place() {
         .values;
     assert_eq!(high.keys().collect::<Vec<_>>(), ["gray-12", "gray-1"]);
     assert_eq!(read.document.resolution_order, ["contrast", "colorMode"]);
-    assert_eq!(
-        read.document.roles.iter().collect::<Vec<_>>(),
-        [
-            ("background", &"gray-1".to_owned()),
-            ("border", &"gray-12".to_owned())
-        ]
-    );
 }
 
 #[test]

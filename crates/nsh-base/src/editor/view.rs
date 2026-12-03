@@ -16,7 +16,7 @@ use super::{
     controller::Ed,
     state::{GutterMark, GutterPlace, RowContent, RulerMark, SpanFont, SpanLabel, SpanTags},
 };
-use crate::{input, role, text_view::merge_styles, theme};
+use crate::{input, text_view::merge_styles, theme};
 
 /// The width of a caret.
 pub(crate) const CARET_WIDTH: f32 = 2.0;
@@ -33,23 +33,22 @@ const WARNING: AdaptiveColor = AdaptiveColor::rgb(0xd97706, 0xfbbf24);
 /// ([`info_color`]).
 const INFO: AdaptiveColor = AdaptiveColor::rgb(0x2563eb, 0x60a5fa);
 
-/// The search matches' color: the theme's `highlight` ([`role::HIGHLIGHT`]:
-/// the token the app's theme maps it onto, else the one of that name), else
-/// the editor's own amber.
-fn match_color() -> AdaptiveColor {
-    nsh_core::element::role(role::HIGHLIGHT).map_or(MATCH, AdaptiveColor::from)
-}
-
-/// A warning's color: the theme's `warning` ([`role::WARNING`]), else the
+/// The search matches' color: [`crate::BaseLook::highlight`], else the
 /// editor's own amber.
-fn warning_color() -> AdaptiveColor {
-    nsh_core::element::role(role::WARNING).map_or(WARNING, AdaptiveColor::from)
+fn match_color() -> AdaptiveColor {
+    theme().highlight.map_or(MATCH, AdaptiveColor::from)
 }
 
-/// An information's color: the theme's `info` ([`role::INFO`]), else the
-/// editor's own blue.
+/// A warning's color: [`crate::BaseLook::warning`], else the editor's own
+/// amber.
+fn warning_color() -> AdaptiveColor {
+    theme().warning.map_or(WARNING, AdaptiveColor::from)
+}
+
+/// An information's color: [`crate::BaseLook::info`], else the editor's own
+/// blue.
 fn info_color() -> AdaptiveColor {
-    nsh_core::element::role(role::INFO).map_or(INFO, AdaptiveColor::from)
+    theme().info.map_or(INFO, AdaptiveColor::from)
 }
 
 /// `el` with part `part`'s classes and style, which follow the props.

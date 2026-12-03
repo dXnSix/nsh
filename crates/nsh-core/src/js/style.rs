@@ -5,15 +5,16 @@
 use crate::style::{OBJECT_STYLE_TYPES, STYLE_TYPES, StyleGroup};
 
 /// The value types the properties' types are written in.
-const PRELUDE: &str = r#"/** A CSS-like color: `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`,
- * `rgba()` or a named color (`black`, `white`, `transparent`, …). */
+const PRELUDE: &str = r#"/** A CSS Color 4 color: `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`,
+ * `rgba()`, `hsl()`, `hsla()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`,
+ * `color(<space> ...)`, `color-mix()`, or a named color (`black`, `white`, `transparent`, …). */
 export type ColorValue = string;
 
-/** Points, a percentage of the parent, or `"auto"`. */
-export type DimensionValue = number | `${number}%` | "auto";
+/** Points, a percentage of the parent, root `rem` units, or `"auto"`. */
+export type DimensionValue = number | `${number}%` | `${number}rem` | "auto";
 
-/** Points or a percentage of the parent. */
-export type LengthValue = number | `${number}%`;
+/** Points, a percentage of the parent, or root `rem` units. */
+export type LengthValue = number | `${number}%` | `${number}rem`;
 
 /** A length from a CSS environment variable, on padding and margin:
  * `env(safe-area-inset-top)` (`-right`, `-bottom`, `-left`: the insets of

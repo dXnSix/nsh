@@ -184,19 +184,28 @@ pub(crate) fn mentions_current_color(s: &str) -> bool {
 /// `s` with every `currentColor` in it written as `color`, to parse once
 /// the color is known.
 pub(crate) fn with_current_color(s: &str, color: Color) -> String {
-    let hex = format!("#{:08x}", color.0);
+    let formatted = if color.is_wide_gamut() {
+        let (r, g, b, a) = color.to_linear_srgb_f32();
+        if a < 1.0 {
+            format!("color(srgb-linear {r} {g} {b} / {a})")
+        } else {
+            format!("color(srgb-linear {r} {g} {b})")
+        }
+    } else {
+        format!("#{:08x}", color.to_srgb_u32())
+    };
     let mut out = String::with_capacity(s.len());
     let mut at = 0;
     for i in current_color_spans(s) {
         out.push_str(&s[at..i]);
-        out.push_str(&hex);
+        out.push_str(&formatted);
         at = i + "currentcolor".len();
     }
     out.push_str(&s[at..]);
     out
 }
 
-/// Parses a CSS color.
+/// Parses a CSS Color 4 color.
 pub(crate) fn color(s: &str) -> Option<Color> {
     let s = s.trim();
     if let Some(hex) = s.strip_prefix('#') {
@@ -208,8 +217,12 @@ pub(crate) fn color(s: &str) -> Option<Color> {
         return match name.as_str() {
             "rgb" | "rgba" => rgb(args),
             "hsl" | "hsla" => hsl(args),
+            "hwb" => hwb(args),
+            "lab" => lab(args),
+            "lch" => lch(args),
             "oklch" => oklab(args, true),
             "oklab" => oklab(args, false),
+            "color" => color_fn(args),
             "color-mix" => color_mix(args),
             _ => None,
         };
@@ -227,7 +240,7 @@ pub(crate) fn color(s: &str) -> Option<Color> {
     crate::css_named::NAMED
         .binary_search_by(|(n, _)| (*n).cmp(name))
         .ok()
-        .map(|i| Color(crate::css_named::NAMED[i].1))
+        .map(|i| Color::from_srgb_u32(crate::css_named::NAMED[i].1))
 }
 
 #[inline]
@@ -256,12 +269,42 @@ fn parse_hex(hex: &[u8]) -> Option<Color> {
             let r = (rgb >> 8) & 0xf;
             let g = (rgb >> 4) & 0xf;
             let b = rgb & 0xf;
-            Color((r * 0x11) << 24 | (g * 0x11) << 16 | (b * 0x11) << 8 | (a * 0x11))
+            Color::from_srgb_u32((r * 0x11) << 24 | (g * 0x11) << 16 | (b * 0x11) << 8 | (a * 0x11))
         }
-        6 => Color(v << 8 | 0xff),
-        8 => Color(v),
+        6 => Color::from_srgb_u32(v << 8 | 0xff),
+        8 => Color::from_srgb_u32(v),
         _ => return None,
     })
+}
+
+/// Parses an optional alpha channel (`0..=1`, percentage, or `none` -> `0`).
+fn alpha_channel(s: &str) -> Option<f32> {
+    let s = s.trim();
+    if s.eq_ignore_ascii_case("none") {
+        return Some(0.0);
+    }
+    amount(s).map(|a| a.clamp(0.0, 1.0))
+}
+
+/// Parses a hue argument (angle, bare number in degrees, or `none` -> `0`).
+fn hue_arg(s: &str) -> Option<f32> {
+    let s = s.trim();
+    if s.eq_ignore_ascii_case("none") {
+        return Some(0.0);
+    }
+    angle(s).or_else(|| number(s))
+}
+
+/// Parses a numeric/percentage channel (`100%` maps to `pct_scale`, `none` -> `0`).
+fn scaled_channel(s: &str, pct_scale: f32) -> Option<f32> {
+    let s = s.trim();
+    if s.eq_ignore_ascii_case("none") {
+        return Some(0.0);
+    }
+    match s.strip_suffix('%') {
+        Some(p) => number(p).map(|p| p / 100.0 * pct_scale),
+        None => number(s),
+    }
 }
 
 /// The channels of a color function, either legacy (`1, 2, 3, 0.5`) or
@@ -282,73 +325,150 @@ fn channels(args: &str) -> Option<([&str; 3], f32)> {
         _ => return None,
     };
     let alpha = match alpha {
-        Some(a) => amount(a)?.clamp(0.0, 1.0),
+        Some(a) => alpha_channel(a)?,
         None => 1.0,
     };
     Some((c, alpha))
 }
 
+/// Modern space-separated 3-channel syntax with optional `/ alpha` (no commas).
+fn modern_channels(args: &str) -> Option<([&str; 3], f32)> {
+    if args.contains(',') {
+        return None;
+    }
+    let (main, alpha) = match args.split_once('/') {
+        Some((m, a)) => (m, Some(a.trim())),
+        None => (args, None),
+    };
+    let parts: Vec<&str> = main.split_whitespace().collect();
+    let [a, b, c] = parts.as_slice() else {
+        return None;
+    };
+    let alpha = match alpha {
+        Some(a) => alpha_channel(a)?,
+        None => 1.0,
+    };
+    Some(([*a, *b, *c], alpha))
+}
+
 fn rgb(args: &str) -> Option<Color> {
     let (c, a) = channels(args)?;
     let channel = |s: &str| -> Option<f32> {
+        if s.eq_ignore_ascii_case("none") {
+            return Some(0.0);
+        }
         match s.strip_suffix('%') {
             Some(p) => number(p).map(|p| p / 100.0),
             None => number(s).map(|n| n / 255.0),
         }
     };
-    Some(from_unit(channel(c[0])?, channel(c[1])?, channel(c[2])?, a))
+    Some(Color::from_srgb_f32(
+        channel(c[0])?,
+        channel(c[1])?,
+        channel(c[2])?,
+        a,
+    ))
 }
 
 fn hsl(args: &str) -> Option<Color> {
     let (c, a) = channels(args)?;
-    let h = angle(c[0]).or_else(|| number(c[0]))?.rem_euclid(360.0);
+    let h = hue_arg(c[0])?.rem_euclid(360.0);
     let pct = |s: &str| -> Option<f32> {
+        if s.eq_ignore_ascii_case("none") {
+            return Some(0.0);
+        }
         number(s.strip_suffix('%').unwrap_or(s)).map(|v| (v / 100.0).clamp(0.0, 1.0))
     };
     let (s, l) = (pct(c[1])?, pct(c[2])?);
     let (r, g, b) = crate::color::hsl_to_rgb(h, s, l);
-    Some(from_unit(r, g, b, a))
+    Some(Color::from_srgb_f32(r, g, b, a))
 }
 
-/// `oklch(L C H)` (`polar`) or `oklab(L a b)`, to sRGB with clamped
-/// channels.
+/// `hwb(H W B [/ A])`: hue (angle/number), whiteness %, blackness %, optional alpha.
+fn hwb(args: &str) -> Option<Color> {
+    let (c, a) = modern_channels(args)?;
+    let h = hue_arg(c[0])?.rem_euclid(360.0);
+    let pct = |s: &str| -> Option<f32> {
+        if s.eq_ignore_ascii_case("none") {
+            return Some(0.0);
+        }
+        number(s.strip_suffix('%').unwrap_or(s)).map(|v| (v / 100.0).max(0.0))
+    };
+    let (w, b) = (pct(c[1])?, pct(c[2])?);
+    let (r, g, bl) = crate::color::hwb_to_srgb(h, w, b);
+    Some(Color::from_srgb_f32(r, g, bl, a))
+}
+
+/// `lab(L a b [/ A])`: CIE Lab (D50) -> Bradford D65 -> extended linear sRGB.
+fn lab(args: &str) -> Option<Color> {
+    let (c, alpha) = modern_channels(args)?;
+    let l = scaled_channel(c[0], 100.0)?.clamp(0.0, 100.0);
+    let a = scaled_channel(c[1], 125.0)?;
+    let b = scaled_channel(c[2], 125.0)?;
+    let (lr, lg, lb) =
+        crate::color::css_space_to_linear_srgb("lab", [l as f64, a as f64, b as f64])?;
+    Some(Color::from_linear_srgb(lr, lg, lb, alpha))
+}
+
+/// `lch(L C H [/ A])`: CIE LCH (D50) -> Bradford D65 -> extended linear sRGB.
+fn lch(args: &str) -> Option<Color> {
+    let (c, alpha) = modern_channels(args)?;
+    let l = scaled_channel(c[0], 100.0)?.clamp(0.0, 100.0);
+    let chroma = scaled_channel(c[1], 150.0)?.max(0.0);
+    let h = hue_arg(c[2])?.rem_euclid(360.0);
+    let (lr, lg, lb) =
+        crate::color::css_space_to_linear_srgb("lch", [l as f64, chroma as f64, h as f64])?;
+    Some(Color::from_linear_srgb(lr, lg, lb, alpha))
+}
+
+/// `color(<space> c1 c2 c3 [/ A])` for CSS Color 4 predefined RGB & XYZ spaces.
+fn color_fn(args: &str) -> Option<Color> {
+    if args.contains(',') {
+        return None;
+    }
+    let (main, alpha) = match args.split_once('/') {
+        Some((m, a)) => (m, Some(a.trim())),
+        None => (args, None),
+    };
+    let parts: Vec<&str> = main.split_whitespace().collect();
+    let [space, c1, c2, c3] = parts.as_slice() else {
+        return None;
+    };
+    let alpha = match alpha {
+        Some(a) => alpha_channel(a)?,
+        None => 1.0,
+    };
+    let v1 = scaled_channel(c1, 1.0)? as f64;
+    let v2 = scaled_channel(c2, 1.0)? as f64;
+    let v3 = scaled_channel(c3, 1.0)? as f64;
+    let space_lower = space.to_ascii_lowercase();
+    let (lr, lg, lb) = match space_lower.as_str() {
+        "srgb" | "srgb-linear" | "display-p3" | "a98-rgb" | "prophoto-rgb" | "rec2020" | "xyz"
+        | "xyz-d65" | "xyz-d50" => {
+            crate::color::css_space_to_linear_srgb(&space_lower, [v1, v2, v3])?
+        }
+        _ => return None,
+    };
+    Some(Color::from_linear_srgb(lr, lg, lb, alpha))
+}
+
+/// `oklch(L C H)` (`polar`) or `oklab(L a b)` as lossless extended-range `Color`.
 fn oklab(args: &str, polar: bool) -> Option<Color> {
     let (c, alpha) = channels(args)?;
-    let l = match c[0].strip_suffix('%') {
-        Some(p) => number(p)? / 100.0,
-        None => number(c[0])?,
-    };
+    let l = scaled_channel(c[0], 1.0)?;
     let (a, b) = if polar {
-        let chroma = match c[1].strip_suffix('%') {
-            Some(p) => number(p)? / 100.0 * 0.4,
-            None => number(c[1])?,
-        };
-        let h = angle(c[2])
-            .or_else(|| number(c[2]))
-            .unwrap_or(0.0)
-            .to_radians();
+        let chroma = scaled_channel(c[1], 0.4)?.max(0.0);
+        let h = hue_arg(c[2])?.to_radians();
         (chroma * h.cos(), chroma * h.sin())
     } else {
-        let axis = |s: &str| -> Option<f32> {
-            match s.strip_suffix('%') {
-                Some(p) => number(p).map(|p| p / 100.0 * 0.4),
-                None => number(s),
-            }
-        };
-        (axis(c[1])?, axis(c[2])?)
+        (scaled_channel(c[1], 0.4)?, scaled_channel(c[2], 0.4)?)
     };
     Some(oklab_to_color(l, a, b, alpha))
 }
 
-/// OKLab to sRGB (Björn Ottosson's matrices).
+/// OKLab to lossless extended-range `Color` (Björn Ottosson's matrices).
 pub(crate) fn oklab_to_color(l: f32, a: f32, b: f32, alpha: f32) -> Color {
-    let (r, g, b) = crate::color::oklab_to_rgb(l, a, b);
-    from_unit(r, g, b, alpha)
-}
-
-fn from_unit(r: f32, g: f32, b: f32, a: f32) -> Color {
-    use crate::color::byte;
-    Color::rgba(byte(r), byte(g), byte(b), byte(a))
+    Color::from_oklab(l, a, b, alpha)
 }
 
 /// The color space `color-mix()` interpolates in.
@@ -496,56 +616,54 @@ fn mix_color(s: &str) -> Option<(Color, Option<f32>)> {
 /// A color's coordinates in `space` (the hue in degrees), its alpha, and
 /// whether its hue is powerless (missing, in CSS's terms).
 fn to_mix_space(c: Color, space: MixSpace) -> ([f32; 3], f32, bool) {
-    use crate::color::{Rgba, rgb_to_oklab, srgb_to_linear};
-    let rgba = Rgba::from(c);
+    use crate::color::{Rgba, linear_srgb_to_oklab_f64};
+    let (lr, lg, lb, alpha) = c.to_linear_srgb_f32();
     let v = match space {
-        MixSpace::Srgb => [rgba.r, rgba.g, rgba.b],
-        MixSpace::SrgbLinear => [
-            srgb_to_linear(rgba.r),
-            srgb_to_linear(rgba.g),
-            srgb_to_linear(rgba.b),
-        ],
+        MixSpace::Srgb => {
+            let (r, g, b, _) = c.to_extended_srgb_f32();
+            [r, g, b]
+        }
+        MixSpace::SrgbLinear => [lr, lg, lb],
         MixSpace::Oklab | MixSpace::Oklch => {
-            let (l, a, b) = rgb_to_oklab(rgba);
+            let (l, a, b) = linear_srgb_to_oklab_f64(lr as f64, lg as f64, lb as f64);
+            let (l, a, b) = (l as f32, a as f32, b as f32);
             if space == MixSpace::Oklab {
                 [l, a, b]
             } else {
                 let chroma = a.hypot(b);
                 let hue = b.atan2(a).to_degrees().rem_euclid(360.0);
-                return ([l, chroma, hue], rgba.a, chroma < ACHROMATIC);
+                return ([l, chroma, hue], alpha, chroma < ACHROMATIC);
             }
         }
         MixSpace::Hsl => {
-            let hsla = rgba.to_hsla();
+            let (r, g, b, _) = c.to_f64();
+            let hsla = Rgba {
+                r: r as f32,
+                g: g as f32,
+                b: b as f32,
+                a: alpha,
+            }
+            .to_hsla();
             return (
                 [hsla.h * 360.0, hsla.s, hsla.l],
-                rgba.a,
+                alpha,
                 hsla.s < ACHROMATIC,
             );
         }
     };
-    (v, rgba.a, false)
+    (v, alpha, false)
 }
 
-/// The mixed coordinates back to a packed sRGB color, channels clamped.
+/// The mixed coordinates back to an extended-range `Color`.
 fn from_mix_space(v: [f32; 3], alpha: f32, space: MixSpace) -> Color {
-    use crate::color::linear_to_srgb;
     match space {
-        MixSpace::Srgb => from_unit(v[0], v[1], v[2], alpha),
-        MixSpace::SrgbLinear => from_unit(
-            linear_to_srgb(v[0]),
-            linear_to_srgb(v[1]),
-            linear_to_srgb(v[2]),
-            alpha,
-        ),
+        MixSpace::Srgb => Color::from_extended_srgb(v[0], v[1], v[2], alpha),
+        MixSpace::SrgbLinear => Color::from_linear_srgb(v[0], v[1], v[2], alpha),
         MixSpace::Oklab => oklab_to_color(v[0], v[1], v[2], alpha),
-        MixSpace::Oklch => {
-            let h = v[2].to_radians();
-            oklab_to_color(v[0], v[1] * h.cos(), v[1] * h.sin(), alpha)
-        }
+        MixSpace::Oklch => Color::from_oklch(v[0], v[1], v[2], alpha),
         MixSpace::Hsl => {
             let (r, g, b) = crate::color::hsl_to_rgb(v[0], v[1], v[2]);
-            from_unit(r, g, b, alpha)
+            Color::from_srgb_f32(r, g, b, alpha)
         }
     }
 }
@@ -564,14 +682,6 @@ fn fix_hues(mut h1: f32, mut h2: f32, method: HueMethod) -> (f32, f32) {
         _ => {}
     }
     (h1, h2)
-}
-
-impl Color {
-    /// The color with its alpha multiplied by `factor`.
-    pub fn with_alpha(self, factor: f32) -> Color {
-        let a = ((self.0 & 0xff) as f32 * factor.clamp(0.0, 1.0)).round() as u32;
-        Color(self.0 & 0xffff_ff00 | a)
-    }
 }
 
 // --- Shadows, gradients, filters --------------------------------------------
@@ -619,7 +729,7 @@ pub(crate) fn text_shadows(s: &str) -> Option<Vec<(crate::style::TextShadow, boo
 /// any order around the lengths), and whether it names its color.
 fn shadow_layer(s: &str) -> Option<(BoxShadow, bool)> {
     let mut shadow = BoxShadow {
-        color: Color(0x0000_00ff),
+        color: Color::BLACK,
         ..BoxShadow::default()
     };
     let mut lengths = Vec::with_capacity(4);
@@ -1339,7 +1449,10 @@ mod tests {
         // Part of a longer name: not the keyword.
         assert!(!mentions_current_color("var(--currentcolor) currentcolors"));
         assert_eq!(
-            with_current_color("0 1px currentColor, 0 2px currentcolor", Color(0x1234_56ff)),
+            with_current_color(
+                "0 1px currentColor, 0 2px currentcolor",
+                Color::from_srgb_u32(0x1234_56ff)
+            ),
             "0 1px #123456ff, 0 2px #123456ff"
         );
     }
@@ -1450,36 +1563,57 @@ mod tests {
             ("transparent", 0x00000000),
             ("teal", 0x008080ff),
         ] {
-            assert_eq!(color(css), Some(Color(packed)), "{css}");
+            assert_eq!(color(css).map(Color::to_srgb_u32), Some(packed), "{css}");
             // And through the Rust API's colors.
             let hsla: crate::Hsla = css.parse().unwrap();
-            assert_eq!(Color::from(hsla), Color(packed), "{css}");
+            assert_eq!(Color::from(hsla).to_srgb_u32(), packed, "{css}");
         }
     }
 
     #[test]
     fn colors() {
-        assert_eq!(color("#fff"), Some(Color(0xffff_ffff)));
-        assert_eq!(color("rgb(255, 0, 10)"), Some(Color(0xff00_0aff)));
-        assert_eq!(color("rgb(0 0 0 / 0.1)"), Some(Color(0x0000_001a)));
-        assert_eq!(color("rgba(0,0,0,0.5)"), Some(Color(0x0000_0080)));
-        assert_eq!(color("hsl(0 100% 50%)"), Some(Color(0xff00_00ff)));
-        assert_eq!(color("hsl(120, 100%, 25%)"), Some(Color(0x0080_00ff)));
-        assert_eq!(color("RebeccaPurple"), Some(Color(0x6633_99ff)));
+        assert_eq!(color("#fff"), Some(Color::from_srgb_u32(0xffff_ffff)));
+        assert_eq!(
+            color("rgb(255, 0, 10)"),
+            Some(Color::from_srgb_u32(0xff00_0aff))
+        );
+        assert_eq!(
+            color("rgb(0 0 0 / 0.1)").map(Color::to_srgb_u32),
+            Some(0x0000_001a)
+        );
+        assert_eq!(
+            color("rgba(0,0,0,0.5)").map(Color::to_srgb_u32),
+            Some(0x0000_0080)
+        );
+        assert_eq!(
+            color("hsl(0 100% 50%)"),
+            Some(Color::from_srgb_u32(0xff00_00ff))
+        );
+        assert_eq!(
+            color("hsl(120, 100%, 25%)").map(Color::to_srgb_u32),
+            Some(0x0080_00ff)
+        );
+        assert_eq!(
+            color("RebeccaPurple"),
+            Some(Color::from_srgb_u32(0x6633_99ff))
+        );
         assert_eq!(color("transparent"), Some(Color::TRANSPARENT));
         // Tailwind's blue-500.
         assert_eq!(
-            color("oklch(62.3% 0.214 259.815)"),
-            Some(Color(0x2b7f_ffff))
+            color("oklch(62.3% 0.214 259.815)").map(Color::to_srgb_u32),
+            Some(0x2b7f_ffff)
         );
-        assert_eq!(color("oklab(1 0 0)"), Some(Color(0xffff_ffff)));
+        assert_eq!(
+            color("oklab(1 0 0)").map(Color::to_srgb_u32),
+            Some(0xffff_ffff)
+        );
         assert_eq!(color("nope"), None);
     }
 
     /// Whether two packed colors differ by at most one step per channel:
-    /// mixes of polar colors go through 8-bit inputs and `f32` math.
+    /// mixes of polar colors go through `f32` math.
     fn near(a: Option<Color>, b: Option<Color>) -> bool {
-        let (Some(Color(a)), Some(Color(b))) = (a, b) else {
+        let (Some(a), Some(b)) = (a.map(Color::to_srgb_u32), b.map(Color::to_srgb_u32)) else {
             return false;
         };
         (0..4).all(|i| ((a >> (i * 8)) & 0xff).abs_diff((b >> (i * 8)) & 0xff) <= 1)
@@ -1528,7 +1662,7 @@ mod tests {
             ),
         ] {
             assert!(
-                near(color(css), Some(Color(packed))),
+                near(color(css), Some(Color::from_srgb_u32(packed))),
                 "{css}: {:x?}",
                 color(css)
             );
@@ -1586,10 +1720,10 @@ mod tests {
             (s[0].offset_y, s[0].blur, s[0].spread),
             (px(1.0), px(3.0), px(0.0))
         );
-        assert_eq!(s[0].color, Color(0x0000_001a));
+        assert_eq!(s[0].color.to_srgb_u32(), 0x0000_001a);
         assert!(s[1].inset);
         assert_eq!(s[1].spread, px(-1.0));
-        assert_eq!(s[1].color, Color(0xff00_00ff));
+        assert_eq!(s[1].color, Color::from_srgb_u32(0xff00_00ff));
         assert!(box_shadows("none").unwrap().is_empty());
         assert!(box_shadows("1px").is_none());
     }
@@ -1606,7 +1740,7 @@ mod tests {
                 .iter()
                 .zip(c)
                 .map(|(&p, c)| ColorStop {
-                    color: Color(c),
+                    color: Color::from_srgb_u32(c),
                     position: Some(percentage(p).into()),
                 })
                 .collect::<Vec<_>>()
@@ -1758,5 +1892,128 @@ mod tests {
         assert_eq!(angle("0.25turn"), Some(90.0));
         assert_eq!(words("a rgb(0 0 0) b"), ["a", "rgb(0 0 0)", "b"]);
         assert_eq!(split_top("a(1,2), b", ','), ["a(1,2)", "b"]);
+    }
+
+    #[test]
+    fn css_color_4_spaces_and_wide_gamut() {
+        use std::collections::HashSet;
+
+        // HWB
+        assert_eq!(color("hwb(120 0% 0%)").map(Color::to_srgb_u32), Some(0x00ff_00ff));
+        assert_eq!(color("hwb(0deg 20% 20% / 50%)").map(Color::to_srgb_u32), Some(0xcc33_3380));
+        assert_eq!(color("hwb(240 60% 60%)").map(Color::to_srgb_u32), Some(0x8080_80ff));
+        assert!(color("hwb(120, 0%, 0%)").is_none());
+
+        // CIE Lab & LCH (D50 -> D65)
+        assert_eq!(color("lab(100 0 0)").map(Color::to_srgb_u32), Some(0xffff_ffff));
+        assert_eq!(color("lab(0 0 0)").map(Color::to_srgb_u32), Some(0x0000_00ff));
+        assert_eq!(color("lch(100 0 0)").map(Color::to_srgb_u32), Some(0xffff_ffff));
+        let vivid_lch = color("lch(75% 120 140deg)").expect("vivid lch");
+        assert!(vivid_lch.is_wide_gamut());
+        let lab_red = color("lab(54.29 80.81 69.89)").expect("lab red");
+        assert!(near(Some(lab_red), Some(Color::from_srgb_u32(0xff00_00ff))));
+
+        // color(<space> ...)
+        let p3_red = color("color(display-p3 1 0 0)").expect("display-p3 red");
+        assert!(p3_red.is_wide_gamut());
+        let (pr, pg, pb, pa) = p3_red.to_display_p3_f32();
+        assert!((pr - 1.0).abs() < 1e-4 && pg.abs() < 1e-4 && pb.abs() < 1e-4 && pa == 1.0);
+
+        let p3_green = color("color(display-p3 0 1 0 / 50%)").expect("display-p3 green");
+        assert!(p3_green.is_wide_gamut());
+        assert!((p3_green.alpha() - 0.5).abs() < 1e-6);
+
+        let rec2020_green = color("color(rec2020 0 1 0)").expect("rec2020 green");
+        assert!(rec2020_green.is_wide_gamut());
+        assert!(color("color(a98-rgb 0 1 0)").unwrap().is_wide_gamut());
+        assert!(color("color(prophoto-rgb 0 1 0)").unwrap().is_wide_gamut());
+        assert_eq!(
+            color("color(srgb 1 0 0)").map(Color::to_srgb_u32),
+            Some(0xff00_00ff)
+        );
+        assert_eq!(
+            color("color(srgb-linear 1 0 0)").map(Color::to_srgb_u32),
+            Some(0xff00_00ff)
+        );
+        assert!(near(
+            color("color(xyz 0.95047 1.0 1.08883)"),
+            Some(Color::from_srgb_u32(0xffff_ffff))
+        ));
+        assert!(near(
+            color("color(xyz-d65 0.95047 1.0 1.08883)"),
+            Some(Color::from_srgb_u32(0xffff_ffff))
+        ));
+        assert!(near(
+            color("color(xyz-d50 0.96422 1.0 0.82521)"),
+            Some(Color::from_srgb_u32(0xffff_ffff))
+        ));
+        assert!(color("color(cmyk 0 1 0)").is_none());
+
+        // Lossless wide-gamut OKLCH / OKLab round-trip & extended color-mix()
+        let wide_oklch = color("oklch(70% 0.30 145)").expect("wide oklch");
+        assert!(wide_oklch.is_wide_gamut());
+        assert!(color("oklab(0.70 -0.25 0.18)").unwrap().is_wide_gamut());
+        let p3_mix =
+            color("color-mix(in srgb-linear, color(display-p3 1 0 0) 90%, color(display-p3 0 1 0))")
+                .expect("wide mix");
+        assert!(p3_mix.is_wide_gamut());
+
+        // Perceptual OKLCH gamut mapping preserves lightness & hue much better than naive channel clipping.
+        let target_l = 0.80_f64;
+        let target_c = 0.32_f64;
+        let target_h = 150.0_f64;
+        let wide = Color::from_oklch(target_l as f32, target_c as f32, target_h as f32, 1.0);
+        assert!(wide.is_wide_gamut());
+        let (mr, mg, mb, ma) = wide.to_f64();
+        assert!((0.0..=1.0).contains(&mr) && (0.0..=1.0).contains(&mg) && (0.0..=1.0).contains(&mb));
+        assert_eq!(ma, 1.0);
+        let mapped_lab = crate::color::linear_srgb_to_oklab_f64(
+            crate::color::srgb_decode_extended_f64(mr),
+            crate::color::srgb_decode_extended_f64(mg),
+            crate::color::srgb_decode_extended_f64(mb),
+        );
+        let (lr, lg, lb, _) = wide.to_linear_srgb_f32();
+        let naive_lab = crate::color::linear_srgb_to_oklab_f64(
+            (lr as f64).clamp(0.0, 1.0),
+            (lg as f64).clamp(0.0, 1.0),
+            (lb as f64).clamp(0.0, 1.0),
+        );
+        let mapped_h = mapped_lab.2.atan2(mapped_lab.1).to_degrees().rem_euclid(360.0);
+        let naive_h = naive_lab.2.atan2(naive_lab.1).to_degrees().rem_euclid(360.0);
+        let hue_err = |h: f64| {
+            let d = (h - target_h).abs();
+            d.min(360.0 - d)
+        };
+        assert!(
+            (mapped_lab.0 - target_l).abs() < (naive_lab.0 - target_l).abs(),
+            "perceptual gamut map should preserve lightness better than naive clamp: mapped L={} vs naive L={}",
+            mapped_lab.0,
+            naive_lab.0
+        );
+        assert!(
+            hue_err(mapped_h) <= hue_err(naive_h) + 1.0,
+            "perceptual gamut map should preserve hue: mapped h={mapped_h} vs naive h={naive_h}"
+        );
+
+        // Canonical Eq / Hash (-0.0 == +0.0, NaN-safe) and 0..=255 sRGB exact round-trip.
+        let pos_zero = Color::from_linear_srgb(0.0, 0.0, 0.0, 1.0);
+        let neg_zero = Color::from_linear_srgb(-0.0, -0.0, -0.0, 1.0);
+        let nan_color = Color::from_linear_srgb(f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0);
+        assert_eq!(pos_zero, neg_zero);
+        assert_eq!(pos_zero, nan_color);
+        let mut set = HashSet::new();
+        set.insert(pos_zero);
+        set.insert(neg_zero);
+        set.insert(nan_color);
+        assert_eq!(set.len(), 1);
+        for v in 0..=255u8 {
+            let c = Color::rgba(v, 255 - v, v / 2, v);
+            assert!(!c.is_wide_gamut());
+            let expected = ((v as u32) << 24)
+                | (((255 - v) as u32) << 16)
+                | (((v / 2) as u32) << 8)
+                | (v as u32);
+            assert_eq!(c.to_srgb_u32(), expected);
+        }
     }
 }

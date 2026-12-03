@@ -746,7 +746,7 @@ impl Screen {
                 view.clips = style.overflow_hidden;
                 view.clip_path = style.clip_path().copied();
                 view.opacity = Some(style.opacity);
-                view.background = style.background_color.0;
+                view.background = style.background_color.to_srgb_u32();
             }
             MountItem::ScrollBehavior { id, behavior } => {
                 if let Some(scroll) = self.scroll_mut(*id) {

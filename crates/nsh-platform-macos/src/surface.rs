@@ -809,10 +809,16 @@ impl Surface {
         let monitor = self.perf.borrow().clone();
         let start = monitor.as_ref().map(|_| Instant::now());
         self.pending.borrow().store(false, Ordering::Release);
-        let messages: Vec<Message> = match &*self.rx.borrow() {
+        let mut messages: Vec<Message> = match &*self.rx.borrow() {
             Some(rx) => rx.try_iter().collect(),
             None => return,
         };
+        nsh_core::MountBatch::coalesce_content_size_requests(messages.iter_mut().filter_map(|m| {
+            match m {
+                Message::Batch(batch, _, _) => Some(batch),
+                _ => None,
+            }
+        }));
         let mut applied = false;
         quiet(|| {
             for message in messages {

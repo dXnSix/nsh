@@ -5,8 +5,8 @@
 use std::collections::HashSet;
 
 use nsh_theme::{
-    Diagnostic, Patch, RoleDeclaration, Selection, Severity, ThemeDocument, Value, ValueType,
-    check_roles, code, read, read_patch, resolve,
+    Diagnostic, Patch, Selection, Severity, ThemeDocument, Value, ValueType, code, read,
+    read_patch, resolve,
 };
 
 const PAGE: &str = concat!(
@@ -59,57 +59,26 @@ fn blocks() -> Vec<Block> {
     blocks
 }
 
-fn declarations(block: &Block) -> Vec<RoleDeclaration> {
-    let json: serde_json::Value = serde_json::from_str(&block.body)
-        .unwrap_or_else(|e| panic!("line {}: the roles block is not JSON: {e}", block.line));
-    let items = json
-        .as_array()
-        .unwrap_or_else(|| panic!("line {}: the roles block is not an array", block.line));
-    items
-        .iter()
-        .map(|item| {
-            let name = item["name"]
-                .as_str()
-                .unwrap_or_else(|| panic!("line {}: a role without a name", block.line));
-            let ty = item["type"].as_str().and_then(ValueType::from_name);
-            let ty =
-                ty.unwrap_or_else(|| panic!("line {}: role {name} has no known type", block.line));
-            let mut declaration = RoleDeclaration::new(name, ty);
-            if let Some(doc) = item["doc"].as_str() {
-                declaration = declaration.with_doc(doc);
-            }
-            declaration.with_required(item["required"].as_bool().unwrap_or(false))
-        })
-        .collect()
-}
-
-/// `read`, `resolve` at the defaults, then `check_roles` against `roles`.
-fn run(text: &str, roles: &[RoleDeclaration]) -> (ThemeDocument, Vec<Diagnostic>) {
+/// `read` and `resolve` at the defaults.
+fn run(text: &str) -> (ThemeDocument, Vec<Diagnostic>) {
     let read = read(text);
     let resolved = resolve(&read.document, &Selection::new(), &[]);
-    let checked = check_roles(&read.document, &[], &resolved, roles, &[]);
     let mut diagnostics = read.diagnostics;
     diagnostics.extend(resolved.diagnostics);
-    diagnostics.extend(checked);
     (read.document, diagnostics)
 }
 
-/// The complete example and the declarations it is checked against.
-fn complete_example(blocks: &[Block]) -> (ThemeDocument, Vec<RoleDeclaration>) {
-    let mut roles = Vec::new();
+/// The complete example.
+fn complete_example(blocks: &[Block]) -> ThemeDocument {
     for block in blocks {
-        match block.tag.as_str() {
-            "theme-roles" => roles = declarations(block),
-            "theme-example" => {
-                let (document, diagnostics) = run(&block.body, &roles);
-                assert!(
-                    diagnostics.is_empty(),
-                    "line {}: {diagnostics:#?}",
-                    block.line
-                );
-                return (document, roles);
-            }
-            _ => {}
+        if block.tag == "theme-example" {
+            let (document, diagnostics) = run(&block.body);
+            assert!(
+                diagnostics.is_empty(),
+                "line {}: {diagnostics:#?}",
+                block.line
+            );
+            return document;
         }
     }
     panic!("the page has no `json theme-example` block");
@@ -118,21 +87,19 @@ fn complete_example(blocks: &[Block]) -> (ThemeDocument, Vec<RoleDeclaration>) {
 #[test]
 fn every_tagged_example_holds() {
     let blocks = blocks();
-    let (example, example_roles) = complete_example(&blocks);
-    let mut roles: Vec<RoleDeclaration> = Vec::new();
+    let example = complete_example(&blocks);
     let mut failures = Vec::new();
     for block in &blocks {
         let tag = block.tag.as_str();
         match tag.split_once(' ').unwrap_or((tag, "")) {
-            ("theme-roles", "") => roles = declarations(block),
             ("theme" | "theme-example", "") => {
-                let (_, diagnostics) = run(&block.body, &roles);
+                let (_, diagnostics) = run(&block.body);
                 if !diagnostics.is_empty() {
                     failures.push(format!("line {}: {tag} gives {diagnostics:#?}", block.line));
                 }
             }
             ("theme-invalid", expected) => {
-                let (_, diagnostics) = run(&block.body, &roles);
+                let (_, diagnostics) = run(&block.body);
                 if code::ALL.iter().all(|(c, _)| *c != expected) {
                     failures.push(format!(
                         "line {}: `{expected}` is no diagnostic code",
@@ -150,13 +117,6 @@ fn every_tagged_example_holds() {
                 diagnostics.extend(patch.check(&example));
                 let resolved = resolve(&example, &Selection::new(), &[&patch]);
                 diagnostics.extend(resolved.diagnostics.iter().cloned());
-                diagnostics.extend(check_roles(
-                    &example,
-                    &[&patch],
-                    &resolved,
-                    &example_roles,
-                    &[],
-                ));
                 if !diagnostics.is_empty() {
                     failures.push(format!(
                         "line {}: the patch gives {diagnostics:#?}",
@@ -201,8 +161,7 @@ fn the_page_has_an_invalid_example_per_error_code() {
         .iter()
         .filter_map(|b| b.tag.strip_prefix("theme-invalid ").map(str::to_owned))
         .collect();
-    let reported_here =
-        |c: &str| !matches!(c, "role-conflict" | "document-unused" | "unknown-modifier");
+    let reported_here = |c: &str| !matches!(c, "document-unused" | "unknown-modifier");
     let missing: Vec<_> = code::ALL
         .iter()
         .filter(|(c, severity)| {
@@ -223,7 +182,7 @@ fn the_complete_example_layers_semantic_tokens_over_primitives() {
         blocks.iter().filter(|b| b.tag == "theme-example").count(),
         1
     );
-    let (example, roles) = complete_example(&blocks);
+    let example = complete_example(&blocks);
     // colorMode sets primitives, accent points intents at them.
     let color_mode = example
         .modifiers
@@ -239,17 +198,6 @@ fn the_complete_example_layers_semantic_tokens_over_primitives() {
             assert!(value.as_reference().is_some(), "{name}");
         }
     }
-    // Roles map onto semantic tokens: tokens that are references, never
-    // literal palette colors, and never named after the role.
-    for (role, token) in example.roles.iter() {
-        let value = &example.token(token).expect("a declared token").value;
-        assert!(
-            value.has_references(),
-            "role {role} maps onto {token}, a literal"
-        );
-        assert!(!token.starts_with("roles-") && token != role, "{token}");
-    }
-    assert!(roles.iter().any(|r| r.required));
     let dark_cyan = resolve(
         &example,
         &Selection::new()
@@ -283,13 +231,12 @@ fn the_page_has_its_sections_in_order() {
         "## 4. References",
         "## 5. Modifiers and contexts",
         "## 6. `resolutionOrder`",
-        "## 7. Roles",
-        "## 8. The override patch",
-        "## 9. The layer table",
-        "## 10. The active document",
-        "## 11. Diagnostics",
-        "## 12. The conversion from `cssVars`", // nsh theme convert
-        "## 13. A complete example",
+        "## 7. The override patch",
+        "## 8. The layer table",
+        "## 9. The active document",
+        "## 10. Diagnostics",
+        "## 11. The conversion from `cssVars`", // nsh theme convert
+        "## 12. A complete example",
     ];
     let mut at = 0;
     for section in sections {

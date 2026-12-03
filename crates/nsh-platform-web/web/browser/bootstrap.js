@@ -5545,13 +5545,13 @@
 			const around = scoped && scope();
 			return around ? around.scheme() : fields.colorScheme();
 		};
-		const readToken = (op, name) => {
+		const readToken = (name) => {
 			const around = scoped && scope(), held = around ? around.tokens() : void 0;
 			if (held === void 0) {
 				tokens();
 				if (typeof name === "string") nameSignal(name)();
 			}
-			return invoke(op, [
+			return invoke(402, [
 				name,
 				shownScheme() === "dark",
 				held ?? null
@@ -5618,8 +5618,7 @@
 			safeAreaInsets: () => insets(),
 			keyboardFrame: () => fields.keyboard(),
 			screenReader: () => fields.screenReader(),
-			token: (name) => readToken(402, name),
-			role: (name) => readToken(414, name),
+			token: (name) => readToken(name),
 			setTheme: (theme) => invoke(406, [theme]),
 			updateTheme: (patch) => invoke(409, [patch]),
 			resetTheme(names) {

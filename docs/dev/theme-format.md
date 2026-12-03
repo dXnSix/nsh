@@ -1,19 +1,17 @@
 # Theme format
 
-A theme is one JSON document: tokens with declared types and values, modifiers whose contexts change token values,
-the order those apply in, and roles that map the names a library reads onto the theme's tokens. This page states the
-format normatively. `nsh-theme` (`crates/nsh-theme`) is its one implementation: reading with diagnostics, checking,
-writing, editing, layering, references and role checks. nsh-core, the toolchain and the CLI call it and never
-re-implement its rules. A rule changes here and in the crate in one commit.
+A theme is one JSON document: tokens with declared types and values, modifiers whose contexts change token values, and
+the order those apply in. This page states the format normatively. `nsh-theme` (`crates/nsh-theme`) is its one
+implementation: reading with diagnostics, checking, writing, editing, layering and references. nsh-core, the toolchain
+and the CLI call it and never re-implement its rules. A rule changes here and in the crate in one commit.
 
 The page's tagged examples are tests: nsh-theme's test group `spec` reads this page and runs each by its info string.
 
 | Info string | The block |
 |---|---|
-| `json theme-example` | The complete example (section 13). It reads, resolves at its defaults and checks with `check_roles` with no diagnostic. |
-| `json theme` | A document that reads, resolves at its defaults and checks with no diagnostic. |
-| `json theme-invalid <code>` | A document that read, resolved at its defaults and checked gives exactly one diagnostic, of `<code>`. |
-| `json theme-roles` | Role declarations `{ name, type, doc?, required? }`: `check_roles` checks the blocks after it against them. |
+| `json theme-example` | The complete example (section 12). It reads and resolves at its defaults with no diagnostic. |
+| `json theme` | A document that reads and resolves at its defaults with no diagnostic. |
+| `json theme-invalid <code>` | A document that read and resolved at its defaults gives exactly one diagnostic, of `<code>`. |
 | `json theme-patch` | A patch, read against the complete example, with no diagnostic. |
 
 ## 1. Top-level members
@@ -27,7 +25,6 @@ A document is a JSON object:
 | `tokens` | The tokens by name (section 2). |
 | `modifiers` | The modifiers by name (section 5). |
 | `resolutionOrder` | The order the modifiers apply in (section 6). |
-| `roles` | Role name → token name (section 7). |
 
 Any other member gives the warning `unknown-member` and is ignored. A section of the wrong JSON type gives
 `bad-value` and is ignored.
@@ -40,7 +37,7 @@ JSON nested 128 levels deep or more is refused the same way.
 ```
 
 An object with a top-level `cssVars` member and no `tokens` member is the old format. It gives exactly one error
-`legacy-format`, whose message names `nsh theme convert` (section 12), and an empty document. A `cssVars` member
+`legacy-format`, whose message names `nsh theme convert` (section 11), and an empty document. A `cssVars` member
 beside `tokens` is an `unknown-member` warning. The content of a top-level `cssVars` is never read, with `tokens` or
 without: it is only checked to be JSON, so a duplicate member inside it, or a second `cssVars`, is not reported.
 
@@ -65,7 +62,7 @@ written twice gives the error `duplicate-member` where the second is written, an
 ```
 
 JSON member order never decides anything: the sections are read in a fixed order (tokens first), whatever order they
-are written in. The order of the members of `tokens`, `modifiers`, each modifier's `contexts` and `roles` is kept, for
+are written in. The order of the members of `tokens`, `modifiers` and each modifier's `contexts` is kept, for
 writing and for the tie rule of cycles (section 4).
 
 ## 2. The token entry
@@ -91,8 +88,8 @@ out:
 | An entry that is not an object, a `path` or `doc` that is not a string, or a value that doesn't fit its kind | `bad-value` |
 | A `path` an earlier token already has | `duplicate-path` |
 
-An entry that depends on a token left out for its own error (a context entry for it, a reference to it, a role mapped
-onto it) is left out with it, without a diagnostic of its own: the token's diagnostic explains it.
+An entry that depends on a token left out for its own error (a context entry for it, a reference to it) is left out
+with it, without a diagnostic of its own: the token's diagnostic explains it.
 
 ```json theme-invalid bad-name
 { "tokens": { "surface{app}": { "kind": "color", "value": "#ffffff" } } }
@@ -301,14 +298,14 @@ At read time a reference to an undeclared token is `reference-missing`, and one 
 }
 ```
 
-**After the layers.** References resolve once, after every layer (section 9), against the final values, so an
+**After the layers.** References resolve once, after every layer (section 8), against the final values, so an
 override of a primitive reaches every token that refers to it. A chain (`a → {b}`, `b → {c}`) resolves through.
 
 **Cycles.** When the layers form a cycle, the cycle's entry from the highest layer is left out, with
 `reference-cycle` naming the cycle and that entry, and its token takes the next layer down's value. This repeats until
 no cycle remains.
 
-- Layers rank as section 9 orders them: a patch over a context over a token's own value; a later modifier in
+- Layers rank as section 8 orders them: a patch over a context over a token's own value; a later modifier in
   `resolutionOrder`, and a later patch, rank higher.
 - Within one layer, the entry of the token that comes last in that layer's order is left out.
 - A token that refers to a cycle's token then resolves through the remaining values. No other token is left out.
@@ -496,102 +493,11 @@ dropped without a diagnostic of its own.
 }
 ```
 
-## 7. Roles
+## 7. The override patch
 
-`roles` maps a role's name to a token's name: the names a library reads (`primary`, `background`) onto the theme's
-semantic tokens (`intent-primary-bg`, `surface-app`). A mapping onto an undeclared token gives
-`role-token-missing`, and the mapping is left out.
-
-**What a library registers.** A role is a `RoleDeclaration { name, value_type, doc, required }`
-(`nsh_theme::RoleDeclaration`; nsh-core's `RoleSpec`). nsh-core's `roles!` takes `pub NAME: Type = "name"`, with an
-optional `required` after the name, and generates a typed `Role<V>` constant per role and `all()`, the declarations
-with their docs. `Registry::roles(specs)` lists a UI set's roles: a role two sets list with the same type is listed
-once; with different types it gives the warning `role-conflict` (an empty pointer, a message naming the role, both
-types and both sets) and keeps the first. The core's own roles are declarations too, none required: `popover`,
-`popover-foreground`, `primary`, `accent`, `accent-foreground`, `muted-foreground`, `border` and `destructive`
-(colors), and `font-sans` (a font).
-
-**How a role resolves** (`resolve_role`):
-
-1. Its layers, highest first: the patches' `roles` (a later patch over an earlier one), then the document's `roles`.
-2. A mapping refused at its layer (`role-token-missing`, or `role-type`) is dropped from that layer, and the role
-   resolves through the next layer down.
-3. With no mapping left, the role reads the token of its own name.
-4. Only when the token reached that way has the wrong type does the role give `role-type` and read nothing.
-
-**Which declaration a mapping is checked against** (`check_roles`):
-
-- a declaration that names its role;
-- else a pattern whose prefix the role starts with (`RolePattern`: a prefix and the value types it accepts; nsh-core
-  passes Tailwind's namespace table, so `radius-card` must map onto a number). A token type the pattern doesn't accept
-  gives `role-type`, and step 2 applies;
-- else a mapping onto a color token is known, since Tailwind's bare color form reads any name;
-- else the mapping gives `role-unknown`, a warning, and is kept: another library may read it.
-
-A `required` role that resolves to no token with a value gives the warning `role-unmapped`. `check_roles` does not
-report `role-token-missing` again: `read` and `Patch::check` do.
-
-The blocks from here to section 13 are checked against this library's declarations:
-
-```json theme-roles
-[
-  { "name": "primary", "type": "color", "doc": "The main action's background." },
-  { "name": "primary-foreground", "type": "color", "doc": "Text and icons on `primary`." },
-  { "name": "background", "type": "color", "doc": "The app's background." },
-  { "name": "foreground", "type": "color", "doc": "The app's text." },
-  { "name": "font-sans", "type": "font", "doc": "The interface's font family." }
-]
-```
-
-```json theme
-{
-  "tokens": {
-    "blue-9": { "kind": "color", "value": "#0090ff" },
-    "white": { "kind": "color", "value": "#ffffff" },
-    "font-inter": { "kind": "font", "value": "Inter, system-ui, sans-serif" },
-    "intent-primary-bg": { "kind": "color", "value": "{blue-9}" },
-    "intent-primary-fg": { "kind": "color", "value": "{white}" },
-    "surface-card": { "kind": "color", "value": "{white}" },
-    "font-ui": { "kind": "font", "value": "{font-inter}" }
-  },
-  "roles": {
-    "primary": "intent-primary-bg",
-    "primary-foreground": "intent-primary-fg",
-    "font-sans": "font-ui",
-    "card": "surface-card"
-  }
-}
-```
-
-`card` is no declared role, and maps onto a color: it is known. A mapping onto an undeclared token, a token of the
-wrong type, and an undeclared role onto a token that is not a color:
-
-```json theme-invalid role-token-missing
-{
-  "tokens": { "blue-9": { "kind": "color", "value": "#0090ff" } },
-  "roles": { "primary": "intent-primary-bg" }
-}
-```
-
-```json theme-invalid role-type
-{
-  "tokens": { "surface-app": { "kind": "color", "value": "#ffffff" } },
-  "roles": { "font-sans": "surface-app" }
-}
-```
-
-```json theme-invalid role-unknown
-{
-  "tokens": { "space-3": { "kind": "number", "value": 12 } },
-  "roles": { "gutter": "space-3" }
-}
-```
-
-## 8. The override patch
-
-A patch is `{ "values": { token name → value }, "roles": { role → token name } }`. `read_patch` reads it and never
-panics (`not-a-document`, `duplicate-member`, `unknown-member`, and `bad-value` for a section or role mapping of the
-wrong JSON type); `write_patch` writes it as `write` writes a document.
+A patch is `{ "values": { token name → value } }`. `read_patch` reads it and never panics (`not-a-document`,
+`duplicate-member`, `unknown-member`, and `bad-value` for a section of the wrong JSON type); `write_patch` writes it
+as `write` writes a document.
 
 A patch is stored as given: its values are read against the active document's types. `Patch::check(&document)` is
 its one validator. It runs when a patch or an update arrives, and its diagnostics are logged and returned:
@@ -599,24 +505,22 @@ its one validator. It runs when a patch or an update arrives, and its diagnostic
 - `undeclared-token`: a value for a name the document doesn't declare. A patch never adds a name;
 - `bad-value`: a value that doesn't fit the token's type;
 - `reference-missing` and `reference-type`: a reference in a value, as in a document;
-- `role-token-missing`: a role mapping onto an undeclared token;
 - `unknown-member`: an unknown member of a compound value (a warning).
 
 `resolve` applies the same rule, skipping exactly the entries `check` refuses. So an override of a name document B
 lacks is skipped while B is active, and applies again when document A is active again.
 
 The app has one patch: `themeOverrides`' entries, then every `update_tokens` / `updateTheme` merged into it in call
-order, a later entry replacing an earlier one for the same token or role (`Patch::merge`). `reset_tokens` removes
-names from its `values` and `roles`; a reset never copies values.
+order, a later entry replacing an earlier one for the same token (`Patch::merge`). `reset_tokens` removes names from
+its `values`; a reset never copies values.
 
 ```json theme-patch
 {
-  "values": { "blue-9": "#3e63dd", "space-3": 10 },
-  "roles": { "primary": "intent-primary-bg-hover" }
+  "values": { "blue-9": "#3e63dd", "space-3": 10 }
 }
 ```
 
-## 9. The layer table
+## 8. The layer table
 
 `resolve(&document, &selection, &patches)` is the one implementation of the stack. It applies, in order:
 
@@ -629,16 +533,15 @@ names from its `values` and `roles`; a reset never copies values.
 | 5 | References, resolved once (section 4). |
 
 A higher layer wins. Overrides always win over a picked context, and a patched token keeps the patch's value after
-another context is picked. `resolve` gives the values with no reference left, the resolved role mapping and its
-diagnostics; `Resolved::changed` lists exactly the token names whose values differ and the role names whose resolved
-token or value differs, which is the change set the runtime hands on. It runs once per change, never per read, and
-costs O(tokens + references + patch entries).
+another context is picked. `resolve` gives the values with no reference left and its diagnostics; `Resolved::changed`
+lists exactly the token names whose values differ, which is the change set the runtime hands on. It runs once per
+change, never per read, and costs O(tokens + references + patch entries).
 
 **A `ThemeScope`** resolves its subtree with the same stack: its `modifiers` picks over the surface's (or the outer
 scope's) selection, and its patch (`theme`) appended after every outer patch, the host's included. An outer scope's
 patch and the host's overrides survive an inner scope's pick. A scope's bad patch entries are reported and left out.
 
-## 10. The active document
+## 9. The active document
 
 One theme document is active at a time, by this precedence:
 
@@ -662,7 +565,7 @@ others go back to their defaults) and keeps the app's patch as given: entries fo
 skipped and reported, and apply again if a document that has those names is activated again. Activating a document,
 including an edited version of the active one, hands on a change set like any other change.
 
-## 11. Diagnostics
+## 10. Diagnostics
 
 Each diagnostic has a `severity` (error or warning), a stable kebab-case `code`, a `pointer` (an RFC 6901 JSON
 pointer into the text as written, so tools can show the line) and a `message` (an English sentence naming the entry).
@@ -690,28 +593,22 @@ One condition has one code, reported by one function:
 | a reference to an undeclared token | `reference-missing` | error | `read`, `check`, `resolve`, `Patch::check` |
 | a reference whose target has the wrong type | `reference-type` | error | `read`, `check`, `Patch::check` |
 | a cycle the layers form | `reference-cycle` | error | `resolve` |
-| a role mapping onto an undeclared token (a document's or a patch's) | `role-token-missing` | error | `read`, `check`, `Patch::check` |
-| a role whose token has the wrong type | `role-type` | error | `check_roles` |
-| a required role that resolves to nothing | `role-unmapped` | warning | `check_roles` |
-| a mapping for a role nothing declares or matches | `role-unknown` | warning | `check_roles` |
-| a role two sets register with different value types | `role-conflict` | warning | `Registry::roles` |
 | a set's document that another document's precedence leaves unused | `document-unused` | warning | `Registry` (the core's activation) |
 
 `check(&document)` applies `read`'s rules to a document edited in memory, with the codes and pointers `read` would
 give for its `write`; the rules of the JSON text itself cannot fail there.
 
 The pointers: a token `/tokens/<name>`, a context entry `/modifiers/<modifier>/contexts/<context>/<token>`, a modifier
-`/modifiers/<name>`, a `resolutionOrder` item `/resolutionOrder/<index>`, a role `/roles/<role>`, a patch's value
-`/values/<token>`, a role's own-name token `/tokens/<role>`; an unknown or duplicate member points at the member
-itself, and the whole text is the empty pointer.
+`/modifiers/<name>`, a `resolutionOrder` item `/resolutionOrder/<index>`, a patch's value `/values/<token>`; an
+unknown or duplicate member points at the member itself, and the whole text is the empty pointer.
 
 **Errors leave the entry out, warnings keep it.** Nothing else happens on a diagnostic: no panic, no refusal of the
 whole document. The runtime leaves the entry out and logs each diagnostic once per load, as
 `log::warn!(target: "nsh::theme", "{code} {pointer}: {message}")`. TS `setTheme` and `updateTheme` return them, and
 the bundler turns them into bundle warnings. `nsh theme check` prints each as
-`<severity> <code> <pointer>: <message>` and exits 1 on any error or `role-unmapped`, else 0.
+`<severity> <code> <pointer>: <message>` and exits 1 on any error, else 0.
 
-## 12. The conversion from `cssVars`
+## 11. The conversion from `cssVars`
 
 `nsh theme convert <old.json> [--over <base.json>]` (nsh-core's `theme_convert::convert`) writes an old `cssVars`
 theme in this format. Its rules:
@@ -731,44 +628,26 @@ theme in this format. Its rules:
    value that is the same in both appearances becomes the entry as it is; one that differs becomes a reference
    `{<token>.<modifier>.<context>}` to a helper token holding the light value, which `colorMode`'s `dark` context
    sets to the dark value.
-5. **`var()`.** A whole value `var(--x)`, of any type, becomes `{x}`, with `x` renamed to its token when `x` is a role,
-   unless a context of an old modifier sets `x` or a token `x` refers to, `x` has another type, or the old reader read
-   a value that `x`'s differs from (a string's own text `var(--x)`): then the old reader's value stays. A whole
-   `var(--x)` the old reader read no value of (it copied only colors and numbers: a font's, a boolean's) becomes `{x}`
-   on the same conditions, else it stays left out. Any other `var()` is copied as the old reader copied it.
-6. **Roles** are copied.
-7. **Over a base.** With `--over`, an old app theme that extended a library's old default becomes one complete
+5. **`var()`.** A whole value `var(--x)`, of any type, becomes `{x}`, unless a context of an old modifier sets `x` or
+   a token `x` refers to, `x` has another type, or the old reader read a value that `x`'s differs from (a string's own
+   text `var(--x)`): then the old reader's value stays. A whole `var(--x)` the old reader read no value of (it copied
+   only colors and numbers: a font's, a boolean's) becomes `{x}` on the same conditions, else it stays left out. Any
+   other `var()` is copied as the old reader copied it.
+6. **Over a base.** With `--over`, an old app theme that extended a library's old default becomes one complete
    document, as the old runtime read it: the base's tokens and the app's together, the app's winning by name. A base
    that declares `tokens` is a registered theme document, and the app's theme is read by its declarations; a theme
    that declares `tokens` over a base that declares none replaces it, and only its own names are kept.
-8. **What the format can't express** is reported and left out.
+7. **What the format can't express** is reported and left out.
 
 The output reads with no error, and for every combination (every appearance, with every choice of one context per old
 modifier) its resolved values equal the old reader's values for the same names.
 
-## 13. A complete example
+## 12. A complete example
 
 Semantic tokens (`surface-app`, `text-primary`, `intent-primary-bg`) stand on primitives (`gray-1`, `blue-9`). The
 `colorMode` modifier sets primitives only; the `accent` modifier points the intents at primitives through references
-only; `density` sets numbers, which a typography's `lineHeight` follows. `roles` map a library's role names onto the
-semantic tokens, never onto palette colors. Under `colorMode: dark` and `accent: cyan`, `intent-primary-bg-hover` is
-the dark value of `cyan-10`, `#23afd0`.
-
-The library its roles serve registers:
-
-```json theme-roles
-[
-  { "name": "primary", "type": "color", "doc": "The main action's background.", "required": true },
-  { "name": "primary-foreground", "type": "color", "doc": "Text and icons on `primary`.", "required": true },
-  { "name": "background", "type": "color", "doc": "The app's background.", "required": true },
-  { "name": "foreground", "type": "color", "doc": "The app's text.", "required": true },
-  { "name": "card", "type": "color", "doc": "A card's background." },
-  { "name": "border", "type": "color", "doc": "Dividers and outlines." },
-  { "name": "muted-foreground", "type": "color", "doc": "Secondary text." },
-  { "name": "font-sans", "type": "font", "doc": "The interface's font family." },
-  { "name": "text-body", "type": "typography", "doc": "Running text." }
-]
-```
+only; `density` sets numbers, which a typography's `lineHeight` follows. Under `colorMode: dark` and `accent: cyan`,
+`intent-primary-bg-hover` is the dark value of `cyan-10`, `#23afd0`.
 
 ```json theme-example
 {
@@ -837,17 +716,6 @@ The library its roles serve registers:
       "contexts": { "regular": {}, "compact": { "space-3": 8, "leading-body": 18 } }
     }
   },
-  "resolutionOrder": ["colorMode", "accent", "density"],
-  "roles": {
-    "primary": "intent-primary-bg",
-    "primary-foreground": "intent-primary-fg",
-    "background": "surface-app",
-    "foreground": "text-primary",
-    "card": "surface-card",
-    "border": "border-subtle",
-    "muted-foreground": "text-muted",
-    "font-sans": "font-ui",
-    "text-body": "type-body"
-  }
+  "resolutionOrder": ["colorMode", "accent", "density"]
 }
 ```

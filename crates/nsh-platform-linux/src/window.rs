@@ -525,6 +525,9 @@ pub(crate) fn command(
         },
         DesktopCommand::SetAttributes(attributes) => set_attributes(surface, id, attributes),
         DesktopCommand::Request(r) => request(surface, id, r),
+        DesktopCommand::CaptureWindow { id: req_id, rect } => {
+            crate::capture::capture_command(surface, id, gtk_window(surface, id), *req_id, *rect);
+        }
         // Menus, the tray and shortcuts are the root's.
         _ => {}
     }

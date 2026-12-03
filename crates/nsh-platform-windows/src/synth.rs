@@ -7,12 +7,10 @@
 use std::rc::Rc;
 
 use nsh_core::{NodeId, ROOT_ID};
-use windows::Win32::Foundation::HWND;
 
 use crate::{
     input::{KeyEvent, Modifiers, PointerEvent, PointerKind},
     surface::Surface,
-    view::NshView,
 };
 
 thread_local! {
@@ -246,7 +244,7 @@ pub(crate) fn resize(surface: &Rc<Surface>, target: NodeId, w: f32, h: f32) {
 pub(crate) fn screenshot(surface: &Rc<Surface>, target: NodeId) -> Result<Vec<u8>, String> {
     match user_window(surface, target) {
         Some(id) => window_screenshot(surface, id),
-        None => picture(surface, surface.hwnd(), None),
+        None => crate::capture::window_png(surface, surface.hwnd(), None),
     }
 }
 
@@ -262,117 +260,5 @@ pub(crate) fn window_screenshot(surface: &Rc<Surface>, window: NodeId) -> Result
     ) else {
         return Err(format!("no window \"{window}\" is open"));
     };
-    picture(surface, hwnd, Some(&root))
-}
-
-/// A PNG of native window `hwnd`, which shows `root` (`None`: the main
-/// window's tree).
-fn picture(surface: &Rc<Surface>, hwnd: HWND, root: Option<&NshView>) -> Result<Vec<u8>, String> {
-    let (rgba, w, h) = match capture(hwnd) {
-        Ok(captured) => captured,
-        Err(err) => {
-            log::debug!("windows: PrintWindow: {err}; drawing the window offscreen");
-            drawn(surface, hwnd, root)?
-        }
-    };
-    let image = image::RgbaImage::from_raw(w, h, rgba).ok_or("a picture of no size")?;
-    let mut png = std::io::Cursor::new(Vec::new());
-    image
-        .write_to(&mut png, image::ImageFormat::Png)
-        .map_err(|e| e.to_string())?;
-    Ok(png.into_inner())
-}
-
-/// The window's client area as DWM composes it: straight RGBA rows.
-fn capture(hwnd: HWND) -> Result<(Vec<u8>, u32, u32), String> {
-    use windows::Win32::{
-        Foundation::RECT,
-        Graphics::Gdi::{
-            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
-            DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
-        },
-        Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
-        UI::WindowsAndMessaging::GetClientRect,
-    };
-    // PW_CLIENTONLY | PW_RENDERFULLCONTENT.
-    const FLAGS: u32 = 0x1 | 0x2;
-    let mut rect = RECT::default();
-    // SAFETY: plain GDI calls on this thread's window and the objects made
-    // here, released before returning; the DIB's bits are read while it is
-    // alive.
-    unsafe {
-        GetClientRect(hwnd, &mut rect).map_err(|e| e.to_string())?;
-        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-        if w <= 0 || h <= 0 {
-            return Err("the window has no client area".into());
-        }
-        let screen = GetDC(None);
-        let dc = CreateCompatibleDC(Some(screen));
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                // Top-down rows.
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0);
-        let result = match bitmap {
-            Ok(bitmap) => {
-                let old = SelectObject(dc, bitmap.into());
-                let printed = PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(FLAGS)).as_bool();
-                let mut rgba =
-                    std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
-                SelectObject(dc, old);
-                let _ = DeleteObject(bitmap.into());
-                if printed {
-                    for px in rgba.as_chunks_mut::<4>().0 {
-                        px.swap(0, 2);
-                        px[3] = 255;
-                    }
-                    Ok((rgba, w as u32, h as u32))
-                } else {
-                    Err("PrintWindow failed".into())
-                }
-            }
-            Err(err) => Err(err.to_string()),
-        };
-        let _ = DeleteDC(dc);
-        ReleaseDC(None, screen);
-        result
-    }
-}
-
-/// The surface drawn offscreen at the window's scale: straight RGBA rows
-/// (no web views: the system composes their pages).
-fn drawn(
-    surface: &Rc<Surface>,
-    hwnd: HWND,
-    root: Option<&NshView>,
-) -> Result<(Vec<u8>, u32, u32), String> {
-    let scale = crate::window::dpi(hwnd) as f32 / 96.0;
-    let pixels = crate::render::snapshot(surface, scale, root).map_err(|e| e.to_string())?;
-    let mut rgba = pixels.data;
-    for px in rgba.as_chunks_mut::<4>().0 {
-        // Premultiplied BGRA to straight RGBA.
-        let a = px[3];
-        let un = |c: u8| {
-            if a == 0 {
-                0
-            } else {
-                ((c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8
-            }
-        };
-        let (b, g, r) = (un(px[0]), un(px[1]), un(px[2]));
-        px[0] = r;
-        px[1] = g;
-        px[2] = b;
-    }
-    Ok((rgba, pixels.width, pixels.height))
+    crate::capture::window_png(surface, hwnd, Some(&root))
 }

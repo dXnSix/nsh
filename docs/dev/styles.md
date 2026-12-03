@@ -126,18 +126,18 @@
   colors come from the active theme document, `nsh.json` `"theme"` or a UI set's (`docs/dev/components.md` "The
   theme"); the Tailwind theme only shapes the app's own classes. The app's classes read the design tokens
   (`element::Tokens`: the active document's, held for classes by `tailwind/theme.rs` `ClassTokens`) as Tailwind 4
-  reads the variables of `@theme`, through roles (`docs/dev/theme-format.md`, section 7; `NAMESPACES`): a
-  namespaced class reads the role of its namespaced name (`rounded-card` the role `radius-card`, `p-gutter`
-  `spacing-gutter`, `text-body`, `font-strong` `font-weight-strong`, `tracking-label`, `leading-body`, `blur-soft`,
-  `duration-quick`, `ease-snappy`, `shadow-raised`, `bg-hero` `background-image-hero`), a bare color the color role
-  of its name (`bg-primary`, `text-muted-foreground/70`, `bg-up/30`), and a variable (`bg-(--popover)`,
-  `rounded-(--radius)`, `text-(length:--x)`, `font-(family-name:--font-mono)`) the role of its name, whatever its
-  type. Each resolves as `Tokens::role_by_name` does: the token a document's or a patch's `"roles"` maps it onto,
-  else the token of its own name; a role of a type its row does not take is skipped there, and the class falls to the
-  next row, else to Tailwind's own utility. The theme wins over Tailwind's built-in value of a class and over a color
+  reads the variables of `@theme`, by the tokens' value types (`NAMESPACES`): a class of a namespace's utility reads
+  a token of a type the namespace takes, by its own name or without the namespace's prefix (`rounded-card` the number
+  `card` or `radius-card`, `p-gutter` `gutter` or `spacing-gutter`, `text-title` the typography `title` or
+  `text-title`, `font-strong` `font-weight-strong`, `shadow-raised`, `bg-hero` a gradient), the prefixed token winning
+  where both exist; a bare color is the color token of its name (`bg-primary`, `text-muted-foreground/70`,
+  `bg-up/30`), and a variable (`bg-(--popover)`, `rounded-(--radius)`, `text-(length:--x)`,
+  `font-(family-name:--font-mono)`) the token of its exact name, `.` and `/` in it included, whose type fits the
+  utility. A token of a type a row does not take is not in it, and the class falls to the next row, else to Tailwind's
+  own utility. The theme wins over Tailwind's built-in value of a class and over a color
   of `"tailwind"` `colors` or the palette of the same name (`shadow-md`, `radius-lg` for `rounded-lg`, `spacing-4`
   for `p-4`), as Tailwind 4's `@theme` does (TW-OVERRIDE). Where two rows can name a class the longer utility wins
-  (`inset-shadow-card`), and at one utility a namespaced role comes before a color, except for `text-` (a color, then
+  (`inset-shadow-card`), and at one utility a namespaced token comes before a color, except for `text-` (a color, then
   a typography, then a number). Compounds are read whole: `text-title` sets a typography's size, line height, letter
   spacing, weight and family (a `leading-*`, `tracking-*` or `font-*` class of the element wins over those parts),
   `shadow-*` a shadow's layers, `bg-*` a gradient, `blur-*` a blur's radius. A number is points (`tracking-*` too),
@@ -147,7 +147,7 @@
   `number:` hint, where it stays bare (`scale-(--press)` is `scale-[0.97]`). When the design
   tokens the app draws with change (a theme action resolved by `Core::install_theme`: another document, a pick, the
   app's or the host's patch), `Core::class_tokens_changed` drops the cached strings that read a token whose value
-  changed, or a role whose mapping changed (`ClassTokens::changed`), and resolves their nodes (and the app's classes
+  changed (`ClassTokens::changed`), and resolves their nodes (and the app's classes
   on Rust components) again; when the names change, every class.
   Nodes whose classes resolve alike share one resolved style (`Core::resolved_styles`, keyed by the `ClassList` and
   the inputs its `deps()` read: appearance, motion, pointer, terminal, window size, direction, states, position,
@@ -374,8 +374,7 @@
 `nsh_core::tailwind::describe(theme, token)` says what one class token does, parsed exactly as a node's classes
 are (`tailwind/describe.rs`): its variants, its utility, whether it is important, and its `ClassTarget`s, the style
 keys, parts (a shadow's, a ring's, a gradient stop's) and node props (`noWrap`, `spaceX`, ...) it sets, whether it
-reads the theme's tokens, and which, by name (`tokens`: `bg-primary` reads `primary`, `rounded-card` `radius-card`, a
-role's variable the token the role is mapped onto; a class keeps them by key, and the theme's names map them back);
+reads the theme's tokens, and which, by name (`tokens`: `bg-primary` reads `primary`, `rounded-card` `radius-card`; a class keeps them by key, and the theme's names map them back);
 `None` for a token the parser rejects. Tools use it to show what a class does and to know
 which classes of a node a change replaces. A test walks the utilities table (`utilities.rs`' keywords and prefixes)
 and fails when a utility the parser accepts is not described.

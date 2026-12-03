@@ -231,7 +231,7 @@ mod tests {
     use super::*;
 
     fn red_band(size: (i32, i32), scale: f64) -> cairo::ImageSurface {
-        let red = Paint::Color(Color(0xff00_00ff));
+        let red = Paint::Color(Color::from_srgb_u32(0xff00_00ff));
         let drawing = Drawing {
             ops: vec![
                 CanvasOp::FillStyle(red),

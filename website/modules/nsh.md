@@ -293,33 +293,6 @@ import { effect, token } from "nsh";
 effect(() => console.log("primary is", token("primary"), "radius", token("radius")));
 ```
 
-## role
-
-```ts
-function role<K extends keyof Roles>(name: K): Roles[K] | undefined;
-```
-
-What the theme role `name` draws with, as [`token()`](#token) gives a token: the token the app's overrides or its
-active document map the role onto (`"roles"`), else the token of the role's name, else `undefined`. A mapping onto a
-token of a type the role does not read is left out, and the role reads the layer below. A role is what a part of the
-UI is for (`popover`, `border`, `warning`), whatever an app's design system calls the token: a component written
-against roles is themed by any of them. Reading it is reactive, as `token()` is, and follows a new mapping too.
-
-`Roles` lists the roles the app's UI sets draw with (`nsh/base`'s: [Theme roles](./nsh-base.md#theme-roles)), each
-with what it reads; NSH writes it into `.nsh/types/nsh/roles.d.ts`. A role the theme has no token for is
-`undefined`, so a component keeps a color of its own for it:
-
-```tsx
-import { role } from "nsh";
-
-// The popover's surface, whatever this app calls it; amber until the theme has a warning color.
-<View style={{ backgroundColor: role("popover"), borderLeftWidth: 3, borderLeftColor: role("warning") ?? "#d97706" }} />
-```
-
-A class reads a role too: `bg-popover` and `bg-(--popover)` draw the token the theme maps `popover` onto, else the
-token `popover` ([Theme tokens](../docs/tailwind.md#theme-tokens)). Rust reads a role by its constant, reactive as
-`role()` is: `role(nsh_base::role::POPOVER)` (`nsh_core::element::role`).
-
 ## setTheme
 
 ```ts
@@ -331,7 +304,6 @@ interface Theme {
   tokens?: Record<string, TokenDeclaration>;
   modifiers?: Record<string, ThemeModifierDeclaration>;
   resolutionOrder?: string[];
-  roles?: Record<string, string>;
 }
 
 /** One per value type: `{ kind: "color", value: "#0090ff" }`, `{ kind: "number", value: 12 }`, … */
@@ -350,7 +322,7 @@ interface ThemeModifierDeclaration {
 
 interface ThemeDiagnostic {
   severity: "error" | "warning";
-  code: ThemeDiagnosticCode; // "bad-value", "undeclared-token", "role-type", "legacy-format", …
+  code: ThemeDiagnosticCode; // "bad-value", "undeclared-token", "unknown-member", "legacy-format", …
   pointer: string; // a JSON pointer into what was given: "/tokens/brand"
   message: string;
 }
@@ -358,8 +330,8 @@ interface ThemeDiagnostic {
 
 Makes theme document `theme` the app's while it runs, in place of `"theme"` in `nsh.json` (else the UI sets'). A
 document is the theme format NSH reads everywhere: each token with its value type (`kind`) and its value or a
-reference to another token (`"{blue-9}"`), the modifiers whose contexts change values, the order they apply in
-(`resolutionOrder`), and the roles mapped onto its tokens ([Theme](../docs/rust.md#theme)). Documents are never
+reference to another token (`"{blue-9}"`), the modifiers whose contexts change values, and the order they apply in
+(`resolutionOrder`; [Theme](../docs/rust.md#theme)). Documents are never
 merged: a token only the old one had is gone. The core applies it with the turn's other theme writes, resolving
 once: `token()`, the classes naming tokens, `nsh/base` and Rust components' `theme()` read the new tokens in the
 frame after the turn, and a read in the same turn still gives the values before it. The app's
@@ -368,10 +340,9 @@ document lacks left out while it is active, and an embedding app's [theme overri
 still win over it. Each context the app picked with [`setModifier`](#setmodifier-modifier-modifiers) stays picked where
 the new document has it. `null` gives back the document the app was built with.
 
-A bad entry (a value that does not fit its type, such as `"#zz"` for a color, a reference to no token, a role mapped
-onto no token) is left out, and the rest of the document is active. `setTheme` returns what it left out, with the role
-checks (a role mapped onto a token of another type), as `ThemeDiagnostic`s, and logs each. A value that is no document,
-or a theme of the old `cssVars` format (`legacy-format`: `nsh theme convert` converts it), is never activated: the
+A bad entry (a value that does not fit its type, such as `"#zz"` for a color, or a reference to no token) is left out,
+and the rest of the document is active. `setTheme` returns what it left out as `ThemeDiagnostic`s, and logs each. A
+value that is no document, or a theme of the old `cssVars` format (`legacy-format`: `nsh theme convert` converts it), is never activated: the
 active document stays, and `setTheme` returns that one diagnostic. Anything but an object or `null` throws a
 `TypeError`. Rust: `set_theme(Some(json))` ([Theme](../docs/rust.md#theme)).
 
@@ -393,17 +364,16 @@ setTheme(null); // the app's document again
 
 ```ts
 function updateTheme(patch: ThemePatch): ThemeDiagnostic[];
-function resetTheme(names?: (keyof Tokens | keyof Roles)[]): void;
+function resetTheme(names?: (keyof Tokens)[]): void;
 
 interface ThemePatch {
   values?: { [N in keyof Tokens]?: Tokens[N] | `{${string}}` };
-  roles?: Record<string, string>;
 }
 ```
 
 `updateTheme` merges theme patch `patch` into the app's overrides while it runs: `values` sets tokens by name, each
-to a value of the token's type or a reference, and `roles` maps roles onto tokens. A later entry replaces an earlier
-one for the same token or role, a value the document refuses included (a patch is kept as given, so it then reads
+to a value of the token's type or a reference. A later entry replaces an earlier one for the same token, a value the
+document refuses included (a patch is kept as given, so it then reads
 the layer below); the others stay. The app has one patch: `"themeOverrides"` in `nsh.json`, then every
 `updateTheme` merged into it in call order. Overrides win over the contexts picked, and references resolve after them,
 so an override of a primitive (`gray-1`) reaches every token that refers to it. As with `setTheme`, `token()`, the
@@ -412,11 +382,10 @@ turn. An embedding app's [theme overrides](../docs/tailwind.md#theme-tokens) sti
 
 A patch never adds a token: a value for a name the active document does not declare (`undeclared-token`), or one that
 does not fit the token's type (`bad-value`), is left out, and applies again once a document that declares it is
-active. A role mapped onto a token of a type it does not read (`role-type`) is left out, and the role reads the layer
-below. `updateTheme` returns what it left out as `ThemeDiagnostic`s, and logs each; anything but an object throws a
+active. `updateTheme` returns what it left out as `ThemeDiagnostic`s, and logs each; anything but an object throws a
 `TypeError`.
 
-`resetTheme` removes the tokens and roles `names` from the app's patch, so they read the layer below again: the context
+`resetTheme` removes the tokens `names` from the app's patch, so they read the layer below again: the context
 picked, else the document; without names, it empties the patch, `"themeOverrides"`' entries included. A reset never
 copies values. Rust: `update_tokens` and `reset_tokens` ([Theme](../docs/rust.md#theme)).
 
@@ -428,7 +397,7 @@ const said = updateTheme({ values: { primary: "#e11d48" } });
 resetTheme(["primary"]); // the document's primary again
 
 // The popover drawn with another of the document's tokens.
-updateTheme({ roles: { popover: "surface-overlay" } });
+updateTheme({ values: { popover: "{surface-overlay}" } });
 ```
 
 ## tokens
@@ -1379,7 +1348,7 @@ A view that shows itself and everything in it in an appearance of its own, with 
 
 In a scope, everything that follows the appearance follows the scope's: `dark:` classes, [`colorScheme()`](#colorscheme) and the adaptive colors of components. The platform's own controls in it follow too on iOS, macOS and the web (a text input's keyboard and menus, web views, form controls), and so do the tab bar on Android and the scroll indicators the desktop backends draw. Scopes nest: the nearest one with an `appearance` decides, and a scope without one is shown as the view around it. The appearance changes no token: to show the theme's dark values, a scope also picks the theme's light/dark modifier (`modifiers={{ colorMode: "dark" }}`).
 
-A scope's tokens are the app's stack, resolved again for what it renders: its `modifiers` picks over the contexts picked around it, its `theme` patch (`{ values, roles }`, as [`updateTheme`](#updatetheme-resettheme) takes one) after every patch around it, references last. The classes of theme tokens, the components' theme, [`token()`](#token) and [`role()`](#role) take the scope's values. A patch sets tokens the active document has, and a patch that only maps a role reaches what reads the role; a name the document lacks, a value that does not fit and a role mapped onto a token of another type are left out with a warning, so the classes that exist are the same everywhere. A scope inside another starts from the outer one's tokens, and a change of the app's theme reaches every token a scope leaves alone.
+A scope's tokens are the app's stack, resolved again for what it renders: its `modifiers` picks over the contexts picked around it, its `theme` patch (`{ values }`, as [`updateTheme`](#updatetheme-resettheme) takes one) after every patch around it, references last. The classes of theme tokens, the components' theme and [`token()`](#token) take the scope's values. A patch sets tokens the active document has; a name the document lacks and a value that does not fit are left out with a warning, so the classes that exist are the same everywhere. A scope inside another starts from the outer one's tokens, and a change of the app's theme reaches every token a scope leaves alone.
 
 With `modifiers` the scope picks contexts of the theme's [modifiers](#setmodifier-modifier-modifiers) for itself: in it the tokens of `{ brand: "forest" }` are the forest context's, its `theme` set over them, and `modifier("brand")` says `forest`. A modifier it does not name keeps the context around it, so `setModifier("density", "compact")` reaches into the scope and one inside it adds its own picks to the outer one's. A modifier or context the theme has not is left out with a warning; the types of `.nsh/types/nsh/modifiers.d.ts` make it a type error.
 

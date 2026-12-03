@@ -498,8 +498,8 @@ impl Visual {
             crate::interaction::animate_geometry(l, ns_string!("shadowPath"), || {
                 l.setShadowPath(Some(&rounded(shape, grown(radii, s.spread))));
             });
-            l.setShadowColor(cg_color(Color(s.color.0 | 0xff)).as_deref());
-            l.setShadowOpacity((s.color.0 & 0xff) as f32 / 255.0);
+            l.setShadowColor(cg_color(s.color.opaque()).as_deref());
+            l.setShadowOpacity(s.color.alpha());
             l.setShadowOffset(CGSize::new(
                 s.offset_x.0 as CGFloat,
                 s.offset_y.0 as CGFloat,
@@ -575,8 +575,8 @@ impl Visual {
             add_reversed(&path, hole, grown(inner_radii, -s.spread));
             l.setFrame(local);
             l.setShadowPath(Some(&path));
-            l.setShadowColor(cg_color(Color(s.color.0 | 0xff)).as_deref());
-            l.setShadowOpacity((s.color.0 & 0xff) as f32 / 255.0);
+            l.setShadowColor(cg_color(s.color.opaque()).as_deref());
+            l.setShadowOpacity(s.color.alpha());
             l.setShadowOffset(CGSize::ZERO);
             l.setShadowRadius(s.blur.0 as CGFloat / 2.0);
         }
@@ -987,7 +987,7 @@ fn shape_gradient(g: &CAGradientLayer, gradient: &Gradient, size: CGSize) {
                     .chain(stops[..i].iter().rev())
                     .map(|(n, _)| *n)
                     .find(|n| !n.is_transparent());
-                neighbor.map_or(c, |n| Color(n.0 & 0xffff_ff00))
+                neighbor.map_or(c, |n| n.with_alpha_value(0.0))
             } else {
                 c
             };

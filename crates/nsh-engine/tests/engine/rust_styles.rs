@@ -274,9 +274,9 @@ fn a_rust_apps_button_takes_its_state_styles() {
             .map(|(_, s)| s.background_color)
     };
     let (blue, green, red) = (
-        nsh_core::Color(0x0000ffff),
-        nsh_core::Color(0x00ff00ff),
-        nsh_core::Color(0xff0000ff),
+        nsh_core::Color::from_srgb_u32(0x0000ffff),
+        nsh_core::Color::from_srgb_u32(0x00ff00ff),
+        nsh_core::Color::from_srgb_u32(0xff0000ff),
     );
     // Both buttons report their presses; the selected one is green.
     assert_eq!(first.tracked.len(), 2);
@@ -368,7 +368,7 @@ fn a_rust_apps_switch_styles_its_parts_by_its_value() {
     let backgrounds: Vec<u32> = first
         .styles
         .iter()
-        .map(|(_, s)| s.background_color.0)
+        .map(|(_, s)| s.background_color.to_srgb_u32())
         .collect();
     for color in [0x0000_ffff, 0x00ff_00ff] {
         assert_eq!(
@@ -423,7 +423,7 @@ fn a_rust_apps_checkbox_styles_its_indicator_by_its_value() {
     let backgrounds: Vec<u32> = first
         .styles
         .iter()
-        .map(|(_, s)| s.background_color.0)
+        .map(|(_, s)| s.background_color.to_srgb_u32())
         .collect();
     for color in [0x0000_ffff, 0x00ff_00ff, 0xff00_00ff] {
         assert_eq!(
@@ -481,7 +481,7 @@ fn a_rust_apps_radios_show_the_apps_value() {
     let dots: Vec<f32> = first
         .styles
         .iter()
-        .filter(|(_, s)| s.background_color.0 == 0x2563_ebff)
+        .filter(|(_, s)| s.background_color.to_srgb_u32() == 0x2563_ebff)
         .map(|(_, s)| s.opacity)
         .collect();
     assert_eq!(dots, [1.0, 0.0]);
@@ -541,7 +541,7 @@ fn a_rust_apps_tabs_show_the_apps_value() {
     let selected = first
         .styles
         .iter()
-        .filter(|(_, s)| s.background_color.0 == 0x2563_ebff)
+        .filter(|(_, s)| s.background_color.to_srgb_u32() == 0x2563_ebff)
         .count();
     assert_eq!(selected, 1);
 }

@@ -859,6 +859,10 @@ pub(crate) fn command(
         DesktopCommand::OpenWindow(_) => log::warn!("window: the main window is open already"),
         DesktopCommand::SetAttributes(attributes) => set_attributes(surface, id, attributes),
         DesktopCommand::Request(request) => self::request(surface, id, request),
+        DesktopCommand::CaptureWindow { id: req_id, rect } => {
+            let win = window_of(surface, id);
+            crate::capture::capture_command(surface, id, win.as_deref(), *req_id, *rect);
+        }
         _ => {}
     }
 }
@@ -2532,7 +2536,7 @@ pub(crate) fn set_background(surface: &Surface, color: nsh_core::Color) {
 }
 
 fn ns_color(color: nsh_core::Color) -> Retained<NSColor> {
-    let c = color.0;
+    let c = color.to_srgb_u32();
     let f = |shift: u32| f64::from((c >> shift) & 0xff) / 255.0;
     NSColor::colorWithSRGBRed_green_blue_alpha(f(24), f(16), f(8), f(0))
 }

@@ -1,9 +1,8 @@
 //! The theme document: its model, reading with diagnostics, writing,
-//! editing, layering, references and role checks.
+//! editing, layering and references.
 //!
 //! A theme document declares tokens (each with a value type and a value),
-//! modifiers whose contexts change token values, the order those apply in,
-//! and roles that map the names a library reads onto the theme's tokens.
+//! modifiers whose contexts change token values, and the order those apply in.
 //! The format is specified in `docs/dev/theme-format.md`; this crate is its
 //! one implementation: nsh-core, the toolchain and the CLI call it and never
 //! re-implement its rules.
@@ -40,15 +39,14 @@
 //!
 //! It depends on serde and serde_json only, so an exporter or a tool can use
 //! the format with no NSH, UI, platform or JS crate. No input to [`read()`],
-//! [`read_patch`], [`resolve()`] or [`check_roles`] panics: bad entries are
-//! left out and reported as [`Diagnostic`]s.
+//! [`read_patch`] or [`resolve()`] panics: bad entries are left out and
+//! reported as [`Diagnostic`]s.
 
 pub mod diagnostic;
 pub mod document;
 mod json;
 pub mod read;
 pub mod resolve;
-pub mod roles;
 pub mod value;
 pub mod write;
 
@@ -56,7 +54,6 @@ pub use diagnostic::{Diagnostic, Severity, code};
 pub use document::{Context, Map, Modifier, ThemeDocument, Token};
 pub use read::{Read, check, object_members, read, read_patch};
 pub use resolve::{Changes, Patch, Resolved, Selection, resolve};
-pub use roles::{RoleDeclaration, RolePattern, check_roles, resolve_role};
 pub use value::{
     Blur, BlurKind, Border, BorderStyle, Color, Duration, Easing, EasingKeyword, Font, Gradient,
     GradientKind, GradientStop, LineHeight, Member, Shadow, ShadowLayer, Transition, Typography,

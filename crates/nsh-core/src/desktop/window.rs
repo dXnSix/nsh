@@ -16,7 +16,7 @@ use super::{DisplayId, TitleBarStyle, WindowLevel, WindowPlacement, WindowState}
 use crate::{
     NodeId,
     element::{JsHost, JsIn, JsKind, JsObject, JsOwned, JsValue, PropEnum, PropError, TsTypes},
-    geometry::{Edges, Percentage, Point, Points, Size},
+    geometry::{Bounds, Edges, Percentage, Point, Points, Size},
 };
 
 /// What a window is for: a set of defaults its attributes start from
@@ -1100,6 +1100,95 @@ pub enum WindowEvent {
     /// ([`super::DesktopCommand::SetQuitOnRequest`]): the platform did not
     /// quit. Reported on the root only.
     QuitRequest,
+    /// The platform's answer to
+    /// [`super::DesktopCommand::CaptureWindow`]: the captured PNG image, or
+    /// why capture failed. Consumed by the core.
+    Capture {
+        /// The request id echoed from [`super::DesktopCommand::CaptureWindow`].
+        id: u32,
+        /// The captured image, or why capture failed.
+        result: Result<WindowCaptureImage, WindowCaptureFailure>,
+    },
+}
+
+/// A captured picture of a window's content area
+/// ([`WindowRef::capture`](crate::element::desktop::WindowRef::capture),
+/// TS `WindowCaptureImage`).
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct WindowCaptureImage {
+    /// Base64 PNG `data:image/png;base64,...` URL.
+    pub url: String,
+    /// Encoded image width in physical pixels.
+    pub width: u32,
+    /// Encoded image height in physical pixels.
+    pub height: u32,
+    /// Backing scale factor (device pixels per logical point) used when capturing.
+    pub scale_factor: f32,
+}
+
+/// Why a window capture failed ([`WindowEvent::Capture`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowCaptureFailure {
+    /// Window capture is unavailable on this platform or backend
+    /// (`ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`).
+    Unavailable(String),
+    /// The capture failed (e.g., hidden/closed window, empty crop rect, or OS error).
+    Failed(String),
+}
+
+impl WindowCaptureFailure {
+    /// Converts this failure into the JS error a rejected `WindowRef.capture`
+    /// promise carries.
+    pub fn into_error(self) -> crate::element::JsError {
+        match self {
+            WindowCaptureFailure::Unavailable(message) => crate::element::JsError::Error(message)
+                .with_code(crate::element::codes::UNAVAILABLE),
+            WindowCaptureFailure::Failed(message) => crate::element::JsError::Error(message),
+        }
+    }
+}
+
+/// Computes the physical pixel crop rectangle `(x, y, width, height)` for a
+/// logical-point `rect` inside an image of size `(image_width, image_height)`
+/// captured at backing scale `scale`. Clamps to image bounds and rejects
+/// non-finite, non-positive, or empty clamped rectangles.
+#[doc(hidden)]
+pub fn capture_crop_rect(
+    rect: Bounds<Points>,
+    scale: f32,
+    image_width: u32,
+    image_height: u32,
+) -> Result<(u32, u32, u32, u32), String> {
+    let rx = f64::from(rect.origin.x.0);
+    let ry = f64::from(rect.origin.y.0);
+    let rw = f64::from(rect.size.width.0);
+    let rh = f64::from(rect.size.height.0);
+    if !rx.is_finite() || !ry.is_finite() || !rw.is_finite() || !rh.is_finite() {
+        return Err("capture rect must have finite coordinates".into());
+    }
+    if rw <= 0.0 || rh <= 0.0 {
+        return Err("capture rect must have positive width and height".into());
+    }
+    if image_width == 0 || image_height == 0 {
+        return Err("captured window image is empty".into());
+    }
+    let scale = if scale.is_finite() && scale > 0.0 {
+        f64::from(scale)
+    } else {
+        1.0
+    };
+    let max_w = f64::from(image_width);
+    let max_h = f64::from(image_height);
+    let x0 = (rx * scale).round().clamp(0.0, max_w) as u32;
+    let y0 = (ry * scale).round().clamp(0.0, max_h) as u32;
+    let x1 = ((rx + rw) * scale).round().clamp(0.0, max_w) as u32;
+    let y1 = ((ry + rh) * scale).round().clamp(0.0, max_h) as u32;
+    let width = x1.saturating_sub(x0);
+    let height = y1.saturating_sub(y0);
+    if width == 0 || height == 0 {
+        return Err("capture rect is empty after clamping to window bounds".into());
+    }
+    Ok((x0, y0, width, height))
 }
 
 /// The record the core keeps of one window's attributes: what it last sent
@@ -1361,5 +1450,77 @@ mod tests {
             assert!(a.sanitize());
             assert_eq!(a.aspect_ratio, Some(fine));
         }
+    }
+
+    #[test]
+    fn capture_crop_rect_handles_fractional_dpi_clamping_and_empty_rejection() {
+        use crate::geometry::point;
+
+        // 1.25x DPI
+        let r125 = Bounds::new(point(px(10.0), px(20.0)), size(px(100.0), px(80.0)));
+        assert_eq!(
+            capture_crop_rect(r125, 1.25, 1000, 750),
+            Ok((13, 25, 125, 100))
+        );
+
+        // 1.5x DPI
+        let r150 = Bounds::new(point(px(10.0), px(15.0)), size(px(200.0), px(100.0)));
+        assert_eq!(
+            capture_crop_rect(r150, 1.5, 1500, 1200),
+            Ok((15, 23, 300, 150))
+        );
+
+        // 2.0x Retina DPI
+        let r200 = Bounds::new(point(px(12.5), px(7.5)), size(px(50.0), px(40.0)));
+        assert_eq!(
+            capture_crop_rect(r200, 2.0, 1600, 1200),
+            Ok((25, 15, 100, 80))
+        );
+
+        // Clamping negative origin and overflowing bottom-right
+        let clamped = Bounds::new(point(px(-20.0), px(50.0)), size(px(100.0), px(500.0)));
+        assert_eq!(
+            capture_crop_rect(clamped, 1.5, 600, 300),
+            Ok((0, 75, 120, 225))
+        );
+
+        // Rejects completely out-of-bounds, zero, negative, and non-finite rects
+        assert!(
+            capture_crop_rect(
+                Bounds::new(point(px(500.0), px(0.0)), size(px(50.0), px(50.0))),
+                1.0,
+                400,
+                300,
+            )
+            .is_err()
+        );
+        assert!(
+            capture_crop_rect(
+                Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(50.0))),
+                1.0,
+                400,
+                300,
+            )
+            .is_err()
+        );
+        assert!(
+            capture_crop_rect(
+                Bounds::new(point(px(0.0), px(0.0)), size(px(50.0), px(-1.0))),
+                1.0,
+                400,
+                300,
+            )
+            .is_err()
+        );
+        assert!(
+            capture_crop_rect(
+                Bounds::new(point(px(f32::NAN), px(0.0)), size(px(50.0), px(50.0))),
+                1.0,
+                400,
+                300,
+            )
+            .is_err()
+        );
+        assert!(capture_crop_rect(r125, 1.25, 0, 100).is_err());
     }
 }

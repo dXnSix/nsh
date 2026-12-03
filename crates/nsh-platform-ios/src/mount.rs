@@ -6836,7 +6836,7 @@ fn backdrop_color(slot: &Slot, viewport: CGSize, animator: &Animator) -> (Option
 
 fn opaque_backdrop(frame: CGRect, viewport: CGSize, color: Color) -> Option<Color> {
     let (width, height) = (viewport.width, viewport.height);
-    (color.0 & 0xff == 0xff
+    (color.alpha() >= 1.0
         && width > 0.0
         && height > 0.0
         && frame.origin.x <= 0.0
@@ -6871,7 +6871,7 @@ fn dynamic_background(slot: &Slot, animator: &Animator) -> Color {
         if prop == AnimationProp::BackgroundColor
             && let AnimationValue::Color(c) = animator.eval(node)
         {
-            background = Color(c);
+            background = Color::from_srgb_u32(c);
         }
     }
     background
@@ -6989,7 +6989,7 @@ fn bound_style(slot: &Slot, animator: &Animator) -> Option<ViewStyle> {
         .find_map(|&(p, node)| (p == AnimationProp::BorderColor).then_some(node))?;
     let mut style = slot.style.clone();
     if let AnimationValue::Color(c) = animator.eval(node) {
-        style.borders.colors = [Color(c | 0xff); 4];
+        style.borders.colors = [Color::from_srgb_u32(c | 0xff); 4];
     }
     Some(style)
 }
@@ -7001,7 +7001,7 @@ fn apply_bound_decor(slot: &Slot, animator: &Animator) {
         if prop == AnimationProp::BorderColor
             && let AnimationValue::Color(c) = animator.eval(node)
         {
-            slot.decor.set_border_color(view, Color(c))
+            slot.decor.set_border_color(view, Color::from_srgb_u32(c))
         }
     }
 }
@@ -7039,7 +7039,7 @@ fn apply_dynamic(slot: &Slot, animator: &Animator) -> bool {
     if let Native::Text(text) = &slot.native {
         let color = slot.bindings.iter().find_map(|&(prop, node)| match prop {
             AnimationProp::Color => match animator.eval(node) {
-                AnimationValue::Color(c) => Some(Color(c)),
+                AnimationValue::Color(c) => Some(Color::from_srgb_u32(c)),
                 _ => None,
             },
             _ => None,

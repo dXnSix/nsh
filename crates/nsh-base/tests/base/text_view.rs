@@ -196,11 +196,11 @@ fn text_takes_the_documents_colors_under_the_apps_text_style_part() {
     .unwrap();
     app.wait_for("Then the app's color").unwrap();
     let color = |selector: &str| app.screen().span_style(selector).unwrap().color;
-    assert_eq!(color("text:red words"), Color(0xe545_45ff));
-    assert_eq!(color("text:green words"), Color(0x00aa_00ff));
+    assert_eq!(color("text:red words"), Color::from_srgb_u32(0xe545_45ff));
+    assert_eq!(color("text:green words"), Color::from_srgb_u32(0x00aa_00ff));
     // The text around keeps the view's color; the part's classes win.
-    assert_ne!(color("text:Plain"), Color(0xe545_45ff));
-    assert_eq!(color("text:the app's color"), Color(0x0000_ffff));
+    assert_ne!(color("text:Plain"), Color::from_srgb_u32(0xe545_45ff));
+    assert_eq!(color("text:the app's color"), Color::from_srgb_u32(0x0000_ffff));
 }
 
 /// Paragraphs whose `classes` read their place among the blocks:
@@ -224,9 +224,9 @@ fn blocks_take_their_place_among_the_blocks() {
     .unwrap();
     app.wait_for("Charlie").unwrap();
     let color = |selector: &str| app.screen().span_style(selector).unwrap().color;
-    assert_eq!(color("text:Alpha"), Color(0x00ff_00ff));
-    assert_eq!(color("text:Bravo"), Color(0xff00_00ff));
-    assert_eq!(color("text:Charlie"), Color(0x0000_ffff));
+    assert_eq!(color("text:Alpha"), Color::from_srgb_u32(0x00ff_00ff));
+    assert_eq!(color("text:Bravo"), Color::from_srgb_u32(0xff00_00ff));
+    assert_eq!(color("text:Charlie"), Color::from_srgb_u32(0x0000_ffff));
 }
 
 /// A table whose grid the app frames by `classes`: a border on every
@@ -261,7 +261,7 @@ fn a_tables_grid_takes_the_apps_frame() {
     let styles = styles.lock().unwrap();
     let grid: Vec<_> = styles
         .iter()
-        .filter(|(_, style)| style.background_color == Color(0x00ff_00ff))
+        .filter(|(_, style)| style.background_color == Color::from_srgb_u32(0x00ff_00ff))
         .collect();
     // One view, the grid: not its cells or rows.
     assert!(!grid.is_empty(), "no view has the grid's background");
@@ -270,7 +270,7 @@ fn a_tables_grid_takes_the_apps_frame() {
     // grid draws itself, and on the right and bottom, which it leaves to
     // the cells.
     let borders = &grid.last().unwrap().1.borders;
-    assert_eq!(borders.colors, [Color(0xff00_00ff); 4]);
+    assert_eq!(borders.colors, [Color::from_srgb_u32(0xff00_00ff); 4]);
     let widths = borders.widths;
     assert_eq!(
         [widths.top, widths.right, widths.bottom, widths.left],
@@ -1846,8 +1846,8 @@ fn typed_part_styles_reach_headings_in_order() {
     .unwrap();
     app.wait_for("Small").unwrap();
     let color = |selector: &str| app.screen().span_style(selector).unwrap().color;
-    assert_eq!(color("text:Big"), Color(0x0000_ffff));
-    assert_eq!(color("text:Small"), Color(0xff00_00ff));
+    assert_eq!(color("text:Big"), Color::from_srgb_u32(0x0000_ffff));
+    assert_eq!(color("text:Small"), Color::from_srgb_u32(0xff00_00ff));
 }
 
 /// A quote whose part has a typed style (`StyleRefinement`, as a Rust app
@@ -1889,7 +1889,7 @@ fn a_quotes_typed_part_style_wins_over_its_theme_color() {
         app.wait_for("quoted").unwrap();
         assert_eq!(
             app.screen().span_style("text:quoted").unwrap().color,
-            Color(0xff00_00ff),
+            Color::from_srgb_u32(0xff00_00ff),
             "typed: {typed}"
         );
     }

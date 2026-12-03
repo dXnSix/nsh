@@ -546,7 +546,7 @@ fn Bordered(props: BorderedProps) -> impl IntoElement {
 
 #[test]
 fn the_row_a_key_reaches_is_restyled_with_its_focus_border() {
-    const RED: Color = Color(0xff0000ff);
+    const RED: Color = Color::from_srgb_u32(0xff0000ff);
     let mut app = launch(nsh_testing::windowed_root_with::<Bordered>(|| {
         BorderedProps {
             item_class: "border border-transparent focus:border-[#ff0000] focus:bg-[#00ff00]"
@@ -574,7 +574,7 @@ fn the_row_a_key_reaches_is_restyled_with_its_focus_border() {
     // style; the row left: both back to its own.
     let reached: Vec<_> = styles.iter().filter(|(_, b, _)| *b == RED).collect();
     assert_eq!(reached.len(), 1, "{styles:?}");
-    assert_eq!(reached[0].2, Color(0x00ff00ff), "{styles:?}");
+    assert_eq!(reached[0].2, Color::from_srgb_u32(0x00ff00ff), "{styles:?}");
     assert!(
         styles
             .iter()

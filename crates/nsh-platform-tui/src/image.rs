@@ -725,7 +725,7 @@ pub(crate) fn draw(
     let Some(shown) = &image.shown else {
         return;
     };
-    let tint = tint.filter(|t| t.0 & 255 != 0);
+    let tint = tint.filter(|t| !t.is_transparent());
     let key = FitKey {
         picture: shown.picture.key(),
         cols,
@@ -743,7 +743,7 @@ pub(crate) fn draw(
         ),
         mode: image.mode,
         position: image.position,
-        tint: tint.map(|t| t.0.to_be_bytes()),
+        tint: tint.map(|t| t.to_srgb_u32().to_be_bytes()),
     };
     if loader.graphics == Graphics::KittyPlaceholders
         && cols as usize <= DIACRITICS.len()

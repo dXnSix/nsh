@@ -2,7 +2,7 @@ name: Fork release
 
 # Builds NSH's distribution (`cargo xtask dist`: the CLI with its prebuilt
 # hosts and runtimes) for every platform the fork serves and publishes it as
-# the GitHub release of an `nshx-*` tag, so tools that pin a fork tag (rayx)
+# the GitHub release of an `nshx-*` tag, so downstream tools that pin a fork tag
 # download it instead of compiling NSH.
 #
 # - Pushing a tag `nshx-<workspace version>-<n>` (the nshx-release skill in

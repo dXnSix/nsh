@@ -525,14 +525,14 @@ mod tests {
         text.push(
             "Two lines, ",
             ResolvedTextStyle {
-                color: Color(0xd4d4_d4ff),
+                color: Color::from_srgb_u32(0xd4d4_d4ff),
                 ..style
             },
         );
         text.push(
             "a link",
             ResolvedTextStyle {
-                color: Color(0x3b82_f6ff),
+                color: Color::from_srgb_u32(0x3b82_f6ff),
                 font_weight: 600,
                 ..style
             },

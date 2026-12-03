@@ -40,7 +40,7 @@ use crate::view::{ViewState, rounded};
 
 /// A core color as a GDK color.
 pub(crate) fn rgba(c: Color) -> gdk::RGBA {
-    let v = c.0;
+    let v = c.to_srgb_u32();
     gdk::RGBA::new(
         (v >> 24) as f32 / 255.0,
         ((v >> 16) & 0xff) as f32 / 255.0,
@@ -1170,21 +1170,22 @@ fn dehue(stops: &mut [(Color, f32)]) {
             .map(|s| s.0)
             .find(|n| !n.is_transparent());
         if let Some(n) = neighbor {
-            stops[i].0 = Color(n.0 & 0xffff_ff00);
+            stops[i].0 = n.with_alpha_value(0.0);
         }
     }
 }
 
 /// The color between `a` and `b` at `t`.
 fn mix(a: Color, b: Color, t: f32) -> Color {
+    let (a, b) = (a.to_srgb_u32(), b.to_srgb_u32());
     let ch = |shift: u32| {
         let (x, y) = (
-            ((a.0 >> shift) & 0xff) as f32,
-            ((b.0 >> shift) & 0xff) as f32,
+            ((a >> shift) & 0xff) as f32,
+            ((b >> shift) & 0xff) as f32,
         );
         ((x + (y - x) * t).round().clamp(0.0, 255.0) as u32) << shift
     };
-    Color(ch(24) | ch(16) | ch(8) | ch(0))
+    Color::from_srgb_u32(ch(24) | ch(16) | ch(8) | ch(0))
 }
 
 /// Maps the stops' range `lo..hi` onto `0..=1`, cutting stops outside it
@@ -1302,8 +1303,8 @@ mod bench;
 mod tests {
     use super::*;
 
-    const RED: Color = Color(0xff00_00ff);
-    const BLUE: Color = Color(0x0000_ffff);
+    const RED: Color = Color::from_srgb_u32(0xff00_00ff);
+    const BLUE: Color = Color::from_srgb_u32(0x0000_ffff);
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
@@ -1643,7 +1644,7 @@ mod tests {
     fn transparent_stops_keep_hue() {
         let mut s = [(RED, 0.0), (Color::TRANSPARENT, 1.0)];
         dehue(&mut s);
-        assert_eq!(s[1].0, Color(0xff00_0000));
+        assert_eq!(s[1].0, Color::from_srgb_u32(0xff00_0000));
     }
 
     #[test]
