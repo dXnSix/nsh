@@ -678,10 +678,10 @@ pub(crate) fn opening_rect(
 /// beside the displays (`crate::design`).
 fn opens_on_a_display() -> bool {
     #[cfg(feature = "dev")]
-    if crate::design::active() {
-        return false;
-    }
-    true
+    let design = crate::design::active();
+    #[cfg(not(feature = "dev"))]
+    let design = false;
+    !design
 }
 
 /// `content` (points) shrunk where it and its shown frame `frame` (left,
