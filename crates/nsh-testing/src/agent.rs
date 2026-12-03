@@ -24,10 +24,10 @@
 //! host's dev start calls). The app is not under test: an observing model
 //! swaps nothing of the engine (storage, network, clipboard, `openUrl` stay
 //! the app's), leaves culling on, and the host stays as it is (the user's
-//! pointer and keys, frame pacing, lifecycle: each platform's `testing()`
-//! is [`drives_host`]). It is reset as each engine is set up, before its
-//! first batch. A real test session replaces it with its own model for its
-//! duration. The observer runs on a thread of its own, from which it may
+//! pointer and keys, frame pacing, lifecycle: the host attaches the model
+//! without `testing`, as an attached session's). It is reset as each engine
+//! is set up, before its first batch. A real test session replaces it with
+//! its own model for its duration. The observer runs on a thread of its own, from which it may
 //! call the [`Native`] (its calls block on the host's main thread). A host
 //! with an observer takes no `nsh test --attach` steps, whose model would
 //! replace the observer's.
@@ -262,14 +262,6 @@ fn attach_model(attach: impl FnOnce(Arc<Model>)) -> Arc<Model> {
     let model = Model::observing();
     attach(model.clone());
     model
-}
-
-/// Whether the host's model `model` puts the host under test (each
-/// platform's `testing()`): a test session's does; none, or a dev tool's
-/// observing one, leaves the host as the user runs it (their pointer and
-/// keys, frame pacing, lifecycle).
-pub fn drives_host(model: Option<&Model>) -> bool {
-    model.is_some_and(|model| !model.observes())
 }
 
 /// What a test session's app starts with, in place of the platform's.
@@ -702,9 +694,9 @@ pub trait Scene: Send + Sync {
     /// The input `selector` names.
     fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String>;
     /// The dialogs the app showed.
-    fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String>;
+    fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String>;
     /// The oldest dialog not answered yet.
-    fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String>;
+    fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String>;
     /// The oldest dialog was answered.
     fn answered(&self) -> Result<(), String>;
     /// The context menu the app shows (`Menu.popup`), if one is open.
@@ -921,10 +913,10 @@ impl Scene for Model {
     fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String> {
         self.lock().screen.input_id(selector)
     }
-    fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String> {
+    fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String> {
         Ok(self.lock().screen.dialogs().to_vec())
     }
-    fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String> {
+    fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String> {
         Ok(self.lock().screen.pending_dialog().cloned())
     }
     fn answered(&self) -> Result<(), String> {
@@ -1283,10 +1275,10 @@ impl Scene for RemoteScene {
             selector: selector.into(),
         })
     }
-    fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String> {
+    fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String> {
         self.get(TestStep::Dialogs)
     }
-    fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String> {
+    fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String> {
         self.get(TestStep::PendingDialog)
     }
     fn answered(&self) -> Result<(), String> {
@@ -1533,8 +1525,9 @@ pub trait Native: Send + Sync {
     }
     /// Where a control the system draws for the app is on screen, one the
     /// app's views do not press (on iOS: a header button of
-    /// `ios.headerRightItems`, by its `key` or its label; a `MenuButton`'s
-    /// `UIButton`, by the `testID` of the view it covers or its label; on
+    /// `ios.headerLeftItems` / `ios.headerRightItems`, by its `key` or its
+    /// label; a `MenuButton`'s `UIButton`, by the `testID` of the view it
+    /// covers or its label; on
     /// Android: a `MenuButton`'s button, named the same ways), in
     /// the window's content as [`Native::bounds`]: a press there reaches it
     /// as the user's does. `None` when the platform shows none so named.
@@ -2165,6 +2158,10 @@ impl Agent {
             TestStep::AnswerDialog { button } => done(self.answer_dialog(button.as_deref())),
             TestStep::Screenshot => {
                 use base64::Engine as _;
+                // What shows once the app is quiet and its finite
+                // animations ended (a color transition that started as the
+                // screen appeared), as an action step leaves it.
+                self.settled_unless_still()?;
                 let png = self.native.screenshot()?;
                 Ok(Value::from(
                     base64::engine::general_purpose::STANDARD.encode(png),
@@ -2209,6 +2206,7 @@ impl Agent {
                     .scene
                     .window_root(&id)?
                     .ok_or_else(|| format!("no window {id:?} is open"))?;
+                self.settled_unless_still()?;
                 let png = self
                     .native
                     .window_screenshot(root)
@@ -4339,10 +4337,10 @@ mod tests {
         fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String> {
             self.inner.input_id(selector)
         }
-        fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String> {
+        fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String> {
             self.inner.dialogs()
         }
-        fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String> {
+        fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String> {
             self.inner.pending_dialog()
         }
         fn answered(&self) -> Result<(), String> {
@@ -4681,6 +4679,105 @@ mod tests {
         assert!(scene.take_waits() > 0);
         assert!(!agent.native.opening());
 
+        drop(engine);
+    }
+
+    /// [`Fake`] running a native animation that ends by itself until
+    /// `ends_at`, as a color transition does that starts as a screen
+    /// appears; `mid` records a picture taken before it ended.
+    struct Animated {
+        fake: Fake,
+        ends_at: Arc<Mutex<Instant>>,
+        mid: Arc<AtomicBool>,
+    }
+
+    impl Native for Animated {
+        fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+            self.fake.bounds(id)
+        }
+        fn viewport(&self) -> Size<Points> {
+            self.fake.viewport()
+        }
+        fn press(&self, at: Point<Points>) {
+            self.fake.press(at);
+        }
+        fn long_press(&self, _: Point<Points>, _: Duration) {}
+        fn scroll(&self, _: Point<Points>, _: Point<Points>) {}
+        fn drag(&self, _: Point<Points>, _: Point<Points>, _: DragOptions) -> Result<(), String> {
+            Ok(())
+        }
+        fn type_text(&self, _: &str) {}
+        fn key(&self, _: Key) {}
+        fn input_text(&self, _: NodeId) -> Option<String> {
+            None
+        }
+        fn back(&self) -> Result<(), String> {
+            Err("no back here".into())
+        }
+        fn answer_dialog(&self, _: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+        fn animating(&self) -> bool {
+            Instant::now() < *self.ends_at.lock().unwrap()
+        }
+        fn screenshot(&self) -> Result<Vec<u8>, String> {
+            if self.animating() {
+                self.mid.store(true, Ordering::Relaxed);
+            }
+            Ok(Vec::new())
+        }
+        fn resize(&self, _: Points, _: Points) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_dark(&self, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn quit(&self) {}
+    }
+
+    #[test]
+    fn a_screenshot_waits_for_a_finite_animation_to_end() {
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        let model = Arc::new(Model::default());
+        let feeding = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                feeding.apply(&batch);
+            }
+        });
+        let ends_at = Arc::new(Mutex::new(Instant::now()));
+        let mid = Arc::new(AtomicBool::new(false));
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(Animated {
+                fake: Fake(engine.control(), Arc::default(), Some(model.clone())),
+                ends_at: ends_at.clone(),
+                mid: mid.clone(),
+            }),
+        );
+        let ok = StepOutcome::Done {
+            value: serde_json::Value::Null,
+        };
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        assert_eq!(
+            agent.take(TestStep::WaitFor {
+                selector: "Add".into(),
+                timeout_ms: 5000,
+                gone: false,
+            }),
+            ok
+        );
+
+        // A transition starts after the app was left quiet, without a
+        // batch: the picture shows its end, not its first frames.
+        *ends_at.lock().unwrap() = Instant::now() + QUIET * 3;
+        assert!(matches!(
+            agent.take(TestStep::Screenshot),
+            StepOutcome::Done { .. }
+        ));
+        assert!(!mid.load(Ordering::Relaxed));
+        assert!(Instant::now() >= *ends_at.lock().unwrap());
         drop(engine);
     }
 
@@ -5118,15 +5215,6 @@ mod observe_tests {
         model.engine_started(engine.control());
         assert_eq!(batches_of(&model), 1);
         assert!(model.lock().screen.texts().contains(&"Hello"));
-    }
-
-    /// Each platform's `testing()`: only a test session's model puts the
-    /// host under test.
-    #[test]
-    fn only_a_test_session_s_model_drives_the_host() {
-        assert!(!drives_host(None));
-        assert!(!drives_host(Some(&Model::observing())));
-        assert!(drives_host(Some(&Model::default())));
     }
 
     /// A host's dev start: without an observer nothing is attached; with

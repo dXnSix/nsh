@@ -271,8 +271,9 @@ For that, two choices of the first version change:
   reads it by calling it, tracked like any signal (the declarations type it `import("nsh").Accessor<T>`), and
   `JsSignal::set(value)` writes it later, on the engine thread: on the spot where JS can run now (inside a
   synchronous call, in a task between JS's turns), else in the VM's next turn; once the VM is gone it does
-  nothing. A clone is the same signal; it is not `Send`. Hosts make it through `JsHost::new_signal` (`nsh-js`'s
-  `CallHost`, the signal `signal()` makes); one without signals refuses.
+  nothing. A clone is the same signal; it is not `Send`. Hosts make it through `JsHost::new_signal`, as they make
+  what a returned `Signal` reads as (`element/accessor.rs`): the accessor, which the `JsSignal` keeps, and the
+  function writing it (`nsh-js`'s `CallHost`, the web player's `Bindings`); one without signals refuses.
 - **Starting a task without `cx`**: `start_task(future)` (`nsh_core::element`, prelude) starts a root task of the
   core (no owner ends it, nothing waits for it) from Rust code that has no `CallCx` at hand: inside a synchronous
   call from JS it goes as `cx.start` does, in order with what JS sent before the call, when the core takes the

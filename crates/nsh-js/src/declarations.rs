@@ -148,7 +148,8 @@ export interface ImageProps extends CommonProps<ImageStyle>, ImageHostProps {
 }
 
 /** `<Shader>`: a view whose box a WGSL shader draws, under its children. */
-export interface ShaderProps extends CommonProps, ViewHostProps, ShaderHostProps {
+export interface ShaderProps
+  extends CommonProps, ViewHostProps, ShaderHostProps, ShaderFillHostProps {
   /** The WGSL defining `fn shade(uv: vec2f) -> vec4f`. */
   source: string;
   style?: StyleProp<ViewStyle>;
@@ -214,10 +215,10 @@ export interface OverlayProps extends CommonProps, OverlayHostProps {
 
 /** What JS sets on a Rust component's host itself: the app's classes
  * (appended to the component's own), its inline and state styles, its test id, its
- * accessibility, its tooltip, layout events, desktop file drops on it, the mouse over it, a context menu
+ * accessibility, its tooltip, whether it is a stop of Tab, layout events, desktop file drops on it, the mouse over it, a context menu
  * asked for over it, the actions assistive technologies perform and the ref
  * (`ref.command(name, args)`). */
-export type ComponentHostProps = { [K in "class" | "classList" | "style" | "activeStyle" | "hoverStyle" | "focusStyle" | "focusWithinStyle" | "focusVisibleStyle" | "disabledStyle" | "testID" | "accessible" | "accessibilityLabel" | "accessibilityHint" | "accessibilityDescription" | "role" | "accessibilityState" | "accessibilityValue" | "accessibilityElementsHidden" | "importantForAccessibility" | "accessibilityLiveRegion" | "accessibilityActions" | "accessibilityLevel" | "accessibilityActiveDescendant" | "accessibilityControls" | "accessibilityDescribedBy" | "tooltip" | "onLayout" | "onFileDragEnter" | "onFileDragLeave" | "onFileDrop" | "onMouseEnter" | "onMouseMove" | "onMouseLeave" | "onMouseUp" | "onContextMenu" | "onAccessibilityAction" | "ref"]?: ViewProps[K] };
+export type ComponentHostProps = { [K in "class" | "classList" | "style" | "activeStyle" | "hoverStyle" | "focusStyle" | "focusWithinStyle" | "focusVisibleStyle" | "disabledStyle" | "testID" | "accessible" | "accessibilityLabel" | "accessibilityHint" | "accessibilityDescription" | "role" | "accessibilityState" | "accessibilityValue" | "accessibilityElementsHidden" | "importantForAccessibility" | "accessibilityLiveRegion" | "accessibilityActions" | "accessibilityLevel" | "accessibilityActiveDescendant" | "accessibilityControls" | "accessibilityDescribedBy" | "tooltip" | "focusable" | "onLayout" | "onFileDragEnter" | "onFileDragLeave" | "onFileDrop" | "onMouseEnter" | "onMouseMove" | "onMouseLeave" | "onMouseUp" | "onContextMenu" | "onAccessibilityAction" | "ref"]?: ViewProps[K] };
 
 /** An operating system (`platform.os`). `"tizen"` is a native Tizen app (a
  * TV); a Tizen web app (`.wgt`) is `"web"`. */

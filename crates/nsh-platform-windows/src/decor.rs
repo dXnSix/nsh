@@ -31,6 +31,12 @@ pub(crate) fn begin_frame() -> cache::FrameGuard {
     cache::FrameGuard::begin()
 }
 
+/// Drops cached decoration bitmaps and pooled offscreen device contexts.
+pub(crate) fn clear_caches() {
+    cache::clear();
+    layer::clear();
+}
+
 use std::{
     cell::RefCell,
     hash::{Hash, Hasher},
@@ -227,6 +233,9 @@ pub(crate) fn draw_backdrop(cx: &mut DrawCx<'_>, state: &ViewState) {
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     if w <= 0.0 || h <= 0.0 {
         return;
+    }
+    if cx.records && !cx.filter_readers.contains(&state.id) {
+        cx.filter_readers.push(state.id);
     }
     let world = cx.transform;
     let lin = layer::linear(&world);
@@ -679,7 +688,12 @@ fn bake(
     layer::with_context(gfx, |dc| {
         let paint = record_fill(dc, scale, shape, color)?;
         let mask = match mask {
-            Some(m) => Some(record_fill(dc, scale, m, Color::from_srgb_u32(0xffff_ffff))?),
+            Some(m) => Some(record_fill(
+                dc,
+                scale,
+                m,
+                Color::from_srgb_u32(0xffff_ffff),
+            )?),
             None => None,
         };
         // SAFETY: COM calls on the offscreen context and its own target;

@@ -113,6 +113,10 @@ harness = false
 name = "live_resize_text"
 harness = false
 
+[[test]]
+name = "layout_marks"
+harness = false
+
 # A design tool's pictures, drawn in process (feature `dev`).
 [[test]]
 name = "design_pictures"

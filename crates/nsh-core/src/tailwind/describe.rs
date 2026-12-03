@@ -93,10 +93,9 @@ pub fn describe(theme: &Theme, token: &str) -> Option<ClassInfo> {
 /// Like [`describe`], also returning the resolved concrete point length, color,
 /// or numeric value produced by the runtime parser.
 pub fn describe_resolved(theme: &Theme, token: &str) -> Option<ClassResolution> {
-    let parts = split_variants(token);
-    let (utility, variants) = parts.split_last()?;
+    let split = split_variants(token);
     let mut important = false;
-    let mut utility = *utility;
+    let mut utility = split.utility;
     if let Some(u) = utility.strip_prefix('!') {
         utility = u;
         important = true;
@@ -116,6 +115,7 @@ pub fn describe_resolved(theme: &Theme, token: &str) -> Option<ClassResolution> 
                 (targets(&rule.decls), true, px, color, num)
             }
             Token::Group(_) | Token::Ignored => (Vec::new(), false, None, None, None),
+            Token::UnknownThemed => return None,
         };
     // The class keeps the tokens it reads by key; the theme has their names.
     let mut tokens: Vec<String> = theme
@@ -128,7 +128,7 @@ pub fn describe_resolved(theme: &Theme, token: &str) -> Option<ClassResolution> 
     tokens.dedup();
     let properties = targets.iter().map(|t| t.name().to_owned()).collect();
     let info = ClassInfo {
-        variants: variants.iter().map(|v| (*v).to_owned()).collect(),
+        variants: split.variants.map(str::to_owned).collect(),
         utility: utility.to_owned(),
         important,
         targets,

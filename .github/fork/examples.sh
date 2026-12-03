@@ -40,7 +40,7 @@ case "$target" in
   # for one to close by itself ("a toast shows, then closes…", "at most
   # three show at once…"). Off the runner (`local.sh` on a Mac) they run.
   macos)
-    gallery=(device dock error-boundary gestures hover links list-search mention navigation
+    gallery=(device dock error-boundary gestures hover keymap-defaults links list-search mention navigation
       photos press resizable shaders shortcuts storage timers)
     filtered=("environment appearance" "form the Input demo" "form the password shows"
       "form the search field" "form a disabled field")
@@ -153,8 +153,8 @@ case "$target" in
   # The files upstream's `windows.yml` runs (`fork-full.yml` lists them in
   # its `windows` job; this entry is for a run by hand).
   windows)
-    gallery=(combobox-click context-menu device dock form gestures hover links navigation network photos
-      resizable shortcuts storage timers)
+    gallery=(combobox-click context-menu device dock form gestures hover keymap-defaults links navigation
+      network photos resizable shortcuts storage timers)
     filtered=("environment appearance")
     ;;
   *)

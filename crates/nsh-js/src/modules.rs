@@ -125,6 +125,7 @@ const NSH: &[Item] = &[
     crate::env::SET_MODIFIER_EXPORT,
     crate::env::MODIFIER_EXPORT,
     crate::env::MODIFIERS_EXPORT,
+    crate::env::SET_SNAP_TO_WINDOW_MARGIN_EXPORT,
     crate::env::APP_INFO_EXPORT,
     (
         "signal",
