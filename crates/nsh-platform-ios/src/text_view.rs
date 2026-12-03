@@ -352,7 +352,7 @@ define_class!(
                 .ivars()
                 .color
                 .get()
-                .or_else(|| Some(self.ivars().transition.borrow().value()?.0));
+                .or_else(|| Some(self.ivars().transition.borrow().value()?.to_srgb_u32()));
             if color.is_some() {
                 // SAFETY: no auxiliary info.
                 unsafe { CGContext::begin_transparency_layer(c, None) };

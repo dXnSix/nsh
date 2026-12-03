@@ -1,6 +1,6 @@
 //! The Rust types of a theme's value types, and their conversions from and
 //! to `nsh-theme`'s literals: the one mapping that [`super::Token`],
-//! [`super::TokenKey`], [`super::Tokens::get_as`] and [`super::Role`] use.
+//! [`super::TokenKey`] and [`super::Tokens::get_as`] use.
 //!
 //! | Value type | Rust type |
 //! | --- | --- |
@@ -36,10 +36,10 @@ use crate::{
 };
 
 /// The TypeScript type of a resolved value of `value_type` as TS reads it
-/// (`token()`, `role()`, `tokens.get`): the value's canonical JSON form
+/// (`token()`, `tokens.get`): the value's canonical JSON form
 /// (`docs/dev/theme-format.md`; `nsh_theme::Value::to_json`), references
 /// resolved, a compound's members at their default left out. The one
-/// mapping `.nsh/types` (`tokens.d.ts`, `roles.d.ts`) and nsh-js's
+/// mapping `.nsh/types` (`tokens.d.ts`) and nsh-js's
 /// declarations type a value type with.
 ///
 /// | Value type | TypeScript |

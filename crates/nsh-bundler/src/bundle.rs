@@ -513,8 +513,7 @@ pub struct AppTheme {
     pub overrides: Option<String>,
     /// The tokens the classes and `.nsh/types` read: the active document
     /// (the app's, else the first a UI set registers, else the first
-    /// fallback) at its default contexts, under the overrides, its roles
-    /// resolved with the sets' role declarations.
+    /// fallback) at its default contexts, under the overrides.
     pub tokens: nsh_core::element::Tokens,
     /// The diagnostics of the app's document and overrides, each naming
     /// its file and JSON pointer (`theme.json#/tokens/brand: bad-value:
@@ -552,7 +551,7 @@ pub fn app_theme(
 /// overrides `overrides`, each `(place, text)`: where it is, as warnings
 /// name it (`theme.json`, a path relative to `nsh.json`; `nsh.json#/theme`
 /// inline), and its text. `ui_sets` give the document when the app has
-/// none, and the roles. Never fails, never panics.
+/// none. Never fails, never panics.
 pub fn read_app_theme(
     theme: Option<&(String, String)>,
     overrides: Option<&(String, String)>,
@@ -685,7 +684,7 @@ fn shipped_theme(theme: &AppTheme) -> Option<String> {
 /// checked, and the app's information (`development`: a development build;
 /// [`app_json`]). The theme is read as [`app_theme`] reads it: its
 /// diagnostics are the build's warnings, and the classes name the active
-/// document's tokens and roles.
+/// document's tokens.
 pub(crate) fn tailwind_setup(
     dir: &std::path::Path,
     development: bool,
@@ -717,8 +716,7 @@ pub(crate) fn tailwind_setup(
         warn_ignored("tailwind", &ignored);
         setup.json = Some(json);
     }
-    // The theme's tokens and roles are classes (`bg-primary`,
-    // `bg-(--popover)`).
+    // The theme's tokens are classes (`bg-primary`, `bg-(--popover)`).
     setup.theme.set_tokens(&theme.tokens);
     if let Some(appearance) = config.get("appearance") {
         setup.appearance = match appearance.as_str() {
@@ -3809,8 +3807,7 @@ mod declared_theme {
         },
         "modifiers": { "colorMode": { "default": "light", "contexts": {
             "light": {}, "dark": { "surface-overlay": "#222222" } } } },
-        "resolutionOrder": ["colorMode"],
-        "roles": { "popover": "surface-overlay" }
+        "resolutionOrder": ["colorMode"]
     }"##;
 
     fn sets() -> Vec<SetDescription> {
@@ -4004,9 +4001,8 @@ mod declared_theme {
     }
 }
 
-/// The class check knows the roles a theme maps: `bg-(--popover)` is a
-/// class where the active document or `nsh.json`'s `"themeOverrides"` maps
-/// `popover`.
+/// The class check knows a theme's tokens as variables: `bg-(--popover)` is
+/// a class where the active document declares `popover`.
 #[cfg(test)]
 mod token_variable_classes {
     use nsh_core::element::{Registry, description::SetDescription};

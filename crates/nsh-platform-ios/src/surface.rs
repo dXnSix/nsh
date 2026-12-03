@@ -1339,8 +1339,8 @@ impl Surface {
         self.view.publish_environment();
     }
 
-    /// The embedding app's theme overrides, a theme patch whose values and
-    /// role mappings win over the app's (`None`: none, the app's own
+    /// The embedding app's theme overrides, a theme patch whose values
+    /// win over the app's (`None`: none, the app's own
     /// again): the engine's host layer, replaced whole, sent to the running
     /// app at once and to every app started later before its first frame.
     pub fn set_host_tokens(&self, patch: Option<nsh_engine::Patch>) {

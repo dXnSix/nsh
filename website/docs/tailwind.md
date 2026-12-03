@@ -250,33 +250,31 @@ view()
     )
 ```
 
-A class reads a **role**: the token the theme maps that name onto (`"roles": { "popover": "overlay" }`), else the token of that name. So `bg-primary` is the token `primary`, or the one the theme maps `primary` onto, and a component shared between apps writes `bg-popover rounded-card` once for every design system. In Rust, shadcn's tokens are fields of `theme()` (`primary`, `muted_foreground`, `radius`, `font_mono`), and every token is `tokens().color("up")`, `tokens().number("radius-card")` or `tokens().font("font-display")`, or a typed key's `get()`, which follows that token alone ([Theme documents and typed keys](./rust.md#theme-documents-and-typed-keys)).
+A class reads the theme's token of its name: `bg-primary` is the token `primary`, whatever the theme gives it. A component shared between apps writes `bg-popover rounded-card` once for every design system whose theme has those names, as tokens of their own or as references to others (`"popover": { "kind": "color", "value": "{overlay}" }`). In Rust, shadcn's tokens are fields of `theme()` (`primary`, `muted_foreground`, `radius`, `font_mono`), and every token is `tokens().color("up")`, `tokens().number("radius-card")` or `tokens().font("font-display")`, or a typed key's `get()`, which follows that token alone ([Theme documents and typed keys](./rust.md#theme-documents-and-typed-keys)).
 
-| Class | Reads the role | Of kind | Example |
+| Class | Reads the token | Of kind | Example |
 |---|---|---|---|
 | `<utility>-<n>` of any color utility, with an opacity too | `<n>` | `color` | `bg-primary`, `text-muted-foreground/70`, `bg-up/30`, `border-t-border`, `ring-ring`, `from-accent`, `placeholder:text-muted-foreground` |
-| `rounded-<n>`, `rounded-t-<n>`, `rounded-bl-<n>`, ... | `radius-<n>` | `number` | `rounded-card` |
-| `p-<n>`, `m-<n>`, `gap-<n>`, `w-<n>`, `h-<n>`, `size-<n>`, `inset-<n>`, `top-<n>`, `space-x-<n>`, `translate-x-<n>`, ... | `spacing-<n>` | `number` | `p-gutter`, `-mt-gutter`, `gap-x-gutter` |
-| `text-<n>` | `text-<n>` | `typography`, or a `number` for the size alone | `text-title`, `text-body` |
-| `font-<n>` | `font-<n>`, then `font-weight-<n>` | `font`, then `number` | `font-display`, `font-strong` |
-| `tracking-<n>` | `tracking-<n>` | `number`, in points | `tracking-label` |
-| `leading-<n>` | `leading-<n>` | `number`, a multiple of the size | `leading-body` |
-| `blur-<n>`, `backdrop-blur-<n>` | `blur-<n>` | `number`, or a `blur`'s radius | `blur-soft`, `backdrop-blur-glass` |
-| `duration-<n>`, `delay-<n>` | `duration-<n>` | `duration` | `duration-quick` |
-| `ease-<n>` | `ease-<n>` | `easing` | `ease-snappy` |
-| `shadow-<n>` | `shadow-<n>` | `shadow` | `shadow-raised` |
-| `bg-<n>` | `background-image-<n>` | `gradient` | `bg-hero` |
+| `rounded-<n>`, `rounded-t-<n>`, `rounded-bl-<n>`, ... | `radius-<n>`, else `<n>` | `number` | `rounded-card` |
+| `p-<n>`, `m-<n>`, `gap-<n>`, `w-<n>`, `h-<n>`, `size-<n>`, `inset-<n>`, `top-<n>`, `space-x-<n>`, `translate-x-<n>`, ... | `spacing-<n>`, else `<n>` | `number` | `p-gutter`, `-mt-gutter`, `gap-x-gutter` |
+| `text-<n>` | `text-<n>`, else a typography `<n>` | `typography`, or a `number` `text-<n>` for the size alone | `text-title`, `text-body` |
+| `font-<n>` | a font `font-<n>`, else `<n>`, then a weight `font-weight-<n>`, else `<n>` | `font`, then `number` | `font-display`, `font-strong` |
+| `tracking-<n>` | `tracking-<n>`, else `<n>` | `number`, in points | `tracking-label` |
+| `leading-<n>` | `leading-<n>`, else `<n>` | `number`, a multiple of the size | `leading-body` |
+| `blur-<n>`, `backdrop-blur-<n>` | `blur-<n>`, else `<n>` | `number`, or a `blur`'s radius | `blur-soft`, `backdrop-blur-glass` |
+| `duration-<n>`, `delay-<n>` | `duration-<n>`, else `<n>` | `duration` | `duration-quick` |
+| `ease-<n>` | `ease-<n>`, else `<n>` | `easing` | `ease-snappy` |
+| `shadow-<n>` | `shadow-<n>`, else `<n>` | `shadow` | `shadow-raised` |
+| `bg-<n>` | `background-image-<n>`, else `<n>` | `gradient` | `bg-hero` |
 | `(--name)`, Tailwind 4's variable shorthand, and `(color:--name)`, `(length:--name)`, `(number:--name)`, `(family-name:--name)`, `(image:--name)` | `name` | any, typed by the hint where a utility takes several; a number is a length in points, and a factor to `scale`, `scale-x` and `scale-y` | `bg-(--popover)`, `rounded-(--radius)`, `text-(length:--text-title)`, `ring-(length:--ring-width)`, `active:scale-(--press-scale)`, `font-(family-name:--font-mono)`, `bg-(image:--background-image-hero)` |
 
-- **Two ways to the same result.** `rounded-card` draws `corner-card` when the theme declares `corner-card` and maps
-  `"radius-card": "corner-card"`, and the same when the theme declares a token `radius-card` and maps nothing. A
-  mapping onto a token of a kind its row does not take (`"radius-card"` onto a color) is reported when the theme loads
-  (`role-type`) and left out, and the role reads the token of its own name. Lengths are in points; `(number:--name)`
-  passes the plain number.
+- **With or without the prefix.** `rounded-card` reads the number `radius-card`, or the number `card` in a theme that
+  names its tokens without Tailwind's prefixes; where both exist the prefixed one wins. Lengths are in points;
+  `(number:--name)` passes the plain number.
 - **Which comes first.** Where two rows can name a class, the longer utility comes first (`inset-shadow-card` is the
-  inset shadow's color `card`, whatever `spacing-shadow-card` is). At one utility a namespaced role comes before a
+  inset shadow's color `card`, whatever `spacing-shadow-card` is). At one utility a namespaced token comes before a
   color of the same name, except for `text-<n>`, where a color comes first, then a typography, then a number;
-  `font-<n>` is a font, then a weight, and `bg-<n>` a color, then a gradient. A role of a kind its row does not take
+  `font-<n>` is a font, then a weight, and `bg-<n>` a color, then a gradient. A token of a kind its row does not take
   is skipped there: the class falls to the next row, else to Tailwind's own utility, and is an unknown class when
   neither applies.
 - **Compounds are read whole.** `text-title` sets its typography's size, line height (a multiple or points), letter
@@ -284,12 +282,12 @@ A class reads a **role**: the token the theme maps that name onto (`"roles": { "
   those parts wherever it is, as Tailwind 4's `--text-*--line-height` and friends do. `shadow-raised` draws the
   shadow's layers, inset ones included; `bg-hero` the gradient, linear, radial or conic; `blur-glass` and
   `backdrop-blur-glass` put the blur's radius in the filters and the backdrop filters, whatever the blur's own type.
-- **The theme wins over Tailwind's values.** A role or token whose class is also one of Tailwind's built-in values
+- **The theme wins over Tailwind's values.** A token whose class is also one of Tailwind's built-in values
   wins over it, as Tailwind 4's `@theme` does: a theme's `shadow-md` makes the class `shadow-md` its shadow, so
   `token("shadow-md")` and `shadow-md` draw the same, and `radius-lg`, `text-lg`, `blur-md`, `ease-in`,
   `duration-150` and `spacing-4` (for `p-4`) do so for theirs. Without one, Tailwind's value stays, and so it does
-  when the theme's role has another kind: `shadow-md` mapped onto a number draws Tailwind's `shadow-md`. A color
-  role wins over a color of `"tailwind"` `colors` or Tailwind's palette of the same name too. The modifiers Tailwind's
+  when the theme's token has another kind: under a number named `shadow-md` the class draws Tailwind's shadow. A color
+  token wins over a color of `"tailwind"` `colors` or Tailwind's palette of the same name too. The modifiers Tailwind's
   own classes take apply to the theme's: `text-sm/6` and `text-title/6` set the theme's size (a typography whole)
   with the modifier's line height, and `shadow-md/20` and `shadow-raised/20` draw the theme's layers at that alpha;
   other theme classes take no modifier but a color's opacity.
@@ -299,12 +297,12 @@ A class reads a **role**: the token the theme maps that name onto (`"roles": { "
   [`set_modifier`](./rust.md#changing-tokens-while-the-app-runs)) resolves again the classes that read a token it
   changed, and no other. `dark:` follows the appearance (the system's, or `nsh.json`'s `"appearance"`), whatever the
   theme's modifiers are: a theme shows its dark values when the `dark` context of its light/dark modifier is picked.
-- **The theme can change while the app runs.** When an app embedded in a native app is given that app's theme, and whenever the theme changes, the classes reading it, the Rust bindings reading `theme()` and the TSX code reading `token()` are updated, the classes and bindings natively. A host that only adds its brand gives theme overrides, a patch of the values and roles its brand changes ([iOS](./ios.md#theme-overrides), [Android](./android.md#theme-overrides), `AppView::set_theme_overrides` on the desktops). A new value resolves again the classes that read it, and a patch that only maps a role onto another token the classes that read that role.
-- **The app can set another theme.** [`setTheme(theme)`](../modules/nsh.md#settheme) from `nsh` makes another theme document the app's in place of its `"theme"`, while it runs, on every platform and in `nsh test`; `setTheme(null)` gives the app's own back, and `token()` reads the new tokens in the frame after the call's turn. A Rust app calls `set_theme(Some(document))`. Build it from the app's own theme so every role the classes read keeps a token.
+- **The theme can change while the app runs.** When an app embedded in a native app is given that app's theme, and whenever the theme changes, the classes reading it, the Rust bindings reading `theme()` and the TSX code reading `token()` are updated, the classes and bindings natively. A host that only adds its brand gives theme overrides, a patch of the values its brand changes ([iOS](./ios.md#theme-overrides), [Android](./android.md#theme-overrides), `AppView::set_theme_overrides` on the desktops). A new value resolves again the classes that read it.
+- **The app can set another theme.** [`setTheme(theme)`](../modules/nsh.md#settheme) from `nsh` makes another theme document the app's in place of its `"theme"`, while it runs, on every platform and in `nsh test`; `setTheme(null)` gives the app's own back, and `token()` reads the new tokens in the frame after the call's turn. A Rust app calls `set_theme(Some(document))`. Build it from the app's own theme so every name the classes read keeps a token.
 - **Runtime density and zoom.** Tailwind's named scales (`h-9`, `text-sm`, `gap-2`) and the bundle's `rem` are fixed when the app is built. To let users scale controls or text while the app runs, give the sizes that should follow as number tokens in the app's `"theme"` (`"control-h": "36px"`, `"text-body": "14px"`, `"icon": "16px"`), name them in the components' classes (`h-(--control-h)`, `text-(length:--text-body)`, `size-(--icon)`), and change them with `setTheme`: every class naming them is resolved again at once.
-- **Checked like other classes.** A name that is no role of the default theme or of the app's `"theme"` is an unknown class when building (`unknown class 'bg-chart-up'`). To use a token only the embedding app or a theme set while the app runs provides, give it a value in the app's `"theme"` too: that value shows when the app runs on its own.
+- **Checked like other classes.** A name that is no token of the app's theme (its `"theme"`, else the UI sets' or the default one) is an unknown class when building (`unknown class 'bg-chart-up'`). To use a token only the embedding app or a theme set while the app runs provides, give it a value in the app's `"theme"` too: that value shows when the app runs on its own.
 
-Classes reading the theme are resolved once per change of what they read, like any other class: drawing them costs what a palette color does. A class the theme serves no role of is told by one lookup when it is first parsed.
+Classes reading the theme are resolved once per change of what they read, like any other class: drawing them costs what a palette color does. A class the theme has no token for is told by one lookup when it is first parsed.
 
 ### `token()` in TSX
 
@@ -330,7 +328,7 @@ The names are typed: NSH writes the app's tokens into `.nsh/types/nsh/tokens.d.t
 
 ### Tokens for a part of the app
 
-`ThemeScope` gives a part of the app values of its own, as a class that sets CSS variables does on the web. Its `theme` is a patch of the theme's values and roles (`{ values: { ... }, roles: { ... } }`, as `updateTheme` takes one), set over the tokens around it, and its `modifiers` pick contexts of the theme's modifiers for what is in it. Token classes, `token()` and the Rust components in it follow:
+`ThemeScope` gives a part of the app values of its own, as a class that sets CSS variables does on the web. Its `theme` is a patch of the theme's values (`{ values: { ... } }`, as `updateTheme` takes one), set over the tokens around it, and its `modifiers` pick contexts of the theme's modifiers for what is in it. Token classes, `token()` and the Rust components in it follow:
 
 ```rust tabs
 use nsh_base::theme;
@@ -357,7 +355,7 @@ import { Text, ThemeScope, View } from "nsh";
 </ThemeScope>
 ```
 
-A scope sets values of tokens the theme declares, each of its kind: an entry the theme refuses (a name it lacks, a value of another kind, a mapping onto a token of a kind the role does not take) is left out with a warning, so every class means one token of one kind everywhere. A mapping in it (`roles: { popover: "overlay" }`) moves the classes that read the role, in the scope alone. The tokens it leaves alone stay the app's and follow `setTheme` and `updateTheme`; a scope inside another starts from the outer one's values and picks. With `appearance` a scope also shows its content light or dark ([Device and environment](./device-and-environment.md#a-part-of-the-app-in-its-own-appearance)): that decides `dark:` classes there, never token values, so a scope shows the theme's dark values by also picking them, `modifiers={{ colorMode: "dark" }}` (`.modifiers(Some(ScopeModifiers::new([("colorMode", "dark")])))` in Rust).
+A scope sets values of tokens the theme declares, each of its kind: an entry the theme refuses (a name it lacks, a value of another kind) is left out with a warning, so every class means one token of one kind everywhere. A reference in it (`values: { popover: "{overlay}" }`) is resolved with the scope's values, in the scope alone. The tokens it leaves alone stay the app's and follow `setTheme` and `updateTheme`; a scope inside another starts from the outer one's values and picks. With `appearance` a scope also shows its content light or dark ([Device and environment](./device-and-environment.md#a-part-of-the-app-in-its-own-appearance)): that decides `dark:` classes there, never token values, so a scope shows the theme's dark values by also picking them, `modifiers={{ colorMode: "dark" }}` (`.modifiers(Some(ScopeModifiers::new([("colorMode", "dark")])))` in Rust).
 
 ## The class check
 

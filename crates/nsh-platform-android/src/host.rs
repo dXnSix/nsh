@@ -989,8 +989,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_imageCacheComplete<'local>(
 }
 
 /// The embedding app's theme overrides: a theme patch,
-/// `{ "values": { token → value }, "roles": { role → token } }`
-/// (`docs/dev/theme-format.md`, section 8), the host layer over the app's
+/// `{ "values": { token → value } }`
+/// (`docs/dev/theme-format.md`, section 7), the host layer over the app's
 /// theme and its own overrides (null: none, the app's own theme again).
 /// Each call replaces the whole layer. Applies at once and to every app
 /// loaded later. Returns why the text is no JSON object (nothing changes),

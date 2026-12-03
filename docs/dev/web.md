@@ -660,7 +660,7 @@ once; the page resolves nothing, and a read in the same turn gives the values be
 
 | Op | Call | What it does |
 | --- | --- | --- |
-| 402, 414 | `token(name)`, `role(name)` | the value in its canonical form, as read (`Tokens::json`, `Tokens::role_json`), of the `ThemeScope` the third argument names, else the surface's; `undefined` for none |
+| 402 | `token(name)` | the value in its canonical form, as read (`Tokens::json`), of the `ThemeScope` the third argument names, else the surface's; `undefined` for none |
 | 403 | the bundle's setup | `setup.ui` (`{ document, overrides }`, `theme::read_app_theme`) as `Prop::UiAppTheme`; the page reads them at once, `Tokens::with_app_theme` (the core's install of them, which its own install gives again), so a module's top-level read gets the app's theme; its document is the one `setTheme(null)` gives back |
 | 406 | `setTheme(doc \| null)` | `theme::read_document` and `Tokens::check_document`, then `Prop::UiThemeDocument`; returns the diagnostics (`theme::diagnostics_json`). A text that is no document, or an old theme, activates nothing and returns its error. Anything but an object or `null` throws a `TypeError` |
 | 409 | `updateTheme(patch)` | `theme::read_patch` and `Tokens::check_patch` against the document active in this turn, then `Prop::UiThemeUpdate`; returns the diagnostics. Anything but an object throws a `TypeError` |
@@ -671,8 +671,7 @@ once; the page resolves nothing, and a read in the same turn gives the values be
 | 418–421 | `tokens.get`, `kind`, `names`, `entries` | `{ kind, value }` (`Tokens::value_json`), the kind, the names, the entries (JSON) |
 
 The tokens the core resolves reach the page through `Host::set_tokens` (`src/browser/engine.rs`), which says what
-changed (`token_changes`: the names whose values changed and the roles mapped onto them, `whole` when roles were mapped
-anew, `shape` when the names, kinds or modifiers did). `environment.js` (`changedTokens`) runs what read a token by
+changed (`token_changes`: the names whose values changed, `whole` when the page had no tokens yet, `shape` when the names, kinds or modifiers did). `environment.js` (`changedTokens`) runs what read a token by
 name, as `env.rs` does: one signal per name read, one for all when most of them changed, one for what lists them.
 `theme-format.test.mjs` holds the module to `theme_format_ts`' calls and results with `NSH_BROWSER_WASM`, a turn ending
 as the engine ends one (`nsh_browser_test_turn`, `src/browser/fixtures.rs`).

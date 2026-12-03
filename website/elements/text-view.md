@@ -17,7 +17,7 @@ headings with room above them, links underlined in the theme's `primary` color, 
 alerts as tinted boxes with an icon in GitHub's alert colors. Its colors are the theme's tokens (`foreground`, `muted-foreground`, `border`,
 `muted`, `primary`, and `destructive` for a caution), so a theme and the dark appearance reach
 it. A theme with a `success`, `warning`, `info` or `highlight` token also colors the tip, warning and note alerts
-and marked text ([Theme roles](../modules/nsh-base.md#theme-roles)); without them they keep their own colors. Each part takes the app's styles over these defaults: `classes` and `styles` in TSX, typed styles by part
+and marked text ([What NSH draws with](../modules/nsh-base.md#what-nsh-draws-with)); without them they keep their own colors. Each part takes the app's styles over these defaults: `classes` and `styles` in TSX, typed styles by part
 (`TextViewParts`) in Rust. Rust makes one with `nsh_base::text_view()`, TSX with `<TextView>` from `nsh/base`.
 
 ```tsx tabs
@@ -466,8 +466,8 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 
 Code blocks are highlighted out of the box: for a language named on the fence (`ts`, `tsx`, `rust`, `python`, `bash`,
 `json`, `toml`, `yaml`, `diff` and about two hundred more), the code shows in Allsum's code palette, light or dark with the
-appearance; a block without a language shows plain. A theme recolors a kind of code with a token of its role's name
-(`syntax-keyword`, `syntax-string`, …: [Theme roles](../modules/nsh-base.md#theme-roles)); a removed line of a
+appearance; a block without a language shows plain. A theme recolors a kind of code with a token of its name
+(`syntax-keyword`, `syntax-string`, …: [What NSH draws with](../modules/nsh-base.md#what-nsh-draws-with)); a removed line of a
 `diff` block takes `diff-deleted`, as a `DiffView`'s deleted lines do. An app with highlighting of its own shows its code with
 `renderCodeBlock`, from its own component or one of its Rust crate; a Rust view gives `TextView` its highlighter with
 [`CodeHighlighter`](#syntax-highlighting). Here code with highlighting of the app's own, and an image that fills the

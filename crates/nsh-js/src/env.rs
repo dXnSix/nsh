@@ -463,8 +463,7 @@ fn diagnostics(cx: *mut JsContext, diagnostics: &[Diagnostic]) -> JsValue {
 /// place of its built-in one (`nsh.json`'s `"theme"`), else the UI sets';
 /// `null` gives that one back. The core activates it with this turn's ops,
 /// and `token()` reads its tokens once the core hands them on. Returns the
-/// read's diagnostics and the role checks of its mappings; a text that is
-/// no document, or one in the old format (`nsh theme convert` converts
+/// read's diagnostics; a text that is no document, or one in the old format (`nsh theme convert` converts
 /// it), keeps the active document.
 unsafe extern "C" fn set_theme(
     cx: *mut JsContext,
@@ -532,11 +531,11 @@ fn to_json_text(cx: *mut JsContext, v: JsValue) -> Result<String, JsValue> {
     crate::protocol::to_json_text(&value).map_err(|_| qjs::JS_EXCEPTION)
 }
 
-/// `updateTheme(patch)`: theme patch `patch` (`{ values, roles }`) is
+/// `updateTheme(patch)`: theme patch `patch` (`{ values }`) is
 /// merged into the app's one patch, a later entry replacing an earlier
 /// one, with this turn's ops; `token()` reads the result once the core
 /// hands it on. Returns its diagnostics: what reading it and the active
-/// document refuse, and the role checks of its mappings.
+/// document refuse.
 unsafe extern "C" fn update_theme(
     cx: *mut JsContext,
     _this: JsValue,
@@ -561,8 +560,7 @@ unsafe extern "C" fn update_theme(
     reactive::finish_value(cx, diagnostics(cx, &said))
 }
 
-/// `resetTheme(names?)`: the app's overrides of the tokens and roles
-/// `names` (none given: every one) go, with this turn's ops, so they read
+/// `resetTheme(names?)`: the app's overrides of the tokens `names` (none given: every one) go, with this turn's ops, so they read
 /// the layer below.
 unsafe extern "C" fn reset_theme(
     cx: *mut JsContext,
@@ -859,7 +857,7 @@ pub(crate) const SET_THEME_EXPORT: crate::modules::Item = (
     "setTheme",
     Export::Function(set_theme, 1),
     Ts::function(
-        "Makes theme document `theme` (its tokens with their value types, its\nmodifiers and its roles) the app's while it runs, in place of its built-in\none (`nsh.json`'s `\"theme\"`), else the UI sets', with the turn's other\ntheme writes: `token()`, classes naming tokens, `nsh/base` and Rust\ncomponents read it in the frame after the turn. `null` gives the built-in\none back. The modifier contexts picked stay picked where the new document\nhas them, and the app's overrides (`updateTheme`) stay, those\nfor names it lacks left out while it is active. A bad entry is left out;\nwhat it returns names each one, with the role checks. A text that is no\ndocument, or one of the old `cssVars` format (`nsh theme convert`\nconverts it), keeps the active document and returns its diagnostic.\nAnything but an object or `null` throws a `TypeError`.",
+        "Makes theme document `theme` (its tokens with their value types and\nits modifiers) the app's while it runs, in place of its built-in\none (`nsh.json`'s `\"theme\"`), else the UI sets', with the turn's other\ntheme writes: `token()`, classes naming tokens, `nsh/base` and Rust\ncomponents read it in the frame after the turn. `null` gives the built-in\none back. The modifier contexts picked stay picked where the new document\nhas them, and the app's overrides (`updateTheme`) stay, those\nfor names it lacks left out while it is active. A bad entry is left out;\nwhat it returns names each one. A text that is no\ndocument, or one of the old `cssVars` format (`nsh theme convert`\nconverts it), keeps the active document and returns its diagnostic.\nAnything but an object or `null` throws a `TypeError`.",
         &["(theme: Theme | null): ThemeDiagnostic[]"],
     ),
 );
@@ -869,7 +867,7 @@ pub(crate) const UPDATE_THEME_EXPORT: crate::modules::Item = (
     "updateTheme",
     Export::Function(update_theme, 1),
     Ts::function(
-        "Merges theme patch `patch` into the app's overrides while it runs, a\nlater entry replacing an earlier one for the same token or role\n(a value refused still replaces an earlier one, as a patch is kept as\ngiven), with the turn's other theme writes: `token()`, classes naming\ntokens, `nsh/base` and Rust components read the result in the frame after\nthe turn. Overrides win over the\nmodifier contexts picked, and an embedding app's still win over them. A\nvalue for a name the active document doesn't declare, or one that doesn't\nfit its type, is left out (and applies once a document that declares it is\nactive); a role mapped onto a token of a type it doesn't read is left out,\nand the role reads the layer below. What it returns names each. Anything\nbut an object throws a `TypeError`.",
+        "Merges theme patch `patch` into the app's overrides while it runs, a\nlater entry replacing an earlier one for the same token\n(a value refused still replaces an earlier one, as a patch is kept as\ngiven), with the turn's other theme writes: `token()`, classes naming\ntokens, `nsh/base` and Rust components read the result in the frame after\nthe turn. Overrides win over the\nmodifier contexts picked, and an embedding app's still win over them. A\nvalue for a name the active document doesn't declare, or one that doesn't\nfit its type, is left out (and applies once a document that declares it is\nactive). What it returns names each. Anything\nbut an object throws a `TypeError`.",
         &["(patch: ThemePatch): ThemeDiagnostic[]"],
     ),
 );
@@ -879,8 +877,8 @@ pub(crate) const RESET_THEME_EXPORT: crate::modules::Item = (
     "resetTheme",
     Export::Function(reset_theme, 1),
     Ts::function(
-        "Removes the tokens and roles `names` from the app's overrides\n(`nsh.json`'s `\"themeOverrides\"` and what `updateTheme` merged), so they\nread the layer below: the picked context's value, else the active\ndocument's; without names, every override. A reset never copies values.",
-        &["(names?: (keyof Tokens | keyof Roles)[]): void"],
+        "Removes the tokens `names` from the app's overrides\n(`nsh.json`'s `\"themeOverrides\"` and what `updateTheme` merged), so they\nread the layer below: the picked context's value, else the active\ndocument's; without names, every override. A reset never copies values.",
+        &["(names?: (keyof Tokens)[]): void"],
     ),
 );
 

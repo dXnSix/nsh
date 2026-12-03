@@ -2216,9 +2216,10 @@ fn with_alpha(c: Color, alpha: f32) -> Color {
 
 /// `c` mixed with `other` by `t` (0 is `c`).
 fn mix(c: Color, other: Color, t: f32) -> Color {
+    let (c, other) = (c.to_srgb_u32(), other.to_srgb_u32());
     let ch = |v: u32, s: u32| ((v >> s) & 0xff) as f32;
     let part = |s: u32| {
-        let v = ch(c.0, s) + (ch(other.0, s) - ch(c.0, s)) * t;
+        let v = ch(c, s) + (ch(other, s) - ch(c, s)) * t;
         (v.round().clamp(0.0, 255.0) as u32) << s
     };
     Color::from_srgb_u32(part(24) | part(16) | part(8) | part(0))

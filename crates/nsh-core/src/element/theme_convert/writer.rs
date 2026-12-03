@@ -1,6 +1,6 @@
 //! The writer: what the old reader made of a `cssVars` theme, as a theme
 //! document in the format (`nsh_theme::ThemeDocument`), by the rules of
-//! `docs/dev/theme-format.md`, section 12.
+//! `docs/dev/theme-format.md`, section 11.
 
 use nsh_theme::{
     Color, Context, Diagnostic, Duration, Easing, EasingKeyword, Font, GradientStop, LineHeight,
@@ -62,7 +62,7 @@ pub(super) fn document(
 
     // Rule 1 and 2: each token's kind, and its values in both appearances.
     let mut literals: Vec<(String, Literal)> = Vec::new();
-    // Declared, and given no value; and left out for rule 8.
+    // Declared, and given no value; and left out for rule 7.
     let mut no_value: Vec<&str> = Vec::new();
     let mut failed: FxHashSet<&str> = FxHashSet::default();
     for name in &names {
@@ -429,7 +429,7 @@ fn value_type(old: &Old, name: &str) -> Option<ValueType> {
 
 /// The value of `name` as a `ty` in the format's form (rule 2), in the
 /// dark appearance (`dark`) or the light one. `Ok(None)`: `store` has none;
-/// `Err`: the format can't express it (rule 8).
+/// `Err`: the format can't express it (rule 7).
 pub(super) fn value_of(
     store: &Store,
     name: &str,

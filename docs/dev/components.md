@@ -80,8 +80,8 @@ Visual rules are changed in the shared layer; `nsh-base` supplies the components
   `.bg(move || theme().primary)`, `.style_when(props.disabled, |s| ..)`); when what it read changes, only that part
   is updated. A prop is read with `props.x.get()` in a binding and `get_untracked()` in a listener. The root can be
   any element; the app's `class` (merged last, it wins) and `style` apply to it.
-- **Colors come from the theme** (`nsh_base::theme()`: shadcn/ui's roles, one value each in the active theme
-  document), not literals, so the app's `nsh.json` theme restyles its components and a pick of its light/dark
+- **Colors come from the theme** (`nsh_base::theme()`: shadcn/ui's tokens, one value each, from the app's look
+  or the active theme document), not literals, so the app's `nsh.json` theme restyles its components and a pick of its light/dark
   context recolors them. Read `theme()` inside the bindings that use it, so a new value reaches them.
 - **What never changes is plain Rust** (`.when(cond, |v| ..)`, `match` at build time); interaction states are
   variants (`.active(..)`, `.hover(..)`, `.focus(..)`). **What comes and goes is a region**: `when(cond, ||
@@ -769,18 +769,10 @@ it changes, and they are resolved again when the tokens change (`Components::app
   from both (`Core::set_appearance`), and tells the platform (`MountItem::Appearance`: iOS
   `overrideUserInterfaceStyle` on the root view, presented modals and alerts, the status bar's default style; Android
   the status bar's default style and alert themes; native widgets elsewhere keep the system's).
-  A theme document maps roles in its `"roles"`, and a patch in its own (`Patch::role`, so `update_tokens` and
-  `updateTheme` map them too): `nsh_theme::resolve_role` takes the patches' mapping over the document's, else the
-  token of the role's name (`docs/dev/theme-format.md`, section 7). The build warns of a mapped role's name that no set
-  declares and no Tailwind namespace matches, unless it maps a color (`role-unknown`, `nsh-bundler` `read_app_theme`).
-  TS reads a role with `role(name)` (`nsh-js` `env.rs`, the web's op 414): `Tokens::mapped`, by name, then the
-  token of the role's name, as `Tokens::role`; it tracks both tokens, and a theme that maps roles onto other tokens
-  runs every reader again. The names are typed from the roles the UI sets list (`Registry::roles`,
-  `description::roles`, `roles.d.ts`). A class reads a role as a variable (`bg-(--popover)`): `ClassTokens` holds
-  the role map and `ClassTokens::variables` gives the token the role is mapped onto, else the token of the name; the
-  list records the token it read, and a change of the map resolves again only the classes that read its old or new
-  target (`ClassTokens::changed`). The build's class
-  check has the map with the tokens it reads (the theme documents' defaults, `nsh.json`'s `"roles"`).
+  A class reads a token as a variable too (`bg-(--popover)`): `ClassTokens::variable_class` gives any token by its
+  exact name whose value type fits the utility. The list records the token it read, and a change of its value
+  resolves again only the classes that read it (`ClassTokens::changed`). The build's class check reads the same
+  tokens (the active document's defaults under `nsh.json`'s `"themeOverrides"`).
   `ThemeScope` (`element/theme_scope.rs`, exported by `nsh` and the prelude) is a view with an appearance of its
   own for itself and what is in it. Classes and adaptive declarations need nothing from it: the core applies them
   by node (`Core::dark_at`, `styles.md`). What reads the appearance in code reads the nearest scope's: `dark()` and
@@ -838,55 +830,59 @@ it changes, and they are resolved again when the tokens change (`Components::app
 
 The core has no theme, as GPUI has none: it keeps **design tokens**, the resolved values of one active **theme
 document**, and gives no name a meaning but `font-sans` (the app's default font, as Tailwind's `--font-sans` is a
-page's; `font-mono` is the monospaced one). The format, its value types, modifiers, layers, references and roles
+page's; `font-mono` is the monospaced one). The format, its value types, modifiers, layers and references
 are `docs/dev/theme-format.md`'s, and `nsh-theme` (`crates/nsh-theme`) is its one implementation: the core reads,
-checks and resolves through it and re-implements none of its rules. The theme is `nsh/base`'s: `nsh_base::Theme`
-(`crates/nsh-base/src/theme.rs`) has shadcn/ui's tokens as roles: `background` / `foreground`, `card`, `popover`,
+checks and resolves through it and re-implements none of its rules. The theme is `nsh/base`'s: `nsh_base::BaseLook`
+(`crates/nsh-base/src/theme.rs`; `Theme` is another name of it) has shadcn/ui's tokens: `background` / `foreground`, `card`, `popover`,
 `primary`, `secondary`, `muted`, `accent` (each with its `-foreground`), `destructive`, `border`, `input`, `ring`,
 `chart-1` to `chart-5`, `sidebar`, `sidebar-foreground`, `sidebar-primary` / `-foreground`, `sidebar-accent` /
 `-foreground`, `sidebar-border`, `sidebar-ring` and `radius`, one field each and a single value (an `Hsla`,
 `radius` in `Points`: `theme().primary`, `theme().chart_1`, `theme().sidebar_ring`, `theme().radius`), plus
 Tailwind's fonts `font-sans` / `font-mono` (`theme().font_sans`, `theme().font_mono`; `None`, the system's fonts).
-Each field is read through its role in the active document alone, as any library's roles resolve: the token the
-document's or a patch's `"roles"` maps it onto, else the token of its name. A color whose role resolves to nothing is
-transparent and `radius` 0: nothing comes from nsh-base's default unless it is the active document. `selection()` is
-the `selection` role's color, else `primary` at 22 %. Outside a `ThemeScope`, `theme()` is a memo of the surface
-(made on its first read, under no owner) over its role reads (`element::role(r)`, each subscribing to its token and
-to the role mappings alone): what read it runs again when the value or the mapping of one of its roles changes, and
-not when a token none of them reads does. In a scope it is the scope's theme (`element::scope_tokens`), made once
-per change of the scope's tokens. `Theme::color(name)`, `number` and `font` read the tokens the theme was made of;
-a token no role reads is read where it is used, with `token(name)` (`theme().color("up")` does not follow `up`).
+Beside those it has colors that are `None` until a theme or a look sets them: `selection`, the status colors
+`success`, `warning`, `info` and `highlight`, `diff_added` / `diff_deleted` and the seven `syntax_*`. A component that
+draws with one falls back on a constant of its own: `Editor`'s `warning_color` / `info_color` / `match_color`,
+`TextView`'s `alert_color` / `mark_color`, `DiffView`'s `added_color` / `deleted_color` (each in a binding, so the rows
+follow the theme) and `syntax::Palette::of_theme`, which is read once per scope that styles spans
+(`Token::style(&palette)`; `Palette::default()` is Allsum's): the editor's and the diff view's row scopes and a scope
+of its own around a `TextView` block's spans, so that spans made once per change of the code are made again when a
+syntax color changes. `selection()` is the `selection` color, else `primary` at 22 %.
 
-**Roles** (`element/tokens.rs`). A role is what a part draws with, as data: `element::Role<V>` is a name and, in its
-type, what it reads (`RoleValue`, sealed over each value type's Rust type: an `Hsla` by default, `NumberRole` a
-`Role<f32>`, `FontRole` a `Role<Arc<str>>`, `Role<Typography>`, `Role<Arc<[BoxShadow]>>`, ...). Its declaration is
-`RoleSpec`, `nsh_theme::RoleDeclaration` (name, `ValueType`, doc, `required`): `roles!` writes the constants and
-`all()` from `$(#[doc])* pub NAME: Type = "name" [required]`, and a UI set registers them with `Registry::roles`.
-The host collects the served sets' declarations once, with the core's own (`RoleTable`): one listed again with the
-same type is one role, with another type it logs `role-conflict` and keeps the first; nothing panics. A role is a
-constant of the crate that draws with it and is its name, so two constants of one name are one role: the core's and
-the platforms' are `element::role` (`POPOVER`, `POPOVER_FOREGROUND`, `PRIMARY`, `ACCENT`, `ACCENT_FOREGROUND`,
-`MUTED_FOREGROUND`, `BORDER`, `DESTRUCTIVE`, `FONT_SANS`), nsh-base's `nsh_base::role` (48, none required: one
-`color` per color field of `Theme`, written by `theme!` from its one list, `FONT_SANS` and `FONT_MONO` fonts,
-`RADIUS` a number, and the colors `SELECTION`, the status roles `SUCCESS`, `WARNING`, `INFO` and `HIGHLIGHT`, which
-have no token in the default theme: `Editor`'s `warning_color` / `info_color` / `match_color` and `TextView`'s
-`alert_color` / `mark_color` read them with `element::role(..)` and fall back on their own constants; the diff roles
-`DIFF_ADDED` and `DIFF_DELETED`, which `DiffView`'s `added_color` / `deleted_color` read the same way, each in a
-binding so the rows follow the theme; and the seven `SYNTAX_*` roles, which `syntax::Palette::of_theme` reads once
-per scope that styles spans (`Token::style(&palette)`; `Palette::default()` is Allsum's): the editor's and the diff
-view's row scopes and a scope of its own around a `TextView` block's spans, so that spans made once per change of
-the code are made again when one of them changes), and another UI set declares its own. Every install checks the
-active layers' mappings (`nsh_theme::check_roles`, against the declarations and Tailwind's namespaces as patterns):
-a mapping onto a missing token or one of another type is reported and left out, and the role resolves through the
-layer below, else to the token of its name. `Tokens::role(role)` reads the token a role resolves to as its `V` (a
-token of another type gives `None` and logs `role-type` once), `Tokens::role_by_name(name)` whatever its type. The
-core's readers use roles too (the default font, `role(role::FONT_SANS)`; the mobile tab bar's tint,
-`role::PRIMARY`), and so do the platforms' (Linux's menus, iOS's alert tint, Android's `DIALOG_ROLES`; GPUI's host
-background is the host theme's `background` field, read through `role::BACKGROUND`). A role is no token; a class
-reads it as the core does (`styles.md`), so a role that resolves to no token is no class. The default theme is
-shadcn's `neutral` as a theme document (`default-theme.json`, `radius` 10 pt, its dark values in the `colorMode` modifier's `dark` context: the output of `nsh theme convert` for the old `cssVars`
-file), which nsh-base registers as the fallback document (`Registry::fallback_theme_document`); no component of
-`nsh/base` draws with it but `TextView`'s reading typography and the default looks of `Editor` and `DiffView`.
+`theme()` gives the look of the nearest `BaseLookProvider` (**Looks**, below). Without one it reads the active theme
+document's tokens by the fields' names (`popover_foreground` the token `popover-foreground`), and a field whose token
+the document doesn't declare takes `BaseLook::default()`'s value, shadcn's light `neutral`. Outside a `ThemeScope` that
+is a memo of the surface (made on its first read, under no owner) over `element::token(name)` of its own names: what
+read it runs again when one of those values changes, and not when another token does. In a scope it is the scope's
+(`element::scope_tokens`, `BaseLook::from_tokens`), made once per change of the scope's tokens. A token that is no
+field of the look is read where it is used, with `token(name)`.
+
+**Looks** (`element/look.rs`). A component library draws with a typed struct of concrete values, its look, and gives
+no token name a meaning beyond the names its look falls back on. A look has a `Default` that works with no theme, and a
+provider trait the app implements to bind its own tokens to it: the core's are `CoreLook` and `CoreLookProvider`
+(`popover`, `popover_foreground`, `primary`, `accent`, `accent_foreground`, `muted_foreground`, `border`,
+`destructive`, `font_sans`, `font_mono`: what the core and the platforms' own controls draw with), nsh-base's
+`BaseLook` and `BaseLookProvider`.
+
+- A provider is installed for a subtree or, outside an owner, for the surface (`provide_look_provider`), for the
+  surface (`set_look_provider`, `clear_look_provider`, `Root::look_provider`), or for the engine
+  (`EngineContext::with_look_provider`). `use_look_provider::<dyn P>()` gives the nearest, in that order; it is
+  reactive, so a provider set later reaches what read it.
+- `core_look()` reads the provider, else the active tokens of the fields' names, else `CoreLook::default()`;
+  `core_look_for(&tokens)` does the same for a given snapshot, which the platforms call as `Command::Tokens` arrives
+  (Linux's menus, iOS's alert tint, Android's dialog colors). A provider's look without fonts takes the tokens
+  `font-sans` and `font-mono`. The default font and the mobile tab bar's tint (`primary`) are the core look's. GPUI's
+  host background is `BaseLook`'s `background`, else the token `background` (`surface.rs` `theme_background`).
+- A library describes its looks for tools with `ComponentLookSchema`s (the library, the component, its axes such as
+  `variant` with their values, and its fields with their types and docs), registered with `Registry::look_schemas`:
+  `core_look_schemas()`, `nsh_base::look_schemas()`. The description carries them (`lookSchemas`, `tooling.md`).
+- To draw a library that reads the token names with a theme of other names, either the document declares the
+  library's names as references (`"popover": { "kind": "color", "value": "{surface-overlay}" }`), which follows
+  overrides and contexts, or the app installs a provider.
+
+The default theme is shadcn's `neutral` as a theme document (`default-theme.json`, `radius` 10 pt, its dark values in
+the `colorMode` modifier's `dark` context: the output of `nsh theme convert` for the old `cssVars` file), which
+nsh-base registers as the fallback document (`Registry::fallback_theme_document`); no component of `nsh/base` draws
+with it but `TextView`'s reading typography and the default looks of `Editor` and `DiffView`.
 
 **The store** (`element/tokens.rs`): `Tokens` is one map, name → `Token`, one value per name, of the type its
 declaration gives: `Token` has one variant per value type (`ValueType`, re-exported from `nsh-theme`), converted in
@@ -894,7 +890,7 @@ one place (`element/theme_values.rs`): a color an `Hsla`, a number an `f32` (poi
 `Arc<str>` (the whole family list), a string, a boolean, a `Duration`, an easing a `CubicBezier`, a `Typography`
 (`font_family`, `size`, `line_height` as `LineHeight::Multiple` or `Points`, `letter_spacing`, `font_weight`), a
 shadow an `Arc<[BoxShadow]>`, a `Gradient`, a `Blur`, a `Border` and a `TransitionToken`. A name decides nothing
-about a type, and no value is held per appearance. Beside the values it holds the resolved roles and what the active
+about a type, and no value is held per appearance. Beside the values it holds what the active
 document declares: `get` / `value`, the typed getters (`color`, `number`, `font`, `typography`, `shadow`, ...),
 `kind_of`, `path_of`, `doc_of`, `name_at`, `names()`, `document()`, `selection()`, `modifier(name)` and
 `modifiers()` (`ModifierAxis`). `Styled::typography(..)` sets a text's size, line height, letter spacing, weight and
@@ -923,10 +919,9 @@ Overrides win over contexts, and an override of a primitive reaches every token 
 
 - The app's patch is `themeOverrides`' entries (`Root::theme_overrides`), then every `element::update_tokens(patch)`
   (`ModuleCx::update_tokens`; TS's `updateTheme`, `Prop::UiThemeUpdate`) merged into it in call order, a later entry
-  replacing an earlier one for the same token or role, so it holds at most one entry per name. In Rust a patch is
-  built of typed values: `Patch::new().value("radius-card", 12.0)`, `.key(key, value)`, `.role(role, token)`
-  (`PatchValues`).
-- `reset_tokens(names)` removes each name from the patch's values and from its roles (TS's `resetTheme(names)`,
+  replacing an earlier one for the same token, so it holds at most one entry per name. In Rust a patch is
+  built of typed values: `Patch::new().value("radius-card", 12.0)`, `.key(key, value)` (`PatchValues`).
+- `reset_tokens(names)` removes each name from the patch's values (TS's `resetTheme(names)`,
   `Prop::UiThemeReset`), so it goes back to the layer below and stays there across modifier switches;
   `reset_all_tokens()` (`resetTheme()`) empties the patch, `themeOverrides`' entries included.
 - `set_modifier(name, context)` (TS's `setModifier`, `Prop::UiModifier`) picks a context; `modifier(name)` and
@@ -939,13 +934,12 @@ Overrides win over contexts, and an override of a primitive reaches every token 
   the app's: it overrides the names it sets and leaves the others the app's, so an embedded app looks like its host
   (`embedding.md`, "GPUI and GPUI Kit apps").
 
-**The change set.** An install diffs the new `Resolved` with the last (`Resolved::changed`: the token names and the
-role names whose resolved values changed, names added and removed included; `Core::theme_changes`), converts only
+**The change set.** An install diffs the new `Resolved` with the last (`Resolved::changed`: the token names whose
+resolved values changed, names added and removed included; `Core::theme_changes`), converts only
 those into the typed store, and hands the set on: to the readers in Rust, to the classes that read a changed token
 (`Core::class_tokens_changed`), to JS, and to the platform (`Command::Tokens` on the root, when the tokens differ).
-`tokens()` (`element/ambient.rs`) subscribes to every token. Outside a `ThemeScope`, `token(name)`, a typed key's
-`get()` and `role(r)` subscribe to that one name (a signal per name, made on its first read, and one for the role
-mappings), so a modifier switch runs again the readers of what it changed and no others; inside a scope they
+`tokens()` (`element/ambient.rs`) subscribes to every token. Outside a `ThemeScope`, `token(name)` and a typed key's
+`get()` subscribe to that one name (a signal per name, made on its first read), so a modifier switch runs again the readers of what it changed and no others; inside a scope they
 subscribe to the scope's tokens.
 
 **Diagnostics.** No theme input panics: a document, a patch, a registration, a scope or a host's overrides. Each
@@ -959,11 +953,11 @@ colors for their alerts. The core sends the tokens drawn with to the
 platform when they change (`Command::Tokens` on the root), which colors its own controls with them (Linux's menus:
 `docs/dev/linux.md`; Android's alerts and action sheets: `popover` behind, `popover-foreground` for the title and
 the options, `muted-foreground` for the message, `primary` for the buttons and `destructive` for a destructive action,
-over the system dialog's shape, each as a role; iOS's alerts take `role::PRIMARY` as their tint, which iOS 17 draws the
+over the system dialog's shape, each from `core_look_for`; iOS's alerts take its `primary` as their tint, which iOS 17 draws the
 regular and cancel actions in and iOS 26 fills an alert's preferred action (its text field's default button) with, under a white title,
 so there a `primary` white does not read on keeps the system's tint; an app without a theme of its own, `!Tokens::is_themed()`,
-keeps the system's colors on both). `nsh_base::theme()` reads its roles with `element::role`, each subscribing to
-its token: a change of one runs again the bindings that read the theme.
+keeps the system's colors on both). `nsh_base::theme()` subscribes to the look provider, or to each token it
+reads: a change of one runs again the bindings that read the theme.
 
 Names a document declares beyond shadcn's (`surface`, `up`, `radius-card`) are the app's own tokens, as the
 variables of a Tailwind 4 `@theme` are: classes name them (`bg-surface`, `bg-up/30`, `rounded-(--radius-card)`;
@@ -973,7 +967,7 @@ writes per app into `.nsh/types/nsh/tokens.d.ts` (`nsh_bundler::tokens_declarati
 ### Theme documents and typed keys
 
 There is no theme struct: the tokens stay flat and by name, so classes, `token()` and patches read them as they read
-any theme's, and code reads them by name, through roles or through typed keys (user docs: `website/docs/rust.md`,
+any theme's, and code reads them by name, through a look or through typed keys (user docs: `website/docs/rust.md`,
 "Theme documents and typed keys").
 
 **Registration** (`element/component.rs`): `Registry::theme_document(json)` and `fallback_theme_document(json)`
@@ -983,8 +977,8 @@ description carries each set's documents as written (`SetDescription::theme_docu
 and `description::theme_document(sets)` is the document the sets make active, read as the core takes it, with its
 diagnostics. A description of another format than this `nsh`'s is refused.
 
-**Typed keys** (`element/token_keys.rs`): `TokenKey<V>` is a token's name with the type of its value, a `Role<V>`
-without the role mapping. `V: TokenValue` (sealed; `TokenValue::TYPE` its `ValueType`) is one of the store's types
+**Typed keys** (`element/token_keys.rs`): `TokenKey<V>` is a token's name with the type of its value.
+`V: TokenValue` (sealed; `TokenValue::TYPE` its `ValueType`) is one of the store's types
 above, or `Points` for a number read as a length. `key.get()` reads `token(name)` where it is used (so it subscribes
 to that name, or to the nearest scope's tokens); `Tokens::key(key)` reads tokens in hand, and
 `Tokens::get_as::<V>(name)` reads by name with a `TokenError` (`Missing`, `WrongKind { expected, found }`).
@@ -1004,8 +998,8 @@ and an enum of each modifier's contexts in `modifiers` (`NAME`, `ALL`, `DEFAULT`
 reader of `token()` does not run again for a name added. `tokens.d.ts` carries `interface TokenKinds` beside `Tokens`,
 and `modifiers.d.ts` `interface ThemeModifiers` (each modifier a union of its contexts).
 
-`nsh_base::Theme` is a view of the tokens with a field per shadcn token, each read through its role, so under a
-document that maps `popover` onto `surface-overlay`, `theme().popover` is that token.
+Without a look provider, `nsh_base::theme()` is a view of the tokens with a field per shadcn token, so under a
+document whose `popover` is `"{surface-overlay}"`, `theme().popover` is that token's value.
 
 ## The host node and ids
 

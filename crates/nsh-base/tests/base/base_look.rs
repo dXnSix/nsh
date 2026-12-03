@@ -8,7 +8,7 @@ use std::{sync::Arc, time::Duration};
 use nsh_base::{BaseLook, BaseLookProvider, DiffIndicators, DiffLayout, diff_view, text_view, theme};
 use nsh_core::{
     Color, Size,
-    element::{Root, provide_look_provider},
+    element::{Patch, PatchValues, Root, TokenKey, provide_look_provider},
     platform::{Idiom, Os},
     prelude::*,
 };
@@ -44,12 +44,14 @@ fn ShowsFields() -> impl IntoElement {
 
 #[test]
 fn root_base_look_provider_overrides_theme_fields() {
-    let mut look = BaseLook::default();
-    look.popover = rgb(0x123456).into();
-    look.primary = rgb(0xabcdef).into();
-    look.selection = Some(rgb(0x00ff00).into());
-    look.radius = px(6.0);
-    look.font_sans = Some(SharedString::from("Inter"));
+    let look = BaseLook {
+        popover: rgb(0x123456).into(),
+        primary: rgb(0xabcdef).into(),
+        selection: Some(rgb(0x00ff00).into()),
+        radius: px(6.0),
+        font_sans: Some(SharedString::from("Inter")),
+        ..BaseLook::default()
+    };
 
     let root = Root::of::<ShowsFields>()
         .look_provider::<dyn BaseLookProvider>(Arc::new(FixedBaseLook(Arc::new(look))));
@@ -68,8 +70,10 @@ fn root_base_look_provider_overrides_theme_fields() {
 
 #[component]
 fn SubtreeOverride() -> impl IntoElement {
-    let mut sub = BaseLook::default();
-    sub.primary = rgb(0x224466).into();
+    let sub = BaseLook {
+        primary: rgb(0x224466).into(),
+        ..BaseLook::default()
+    };
     provide_look_provider::<dyn BaseLookProvider>(Arc::new(FixedBaseLook(Arc::new(sub))));
     text(move || format!("sub {}", hex(theme().primary)))
 }
@@ -83,8 +87,10 @@ fn TreeWithSubtree() -> impl IntoElement {
 
 #[test]
 fn subtree_look_provider_overrides_outer_provider() {
-    let mut outer = BaseLook::default();
-    outer.primary = rgb(0x990000).into();
+    let outer = BaseLook {
+        primary: rgb(0x990000).into(),
+        ..BaseLook::default()
+    };
     let root = Root::of::<TreeWithSubtree>()
         .look_provider::<dyn BaseLookProvider>(Arc::new(FixedBaseLook(Arc::new(outer))));
     let config = EngineConfig {
@@ -131,11 +137,13 @@ fn ComponentLooks() -> impl IntoElement {
 
 #[test]
 fn base_look_provider_colors_text_view_diff_and_syntax() {
-    let mut look = BaseLook::default();
-    look.warning = Some(rgb(0xb45309).into());
-    look.success = Some(rgb(0x15803d).into());
-    look.diff_added = Some(rgb(0x0f766e).into());
-    look.syntax_keyword = Some(rgb(0x7c3aed).into());
+    let look = BaseLook {
+        warning: Some(rgb(0xb45309).into()),
+        success: Some(rgb(0x15803d).into()),
+        diff_added: Some(rgb(0x0f766e).into()),
+        syntax_keyword: Some(rgb(0x7c3aed).into()),
+        ..BaseLook::default()
+    };
 
     let root = nsh_testing::windowed_root::<ComponentLooks>()
         .look_provider::<dyn BaseLookProvider>(Arc::new(FixedBaseLook(Arc::new(look))));
@@ -165,4 +173,41 @@ fn base_look_provider_colors_text_view_diff_and_syntax() {
         ] == expected
     });
     assert!(seen.is_ok(), "{seen:?}");
+}
+
+/// A look made of the theme's tokens follows them.
+struct TokenLook;
+
+impl BaseLookProvider for TokenLook {
+    fn base(&self) -> Arc<BaseLook> {
+        const ACTION: TokenKey<Hsla> = TokenKey::new("action");
+        Arc::new(BaseLook {
+            primary: ACTION.get().unwrap_or_default(),
+            ..BaseLook::default()
+        })
+    }
+}
+
+#[component]
+fn ChangesAction() -> impl IntoElement {
+    set_timeout(Duration::from_millis(50), || {
+        update_tokens(Patch::new().value("action", Hsla::from(rgb(0x00ff00))))
+    });
+    text(move || format!("primary {}", hex(theme().primary)))
+}
+
+#[test]
+fn a_look_provider_made_of_tokens_follows_them() {
+    let root = Root::of::<ChangesAction>()
+        .theme(r##"{ "tokens": { "action": { "kind": "color", "value": "#112233" } } }"##)
+        .look_provider::<dyn BaseLookProvider>(Arc::new(TokenLook));
+    let config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ui_sets: vec![nsh_base::registry()],
+        ..EngineConfig::new(root)
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    // The override of `action` reached `theme()` through the provider.
+    app.wait_for("text:primary #00ff00ff").unwrap();
 }

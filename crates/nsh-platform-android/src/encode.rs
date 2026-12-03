@@ -2254,24 +2254,23 @@ mod tests {
         tokens
     }
 
-    /// The dialog roles' slots (op 27): each resolved role's current value
-    /// in both its light and its dark slot, the token the theme maps it
-    /// onto in the context picked; a role that resolves to nothing its
-    /// light default in both; an app without a theme of its own the
-    /// system's colors (0).
+    /// The dialog colors' slots (op 27): each the look's current value, in
+    /// the context picked, in both its light and its dark slot; one the
+    /// theme has no token of its light default in both; an app without a
+    /// theme of its own the system's colors (0).
     #[test]
-    fn the_dialog_roles_fill_both_slots_with_their_current_value() {
+    fn the_dialog_colors_fill_both_slots_with_their_current_value() {
         // Its `colorMode` in context `mode`.
         let json = |mode: &str| {
             r##"{
                 "tokens": {
                     "sheet": { "kind": "color", "value": "#123456" },
+                    "popover": { "kind": "color", "value": "{sheet}" },
                     "primary": { "kind": "color", "value": "#ff0000" }
                 },
                 "modifiers": { "colorMode": { "default": "MODE", "contexts": {
                     "light": {}, "dark": { "sheet": "#654321" } } } },
-                "resolutionOrder": ["colorMode"],
-                "roles": { "popover": "sheet" }
+                "resolutionOrder": ["colorMode"]
             }"##
             .replace("MODE", mode)
         };
@@ -2280,7 +2279,7 @@ mod tests {
             assert_eq!(
                 dialog_colors(&tokens_of(&json(mode))),
                 [
-                    // `popover`, mapped onto `sheet`.
+                    // `popover`, which refers to `sheet`.
                     argb(sheet),
                     argb(sheet),
                     // `popover-foreground` and `muted-foreground`: none.
@@ -2288,7 +2287,7 @@ mod tests {
                     argb(0x0a0a0a),
                     argb(0x737373),
                     argb(0x737373),
-                    // `primary`, the token of its name.
+                    // `primary`.
                     argb(0xff0000),
                     argb(0xff0000),
                     // `destructive`: none.

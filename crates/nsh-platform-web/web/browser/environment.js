@@ -78,14 +78,13 @@ export function createEnvironment(reactive, invoke, dom) {
   const scope = reactive.context(undefined);
   let scoped = false;
   const shownScheme = () => { const around = scoped && scope(); return around ? around.scheme() : fields.colorScheme(); };
-  // `token()` (402) and `role()` (414): of the scope around what reads it
-  // (tracked as one), else the surface's, tracked by name; the engine
-  // gives the value in the theme format's canonical form. A role's name
-  // changes when the token it resolves to does (`token_changes`).
-  const readToken = (op, name) => {
+  // `token()` (402): of the scope around what reads it (tracked as one),
+  // else the surface's, tracked by name; the engine gives the value in the
+  // theme format's canonical form.
+  const readToken = name => {
     const around = scoped && scope(), held = around ? around.tokens() : undefined;
     if (held === undefined) { tokens(); if (typeof name === "string") nameSignal(name)(); }
-    return invoke(op, [name, shownScheme() === "dark", held ?? null]);
+    return invoke(402, [name, shownScheme() === "dark", held ?? null]);
   };
   // The token dictionary's reads (`tokens.*`): `get` tracked as `token()`
   // is, the lists by their shape.
@@ -143,10 +142,7 @@ export function createEnvironment(reactive, invoke, dom) {
     appInfo: () => appInfo,
     safeArea: () => fields.safeArea(), safeAreaInsets: () => insets(), keyboardFrame: () => fields.keyboard(),
     screenReader: () => fields.screenReader(),
-    token: name => readToken(402, name),
-    // nsh-js's `role` (`env.rs`): the token the theme maps the role onto,
-    // else the token of its name.
-    role: name => readToken(414, name),
+    token: name => readToken(name),
     // nsh-js's `setTheme`, `updateTheme` and `resetTheme` (`env.rs`): the
     // engine hands the write to the core with the turn's ops and returns
     // the diagnostics (`setTheme`, `updateTheme`), or throws its
@@ -174,7 +170,7 @@ export function createEnvironment(reactive, invoke, dom) {
   // op 403), told what changed as JSON (`token_changes` in
   // `src/browser/mod.rs`): what read a token whose value changed runs
   // again, once however many it read, as nsh-js's `install` (`env.rs`)
-  // runs it. A change of most of the names read, or roles mapped anew,
+  // runs it. A change of most of the names read, or the first tokens,
   // runs every reader through `tokens`.
   const changedTokens = json => {
     let changes = null;

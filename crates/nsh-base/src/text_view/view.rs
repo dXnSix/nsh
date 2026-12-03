@@ -2312,10 +2312,9 @@ fn code_span(span: Text) -> Text {
 }
 
 /// The color of an alert of kind `alert`. A note, a tip and a warning take
-/// the theme's `info`, `success` and `warning` ([`role::INFO`],
-/// [`role::SUCCESS`], [`role::WARNING`]: the token the app's theme maps the
-/// role onto, else the one of that name) when it has one, else GitHub's
-/// alert colors, as shadcn's tokens have no status colors. An important one
+/// the theme's `info`, `success` and `warning` ([`crate::BaseLook::info`]
+/// and so on) when it has one, else GitHub's alert colors, as shadcn's
+/// tokens have no status colors. An important one
 /// is GitHub's purple, a caution the theme's `destructive`.
 fn alert_color(alert: Alert) -> AdaptiveColor {
     let look = theme();

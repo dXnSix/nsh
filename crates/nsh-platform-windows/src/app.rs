@@ -548,9 +548,9 @@ impl AppView {
     }
 
     /// The embedding app's theme overrides: a theme patch,
-    /// `{ "values": { token → value }, "roles": { role → token } }`
-    /// (`docs/dev/theme-format.md`, section 8), the host layer above the
-    /// app's own overrides. Its values and role mappings win over the app's
+    /// `{ "values": { token → value } }`
+    /// (`docs/dev/theme-format.md`, section 7), the host layer above the
+    /// app's own overrides. Its values win over the app's
     /// theme while the rest of it stays (a brand's `primary` and `radius`),
     /// in every context the app picks (`colorMode`'s `light` and `dark`
     /// alike): a host that themes both modes sends the other mode's values
