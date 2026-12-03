@@ -24,10 +24,10 @@
 //! host's dev start calls). The app is not under test: an observing model
 //! swaps nothing of the engine (storage, network, clipboard, `openUrl` stay
 //! the app's), leaves culling on, and the host stays as it is (the user's
-//! pointer and keys, frame pacing, lifecycle: each platform's `testing()`
-//! is [`drives_host`]). It is reset as each engine is set up, before its
-//! first batch. A real test session replaces it with its own model for its
-//! duration. The observer runs on a thread of its own, from which it may
+//! pointer and keys, frame pacing, lifecycle: the host attaches the model
+//! without `testing`, as an attached session's). It is reset as each engine
+//! is set up, before its first batch. A real test session replaces it with
+//! its own model for its duration. The observer runs on a thread of its own, from which it may
 //! call the [`Native`] (its calls block on the host's main thread). A host
 //! with an observer takes no `nsh test --attach` steps, whose model would
 //! replace the observer's.
@@ -262,14 +262,6 @@ fn attach_model(attach: impl FnOnce(Arc<Model>)) -> Arc<Model> {
     let model = Model::observing();
     attach(model.clone());
     model
-}
-
-/// Whether the host's model `model` puts the host under test (each
-/// platform's `testing()`): a test session's does; none, or a dev tool's
-/// observing one, leaves the host as the user runs it (their pointer and
-/// keys, frame pacing, lifecycle).
-pub fn drives_host(model: Option<&Model>) -> bool {
-    model.is_some_and(|model| !model.observes())
 }
 
 /// What a test session's app starts with, in place of the platform's.
@@ -5223,15 +5215,6 @@ mod observe_tests {
         model.engine_started(engine.control());
         assert_eq!(batches_of(&model), 1);
         assert!(model.lock().screen.texts().contains(&"Hello"));
-    }
-
-    /// Each platform's `testing()`: only a test session's model puts the
-    /// host under test.
-    #[test]
-    fn only_a_test_session_s_model_drives_the_host() {
-        assert!(!drives_host(None));
-        assert!(!drives_host(Some(&Model::observing())));
-        assert!(drives_host(Some(&Model::default())));
     }
 
     /// A host's dev start: without an observer nothing is attached; with
