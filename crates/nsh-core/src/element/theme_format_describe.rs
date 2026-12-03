@@ -1,14 +1,14 @@
-//! Describe in the theme format (TOOL-TYPES): `FORMAT` 9 carries each set's
-//! theme documents with the fallback marked and its component look schemas;
+//! Describe in the theme format (TOOL-TYPES): `FORMAT` 10 carries each set's
+//! theme documents with the fallback marked and its module default tokens;
 //! the toolchain takes the active document as the core does; a `FORMAT` 6
 //! description is refused, naming both formats.
 
 use serde_json::Value;
 
 use super::description::{
-    Description, FORMAT, SetDescription, ThemeDocumentDescription, VERSION, look_schemas,
+    Description, FORMAT, SetDescription, ThemeDocumentDescription, VERSION, module_tokens,
 };
-use crate::element::{ComponentLookSchema, LookFieldSchema, LookFieldType, Registry};
+use crate::element::{ModuleTokens, Registry};
 
 const OWN: &str = r##"{ "tokens": { "panel": { "kind": "color", "value": "#222222" } } }"##;
 
@@ -16,24 +16,12 @@ const FALLBACK: &str = r##"{
     "tokens": { "surface": { "kind": "color", "value": "#ffffff" } }
 }"##;
 
-fn kit_schema() -> ComponentLookSchema {
-    ComponentLookSchema {
-        library: "ds/native".into(),
-        component: "Banner".into(),
-        axes: Vec::new(),
-        fields: vec![
-            LookFieldSchema {
-                name: "banner".into(),
-                field_type: LookFieldType::Color,
-                doc: Some("A banner's surface.".into()),
-            },
-            LookFieldSchema {
-                name: "chipRadius".into(),
-                field_type: LookFieldType::Number,
-                doc: None,
-            },
-        ],
-    }
+fn kit_tokens() -> ModuleTokens {
+    ModuleTokens::new(
+        "ds-native",
+        "DS Native",
+        r##"{ "tokens": { "ds.banner.bg": { "kind": "color", "value": "#ffffff", "hidden": true } } }"##,
+    )
 }
 
 fn set(
@@ -52,11 +40,11 @@ fn set(
 }
 
 #[test]
-fn the_format_is_9() {
-    assert_eq!(FORMAT, 9);
+fn the_format_is_10() {
+    assert_eq!(FORMAT, 10);
     let text = Description::of(&[set("ds/native", Some(OWN), None)]).to_json();
     let value: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(value["format"], 9);
+    assert_eq!(value["format"], 10);
 }
 
 #[test]
@@ -92,7 +80,7 @@ fn a_sets_documents_are_described_with_the_fallback_marked() {
     let sets = vec![described];
     let description = Description {
         nsh: VERSION.into(),
-        look_schemas: look_schemas(&sets),
+        module_tokens: module_tokens(&sets),
         sets,
     };
     let text = description.to_json();
@@ -110,21 +98,21 @@ fn nsh_base_like() -> Registry {
 }
 
 #[test]
-fn look_schemas_carry_fields_and_round_trip() {
+fn module_tokens_carry_fields_and_round_trip() {
     let mut registry = Registry::ui_set("ds/native");
-    registry.look_schemas([kit_schema()]);
+    registry.module_tokens(kit_tokens());
     let described = SetDescription::of(&registry).unwrap();
-    assert_eq!(described.look_schemas, [kit_schema()]);
+    assert_eq!(described.module_tokens, [kit_tokens()]);
     let text = Description::of(std::slice::from_ref(&registry)).to_json();
     let value: Value = serde_json::from_str(&text).unwrap();
-    let schemas = &value["sets"][0]["lookSchemas"];
-    assert_eq!(schemas[0]["library"], "ds/native");
-    assert_eq!(schemas[0]["component"], "Banner");
-    assert_eq!(schemas[0]["fields"][0]["fieldType"], "color");
-    assert_eq!(schemas[0]["fields"][1]["fieldType"], "number");
-    assert!(value["lookSchemas"].as_array().unwrap().len() >= 2);
+    let entries = &value["sets"][0]["moduleTokens"];
+    assert_eq!(entries[0]["module"], "ds-native");
+    assert_eq!(entries[0]["label"], "DS Native");
+    assert_eq!(entries[0]["themeJson"], kit_tokens().theme_json);
+    assert_eq!(value["moduleTokens"].as_array().unwrap().len(), 1);
     let read = Description::from_json(&text).unwrap();
-    assert_eq!(read.sets[0].look_schemas, described.look_schemas);
+    assert_eq!(read.sets[0].module_tokens, described.module_tokens);
+    assert_eq!(read.module_tokens, [kit_tokens()]);
 }
 
 #[test]

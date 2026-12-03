@@ -1103,8 +1103,8 @@ pub struct Registry {
     theme_documents: Arc<Vec<RegisteredTheme>>,
     /// The fallback documents ([`Registry::fallback_theme_document`]).
     fallback_documents: Arc<Vec<RegisteredTheme>>,
-    /// The component look schemas its components export ([`Registry::look_schemas`]).
-    look_schemas: Arc<Vec<super::ComponentLookSchema>>,
+    /// The default module tokens its sets register ([`Registry::module_tokens`]).
+    module_tokens: Arc<Vec<super::ModuleTokens>>,
     /// Makes the views' built-in scroll bars ([`Registry::scrollbars_from`]).
     scrollbars: Option<ScrollbarSource>,
     /// The UI sets served under paths of this one's specifier
@@ -1589,7 +1589,9 @@ impl Registry {
                     }
                 }
             }
-            out.look_schemas(set.look_schemas.iter().cloned());
+            for mt in set.module_tokens.iter() {
+                out.module_tokens(mt.clone());
+            }
             out.scrollbars = out.scrollbars.or(set.scrollbars);
             Arc::make_mut(&mut out.setups).extend(set.setups.iter().cloned());
             let fakes = Arc::make_mut(&mut out.fakes);
@@ -2013,29 +2015,20 @@ impl Registry {
         (document, unused)
     }
 
-    /// Registers the component look schemas the set's components export,
-    /// recorded into `.nsh/rust/description.json` under `"lookSchemas"`.
-    /// Duplicate `(library, component)` entries are deduplicated (keeping the
-    /// first).
-    pub fn look_schemas(
-        &mut self,
-        schemas: impl IntoIterator<Item = super::ComponentLookSchema>,
-    ) -> &mut Self {
-        let list = Arc::make_mut(&mut self.look_schemas);
-        for schema in schemas {
-            if !list
-                .iter()
-                .any(|s| s.library == schema.library && s.component == schema.component)
-            {
-                list.push(schema);
-            }
+    /// Registers a module's default design token document, recorded into
+    /// `.nsh/rust/description.json` under `"moduleTokens"`.
+    /// Duplicate `module` entries are deduplicated (keeping the first).
+    pub fn module_tokens(&mut self, tokens: super::ModuleTokens) -> &mut Self {
+        let list = Arc::make_mut(&mut self.module_tokens);
+        if !list.iter().any(|existing| existing.module == tokens.module) {
+            list.push(tokens);
         }
         self
     }
 
-    /// The component look schemas registered ([`Registry::look_schemas`]).
-    pub fn registered_look_schemas(&self) -> &[super::ComponentLookSchema] {
-        &self.look_schemas
+    /// The module default tokens registered ([`Registry::module_tokens`]).
+    pub fn registered_module_tokens(&self) -> &[super::ModuleTokens] {
+        &self.module_tokens
     }
 
     /// The files [`Registry::assets`] and [`Registry::assets_for`] ship, for

@@ -8613,6 +8613,7 @@ panic = \"abort\"
         let text = |sets: Vec<SetDescription>| {
             Description {
                 nsh: super::VERSION.into(),
+                module_tokens: Vec::new(),
                 sets,
             }
             .to_json()

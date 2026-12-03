@@ -38,6 +38,8 @@ pub(crate) struct Manifest {
     pub platform: Option<String>,
     /// Its `#[native_module]` specifier: a Rust nshm.
     pub module: Option<String>,
+    /// Optional default theme document path, relative to its directory (`"tokens"`).
+    pub tokens: Option<String>,
 }
 
 impl Manifest {
@@ -55,7 +57,10 @@ impl Manifest {
                 Err(_) => None,
             };
         let config = config.filter(|c| {
-            cargo.is_none() || c.get("exports").is_some() || c.get("platform").is_some()
+            cargo.is_none()
+                || c.get("exports").is_some()
+                || c.get("platform").is_some()
+                || c.get("tokens").is_some()
         });
         let (mut name, mut version, mut module) = (None, None, None);
         if let Some(cargo) = &cargo {
@@ -95,6 +100,7 @@ impl Manifest {
                 Vec::new(),
                 None,
                 module,
+                None,
             );
         };
         let field = |key: &str| config.get(key).and_then(|v| v.as_str()).map(str::to_owned);
@@ -130,6 +136,11 @@ impl Manifest {
             );
         }
         let platform = field("platform");
+        let tokens = match config.get("tokens") {
+            None => None,
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(_) => bail!("{what}: nsh.json: \"tokens\" must be a relative file path string"),
+        };
         Self::finish(
             dir,
             what,
@@ -139,6 +150,7 @@ impl Manifest {
             dependencies,
             platform,
             module,
+            tokens,
         )
     }
 
@@ -152,6 +164,7 @@ impl Manifest {
         dependencies: Vec<Dep>,
         platform: Option<String>,
         module: Option<String>,
+        tokens: Option<String>,
     ) -> anyhow::Result<Self> {
         let name = name.with_context(|| format!("{what}: nsh.json has no \"name\""))?;
         if !is_package_name(&name) {
@@ -177,6 +190,17 @@ impl Manifest {
                 bail!("{what}: exports: {specifier}: no file {file}");
             }
         }
+        if let Some(tokens_file) = &tokens {
+            if tokens_file.is_empty()
+                || Path::new(tokens_file).is_absolute()
+                || tokens_file.split(['/', '\\']).any(|p| p == "..")
+            {
+                bail!("{what}: tokens: {tokens_file:?} is not a file inside the nshm");
+            }
+            if !dir.join(tokens_file).is_file() {
+                bail!("{what}: tokens: no file {tokens_file}");
+            }
+        }
         if let Some(p) = &platform {
             if !dir.join("Cargo.toml").is_file() {
                 bail!("{what}: \"platform\" is for an nshm with Rust (it builds the platform)");
@@ -192,6 +216,7 @@ impl Manifest {
             dependencies,
             platform,
             module,
+            tokens,
         })
     }
 }
@@ -508,6 +533,39 @@ mod tests {
         fs::write(d.join("Cargo.toml"), manifest("<0.1")).unwrap();
         let err = Manifest::read(&d, "acme-gauge").unwrap_err().to_string();
         assert!(err.contains("nsh-core"), "{err}");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn nshm_tokens_field_is_read_and_validated() {
+        let d = dir("tokens");
+        fs::create_dir_all(d.join("tokens")).unwrap();
+        fs::write(d.join("src/index.tsx"), "export const a = 1;").unwrap();
+        fs::write(d.join("tokens/default.theme.json"), r#"{ "tokens": {} }"#).unwrap();
+        fs::write(
+            d.join("nsh.json"),
+            r#"{ "name": "acme-ui", "version": "1.0.0", "tokens": "tokens/default.theme.json",
+                "exports": { "acme-ui": "src/index.tsx" } }"#,
+        )
+        .unwrap();
+        let m = Manifest::read(&d, "acme-ui").unwrap();
+        assert_eq!(m.tokens.as_deref(), Some("tokens/default.theme.json"));
+
+        for bad in [
+            r#""../escape.theme.json""#,
+            r#""tokens/missing.theme.json""#,
+            r#""""#,
+            r#"123"#,
+        ] {
+            fs::write(
+                d.join("nsh.json"),
+                format!(
+                    r#"{{ "name": "acme-ui", "version": "1.0.0", "tokens": {bad}, "exports": {{ "acme-ui": "src/index.tsx" }} }}"#
+                ),
+            )
+            .unwrap();
+            assert!(Manifest::read(&d, "acme-ui").is_err(), "{bad}");
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 }

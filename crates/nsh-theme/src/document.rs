@@ -240,7 +240,7 @@ impl ThemeDocument {
     }
 }
 
-/// A token: its value type, its value, and an optional path and doc.
+/// A token: its value type, its value, and optional path, doc, hidden flag, and scopes.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Token {
@@ -252,16 +252,24 @@ pub struct Token {
     pub path: Option<String>,
     /// The optional `doc`.
     pub doc: Option<String>,
+    /// When `true`, the token stays resolvable and editable in token tools
+    /// but is hidden from visual property pickers. Omitted in JSON when `false`.
+    pub hidden: bool,
+    /// Optional property scopes (e.g. `"FRAME_FILL"`, `"GAP"`, `"CORNER_RADIUS"`).
+    /// Empty means match by `value_type`. Omitted in JSON when empty.
+    pub scopes: Vec<String>,
 }
 
 impl Token {
-    /// A token of `value_type` with `value`, no path and no doc.
+    /// A token of `value_type` with `value`, no path, no doc, not hidden, and no scopes.
     pub fn new(value_type: ValueType, value: Value) -> Self {
         Self {
             value_type,
             value,
             path: None,
             doc: None,
+            hidden: false,
+            scopes: Vec::new(),
         }
     }
 
@@ -274,6 +282,18 @@ impl Token {
     /// The token with this `doc`.
     pub fn with_doc(mut self, doc: impl Into<String>) -> Self {
         self.doc = Some(doc.into());
+        self
+    }
+
+    /// The token with this `hidden` flag.
+    pub fn with_hidden(mut self, hidden: bool) -> Self {
+        self.hidden = hidden;
+        self
+    }
+
+    /// The token with these `scopes`.
+    pub fn with_scopes(mut self, scopes: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.scopes = scopes.into_iter().map(Into::into).collect();
         self
     }
 }

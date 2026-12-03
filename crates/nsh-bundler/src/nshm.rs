@@ -99,6 +99,55 @@ pub fn modules(app: &Path) -> Result<Vec<(String, String)>, String> {
         .collect())
 }
 
+/// The default theme documents of the nshm the lock in `app` (the directory
+/// of `nsh.json`) holds: each package name with its resolved token file path.
+/// Empty without a lock; an error for a lock this NSH cannot read or a token
+/// file that is not installed.
+pub fn tokens(app: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let Ok(text) = std::fs::read_to_string(app.join(LOCK)) else {
+        return Ok(Vec::new());
+    };
+    let lock: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{LOCK} is not JSON: {e}"))?;
+    let Some(packages) = lock.get("packages").and_then(|p| p.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for package in packages {
+        let Some(tokens_val) = package.get("tokens") else {
+            continue;
+        };
+        let name = package["name"].as_str().unwrap_or_default();
+        let Some(file) = tokens_val.as_str() else {
+            return Err(format!("{LOCK}: {name}: \"tokens\" is not a path"));
+        };
+        if file.is_empty()
+            || Path::new(file).is_absolute()
+            || file.split(['/', '\\']).any(|p| p == "..")
+        {
+            return Err(format!(
+                "{LOCK}: {name}: tokens: {file:?} is not a relative file inside the nshm"
+            ));
+        }
+        let dir = match (package["path"].as_str(), package["dir"].as_str()) {
+            (Some(path), _) => app.join(path),
+            (None, Some(dir)) => installed_dir()
+                .ok_or("no home directory to find nshm in: set NSH_HOME")?
+                .join(dir),
+            (None, None) => return Err(format!("{LOCK}: {name} has no \"dir\"")),
+        };
+        let path = dir.join(file);
+        if !path.is_file() {
+            return Err(format!(
+                "{name}: {} is not installed (run an nsh command in the app to install what {LOCK} names)",
+                path.display()
+            ));
+        }
+        out.push((name.to_owned(), path));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,12 +158,15 @@ mod tests {
         let ui = std::env::temp_dir().join("nsh-nshm-exports-ui");
         std::fs::create_dir_all(&app).unwrap();
         std::fs::create_dir_all(ui.join("src")).unwrap();
+        std::fs::create_dir_all(ui.join("tokens")).unwrap();
         std::fs::write(ui.join("src/index.tsx"), "export const x = 1;").unwrap();
+        std::fs::write(ui.join("tokens/default.theme.json"), r#"{ "tokens": {} }"#).unwrap();
         assert!(exports(&app).unwrap().is_empty());
+        assert!(tokens(&app).unwrap().is_empty());
         std::fs::write(
             app.join(LOCK),
             r#"{ "version": 2, "packages": [
-                { "name": "acme-ui", "path": "../nsh-nshm-exports-ui", "exports": { "acme-ui": "src/index.tsx" } },
+                { "name": "acme-ui", "path": "../nsh-nshm-exports-ui", "exports": { "acme-ui": "src/index.tsx" }, "tokens": "tokens/default.theme.json" },
                 { "name": "acme-gauge", "path": "../nsh-nshm-exports-ui", "module": "acme-gauge" }
             ] }"#,
         )
@@ -123,6 +175,10 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, "acme-ui");
         assert!(found[0].1.ends_with("src/index.tsx"));
+        let found_tokens = tokens(&app).unwrap();
+        assert_eq!(found_tokens.len(), 1);
+        assert_eq!(found_tokens[0].0, "acme-ui");
+        assert!(found_tokens[0].1.ends_with("tokens/default.theme.json"));
         assert_eq!(
             modules(&app).unwrap(),
             [("acme-gauge".to_owned(), "acme-gauge".to_owned())]
@@ -135,6 +191,22 @@ mod tests {
         )
         .unwrap();
         assert!(exports(&app).unwrap_err().contains("not installed"));
+        std::fs::write(
+            app.join(LOCK),
+            r#"{ "version": 2, "packages": [
+                { "name": "acme-ui", "path": "../nsh-nshm-exports-ui", "tokens": "tokens/missing.theme.json" }
+            ] }"#,
+        )
+        .unwrap();
+        assert!(tokens(&app).unwrap_err().contains("not installed"));
+        std::fs::write(
+            app.join(LOCK),
+            r#"{ "version": 2, "packages": [
+                { "name": "acme-ui", "path": "../nsh-nshm-exports-ui", "tokens": "../escape.theme.json" }
+            ] }"#,
+        )
+        .unwrap();
+        assert!(tokens(&app).unwrap_err().contains("not a relative file"));
         std::fs::remove_dir_all(&app).unwrap();
         std::fs::remove_dir_all(&ui).unwrap();
     }

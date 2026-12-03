@@ -962,6 +962,7 @@ mod tests {
             dir: None,
             module: Some(name.into()),
             exports: Default::default(),
+            tokens: None,
             platform: None,
             dependencies: dependencies.iter().map(|d| (*d).to_owned()).collect(),
         };

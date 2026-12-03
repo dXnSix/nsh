@@ -1,17 +1,13 @@
-//! A UI set that registers a component look schema (`Banner`).
+//! A UI set that registers module default tokens.
 
-use nsh_core::{
-    element::{ComponentLookSchema, LookFieldSchema, LookFieldType},
-    prelude::*,
-};
+use nsh_core::{element::ModuleTokens, prelude::*};
 
-/// The crate's UI set (`nsh.json` `"rust"`): its look schemas.
+/// The crate's UI set (`nsh.json` `"rust"`): its module tokens.
 #[native_module("theme-format-role-app/native")]
 fn native(registry: &mut Registry) {
-    registry.look_schemas([ComponentLookSchema {
-        library: "theme-format-role-app/native".into(),
-        component: "Banner".into(),
-        axes: Vec::new(),
-        fields: vec![LookFieldSchema::new("background", LookFieldType::Color)],
-    }]);
+    registry.module_tokens(ModuleTokens::new(
+        "theme-format-role-app",
+        "Role App",
+        r##"{ "tokens": { "banner.background": { "kind": "color", "value": "#ffffff" } } }"##,
+    ));
 }
