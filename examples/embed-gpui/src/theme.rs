@@ -32,7 +32,7 @@ fn color(c: Hsla) -> nsh_platform_gpui::Hsla {
 /// A GPUI color in the theme format's form: `#rrggbb`, with its alpha
 /// (`#rrggbbaa`) below full opacity.
 fn hex(c: Hsla) -> String {
-    let Color(rgba) = Color::from(color(c));
+    let rgba = Color::from(color(c)).to_srgb_u32();
     if rgba & 0xff == 0xff {
         format!("#{:06x}", rgba >> 8)
     } else {
