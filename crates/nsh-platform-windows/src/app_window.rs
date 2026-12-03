@@ -2651,6 +2651,12 @@ mod tests {
             target_scale: Cell::new(0.0),
             pixels: Cell::new((320, 240)),
             scale: Cell::new(1.0),
+            #[cfg(feature = "dev")]
+            viewport: Cell::new(None),
+            #[cfg(feature = "dev")]
+            presented_viewport: Cell::new(None),
+            #[cfg(feature = "dev")]
+            retired_swaps: RefCell::default(),
             prepared_size: Cell::new(None),
             invalid: Cell::new(false),
             painting: Cell::new(false),
