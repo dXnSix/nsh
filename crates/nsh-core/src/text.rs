@@ -2368,7 +2368,7 @@ mod tests {
     #[test]
     fn only_the_root_struts_layout_metrics_compare() {
         let root = ResolvedTextStyle {
-            color: Color(0xff00_00ff),
+            color: Color::from_srgb_u32(0xff00_00ff),
             font_size: px(14.0),
             line_height: px(22.75),
             letter_spacing: px(2.0),
@@ -2383,7 +2383,7 @@ mod tests {
         a.paragraph_strut = Some(root);
         let mut b = a.clone();
         b.paragraph_strut = Some(ResolvedTextStyle {
-            color: Color(0x0000_ffff),
+            color: Color::from_srgb_u32(0x0000_ffff),
             letter_spacing: Points::ZERO,
             decoration: TextDecoration::default(),
             transform: TextTransform::Uppercase,
