@@ -137,6 +137,11 @@ pub fn children_owner(host: crate::NodeId) -> Option<Owner> {
     with_data(|d| d.children_owners.get(&host).copied()).filter(Owner::is_live)
 }
 
+/// The hosts of the paused views ([`Owner::pause_with`]).
+pub(crate) fn paused_hosts() -> Vec<crate::NodeId> {
+    graph().paused_views()
+}
+
 /// The component on `host` goes: what was kept of it here.
 pub(crate) fn forget_component(host: crate::NodeId) {
     with_data(|d| {
@@ -1371,6 +1376,28 @@ impl Owner {
         }
         if let (Some(root), Some(keeper)) = (self.0, owner.0) {
             r::dispose_with(Rust, root.id, keeper.id);
+        }
+    }
+
+    /// Pauses this root, the view of `host`, once `owner` goes, before what
+    /// `owner` made does: nothing under it runs until it is let go on
+    /// ([`Self::resume`]) or disposed. Nothing when either is gone.
+    pub(crate) fn pause_with(&self, owner: Owner, host: crate::NodeId) {
+        if !self.is_live() || !owner.is_live() {
+            return;
+        }
+        if let (Some(root), Some(keeper)) = (self.0, owner.0) {
+            r::pause_with(Rust, root.id, keeper.id, host);
+        }
+    }
+
+    /// Lets it go on after [`Self::pause_with`] paused it: what was due
+    /// under it meanwhile runs.
+    pub(crate) fn resume(&self) {
+        if let Some(root) = self.0
+            && self.is_live()
+        {
+            r::resume(Rust, root.id);
         }
     }
 

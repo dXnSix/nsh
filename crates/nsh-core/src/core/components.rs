@@ -3205,7 +3205,7 @@ impl<M: TextEngine> Core<M> {
             let changed = self.drain_views();
             let rendered = self.render_dirty();
             let failed = self.report_failures();
-            let woke = self.wake_waiting();
+            let woke = self.wake_waiting() | self.resume_placed();
             let called = self.run_parked_methods();
             if !changed && !rendered && !failed && !woke && !called && !self.run_after_render() {
                 break;
@@ -3454,6 +3454,57 @@ impl<M: TextEngine> Core<M> {
     /// Whether node `id` is in the root's tree.
     fn id_in_tree(&self, id: NodeId) -> bool {
         self.key(id).is_ok_and(|k| self.in_tree(k))
+    }
+
+    /// The views paused with the component they were placed in
+    /// ([`crate::element::Owner::pause_with`]) that are placed again go on,
+    /// with the component they are in now; whether there were any.
+    fn resume_placed(&mut self) -> bool {
+        let mut resumed = false;
+        for host in crate::element::reactive::paused_hosts() {
+            let Some(Inner::Component(inner)) =
+                self.components.instances.get(&host).map(|i| &i.inner)
+            else {
+                continue;
+            };
+            let Some(owner) = inner.owner() else {
+                continue;
+            };
+            if !self.id_in_tree(host) {
+                continue;
+            }
+            // Still where the one that went placed it: the view that made
+            // that one places it again, or takes it out, in this commit.
+            let Some(keeper) = self.keeper_above(host) else {
+                continue;
+            };
+            owner.pause_with(keeper, host);
+            owner.resume();
+            resumed = true;
+        }
+        resumed
+    }
+
+    /// The view of the nearest component above `host`, as
+    /// [`Self::owner_above`] has it (none for a cell's row, or with no
+    /// component above); `None` while that view is gone or not made yet.
+    fn keeper_above(&self, host: NodeId) -> Option<crate::element::Owner> {
+        let mut key = self.key(host).ok();
+        while let Some(k) = key {
+            let parent = self.nodes[k as usize].parent;
+            if parent == super::NO_KEY {
+                break;
+            }
+            key = Some(parent);
+            let id = self.base_of(self.nodes[parent as usize].id);
+            if let Some(inst) = self.components.instances.get(&id) {
+                return match &inst.inner {
+                    Inner::Component(inner) => inner.owner().filter(|o| o.is_live()),
+                    _ => Some(crate::element::Owner::detached()),
+                };
+            }
+        }
+        Some(crate::element::Owner::detached())
     }
 
     /// The views that waited for the tree and are in it now are made;

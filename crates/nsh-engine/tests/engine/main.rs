@@ -65,6 +65,7 @@ mod package;
 mod parity;
 mod platform;
 mod process;
+mod replaced_component;
 mod runtime;
 mod rust_animation;
 mod rust_app;
