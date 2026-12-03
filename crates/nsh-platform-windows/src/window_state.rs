@@ -646,7 +646,11 @@ pub(crate) fn opening_rect(
         // host's size and origin, which a small or scaled display has no
         // room for).
         let work = screen.display.visible_bounds;
-        let content = fit_size(content, work.size, (l, t, r, b));
+        let content = if opens_on_a_display() {
+            fit_size(content, work.size, (l, t, r, b))
+        } else {
+            content
+        };
         let (outer_w, outer_h) = (l + content.width + r, t + content.height + b);
         let area = center_on.unwrap_or(work);
         let at = match origin {
@@ -669,6 +673,17 @@ pub(crate) fn opening_rect(
     })
 }
 
+/// Whether windows open where the user sees them, and so fit a display. Not
+/// in a design tool, whose windows are as large as their content and lie
+/// beside the displays (`crate::design`).
+fn opens_on_a_display() -> bool {
+    #[cfg(feature = "dev")]
+    let design = crate::design::active();
+    #[cfg(not(feature = "dev"))]
+    let design = false;
+    !design
+}
+
 /// `content` (points) shrunk where it and its shown frame `frame` (left,
 /// top, right, bottom points) are larger than a work area of `area`.
 fn fit_size(
@@ -688,6 +703,9 @@ fn fit_size(
 /// does not fit there: the first window takes the size of the host it is
 /// made from, which a small or scaled display does not have room for.
 pub(crate) fn open_in_work_area(hwnd: HWND, content: nsh_core::geometry::Size<Points>) {
+    if !opens_on_a_display() {
+        return;
+    }
     let Some(rect) = visible_rect(hwnd) else {
         return;
     };
