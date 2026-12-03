@@ -1815,10 +1815,7 @@ fn lerp(a: Color, b: Color, t: f32) -> Color {
     let (a, b) = (a.to_srgb_u32(), b.to_srgb_u32());
     let mut out = 0u32;
     for shift in [24, 16, 8, 0] {
-        let (x, y) = (
-            ((a >> shift) & 0xff) as f32,
-            ((b >> shift) & 0xff) as f32,
-        );
+        let (x, y) = (((a >> shift) & 0xff) as f32, ((b >> shift) & 0xff) as f32);
         out |= ((x + (y - x) * t).round() as u32 & 0xff) << shift;
     }
     Color::from_srgb_u32(out)
@@ -2711,7 +2708,9 @@ mod tests {
                 CanvasOp::Stroke(None),
             ]);
         }
-        ops.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xc8a050ff))));
+        ops.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(
+            0xc8a050ff,
+        ))));
         for i in 0..nodes {
             let (x, y) = at(i);
             ops.extend([

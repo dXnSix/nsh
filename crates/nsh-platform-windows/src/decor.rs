@@ -688,7 +688,12 @@ fn bake(
     layer::with_context(gfx, |dc| {
         let paint = record_fill(dc, scale, shape, color)?;
         let mask = match mask {
-            Some(m) => Some(record_fill(dc, scale, m, Color::from_srgb_u32(0xffff_ffff))?),
+            Some(m) => Some(record_fill(
+                dc,
+                scale,
+                m,
+                Color::from_srgb_u32(0xffff_ffff),
+            )?),
             None => None,
         };
         // SAFETY: COM calls on the offscreen context and its own target;

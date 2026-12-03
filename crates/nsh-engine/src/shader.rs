@@ -1457,7 +1457,10 @@ mod tests {
                return vec4f(0.0, 0.0, 1.0, 0.5);\n\
              }",
             &[
-                ("color", UniformValue::Color(Color::from_srgb_u32(0xff0000ff))),
+                (
+                    "color",
+                    UniformValue::Color(Color::from_srgb_u32(0xff0000ff)),
+                ),
                 ("split", UniformValue::Number(0.5)),
             ],
         )));

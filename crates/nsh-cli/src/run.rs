@@ -459,7 +459,8 @@ pub(crate) fn run(
         | Target::Tui => None,
     };
     // The host it starts connects by itself: no addresses to show.
-    let session = DevSession::start_with_context(entry, listen, release, limits, idiom, context, None)?;
+    let session =
+        DevSession::start_with_context(entry, listen, release, limits, idiom, context, None)?;
     let host = crate::runtime::file(target.platform(), false)?;
     let mut args = vec!["--dev-server".to_owned(), session.local_url()];
     if trace {
@@ -594,7 +595,8 @@ fn run_web(
 ) -> anyhow::Result<()> {
     // Built first in a checkout: the session serves the runtime it finds.
     crate::runtime::web(crate::runtime::WebKind::Dev, true)?.context("no web runtime")?;
-    let session = DevSession::start_with_context(entry, listen, release, limits, idiom, context, None)?;
+    let session =
+        DevSession::start_with_context(entry, listen, release, limits, idiom, context, None)?;
     session.print_web_url();
     session.watch(|| Ok(false))
 }
@@ -613,7 +615,8 @@ fn run_tizen_web(
     context: nsh_core::element::BuildContext,
 ) -> anyhow::Result<()> {
     crate::runtime::web(crate::runtime::WebKind::Dev, true)?.context("no web runtime")?;
-    let session = DevSession::start_with_context(entry, listen, release, limits, None, context, None)?;
+    let session =
+        DevSession::start_with_context(entry, listen, release, limits, None, context, None)?;
     session.serve_tv_page()?;
     crate::tizen_web::run_dev(entry, &session.device_web_url(), device)?;
     session.print_web_url();
@@ -987,7 +990,8 @@ fn run_tui(
     fs::create_dir_all(work)?;
     let path = work.join("tui.log");
     let building = ui::Step::start(format!("building {}", ui::path(entry)));
-    let session = DevSession::start_with_context(entry, listen, release, limits, None, context, None)?;
+    let session =
+        DevSession::start_with_context(entry, listen, release, limits, None, context, None)?;
     building.finish();
     // A Rust root also uses the development host, which receives the Root event.
     let host = crate::runtime::test_host(Platform::Tui)?;

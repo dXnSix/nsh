@@ -888,7 +888,9 @@ mod tests {
         for i in 0..n {
             let x = (i * 7919 % 1500) as f32 + 0.3;
             let y = (i * 104_729 % 1000) as f32 + 0.6;
-            ops.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(colors[i % 4]))));
+            ops.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(
+                colors[i % 4],
+            ))));
             ops.push(CanvasOp::FillRect([c(x), c(y), c(23.5), c(17.25)]));
         }
         ops.push(CanvasOp::Restore);
@@ -1229,11 +1231,15 @@ mod tests {
                     ops.push(CanvasOp::Restore);
                 }
                 7 => {
-                    ops.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x3060d0c0))));
+                    ops.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(
+                        0x3060d0c0,
+                    ))));
                     ops.push(CanvasOp::FillRect([c(x), c(y), c(30.5), c(12.25)]));
                 }
                 8 => {
-                    ops.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xe0e0e0ff))));
+                    ops.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(
+                        0xe0e0e0ff,
+                    ))));
                     ops.push(CanvasOp::FillText {
                         text: format!("Node {}", i % 97).into(),
                         x: c(x),
@@ -1242,7 +1248,9 @@ mod tests {
                     });
                 }
                 _ => {
-                    ops.push(CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(0x806040ff))));
+                    ops.push(CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(
+                        0x806040ff,
+                    ))));
                     ops.push(CanvasOp::LineWidth(c(2.0)));
                     ops.push(CanvasOp::BeginPath);
                     ops.push(CanvasOp::Path(PathOp::MoveTo(c(x), c(y))));

@@ -405,8 +405,11 @@ fn finish_update(cx: Ctx, ran: &[String]) -> Vec<V> {
     // A design tool draws again what the modules that ran show, by the
     // keys their stamps have (a module without JSX has none: what shows
     // it is in an importer that ran too).
-    let keys: BTreeSet<String> =
-        with(cx, |h| ran.iter().filter_map(|id| h.keys.get(id).cloned()).collect());
+    let keys: BTreeSet<String> = with(cx, |h| {
+        ran.iter()
+            .filter_map(|id| h.keys.get(id).cloned())
+            .collect()
+    });
     nsh_core::runtime::design::hot_updated(&keys.into_iter().collect::<Vec<_>>());
     with(cx, |h| {
         h.forced = false;

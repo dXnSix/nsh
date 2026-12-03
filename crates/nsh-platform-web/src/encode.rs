@@ -2202,7 +2202,10 @@ mod tests {
     #[test]
     fn css_color_serializes_wide_gamut_as_display_p3() {
         assert_eq!(css_color(Color::from_srgb_u32(0xff00_00ff)), "#ff0000");
-        assert_eq!(css_color(Color::from_srgb_u32(0x1122_3380)), "rgba(17,34,51,0.502)");
+        assert_eq!(
+            css_color(Color::from_srgb_u32(0x1122_3380)),
+            "rgba(17,34,51,0.502)"
+        );
         let p3_red = Color::from_display_p3(1.0, 0.0, 0.0, 1.0);
         assert!(p3_red.is_wide_gamut());
         assert_eq!(css_color(p3_red), "color(display-p3 1.0000 0.0000 0.0000)");

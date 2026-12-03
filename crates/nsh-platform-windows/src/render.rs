@@ -3233,7 +3233,8 @@ mod tests {
             gfx.dc.SetTarget(&back);
             gfx.dc.BeginDraw();
             gfx.dc.SetTransform(&Matrix3x2::identity());
-            gfx.dc.Clear(Some(&color_f(Color::from_srgb_u32(0xff00_00ff))));
+            gfx.dc
+                .Clear(Some(&color_f(Color::from_srgb_u32(0xff00_00ff))));
             if old_way {
                 let mut cx = DrawCx::new(gfx, 1.0, false, 0.0).unwrap();
                 cx.push_clip_geometry(&rects_geometry(gfx, areas).unwrap(), union_rect(areas));
