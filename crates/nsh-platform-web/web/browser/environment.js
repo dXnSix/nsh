@@ -51,6 +51,9 @@ export function createEnvironment(reactive, invoke, dom) {
     return signal;
   };
   const bump = signal => signal.update(value => value + 1);
+  // What the user last gave the page input with, as the engine reports it
+  // (`setInputModality`): none before any.
+  const inputModality = reactive.signal(null);
   const insets = reactive.context(() => fields.safeArea());
   // `select` as nsh-js's `platform_select`: the platform's name, then the
   // OS's key, then `tv` on a TV, then `desktop` / `mobile`, then `default`
@@ -132,6 +135,7 @@ export function createEnvironment(reactive, invoke, dom) {
     // so no stats either.
     fpsEnabled: () => false,
     perfStats: () => null,
+    inputModality: () => inputModality(),
   };
   const accessibility = { reduceMotion: () => fields.reduceMotion(), screenReaderEnabled: () => fields.screenReader() };
   // nsh-js's `appInfo` (`env.rs`): what the build wrote, handed over by
@@ -233,6 +237,7 @@ export function createEnvironment(reactive, invoke, dom) {
     // The engine's new tokens (`Host::set_tokens`): what read them follows.
     changedTokens,
     changedAppearance,
+    setInputModality(modality) { if (reactive.untracked(inputModality) !== modality) inputModality.set(modality); },
     // `setLocale`'s language, shown at once; the engine's next environment
     // carries it too.
     showLocale(tag) {

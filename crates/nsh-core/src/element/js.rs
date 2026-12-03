@@ -317,6 +317,17 @@ pub trait JsHost {
         drop(f);
         Err(PropError("a function cannot be made here".into()))
     }
+    /// A signal of JS's reactive graph holding `value` (taken), and a
+    /// function writing it (`(value) => boolean`: `false` once JS let the
+    /// signal go; it does not keep the signal alive): what a Rust
+    /// [`super::Signal`] returned to JS reads as, and a signal a call makes
+    /// for Rust to write ([`super::JsSignal`]). A host without a reactive
+    /// graph refuses.
+    #[doc(hidden)]
+    fn new_signal(&self, value: JsRaw) -> Result<(JsRaw, JsRaw), PropError> {
+        self.free(value);
+        Err(PropError("a reactive value cannot cross to JS here".into()))
+    }
     /// The JS object of `instance`: the one it has, or a new one of its
     /// class.
     fn wrap(&self, instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError>;
@@ -371,14 +382,6 @@ pub trait JsHost {
     fn on_cleanup(&self, f: Box<dyn FnOnce()>) -> Box<dyn FnOnce()> {
         drop(f);
         Box::new(|| {})
-    }
-
-    /// A new signal of the VM holding `value` (borrowed), owned: a callable
-    /// object JS reads it by, with a bound `set` (`CallCx::signal`). A host
-    /// without signals refuses.
-    fn new_signal(&self, value: JsRaw) -> Result<JsRaw, PropError> {
-        let _ = value;
-        Err(PropError("a signal cannot be made here".into()))
     }
 
     /// Whether a JS reactive owner owns the call (`CallCx::has_owner`): a

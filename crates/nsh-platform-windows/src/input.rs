@@ -839,6 +839,12 @@ fn update_hover_tracking(surface: &Surface, view: &NshView) {
 /// component's handlers, alive until a collection.
 pub(crate) fn removed(surface: &Surface, view: &NshView) {
     let input = &surface.input;
+    if matches!(
+        view.state().style.cursor,
+        nsh_core::Cursor::Grab | nsh_core::Cursor::Grabbing
+    ) {
+        input.cursor_changed.set(true);
+    }
     let mut left = Vec::new();
     input.hovered.borrow_mut().retain(|v| {
         let inside = holds(view, v);
@@ -1954,6 +1960,12 @@ fn down(
         Some(Item::Hosted(..)) => {
             crate::keyboard::blur_window(surface, crate::app_window::window_of(surface, &hit.view))
         }
+        // A press in a `focusable(false)` view (a completion list, a format
+        // toolbar, a field's clear button) leaves the focus where it is, as
+        // on macOS and Linux: the field keeps its caret and selection.
+        _ if chain(&hit.view)
+            .iter()
+            .any(|v| v.state().props.focusable == Some(false)) => {}
         _ => {
             if let Some(target) = crate::keyboard::focus_target(surface, &hit.view) {
                 crate::keyboard::focus_pointer(surface, &target);
@@ -3372,6 +3384,23 @@ mod tests {
         // A press that starts a selection keeps the field focused, so
         // Ctrl+C copies the selection around it.
         click(200.0, 350.0);
+        assert_eq!(crate::text_input::focused(&surface), Some(field.clone()));
+        // A press in a `focusable(false)` row, on a button in it or on the
+        // row itself, keeps the field focused (#4001).
+        let row = view(
+            &surface.root,
+            6,
+            ViewKind::View,
+            rect(200.0, 0.0, 200.0, 40.0),
+        );
+        row.state_mut().props.focusable = Some(false);
+        let button = view(&row, 7, ViewKind::View, rect(0.0, 0.0, 100.0, 40.0));
+        button.state_mut().events.set(EventKind::Press, true);
+        click(10.0, 10.0);
+        assert_eq!(crate::text_input::focused(&surface), Some(field.clone()));
+        click(250.0, 20.0);
+        assert_eq!(crate::text_input::focused(&surface), Some(field.clone()));
+        click(350.0, 20.0);
         assert_eq!(crate::text_input::focused(&surface), Some(field.clone()));
         click(200.0, 200.0);
         assert_eq!(crate::text_input::focused(&surface), None);

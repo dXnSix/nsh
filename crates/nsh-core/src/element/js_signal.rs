@@ -15,7 +15,9 @@ use super::{Arg, Callback, ClassDef, JsHandle, JsHost, JsOwned, JsValue, PropErr
 /// else in the VM's next turn; once the VM is gone it does nothing. A clone
 /// is the same signal. It lives on the engine thread: it is not `Send`.
 pub struct JsSignal<T> {
+    /// The accessor JS reads, which keeps the signal.
     object: JsHandle,
+    /// What writes it (`JsHost::new_signal`'s).
     set: Callback<T>,
     value: PhantomData<fn(T)>,
 }
@@ -39,12 +41,11 @@ impl<T> fmt::Debug for JsSignal<T> {
 impl<T: JsValue + 'static> JsSignal<T> {
     /// A new signal of `host`'s VM holding `value`.
     pub(crate) fn new(host: &dyn JsHost, value: T) -> Result<Self, PropError> {
-        let value = value.to_js(host)?;
-        let object = JsOwned::new(host, host.new_signal(value.get().raw())?);
-        let setter = JsOwned::new(host, host.field(object.get().raw(), "set")?);
+        let (read, write) = host.new_signal(value.to_js(host)?.into_raw())?;
+        let (read, write) = (JsOwned::new(host, read), JsOwned::new(host, write));
         Ok(Self {
-            object: <JsHandle as JsValue>::from_js(object.get())?,
-            set: <Callback<T> as Arg>::from_js(setter.get())?,
+            object: <JsHandle as JsValue>::from_js(read.get())?,
+            set: <Callback<T> as Arg>::from_js(write.get())?,
             value: PhantomData,
         })
     }

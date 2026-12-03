@@ -639,8 +639,10 @@ token 随后不用 `dark:` 类名也会跟随。以角色而不是组件命名 t
 补丁修改令牌，即 `update_tokens(Patch::new().key(keys::ACTION, color))`（TSX 中是 `updateTheme({ values: { action: color } })`），用 `reset_tokens` 恢复；
 两者都和主题文件一样原生地重新设置样式。
 
-向外绘制的焦点环需要空间，带 `overflow: hidden`（`overflow-hidden`）的祖先会裁掉它。优先让布局留出空间；产品确实需要大量
-裁剪时，在控件内部绘制获得焦点的状态，不能悄悄消除键盘焦点。
+向外绘制的焦点环需要空间：会裁剪的祖先（`overflow: hidden`、滚动视图、列表）会裁掉超出其边缘的部分。视图处于焦点状态
+（`focus:`、`focus-visible:`、`focus-within:`）时，NSH 会对照这些祖先检查它向外的焦点环（`outline`、`ring-*`），会被裁掉的
+焦点环改画在视图边框内侧，键盘焦点不会消失。滚动视图按内容的边缘计算，而不是按可视区域。仍应优先让布局留出空间：
+画在内侧的焦点环会盖住控件边缘，也不如外侧醒目。
 
 ### 用户的字号就是应用的缩放
 

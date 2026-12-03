@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use nsh_core::{
-    Dialog, ResolvedTextStyle,
+    AlertDialogRequest, ResolvedTextStyle,
     element::ClipboardItem,
     geometry::{Point, Points, Size},
     platform::{ColorScheme, Lifecycle},
@@ -58,6 +58,11 @@ pub(crate) trait Driver: Send {
     /// Lifts the finger `drag_and_hold` left down.
     fn drop_held(&mut self) -> Result<(), String> {
         Err("`drop` runs headless and on Linux for now".into())
+    }
+    /// Several fingers at once, an action of each per tick (`app.touch`).
+    fn touch(&mut self, pointers: &[crate::TouchPointer]) -> Result<(), String> {
+        let _ = pointers;
+        Err(headless_only("touch"))
     }
     fn press_key(&mut self, keys: &str) -> Result<(), String>;
     /// Presses the TV remote's key named `key` (`crate::remote`).
@@ -142,7 +147,7 @@ pub(crate) trait Driver: Send {
     fn fast_forward(&mut self, time: Duration) -> Result<(), String>;
     fn set_system_time(&mut self, at: std::time::SystemTime) -> Result<(), String>;
     /// The oldest dialog not answered yet.
-    fn pending_dialog(&mut self) -> Option<Dialog>;
+    fn pending_dialog(&mut self) -> Option<AlertDialogRequest>;
     fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), String>;
     /// The oldest pick (`Picker.pickImages`, `Picker.pickFiles`) not answered yet; a real
     /// platform shows its picker and has none to answer.
@@ -189,7 +194,7 @@ pub(crate) trait Driver: Send {
         &mut self,
         selector: Option<&str>,
     ) -> Result<Option<nsh_dev::protocol::AccessibilityNode>, String>;
-    fn dialogs(&mut self) -> Result<Vec<Dialog>, String>;
+    fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, String>;
     /// The open context menu's actions, `None` when none is open.
     fn menu(&mut self) -> Result<Option<Vec<crate::menu::Entry>>, String>;
     fn clipboard(&mut self) -> Result<Option<String>, String>;
@@ -277,6 +282,9 @@ impl Driver for Headless {
     }
     fn drop_held(&mut self) -> Result<(), String> {
         Headless::drop_held(self)
+    }
+    fn touch(&mut self, pointers: &[crate::TouchPointer]) -> Result<(), String> {
+        Headless::touch(self, pointers)
     }
     fn press_key(&mut self, keys: &str) -> Result<(), String> {
         Headless::press_key(self, keys)
@@ -370,7 +378,7 @@ impl Driver for Headless {
     fn set_system_time(&mut self, at: std::time::SystemTime) -> Result<(), String> {
         Headless::set_system_time(self, at)
     }
-    fn pending_dialog(&mut self) -> Option<Dialog> {
+    fn pending_dialog(&mut self) -> Option<AlertDialogRequest> {
         Headless::pending_dialog(self).cloned()
     }
     fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), String> {
@@ -451,7 +459,7 @@ impl Driver for Headless {
             .accessibility(selector)?
             .map(crate::screen::protocol_accessibility))
     }
-    fn dialogs(&mut self) -> Result<Vec<Dialog>, String> {
+    fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, String> {
         self.catch_up();
         Ok(self.screen().dialogs().to_vec())
     }
@@ -863,7 +871,7 @@ impl Driver for Remote {
         };
         self.clock("setSystemTime", ClockChange::SetSystemTime { unix_ms })
     }
-    fn pending_dialog(&mut self) -> Option<Dialog> {
+    fn pending_dialog(&mut self) -> Option<AlertDialogRequest> {
         self.query(TestStep::PendingDialog).ok().flatten()
     }
     fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), String> {
@@ -950,7 +958,7 @@ impl Driver for Remote {
             ..ResolvedTextStyle::default()
         })
     }
-    fn dialogs(&mut self) -> Result<Vec<Dialog>, String> {
+    fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, String> {
         self.query(TestStep::Dialogs)
     }
     fn menu(&mut self) -> Result<Option<Vec<crate::menu::Entry>>, String> {

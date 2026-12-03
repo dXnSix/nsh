@@ -138,6 +138,16 @@ impl Native {
         }
     }
 
+    /// The view that represents this node to UIAccessibility and UI tests
+    /// (label, identifier, and accessibility focus): for `Input`, the hosted
+    /// `UITextField` / `UITextView` rather than its outer wrapper.
+    fn accessibility_view(&self) -> &UIView {
+        match self {
+            Native::Input(input) => input.editor_view(),
+            _ => self.view(),
+        }
+    }
+
     /// The view as a `NshView`, for views with app touch and accessibility
     /// properties.
     fn nsh(&self) -> Option<&NshView> {
@@ -763,6 +773,10 @@ pub(crate) struct Mounter {
     layout_animation: Option<LayoutAnimation>,
     /// Views created by the current batch (they appear, not move).
     created: Vec<NodeId>,
+    /// The inputs whose value from JS the current batch dropped as stale:
+    /// a selection JS set with it in the batch is stale too (its offsets
+    /// are for the text JS had, not for what the user typed since).
+    stale_values: Vec<NodeId>,
     /// Views fading out before their removal.
     disappearing: rustc_hash::FxHashSet<NodeId>,
     /// The scroll view edges views name (`ios={{ scrollEdgeElement }}`),
@@ -942,6 +956,7 @@ impl Mounter {
             keyboard_pending: false,
             layout_animation: None,
             created: Vec::new(),
+            stale_values: Vec::new(),
             disappearing: Default::default(),
             soft_edges: Vec::new(),
             frame_link: crate::animation::frame_link(&target_for_link),
@@ -1032,6 +1047,7 @@ impl Mounter {
             self.animate_appearing(&animation);
         }
         self.created.clear();
+        self.stale_values.clear();
         self.finish_navigation();
         self.apply_orientations();
         if backdrop_changed {
@@ -2140,12 +2156,15 @@ impl Mounter {
                 }
             }
             MountItem::InputValue { id, text, count } => {
-                if let Some(Slot {
-                    native: Native::Input(input),
-                    ..
-                }) = self.slot_mut(id)
-                {
-                    input.set_value(&text, count);
+                let stale = match self.slot_mut(id) {
+                    Some(Slot {
+                        native: Native::Input(input),
+                        ..
+                    }) => input.set_value(&text, count),
+                    _ => false,
+                };
+                if stale {
+                    self.stale_values.push(id);
                 }
             }
             MountItem::InputContent { id, content } => {
@@ -2273,6 +2292,10 @@ impl Mounter {
             if let Some(responder) = area {
                 responder.select_everything();
             }
+            return;
+        }
+        // A selection JS set with a value the input dropped as stale.
+        if matches!(command, Command::SetSelection { .. }) && self.stale_values.contains(&id) {
             return;
         }
         let Some(s) = self.slot(id) else { return };
@@ -2518,7 +2541,7 @@ impl Mounter {
                 crate::system::read_clipboard_files(id),
             ),
             (Command::AccessibilityFocus, native) => {
-                crate::system::accessibility_focus(native.view())
+                crate::system::accessibility_focus(native.accessibility_view())
             }
             (command, _) => log::warn!("{command:?} does not apply to view {id}"),
         }
@@ -5644,17 +5667,18 @@ impl Mounter {
                 // Scroll views and inputs: only what UIKit offers directly.
                 use objc2_ui_kit::{NSObjectUIAccessibility, UIAccessibilityIdentification};
                 let view = s.native.view();
+                let accessibility_view = s.native.accessibility_view();
                 let test_id = props
                     .test_id
                     .as_deref()
                     .map(objc2_foundation::NSString::from_str);
-                view.setAccessibilityIdentifier(test_id.as_deref());
+                accessibility_view.setAccessibilityIdentifier(test_id.as_deref());
                 let label = props
                     .accessibility
                     .label
                     .as_deref()
                     .map(objc2_foundation::NSString::from_str);
-                view.setAccessibilityLabel(label.as_deref(), mtm);
+                accessibility_view.setAccessibilityLabel(label.as_deref(), mtm);
                 view.setAccessibilityElementsHidden(props.accessibility.hidden, mtm);
                 // An input that is no target lets touches through to the
                 // views below it (an editor's hidden input at its caret,
@@ -5807,7 +5831,9 @@ impl Mounter {
             None => {
                 use objc2_ui_kit::NSObjectUIAccessibility;
                 let label = label.as_deref().map(objc2_foundation::NSString::from_str);
-                s.native.view().setAccessibilityLabel(label.as_deref(), mtm);
+                s.native
+                    .accessibility_view()
+                    .setAccessibilityLabel(label.as_deref(), mtm);
             }
         }
     }
@@ -5918,7 +5944,8 @@ impl Mounter {
         }
     }
 
-    /// A trailing `ios.headerRightItems` press or menu action: the root's
+    /// An `ios.headerLeftItems` / `ios.headerRightItems` press or menu
+    /// action: the root's
     /// [`EventKind::Menu`] with the item's numeric id.
     pub(crate) fn menu_id_event(&self, id: u32) {
         self.control.dispatch_event(
@@ -6478,8 +6505,8 @@ impl Mounter {
             let Some(s) = self.slot(c.cell) else { continue };
             // An animated offset is the graph's (pinned again with its frames).
             let extra = c.offset.map_or(0.0, |n| self.animator.value(n));
-            let t =
-                (offset + extra - c.start.0).clamp(0.0, (c.end.0 - c.start.0).max(0.0)) as CGFloat;
+            let travel = c.end.0 - c.start.0;
+            let t = (offset + extra - c.start.0).clamp(travel.min(0.0), travel.max(0.0)) as CGFloat;
             let (x, y) = if l.horizontal { (t, 0.0) } else { (0.0, t) };
             s.native
                 .view()
@@ -7368,5 +7395,164 @@ mod tests {
             refreshing: false,
         };
         assert!(!holds_refresh(Some(&custom), &new));
+    }
+
+    /// Input `testID` and `accessibilityLabel` attach to the hosted UIKit
+    /// editor (`UITextField` / `UITextView`), survive `multiline` editor
+    /// swaps in both directions (including cleared labels), and are targeted
+    /// by `Command::AccessibilityFocus`.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn input_accessibility_attaches_to_editor_and_survives_multiline_swap() {
+        use dispatch2::MainThreadBound;
+        use nsh_core::{InputConfig, MountBatch, ViewProps, prelude::*};
+        use objc2::ClassType;
+        use objc2_foundation::NSObjectProtocol;
+        use objc2_ui_kit::{
+            NSObjectUIAccessibility, UIAccessibilityIdentification, UITextField, UITextView,
+        };
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the root, mounter, and UIKit editors are created, exercised,
+        // and dropped exclusively on this test thread, never attached to a UIWindow.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let root = UIView::new(mtm);
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let mut mounter = Mounter::new(
+            mtm,
+            root,
+            engine.control(),
+            shared.clone(),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+
+        let id = 10;
+        let mut props = ViewProps::default();
+        props.test_id = Some("composer".into());
+        props.accessibility.label = Some("Message input".into());
+        mounter.apply(MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Input,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::ViewProps {
+                    id,
+                    props: Box::new(props),
+                },
+            ],
+        });
+
+        let assert_editor_a11y = |mounter: &Mounter, multiline: bool, want_label: Option<&str>| {
+            let slot = mounter.slot(id).expect("input slot");
+            let Native::Input(input) = &slot.native else {
+                panic!("expected Native::Input");
+            };
+            let editor = input.editor_view();
+            let container = input.view();
+            assert!(
+                std::ptr::eq(slot.native.accessibility_view(), editor),
+                "accessibility_view() must return the hosted UIKit editor"
+            );
+            assert!(
+                !std::ptr::eq(editor, container),
+                "hosted UIKit editor must be distinct from the outer wrapper"
+            );
+            if multiline {
+                assert!(
+                    editor.isKindOfClass(UITextView::class()),
+                    "multiline input must host UITextView"
+                );
+            } else {
+                assert!(
+                    editor.isKindOfClass(UITextField::class()),
+                    "single-line input must host UITextField"
+                );
+            }
+            assert_eq!(
+                editor.accessibilityIdentifier().map(|s| s.to_string()),
+                Some("composer".to_owned()),
+            );
+            assert_eq!(
+                editor.accessibilityLabel(mtm).map(|s| s.to_string()),
+                want_label.map(str::to_owned),
+            );
+            assert_eq!(container.accessibilityIdentifier(), None);
+            assert_eq!(container.accessibilityLabel(mtm), None);
+        };
+
+        assert_editor_a11y(&mounter, false, Some("Message input"));
+
+        // Label-only update reaches the hosted UITextField.
+        mounter.apply(MountBatch {
+            items: vec![MountItem::AccessibilityLabel {
+                id,
+                label: Some("Draft".into()),
+            }],
+        });
+        assert_editor_a11y(&mounter, false, Some("Draft"));
+
+        // Switching single-line -> multiline preserves identifier and label on UITextView.
+        let mut multi = InputConfig::default();
+        multi.multiline = true;
+        mounter.apply(MountBatch {
+            items: vec![MountItem::Input {
+                id,
+                config: Box::new(multi),
+            }],
+        });
+        assert_editor_a11y(&mounter, true, Some("Draft"));
+
+        // Clearing accessibilityLabel updates UITextView and survives switching back to UITextField.
+        mounter.apply(MountBatch {
+            items: vec![MountItem::AccessibilityLabel { id, label: None }],
+        });
+        assert_editor_a11y(&mounter, true, None);
+
+        let single = InputConfig::default();
+        mounter.apply(MountBatch {
+            items: vec![
+                MountItem::Input {
+                    id,
+                    config: Box::new(single),
+                },
+                MountItem::Command {
+                    id,
+                    command: Command::AccessibilityFocus,
+                },
+            ],
+        });
+        assert_editor_a11y(&mounter, false, None);
+
+        drop(mounter);
+        drop(engine);
+        if let Ok(bound) = std::sync::Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
     }
 }

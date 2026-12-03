@@ -77,6 +77,11 @@ pub(crate) fn test(
     idiom: Option<crate::run::DevIdiom>,
     attach: Option<Option<u16>>,
 ) -> anyhow::Result<()> {
+    if target == Some(crate::run::Target::Android)
+        && let Some(id) = crate::package::read_config(entry)?.id
+    {
+        crate::android::derive_application_id(&id)?;
+    }
     let app_dir = nsh_bundler::app_dir::app_dir_of(entry);
     let work_dir = app_dir.join(".nsh/test");
     // The app's crates in the directory, which `cargo test` tests.

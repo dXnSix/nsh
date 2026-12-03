@@ -1311,6 +1311,27 @@ impl JsHost for CallHost<'_> {
         }))
     }
 
+    fn new_signal(&self, value: JsRaw) -> Result<(JsRaw, JsRaw), PropError> {
+        let (read, handle) = crate::reactive::rust_signal(self.cx, from_raw(value));
+        let write = js::closure(self.cx, Vec::new(), move |cx, _, args| {
+            // What an effect of the write threw is the app's, reported as
+            // uncaught: Rust's post only hears whether JS has the signal.
+            let live = crate::reactive::write_live(cx, handle, args.get(0)).unwrap_or_else(|()| {
+                js::report_exception(cx);
+                true
+            });
+            Ok(V::bool(live))
+        });
+        match self.checked(write) {
+            Ok(write) => Ok((to_raw(read), write)),
+            Err(e) => {
+                // SAFETY: an owned value.
+                unsafe { qjs::JS_FreeValue(self.cx, read) };
+                Err(e)
+            }
+        }
+    }
+
     fn wrap(&self, instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
         let existing = classes(self.cx)
             .wrappers
@@ -1342,6 +1363,7 @@ impl JsHost for CallHost<'_> {
             shared.system_quotas.clone(),
         )
         .with_locals(shared.system_locals.clone())
+        .with_asset_base(shared.system_asset_base.borrow().clone())
         .with_exit(shared.system_exit_handler.borrow().clone())
         .with_websocket(shared.system_websocket.borrow().clone())
         .with_refuse_connections(shared.system_refuse_connections.borrow().clone())
@@ -1378,15 +1400,6 @@ impl JsHost for CallHost<'_> {
 
     fn has_owner(&self) -> bool {
         crate::reactive::has_owner(self.cx)
-    }
-
-    fn new_signal(&self, value: JsRaw) -> Result<JsRaw, PropError> {
-        let signal = crate::reactive::new_signal(self.cx, from_raw(value));
-        // SAFETY: a live value, ours.
-        if unsafe { qjs::JS_IsException(signal) } {
-            return Err(self.threw());
-        }
-        Ok(to_raw(signal))
     }
 
     fn with_owner(&self, f: &mut dyn FnMut()) {

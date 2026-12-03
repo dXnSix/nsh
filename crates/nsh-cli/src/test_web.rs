@@ -118,7 +118,12 @@ fn start(
     idiom: Option<crate::run::DevIdiom>,
     release: bool,
 ) -> Result<WebHost, String> {
-    let server = Arc::new(crate::test_host::serve(entry, options, release)?);
+    let server = Arc::new(crate::test_host::serve(
+        entry,
+        options,
+        release,
+        crate::run::Target::Web,
+    )?);
     // The run's idiom, as `nsh run --target web --idiom` gives the page,
     // over the test's (`TestEnvironment::idiom`: `open`'s desktop
     // `platform`); without one the test's, else the one the page measures.

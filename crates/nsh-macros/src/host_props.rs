@@ -24,6 +24,7 @@ struct VariantAttrs {
     min: Option<Expr>,
     max: Option<Expr>,
     on: Option<Expr>,
+    except: Option<Expr>,
     ts: Option<String>,
     with: Option<Expr>,
     reset: Option<Expr>,
@@ -74,6 +75,7 @@ fn variant_attrs(attrs: &[syn::Attribute]) -> syn::Result<VariantAttrs> {
                 "min" => out.min = Some(meta.value()?.parse()?),
                 "max" => out.max = Some(meta.value()?.parse()?),
                 "on" => out.on = Some(meta.value()?.parse()?),
+                "except" => out.except = Some(meta.value()?.parse()?),
                 "ts" => out.ts = Some(meta.value()?.parse::<LitStr>()?.value()),
                 "with" => out.with = Some(meta.value()?.parse()?),
                 "reset" => out.reset = Some(meta.value()?.parse()?),
@@ -84,7 +86,7 @@ fn variant_attrs(attrs: &[syn::Attribute]) -> syn::Result<VariantAttrs> {
                 "shared" => out.shared = true,
                 _ => {
                     return Err(meta.error(
-                        "expected `js`, `ios`, `android`, `macos`, `windows`, `desktop`, `web`, `default`, `min`, `max`, `on`, `ts`, \
+                        "expected `js`, `ios`, `android`, `macos`, `windows`, `desktop`, `web`, `default`, `min`, `max`, `on`, `except`, `ts`, \
                          `with`, `reset`, `required`, `nested`, `internal`, `once` or `shared`",
                     ));
                 }
@@ -214,6 +216,15 @@ pub(crate) fn host_props(input: DeriveInput) -> syn::Result<TokenStream2> {
                     #[allow(unused_imports)]
                     use #host::on::*;
                     #on
+                }) => return #decode,
+            });
+        } else if let Some(except) = &a.except {
+            // A name that means another prop on those elements.
+            decode_arms.push(quote! {
+                #(#names)|* if !cx.is_element({
+                    #[allow(unused_imports)]
+                    use #host::on::*;
+                    #except
                 }) => return #decode,
             });
         } else {

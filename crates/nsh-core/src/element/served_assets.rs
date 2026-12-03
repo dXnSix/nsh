@@ -55,19 +55,19 @@ mod tests {
     static ICONS: [AssetFile; 2] = [
         AssetFile {
             uri: "asset:/@acme-ui/icons/star.svg",
-            source: "/acme-ui/assets/icons/star.svg",
+            source: Some("/acme-ui/assets/icons/star.svg"),
             kind: AssetKind::Image,
         },
         AssetFile {
             uri: "asset:/@acme-ui/icons/bell.svg",
-            source: "/acme-ui/assets/icons/bell.svg",
+            source: Some("/acme-ui/assets/icons/bell.svg"),
             kind: AssetKind::Image,
         },
     ];
 
     static FONTS: [AssetFile; 1] = [AssetFile {
         uri: "asset:/@acme-ui/fonts/Inter.ttf",
-        source: "/acme-ui/assets/fonts/Inter.ttf",
+        source: Some("/acme-ui/assets/fonts/Inter.ttf"),
         kind: AssetKind::Font,
     }];
 
