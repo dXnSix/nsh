@@ -3505,9 +3505,11 @@ impl<M: TextEngine> Core<M> {
             .is_some_and(|i| matches!(&i.inner, Inner::Component(inner) if inner.owner().is_none()))
     }
 
-    /// The owner of the nearest component above `host` in the tree (its
-    /// view's, or a list cell's row), else none.
-    fn owner_above(&self, host: NodeId) -> crate::element::Owner {
+    /// The owner of the nearest component above `host` in the tree (where
+    /// its view places its children, its view's, or a list cell's row),
+    /// else none; with that component's view's owner, which what JS made
+    /// there goes with (none for a row).
+    fn owner_above(&self, host: NodeId) -> (crate::element::Owner, crate::element::Owner) {
         let mut key = self.key(host).ok();
         while let Some(k) = key {
             let parent = self.nodes[k as usize].parent;
@@ -3520,34 +3522,43 @@ impl<M: TextEngine> Core<M> {
             let id = self.base_of(self.nodes[parent as usize].id);
             // What JS made is under a component through its JS children:
             // under where it places them.
-            let owner = self
+            let owners = self
                 .components
                 .instances
                 .get(&id)
                 .and_then(|inst| match &inst.inner {
-                    Inner::Component(inner) => inst
-                        .children_owner
-                        .filter(|o| o.is_live())
-                        .or_else(|| inner.owner().filter(|o| o.is_live())),
-                    _ => inst.cell_owner,
+                    Inner::Component(inner) => {
+                        let view = inner.owner().filter(|o| o.is_live());
+                        inst.children_owner
+                            .filter(|o| o.is_live())
+                            .or(view)
+                            .map(|owner| (owner, view.unwrap_or(owner)))
+                    }
+                    // A cell's row is made again in place (a recycled
+                    // cell) while JS keeps what it shows: no keeper.
+                    _ => inst
+                        .cell_owner
+                        .map(|owner| (owner, crate::element::Owner::detached())),
                 });
-            if let Some(owner) = owner {
-                return owner;
+            if let Some(owners) = owners {
+                return owners;
             }
         }
-        crate::element::Owner::detached()
+        let detached = crate::element::Owner::detached();
+        (detached, detached)
     }
 
     /// The owner a component JS made on `host` makes its view under: the
     /// Rust owner tied to the JS owner JS made it in (`CallCx::with_owner`),
     /// unless the component above it is nearer (that owner is above the
     /// component's placement), else the component above's
-    /// ([`Self::owner_above`]).
-    fn view_owner(&self, host: NodeId) -> crate::element::Owner {
-        let above = self.owner_above(host);
+    /// ([`Self::owner_above`]); with the view it goes with, which is the
+    /// component above's either way.
+    fn view_owner(&self, host: NodeId) -> (crate::element::Owner, crate::element::Owner) {
+        let (above, keeper) = self.owner_above(host);
         match crate::element::reactive::take_component_owner(host) {
-            Some(tied) if !is_above(tied, above) => tied,
-            _ => above,
+            Some(tied) if !is_above(tied, above) => (tied, keeper),
+            _ => (above, keeper),
         }
     }
 
@@ -3643,13 +3654,14 @@ impl<M: TextEngine> Core<M> {
                     self.restyle_view(host, inst);
                     return None;
                 }
-                let owner = self.view_owner(host);
-                let owner = if owner.is_live() {
-                    owner
+                let (owner, keeper) = self.view_owner(host);
+                let (owner, keeper) = if owner.is_live() {
+                    (owner, keeper)
                 } else {
-                    self.js_window_owner(host).unwrap_or(owner)
+                    let window = self.js_window_owner(host).unwrap_or(owner);
+                    (window, window)
                 };
-                inner.adopt(owner);
+                inner.adopt(owner, keeper);
                 // A view that fails shows nothing.
                 caught(|| inner.view()).unwrap_or_else(|message| {
                     failure = Some(message);
