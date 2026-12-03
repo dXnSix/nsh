@@ -3749,6 +3749,7 @@ dependencies = [
  "crossbeam-channel",
  "dunce",
  "flate2",
+ "ignore",
  "image",
  "libc",
  "log",

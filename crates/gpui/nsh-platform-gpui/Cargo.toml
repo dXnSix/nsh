@@ -163,3 +163,4 @@ dxn_gpui_tizen.workspace = true
 nsh-bundler.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 accesskit_consumer.workspace = true
+tungstenite.workspace = true
