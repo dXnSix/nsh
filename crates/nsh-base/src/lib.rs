@@ -912,6 +912,8 @@ pub const COMPONENT_PARTS: &[(&str, &str)] = &[
     ("TableHeader", "table"),
     ("TableRow", "table"),
     ("DockArea", "dock"),
+    ("DockScope", "dock"),
+    ("DockTabBar", "dock"),
     ("SplitView", "dock"),
     ("ResizablePanel", "resizable"),
     ("ResizablePanelGroup", "resizable"),
