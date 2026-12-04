@@ -151,9 +151,25 @@ pub(crate) fn tab_strip(tabs: impl IntoElement) -> AnyElement {
         .horizontal()
         .scrollbar(false)
         .flex_shrink(1.0)
+        .self_stretch()
+        .h_full()
         .min_w(px(0.0))
-        .child(view().flex_row().child(tabs))
+        .child(view().flex_row().items_stretch().h_full().child(tabs))
         .into_element()
+}
+
+fn merge_classes(
+    base: Option<SharedString>,
+    extra: Option<SharedString>,
+) -> Option<SharedString> {
+    let base = base.filter(|s| !s.trim().is_empty());
+    let extra = extra.filter(|s| !s.trim().is_empty());
+    match (base, extra) {
+        (Some(a), Some(b)) => Some(SharedString::from(format!("{a} {b}"))),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 /// Tab group `node`: its frame, tab bar (hidden when projected into an
@@ -552,15 +568,15 @@ pub(crate) fn tab_with_options(
             selected: selected(),
             ..AccessibilityState::default()
         })
-        .accessibility_controls(content)
-        .app_class(a.props.tab_class)
-        .inline_style(a.props.tab_style);
-    if let Some(cls) = extra_tab_class {
-        v = v.app_class(cls);
-    }
-    if let Some(st) = extra_tab_style {
-        v = v.inline_style(st);
-    }
+        .accessibility_controls(content);
+    v = match extra_tab_class {
+        Some(extra) => v.app_class(move || merge_classes(a.props.tab_class.get(), extra.get())),
+        None => v.app_class(a.props.tab_class),
+    };
+    v = match extra_tab_style {
+        Some(extra) => v.state_inline_style(move || a.props.tab_style.get().then(&extra.get())),
+        None => v.inline_style(a.props.tab_style),
+    };
     if in_title_bar {
         v = v.window_drag(false);
     }

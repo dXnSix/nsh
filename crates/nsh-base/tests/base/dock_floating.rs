@@ -1108,7 +1108,338 @@ fn dragging_tab_from_inline_floating_window_back_to_dock_auto_removes_window() {
     assert!(!has_test_id(&app, "floating-window-float-1"));
 }
 
-// --- 6. Generated TypeScript Declarations Sanity Check ----------------------
+// --- 6. Live Verification Regressions (#48 / #49) ---------------------------
+
+#[component]
+fn TitleBarMergedTabStyleApp() -> impl IntoElement {
+    let layout = signal(DockAreaLayout::new(
+        DockLayout::h_split().child(DockLayout::tabs().panel("a").panel("b"), None),
+    ));
+
+    view()
+        .w(px(800.0))
+        .h(px(600.0))
+        .flex_col()
+        .child(
+            dock_scope()
+                .child(
+                    // Mimics `<TitleBar class="h-8">` whose cross-axis is `items_center`.
+                    view()
+                        .test_id("fake-titlebar")
+                        .flex_row()
+                        .items_center()
+                        .h(px(32.0))
+                        .child(
+                            dock_tab_bar()
+                                .dock_id("studio-main")
+                                .tab_class("h-[31px]")
+                                .tab_style(|s| s.pt(px(2.0))),
+                        ),
+                )
+                .child(
+                    dock_area()
+                        .dock_id("studio-main")
+                        .layout(move || layout.get())
+                        .compact(Some(false))
+                        .tab_bar_class("flex-row h-8")
+                        // `w-[120px]` must survive `DockTabBar.tab_class="h-[31px]"`.
+                        .tab_class("flex-row items-stretch w-[120px]")
+                        .tab_style(|s| s.pl(px(14.0)))
+                        .render_tab(|tab: &DockTab| {
+                            view()
+                                .test_id(&format!("tab-{}", tab.panel))
+                                .flex_1()
+                                .h_full()
+                                .child(text(format!("Tab {}", tab.panel)))
+                        })
+                        .render_panel(|p: &DockPanel| {
+                            view().flex_1().child(text(format!("Panel {}", p.id)))
+                        })
+                        .on_layout_change(move |n: &DockAreaLayout| layout.set(n.clone()))
+                        .flex_1(),
+                ),
+        )
+}
+
+#[test]
+fn dock_tab_bar_merges_tab_class_and_style_and_stretches_in_titlebar() {
+    let app = start_web(
+        nsh_testing::windowed_root::<TitleBarMergedTabStyleApp>(),
+        800.0,
+        600.0,
+    );
+    let nodes = app.screen().layout_nodes();
+    let tab_a_node = nodes
+        .iter()
+        .find(|n| n.test_id.as_deref() == Some("tab-a"))
+        .expect("tab-a present");
+    let tab_a = tab_a_node.bounds;
+    let tab_b = bounds_of(&app, "tab-b");
+    // Walk up from `tab-a` -> `RenderSlot` -> `role(Tab)` outer tab view.
+    let slot_node = nodes
+        .iter()
+        .find(|n| n.id == tab_a_node.parent)
+        .expect("RenderSlot parent");
+    let tab_outer = nodes
+        .iter()
+        .find(|n| n.id == slot_node.parent)
+        .expect("role(Tab) outer view")
+        .bounds;
+
+    assert!(
+        tab_outer.origin.y < px(32.0),
+        "projected tab should sit inside the 32pt titlebar, got y={:?}",
+        tab_outer.origin.y
+    );
+    // `DockTabBar.tab_class("h-[31px]")` must stretch to 31pt inside an
+    // `items_center` 32pt titlebar (never collapsing to 18pt).
+    assert!(
+        (tab_outer.size.height.0 - 31.0).abs() <= 0.5,
+        "projected outer tab should fill h-[31px] inside items-center 32pt titlebar, got height={:?}",
+        tab_outer.size.height
+    );
+    // `DockArea.tab_class("w-[120px]")` must survive `DockTabBar.tab_class("h-[31px]")`.
+    assert!(
+        (tab_outer.size.width.0 - 120.0).abs() <= 0.5,
+        "DockArea base tab_class w-[120px] must not be wiped by DockTabBar.tab_class, got width={:?}",
+        tab_outer.size.width
+    );
+    // Both `DockArea.tab_style(pl(14))` AND `DockTabBar.tab_style(pt(2))` must apply.
+    assert!(
+        (tab_a.origin.x.0 - 14.0).abs() <= 0.5,
+        "DockArea base tab_style pl(14) should be preserved, got x={:?}",
+        tab_a.origin.x
+    );
+    assert!(
+        (tab_a.origin.y.0 - 2.0).abs() <= 0.5,
+        "DockTabBar extra tab_style pt(2) should merge over base tab_style, got y={:?}",
+        tab_a.origin.y
+    );
+    assert!(
+        (tab_a.size.height.0 - 29.0).abs() <= 0.5,
+        "inner h_full tab should stretch to 31 - pt(2) = 29, got height={:?}",
+        tab_a.size.height
+    );
+    assert!(
+        (tab_b.origin.x.0 - 134.0).abs() <= 0.5,
+        "second 120px tab should start at 120 + pl(14) = 134, got x={:?}",
+        tab_b.origin.x
+    );
+}
+
+#[component]
+fn FloatingWindowFallbackDockTabBarApp() -> impl IntoElement {
+    let layout = signal(DockAreaLayout::new(
+        DockLayout::h_split().child(DockLayout::tabs().panel("a").panel("b"), None),
+    ));
+    let area = component_ref::<DockArea>();
+    let floated = signal(false);
+
+    view()
+        .w(px(800.0))
+        .h(px(600.0))
+        .flex_col()
+        .child(
+            // Notice: `<DockScope>` uses default `dockId = "default"`, while
+            // `<DockArea>` uses `dockId = "studio-main"`.
+            dock_scope()
+                .child(
+                    // Sibling `<DockTabBar window="float-1">` rendered OUTSIDE
+                    // `FloatingSurfaceContext` and WITHOUT `dockId="studio-main"`,
+                    // matching a JS `renderFloatingHeader` evaluated in `<DockArea>`'s
+                    // JS owner.
+                    view()
+                        .test_id("external-floating-header")
+                        .flex_row()
+                        .items_center()
+                        .h(px(32.0))
+                        .child(when(
+                            move || floated.get(),
+                            move || dock_tab_bar().window("float-1").tab_class("h-[31px]"),
+                        )),
+                )
+                .child(
+                    dock_area()
+                        .dock_id("studio-main")
+                        .layout(move || layout.get())
+                        .floating(DockFloating::Options({
+                            let mut opts = DockFloatingOptions::default();
+                            opts.enabled = Some(true);
+                            opts.mode = Some(DockFloatingMode::Inline);
+                            opts
+                        }))
+                        .compact(Some(false))
+                        .tab_bar_class("flex-row h-8")
+                        .tab_class("flex-row items-stretch w-[90px]")
+                        .render_tab(|tab: &DockTab| {
+                            view()
+                                .test_id(&format!("tab-{}", tab.panel))
+                                .flex_1()
+                                .h_full()
+                                .child(text(format!("Tab {}", tab.panel)))
+                        })
+                        .render_panel(|p: &DockPanel| {
+                            view().flex_1().child(text(format!("Panel {}", p.id)))
+                        })
+                        .on_layout_change(move |n: &DockAreaLayout| layout.set(n.clone()))
+                        .component_ref(&area)
+                        .flex_1(),
+                ),
+        )
+        .child(
+            view()
+                .test_id("float-b")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = area.api::<DockAreaApi>() {
+                        let mut opts = DockFloatOptions::default();
+                        opts.bounds = Some(Bounds::new(
+                            point(px(120.0), px(120.0)),
+                            size(px(320.0), px(220.0)),
+                        ));
+                        api.float_panel("b".into(), Some(opts));
+                        floated.set(true);
+                    }
+                }),
+        )
+}
+
+#[test]
+fn dock_tab_bar_window_resolves_owner_area_without_matching_dock_id_or_floating_context() {
+    let mut app = start_web(
+        nsh_testing::windowed_root::<FloatingWindowFallbackDockTabBarApp>(),
+        800.0,
+        600.0,
+    );
+    app.press("id:float-b").unwrap();
+    app.wait_for("id:floating-window-float-1").unwrap();
+
+    // `tab-b` must be projected into the top 32pt external header (`y < 32`)
+    // even though `<DockTabBar window="float-1">` had neither `dockId="studio-main"`
+    // nor `FloatingSurfaceContext`!
+    let tab_b = bounds_of(&app, "tab-b");
+    assert!(
+        tab_b.origin.y < px(32.0),
+        "floating tab-b should project into external DockTabBar at y < 32, got y={:?}",
+        tab_b.origin.y
+    );
+    assert!(
+        (tab_b.size.height.0 - 31.0).abs() <= 0.5,
+        "projected floating tab-b should fill h-[31px], got height={:?}",
+        tab_b.size.height
+    );
+    // And there must be ONLY ONE `tab-b` node (the floating window's redundant
+    // inline tab bar was hidden because ExternalBarReg registered on `studio-main`!).
+    let tab_b_count = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .filter(|n| n.test_id.as_deref() == Some("tab-b"))
+        .count();
+    assert_eq!(
+        tab_b_count, 1,
+        "floating window inline tab bar must be hidden when externally hosted"
+    );
+}
+
+#[component]
+fn StandaloneFloatingFallbackApp() -> impl IntoElement {
+    let layout = signal(DockAreaLayout::new(
+        DockLayout::h_split().child(DockLayout::tabs().panel("a").panel("b"), None),
+    ));
+    let area = component_ref::<DockArea>();
+    let floated = signal(false);
+
+    // No `<DockScope>` at all: `<DockTabBar window="float-1">` must still
+    // resolve via the engine-scoped coordinator fallback.
+    view()
+        .w(px(800.0))
+        .h(px(600.0))
+        .flex_col()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .h(px(32.0))
+                .child(when(
+                    move || floated.get(),
+                    move || dock_tab_bar().window("float-1"),
+                )),
+        )
+        .child(
+            dock_area()
+                .layout(move || layout.get())
+                .floating(DockFloating::Options({
+                    let mut opts = DockFloatingOptions::default();
+                    opts.enabled = Some(true);
+                    opts.mode = Some(DockFloatingMode::Inline);
+                    opts
+                }))
+                .compact(Some(false))
+                .tab_bar_class("flex-row h-8")
+                .render_tab(|tab: &DockTab| {
+                    view()
+                        .test_id(&format!("tab-{}", tab.panel))
+                        .w(px(80.0))
+                        .h(px(24.0))
+                        .child(text(format!("Tab {}", tab.panel)))
+                })
+                .render_panel(|p: &DockPanel| {
+                    view().flex_1().child(text(format!("Panel {}", p.id)))
+                })
+                .on_layout_change(move |n: &DockAreaLayout| layout.set(n.clone()))
+                .component_ref(&area)
+                .flex_1(),
+        )
+        .child(
+            view()
+                .test_id("float-b")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = area.api::<DockAreaApi>() {
+                        let mut opts = DockFloatOptions::default();
+                        opts.bounds = Some(Bounds::new(
+                            point(px(120.0), px(120.0)),
+                            size(px(320.0), px(220.0)),
+                        ));
+                        api.float_panel("b".into(), Some(opts));
+                        floated.set(true);
+                    }
+                }),
+        )
+}
+
+#[test]
+fn dock_tab_bar_window_resolves_via_coordinator_without_dock_scope() {
+    let mut app = start_web(
+        nsh_testing::windowed_root::<StandaloneFloatingFallbackApp>(),
+        800.0,
+        600.0,
+    );
+    app.press("id:float-b").unwrap();
+    app.wait_for("id:floating-window-float-1").unwrap();
+
+    let tab_b = bounds_of(&app, "tab-b");
+    assert!(
+        tab_b.origin.y < px(32.0),
+        "standalone floating tab-b should project into external DockTabBar at y < 32, got y={:?}",
+        tab_b.origin.y
+    );
+    let tab_b_count = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .filter(|n| n.test_id.as_deref() == Some("tab-b"))
+        .count();
+    assert_eq!(
+        tab_b_count, 1,
+        "standalone floating window inline tab bar must be hidden"
+    );
+}
+
+// --- 7. Generated TypeScript Declarations Sanity Check ----------------------
 
 #[test]
 fn generated_ts_declarations_export_dock_scope_tab_bar_and_floating_apis() {

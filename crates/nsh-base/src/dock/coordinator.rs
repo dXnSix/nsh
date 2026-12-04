@@ -165,6 +165,7 @@ struct CoordinatorSignals {
     inner: Rc<RefCell<CoordinatorInner>>,
     active_drop: Signal<Option<ActiveSurfaceDrop>>,
     tear_off_ghost: Signal<Option<TearOffGhost>>,
+    surfaces_version: Signal<u64>,
 }
 
 impl Default for CoordinatorSignals {
@@ -173,6 +174,7 @@ impl Default for CoordinatorSignals {
             inner: Rc::default(),
             active_drop: signal(None),
             tear_off_ghost: signal(None),
+            surfaces_version: signal(0),
         }
     }
 }
@@ -213,6 +215,9 @@ pub(crate) fn register_surface(reg: SurfaceRegistration) {
         inner.surfaces.retain(|s| s.surface_id != surface_id);
         inner.surfaces.push(reg);
     }
+    if let Some(v) = untracked(|| c.surfaces_version.try_get()) {
+        c.surfaces_version.try_set(v.wrapping_add(1));
+    }
     cleanup(move || {
         let Some(global) = nsh_core::element::try_global::<DockCoordinatorGlobal>() else {
             return;
@@ -222,7 +227,42 @@ pub(crate) fn register_surface(reg: SurfaceRegistration) {
         };
         let mut inner = c.inner.borrow_mut();
         inner.surfaces.retain(|s| s.surface_id != surface_id);
+        drop(inner);
+        if let Some(v) = untracked(|| c.surfaces_version.try_get()) {
+            c.surfaces_version.try_set(v.wrapping_add(1));
+        }
     });
+}
+
+/// Finds the registered [`AreaCx`] that currently owns floating window
+/// `win_id` across all mounted `DockArea` surfaces (tracked).
+pub(crate) fn find_area_for_floating(win_id: &str) -> Option<AreaCx> {
+    let global = nsh_core::element::try_global::<DockCoordinatorGlobal>()?;
+    let c = global.try_get()?.0;
+    let _ = c.surfaces_version.try_get();
+    let candidates: Vec<(SurfaceId, AreaCx)> = c
+        .inner
+        .borrow()
+        .surfaces
+        .iter()
+        .map(|s| (s.surface_id.clone(), s.area))
+        .collect();
+    if let Some((_, area)) = candidates
+        .iter()
+        .find(|(sid, _)| sid.floating_id() == Some(win_id))
+    {
+        return Some(*area);
+    }
+    let mut seen = HashSet::new();
+    for (_, area) in candidates {
+        if !seen.insert(area.id) {
+            continue;
+        }
+        if area.area.try_get().is_some_and(|a| a.floating(win_id).is_some()) {
+            return Some(area);
+        }
+    }
+    None
 }
 
 /// Records or clears the native ghost window's `NodeId` so

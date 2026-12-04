@@ -26,11 +26,11 @@ use nsh_core::{
 
 use super::{
     area::Group,
-    coordinator::SurfaceId,
+    coordinator::{self, SurfaceId},
     dock_area::{AreaCx, DockTab, GroupRefs},
     floating::FloatingSurfaceContext,
     layout::{NodeId, PanelId},
-    tab_group::{prefix, shown_of, tab_with_options, tab_strip, tab_value, toolbar},
+    tab_group::{prefix, shown_of, tab_strip, tab_value, tab_with_options, toolbar},
 };
 
 /// Default `dockId` shared by `<DockScope>`, `<DockArea>`, and `<DockTabBar>`
@@ -83,13 +83,19 @@ pub(crate) struct DockSlotRegistry {
     /// `effect` re-runs in descendant `<DockTabBar>` and `<DockArea>` views.
     owner: Owner,
     entries: Rc<RefCell<HashMap<SharedString, DockSlotEntry>>>,
+    /// Bumped whenever a new `dockId` entry is inserted, so tracked lookups
+    /// re-run when a `<DockArea>` with another `dockId` registers later.
+    version: Signal<u64>,
 }
 
 impl DockSlotRegistry {
     pub(crate) fn new() -> Self {
+        let owner = Owner::current();
+        let version = owner.run(|| signal(0u64));
         Self {
-            owner: Owner::current(),
+            owner,
             entries: Rc::default(),
+            version,
         }
     }
 
@@ -97,11 +103,47 @@ impl DockSlotRegistry {
         self.entries.borrow().get(dock_id).copied()
     }
 
-    pub(crate) fn entry(&self, dock_id: &SharedString) -> DockSlotEntry {
-        let mut map = self.entries.borrow_mut();
-        *map.entry(dock_id.clone())
-            .or_insert_with(|| self.owner.run(DockSlotEntry::new))
+    pub(crate) fn get_tracked(&self, dock_id: &SharedString) -> Option<DockSlotEntry> {
+        let _ = self.version.try_get();
+        self.entries.borrow().get(dock_id).copied()
     }
+
+    pub(crate) fn entry(&self, dock_id: &SharedString) -> DockSlotEntry {
+        {
+            let map = self.entries.borrow();
+            if let Some(&existing) = map.get(dock_id) {
+                return existing;
+            }
+        }
+        let created = self.owner.run(DockSlotEntry::new);
+        self.entries.borrow_mut().insert(dock_id.clone(), created);
+        if let Some(v) = untracked(|| self.version.try_get()) {
+            self.version.try_set(v.wrapping_add(1));
+        }
+        created
+    }
+
+    /// Finds the registered `(DockSlotEntry, AreaCx)` whose `DockArea` owns
+    /// floating window `win_id` (tracked).
+    pub(crate) fn find_floating_owner(&self, win_id: &str) -> Option<(DockSlotEntry, AreaCx)> {
+        let _ = self.version.try_get();
+        let entries: Vec<DockSlotEntry> = self.entries.borrow().values().copied().collect();
+        for entry in entries {
+            let Some(area) = entry.area.try_get().flatten() else {
+                continue;
+            };
+            if area_owns_floating(area, win_id) {
+                return Some((entry, area));
+            }
+        }
+        None
+    }
+}
+
+fn area_owns_floating(area: AreaCx, win_id: &str) -> bool {
+    area.area
+        .try_get()
+        .is_some_and(|a| a.floating(win_id).is_some())
 }
 
 /// Context provided by [`DockScope`] to descendant `<DockTabBar>` and
@@ -306,6 +348,17 @@ enum HostedMode {
     Group(NodeId),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ResolvedTarget {
+    /// Bound directly to an `AreaCx` (via `FloatingSurfaceContext` or the
+    /// coordinator fallback when rendered outside `<DockScope>`): register in
+    /// `area.floating_bars`.
+    FloatingArea(AreaCx),
+    /// Bound via a `<DockScope>` registry entry: register in `entry.bars` and
+    /// host from `area`.
+    ScopeEntry(DockSlotEntry, Option<AreaCx>),
+}
+
 /// Projects a [`DockArea`](super::DockArea)'s primary tab strip (or a floating
 /// window's tab strip) into an external container such as a custom OS
 /// `<TitleBar>` or `renderFloatingHeader`.
@@ -314,24 +367,6 @@ pub fn DockTabBar(props: DockTabBarProps, _cx: Scope<NoEvent>) -> impl IntoEleme
     let scope = use_context::<DockScopeContext>();
     let floating_ctx = use_context::<FloatingSurfaceContext>();
     let reg_id = NEXT_BAR_REG_ID.fetch_add(1, Ordering::Relaxed);
-
-    // Resolve the target `AreaCx` and register this `<DockTabBar>` so `DockArea`
-    // hides the redundant inline tab bar while hosted here.
-    let target_area = computed({
-        let scope = scope.clone();
-        let floating_ctx = floating_ctx.clone();
-        move || -> Option<AreaCx> {
-            let win_prop = props.window.get();
-            if let Some(ctx) = &floating_ctx
-                && (win_prop.is_none() || win_prop.as_deref() == Some(ctx.window_id.as_str()))
-            {
-                return Some(ctx.area);
-            }
-            let scope = scope.as_ref()?;
-            let dock_id = resolve_dock_id(props.dock_id.get(), Some(scope));
-            scope.registry.entry(&dock_id).area.try_get().flatten()
-        }
-    });
 
     let target_window = computed({
         let floating_ctx = floating_ctx.clone();
@@ -345,11 +380,62 @@ pub fn DockTabBar(props: DockTabBarProps, _cx: Scope<NoEvent>) -> impl IntoEleme
         }
     });
 
-    // Register bar in the scope registry OR in the floating area's `floating_bars`
-    // signal when inside a floating header without a `<DockScope>`.
+    // Resolve the target `AreaCx` (and its scope entry, if any). When `window`
+    // is set — e.g. `<DockTabBar window={win.id} />` rendered inside a JS
+    // `renderFloatingHeader` outside Rust's `FloatingSurfaceContext` — fall
+    // back to scanning `DockScopeContext.registry` (and then the engine-scoped
+    // coordinator) for whichever `DockArea` owns floating window `win.id`.
+    let resolved_target = computed({
+        let scope = scope.clone();
+        let floating_ctx = floating_ctx.clone();
+        move || -> Option<ResolvedTarget> {
+            let win_prop = props.window.get().filter(|w| !w.is_empty());
+            if let Some(ctx) = &floating_ctx
+                && (win_prop.is_none() || win_prop.as_deref() == Some(ctx.window_id.as_str()))
+            {
+                return Some(ResolvedTarget::FloatingArea(ctx.area));
+            }
+
+            let win = target_window.get();
+            if let Some(win_id) = win {
+                if let Some(scope) = scope.as_ref() {
+                    let dock_id = resolve_dock_id(props.dock_id.get(), Some(scope));
+                    if let Some(entry) = scope.registry.get_tracked(&dock_id)
+                        && let Some(area) = entry.area.try_get().flatten()
+                        && area_owns_floating(area, win_id.as_str())
+                    {
+                        return Some(ResolvedTarget::ScopeEntry(entry, Some(area)));
+                    }
+                    if let Some((entry, area)) = scope.registry.find_floating_owner(win_id.as_str())
+                    {
+                        return Some(ResolvedTarget::ScopeEntry(entry, Some(area)));
+                    }
+                }
+                if let Some(area) = coordinator::find_area_for_floating(win_id.as_str()) {
+                    return Some(ResolvedTarget::FloatingArea(area));
+                }
+                return None;
+            }
+
+            let scope = scope.as_ref()?;
+            let dock_id = resolve_dock_id(props.dock_id.get(), Some(scope));
+            let entry = scope.registry.get_tracked(&dock_id)?;
+            Some(ResolvedTarget::ScopeEntry(
+                entry,
+                entry.area.try_get().flatten(),
+            ))
+        }
+    });
+
+    let target_area = computed(move || match resolved_target.get()? {
+        ResolvedTarget::FloatingArea(area) => Some(area),
+        ResolvedTarget::ScopeEntry(_, area) => area,
+    });
+
+    // Register bar on the resolved `DockSlotEntry` or `AreaCx.floating_bars` so
+    // `DockArea` hides the redundant inline tab bar while hosted here.
     {
         let scope_reg = scope.clone();
-        let floating_ctx_reg = floating_ctx.clone();
         let last_entry: Rc<RefCell<Option<DockSlotEntry>>> = Rc::default();
         let last_area: Rc<RefCell<Option<AreaCx>>> = Rc::default();
 
@@ -359,43 +445,48 @@ pub fn DockTabBar(props: DockTabBarProps, _cx: Scope<NoEvent>) -> impl IntoEleme
             let when_split = props.when_split.get();
             let window = target_window.get();
             let dock_id_prop = props.dock_id.get();
-            let resolved_dock_id = scope_reg
-                .as_ref()
-                .map(|scope| resolve_dock_id(dock_id_prop.clone(), Some(scope)));
+            let target = resolved_target.get();
+            let fallback_dock_id = if target.is_none() && window.is_none() {
+                scope_reg
+                    .as_ref()
+                    .map(|scope| resolve_dock_id(dock_id_prop.clone(), Some(scope)))
+            } else {
+                None
+            };
             let reg = ExternalBarReg {
                 id: reg_id,
-                window: window.clone(),
+                window,
                 when_split,
             };
 
-            untracked(|| {
-                if let Some(ctx) = &floating_ctx_reg
-                    && window.as_deref() == Some(ctx.window_id.as_str())
-                {
+            untracked(|| match target {
+                Some(ResolvedTarget::FloatingArea(area)) => {
                     if let Some(old_entry) = last_entry_eff.borrow_mut().take()
                         && let Some(mut bars) = old_entry.bars.try_get()
                     {
                         bars.retain(|b| b.id != reg_id);
                         old_entry.bars.try_set(bars);
                     }
-                    if let Some(mut bars) = ctx.area.floating_bars.try_get() {
+                    if let Some(old_a) = last_area_eff.borrow_mut().replace(area)
+                        && old_a.id != area.id
+                        && let Some(mut bars) = old_a.floating_bars.try_get()
+                    {
+                        bars.retain(|b| b.id != reg_id);
+                        old_a.floating_bars.try_set(bars);
+                    }
+                    if let Some(mut bars) = area.floating_bars.try_get() {
                         bars.retain(|b| b.id != reg_id);
                         bars.push(reg);
-                        ctx.area.floating_bars.try_set(bars);
+                        area.floating_bars.try_set(bars);
                     }
-                    *last_area_eff.borrow_mut() = Some(ctx.area);
-                    return;
                 }
-
-                if let Some(old_a) = last_area_eff.borrow_mut().take()
-                    && let Some(mut bars) = old_a.floating_bars.try_get()
-                {
-                    bars.retain(|b| b.id != reg_id);
-                    old_a.floating_bars.try_set(bars);
-                }
-
-                if let (Some(scope), Some(dock_id)) = (&scope_reg, resolved_dock_id) {
-                    let entry = scope.registry.entry(&dock_id);
+                Some(ResolvedTarget::ScopeEntry(entry, _)) => {
+                    if let Some(old_a) = last_area_eff.borrow_mut().take()
+                        && let Some(mut bars) = old_a.floating_bars.try_get()
+                    {
+                        bars.retain(|b| b.id != reg_id);
+                        old_a.floating_bars.try_set(bars);
+                    }
                     if let Some(old_entry) = last_entry_eff.borrow_mut().replace(entry)
                         && old_entry != entry
                         && let Some(mut bars) = old_entry.bars.try_get()
@@ -407,6 +498,34 @@ pub fn DockTabBar(props: DockTabBarProps, _cx: Scope<NoEvent>) -> impl IntoEleme
                         bars.retain(|b| b.id != reg_id);
                         bars.push(reg);
                         entry.bars.try_set(bars);
+                    }
+                }
+                None => {
+                    if let Some(old_a) = last_area_eff.borrow_mut().take()
+                        && let Some(mut bars) = old_a.floating_bars.try_get()
+                    {
+                        bars.retain(|b| b.id != reg_id);
+                        old_a.floating_bars.try_set(bars);
+                    }
+                    if let (Some(scope), Some(dock_id)) = (&scope_reg, fallback_dock_id) {
+                        let entry = scope.registry.entry(&dock_id);
+                        if let Some(old_entry) = last_entry_eff.borrow_mut().replace(entry)
+                            && old_entry != entry
+                            && let Some(mut bars) = old_entry.bars.try_get()
+                        {
+                            bars.retain(|b| b.id != reg_id);
+                            old_entry.bars.try_set(bars);
+                        }
+                        if let Some(mut bars) = entry.bars.try_get() {
+                            bars.retain(|b| b.id != reg_id);
+                            bars.push(reg);
+                            entry.bars.try_set(bars);
+                        }
+                    } else if let Some(old_entry) = last_entry_eff.borrow_mut().take()
+                        && let Some(mut bars) = old_entry.bars.try_get()
+                    {
+                        bars.retain(|b| b.id != reg_id);
+                        old_entry.bars.try_set(bars);
                     }
                 }
             });
@@ -454,7 +573,9 @@ pub fn DockTabBar(props: DockTabBarProps, _cx: Scope<NoEvent>) -> impl IntoEleme
 
     view()
         .flex_row()
-        .items_center()
+        .items_stretch()
+        .self_stretch()
+        .h_full()
         .min_w(px(0.0))
         .style_when(
             move || matches!(hosted.get(), None | Some((_, HostedMode::None, _))),
@@ -511,7 +632,9 @@ fn projected_group_bar(
     view()
         .role(AccessibilityRole::Tablist)
         .flex_row()
-        .items_center()
+        .items_stretch()
+        .self_stretch()
+        .h_full()
         .min_w(px(0.0))
         .element_ref(&bar_ref)
         .child(prefix(a, group))
@@ -588,7 +711,9 @@ fn projected_compact_bar(
     view()
         .role(AccessibilityRole::Tablist)
         .flex_row()
-        .items_center()
+        .items_stretch()
+        .self_stretch()
+        .h_full()
         .min_w(px(0.0))
         .element_ref(&bar_ref)
         .child(prefix(a, current))
