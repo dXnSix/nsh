@@ -553,16 +553,18 @@ thread_local! {
 
 /// Runs `f` on this (main) thread after `ms` milliseconds, from the
 /// message loop (a thread timer: no window and no frames needed).
-pub(crate) fn after_ms(ms: u64, f: impl FnOnce() + 'static) {
+/// Returns `false` if `SetTimer` fails.
+pub(crate) fn after_ms(ms: u64, f: impl FnOnce() + 'static) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::SetTimer;
     // SAFETY: a thread timer with a callback; `on_timer` only touches this
     // thread's table.
     let id = unsafe { SetTimer(None, 0, ms.min(u32::MAX as u64) as u32, Some(on_timer)) };
     if id == 0 {
         log::warn!(target: "nsh::input", "SetTimer failed");
-        return;
+        return false;
     }
     TIMERS.with(|t| t.borrow_mut().insert(id, Box::new(f)));
+    true
 }
 
 #[cfg(feature = "dev")]
@@ -1506,6 +1508,7 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) {
                 field: s.kind == ViewKind::Input,
                 selectable_text: crate::text::selectable(&s),
                 selectable_view: s.props.selectable_view,
+                press_outside: s.events.contains(EventKind::PressOutside),
             }
         })
         .collect();
@@ -1521,6 +1524,18 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) {
                 Some(nsh_core::PointerType::Mouse),
             );
             let id = v.state().id;
+            surface.event(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
+        }
+        Some(nsh_core::input::ContextMenuTarget::Dismiss(i)) => {
+            // Outside the open overlays: it only closes them.
+            let at = point(Points(x), Points(y));
+            let event = nsh_core::ContextMenuEvent::new(
+                at,
+                at,
+                modifiers.core(),
+                Some(nsh_core::PointerType::Mouse),
+            );
+            let id = views[i].state().id;
             surface.event(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
         }
         Some(nsh_core::input::ContextMenuTarget::Field(i)) => {
@@ -3195,13 +3210,27 @@ fn hover_link(
     let input = &surface.input;
     let same = input.link_hovered.borrow().as_ref().map(|(_, l)| l.node)
         == link.as_ref().map(|(_, l)| l.node);
-    if same {
-        return;
-    }
-    let old = input.link_hovered.replace(link.clone());
-    for (kind, hovered) in [(EventKind::MouseLeave, old), (EventKind::MouseEnter, link)] {
+    let moved = same.then_some(EventKind::MouseMove);
+    let old = if same {
+        None
+    } else {
+        input.link_hovered.replace(link.clone())
+    };
+    for (kind, hovered) in [
+        (EventKind::MouseLeave, old),
+        (moved.unwrap_or(EventKind::MouseEnter), link),
+    ] {
+        // A move tells a link that hears the pointer coming (its hint
+        // follows the pointer while it waits).
+        let listens = |l: &nsh_core::TextLink| {
+            l.events.contains(if kind == EventKind::MouseMove {
+                EventKind::MouseEnter
+            } else {
+                kind
+            })
+        };
         if let Some((view, l)) = hovered
-            && l.events.contains(kind)
+            && listens(&l)
         {
             surface.event(l.node, kind, mouse_payload(&view, at, modifiers, button));
         }

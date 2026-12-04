@@ -901,6 +901,8 @@ struct Node {
     left_behind: bool,
     /// `android={{ elevation }}`.
     elevation: Points,
+    /// Its corners follow its parent's ([`Prop::ParentCorners`]).
+    parent_corners: bool,
     /// `ios={{ backdropMaterial }}`.
     backdrop_material: crate::BackdropMaterial,
     /// `macos={{ backdrop }}`.
@@ -970,6 +972,9 @@ impl Node {
         }
         if self.overlay_watched != 0 {
             events.set(EventKind::Touch, true);
+        }
+        if self.overlay_watched & overlay::watch::HOST != 0 {
+            events.set(EventKind::PressOutside, true);
         }
         if self.states & crate::tailwind::state::DISABLED != 0 {
             for e in DISABLED_OFF {
@@ -1054,6 +1059,11 @@ impl Node {
             .as_ref()
             .and_then(|root| root.overlay.as_ref())
             .and_then(|overlay| overlay.native_anchor);
+        props.beyond_root = self
+            .root
+            .as_ref()
+            .and_then(|root| root.overlay.as_ref())
+            .is_some_and(|overlay| overlay.beyond_root);
         props.tab_after = self
             .root
             .as_ref()
@@ -1176,6 +1186,7 @@ impl Node {
             #[cfg(feature = "inspect")]
             dev: None,
             elevation: Points::ZERO,
+            parent_corners: false,
             backdrop_material: crate::BackdropMaterial::default(),
             macos_backdrop: None,
             windows_backdrop: None,
@@ -1298,15 +1309,16 @@ impl<P> TextContext<P> {
             return None;
         }
         let laid = self.laid_out.as_mut().filter(|l| l.content == content)?;
-        let text = if laid.text.spans == self.text.spans {
-            self.text.clone()
-        } else {
-            // A fitted text draws its scaled spans: the new metadata goes
-            // on them.
-            let mut text = (*laid.text).clone();
-            text.set_metadata(&self.text);
-            Arc::new(text)
-        };
+        let text =
+            if laid.text.spans == self.text.spans && laid.text.max_lines == self.text.max_lines {
+                self.text.clone()
+            } else {
+                // A fitted text draws its scaled spans: the new metadata goes
+                // on them.
+                let mut text = (*laid.text).clone();
+                text.set_metadata(&self.text);
+                Arc::new(text)
+            };
         laid.text = text.clone();
         self.metadata_changed = false;
         Some((text, laid.layout.clone()))
@@ -1576,10 +1588,12 @@ pub struct Core<M: TextEngine> {
     /// The surface's safe-area insets (stacks at the top extend their
     /// headers under the status bar).
     safe_area: EdgeInsets,
-    /// Where the root view's anchored overlays may go, in its coordinates,
-    /// when the platform shows them beyond the root view
-    /// ([`Core::set_overlay_area`]).
-    overlay_bounds: Option<crate::geometry::Bounds<Points>>,
+    /// Where root views' anchored overlays may go, in each root view's
+    /// coordinates, for the roots whose platform shows them beyond the root
+    /// view ([`Core::set_overlay_area`], [`Core::set_root_overlay_area`]),
+    /// or the room of those whose platform places them itself
+    /// ([`Core::set_root_overlay_room`]). A few at most: a linear search.
+    overlay_bounds: Vec<(NodeId, overlay::OverlayRoom)>,
     /// The distance overlays without a `margin` of their own keep from the
     /// edges of their room ([`Core::set_snap_to_window_margin`]).
     snap_to_window_margin: Points,
@@ -1652,6 +1666,8 @@ pub struct Core<M: TextEngine> {
     restructured: Vec<Key>,
     /// The nodes whose padding or margin uses `env()` (`Node::env`).
     env_styled: rustc_hash::FxHashSet<NodeId>,
+    /// The nodes whose corners follow their parent's (`Node::parent_corners`).
+    parent_cornered: rustc_hash::FxHashSet<NodeId>,
     /// Scratch of [`Core::sync_env`].
     env_scratch: Vec<NodeId>,
     /// The keyboard's height changed since the last commit: what that
@@ -1993,7 +2009,7 @@ impl<M: TextEngine> Core<M> {
             accessories: Default::default(),
             header_heights: (Points(44.0), Points(96.0)),
             safe_area: EdgeInsets::default(),
-            overlay_bounds: None,
+            overlay_bounds: Vec::new(),
             snap_to_window_margin: crate::overlay::DEFAULT_SNAP_TO_WINDOW_MARGIN,
             list_binds: Vec::new(),
             kept_lists: Vec::new(),
@@ -2023,6 +2039,7 @@ impl<M: TextEngine> Core<M> {
             resized: Vec::new(),
             restructured: Vec::new(),
             env_styled: Default::default(),
+            parent_cornered: Default::default(),
             env_scratch: Vec::new(),
             keyboard_moved: false,
             status_bar_nodes: Vec::new(),
@@ -2100,13 +2117,54 @@ impl<M: TextEngine> Core<M> {
     /// default) keeps them to the root view. Overlays without an anchor
     /// and those of modals are laid out as before.
     pub fn set_overlay_area(&mut self, area: Option<crate::geometry::Bounds<Points>>) {
-        if self.overlay_bounds == area {
-            return;
+        self.set_root_overlay_area(ROOT_ID, area);
+    }
+
+    /// Where root view `root`'s anchored overlays may be placed, in its
+    /// coordinates, when the platform shows them beyond that root view, as
+    /// [`Core::set_overlay_area`] for the surface's root view: a desktop
+    /// that shows a window's overlays in popup windows of their own gives
+    /// the work area of the window's display. `root` is the surface's root
+    /// view or a modal's (a window of the app's own). `None` keeps them to
+    /// the root view.
+    #[doc(hidden)]
+    pub fn set_root_overlay_area(
+        &mut self,
+        root: NodeId,
+        area: Option<crate::geometry::Bounds<Points>>,
+    ) {
+        self.set_overlay_room(root, area.map(overlay::OverlayRoom::Area));
+    }
+
+    /// Root view `root`'s platform shows its anchored overlays beyond it
+    /// and places them itself, where only it knows the screen: a Wayland
+    /// compositor keeps a window's position to itself and places a popup
+    /// against a box in the window, flipping or sliding it to keep it on
+    /// screen. The core lays each out in `room` (the size of the display,
+    /// less the overlay's `margin`), places it on its side of its anchor as
+    /// if nothing were in the way and gives the platform that anchor and
+    /// side ([`crate::ViewProps::overlay_anchor`], with
+    /// [`crate::ViewProps::beyond_root`]); the platform tells where it went
+    /// ([`Core::set_overlay_placed`]). `None` keeps them to the root view.
+    #[doc(hidden)]
+    pub fn set_root_overlay_room(&mut self, root: NodeId, room: Option<Size<Points>>) {
+        self.set_overlay_room(root, room.map(overlay::OverlayRoom::PlacedByPlatform));
+    }
+
+    fn set_overlay_room(&mut self, root: NodeId, room: Option<overlay::OverlayRoom>) {
+        let at = self.overlay_bounds.iter().position(|(r, _)| *r == root);
+        match (at, room) {
+            (Some(i), Some(room)) if self.overlay_bounds[i].1 == room => return,
+            (Some(i), Some(room)) => self.overlay_bounds[i].1 = room,
+            (Some(i), None) => {
+                self.overlay_bounds.swap_remove(i);
+            }
+            (None, Some(room)) => self.overlay_bounds.push((root, room)),
+            (None, None) => return,
         }
-        self.overlay_bounds = area;
         // Their room changed: laid out and placed again. With none shown
         // the next one is placed in it as it shows.
-        if self.root_overlay_shown() {
+        if self.anchored_overlay_shown_in(root) {
             self.needs_layout = true;
         }
     }
@@ -3164,7 +3222,16 @@ impl<M: TextEngine> Core<M> {
                 parent,
                 child,
                 before,
-            } => self.insert(parent, child, before),
+            } => {
+                self.insert(parent, child, before)?;
+                // Its corners follow its new parent's.
+                if let Ok(key) = self.key(child)
+                    && self.nodes[key as usize].parent_corners
+                {
+                    self.mark(key, dirty::VIEW);
+                }
+                Ok(())
+            }
             Op::Remove { parent, child } => {
                 let parent = self.key(parent)?;
                 if let Some(run) = self.runs.get(&child) {
@@ -3539,6 +3606,9 @@ impl<M: TextEngine> Core<M> {
                 closed_implicit |= record.implicit;
             }
             self.window_ids.retain(|_, (node, _)| *node != id);
+            // Its overlays' room goes with it: a node that takes its id
+            // later is no window the platform told of.
+            self.overlay_bounds.retain(|(root, _)| *root != id);
         }
         // The last window went: the quit mode decides whether that ends the
         // app. The app's own close path has run by now (its root is gone),
@@ -5087,6 +5157,27 @@ impl<M: TextEngine> Core<M> {
         self.set_style(id, *style)
     }
 
+    /// Marks `key`'s children whose corners follow it
+    /// ([`Prop::ParentCorners`]), and theirs, for their styles again.
+    fn mark_parent_corners(&mut self, key: Key) {
+        if self.parent_cornered.is_empty() {
+            return;
+        }
+        let children: Vec<Key> = self
+            .parent_cornered
+            .iter()
+            .filter_map(|&id| self.slots.get(id as usize).copied())
+            .filter(|&c| {
+                let n = &self.nodes[c as usize];
+                n.parent_corners && n.parent == key
+            })
+            .collect();
+        for c in children {
+            self.mark(c, dirty::VIEW);
+            self.mark_parent_corners(c);
+        }
+    }
+
     fn set_style(&mut self, id: NodeId, style: Style) -> Result<(), ApplyError> {
         let key = self.key(id)?;
         let Style {
@@ -5314,6 +5405,11 @@ impl<M: TextEngine> Core<M> {
             && node.kind == Kind::Text
             && (span_background(&node.view_style, node.id) != span_background(new_view, node.id)
                 || node.view_style.hidden != new_view.hidden);
+        // Clipping decides whether a nowrap line takes its ellipsis.
+        let clip_changed = !view_same
+            && !node.inline
+            && node.kind == Kind::Text
+            && node.view_style.overflow_hidden != new_view.overflow_hidden;
         let text_same = text.same(&node.text_style);
         let text_changed = !text_same || span_drawing_changed;
         // What its children inherit as `currentColor`.
@@ -5339,6 +5435,9 @@ impl<M: TextEngine> Core<M> {
         node.vertical_align = vertical_align;
         // Its fill, border and corners (`terminal_layout::Role`).
         self.sync_grid_role(key);
+        if clip_changed {
+            self.mark(key, dirty::TEXT_BUILD);
+        }
         if align_changed {
             self.mark_text_block(key);
         } else if content_align_changed && let Some(place) = self.placed_in_text(key) {
@@ -5379,6 +5478,9 @@ impl<M: TextEngine> Core<M> {
         if hid_before != hid_after {
             self.dirty_overlays();
         }
+        // Children taking its corners (inside its borders and padding)
+        // take the new ones.
+        self.mark_parent_corners(key);
         let mut flags = 0;
         if view_changed {
             flags |= dirty::VIEW;
@@ -6637,6 +6739,7 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::Scroll(prop) => {
                 if let Some(scroll) = node.scroll.as_mut() {
+                    let centered = centers_content(&scroll.behavior);
                     let b = &mut scroll.behavior;
                     match prop {
                         ScrollProp::Paging(on) => b.paging = on,
@@ -6694,6 +6797,14 @@ impl<M: TextEngine> Core<M> {
                                 },
                             ));
                         }
+                    }
+                    // Its content extent is measured another way
+                    // (`scroll_extent`): laid out again to report it.
+                    if centers_content(&scroll.behavior) != centered
+                        && let Some(layout) = node.layout
+                    {
+                        self.layout.mark_dirty(layout);
+                        self.needs_layout = true;
                     }
                     flags |= dirty::SCROLL_BEHAVIOR;
                 }
@@ -7081,6 +7192,24 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW;
                 }
             }
+            Prop::ParentCorners(value) => {
+                if node.parent_corners != value {
+                    node.parent_corners = value;
+                    flags |= dirty::VIEW;
+                    if value {
+                        self.parent_cornered.insert(id);
+                    } else {
+                        self.parent_cornered.remove(&id);
+                    }
+                }
+            }
+            Prop::OwnBox(value) => {
+                if let Some(layout) = node.layout
+                    && self.layout.set_boxed(layout, value)
+                {
+                    self.needs_layout = true;
+                }
+            }
             Prop::BackdropMaterial(value) => {
                 if node.backdrop_material != value {
                     node.backdrop_material = value;
@@ -7435,6 +7564,15 @@ impl<M: TextEngine> Core<M> {
                 }
                 return Ok(());
             }
+            Prop::Overlay(crate::OverlayProp::StaysOpen(stays)) => {
+                if let Some(state) = self.overlay_mut(key)
+                    && state.stays_open != stays
+                {
+                    state.stays_open = stays;
+                    self.dirty_overlay_listeners();
+                }
+                return Ok(());
+            }
             Prop::Overlay(prop) => {
                 use crate::OverlayProp;
                 // A hint makes an overlay a tooltip's, which counts among no
@@ -7457,7 +7595,7 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Hint(v) => c.hint = v,
                     OverlayProp::Open(v) => c.open = v,
                     OverlayProp::Cover(v) => c.cover = v,
-                    OverlayProp::Trigger(_) => unreachable!(),
+                    OverlayProp::Trigger(_) | OverlayProp::StaysOpen(_) => unreachable!(),
                 });
                 if matches!(prop, OverlayProp::Margin(_))
                     && let Some(state) = self.overlay_mut(key)
@@ -8405,6 +8543,9 @@ impl<M: TextEngine> Core<M> {
         }
         self.ch_readers -= usize::from(node.reads_ch);
         self.slots.remove(id as usize);
+        if node.parent_corners {
+            self.parent_cornered.remove(&id);
+        }
         if node.class_props.as_ref().and_then(|c| c.pointer_events)
             == Some(crate::props::PointerEvents::None)
         {
@@ -9954,10 +10095,20 @@ impl<M: TextEngine> Core<M> {
         let node = &self.nodes[key as usize];
         // Its own style's and classes' (`numberOfLines`, `textOverflow`).
         let class = node.class_props.as_deref();
-        let max_lines = class.and_then(|c| c.number_of_lines).unwrap_or(0);
-        let ellipsize = class.and_then(|c| c.ellipsize).unwrap_or_default();
+        let explicit_ellipsize = class.and_then(|c| c.ellipsize);
+        let ellipsize = explicit_ellipsize.unwrap_or_default();
         let inherited = self.inherited_text_style(key);
         let (no_wrap, selectable, highlight, pretty) = self.inherited_text_wrap(key);
+        // As in CSS, a nowrap line that clips and sets an ellipsis is cut
+        // at its box, as `truncate` does; `textOverflow` defaults to `clip`.
+        let clamps_nowrap = no_wrap == Some(true)
+            && node.view_style.overflow_hidden
+            && explicit_ellipsize.is_some_and(|mode| mode != crate::EllipsizeMode::Clip);
+        let max_lines = match class.and_then(|c| c.number_of_lines) {
+            Some(lines) if lines > 0 => lines,
+            _ if clamps_nowrap => 1,
+            _ => 0,
+        };
         let (align, physical) = node
             .text_style
             .text_align
@@ -11445,6 +11596,54 @@ impl<M: TextEngine> Core<M> {
                 });
                 continue;
             }
+            if let Some(lines) = lines_in_box(engine, cache, cx, typeset(size.width), size.height) {
+                // A box shorter than its lines (a fixed height, no or a
+                // larger `numberOfLines`): the lines that fit, the last one
+                // cut as the text says (an ellipsis by default, `text-clip`
+                // none), as CoreText does in a frame. Laid out on its own,
+                // as a fitted text.
+                if matches!(&cx.laid_out, Some(l) if l.content == content && l.text.max_lines == lines)
+                {
+                    continue;
+                }
+                let mut clamped = (*cx.text).clone();
+                clamped.max_lines = lines;
+                let text = Arc::new(clamped);
+                let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
+                let text_layout =
+                    engine.layout(&prepared, Size::new(typeset(size.width), size.height));
+                cx.laid_out = Some(LaidText {
+                    content,
+                    layout: text_layout.clone(),
+                    text: text.clone(),
+                });
+                cx.metadata_changed = false;
+                if report_lines {
+                    self.events.push(crate::element::JsEvent::Event(
+                        id,
+                        EventKind::TextLayout,
+                        text_lines(engine, &text, &text_layout),
+                    ));
+                    keep_geometry(
+                        &self.geometry_engine,
+                        &mut self.geometries,
+                        id,
+                        &text_layout,
+                        &text,
+                        &cx.spacers,
+                    );
+                }
+                if !text.attachments.is_empty() {
+                    placements.push((key, text_layout.clone(), content));
+                }
+                self.mount.push(MountItem::Text {
+                    id,
+                    text,
+                    layout: text_layout,
+                    content,
+                });
+                continue;
+            }
             let text_layout = match &cx.laid_out {
                 Some(l) if l.content == content => continue,
                 // Only moved (padding, vertical alignment): the same layout.
@@ -11722,11 +11921,13 @@ impl<M: TextEngine> Core<M> {
             }
         }
         if kind == Kind::Scroll {
-            let horizontal = self.nodes[key as usize]
+            let (horizontal, centers) = self.nodes[key as usize]
                 .scroll
                 .as_ref()
-                .is_some_and(|s| s.horizontal);
-            self.set_scroll_content(key, scroll_extent(&l, horizontal));
+                .map_or((false, false), |s| {
+                    (s.horizontal, centers_content(&s.behavior))
+                });
+            self.set_scroll_content(key, scroll_extent(&l, horizontal, centers));
         }
         // List cells are positioned by `update_lists`, roots by
         // `layout_roots`.
@@ -12824,6 +13025,14 @@ fn ceil_to_pixel(value: Points, ratio: f32) -> Points {
     Points(if up < value.0 { up + 1.0 / ratio } else { up })
 }
 
+/// Whether a scroll view with `behavior` centers content smaller than its
+/// viewport: a zoomable one with `centerContent` ([`ScrollState::centered`]).
+///
+/// [`ScrollState::centered`]: crate::scroll::ScrollState::centered
+fn centers_content(behavior: &ScrollBehavior) -> bool {
+    behavior.zooms() && behavior.center_content
+}
+
 /// A scroll view's scrollable extent from its rounded layout. The overflow
 /// rectangle is CSS's scrollable overflow, measured from the padding box
 /// origin: a scroll container's in-flow content reaches its trailing
@@ -12834,10 +13043,17 @@ fn ceil_to_pixel(value: Points, ratio: f32) -> Points {
 /// is the content's own extent, below the viewport too: a platform adds its
 /// own insets around the viewport (iOS's bars under a large title), and a
 /// floor there gives it a range to scroll over content that fits.
-fn scroll_extent(l: &taffy::Layout, horizontal: bool) -> Size<Points> {
+///
+/// A zoomable view that `centers` its content ([`centers_content`]) takes
+/// the content's own extent on the cross axis too: content narrower than
+/// the viewport (an image) is what it centers, which a viewport-wide
+/// extent would leave at the leading edge.
+fn scroll_extent(l: &taffy::Layout, horizontal: bool, centers: bool) -> Size<Points> {
     let o = l.scrollable_overflow_rect;
     let (width, height) = (l.border.left + o.right(), l.border.top + o.bottom());
-    if horizontal {
+    if centers {
+        size_pt(width, height)
+    } else if horizontal {
         size_pt(width, height.max(l.size.height))
     } else {
         size_pt(width.max(l.size.width), height)
@@ -13005,6 +13221,52 @@ fn keep_geometry(
 }
 
 /// The lines of `layout` with their characters.
+/// How many lines of a wrapping text fit a box `height` tall when its
+/// lines are taller: `None` when they all fit, the text does not wrap, or
+/// its `numberOfLines` already keeps fewer. At least one line shows (cut).
+fn lines_in_box<M: TextEngine>(
+    engine: &M,
+    cache: &mut MeasureCache,
+    cx: &mut TextContext<M::Prepared>,
+    width: Points,
+    height: Points,
+) -> Option<u32> {
+    // Half a point of slack: rounding of the box to device pixels.
+    const SLACK: f32 = 0.5;
+    if cx.text.no_wrap || cx.text.text.is_empty() {
+        return None;
+    }
+    let measured = measure_text(engine, cache, cx, Some(width.0));
+    if measured.height.0 <= height.0 + SLACK {
+        return None;
+    }
+    let prepared = cx
+        .prepared
+        .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
+    let layout = engine.layout(prepared, Size::new(width, measured.height));
+    let lines = engine.lines(&layout);
+    let (fit, total) = match lines.as_slice() {
+        [] => return None,
+        // An engine reporting the block as one line (the estimating
+        // one): lines as tall as it says, one under the other.
+        [line] if line.height > Points::ZERO => (
+            ((height.0 + SLACK) / line.height.0).floor() as u32,
+            (measured.height.0 / line.height.0).round() as u32,
+        ),
+        [_] => return None,
+        lines => (
+            lines
+                .iter()
+                .take_while(|l| (l.y + l.height).0 <= height.0 + SLACK)
+                .count() as u32,
+            lines.len() as u32,
+        ),
+    };
+    let fit = fit.max(1);
+    let limit = cx.text.max_lines;
+    (fit < total && (limit == 0 || fit < limit)).then_some(fit)
+}
+
 fn text_lines<M: TextEngine>(
     engine: &M,
     text: &AttributedText,

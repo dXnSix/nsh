@@ -79,6 +79,8 @@ mod notifications;
 #[cfg(all(target_os = "linux", feature = "dev"))]
 mod picture;
 #[cfg(target_os = "linux")]
+mod popup;
+#[cfg(target_os = "linux")]
 mod presenting;
 #[cfg(target_os = "linux")]
 mod quit_request;
