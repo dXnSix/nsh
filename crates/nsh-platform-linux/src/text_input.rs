@@ -180,6 +180,7 @@ impl Editor {
     }
 
     fn focus(&self) {
+        choose_focus(&self.widget());
         match self {
             // Selecting everything on focus is GtkEntry's habit, not an
             // app's.
@@ -471,6 +472,7 @@ impl Ctx {
                 old.disconnect(handler);
             }
         }
+        settle_initial_focus(&window);
         // A blur is reported in the window's first handlers, a focus after
         // all of them (`after`), so the view the focus left reports
         // `onBlur` before the one it reached reports `onFocus`, whichever
@@ -558,7 +560,22 @@ impl Ctx {
             .root()
             .and_then(|r| r.focus())
             .is_some_and(|f| f == widget || f.is_ancestor(&widget));
-        if focused != entered || input.focused.replace(focused) == focused {
+        if focused != entered {
+            return;
+        }
+        // GTK hands the focus to the first field as a window shows: an
+        // input without `autoFocus` gives it back, or its caret would blink
+        // (and repaint) until the user does something.
+        if focused
+            && !input.config.borrow().auto_focus
+            && !focus_chosen(&widget)
+            && !crate::key_focus::tabbing()
+            && !initial_focus_settled(&widget)
+        {
+            unfocus(&widget);
+            return;
+        }
+        if input.focused.replace(focused) == focused {
             return;
         }
         self.flush_change();
@@ -750,6 +767,62 @@ impl InputState {
             cx.selection_changed();
         }
     }
+}
+
+/// The window data key set once the focus in a window was chosen: by the
+/// app (`focus()`, `autoFocus`).
+const FOCUS_CHOSEN: &str = "nsh-focus-chosen";
+/// The window data key set once [`settle_initial_focus`] is scheduled.
+const INPUT_TRACKED: &str = "nsh-initial-focus-watched";
+
+/// Records that the focus in `widget`'s window is chosen from now on, so
+/// it no longer counts as GTK's own hand-out as the window shows.
+pub(crate) fn choose_focus(widget: &gtk::Widget) {
+    if let Some(window) = widget.root().and_downcast::<gtk::Window>() {
+        // SAFETY: the key is only ever set to a `bool`.
+        unsafe { window.set_data(FOCUS_CHOSEN, true) };
+    }
+}
+
+/// Whether the focus in `widget`'s window was chosen ([`choose_focus`]).
+fn focus_chosen(widget: &gtk::Widget) -> bool {
+    widget
+        .root()
+        .and_downcast::<gtk::Window>()
+        // SAFETY: the key is only ever set to a `bool`.
+        .is_none_or(|window| unsafe { window.data::<bool>(FOCUS_CHOSEN).is_some() })
+}
+
+/// The window data key set once a shown window's initial focus settled.
+const INITIAL_FOCUS_SETTLED: &str = "nsh-initial-focus-settled";
+
+/// Ends `window`'s initial-focus period once idle after its editors map:
+/// GTK hands the focus out as the window shows, before that idle. Later
+/// focus moves (Tab, clicks) are left alone.
+fn settle_initial_focus(window: &gtk::Window) {
+    // SAFETY: the keys are only ever set to a `bool`.
+    unsafe {
+        if window.data::<bool>(INPUT_TRACKED).is_some() {
+            return;
+        }
+        window.set_data(INPUT_TRACKED, true);
+    }
+    let weak = window.downgrade();
+    glib::idle_add_local_once(move || {
+        if let Some(window) = weak.upgrade() {
+            // SAFETY: the key is only ever set to a `bool`.
+            unsafe { window.set_data(INITIAL_FOCUS_SETTLED, true) };
+        }
+    });
+}
+
+/// Whether `widget`'s window is past its initial focus hand-out.
+fn initial_focus_settled(widget: &gtk::Widget) -> bool {
+    widget
+        .root()
+        .and_downcast::<gtk::Window>()
+        // SAFETY: the key is only ever set to a `bool`.
+        .is_none_or(|window| unsafe { window.data::<bool>(INITIAL_FOCUS_SETTLED).is_some() })
 }
 
 /// Takes the focus from `widget` if it has it.

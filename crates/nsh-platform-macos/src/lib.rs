@@ -57,6 +57,7 @@ mod panels;
 mod picker;
 #[cfg(feature = "dev")]
 mod picture;
+mod popup;
 mod presenting;
 mod screen_color;
 mod scroll;

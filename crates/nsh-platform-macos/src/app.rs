@@ -562,6 +562,14 @@ impl AppView {
         crate::input::tracked_counts(&self.surface)
     }
 
+    /// A test hook, only with the `dev` feature: whether the surface's display
+    /// link is currently running (not paused). Used by native checks to verify
+    /// that idle hold periods stop ticking (`tests/native/scroll_indicator_hold.rs`).
+    #[cfg(feature = "dev")]
+    pub fn display_link_running(&self) -> bool {
+        self.surface.display_link_running()
+    }
+
     /// What the performance monitor measured, while it shows
     /// ([`AppView::set_fps_monitor`]): [`nsh_engine::perf::PerfMonitor::snapshot`]
     /// reads it.
@@ -715,13 +723,13 @@ fn show_launched(window: &NSWindow, surface: &Surface, background: bool) {
         // Shown without activating the app (it never is: its window is
         // never key, and the test agent's input goes to it directly).
         window.orderFrontRegardless();
-        window.makeFirstResponder(Some(surface.root.ns()));
+        crate::popup::make_first_responder(window, Some(surface.root.ns()));
         // The window that would be key: its state says it has the
         // keyboard, which the test agent's keys go to.
         crate::window::became_key(surface, window);
     } else {
         window.makeKeyAndOrderFront(None);
-        window.makeFirstResponder(Some(surface.root.ns()));
+        crate::popup::make_first_responder(window, Some(surface.root.ns()));
         NSApplication::sharedApplication(surface.mtm).activate();
     }
     crate::box_none::shown(window);

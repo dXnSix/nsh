@@ -312,6 +312,9 @@ pub(crate) struct Surface {
     pub(crate) shortcuts: RefCell<Vec<ShortcutHandler>>,
     /// The app's own windows besides this one (`Window.open`).
     pub(crate) windows: RefCell<Vec<Rc<crate::app_window::AppWindow>>>,
+    /// The popup windows its windows' anchored overlays show in
+    /// ([`crate::popup`]).
+    pub(crate) popups: crate::popup::Popups,
     /// The app's taskbar badge count, reapplied when its buttons are made anew.
     pub(crate) notification_badge: Cell<u32>,
     /// The app's icon, an `.ico` file, for its own windows' title bars and
@@ -397,6 +400,7 @@ impl Surface {
             resize_late: Cell::new(false),
             shortcuts: RefCell::default(),
             windows: RefCell::default(),
+            popups: Default::default(),
             notification_badge: Cell::new(0),
             icon: RefCell::default(),
             input_root: RefCell::default(),
@@ -598,6 +602,9 @@ impl Surface {
         crate::system::clear(self);
         *self.anim.borrow_mut() = UiAnimation::default();
         self.nav.borrow_mut().reset();
+        crate::canvas::cancel_offscreen(self.key);
+        crate::text::clear_selected_for(self.key);
+        crate::selectable_view::clear_for(self.key);
         crate::input::reset(self);
         crate::text_input::stopped(self);
         crate::keymap::clear(self);
@@ -680,7 +687,7 @@ impl Surface {
     }
 
     /// Shows fatal app errors with `f` (development hosts).
-    #[cfg(feature = "dev")]
+    #[cfg(any(feature = "dev", test))]
     pub(crate) fn set_error_handler(&self, f: ErrorHandler) {
         *self.on_error.borrow_mut() = Some(f);
     }
@@ -749,6 +756,7 @@ impl Surface {
             s.frame.size.width.0 = width;
             s.frame.size.height.0 = height;
         }
+        crate::shader::resized(&self.root);
         self.control(|c| c.resize(Size::new(Points(width), Points(height))));
         self.window_environment();
         crate::navigation::surface_resized(self, width, height);
@@ -984,7 +992,11 @@ impl Surface {
             let _guard = PaintingGuard(&self.painting);
             // Deferred: the swap chain posts `WM_NSH_PAINT` when it has room, so
             // `invalid` stays set (no second `WM_PAINT` meanwhile).
-            crate::render::frame(self)
+            let deferred = crate::render::frame(self);
+            // Lifted overlays that changed with the rest of the tree: their
+            // popup windows draw them (each deferred on its own).
+            crate::popup::paint(self);
+            deferred
         };
         if self.pending_release.replace(false) && !crate::window::is_paintable(self.hwnd()) {
             self.release_surface();
@@ -1538,7 +1550,20 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         let key = self.key;
-        let _ = SURFACES.try_with(|s| s.borrow_mut().remove(&key));
+        crate::canvas::cancel_offscreen(key);
+        crate::text::clear_selected_for(key);
+        crate::selectable_view::clear_for(key);
+        let empty = SURFACES
+            .try_with(|s| {
+                let mut s = s.borrow_mut();
+                s.remove(&key);
+                s.retain(|_, w| w.strong_count() > 0);
+                s.is_empty()
+            })
+            .unwrap_or(false);
+        if empty {
+            crate::gfx::release_thread_resources();
+        }
     }
 }
 
@@ -1675,7 +1700,10 @@ impl Damage {
     /// `view` and its subtree changed: where it was drawn and where it
     /// draws now.
     pub(crate) fn view(&self, view: &NshView) {
-        if !self.full.get() {
+        // An overlay shown beyond its root view is its popup's to draw
+        // ([`crate::popup`]): the window it is in has nothing there to draw
+        // again, unless it drew it before it went there (its area clears).
+        if !self.full.get() && !(view.in_popup() && view.painted_subtree().is_none()) {
             view.set_queued(true);
             self.dirty.borrow_mut().push(view.clone());
         }
@@ -1684,7 +1712,7 @@ impl Damage {
     /// `rect` of `view` (in its own coordinates) changed.
     pub(crate) fn view_rect(&self, view: &NshView, rect: Bounds<Points>) {
         // A whole redraw of the view already on its way covers it.
-        if !self.full.get() && !view.is_queued() {
+        if !self.full.get() && !view.is_queued() && !view.in_popup() {
             self.partial.borrow_mut().push((view.clone(), rect));
         }
     }
@@ -3069,5 +3097,56 @@ mod tests {
                 "detaching overlay visual must expose blue underlay at center, got RGB {detached_center:?}"
             );
         }
+    }
+
+    #[test]
+    fn dropping_last_surface_releases_thread_gfx_resources() {
+        // Run on a fresh thread so other tests' surfaces on this thread do not
+        // affect the thread-local `SURFACES` / `GFX` lifecycle.
+        std::thread::spawn(|| {
+            let s1 = Surface::new(Environment::default());
+            let s2 = Surface::new(Environment::default());
+
+            let weak_gfx = {
+                let gfx = crate::gfx::get().expect("initialize thread gfx");
+                Rc::downgrade(&gfx)
+            };
+            let gen_before = crate::gfx::generation();
+            assert_eq!(weak_gfx.strong_count(), 1);
+
+            // Dropping one surface while another remains alive keeps the cached
+            // device intact.
+            drop(s1);
+            assert_eq!(
+                weak_gfx.strong_count(),
+                1,
+                "thread Gfx must stay cached while another Surface is live"
+            );
+            assert_eq!(crate::gfx::generation(), gen_before);
+
+            // Dropping the last surface on this thread releases the cached
+            // device and bumps the generation so stale caches cannot reuse it.
+            drop(s2);
+            assert_eq!(
+                weak_gfx.strong_count(),
+                0,
+                "dropping the last Surface must release thread-local Gfx"
+            );
+            assert_ne!(crate::gfx::generation(), gen_before);
+
+            // A subsequent surface / gfx lookup on the same thread re-creates
+            // a working device cleanly, and the process-wide DirectWrite
+            // factory remains usable.
+            let _dwrite = crate::gfx::dwrite();
+            let s3 = Surface::new(Environment::default());
+            let recreated = crate::gfx::get().expect("recreate thread gfx after release");
+            let weak_recreated = Rc::downgrade(&recreated);
+            drop(recreated);
+            assert_eq!(weak_recreated.strong_count(), 1);
+            drop(s3);
+            assert_eq!(weak_recreated.strong_count(), 0);
+        })
+        .join()
+        .expect("isolated surface lifecycle thread panicked");
     }
 }

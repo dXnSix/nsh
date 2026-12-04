@@ -371,6 +371,12 @@ final class Mounter {
     /** Views created by the batch being applied. */
     private final java.util.HashSet<Integer> created = new java.util.HashSet<>();
     /**
+     * Images set on a box with no size yet. Their frame may still come later in the batch, so they load once it ends,
+     * at their natural size ({@link Images#UNSIZED}) if the box still has none: an app may size the box from
+     * `onLoad`'s natural size, as on the other platforms.
+     */
+    private final java.util.ArrayList<ImageBox> unsizedImages = new java.util.ArrayList<>();
+    /**
      * The inputs whose value from JS the batch being applied dropped as stale:
      * a selection JS set with it in the batch is stale too (its offsets are for
      * the text JS had, not for what the user typed since).
@@ -410,7 +416,7 @@ final class Mounter {
         this.context = host.getContext();
         this.density = host.getResources().getDisplayMetrics().density;
         this.images = images;
-        components.put(TabBarComponent.NAME, c -> new TabBarComponent(context, c, () -> nightAt(c.id())));
+        components.put(TabBarComponent.NAME, c -> new TabBarComponent(context, c, () -> nightAt(c.id()), images));
         components.put(MenuButtonComponent.NAME, c -> new MenuButtonComponent(context, c, () -> nightAt(c.id())));
         components.put(ContextMenuComponent.NAME, c -> new ContextMenuComponent(context, c, () -> nightAt(c.id())));
         images.redirects = (base, location) -> Native.mediaRedirect(handle(), base, location);
@@ -575,7 +581,8 @@ final class Mounter {
                     float x = b.getFloat();
                     int yFlags = b.getInt();
                     float y = b.getFloat();
-                    image(id, uri >= 0 ? (String) objects[uri] : null, mode, placeholder, px(blur), fade < 0 ? -1 : Math.round(fade));
+                    int transientFlags = b.getInt();
+                    image(id, uri >= 0 ? (String) objects[uri] : null, mode, placeholder, px(blur), fade < 0 ? -1 : Math.round(fade), (transientFlags & 1) != 0, (transientFlags & 2) != 0);
                     View iv = views.get(id);
                     if (iv instanceof ImageBox) {
                         ImageBox image = (ImageBox) iv;
@@ -839,6 +846,7 @@ final class Mounter {
         }
         created.clear();
         staleValues.clear();
+        if (!unsizedImages.isEmpty()) loadUnsizedImages();
         finishNavigation();
         // Commands run before the navigation: a page's `focus()` in the
         // batch that pushes it finds the page placed only now, so it is
@@ -2658,7 +2666,7 @@ final class Mounter {
 
     // --- Images ------------------------------------------------------------
 
-    private void image(int id, String uri, int mode, String placeholder, int blurPx, int fadeMs) {
+    private void image(int id, String uri, int mode, String placeholder, int blurPx, int fadeMs, boolean transientSource, boolean transientPlaceholder) {
         View v = views.get(id);
         if (!(v instanceof ImageBox)) return;
         ImageBox image = (ImageBox) v;
@@ -2666,7 +2674,9 @@ final class Mounter {
         image.fadeMs = fadeMs;
         boolean same = (uri == null ? image.uri == null : uri.equals(image.uri))
                 && (placeholder == null ? image.placeholderUri == null : placeholder.equals(image.placeholderUri))
-                && blurPx == image.blurPx;
+                && blurPx == image.blurPx
+                && transientSource == image.transientSource
+                && transientPlaceholder == image.transientPlaceholder;
         if (same) {
             image.invalidate();
             return;
@@ -2674,57 +2684,99 @@ final class Mounter {
         cancelImage(image);
         image.setImage(null, 0);
         image.imageShown = false;
+        image.imageSettled = false;
+        image.placeholderSettled = false;
         image.uri = uri;
         image.placeholderUri = placeholder;
         image.blurPx = blurPx;
+        image.transientSource = transientSource;
+        image.transientPlaceholder = transientPlaceholder;
         loadImage(image);
     }
 
     private void loadImage(ImageBox image) {
-        if (image.requestedPx > 0 || image.placeholderPx > 0) return;
+        int maxPx = longestSide(image);
+        if (maxPx <= 0) {
+            if (wantsLoad(image)) unsizedImages.add(image);
+            return;
+        }
+        loadImage(image, maxPx);
+    }
+
+    private static int longestSide(ImageBox image) {
         Box.Frame f = Box.frame(image);
-        int maxPx = Math.max(f.right - f.left, f.bottom - f.top);
-        if (maxPx <= 0) return;
-        if (image.uri != null && !image.imageShown) {
+        return Math.max(f.right - f.left, f.bottom - f.top);
+    }
+
+    /** Whether {@link #loadImage(ImageBox, int)} would request the source or the placeholder. */
+    private static boolean wantsLoad(ImageBox image) {
+        return (image.uri != null && !image.imageSettled && image.requestedPx == 0)
+                || (image.placeholderUri != null
+                        && !image.imageShown
+                        && !image.placeholderSettled
+                        && image.placeholderPx == 0);
+    }
+
+    /** Loads the images still without a size at the end of a batch. */
+    private void loadUnsizedImages() {
+        for (int i = 0; i < unsizedImages.size(); i++) {
+            ImageBox image = unsizedImages.get(i);
+            if (views.get(image.id) == image && longestSide(image) <= 0) loadImage(image, Images.UNSIZED);
+        }
+        unsizedImages.clear();
+    }
+
+    private void loadImage(ImageBox image, int maxPx) {
+        if (image.uri != null && !image.imageSettled && image.requestedPx == 0) {
             image.requestedPx = maxPx;
-            Images.Image cached = images.request(image.uri, maxPx, image.blurPx, image.callback);
+            Images.Image cached = images.request(image.uri, maxPx, image.blurPx, !image.transientSource, image.callback);
             if (cached != null) {
                 image.requestedPx = 0;
                 image.setImage(cached, 0);
                 image.imageShown = true;
+                image.imageSettled = true;
+                image.placeholderSettled = true;
                 loaded(image, cached);
             } else if (wants(image.id, Native.LOAD_START)) {
                 event(image.id, Native.LOAD_START);
             }
         }
         // The placeholder, until the image shows.
-        if (image.placeholderUri != null && !image.imageShown) {
+        if (image.placeholderUri != null
+                && !image.imageShown
+                && !image.placeholderSettled
+                && image.placeholderPx == 0) {
             image.placeholderPx = maxPx;
-            Images.Image cached = images.request(image.placeholderUri, maxPx, 0, image.placeholderCallback);
+            Images.Image cached = images.request(image.placeholderUri, maxPx, 0, !image.transientPlaceholder, image.placeholderCallback);
             if (cached != null) {
                 image.placeholderPx = 0;
                 image.setImage(cached, 0);
+                image.placeholderSettled = true;
             }
         }
     }
 
     private void cancelImage(ImageBox image) {
-        if (image.uri != null && image.requestedPx > 0) images.cancel(image.uri, image.requestedPx, image.blurPx, image.callback);
-        if (image.placeholderUri != null && image.placeholderPx > 0) {
+        if (image.uri != null && image.requestedPx != 0) images.cancel(image.uri, image.requestedPx, image.blurPx, image.callback);
+        if (image.placeholderUri != null && image.placeholderPx != 0) {
             images.cancel(image.placeholderUri, image.placeholderPx, 0, image.placeholderCallback);
         }
         image.requestedPx = 0;
         image.placeholderPx = 0;
+        image.imageSettled = false;
+        image.placeholderSettled = false;
     }
 
     private void imageDone(ImageBox image, Images.Image result, String error) {
         image.requestedPx = 0;
+        image.imageSettled = true;
         int id = image.id;
         if (views.get(id) != image) return;
         if (result != null) {
             // React Native fades in images on Android (300 ms by default).
             image.setImage(result, image.fadeMs < 0 ? 300 : image.fadeMs);
             image.imageShown = true;
+            image.placeholderSettled = true;
             loaded(image, result);
         } else {
             // The placeholder (if any) stays.
@@ -2735,6 +2787,7 @@ final class Mounter {
 
     private void placeholderDone(ImageBox image, Images.Image result) {
         image.placeholderPx = 0;
+        image.placeholderSettled = true;
         if (views.get(image.id) != image || image.imageShown || result == null) return;
         image.setImage(result, 0);
     }

@@ -22,7 +22,7 @@ nsh-theme.workspace = true
 proc-macro-crate.workspace = true
 proc-macro2.workspace = true
 quote.workspace = true
-syn.workspace = true
+syn = { workspace = true, features = ["visit"] }
 skrifa.workspace = true
 # WOFF and WOFF2 fonts' family names (`asset!`), read from what they hold.
 wuff.workspace = true
@@ -33,3 +33,5 @@ wuff.workspace = true
 # By path only, so `cargo publish` drops it: nsh-core depends on this crate,
 # which could not be packaged until nsh-core is on crates.io.
 nsh-core = { path = "../nsh-core" }
+# `log::warn!` in a set's function (`tests/macros/native_module.rs`).
+log.workspace = true
