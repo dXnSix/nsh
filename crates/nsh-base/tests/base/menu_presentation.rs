@@ -202,6 +202,7 @@ fn a_held_finger_opens_an_ipads_context_menu_at_the_finger() {
             coalesced: Vec::new(),
             eraser: false,
             barrel: false,
+            screen: None,
         }],
         modifiers: Default::default(),
         activated: None,

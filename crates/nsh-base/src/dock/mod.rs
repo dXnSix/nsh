@@ -133,12 +133,15 @@
 
 mod area;
 mod compact;
+mod coordinator;
 mod dock_area;
 mod dock_placement;
 mod drag;
+mod floating;
 pub mod layout;
 mod state;
 mod state_convert;
+mod tab_bar;
 mod tab_group;
 mod value;
 
@@ -151,12 +154,23 @@ pub use dock_area::{
 };
 pub use dock_placement::{Dock, DockSizing};
 pub use drag::DropPlaceholderBounds;
+pub use floating::{
+    DockBackTarget, DockFloatOptions, DockFloating, DockFloatingMode, DockFloatingOptions,
+    DockFloatingWindowInfo, DockFloatingWindowOptions, DockTitleBarInsets, FloatingWindowOptionsFn,
+};
 pub use layout::{
     DockLayout, EditResult, InsertTarget, NodeId, PaneNode, PaneRef, PaneTree, PanelId, RootKind,
 };
-pub use state::{DockAreaState, DockPlacement, DockState, PanelInfo, PanelState};
+pub use state::{
+    DockAnchor, DockAreaState, DockPlacement, DockState, FloatingWindowState, PanelInfo,
+    PanelState,
+};
 pub use state_convert::{PanelBuilder, PanelKeys, PanelSource};
-pub use value::{DockAreaLayout, DockNode, DockRegion};
+pub use tab_bar::{
+    DockScope, DockScopeElement, DockScopeProps, DockTabBar, DockTabBarElement, DockTabBarProps,
+    DockTabBarSplitBehavior, dock_scope, dock_tab_bar,
+};
+pub use value::{DockAreaLayout, DockFloatingWindow, DockNode, DockRegion};
 
 // The smallest a dock may be across its edge: a resizable panel's minimum.
 pub(crate) use crate::resizable::PANEL_MIN_SIZE;

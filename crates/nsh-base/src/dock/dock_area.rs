@@ -110,17 +110,28 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use nsh_core::{
-    element::{Renderer, Style},
+    desktop::{WindowFrame, WindowMode},
+    element::{
+        Renderer, Style,
+        desktop::{self, WindowRef},
+    },
     geometry::{Axis, Bounds, Point, Points, Size},
     prelude::*,
 };
 
 use super::{
     PANEL_MIN_SIZE,
-    area::{Area, Shape},
+    area::{Area, AreaDockTarget, AreaRegion, Shape},
+    coordinator::{self, SurfaceId, SurfaceRegistration},
     dock_placement::DockSizing,
+    floating::{
+        DEFAULT_FLOATING_MIN_SIZE, DEFAULT_FLOATING_SIZE, DEFAULT_TEAR_OFF_THRESHOLD,
+        DockBackTarget, DockFloatOptions, DockFloating, DockFloatingOptions,
+        DockFloatingWindowInfo, EffectiveFloatingMode,
+    },
     layout::{InsertTarget, NodeId, PanelId},
     state::DockPlacement,
+    tab_bar::{DockSlotEntry, ExternalBarReg},
     value::DockAreaLayout,
 };
 use crate::resizable::{
@@ -237,6 +248,10 @@ pub struct DockPanelOptions {
     /// and the layout the app passes are not checked.
     #[prop(skip_none)]
     pub placements: Option<Vec<DockPlacement>>,
+    /// Whether this panel may be torn off into a floating window (default
+    /// `true` when floating is enabled, orthogonal to `placements`).
+    #[prop(skip_none)]
+    pub floatable: Option<bool>,
 }
 
 impl DockPanelOptions {
@@ -254,11 +269,22 @@ impl DockPanelOptions {
         self
     }
 
+    /// Sets whether this panel may be torn off into a floating window.
+    pub fn with_floatable(mut self, floatable: bool) -> Self {
+        self.floatable = Some(floatable);
+        self
+    }
+
     /// Whether the panel may be dropped in or moved to region `placement`.
     pub fn allows(&self, placement: DockPlacement) -> bool {
         self.placements
             .as_ref()
             .is_none_or(|placements| placements.contains(&placement))
+    }
+
+    /// Whether the panel may be torn off into a floating window.
+    pub fn is_floatable(&self) -> bool {
+        self.floatable.unwrap_or(true)
     }
 }
 
@@ -423,6 +449,34 @@ pub struct DockAreaProps {
     /// Compact: the style of the backdrop.
     #[prop(default)]
     pub backdrop_style: Prop<Style>,
+    /// Shared drag-and-drop group id coordinating two or more `<DockArea>`
+    /// instances (even across separate desktop `<Window>`s) and their floating
+    /// windows.
+    pub group: Prop<Option<SharedString>>,
+    /// Optional identifier matching an external `<DockTabBar>` inside a
+    /// `<DockScope>` (default `"default"`).
+    pub dock_id: Prop<Option<SharedString>>,
+    /// Enable detachable floating windows (`true` / `false` or a
+    /// [`DockFloatingOptions`] object; default disabled).
+    pub floating: Prop<Option<DockFloating>>,
+    /// Custom header renderer for each detached floating window (both native
+    /// desktop hidden-titlebar windows and inline fake windows).
+    pub render_floating_header: Prop<Option<Renderer<DockFloatingWindowInfo>>>,
+    /// Classes applied to each detached floating window's container frame.
+    pub floating_window_class: Prop<Option<SharedString>>,
+    /// Inline style applied to each detached floating window's container frame.
+    #[prop(default)]
+    pub floating_window_style: Prop<Style>,
+    /// Classes applied to each detached floating window's header bar.
+    pub floating_header_class: Prop<Option<SharedString>>,
+    /// Inline style applied to each detached floating window's header bar.
+    #[prop(default)]
+    pub floating_header_style: Prop<Style>,
+    /// Classes applied to the Option A tear-off drag-ghost preview.
+    pub floating_drag_preview_class: Prop<Option<SharedString>>,
+    /// Inline style applied to the Option A tear-off drag-ghost preview.
+    #[prop(default)]
+    pub floating_drag_preview_style: Prop<Style>,
 }
 
 /// The events of a [`DockArea`].
@@ -607,6 +661,113 @@ impl DockAreaApi {
             .with_untracked(|area| area.group_of_panel(panel.as_str()))
             .map(NodeId::as_u64)
     }
+
+    /// Detaches panel `panel` into a new floating window (remembering its
+    /// prior dock location in `lastDocked`).
+    pub fn float_panel(&self, panel: PanelId, options: Option<DockFloatOptions>) {
+        if !self.a.has_panel("floatPanel", &panel) {
+            return;
+        }
+        if !untracked(|| self.a.floatable(&panel)) {
+            log::warn!("DockArea.floatPanel: panel `{panel}` is not floatable");
+            return;
+        }
+        let opts = options.unwrap_or_default();
+        let mut created = None;
+        self.a.edit(|area| {
+            created = area.detach_panel(
+                panel,
+                opts.bounds,
+                opts.display,
+                opts.always_on_top.unwrap_or(false),
+            );
+            created.is_some()
+        });
+        if let Some(id) = created {
+            self.a.raise_inline_window(id.as_str());
+        }
+    }
+
+    /// Detaches tab group `group` into a new floating window, preserving its
+    /// tabs and active tab.
+    pub fn float_group(&self, group: u64, options: Option<DockFloatOptions>) {
+        let node = NodeId::from_u64(group);
+        if !self.a.has_group("floatGroup", node) {
+            return;
+        }
+        let all_floatable = untracked(|| {
+            self.a.latest(|area| {
+                area.group(node)
+                    .is_some_and(|g| g.panels.iter().all(|p| self.a.floatable(p)))
+            })
+        });
+        if !all_floatable {
+            log::warn!("DockArea.floatGroup: group {group} contains a non-floatable panel");
+            return;
+        }
+        let opts = options.unwrap_or_default();
+        let mut created = None;
+        self.a.edit(|area| {
+            created = area.detach_group(
+                node,
+                opts.bounds,
+                opts.display,
+                opts.always_on_top.unwrap_or(false),
+            );
+            created.is_some()
+        });
+        if let Some(id) = created {
+            self.a.raise_inline_window(id.as_str());
+        }
+    }
+
+    /// Docks panel `panel` back into `target` (or its remembered `lastDocked`
+    /// location when `target` is omitted).
+    pub fn dock_panel(&self, panel: PanelId, target: Option<DockBackTarget>) {
+        if self.a.has_panel("dockPanel", &panel) {
+            self.a.dock_panel_back(&panel, target);
+        }
+    }
+
+    /// Docks every panel of floating window `windowId` back into `target` (or
+    /// its remembered `lastDocked` location when `target` is omitted) and
+    /// removes the floating window.
+    pub fn dock_window(&self, window_id: SharedString, target: Option<DockBackTarget>) {
+        if self.a.has_floating("dockWindow", window_id.as_str()) {
+            self.a.dock_window(window_id.as_str(), target);
+        }
+    }
+
+    /// Closes floating window `windowId` and removes its panels.
+    pub fn close_floating_window(&self, window_id: SharedString) {
+        if self.a.has_floating("closeFloatingWindow", window_id.as_str()) {
+            self.a.close_floating_window(window_id.as_str());
+        }
+    }
+
+    /// Brings floating window `windowId` to the front and focuses it.
+    pub fn focus_floating_window(&self, window_id: SharedString) {
+        if self.a.has_floating("focusFloatingWindow", window_id.as_str()) {
+            self.a.focus_floating_window(window_id.as_str());
+        }
+    }
+
+    /// Updates floating window `windowId`'s bounds.
+    pub fn set_floating_bounds(&self, window_id: SharedString, bounds: Bounds<Points>) {
+        if self.a.has_floating("setFloatingBounds", window_id.as_str()) {
+            self.a.set_floating_bounds(window_id.as_str(), bounds);
+        }
+    }
+
+    /// Toggles maximized mode on floating window `windowId`.
+    pub fn toggle_floating_maximize(&self, window_id: SharedString) {
+        if self
+            .a
+            .has_floating("toggleFloatingMaximize", window_id.as_str())
+        {
+            self.a.toggle_floating_maximize(window_id.as_str());
+        }
+    }
 }
 
 /// A dockable workspace (`gpui-base`'s `DockArea`): splits of tab groups in
@@ -637,6 +798,19 @@ pub fn DockArea(props: DockAreaProps, cx: Scope<DockAreaEvent>) -> impl IntoElem
 /// (`SplitView`), so the slots it places in the panels are its own.
 pub(crate) fn area_view(a: AreaCx) -> View {
     a.watch();
+    let owner_window = desktop::current_window();
+    let main_surface = SurfaceId::Main(a.id);
+    coordinator::register_surface(SurfaceRegistration {
+        surface_id: main_surface.clone(),
+        area: a,
+        owner_window: owner_window.clone(),
+        root: a.root,
+        center_el: Some(a.center_el),
+        is_native_window: is_desktop() && !crate::terminal::is_terminal(),
+    });
+    owner_window.on_dock_drag(move |event| {
+        coordinator::handle_window_dock_drag(main_surface.clone(), event);
+    });
     // Its size is its parent's: what it holds never makes it bigger (no
     // minimum from its content), and what does not fit is clipped.
     view()
@@ -657,9 +831,11 @@ pub(crate) fn area_view(a: AreaCx) -> View {
             )
             .otherwise(move || regular_view(a)),
         )
+        .child(super::floating::floating_host(a))
         .child(super::tab_group::drop_indicator(a))
         .child(super::tab_group::drop_line(a))
         .child(drag_preview(a))
+        .child(super::floating::tear_off_ghost_host(a))
 }
 
 // --- The area's state -------------------------------------------------------
@@ -697,8 +873,9 @@ pub(crate) struct DropAt {
 /// its content frame (`None` group: the compact strip).
 #[derive(Clone)]
 pub(crate) struct GroupRefs {
+    pub(crate) surface: SurfaceId,
     pub(crate) group: Option<NodeId>,
-    pub(crate) bar: ElementRef,
+    pub(crate) bar: Option<ElementRef>,
     pub(crate) content: Option<ElementRef>,
     pub(crate) tabs: Rc<RefCell<Vec<(PanelId, ElementRef)>>>,
 }
@@ -727,6 +904,8 @@ pub(crate) type AreaEmit = Rc<dyn Fn(DockAreaEvent)>;
 /// What the area's views and listeners share (`Copy`: handles).
 #[derive(Clone, Copy)]
 pub(crate) struct AreaCx {
+    /// Unique identifier for this `DockArea` instance in the coordinator.
+    pub(crate) id: u64,
     pub(crate) props: DockAreaProps,
     emit: Stored<AreaEmit>,
     /// The user resizes the splits and the docks by their handles. Off for
@@ -760,7 +939,7 @@ pub(crate) struct AreaCx {
     /// full presentation's and compact leaves it alone.
     pub(crate) presented: Signal<Option<DockPlacement>>,
     /// The area's size.
-    size: Signal<Size<Points>>,
+    pub(crate) size: Signal<Size<Points>>,
     dock_drag: Signal<Option<DockDrag>>,
     /// Bumped each time the drop indicator's or the insertion line's
     /// overlay is first laid out (a commit after it opened): the key of the
@@ -768,6 +947,28 @@ pub(crate) struct AreaCx {
     pub(crate) indicator_shown: Signal<u32>,
     /// The last edit of a controlled area, until the app passes a layout.
     pending: Stored<Option<Area>>,
+    /// Scope slot entry when mounted inside a `<DockScope>`.
+    pub(crate) scope_entry: Option<Signal<Option<DockSlotEntry>>>,
+    /// External `<DockTabBar>`s mounted inside this area's floating headers.
+    pub(crate) floating_bars: Signal<Vec<ExternalBarReg>>,
+    /// Live content `ElementRef` per tab group (for `<DockTabBar>`'s `accessibility_controls`).
+    pub(crate) content_refs: Signal<HashMap<NodeId, ElementRef>>,
+    /// Content `ElementRef` for the compact center tab panel.
+    pub(crate) compact_content_ref: ElementRef,
+    /// Z-order stack (bottom -> top) for inline fake floating windows.
+    pub(crate) inline_z_order: Signal<Vec<SharedString>>,
+    /// Saved pre-maximize bounds for inline fake floating windows.
+    pub(crate) inline_restore_bounds: Stored<HashMap<SharedString, Bounds<Points>>>,
+    /// Live `WindowRef` per native desktop floating window id.
+    pub(crate) native_windows: Stored<HashMap<SharedString, WindowRef>>,
+    /// Ensures the native->inline capability fallback warning is emitted at most once.
+    pub(crate) warned_inline_fallback: Stored<bool>,
+}
+
+impl PartialEq for AreaCx {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
 }
 
 impl AreaCx {
@@ -778,6 +979,7 @@ impl AreaCx {
         emit: impl Fn(DockAreaEvent) + 'static,
         resizable: bool,
     ) -> Self {
+        let id = coordinator::next_area_id();
         let own = signal(untracked(|| {
             Area::from_layout(&props.default_layout.get().unwrap_or_default())
         }));
@@ -800,7 +1002,8 @@ impl AreaCx {
             })
         });
         let emit: AreaEmit = Rc::new(emit);
-        Self {
+        let mut this = Self {
+            id,
             props,
             emit: stored(emit),
             resizable,
@@ -821,7 +1024,17 @@ impl AreaCx {
             dock_drag: signal(None),
             indicator_shown: signal(0),
             pending: stored(None),
-        }
+            scope_entry: None,
+            floating_bars: signal(Vec::new()),
+            content_refs: signal(HashMap::new()),
+            compact_content_ref: element_ref(),
+            inline_z_order: signal(Vec::new()),
+            inline_restore_bounds: stored(HashMap::new()),
+            native_windows: stored(HashMap::new()),
+            warned_inline_fallback: stored(false),
+        };
+        this.scope_entry = super::tab_bar::register_area_in_scope(this);
+        this
     }
 
     /// Reports `event` to whoever renders the area.
@@ -845,7 +1058,7 @@ impl AreaCx {
     // does not hold does nothing and is logged, never a silent no-op.
 
     fn has_panel(self, method: &str, panel: &PanelId) -> bool {
-        let has = self.latest(|area| area.placement_of_panel(panel.as_str()).is_some());
+        let has = self.latest(|area| area.region_of_panel(panel.as_str()).is_some());
         if !has {
             log::warn!("DockArea.{method}: no panel `{panel}` in the layout");
         }
@@ -853,7 +1066,7 @@ impl AreaCx {
     }
 
     fn has_node(self, method: &str, node: NodeId) -> bool {
-        let has = self.latest(|area| area.placement_of_node(node).is_some());
+        let has = self.latest(|area| area.region_of_node(node).is_some());
         if !has {
             log::warn!(
                 "DockArea.{method}: no group {} in the layout",
@@ -874,6 +1087,14 @@ impl AreaCx {
         has
     }
 
+    fn has_floating(self, method: &str, window_id: &str) -> bool {
+        let has = self.latest(|area| area.floating(window_id).is_some());
+        if !has {
+            log::warn!("DockArea.{method}: no floating window `{window_id}` in the layout");
+        }
+        has
+    }
+
     /// Whether panel `panel` may go to region `placement` (`None`: the
     /// layout has no such region, which the move itself then refuses).
     fn may_enter(self, method: &str, panel: &PanelId, placement: Option<DockPlacement>) -> bool {
@@ -888,8 +1109,17 @@ impl AreaCx {
     }
 
     fn may_enter_node(self, method: &str, panel: &PanelId, node: NodeId) -> bool {
-        let placement = self.latest(|area| area.placement_of_node(node));
-        self.may_enter(method, panel, placement)
+        match self.latest(|area| area.region_of_node(node)) {
+            Some(AreaRegion::Docked(placement)) => self.may_enter(method, panel, Some(placement)),
+            Some(AreaRegion::Floating(_)) => {
+                let allowed = untracked(|| self.floatable(panel));
+                if !allowed {
+                    log::warn!("DockArea.{method}: panel `{panel}` is not floatable");
+                }
+                allowed
+            }
+            None => true,
+        }
     }
 
     fn has_dock(self, method: &str, placement: DockPlacement) -> bool {
@@ -958,12 +1188,214 @@ impl AreaCx {
         })
     }
 
-    /// Whether tab group `node`'s tabs can be dragged out of it and closed
-    /// (tracked).
+    /// Whether panel `panel` may be torn off into a floating window (tracked).
+    pub(crate) fn floatable(self, panel: &PanelId) -> bool {
+        self.props.panels.with(|panels| {
+            panels
+                .iter()
+                .find(|options| options.id == *panel)
+                .is_none_or(DockPanelOptions::is_floatable)
+        })
+    }
+
+    /// Whether floating windows are enabled on this `DockArea` (tracked).
+    pub(crate) fn floating_enabled(self) -> bool {
+        self.props
+            .floating
+            .with(|f| f.as_ref().is_some_and(DockFloating::is_enabled))
+    }
+
+    /// Resolved `DockFloatingOptions` (tracked).
+    pub(crate) fn floating_options(self) -> DockFloatingOptions {
+        self.props
+            .floating
+            .with(|f| f.as_ref().map(DockFloating::options).unwrap_or_default())
+    }
+
+    /// Resolved runtime floating mode (tracked).
+    pub(crate) fn effective_floating_mode(self) -> Option<EffectiveFloatingMode> {
+        super::floating::resolve_effective_mode(self)
+    }
+
+    pub(crate) fn tear_off_threshold(self) -> Points {
+        self.floating_options()
+            .tear_off_threshold
+            .filter(|v| v.is_finite() && *v > Points::ZERO)
+            .unwrap_or(DEFAULT_TEAR_OFF_THRESHOLD)
+    }
+
+    pub(crate) fn floating_default_size(self) -> Size<Points> {
+        self.floating_options()
+            .default_size
+            .filter(|s| {
+                s.width.is_finite()
+                    && s.height.is_finite()
+                    && s.width > Points::ZERO
+                    && s.height > Points::ZERO
+            })
+            .unwrap_or(DEFAULT_FLOATING_SIZE)
+    }
+
+    pub(crate) fn floating_min_size(self) -> Size<Points> {
+        self.floating_options()
+            .min_size
+            .filter(|s| {
+                s.width.is_finite()
+                    && s.height.is_finite()
+                    && s.width > Points::ZERO
+                    && s.height > Points::ZERO
+            })
+            .unwrap_or(DEFAULT_FLOATING_MIN_SIZE)
+    }
+
+    pub(crate) fn floating_max_size(self) -> Option<Size<Points>> {
+        self.floating_options().max_size.filter(|s| {
+            s.width.is_finite()
+                && s.height.is_finite()
+                && s.width > Points::ZERO
+                && s.height > Points::ZERO
+        })
+    }
+
+    /// Registers a tab group's content `ElementRef` for external `<DockTabBar>`
+    /// `accessibility_controls` linking.
+    pub(crate) fn register_content_ref(self, node: NodeId, content: ElementRef) {
+        self.content_refs.update(|map| {
+            map.insert(node, content);
+        });
+        cleanup(move || {
+            if let Some(mut map) = untracked(|| self.content_refs.try_get())
+                && map.get(&node) == Some(&content)
+            {
+                map.remove(&node);
+                self.content_refs.try_set(map);
+            }
+        });
+    }
+
+    /// Returns the content `ElementRef` for tab group `node` (tracked).
+    pub(crate) fn content_ref_of(self, node: NodeId) -> Option<ElementRef> {
+        self.content_refs.with(|map| map.get(&node).copied())
+    }
+
+    /// Registers a native floating window's `WindowRef` while mounted.
+    pub(crate) fn register_native_window(self, id: SharedString, win: WindowRef) {
+        let key = id.clone();
+        self.native_windows.with(|map| {
+            map.insert(id, win);
+        });
+        cleanup(move || {
+            self.native_windows.with(|map| {
+                map.remove(&key);
+            });
+        });
+    }
+
+    pub(crate) fn native_window_ref(self, id: &str) -> Option<WindowRef> {
+        self.native_windows.with(|map| map.get(id).cloned())
+    }
+
+    /// Raises an inline fake window to the top of the z-order focus stack.
+    pub(crate) fn raise_inline_window(self, id: &str) {
+        let target = SharedString::from(id.to_owned());
+        self.inline_z_order.update(|order| {
+            order.retain(|x| x != &target);
+            order.push(target);
+        });
+    }
+
+    pub(crate) fn inline_z_of(self, id: &str) -> usize {
+        self.inline_z_order
+            .with_untracked(|order| order.iter().position(|x| x.as_str() == id).unwrap_or(0))
+    }
+
+    pub(crate) fn dock_window(self, window_id: &str, target: Option<DockBackTarget>) {
+        let area_target = target.map(|t| match t {
+            DockBackTarget::Target(dt) => AreaDockTarget::Insert(dt.insert_target()),
+            DockBackTarget::Placement(p) => AreaDockTarget::Placement(p),
+        });
+        self.edit(|area| area.dock_window(window_id, area_target));
+    }
+
+    pub(crate) fn dock_panel_back(self, panel: &PanelId, target: Option<DockBackTarget>) {
+        let area_target = target.map(|t| match t {
+            DockBackTarget::Target(dt) => AreaDockTarget::Insert(dt.insert_target()),
+            DockBackTarget::Placement(p) => AreaDockTarget::Placement(p),
+        });
+        self.edit(|area| area.dock_panel_back(panel.as_str(), area_target));
+    }
+
+    pub(crate) fn close_floating_window(self, window_id: &str) {
+        self.edit(|area| area.remove_floating_window(window_id));
+    }
+
+    pub(crate) fn focus_floating_window(self, window_id: &str) {
+        self.raise_inline_window(window_id);
+        if let Some(win) = self.native_window_ref(window_id) {
+            win.focus();
+        }
+    }
+
+    pub(crate) fn set_floating_bounds(self, window_id: &str, bounds: Bounds<Points>) {
+        self.edit(|area| area.set_floating_bounds(window_id, bounds));
+        if let Some(win) = self.native_window_ref(window_id) {
+            win.set_bounds(WindowFrame {
+                x: Some(bounds.origin.x),
+                y: Some(bounds.origin.y),
+                width: Some(bounds.size.width),
+                height: Some(bounds.size.height),
+                animated: Some(false),
+            });
+        }
+    }
+
+    pub(crate) fn toggle_floating_maximize(self, window_id: &str) {
+        let current = self.latest(|area| {
+            area.floating(window_id)
+                .map(|w| (w.mode, w.bounds))
+        });
+        let Some((mode, bounds)) = current else {
+            return;
+        };
+        let next = if mode == WindowMode::Maximized {
+            WindowMode::Normal
+        } else {
+            WindowMode::Maximized
+        };
+        if next == WindowMode::Maximized {
+            if let Some(b) = bounds {
+                self.inline_restore_bounds.with(|map| {
+                    map.insert(SharedString::from(window_id.to_owned()), b);
+                });
+            }
+        } else {
+            let restored = self
+                .inline_restore_bounds
+                .with(|map| map.remove(window_id));
+            if let Some(b) = restored {
+                self.edit(|area| area.set_floating_bounds(window_id, b));
+            }
+        }
+        self.edit(|area| area.set_floating_mode(window_id, next));
+        if let Some(win) = self.native_window_ref(window_id) {
+            win.set_mode(next);
+        }
+    }
+
+    /// Whether tab group `node`'s tabs can be dragged out of it (tracked).
     pub(crate) fn draggable(self, node: NodeId) -> bool {
         let locked = self.props.locked.get() || self.zoomed.get().is_some();
-        self.area
-            .with(|area| area.rules(node, locked, |p| self.visible(p)).draggable)
+        let floating = self.floating_enabled();
+        self.area.with(|area| {
+            area.rules_with_floating(
+                node,
+                locked,
+                floating,
+                |p| self.visible(p),
+                |p| self.floatable(p),
+            )
+            .draggable
+        })
     }
 
     /// Whether the area would close panel `panel` (tracked).
@@ -971,15 +1403,13 @@ impl AreaCx {
         let Some(node) = self.area.with(|area| area.group_of_panel(panel.as_str())) else {
             return false;
         };
-        self.options(panel).closable.unwrap_or(true)
-            && !self.props.locked.get()
-            && self.draggable_ignoring_zoom(node)
-    }
-
-    fn draggable_ignoring_zoom(self, node: NodeId) -> bool {
         let locked = self.props.locked.get();
-        self.area
-            .with(|area| area.rules(node, locked, |p| self.visible(p)).draggable)
+        self.options(panel).closable.unwrap_or(true)
+            && !locked
+            && self.area.with(|area| {
+                area.rules_with_floating(node, locked, false, |p| self.visible(p), |_| false)
+                    .closable
+            })
     }
 
     pub(crate) fn close(self, panel: &PanelId) {
@@ -1645,7 +2075,9 @@ fn end_dock_drag(a: AreaCx, placement: DockPlacement, raw: Points) {
 /// dragged tab's label in a terminal).
 fn drag_preview(a: AreaCx) -> AnyElement {
     let shown = computed(move || {
-        a.drag.with(|drag| drag.is_some()) && a.props.render_drag_preview.with(Option::is_some)
+        a.drag.with(|drag| drag.is_some())
+            && a.props.render_drag_preview.with(Option::is_some)
+            && coordinator::tear_off_ghost_for(a.id).is_none()
     });
     let dragged = computed(move || a.drag.with(|drag| drag.as_ref().map(|d| d.panel.clone())));
     let x = animated_value(0.0);

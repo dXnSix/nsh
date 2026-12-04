@@ -663,6 +663,7 @@ fn touch_track(app: &mut Headless, phase: TouchPhase, x: f32) {
             coalesced: Vec::new(),
             eraser: false,
             barrel: false,
+            screen: None,
         }],
     }));
     app.engine()

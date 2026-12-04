@@ -37,6 +37,7 @@ use nsh_core::{
 };
 
 use super::{
+    coordinator::SurfaceId,
     dock_area::{AreaCx, DockInfo, DockTab, GroupRefs, dock_key, region},
     layout::PanelId,
     state::DockPlacement,
@@ -46,14 +47,7 @@ use crate::popup::{SheetMotion, bottom_panel_max_height, keyboard_lift};
 
 /// The compact presentation of area `a`.
 pub(crate) fn compact_view(a: AreaCx) -> AnyElement {
-    let groups = computed(move || {
-        a.area.with(|area| {
-            area.groups()
-                .into_iter()
-                .filter(|g| g.placement == DockPlacement::Center)
-                .collect::<Vec<_>>()
-        })
-    });
+    let groups = computed(move || a.area.with(|area| area.center_groups()));
     let current = computed(move || {
         let pick = a.current.get();
         groups.with(|groups| {
@@ -80,17 +74,10 @@ pub(crate) fn compact_view(a: AreaCx) -> AnyElement {
             .filter(|p| a.visible(p))
             .collect::<Vec<_>>()
     });
-    let refs = GroupRefs {
-        group: None,
-        bar: element_ref(),
-        content: None,
-        tabs: Rc::default(),
-    };
-    a.register(refs.clone());
-    let tab_refs = refs.tabs.clone();
+    let hosted = computed(move || super::tab_bar::is_compact_hosted_externally(a));
     // The tab panel the strip's tabs control. Not the group's `content`,
     // which drops would split: here a drop only reorders.
-    let content = element_ref();
+    let content = a.compact_content_ref;
     view()
         .flex_1()
         .flex_col()
@@ -103,34 +90,46 @@ pub(crate) fn compact_view(a: AreaCx) -> AnyElement {
                 .min_h(px(0.0))
                 .app_class(a.props.group_class)
                 .inline_style(a.props.group_style)
-                .child(
-                    view()
-                        .role(AccessibilityRole::Tablist)
-                        .element_ref(&refs.bar)
-                        .app_class(a.props.tab_bar_class)
-                        .inline_style(a.props.tab_bar_style)
-                        .child(super::tab_group::prefix(a, current))
-                        .child(super::tab_group::tab_strip(each(
-                            move || tabs.get(),
-                            |panel: &PanelId| panel.clone(),
-                            move |panel, index| {
-                                let id = panel.get_untracked();
-                                let value = {
-                                    let id = id.clone();
-                                    computed(move || {
-                                        tab_value(a, &id).map(|tab| DockTab {
-                                            index: index.get(),
-                                            active: shown.with(|s| s.as_ref() == Some(&id)),
-                                            ..tab
+                .child(when(
+                    move || !hosted.get(),
+                    move || {
+                        let bar_ref = element_ref();
+                        let tab_refs = Rc::default();
+                        a.register(GroupRefs {
+                            surface: SurfaceId::Main(a.id),
+                            group: None,
+                            bar: Some(bar_ref),
+                            content: None,
+                            tabs: Rc::clone(&tab_refs),
+                        });
+                        view()
+                            .role(AccessibilityRole::Tablist)
+                            .element_ref(&bar_ref)
+                            .app_class(a.props.tab_bar_class)
+                            .inline_style(a.props.tab_bar_style)
+                            .child(super::tab_group::prefix(a, current))
+                            .child(super::tab_group::tab_strip(each(
+                                move || tabs.get(),
+                                |panel: &PanelId| panel.clone(),
+                                move |panel, index| {
+                                    let id = panel.get_untracked();
+                                    let value = {
+                                        let id = id.clone();
+                                        computed(move || {
+                                            tab_value(a, &id).map(|tab| DockTab {
+                                                index: index.get(),
+                                                active: shown.with(|s| s.as_ref() == Some(&id)),
+                                                ..tab
+                                            })
                                         })
-                                    })
-                                };
-                                tab(a, id, None, value, content, tab_refs.clone())
-                            },
-                        )))
-                        // The group shown: the bar's tabs are every group's.
-                        .child(super::tab_group::toolbar(a, current)),
-                )
+                                    };
+                                    tab(a, id, None, value, content, tab_refs.clone())
+                                },
+                            )))
+                            // The group shown: the bar's tabs are every group's.
+                            .child(super::tab_group::toolbar(a, current))
+                    },
+                ))
                 .child(
                     view()
                         .role(AccessibilityRole::TabPanel)

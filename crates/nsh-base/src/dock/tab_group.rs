@@ -44,19 +44,21 @@ use std::{
 
 use nsh_core::{
     AccessibilityState, RevealOptions, ScrollAlignment,
-    element::{LayoutAnimation, LayoutCurve, LayoutTransition, Renderer},
+    element::{LayoutAnimation, LayoutCurve, LayoutTransition, Renderer, Style},
     geometry::{Bounds, Point, Points, Size},
     prelude::*,
 };
 
 use super::{
-    area::{Group, Shape},
+    area::{AreaRegion, Group, Shape},
+    coordinator::{self, SurfaceId},
     dock_area::{
         AreaCx, DockDropIndicator, DockPanel, DockTab, DropAt, GroupRefs, TabDrag, Zone, dock_key,
         edge_drop,
     },
     drag::{DropPlaceholderBounds, split_placement_at},
-    layout::{InsertTarget, NodeId, PanelId},
+    floating::current_surface_id,
+    layout::{NodeId, PanelId},
     state::DockPlacement,
 };
 
@@ -154,8 +156,10 @@ pub(crate) fn tab_strip(tabs: impl IntoElement) -> AnyElement {
         .into_element()
 }
 
-/// Tab group `node`: its frame, tab bar and content frame.
+/// Tab group `node`: its frame, tab bar (hidden when projected into an
+/// external `<DockTabBar>`) and content frame.
 pub(crate) fn tab_group(a: AreaCx, node: NodeId) -> AnyElement {
+    let surface = current_surface_id(a);
     let group = computed(move || a.area.with(|area| area.group(node)));
     let panels =
         computed(move || group.with(|g| g.as_ref().map(|g| g.panels.clone()).unwrap_or_default()));
@@ -167,15 +171,19 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId) -> AnyElement {
             .collect::<Vec<_>>()
     });
     let shown = computed(move || group.with(|g| g.as_ref().and_then(|g| shown_of(a, g))));
-    let refs = GroupRefs {
+    let hosted = computed(move || super::tab_bar::is_group_hosted_externally(a, node));
+
+    let content = element_ref();
+    a.register_content_ref(node, content);
+    a.register(GroupRefs {
+        surface: surface.clone(),
         group: Some(node),
-        bar: element_ref(),
-        content: Some(element_ref()),
+        bar: None,
+        content: Some(content),
         tabs: Rc::default(),
-    };
-    a.register(refs.clone());
-    let tab_refs = refs.tabs.clone();
-    let content = refs.content.expect("a group's content");
+    });
+
+    let bar_surface = surface.clone();
     view()
         .flex_1()
         .flex_col()
@@ -183,27 +191,51 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId) -> AnyElement {
         .min_h(px(0.0))
         .app_class(a.props.group_class)
         .inline_style(a.props.group_style)
-        .child(
-            view()
-                .role(AccessibilityRole::Tablist)
-                .element_ref(&refs.bar)
-                .app_class(a.props.tab_bar_class)
-                .inline_style(a.props.tab_bar_style)
-                .child(prefix(a, group))
-                .child(tab_strip(each(
-                    move || tabs.get(),
-                    |panel: &PanelId| panel.clone(),
-                    move |panel, _| {
-                        let id = panel.get_untracked();
-                        let value = {
-                            let id = id.clone();
-                            computed(move || tab_value(a, &id))
-                        };
-                        tab(a, id, Some(node), value, content, tab_refs.clone())
-                    },
-                )))
-                .child(toolbar(a, group)),
-        )
+        .child(when(
+            move || !hosted.get(),
+            move || {
+                let bar_ref = element_ref();
+                let tab_refs: Rc<RefCell<Vec<(PanelId, ElementRef)>>> = Rc::default();
+                a.register(GroupRefs {
+                    surface: bar_surface.clone(),
+                    group: Some(node),
+                    bar: Some(bar_ref),
+                    content: None,
+                    tabs: tab_refs.clone(),
+                });
+                let tab_surface = bar_surface.clone();
+                view()
+                    .role(AccessibilityRole::Tablist)
+                    .element_ref(&bar_ref)
+                    .app_class(a.props.tab_bar_class)
+                    .inline_style(a.props.tab_bar_style)
+                    .child(prefix(a, group))
+                    .child(tab_strip(each(
+                        move || tabs.get(),
+                        |panel: &PanelId| panel.clone(),
+                        move |panel, _| {
+                            let id = panel.get_untracked();
+                            let value = {
+                                let id = id.clone();
+                                computed(move || tab_value(a, &id))
+                            };
+                            tab_with_options(
+                                a,
+                                id,
+                                Some(node),
+                                tab_surface.clone(),
+                                value,
+                                Some(content),
+                                tab_refs.clone(),
+                                None,
+                                None,
+                                false,
+                            )
+                        },
+                    )))
+                    .child(toolbar(a, group))
+            },
+        ))
         .child(
             view()
                 .role(AccessibilityRole::TabPanel)
@@ -289,16 +321,21 @@ const DROP_WASH: f32 = 0.12;
 /// it, not a surface. None of the app's parts are drawn, and it jumps from
 /// Cell to Cell.
 pub(crate) fn drop_indicator(a: AreaCx) -> AnyElement {
+    drop_indicator_for_surface(a, SurfaceId::Main(a.id))
+}
+
+/// Drop indicator overlay for a specific surface (main `DockArea` or a
+/// floating window).
+pub(crate) fn drop_indicator_for_surface(a: AreaCx, surface: SurfaceId) -> AnyElement {
     let terminal = crate::terminal::is_terminal();
+    let is_main = matches!(surface, SurfaceId::Main(_));
     let target = computed(move || {
-        if a.compact.get() {
+        if is_main && a.compact.get() {
             return None;
         }
-        a.drag.with(|drag| {
-            drag.as_ref()
-                .and_then(|d| d.target)
-                .filter(|t| t.line.is_none())
-        })
+        coordinator::active_drop_for(&surface)
+            .map(|d| d.target)
+            .filter(|t| t.line.is_none())
     });
     when(
         move || target.with(Option::is_some),
@@ -363,10 +400,15 @@ const LINE_THICKNESS: Points = px(2.0);
 /// motion, in the theme's focus-ring color (the accent in a terminal,
 /// where it jumps from Cell to Cell).
 pub(crate) fn drop_line(a: AreaCx) -> AnyElement {
+    drop_line_for_surface(a, SurfaceId::Main(a.id))
+}
+
+/// Insertion line overlay for a specific surface (main `DockArea` or a
+/// floating window).
+pub(crate) fn drop_line_for_surface(a: AreaCx, surface: SurfaceId) -> AnyElement {
     let terminal = crate::terminal::is_terminal();
     let line = computed(move || {
-        a.drag
-            .with(|drag| drag.as_ref().and_then(|d| d.target).and_then(|t| t.line))
+        coordinator::active_drop_for(&surface).and_then(|d| d.target.line)
     });
     when(
         move || line.with(Option::is_some),
@@ -442,6 +484,33 @@ pub(crate) fn tab(
     content: ElementRef,
     tabs: Rc<RefCell<Vec<(PanelId, ElementRef)>>>,
 ) -> View {
+    tab_with_options(
+        a,
+        panel,
+        source,
+        current_surface_id(a),
+        value,
+        Some(content),
+        tabs,
+        None,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tab_with_options(
+    a: AreaCx,
+    panel: PanelId,
+    source: Option<NodeId>,
+    surface: SurfaceId,
+    value: Memo<Option<DockTab>>,
+    content: Option<ElementRef>,
+    tabs: Rc<RefCell<Vec<(PanelId, ElementRef)>>>,
+    extra_tab_class: Option<Prop<Option<SharedString>>>,
+    extra_tab_style: Option<Prop<Style>>,
+    in_title_bar: bool,
+) -> View {
     let me = element_ref();
     tabs.borrow_mut().push((panel.clone(), me));
     {
@@ -476,16 +545,26 @@ pub(crate) fn tab(
     });
     let pressed = panel.clone();
     let dragged = panel.clone();
-    view()
+    let drag_surface = surface.clone();
+    let mut v = view()
         .role(AccessibilityRole::Tab)
         .accessibility_state(move || AccessibilityState {
             selected: selected(),
             ..AccessibilityState::default()
         })
-        .accessibility_controls(Some(content))
+        .accessibility_controls(content)
         .app_class(a.props.tab_class)
-        .inline_style(a.props.tab_style)
-        .element_ref(&me)
+        .inline_style(a.props.tab_style);
+    if let Some(cls) = extra_tab_class {
+        v = v.app_class(cls);
+    }
+    if let Some(st) = extra_tab_style {
+        v = v.inline_style(st);
+    }
+    if in_title_bar {
+        v = v.window_drag(false);
+    }
+    v.element_ref(&me)
         .on_press(move || a.select(&pressed))
         .on_mouse_enter(move |_: &MouseEvent| {
             hovered.replace(true);
@@ -524,10 +603,23 @@ pub(crate) fn tab(
             ))
         })
         .keep_touches(true)
-        .on_responder_grant(move |e: &ResponderEvent| a.start_drag(dragged.clone(), source, e.page))
-        .on_responder_move(move |e: &ResponderEvent| a.drag_to(e.page))
-        .on_responder_release(move |e: &ResponderEvent| a.drop_at(e.page))
-        .on_responder_terminate(move |_: &ResponderEvent| a.cancel_drag())
+        .on_responder_grant(move |e: &ResponderEvent| {
+            coordinator::start_tab_drag(
+                a,
+                drag_surface.clone(),
+                dragged.clone(),
+                source,
+                e.page,
+                e.screen,
+            )
+        })
+        .on_responder_move(move |e: &ResponderEvent| {
+            coordinator::move_tab_drag(a, e.page, e.screen, e.modifiers)
+        })
+        .on_responder_release(move |e: &ResponderEvent| {
+            coordinator::drop_tab_drag(a, e.page, e.screen, e.modifiers)
+        })
+        .on_responder_terminate(move |_: &ResponderEvent| coordinator::cancel_tab_drag(a))
         .child(dynamic(move || {
             let value = value.get()?;
             Some(match a.props.render_tab.get() {
@@ -538,7 +630,7 @@ pub(crate) fn tab(
 }
 
 /// A measured view's bounds in the root view's coordinates.
-fn page_bounds(m: nsh_core::Measurement) -> Bounds<Points> {
+pub(crate) fn page_bounds(m: nsh_core::Measurement) -> Bounds<Points> {
     Bounds {
         origin: m.page,
         size: m.frame.size,
@@ -644,147 +736,33 @@ impl AreaCx {
         !self.props.locked.get() && self.zoomed.get().is_none()
     }
 
-    /// A tab's drag began at `pointer`: the groups are measured.
-    pub(crate) fn start_drag(self, panel: PanelId, source: Option<NodeId>, pointer: Point<Points>) {
-        self.drag.set(Some(TabDrag {
-            panel,
-            source,
-            pointer,
-            target: None,
-        }));
-        self.zones.replace(Vec::new());
-        self.frame.replace(None);
-        self.center_frame.replace(None);
-        let compact = self.compact.get_untracked();
-        let root = self.root;
-        let center_el = self.center_el;
-        let refs: Vec<GroupRefs> = self.refs.with(|all| {
-            all.iter()
-                .filter(|r| r.group.is_none() == compact)
-                .cloned()
-                .collect()
-        });
-        spawn(async move {
-            let frame = root.measure();
-            let center_frame = center_el.measure();
-            let pending: Vec<_> = refs
-                .iter()
-                .map(|r| {
-                    let tabs: Vec<_> = r
-                        .tabs
-                        .borrow()
-                        .iter()
-                        .map(|(p, e)| (p.clone(), e.measure()))
-                        .collect();
-                    (
-                        r.group,
-                        r.bar.measure(),
-                        r.content.map(|c| c.measure()),
-                        tabs,
-                    )
-                })
-                .collect();
-            self.frame.replace(frame.await.map(page_bounds));
-            self.center_frame
-                .replace(center_frame.await.map(page_bounds));
-            let mut zones = Vec::with_capacity(pending.len());
-            for (group, bar, content, tabs) in pending {
-                let bar = bar.await.map(page_bounds);
-                let content = match content {
-                    Some(content) => content.await.map(page_bounds),
-                    None => None,
-                };
-                let mut measured = Vec::with_capacity(tabs.len());
-                for (panel, tab) in tabs {
-                    if let Some(m) = tab.await {
-                        measured.push((panel, page_bounds(m)));
-                    }
-                }
-                zones.push(Zone {
-                    group,
-                    bar,
-                    content,
-                    tabs: measured,
-                });
-            }
-            self.zones.replace(zones);
-            let pointer = self.drag.with_untracked(|d| d.as_ref().map(|d| d.pointer));
-            if let Some(pointer) = pointer {
-                self.drag_to(pointer);
-            }
-        });
-    }
-
-    /// The pointer moved to `pointer`: where the drag would land.
-    pub(crate) fn drag_to(self, pointer: Point<Points>) {
-        let Some(drag) = self.drag.get_untracked() else {
-            return;
-        };
-        let target = untracked(|| self.resolve(&drag, pointer));
-        self.drag.set(Some(TabDrag {
-            pointer,
-            target,
-            ..drag
-        }));
-    }
-
-    /// The pointer lifted at `pointer`: the panel moves where it lands.
-    pub(crate) fn drop_at(self, pointer: Point<Points>) {
-        self.drag_to(pointer);
-        let Some(drag) = self.drag.get_untracked() else {
-            return;
-        };
-        self.cancel_drag();
-        let Some(at) = drag.target else {
-            return;
-        };
-        if let Some(edge) = at.edge {
-            self.edit(|area| area.dock_panel(drag.panel, edge));
-            return;
+    /// Whether `panel` may land in tab group `group`'s region (docked checks
+    /// `placements`; floating checks `floatable`).
+    pub(crate) fn may_land_panel(self, panel: &PanelId, group: NodeId) -> bool {
+        match self.area.with(|area| area.region_of_node(group)) {
+            Some(AreaRegion::Docked(placement)) => self.allows(panel, placement),
+            Some(AreaRegion::Floating(_)) => self.floatable(panel),
+            None => false,
         }
-        let Some(group) = at.group else {
-            return;
-        };
-        let target = match at.side {
-            Some(placement) => InsertTarget::Split {
-                node: group,
-                placement,
-                size: None,
-            },
-            None => InsertTarget::Tabs {
-                node: group,
-                ix: at.index,
-                activate: true,
-            },
-        };
-        if self.compact.get_untracked() {
-            self.current.set(Some(group));
-        }
-        self.edit(|area| area.move_panel(drag.panel, target));
-    }
-
-    /// The drag ended without a drop.
-    pub(crate) fn cancel_drag(self) {
-        self.drag.set(None);
-        self.zones.replace(Vec::new());
-        self.frame.replace(None);
-        self.center_frame.replace(None);
     }
 
     /// Whether `drag`'s panel may land in tab group `group`'s region.
     fn may_land(self, drag: &TabDrag, group: NodeId) -> bool {
-        self.area
-            .with(|area| area.placement_of_node(group))
-            .is_some_and(|placement| self.allows(&drag.panel, placement))
+        self.may_land_panel(&drag.panel, group)
     }
 
     /// At an edge of the area: the dock there the panel would join, when
     /// the pointer is in that edge's band (the full presentation only).
-    fn resolve_edge(self, drag: &TabDrag, at: Point<Points>) -> Option<DropAt> {
+    fn resolve_edge(
+        self,
+        drag: &TabDrag,
+        frame: Option<Bounds<Points>>,
+        at: Point<Points>,
+    ) -> Option<DropAt> {
         if self.compact.get() {
             return None;
         }
-        let frame = self.frame.get()?;
+        let frame = frame?;
         DockPlacement::DOCKS.into_iter().find_map(|edge| {
             let (band, takes) = edge_drop(self, edge, frame)?;
             if !band.contains(&at) || !self.allows(&drag.panel, edge) {
@@ -814,12 +792,13 @@ impl AreaCx {
         self,
         drag: &TabDrag,
         zones: &[Zone],
+        center_frame: Option<Bounds<Points>>,
         at: Point<Points>,
     ) -> Option<DropAt> {
         if self.compact.get() || !self.allows(&drag.panel, DockPlacement::Center) {
             return None;
         }
-        let center_frame = self.center_frame.get()?;
+        let center_frame = center_frame?;
         if center_frame.size.width <= Points::ZERO
             || center_frame.size.height <= Points::ZERO
             || !center_frame.contains(&at)
@@ -895,12 +874,20 @@ impl AreaCx {
         })
     }
 
-    /// Where `drag` would land with the pointer at `at`.
-    fn resolve(self, drag: &TabDrag, at: Point<Points>) -> Option<DropAt> {
+    /// Where `drag` would land on a specific surface with measured `zones`,
+    /// `frame`, and `center_frame` when the pointer is at `at`.
+    pub(crate) fn resolve_in_surface(
+        self,
+        drag: &TabDrag,
+        zones: &[Zone],
+        frame: Option<Bounds<Points>>,
+        center_frame: Option<Bounds<Points>>,
+        allow_edges: bool,
+        at: Point<Points>,
+    ) -> Option<DropAt> {
         if self.props.locked.get() {
             return None;
         }
-        let zones = self.zones.get();
         if let Some(zone) = zones
             .iter()
             .find(|z| z.bar.is_some_and(|bar| bar.contains(&at)))
@@ -910,11 +897,13 @@ impl AreaCx {
         if !self.droppable() {
             return None;
         }
-        if let Some(edge) = self.resolve_edge(drag, at) {
-            return Some(edge);
-        }
-        if let Some(center_edge) = self.resolve_center_edge(drag, &zones, at) {
-            return Some(center_edge);
+        if allow_edges {
+            if let Some(edge) = self.resolve_edge(drag, frame, at) {
+                return Some(edge);
+            }
+            if let Some(center_edge) = self.resolve_center_edge(drag, zones, center_frame, at) {
+                return Some(center_edge);
+            }
         }
         zones.iter().find_map(|zone| {
             let (group, content) = (zone.group?, zone.content?);

@@ -33,14 +33,15 @@
 use std::collections::{HashMap, HashSet};
 
 use nsh_core::{
-    element::Placement,
-    geometry::{Axis, Points},
+    desktop::WindowMode,
+    element::{Placement, SharedString},
+    geometry::{Axis, Bounds, Points},
 };
 
 use super::{
     dock_placement::Dock,
-    layout::{InsertTarget, NodeId, PaneNode, PaneRef, PaneTree, PanelId, RootKind},
-    state::DockPlacement,
+    layout::{DockLayout, InsertTarget, NodeId, PaneNode, PaneRef, PaneTree, PanelId, RootKind},
+    state::{DockAnchor, DockPlacement},
     value::DockAreaLayout,
 };
 
@@ -52,12 +53,41 @@ pub(crate) struct DockPane {
     pub(crate) dock: Dock,
 }
 
+/// One detached floating window of an [`Area`]: a full `PaneTree` (`RootKind::Any`)
+/// plus its bounds, display, mode, z-order preference and remembered dock anchor.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FloatingPane {
+    pub(crate) id: SharedString,
+    pub(crate) tree: PaneTree,
+    pub(crate) bounds: Option<Bounds<Points>>,
+    pub(crate) display: Option<SharedString>,
+    pub(crate) mode: WindowMode,
+    pub(crate) always_on_top: bool,
+    pub(crate) last_docked: Option<DockAnchor>,
+}
+
+/// Which region of an [`Area`] owns a tree, node or panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AreaRegion {
+    Docked(DockPlacement),
+    Floating(SharedString),
+}
+
+/// Where `dock_window` / `dock_panel_back` should dock panels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AreaDockTarget {
+    Insert(InsertTarget),
+    Placement(DockPlacement),
+}
+
 /// A dock area's layout as the component holds it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Area {
     pub(crate) center: PaneTree,
     /// The docks it has, in [`DockPlacement::DOCKS`]' order.
     pub(crate) docks: Vec<DockPane>,
+    /// Detached floating windows, each holding a full `PaneTree` (`RootKind::Any`).
+    pub(crate) floating: Vec<FloatingPane>,
 }
 
 impl Default for Area {
@@ -65,6 +95,7 @@ impl Default for Area {
         Self {
             center: PaneTree::new(RootKind::Split),
             docks: Vec::new(),
+            floating: Vec::new(),
         }
     }
 }
@@ -74,11 +105,14 @@ impl Default for Area {
 pub(crate) struct GroupRules {
     /// Nothing sits beside it in its tree.
     pub(crate) alone: bool,
-    /// Its tabs can be dragged out and closed (`gpui-base`'s
-    /// `TabGroup::draggable`): not locked, and not the last visible panel
-    /// of a group alone in the center (a dock's last panel may leave: the
-    /// dock closes).
+    /// Its tabs can be dragged out (`gpui-base`'s `TabGroup::draggable`):
+    /// not locked, and not the last visible panel of a group alone in the
+    /// center (unless floating is allowed for the drag). A dock's or
+    /// floating window's last panel may always leave.
     pub(crate) draggable: bool,
+    /// Its tabs can be closed: not locked, and not the last visible panel
+    /// of a group alone in the center.
+    pub(crate) closable: bool,
     /// Panels can be dropped on it.
     pub(crate) droppable: bool,
 }
@@ -88,6 +122,8 @@ pub(crate) struct GroupRules {
 pub(crate) struct Group {
     pub(crate) node: NodeId,
     pub(crate) placement: DockPlacement,
+    /// The floating window id if this group lives inside a floating window.
+    pub(crate) floating: Option<SharedString>,
     pub(crate) panels: Vec<PanelId>,
     pub(crate) active_ix: usize,
     pub(crate) alone: bool,
@@ -103,7 +139,7 @@ impl Group {
 impl Area {
     /// The area `layout` describes, ids assigned and every tree normalized.
     pub(crate) fn from_layout(layout: &DockAreaLayout) -> Self {
-        let (center, docks) = layout.to_trees();
+        let (center, docks, floating) = layout.to_area_trees();
         Self {
             center,
             docks: docks
@@ -114,16 +150,18 @@ impl Area {
                     dock,
                 })
                 .collect(),
+            floating,
         }
     }
 
     /// The layout as JS sees it.
     pub(crate) fn to_layout(&self) -> DockAreaLayout {
-        DockAreaLayout::from_trees(
+        DockAreaLayout::from_area_trees(
             &self.center,
             self.docks
                 .iter()
                 .map(|pane| (pane.placement, &pane.tree, &pane.dock)),
+            &self.floating,
         )
     }
 
@@ -137,6 +175,14 @@ impl Area {
             .find(|pane| pane.placement == placement)
     }
 
+    pub(crate) fn floating(&self, id: &str) -> Option<&FloatingPane> {
+        self.floating.iter().find(|win| win.id.as_str() == id)
+    }
+
+    fn floating_mut(&mut self, id: &str) -> Option<&mut FloatingPane> {
+        self.floating.iter_mut().find(|win| win.id.as_str() == id)
+    }
+
     pub(crate) fn tree(&self, placement: DockPlacement) -> Option<&PaneTree> {
         match placement {
             DockPlacement::Center => Some(&self.center),
@@ -144,50 +190,121 @@ impl Area {
         }
     }
 
-    fn tree_mut(&mut self, placement: DockPlacement) -> Option<&mut PaneTree> {
-        match placement {
-            DockPlacement::Center => Some(&mut self.center),
-            _ => self.dock_mut(placement).map(|pane| &mut pane.tree),
+    fn tree_in_region_mut(&mut self, region: &AreaRegion) -> Option<&mut PaneTree> {
+        match region {
+            AreaRegion::Docked(DockPlacement::Center) => Some(&mut self.center),
+            AreaRegion::Docked(placement) => self.dock_mut(*placement).map(|pane| &mut pane.tree),
+            AreaRegion::Floating(id) => self.floating_mut(id.as_str()).map(|win| &mut win.tree),
         }
     }
 
-    /// Every tree, the center first.
-    fn trees(&self) -> impl Iterator<Item = (DockPlacement, &PaneTree)> {
+    /// Every docked tree, the center first.
+    fn docked_trees(&self) -> impl Iterator<Item = (DockPlacement, &PaneTree)> {
         std::iter::once((DockPlacement::Center, &self.center))
             .chain(self.docks.iter().map(|pane| (pane.placement, &pane.tree)))
     }
 
-    /// The region holding container `node`.
-    pub(crate) fn placement_of_node(&self, node: NodeId) -> Option<DockPlacement> {
-        self.trees()
+    /// Every tree across the whole area: center, edge docks, and floating windows.
+    fn all_trees(&self) -> impl Iterator<Item = (AreaRegion, &PaneTree)> {
+        self.docked_trees()
+            .map(|(placement, tree)| (AreaRegion::Docked(placement), tree))
+            .chain(
+                self.floating
+                    .iter()
+                    .map(|win| (AreaRegion::Floating(win.id.clone()), &win.tree)),
+            )
+    }
+
+    /// The region (docked or floating) holding container `node`.
+    pub(crate) fn region_of_node(&self, node: NodeId) -> Option<AreaRegion> {
+        self.all_trees()
             .find(|(_, tree)| tree.find_node(node).is_some())
-            .map(|(placement, _)| placement)
+            .map(|(region, _)| region)
     }
 
-    /// The region holding `panel`.
-    pub(crate) fn placement_of_panel(&self, panel: &str) -> Option<DockPlacement> {
-        self.trees()
+    /// The region (docked or floating) holding `panel`.
+    pub(crate) fn region_of_panel(&self, panel: &str) -> Option<AreaRegion> {
+        self.all_trees()
             .find(|(_, tree)| tree.contains_panel(panel))
-            .map(|(placement, _)| placement)
+            .map(|(region, _)| region)
     }
 
-    /// Every panel, in tree order (the center first).
+    /// The docked region holding container `node` (`None` if floating or absent).
+    pub(crate) fn placement_of_node(&self, node: NodeId) -> Option<DockPlacement> {
+        match self.region_of_node(node)? {
+            AreaRegion::Docked(placement) => Some(placement),
+            AreaRegion::Floating(_) => None,
+        }
+    }
+
+    /// The docked region holding `panel` (`None` if floating or absent).
+    #[allow(dead_code)]
+    pub(crate) fn placement_of_panel(&self, panel: &str) -> Option<DockPlacement> {
+        match self.region_of_panel(panel)? {
+            AreaRegion::Docked(placement) => Some(placement),
+            AreaRegion::Floating(_) => None,
+        }
+    }
+
+    /// The floating window holding `panel`, if any.
+    #[allow(dead_code)]
+    pub(crate) fn floating_of_panel(&self, panel: &str) -> Option<&FloatingPane> {
+        self.floating
+            .iter()
+            .find(|win| win.tree.contains_panel(panel))
+    }
+
+    /// Every panel, in tree order (center, docks, then floating windows).
     pub(crate) fn panels(&self) -> Vec<PanelId> {
-        self.trees().flat_map(|(_, tree)| tree.panels()).collect()
+        self.all_trees()
+            .flat_map(|(_, tree)| tree.panels())
+            .collect()
     }
 
     /// The tab group holding `panel`.
     pub(crate) fn group_of_panel(&self, panel: &str) -> Option<NodeId> {
-        self.trees()
+        self.all_trees()
             .find_map(|(_, tree)| tree.find_panel_node(panel))
     }
 
-    /// Every tab group, in tree order (the center first).
+    /// Every tab group, in tree order (center, docks, then floating windows).
     pub(crate) fn groups(&self) -> Vec<Group> {
         let mut out = Vec::new();
-        for (placement, tree) in self.trees() {
-            collect_groups(tree.root(), placement, true, &mut out);
+        for (placement, tree) in self.docked_trees() {
+            collect_groups(tree.root(), placement, None, true, &mut out);
         }
+        for win in &self.floating {
+            collect_groups(
+                win.tree.root(),
+                DockPlacement::Center,
+                Some(&win.id),
+                true,
+                &mut out,
+            );
+        }
+        out
+    }
+
+    /// Tab groups in the docked center only.
+    pub(crate) fn center_groups(&self) -> Vec<Group> {
+        let mut out = Vec::new();
+        collect_groups(self.center.root(), DockPlacement::Center, None, true, &mut out);
+        out
+    }
+
+    /// Tab groups inside floating window `window_id`.
+    pub(crate) fn floating_groups(&self, window_id: &str) -> Vec<Group> {
+        let Some(win) = self.floating(window_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        collect_groups(
+            win.tree.root(),
+            DockPlacement::Center,
+            Some(&win.id),
+            true,
+            &mut out,
+        );
         out
     }
 
@@ -198,22 +315,60 @@ impl Area {
 
     /// What tab group `node`'s chrome may do: `visible` says which panels
     /// show, `locked` whether the area forbids rearranging.
+    #[allow(dead_code)]
     pub(crate) fn rules(
         &self,
         node: NodeId,
         locked: bool,
         visible: impl Fn(&PanelId) -> bool,
     ) -> GroupRules {
+        self.rules_with_floating(node, locked, false, visible, |_| false)
+    }
+
+    /// What tab group `node`'s chrome may do, taking floating tear-off rules
+    /// into account: a lone center panel can still be dragged when `floating`
+    /// is enabled and `floatable` allows it (while closing the lone center
+    /// panel remains forbidden).
+    pub(crate) fn rules_with_floating(
+        &self,
+        node: NodeId,
+        locked: bool,
+        floating: bool,
+        visible: impl Fn(&PanelId) -> bool,
+        floatable: impl Fn(&PanelId) -> bool,
+    ) -> GroupRules {
         let Some(group) = self.group(node) else {
             return GroupRules::default();
         };
-        let shown = group.panels.iter().filter(|p| visible(p)).count();
+        let visible_panels: Vec<&PanelId> = group.panels.iter().filter(|p| visible(p)).collect();
+        let shown = visible_panels.len();
+        let is_lone_center =
+            group.floating.is_none() && group.placement == DockPlacement::Center && group.alone && shown <= 1;
+        let can_float_lone =
+            floating && visible_panels.iter().any(|p| floatable(p));
         GroupRules {
             alone: group.alone,
-            draggable: !locked
-                && !(group.placement == DockPlacement::Center && group.alone && shown <= 1),
+            draggable: !locked && (!is_lone_center || can_float_lone),
+            closable: !locked && !is_lone_center,
             droppable: !locked,
         }
+    }
+
+    fn next_floating_id(&self) -> SharedString {
+        let mut n: usize = 1;
+        loop {
+            let candidate = SharedString::from(format!("float-{n}"));
+            if !self.floating.iter().any(|w| w.id == candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    /// Drops any floating windows that hold no panels.
+    fn prune_empty_floating(&mut self) {
+        self.floating
+            .retain(|win| win.tree.panels().next().is_some());
     }
 
     /// Adds `panel` to region `placement`, into its first tab group or a
@@ -306,16 +461,20 @@ impl Area {
         changed
     }
 
-    /// Removes `panel` wherever it is (a dock it empties closes).
+    /// Removes `panel` wherever it is (a dock it empties closes; a floating
+    /// window it empties is removed automatically).
     pub(crate) fn remove_panel(&mut self, panel: &str) -> bool {
-        let Some(placement) = self.placement_of_panel(panel) else {
+        let Some(region) = self.region_of_panel(panel) else {
             return false;
         };
         let removed = self
-            .tree_mut(placement)
+            .tree_in_region_mut(&region)
             .is_some_and(|tree| tree.remove_panel(panel).changed());
         if removed {
-            self.close_if_emptied(placement);
+            match region {
+                AreaRegion::Docked(placement) => self.close_if_emptied(placement),
+                AreaRegion::Floating(_) => self.prune_empty_floating(),
+            }
         }
         removed
     }
@@ -335,33 +494,364 @@ impl Area {
     /// does not hold yet is added there). Across trees it is a detach and
     /// an insert, and both count: an insert the target cannot take leaves
     /// the panel where it was rather than nowhere. A dock the move empties
-    /// closes.
+    /// closes; a floating window the move empties is removed.
     pub(crate) fn move_panel(&mut self, panel: PanelId, target: InsertTarget) -> bool {
-        let Some(destination) = self.placement_of_node(target_node(&target)) else {
+        let Some(destination) = self.region_of_node(target_node(&target)) else {
             return false;
         };
-        match self.placement_of_panel(panel.as_str()) {
+        match self.region_of_panel(panel.as_str()) {
             Some(source) if source == destination => self
-                .tree_mut(destination)
+                .tree_in_region_mut(&destination)
                 .is_some_and(|tree| tree.move_panel(panel, target).changed()),
             source => {
                 let before = self.clone();
                 let detached = source
-                    .and_then(|source| self.tree_mut(source))
+                    .as_ref()
+                    .and_then(|source| self.tree_in_region_mut(source))
                     .is_some_and(|tree| tree.remove_panel(panel.as_str()).changed());
                 let inserted = self
-                    .tree_mut(destination)
+                    .tree_in_region_mut(&destination)
                     .is_some_and(|tree| tree.insert_panel(panel, target).changed());
                 if detached && !inserted {
                     *self = before;
                     return false;
                 }
                 if detached && let Some(source) = source {
-                    self.close_if_emptied(source);
+                    match source {
+                        AreaRegion::Docked(placement) => self.close_if_emptied(placement),
+                        AreaRegion::Floating(_) => self.prune_empty_floating(),
+                    }
                 }
                 detached || inserted
             }
         }
+    }
+
+    /// Detaches `panel` into a new floating window, remembering its previous
+    /// docked location in `last_docked`. Returns the new floating window's id,
+    /// or `None` if the panel does not exist or is already the sole panel of a
+    /// floating window.
+    pub(crate) fn detach_panel(
+        &mut self,
+        panel: PanelId,
+        bounds: Option<Bounds<Points>>,
+        display: Option<SharedString>,
+        always_on_top: bool,
+    ) -> Option<SharedString> {
+        let source = self.region_of_panel(panel.as_str())?;
+        let last_docked = match &source {
+            AreaRegion::Docked(placement) => {
+                let group = self
+                    .group_of_panel(panel.as_str())
+                    .and_then(|node| self.group(node));
+                let index = group
+                    .as_ref()
+                    .and_then(|g| g.panels.iter().position(|p| p == &panel));
+                Some(DockAnchor {
+                    placement: *placement,
+                    group: group.map(|g| g.node.as_u64()),
+                    index,
+                })
+            }
+            AreaRegion::Floating(win_id) => {
+                let win = self.floating(win_id.as_str())?;
+                if win.tree.panels().count() <= 1 {
+                    return None;
+                }
+                win.last_docked
+            }
+        };
+        let removed = self
+            .tree_in_region_mut(&source)
+            .is_some_and(|tree| tree.remove_panel(panel.as_str()).changed());
+        if !removed {
+            return None;
+        }
+        match source {
+            AreaRegion::Docked(placement) => self.close_if_emptied(placement),
+            AreaRegion::Floating(_) => self.prune_empty_floating(),
+        }
+        let id = self.next_floating_id();
+        let tree = PaneTree::from_layout(DockLayout::tabs().panel(panel), RootKind::Any);
+        self.floating.push(FloatingPane {
+            id: id.clone(),
+            tree,
+            bounds,
+            display,
+            mode: WindowMode::Normal,
+            always_on_top,
+            last_docked,
+        });
+        Some(id)
+    }
+
+    /// Detaches an entire tab group `node` into a new floating window,
+    /// preserving its tabs and active tab. Returns the new floating window's
+    /// id, or `None` if `node` is not a non-empty tab group or already occupies
+    /// a floating window by itself.
+    pub(crate) fn detach_group(
+        &mut self,
+        node: NodeId,
+        bounds: Option<Bounds<Points>>,
+        display: Option<SharedString>,
+        always_on_top: bool,
+    ) -> Option<SharedString> {
+        let group = self.group(node)?;
+        if group.panels.is_empty() {
+            return None;
+        }
+        let source = self.region_of_node(node)?;
+        let last_docked = match &source {
+            AreaRegion::Docked(placement) => Some(DockAnchor {
+                placement: *placement,
+                group: Some(node.as_u64()),
+                index: Some(0),
+            }),
+            AreaRegion::Floating(win_id) => {
+                let win = self.floating(win_id.as_str())?;
+                if win.tree.panels().count() == group.panels.len() {
+                    return None;
+                }
+                win.last_docked
+            }
+        };
+        for panel in &group.panels {
+            if let Some(tree) = self.tree_in_region_mut(&source) {
+                tree.remove_panel(panel.as_str());
+            }
+        }
+        match source {
+            AreaRegion::Docked(placement) => self.close_if_emptied(placement),
+            AreaRegion::Floating(_) => self.prune_empty_floating(),
+        }
+        let mut builder = DockLayout::tabs();
+        for panel in &group.panels {
+            builder = builder.panel(panel.clone());
+        }
+        builder = builder.active_index(group.active_ix);
+        let id = self.next_floating_id();
+        let tree = PaneTree::from_layout(builder, RootKind::Any);
+        self.floating.push(FloatingPane {
+            id: id.clone(),
+            tree,
+            bounds,
+            display,
+            mode: WindowMode::Normal,
+            always_on_top,
+            last_docked,
+        });
+        Some(id)
+    }
+
+    /// Docks every panel of floating window `window_id` back into `target`
+    /// (or into its remembered `last_docked` anchor when `target` is `None`,
+    /// falling back to `DockPlacement::Center`), removing the floating window
+    /// without removing any panel from the area.
+    pub(crate) fn dock_window(
+        &mut self,
+        window_id: &str,
+        target: Option<AreaDockTarget>,
+    ) -> bool {
+        let Some(win) = self.floating(window_id) else {
+            return false;
+        };
+        let panels: Vec<PanelId> = win.tree.panels().collect();
+        if panels.is_empty() {
+            self.prune_empty_floating();
+            return true;
+        }
+        let active_panel = self
+            .floating_groups(window_id)
+            .into_iter()
+            .find_map(|g| g.active().cloned());
+        let last_docked = win.last_docked;
+
+        let resolved = match target {
+            Some(target) => target,
+            None => self.resolve_anchor_target(last_docked, Some(window_id)),
+        };
+
+        let mut changed = false;
+        match resolved {
+            AreaDockTarget::Insert(InsertTarget::Tabs { node, ix, activate }) => {
+                // Reject docking a floating window into a node inside itself.
+                if matches!(
+                    self.region_of_node(node),
+                    Some(AreaRegion::Floating(ref id)) if id.as_str() == window_id
+                ) {
+                    return false;
+                }
+                for (offset, panel) in panels.iter().enumerate() {
+                    let slot = ix.map(|base| base + offset);
+                    changed |= self.move_panel(
+                        panel.clone(),
+                        InsertTarget::Tabs {
+                            node,
+                            ix: slot,
+                            activate,
+                        },
+                    );
+                }
+                if activate && let Some(active) = active_panel {
+                    self.select_panel(active.as_str());
+                }
+            }
+            AreaDockTarget::Insert(InsertTarget::Split {
+                node,
+                placement,
+                size,
+            }) => {
+                if matches!(
+                    self.region_of_node(node),
+                    Some(AreaRegion::Floating(ref id)) if id.as_str() == window_id
+                ) {
+                    return false;
+                }
+                let first = panels[0].clone();
+                if !self.move_panel(
+                    first.clone(),
+                    InsertTarget::Split {
+                        node,
+                        placement,
+                        size,
+                    },
+                ) {
+                    return false;
+                }
+                changed = true;
+                if let Some(new_group) = self.group_of_panel(first.as_str()) {
+                    for panel in panels.iter().skip(1) {
+                        self.move_panel(
+                            panel.clone(),
+                            InsertTarget::Tabs {
+                                node: new_group,
+                                ix: None,
+                                activate: false,
+                            },
+                        );
+                    }
+                }
+                if let Some(active) = active_panel {
+                    self.select_panel(active.as_str());
+                }
+            }
+            AreaDockTarget::Placement(placement) => {
+                for panel in &panels {
+                    if placement == DockPlacement::Center {
+                        changed |= self.add_panel(panel.clone(), DockPlacement::Center, None);
+                    } else {
+                        changed |= self.dock_panel(panel.clone(), placement);
+                    }
+                }
+                if let Some(active) = active_panel {
+                    self.select_panel(active.as_str());
+                }
+            }
+        }
+        self.prune_empty_floating();
+        changed
+    }
+
+    /// Docks a single `panel` back into `target` (or its floating window's
+    /// `last_docked` anchor when `target` is `None`).
+    pub(crate) fn dock_panel_back(
+        &mut self,
+        panel: &str,
+        target: Option<AreaDockTarget>,
+    ) -> bool {
+        let Some(region) = self.region_of_panel(panel) else {
+            return false;
+        };
+        let (last_docked, source_win) = match &region {
+            AreaRegion::Floating(id) => (
+                self.floating(id.as_str()).and_then(|w| w.last_docked),
+                Some(id.as_str()),
+            ),
+            AreaRegion::Docked(_) => (None, None),
+        };
+        let resolved = match target {
+            Some(target) => target,
+            None => self.resolve_anchor_target(last_docked, source_win),
+        };
+        let panel_id = PanelId::new(panel.to_owned());
+        match resolved {
+            AreaDockTarget::Insert(insert) => self.move_panel(panel_id, insert),
+            AreaDockTarget::Placement(DockPlacement::Center) => {
+                self.add_panel(panel_id, DockPlacement::Center, None)
+            }
+            AreaDockTarget::Placement(placement) => self.dock_panel(panel_id, placement),
+        }
+    }
+
+    fn resolve_anchor_target(
+        &self,
+        anchor: Option<DockAnchor>,
+        exclude_window: Option<&str>,
+    ) -> AreaDockTarget {
+        if let Some(anchor) = anchor {
+            if let Some(group_raw) = anchor.group {
+                let node = NodeId::from_u64(group_raw);
+                let valid = self.group(node).is_some_and(|g| {
+                    g.floating.as_deref() != exclude_window
+                });
+                if valid {
+                    return AreaDockTarget::Insert(InsertTarget::Tabs {
+                        node,
+                        ix: anchor.index,
+                        activate: true,
+                    });
+                }
+            }
+            return AreaDockTarget::Placement(anchor.placement);
+        }
+        AreaDockTarget::Placement(DockPlacement::Center)
+    }
+
+    /// Updates a floating window's bounds.
+    pub(crate) fn set_floating_bounds(&mut self, window_id: &str, bounds: Bounds<Points>) -> bool {
+        let Some(win) = self.floating_mut(window_id) else {
+            return false;
+        };
+        if win.bounds == Some(bounds) {
+            return false;
+        }
+        win.bounds = Some(bounds);
+        true
+    }
+
+    /// Updates a floating window's mode.
+    pub(crate) fn set_floating_mode(&mut self, window_id: &str, mode: WindowMode) -> bool {
+        let Some(win) = self.floating_mut(window_id) else {
+            return false;
+        };
+        if win.mode == mode {
+            return false;
+        }
+        win.mode = mode;
+        true
+    }
+
+    /// Updates a floating window's display id.
+    pub(crate) fn set_floating_display(
+        &mut self,
+        window_id: &str,
+        display: Option<SharedString>,
+    ) -> bool {
+        let Some(win) = self.floating_mut(window_id) else {
+            return false;
+        };
+        if win.display == display {
+            return false;
+        }
+        win.display = display;
+        true
+    }
+
+    /// Removes floating window `window_id` and all its panels from the area.
+    pub(crate) fn remove_floating_window(&mut self, window_id: &str) -> bool {
+        let before = self.floating.len();
+        self.floating.retain(|win| win.id.as_str() != window_id);
+        self.floating.len() != before
     }
 
     /// Shows `panel` in the tab group holding it.
@@ -380,10 +870,10 @@ impl Area {
 
     /// Shows tab `ix` of tab group `node`.
     pub(crate) fn set_active(&mut self, node: NodeId, ix: usize) -> bool {
-        let Some(placement) = self.placement_of_node(node) else {
+        let Some(region) = self.region_of_node(node) else {
             return false;
         };
-        self.tree_mut(placement)
+        self.tree_in_region_mut(&region)
             .is_some_and(|tree| tree.set_active(node, ix).changed())
     }
 
@@ -408,10 +898,10 @@ impl Area {
 
     /// Sets the slot sizes of split `node`.
     pub(crate) fn set_split_sizes(&mut self, node: NodeId, sizes: Vec<Option<Points>>) -> bool {
-        let Some(placement) = self.placement_of_node(node) else {
+        let Some(region) = self.region_of_node(node) else {
             return false;
         };
-        self.tree_mut(placement)
+        self.tree_in_region_mut(&region)
             .is_some_and(|tree| tree.set_sizes(node, sizes).changed())
     }
 
@@ -444,13 +934,14 @@ impl Area {
         self.dock(placement).is_some_and(|pane| pane.dock.is_open())
     }
 
-    /// Which panels are displayed: each group's active one, but none of a
-    /// closed dock's.
+    /// Which panels are displayed: each group's active one, across the center,
+    /// open docks, and every floating window (never a closed dock's).
     pub(crate) fn displayed(&self) -> HashMap<PanelId, bool> {
         let mut out = HashMap::new();
         for group in self.groups() {
-            let open =
-                group.placement == DockPlacement::Center || self.is_dock_open(group.placement);
+            let open = group.floating.is_some()
+                || group.placement == DockPlacement::Center
+                || self.is_dock_open(group.placement);
             for (ix, panel) in group.panels.iter().enumerate() {
                 out.insert(panel.clone(), open && ix == group.active_ix);
             }
@@ -468,17 +959,24 @@ impl Area {
     }
 }
 
-fn collect_groups(node: &PaneNode, placement: DockPlacement, alone: bool, out: &mut Vec<Group>) {
+fn collect_groups(
+    node: &PaneNode,
+    placement: DockPlacement,
+    floating: Option<&SharedString>,
+    alone: bool,
+    out: &mut Vec<Group>,
+) {
     match node.kind() {
         PaneRef::Split { children, .. } => {
             let alone = children.len() <= 1;
             for child in children {
-                collect_groups(child, placement, alone, out);
+                collect_groups(child, placement, floating, alone, out);
             }
         }
         PaneRef::Tabs { panels, active_ix } => out.push(Group {
             node: node.id(),
             placement,
+            floating: floating.cloned(),
             panels: panels.to_vec(),
             active_ix,
             alone,
@@ -518,7 +1016,7 @@ pub(crate) enum Shape {
 impl Area {
     /// The shape of container `node` (`None`: not in the area).
     pub(crate) fn shape(&self, node: NodeId) -> Option<Shape> {
-        self.trees()
+        self.all_trees()
             .find_map(|(_, tree)| tree.find_node(node))
             .map(|n| match n.kind() {
                 PaneRef::Split {
@@ -537,7 +1035,7 @@ impl Area {
     /// The panels under container `node`.
     pub(crate) fn panels_under(&self, node: NodeId) -> Vec<PanelId> {
         let mut out = Vec::new();
-        if let Some(n) = self.trees().find_map(|(_, tree)| tree.find_node(node)) {
+        if let Some(n) = self.all_trees().find_map(|(_, tree)| tree.find_node(node)) {
             n.walk(&mut |n| {
                 if let PaneRef::Tabs { panels, .. } = n.kind() {
                     out.extend(panels.iter().cloned());
@@ -770,5 +1268,150 @@ mod tests {
         };
         assert!(moved.move_panel("a".into(), target));
         assert!(before.removed_in(&moved).is_empty());
+    }
+
+    #[test]
+    fn detaching_and_docking_back_preserves_panels_without_removing_them() {
+        let mut area = area();
+        let before = area.clone();
+        let ab = group_of(&area, "a");
+        let win_id = area
+            .detach_panel(
+                "b".into(),
+                Some(Bounds::new(
+                    nsh_core::geometry::point(px(100.), px(80.)),
+                    nsh_core::geometry::size(px(400.), px(300.)),
+                )),
+                Some("0000000000000001".into()),
+                true,
+            )
+            .expect("panel b detaches");
+        assert_eq!(win_id.as_str(), "float-1");
+        // Zero panels removed on detach.
+        assert!(before.removed_in(&area).is_empty());
+        // Active panel inside floating window counts as displayed.
+        assert_eq!(area.displayed().get(&PanelId::from("b")), Some(&true));
+        // Remembered anchor points back to group ab at index 1.
+        let win = area.floating("float-1").unwrap();
+        assert_eq!(
+            win.last_docked,
+            Some(DockAnchor {
+                placement: DockPlacement::Center,
+                group: Some(ab.as_u64()),
+                index: Some(1),
+            })
+        );
+        assert!(win.always_on_top);
+        // Layout round-trip and persisted state round-trip preserve floating windows.
+        let layout = area.to_layout();
+        assert_eq!(Area::from_layout(&layout), area);
+        let state = layout.to_state(&PanelKeys);
+        assert_eq!(state.floating.len(), 1);
+        let json = serde_json::to_string(&state).unwrap();
+        let decoded: crate::dock::DockAreaState = serde_json::from_str(&json).unwrap();
+        let restored = Area::from_layout(&DockAreaLayout::from_state(&decoded, &mut PanelKeys));
+        assert_eq!(restored.floating.len(), 1);
+        assert_eq!(restored.floating[0].id.as_str(), "float-1");
+        assert_eq!(restored.floating[0].bounds, win.bounds);
+        assert!(restored.floating[0].always_on_top);
+        assert_eq!(restored.floating[0].last_docked, win.last_docked);
+
+        // One-click dock_window restores panel b to group ab and removes the floating window.
+        let before_dock = area.clone();
+        assert!(area.dock_window("float-1", None));
+        assert!(area.floating.is_empty());
+        assert!(before_dock.removed_in(&area).is_empty());
+        assert_eq!(
+            area.group(ab).unwrap().panels,
+            ["a", "b"].map(PanelId::from)
+        );
+    }
+
+    #[test]
+    fn floating_window_supports_multi_tab_splits_and_auto_removes_when_emptied() {
+        let mut area = area();
+        let win_id = area
+            .detach_panel("b".into(), None, None, false)
+            .expect("detach b");
+        let float_group = area.group_of_panel("b").unwrap();
+        // Split panel c inside the floating window.
+        assert!(area.split_at(float_group, "c".into(), Placement::Right, None));
+        assert_eq!(area.floating_groups(win_id.as_str()).len(), 2);
+        // Move both panels back to center; floating window disappears automatically.
+        let a_group = group_of(&area, "a");
+        assert!(area.move_panel(
+            "b".into(),
+            InsertTarget::Tabs {
+                node: a_group,
+                ix: None,
+                activate: false
+            }
+        ));
+        assert_eq!(area.floating.len(), 1);
+        assert!(area.move_panel(
+            "c".into(),
+            InsertTarget::Tabs {
+                node: a_group,
+                ix: None,
+                activate: false
+            }
+        ));
+        assert!(area.floating.is_empty());
+    }
+
+    #[test]
+    fn lone_center_panel_is_draggable_only_when_floating_and_floatable() {
+        let mut area = area();
+        assert!(area.remove_panel("c"));
+        assert!(area.remove_panel("b"));
+        let a = group_of(&area, "a");
+        // Floating off: not draggable, not closable.
+        let off = area.rules_with_floating(a, false, false, |_| true, |_| true);
+        assert!(!off.draggable);
+        assert!(!off.closable);
+        // Floating on & floatable: draggable, still not closable.
+        let on = area.rules_with_floating(a, false, true, |_| true, |_| true);
+        assert!(on.draggable);
+        assert!(!on.closable);
+        // Floating on & floatable=false: not draggable.
+        let pinned = area.rules_with_floating(a, false, true, |_| true, |_| false);
+        assert!(!pinned.draggable);
+        assert!(!pinned.closable);
+    }
+
+    #[test]
+    fn unique_panel_keys_and_empty_floating_pruning_on_install() {
+        let layout = DockAreaLayout::new(DockLayout::tabs().panel("a"))
+            .with_floating(crate::dock::DockFloatingWindow::new(
+                DockLayout::tabs().panel("a"), // duplicate of center
+            ))
+            .with_floating(crate::dock::DockFloatingWindow::new(
+                DockLayout::tabs().panel("f1"),
+            ));
+        let area = Area::from_layout(&layout);
+        // The duplicate-only floating window normalized to empty and was pruned.
+        assert_eq!(area.floating.len(), 1);
+        assert_eq!(area.floating[0].id.as_str(), "float-1");
+        assert_eq!(
+            area.floating[0].tree.panels().collect::<Vec<_>>(),
+            vec![PanelId::from("f1")]
+        );
+    }
+
+    #[test]
+    fn detach_group_preserves_tabs_and_active_index_and_fallback_anchor() {
+        let mut area = area();
+        let ab = group_of(&area, "a");
+        assert!(area.set_active(ab, 1));
+        let win_id = area.detach_group(ab, None, None, false).unwrap();
+        let fg = area.floating_groups(win_id.as_str());
+        assert_eq!(fg.len(), 1);
+        assert_eq!(fg[0].panels, ["a", "b"].map(PanelId::from));
+        assert_eq!(fg[0].active_ix, 1);
+        // Original group `ab` collapsed; docking back falls back to Center placement.
+        assert!(area.dock_window(win_id.as_str(), None));
+        assert!(area.floating.is_empty());
+        assert_eq!(area.placement_of_panel("a"), Some(DockPlacement::Center));
+        assert_eq!(area.placement_of_panel("b"), Some(DockPlacement::Center));
     }
 }

@@ -19,6 +19,7 @@ mod date_picker;
 mod dialog;
 mod diff;
 mod dock;
+mod dock_floating;
 mod dropdown_presence;
 mod editor;
 mod editor_completion;

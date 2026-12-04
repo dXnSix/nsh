@@ -183,7 +183,14 @@ pub use crate::{
         DatePicker, DatePickerElement, DatePickerEvent, DatePickerProps, DatePickerValue,
         DateRangePreset, DateTime, PickedDate, date_picker,
     },
-    dock::{DockArea, DockAreaElement, DockAreaEvent, DockAreaProps, dock_area},
+    dock::{
+        DockAnchor, DockArea, DockAreaElement, DockAreaEvent, DockAreaProps, DockBackTarget,
+        DockFloatOptions, DockFloating, DockFloatingMode, DockFloatingOptions, DockFloatingWindow,
+        DockFloatingWindowInfo, DockFloatingWindowOptions, DockScope, DockScopeElement,
+        DockScopeProps, DockTabBar, DockTabBarElement, DockTabBarProps, DockTabBarSplitBehavior,
+        DockTitleBarInsets, FloatingWindowOptionsFn, FloatingWindowState, dock_area, dock_scope,
+        dock_tab_bar,
+    },
     focus_group::{FocusGroup, FocusGroupElement, FocusGroupProps, focus_group},
     hover_card::{HoverCard, HoverCardElement, HoverCardEvent, HoverCardProps, hover_card},
     link::{Link, LinkElement, LinkEvent, LinkOpenWith, LinkProps, link},
@@ -352,7 +359,8 @@ pub mod parts {
         Avatar, AvatarGroup, Button, Calendar, Carousel, CarouselContent, CarouselItem,
         CarouselNext, CarouselPagination, CarouselPaginationItem, CarouselPrevious, Checkbox,
         Collapsible, ColorArea, ColorEyeDropper, ColorField, ColorPicker, ColorSlider, ColorSwatch,
-        Combobox, Command, ContextMenu, DataTable, DatePicker, DockArea, FocusGroup, HoverCard,
+        Combobox, Command, ContextMenu, DataTable, DatePicker, DockArea, DockScope, DockTabBar,
+        FocusGroup, HoverCard,
         Link, Menu, MenuButton, MenuItem, MenuSeparator, NumberInput, OtpInput, Pagination,
         Popover, Progress, Radio, RadioGroup, ResizablePanel, ResizablePanelGroup, Scrollbar,
         Select, Sheet, Slider, SplitView, Submenu, Switch, Tab, Table, TableBody, TableCaption,
@@ -585,10 +593,15 @@ pub mod parts {
             .register::<TableCaption>();
     }
 
-    /// `DockArea`: a dockable workspace; and `SplitView`, whose columns
-    /// are the area's outside iOS.
+    /// `DockArea`, `DockScope`, `DockTabBar`: a dockable workspace with
+    /// detachable floating windows and external tab-bar projection; and
+    /// `SplitView`, whose columns are the area's outside iOS.
     pub fn dock(registry: &mut Registry) {
-        registry.register::<DockArea>().register::<SplitView>();
+        registry
+            .register::<DockArea>()
+            .register::<DockScope>()
+            .register::<DockTabBar>()
+            .register::<SplitView>();
     }
 
     /// `ResizablePanelGroup` and `ResizablePanel`.
@@ -692,6 +705,8 @@ mod tests {
                 "DatePicker",
                 "DiffView",
                 "DockArea",
+                "DockScope",
+                "DockTabBar",
                 "Editor",
                 "EmojiPicker",
                 "FocusGroup",

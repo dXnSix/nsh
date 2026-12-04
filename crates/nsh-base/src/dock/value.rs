@@ -11,16 +11,18 @@
 use std::collections::HashSet;
 
 use nsh_core::{
-    element::{JsHost, JsIn, JsKind, JsObject, JsOwned, JsValue, PropError, TsTypes},
-    geometry::{Axis, Points},
+    desktop::WindowMode,
+    element::{JsHost, JsIn, JsKind, JsObject, JsOwned, JsValue, PropError, SharedString, TsTypes},
+    geometry::{Axis, Bounds, Points},
 };
 
 use super::{
+    area::FloatingPane,
     dock_placement::Dock,
     layout::{
         DockLayout, NodeId, NodeKind, PaneNode, PaneRef, PaneTree, PanelId, RootKind, adopt_node_id,
     },
-    state::{DockAreaState, DockPlacement, DockState},
+    state::{DockAnchor, DockAreaState, DockPlacement, DockState, FloatingWindowState},
     state_convert::{PanelBuilder, PanelSource},
 };
 
@@ -275,8 +277,95 @@ impl DockRegion {
     }
 }
 
-/// A whole dock area's layout: the center and the docks on its edges, as
-/// a `DockArea` takes it (`layout`) and reports it (`onLayoutChange`).
+/// One detached floating window of a [`DockAreaLayout`]: a full
+/// [`DockNode`] tree (`PaneTree`) with its bounds, display, mode and
+/// remembered dock anchor.
+#[derive(Clone, Debug, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct DockFloatingWindow {
+    /// Stable id (assigned if omitted, e.g. `"float-1"`).
+    #[prop(skip_none)]
+    pub id: Option<SharedString>,
+    /// Full `PaneTree` (tabs or nested splits).
+    pub layout: DockNode,
+    /// Screen bounds on desktop; area-local bounds on Web/Mobile fake windows.
+    #[prop(skip_none)]
+    pub bounds: Option<Bounds<Points>>,
+    /// Optional display id for multi-monitor desktop restoration.
+    #[prop(skip_none)]
+    pub display: Option<SharedString>,
+    /// `"normal" | "maximized" | "fullScreen"` (`"normal" | "maximized"` on fake windows).
+    #[prop(skip_none)]
+    pub mode: Option<WindowMode>,
+    /// Floats above owner window when true.
+    #[prop(skip_none)]
+    pub always_on_top: Option<bool>,
+    /// Remembered dock location before detaching (powers one-click `dockWindow`/`dockPanel`).
+    #[prop(skip_none)]
+    pub last_docked: Option<DockAnchor>,
+}
+
+impl DockFloatingWindow {
+    /// A floating window holding `layout`.
+    pub fn new(layout: impl Into<DockNode>) -> Self {
+        Self {
+            layout: layout.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Sets its stable id.
+    pub fn with_id(mut self, id: impl Into<SharedString>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// Sets its bounds.
+    pub fn with_bounds(mut self, bounds: Bounds<Points>) -> Self {
+        self.bounds = Some(bounds);
+        self
+    }
+
+    /// Sets its display id.
+    pub fn with_display(mut self, display: impl Into<SharedString>) -> Self {
+        self.display = Some(display.into());
+        self
+    }
+
+    /// Sets its window mode.
+    pub fn with_mode(mut self, mode: WindowMode) -> Self {
+        self.mode = Some(mode);
+        self
+    }
+
+    /// Sets whether it stays above its owner window.
+    pub fn with_always_on_top(mut self, always_on_top: bool) -> Self {
+        self.always_on_top = Some(always_on_top);
+        self
+    }
+
+    /// Sets its remembered dock anchor.
+    pub fn with_last_docked(mut self, anchor: DockAnchor) -> Self {
+        self.last_docked = Some(anchor);
+        self
+    }
+
+    pub(crate) fn from_pane(pane: &FloatingPane) -> Self {
+        Self {
+            id: Some(pane.id.clone()),
+            layout: pane.tree.to_node(),
+            bounds: pane.bounds,
+            display: pane.display.clone(),
+            mode: Some(pane.mode),
+            always_on_top: Some(pane.always_on_top),
+            last_docked: pane.last_docked,
+        }
+    }
+}
+
+/// A whole dock area's layout: the center, the docks on its edges, and any
+/// detached floating windows, as a `DockArea` takes it (`layout`) and
+/// reports it (`onLayoutChange`).
 #[derive(Clone, Debug, Default, PartialEq, JsObject)]
 #[non_exhaustive]
 pub struct DockAreaLayout {
@@ -291,6 +380,9 @@ pub struct DockAreaLayout {
     /// The dock on the bottom edge.
     #[prop(skip_none)]
     pub bottom: Option<DockRegion>,
+    /// Detached floating windows, each holding a full `DockNode` (`PaneTree`).
+    #[prop(skip_none)]
+    pub floating: Option<Vec<DockFloatingWindow>>,
 }
 
 impl DockAreaLayout {
@@ -314,6 +406,17 @@ impl DockAreaLayout {
         self
     }
 
+    /// Appends a detached floating window to the layout.
+    pub fn with_floating(mut self, window: DockFloatingWindow) -> Self {
+        self.floating.get_or_insert_with(Vec::new).push(window);
+        self
+    }
+
+    /// The detached floating windows.
+    pub fn floating(&self) -> &[DockFloatingWindow] {
+        self.floating.as_deref().unwrap_or(&[])
+    }
+
     /// The dock at `placement` (`None` for the center).
     pub fn dock(&self, placement: DockPlacement) -> Option<&DockRegion> {
         match placement {
@@ -328,11 +431,25 @@ impl DockAreaLayout {
     /// assigned and unique across the area, each panel in one place (the
     /// first: the center, then left, right, bottom), every tree normalized.
     pub fn to_trees(&self) -> (PaneTree, Vec<(DockPlacement, PaneTree, Dock)>) {
+        let (center, docks, _) = self.to_area_trees();
+        (center, docks)
+    }
+
+    /// The center, edge docks, and detached floating panes, with unique node
+    /// ids, unique floating window ids, unique panel keys across all regions
+    /// (center -> left -> right -> bottom -> floating[]), and empty floating
+    /// windows dropped during normalization.
+    pub(crate) fn to_area_trees(
+        &self,
+    ) -> (PaneTree, Vec<(DockPlacement, PaneTree, Dock)>, Vec<FloatingPane>) {
         reserve_ids(&self.center);
         for placement in DockPlacement::DOCKS {
             if let Some(region) = self.dock(placement) {
                 reserve_ids(&region.layout);
             }
+        }
+        for win in self.floating() {
+            reserve_ids(&win.layout);
         }
         let mut seen = Seen::default();
         let center = PaneTree::from_node_in(&self.center, RootKind::Split, &mut seen);
@@ -344,7 +461,50 @@ impl DockAreaLayout {
                 Some((placement, tree, region.to_dock()))
             })
             .collect();
-        (center, docks)
+        let mut seen_ids = HashSet::<SharedString>::new();
+        let mut next_float_n: usize = 1;
+        let mut alloc_float_id = |given: Option<&SharedString>| -> SharedString {
+            if let Some(id) = given
+                && !id.is_empty()
+                && seen_ids.insert(id.clone())
+            {
+                return id.clone();
+            }
+            loop {
+                let candidate = SharedString::from(format!("float-{next_float_n}"));
+                next_float_n += 1;
+                if seen_ids.insert(candidate.clone()) {
+                    return candidate;
+                }
+            }
+        };
+        let floating = self
+            .floating()
+            .iter()
+            .filter_map(|win| {
+                let tree = PaneTree::from_node_in(&win.layout, RootKind::Any, &mut seen);
+                tree.panels().next()?;
+                let id = alloc_float_id(win.id.as_ref());
+                let bounds = win.bounds.filter(|b| {
+                    b.origin.x.is_finite()
+                        && b.origin.y.is_finite()
+                        && b.size.width.is_finite()
+                        && b.size.height.is_finite()
+                        && b.size.width > Points::ZERO
+                        && b.size.height > Points::ZERO
+                });
+                Some(FloatingPane {
+                    id,
+                    tree,
+                    bounds,
+                    display: win.display.clone().filter(|d| !d.is_empty()),
+                    mode: win.mode.unwrap_or(WindowMode::Normal),
+                    always_on_top: win.always_on_top.unwrap_or(false),
+                    last_docked: win.last_docked,
+                })
+            })
+            .collect();
+        (center, docks, floating)
     }
 
     /// The layout of the center's and docks' trees.
@@ -361,22 +521,35 @@ impl DockAreaLayout {
         layout
     }
 
+    pub(crate) fn from_area_trees<'a>(
+        center: &PaneTree,
+        docks: impl IntoIterator<Item = (DockPlacement, &'a PaneTree, &'a Dock)>,
+        floating: &[FloatingPane],
+    ) -> Self {
+        let mut layout = Self::from_trees(center, docks);
+        if !floating.is_empty() {
+            layout.floating = Some(floating.iter().map(DockFloatingWindow::from_pane).collect());
+        }
+        layout
+    }
+
     /// The layout in canonical form ([`Self::to_trees`]'s, every id and
     /// dock field set): what an area reports for it.
     pub fn normalized(&self) -> Self {
-        let (center, docks) = self.to_trees();
-        Self::from_trees(
+        let (center, docks, floating) = self.to_area_trees();
+        Self::from_area_trees(
             &center,
             docks
                 .iter()
                 .map(|(placement, tree, dock)| (*placement, tree, dock)),
+            &floating,
         )
     }
 
     /// The layout in the persisted format, each panel written by `source`.
     /// A dock's `collapsible` is not part of the format.
     pub fn to_state(&self, source: &dyn PanelSource) -> DockAreaState {
-        let (center, docks) = self.to_trees();
+        let (center, docks, floating) = self.to_area_trees();
         let mut state = DockAreaState {
             center: center.to_state(source),
             ..Default::default()
@@ -395,6 +568,15 @@ impl DockAreaLayout {
                 DockPlacement::Center => {}
             }
         }
+        for win in floating {
+            let mut fw = FloatingWindowState::new(win.id.to_string(), win.tree.to_state(source));
+            fw.bounds = win.bounds;
+            fw.display = win.display.map(|d| d.to_string());
+            fw.mode = (win.mode != WindowMode::Normal).then_some(win.mode);
+            fw.always_on_top = win.always_on_top;
+            fw.last_docked = win.last_docked;
+            state.floating.push(fw);
+        }
         state
     }
 
@@ -412,6 +594,19 @@ impl DockAreaLayout {
             let mut dock = Dock::new(dock_state.size());
             dock.set_open(dock_state.open());
             layout = layout.with_dock(placement, DockRegion::from_tree(&tree, &dock));
+        }
+        for win in &state.floating {
+            let tree = PaneTree::from_state(&win.panel, RootKind::Any, builder);
+            let mut fw = DockFloatingWindow::new(tree.to_node());
+            if !win.id.is_empty() {
+                fw.id = Some(SharedString::from(win.id.clone()));
+            }
+            fw.bounds = win.bounds;
+            fw.display = win.display.clone().map(SharedString::from);
+            fw.mode = win.mode;
+            fw.always_on_top = Some(win.always_on_top);
+            fw.last_docked = win.last_docked;
+            layout = layout.with_floating(fw);
         }
         layout.normalized()
     }

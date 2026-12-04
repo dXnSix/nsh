@@ -1,6 +1,7 @@
 use nsh_core::{
-    element::PropEnum,
-    geometry::{Axis, Points},
+    desktop::WindowMode,
+    element::{JsObject, PropEnum},
+    geometry::{Axis, Bounds, Points},
 };
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +31,9 @@ pub struct DockAreaState {
     /// The bottom dock.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bottom_dock: Option<DockState>,
+    /// Detached floating windows, each holding a persisted `PanelState` tree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub floating: Vec<FloatingWindowState>,
 }
 
 impl DockAreaState {
@@ -84,6 +88,100 @@ impl DockState {
     /// Whether it is open.
     pub fn open(&self) -> bool {
         self.open
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Remembered dock location before a panel or group was detached into a
+/// floating window, used to restore it on one-click `dockWindow` / `dockPanel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsObject)]
+#[non_exhaustive]
+pub struct DockAnchor {
+    /// The region where the panel or group was docked.
+    pub placement: DockPlacement,
+    /// The tab group id it belonged to, when known.
+    #[prop(skip_none)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u64>,
+    /// Its tab index inside that group, when known.
+    #[prop(skip_none)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+}
+
+impl Default for DockAnchor {
+    fn default() -> Self {
+        Self {
+            placement: DockPlacement::Center,
+            group: None,
+            index: None,
+        }
+    }
+}
+
+impl DockAnchor {
+    /// An anchor pointing at `placement`.
+    pub fn new(placement: DockPlacement) -> Self {
+        Self {
+            placement,
+            group: None,
+            index: None,
+        }
+    }
+
+    /// Sets the remembered tab group id.
+    pub fn with_group(mut self, group: u64) -> Self {
+        self.group = Some(group);
+        self
+    }
+
+    /// Sets the remembered tab index.
+    pub fn with_index(mut self, index: usize) -> Self {
+        self.index = Some(index);
+        self
+    }
+}
+
+/// One detached floating window as persisted.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
+pub struct FloatingWindowState {
+    /// Stable window id (e.g. `"float-1"`).
+    pub id: String,
+    /// Its layout (`StackPanel` or `TabPanel`).
+    pub panel: PanelState,
+    /// Screen bounds on desktop, or area-local bounds on Web/Mobile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<Bounds<Points>>,
+    /// Optional display id for multi-monitor desktop restoration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
+    /// Window mode (`"normal"`, `"maximized"`, `"fullScreen"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<WindowMode>,
+    /// Whether the window floats above its owner.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub always_on_top: bool,
+    /// Remembered dock location before detaching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_docked: Option<DockAnchor>,
+}
+
+impl FloatingWindowState {
+    /// Persisted state for floating window `id` holding `panel`.
+    pub fn new(id: impl Into<String>, panel: PanelState) -> Self {
+        Self {
+            id: id.into(),
+            panel,
+            bounds: None,
+            display: None,
+            mode: None,
+            always_on_top: false,
+            last_docked: None,
+        }
     }
 }
 
@@ -361,5 +459,15 @@ mod tests {
         assert!(json.get("left_dock").is_none());
         assert!(json.get("right_dock").is_none());
         assert!(json.get("bottom_dock").is_none());
+        assert!(json.get("floating").is_none());
+    }
+
+    #[test]
+    fn shipped_fixture_has_empty_floating_and_omits_key() {
+        let json = include_str!("fixtures/layout.json");
+        let state: DockAreaState = serde_json::from_str(json).unwrap();
+        assert!(state.floating.is_empty());
+        let reserialized = serde_json::to_value(&state).unwrap();
+        assert!(reserialized.get("floating").is_none());
     }
 }
