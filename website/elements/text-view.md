@@ -17,7 +17,7 @@ headings with room above them, links underlined in the theme's `primary` color, 
 alerts as tinted boxes with an icon in GitHub's alert colors. Its colors are the theme's tokens (`foreground`, `muted-foreground`, `border`,
 `muted`, `primary`, and `destructive` for a caution), so a theme and the dark appearance reach
 it. A theme with a `success`, `warning`, `info` or `highlight` token also colors the tip, warning and note alerts
-and marked text ([Theme roles](../modules/nsh-base.md#theme-roles)); without them they keep their own colors. Each part takes the app's styles over these defaults: `classes` and `styles` in TSX, typed styles by part
+and marked text ([What NSH draws with](../modules/nsh-base.md#what-nsh-draws-with)); without them they keep their own colors. Each part takes the app's styles over these defaults: `classes` and `styles` in TSX, typed styles by part
 (`TextViewParts`) in Rust. Rust makes one with `nsh_base::text_view()`, TSX with `<TextView>` from `nsh/base`.
 
 ```tsx tabs
@@ -297,6 +297,9 @@ stays as written. Once the reply ends (`streaming` off), the text is read as wri
 blocks that are complete are read once and keep their views, and each update reads and makes again only the block
 being written, so a long reply stays cheap to update.
 
+When a reply appends rows to a regular Markdown table, the default graphical view keeps the
+completed cells mounted. Column widths adjust as the current row grows or is edited.
+
 `streamingCaret` follows the end of the document: inline at the end of the last text, wherever the last block ends (a
 paragraph, a list item, a code block, a table's last cell), else on a line of its own after the last block (a rule,
 content of a render function). Remove it when the reply is done.
@@ -346,8 +349,8 @@ blocks can fade in with the app's animations.
 Links are [pressable spans](./text.md#links). A press on one calls `onLinkPress` with `{ url }`; the app decides what it opens (a page of its own, a
 [`WebView`](./web-view.md), a scroll to a heading). Headings have anchors (GitHub's: `## Getting started` is
 `#getting-started`), so a link to `#getting-started` arrives as that string, and a footnote reference arrives as
-`#footnote-<label>`. In a terminal Tab reaches each link and footnote reference in turn, and Return presses the focused
-one: `onLinkPress` hears it as it hears a press. The event also has the modifier keys held when the press began
+`#footnote-<label>`. In a terminal and in a browser Tab reaches each link and footnote reference in turn, and Return
+presses the focused one: `onLinkPress` hears it as it hears a press. The event also has the modifier keys held when the press began
 (`modifiers`, as a press's), so an app can open a Command-click (Control off macOS) in the browser and route a plain
 one itself; a press from the keyboard or an assistive technology holds none.
 
@@ -408,6 +411,57 @@ the app's, reported by `onLinkPress`. A path goes under the site's base, as a `L
 document (`#…`) and links to the app's own routes (a scheme of the app's, such as `myapp:`) are pressable text,
 reported on every click with its modifier keys.
 
+## Context menu
+
+On the desktops, a right click on a link opens a menu to open it or copy its URL: **Open Link** does what a press on
+the link does (`onLinkPress`, and opening it with `links="open"`), **Copy Link** puts its URL on the clipboard.
+`contextMenu` lists the menu's items, in order, and takes the app's own: an item of the app's shows on every right click
+in the view, over a link and outside, and a choice of any item reports its `id` and, when the menu was opened on a
+link, its `url` (`onContextMenuSelect`). The built-in items are `openLink`, `copyLink` (shown over links) and
+`copy`, the platform's Copy of the selection; a `label` replaces their own.
+
+```tsx tabs
+<TextView
+  markdown={reply}
+  selectable
+  contextMenu={[
+    { id: "openLink" },
+    { id: "copyLink" },
+    { id: "copy" },
+    { id: "quote", label: "Quote in Reply" },
+  ]}
+  onContextMenuSelect={({ id, url }) => {
+    if (id === "quote") quoteSelection(url);
+  }}
+/>
+```
+
+```rust tabs
+use nsh_base::{TextViewContextMenuSelectEvent, TextViewMenuItem, text_view};
+
+text_view()
+    .markdown(reply)
+    .selectable(true)
+    .context_menu(vec![
+        TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK),
+        TextViewMenuItem::new(TextViewMenuItem::COPY_LINK),
+        TextViewMenuItem::new(TextViewMenuItem::COPY),
+        TextViewMenuItem::new("quote").with_label("Quote in Reply"),
+    ])
+    .on_context_menu_select(|e: &TextViewContextMenuSelectEvent| {
+        if e.id == "quote" {
+            quote_selection(e.url.clone());
+        }
+    })
+```
+
+The default is the link's two items, so a right click outside links keeps the platform's own menu (Copy and Select
+All over a selection). `contextMenu={[]}` leaves every right click to the platform. Whether the text outside links
+listens, which an item of the app's or `copy` asks for, is read when the view is made; the items themselves follow
+changes. The menu is the system's (`Menu.popup` of `nsh/desktop`), so it looks as each desktop's menus do. On the web,
+a link to a page is an `<a href>` and the browser shows its own menu for links. On iOS and Android a held finger keeps
+the platform's own text gestures.
+
 ## Render functions
 
 Render functions put the app's own content into the document. Each one takes the value of a part and returns its content (JSX in TSX, an element in Rust); a
@@ -466,8 +520,8 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 
 Code blocks are highlighted out of the box: for a language named on the fence (`ts`, `tsx`, `rust`, `python`, `bash`,
 `json`, `toml`, `yaml`, `diff` and about two hundred more), the code shows in Allsum's code palette, light or dark with the
-appearance; a block without a language shows plain. A theme recolors a kind of code with a token of its role's name
-(`syntax-keyword`, `syntax-string`, …: [Theme roles](../modules/nsh-base.md#theme-roles)); a removed line of a
+appearance; a block without a language shows plain. A theme recolors a kind of code with a token of its name
+(`syntax-keyword`, `syntax-string`, …: [What NSH draws with](../modules/nsh-base.md#what-nsh-draws-with)); a removed line of a
 `diff` block takes `diff-deleted`, as a `DiffView`'s deleted lines do. An app with highlighting of its own shows its code with
 `renderCodeBlock`, from its own component or one of its Rust crate; a Rust view gives `TextView` its highlighter with
 [`CodeHighlighter`](#syntax-highlighting). Here code with highlighting of the app's own, and an image that fills the
@@ -744,6 +798,10 @@ are Rust's own: an app's highlighter, typed styles by part and Markdown plugins,
 a view with `provide_context`. The document types are under `nsh_base::text_view`, where `Parser` also reads
 documents with plugins (`Parser::new().plugin(..).markdown(source)`).
 
+To change a streaming reply's document before showing it, keep one `MarkdownStream::new(parser)` from the same
+module per reply and call `stream.update(source)` with the whole reply on every change. It reads again only the blocks
+that can still change, as `TextView` does with `markdown`, and returns a `Document` you can edit and pass as `document`.
+
 ### Syntax highlighting
 
 `TextView` highlights code with syntect in Allsum's code palette (`nsh-base`'s feature `highlight`, on by default);
@@ -897,7 +955,9 @@ impl Abbreviations {
 | `styles` | `.styles(..)` | `TextViewStyles` | `{}` | Inline styles by part (each a `StyleProp<TextStyle>`), over the classes. |
 | `selectable` | `.selectable(..)` | `boolean` | `false` | The document is selectable as one: a selection runs across its paragraphs, headings, cells and code blocks ([Text selection](./text-selection.md)). |
 | `links` | `.links(..)` | `"report" \| "open"` | `"report"` | What a press on a link does: reports it (`onLinkPress`), and with `"open"` also opens a link to another site or app outside the app ([Links](#links)). |
+| `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]` (`{ id, label? }`) | `[{ id: "openLink" }, { id: "copyLink" }]` | The items of the menu a right click opens on the desktops: the built-in `openLink`, `copyLink` (over links) and `copy`, and the app's ([Context menu](#context-menu)). |
 | `codeBlockScrollbar` | `.code_block_scrollbar(..)` | `boolean` | `true` | Code blocks show their horizontal scroll indicator. |
+| `codeBlockLanguageLabel` | `.code_block_language_label(..)` | `boolean` | `true` | Code blocks name their language above the code in a terminal. Turn it off when the app shows the language itself, in a header of its own around the view; the code is still highlighted by its language. |
 | `tableScrollbar` | `.table_scrollbar(..)` | `boolean` | `true` | Tables show their horizontal scroll indicator. |
 | `streamingCaret` | `.streaming_caret(..)` | `JSX.Element` | | Shown at the end of the document: inline after the last text, else on its own line. |
 | `renderCustom` | `.render_custom(\|node\| ..)` | `(node: TextViewCustomNode) => JSX.Element` | | Shows custom nodes. |
@@ -917,6 +977,7 @@ parts with [`TextViewParts`](#typed-part-styles).
 | Event | Rust | Description |
 |---|---|---|
 | `onLinkPress` | `.on_link_press(\|event: &TextViewLinkPressEvent\| ..)` | A link was pressed: `{ url, modifiers }`: its URL, `#anchor` for a heading, `#footnote-<label>` for a footnote, and the modifier keys held. |
+| `onContextMenuSelect` | `.on_context_menu_select(\|event: &TextViewContextMenuSelectEvent\| ..)` | An item of the context menu was chosen, after a built-in one did its part: `{ id, url? }`, the link's URL when the menu was opened on one. |
 | `onCodeBlockAction` | `.on_code_block_action(\|event: &TextViewCodeActionEvent\| ..)` | A code block's action was pressed (after `copy` copied). |
 | `onSelectionChange` | `.on_selection_change(\|event: &TextViewSelectionEvent\| ..)` | The selection of a `selectable` `TextView` changed: `{ text, start, bounds, pageBounds }`, the selected text as Copy takes it and its box, `""` once nothing is selected ([Reading the selection](./text-selection.md#reading-the-selection)). Inside a selectable view the outer view reports instead. |
 

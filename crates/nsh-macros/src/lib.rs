@@ -927,8 +927,9 @@ pub fn derive_js_ops(input: TokenStream) -> TokenStream {
 /// (`reset = …`); `nested` delegates to an enum of the same kind,
 /// `internal` keeps it out of the element types, and `shared` marks a name
 /// other elements' props have too (`src`, `placeholder`): it decodes as
-/// this variant only on the elements of its `on`. Doc comments document
-/// the props.
+/// this variant only on the elements of its `on`; `except = MODAL` leaves
+/// elements that have a prop of its name of their own to that one. Doc
+/// comments document the props.
 #[proc_macro_derive(HostProps, attributes(prop))]
 pub fn derive_host_props(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -1437,7 +1438,11 @@ pub fn asset(input: TokenStream) -> TokenStream {
 /// Every file of the crate's `assets/` directory, as `&'static
 /// [AssetFile]`: what `Registry::assets` ships with the app (`nsh run`
 /// serves them, `nsh package` copies them; the engine registers the
-/// fonts).
+/// fonts). A crate without the directory fails the build (as `asset!` of
+/// a missing file does: one listing nothing silently would ship no
+/// files), and a changed one builds the crate again (a newly added file
+/// joins on the crate's next build: cargo tracks the files a macro read,
+/// and a new one has not been read yet).
 #[proc_macro]
 pub fn assets(input: TokenStream) -> TokenStream {
     if !input.is_empty() {

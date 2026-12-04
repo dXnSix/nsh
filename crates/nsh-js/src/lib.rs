@@ -96,6 +96,7 @@ pub use crate::{
     },
     declarations::type_definitions,
     dev_source::{InstanceRef, NodeSource, PropValue},
+    env::Release,
     error::JsError,
     host::{ErrorHandler, Host, HostOptions, LineExtentMeasurer, TextMeasurer},
     net::{FetchEvent, FetchOp, HttpBody, HttpHead, HttpRequest, NetworkQueue, RequestId},

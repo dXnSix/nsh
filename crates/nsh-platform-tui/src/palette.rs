@@ -1284,7 +1284,7 @@ mod tests {
         }
     }
 
-    use nsh_core::{Color as Rgba, platform::ColorScheme};
+    use nsh_core::platform::ColorScheme;
     use ratatui_core::style::{Color, Modifier};
 
     use super::{
@@ -1293,12 +1293,16 @@ mod tests {
     };
     use crate::ColorDepth;
 
+    fn rgba(packed: u32) -> nsh_core::Color {
+        nsh_core::Color::from_srgb_u32(packed)
+    }
+
     fn hues(colors: &[u32], scheme: ColorScheme, depth: ColorDepth) -> Vec<Color> {
         let mut hues = Hues::default();
         let ground = Ground::page(scheme, depth);
         colors
             .iter()
-            .map(|&color| hues.paint(Rgba(color), ground).fg.unwrap())
+            .map(|&color| hues.paint(rgba(color), ground).fg.unwrap())
             .collect()
     }
 
@@ -1356,7 +1360,7 @@ mod tests {
         for color in [0x16a34aff, 0x22c55eff, 0x43464cff] {
             assert_eq!(
                 hues(&[0x16a34aff, color], ColorScheme::Dark, ColorDepth::Ansi256)[1],
-                paint(Rgba(color), ground).fg.unwrap()
+                paint(rgba(color), ground).fg.unwrap()
             );
         }
     }
@@ -1366,7 +1370,7 @@ mod tests {
     }
 
     fn reads(color: u32, scheme: ColorScheme) -> (Color, bool) {
-        let style = ink(Rgba(color), page(scheme));
+        let style = ink(rgba(color), page(scheme));
         (
             style.fg.unwrap(),
             style.add_modifier.contains(Modifier::DIM),
@@ -1397,23 +1401,23 @@ mod tests {
 
     #[test]
     fn colors_are_read_against_the_fill_they_were_designed_on() {
-        let lime = page(ColorScheme::Dark).under(Rgba(0xc8f26dff));
-        let label = ink(Rgba(0x13160cff), lime);
+        let lime = page(ColorScheme::Dark).under(rgba(0xc8f26dff));
+        let label = ink(rgba(0x13160cff), lime);
         assert_eq!(label.fg, Some(Color::Reset));
         assert!(!label.add_modifier.contains(Modifier::DIM));
         // A translucent black over the lime takes its hue, but is ink, at
         // full strength on the band.
-        let caption = ink(Rgba(0x13160c9e), lime);
+        let caption = ink(rgba(0x13160c9e), lime);
         assert_eq!(caption.fg, Some(Color::Reset));
         assert!(!caption.add_modifier.contains(Modifier::DIM));
         assert!(
-            ink(Rgba(0xa1a1aaff), lime)
+            ink(rgba(0xa1a1aaff), lime)
                 .add_modifier
                 .contains(Modifier::DIM)
         );
         // A translucent fill is no ground.
         assert_eq!(
-            page(ColorScheme::Dark).under(Rgba(0xc8f26d80)),
+            page(ColorScheme::Dark).under(rgba(0xc8f26d80)),
             page(ColorScheme::Dark)
         );
     }
@@ -1423,8 +1427,8 @@ mod tests {
         use ColorScheme::*;
         assert_eq!(reads(0x000000ff, Dark), (Color::Reset, false));
         assert_eq!(reads(0x09090bff, Dark), (Color::Reset, false));
-        let lime = page(Dark).under(Rgba(0xc8f26dff));
-        let white = ink(Rgba(0xfafafaff), lime);
+        let lime = page(Dark).under(rgba(0xc8f26dff));
+        let white = ink(rgba(0xfafafaff), lime);
         assert_eq!(white.fg, Some(Color::Reset));
         assert!(!white.add_modifier.contains(Modifier::DIM));
         assert_eq!(reads(0x27272aff, Dark), (Color::Reset, true));
@@ -1453,7 +1457,7 @@ mod tests {
 
     #[test]
     fn transparent_colors_hide() {
-        let hidden = ink(Rgba(0xef444400), page(ColorScheme::Dark));
+        let hidden = ink(rgba(0xef444400), page(ColorScheme::Dark));
         assert!(hidden.add_modifier.contains(Modifier::HIDDEN));
     }
 
@@ -1461,11 +1465,11 @@ mod tests {
     fn pictures_keep_their_colors_at_the_terminals_depth() {
         let at = |depth| Ground::page(ColorScheme::Dark, depth);
         assert_eq!(
-            paint(Rgba(0x123456ff), at(ColorDepth::TrueColor)).fg,
+            paint(rgba(0x123456ff), at(ColorDepth::TrueColor)).fg,
             Some(Color::Rgb(0x12, 0x34, 0x56))
         );
         assert_eq!(
-            paint(Rgba(0xffffff80), at(ColorDepth::TrueColor)).fg,
+            paint(rgba(0xffffff80), at(ColorDepth::TrueColor)).fg,
             Some(Color::Rgb(128, 128, 128))
         );
         assert_eq!(
@@ -1584,23 +1588,23 @@ mod tests {
     #[test]
     fn fills_are_steps_over_their_ground() {
         let ground = page(ColorScheme::Dark).with_ramp(Some(ramp()));
-        assert_eq!(surface(Rgba(0x27272aff), ground), Surface::Raised);
+        assert_eq!(surface(rgba(0x27272aff), ground), Surface::Raised);
         assert_eq!(
-            surface(Rgba(0x000000ff), ground),
+            surface(rgba(0x000000ff), ground),
             Surface::None,
             "the page's own color"
         );
         assert_eq!(
-            surface(Rgba(0xffffff04), ground),
+            surface(rgba(0xffffff04), ground),
             Surface::None,
             "all but transparent"
         );
         assert_eq!(
-            surface(Rgba(0x3b82f6ff), ground),
+            surface(rgba(0x3b82f6ff), ground),
             Surface::Accent([59, 130, 246])
         );
         assert_eq!(
-            surface(Rgba(0x3b82f61f), ground),
+            surface(rgba(0x3b82f61f), ground),
             Surface::Accent([59, 130, 246]),
             "a translucent wash of the accent"
         );
@@ -1638,21 +1642,21 @@ mod tests {
         let ramp = Ramp::new(ColorDepth::TrueColor, Some([20; 3]), Some([225; 3])).unwrap();
         let mut ground = page(ColorScheme::Dark).with_ramp(Some(ramp));
         ground.rgb = [0x2d, 0x2e, 0x32];
-        assert_eq!(tone(Rgba(0xeceef1ff), ground), Tone::Default);
-        assert_eq!(tone(Rgba(0xe1e1e1ff), ground), Tone::Default);
-        assert_eq!(tone(Rgba(0x9a9ea5ff), ground), Tone::Muted);
-        assert_eq!(tone(Rgba(0x6b6f76ff), ground), Tone::Faint);
+        assert_eq!(tone(rgba(0xeceef1ff), ground), Tone::Default);
+        assert_eq!(tone(rgba(0xe1e1e1ff), ground), Tone::Default);
+        assert_eq!(tone(rgba(0x9a9ea5ff), ground), Tone::Muted);
+        assert_eq!(tone(rgba(0x6b6f76ff), ground), Tone::Faint);
     }
 
     #[test]
     fn secondary_text_fades_on_surfaces_and_dims_without_them() {
         let ground = page(ColorScheme::Dark);
-        assert_eq!(tone(Rgba(0x71717aff), ground), Tone::Muted);
-        let faded = ink(Rgba(0x71717aff), ground.with_ramp(Some(ramp())));
+        assert_eq!(tone(rgba(0x71717aff), ground), Tone::Muted);
+        let faded = ink(rgba(0x71717aff), ground.with_ramp(Some(ramp())));
         assert_eq!(faded.fg, Some(Color::Rgb(124, 124, 124)));
         assert!(!faded.add_modifier.contains(Modifier::DIM));
         assert!(
-            ink(Rgba(0x71717aff), ground)
+            ink(rgba(0x71717aff), ground)
                 .add_modifier
                 .contains(Modifier::DIM)
         );

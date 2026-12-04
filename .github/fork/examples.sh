@@ -38,14 +38,19 @@ case "$target" in
   # the next: form's sign-up form ("`label:Create account` is not on screen
   # (it has no native view)" in its 390 × 2400 window) and toasts that wait
   # for one to close by itself ("a toast shows, then closes…", "at most
-  # three show at once…"). Off the runner (`local.sh` on a Mac) they run.
+  # three show at once…"). Since upstream's #3842, which completes an app's
+  # own menu with the standard ones, Cmd+A selects nothing in the gallery's
+  # inputs on the runner's macOS 15, so form's "a controlled input shows…"
+  # clears one letter only (upstream's main fails it there too, the commit
+  # before #3842 passes; macOS 26 passes). Off the runner (`local.sh` on a
+  # Mac) they run.
   macos)
-    gallery=(device dock error-boundary gestures hover links list-search mention navigation
+    gallery=(device dock error-boundary gestures hover keymap-defaults links list-search mention navigation
       photos press resizable shaders shortcuts storage timers)
-    filtered=("environment appearance" "form the Input demo" "form the password shows"
-      "form the search field" "form a disabled field")
+    filtered=("environment appearance" "form Shift with a key" "form an input stops at its maxLength"
+      "form the password shows" "form the search field" "form a disabled field")
     if [[ -z "${GITHUB_ACTIONS:-}" ]]; then
-      filtered+=("form submitting checks every field" "form a valid form waits"
+      filtered+=("form a controlled input shows" "form submitting checks every field" "form a valid form waits"
         "toasts a toast shows" "toasts an undo restores" "toasts at most three" "toasts a swipe")
     fi
     ;;
@@ -153,8 +158,8 @@ case "$target" in
   # The files upstream's `windows.yml` runs (`fork-full.yml` lists them in
   # its `windows` job; this entry is for a run by hand).
   windows)
-    gallery=(combobox-click context-menu device dock form gestures hover links navigation network photos
-      resizable shortcuts storage timers)
+    gallery=(combobox-click context-menu device dock form gestures hover keymap-defaults links navigation
+      network photos resizable shortcuts storage timers)
     filtered=("environment appearance")
     ;;
   *)

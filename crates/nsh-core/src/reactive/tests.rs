@@ -213,6 +213,96 @@ fn cleanups_run_before_a_rerun_and_on_dispose() {
 }
 
 #[test]
+fn a_root_disposed_with_another_owner_goes_before_what_that_owner_made() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let on_cleanup = |log: &Rc<RefCell<Vec<&'static str>>>, what: &'static str| {
+        let l = log.clone();
+        let _ = graph().on_cleanup(Box::new(move || l.borrow_mut().push(what)));
+    };
+    // The keeper and what it made (a memo the root reads).
+    let (keeper, state) = with_root(Test, || {
+        on_cleanup(&log, "keeper");
+        computed(|| 1)
+    });
+    let t = signal(0);
+    let reads = Rc::new(RefCell::new(Vec::new()));
+    let (root, ()) = with_root(Test, || {
+        on_cleanup(&log, "root");
+        let reads = reads.clone();
+        render_effect(move || {
+            let disposed = graph().disposed(state);
+            reads.borrow_mut().push((get(t), disposed));
+        });
+    });
+    dispose_with(Test, root, keeper);
+    // One that went on its own is no longer the keeper's to dispose: its
+    // slot, reused, is another node's.
+    let (gone, ()) = with_root(Test, || on_cleanup(&log, "gone"));
+    dispose_with(Test, gone, keeper);
+    dispose_owner(Test, gone);
+    let (reused, ()) = with_root(Test, || on_cleanup(&log, "reused"));
+    assert_eq!(reused, gone, "the slot is reused");
+    log.borrow_mut().clear();
+
+    dispose_owner(Test, keeper);
+    assert_eq!(*log.borrow(), ["root", "keeper"], "the root first");
+    assert!(graph().disposed(root));
+    assert!(!graph().disposed(reused));
+    set(t, 1);
+    assert_eq!(
+        *reads.borrow(),
+        [(0, false)],
+        "its effect never saw the memo gone"
+    );
+    dispose_owner(Test, reused);
+}
+
+#[test]
+fn a_root_paused_with_another_owner_runs_nothing_until_it_goes_on() {
+    let (keeper, state) = with_root(Test, || computed(|| 1));
+    let t = signal(0);
+    let reads = Rc::new(RefCell::new(Vec::new()));
+    let gone = Rc::new(RefCell::new(0));
+    let (root, ()) = with_root(Test, || {
+        let (reads, gone) = (reads.clone(), gone.clone());
+        let double = computed(move || get(t) * 2);
+        render_effect(move || {
+            let disposed = graph().disposed(state);
+            reads.borrow_mut().push((get(double), disposed));
+        });
+        let _ = graph().on_cleanup(Box::new(move || *gone.borrow_mut() += 1));
+    });
+    pause_with(Test, root, keeper, 7);
+    set(t, 1);
+    assert_eq!(*reads.borrow(), [(0, false), (2, false)]);
+    assert!(graph().paused_views().is_empty());
+
+    // Its keeper goes: it stays, and runs nothing.
+    dispose_owner(Test, keeper);
+    assert_eq!(graph().paused_views(), [7]);
+    set(t, 2);
+    set(t, 3);
+    assert_eq!(reads.borrow().len(), 2);
+    assert!(!graph().disposed(root));
+
+    // It goes on with the last value, once, and runs as before.
+    resume(Test, root);
+    assert_eq!(reads.borrow()[2..], [(6, true)]);
+    set(t, 4);
+    assert_eq!(reads.borrow()[3..], [(8, true)]);
+
+    // Paused again with another one, it can go.
+    let (next, ()) = with_root(Test, || ());
+    pause_with(Test, root, next, 7);
+    dispose_owner(Test, next);
+    dispose_owner(Test, root);
+    assert_eq!(*gone.borrow(), 1);
+    assert!(graph().paused_views().is_empty());
+    set(t, 5);
+    assert_eq!(reads.borrow().len(), 4);
+}
+
+#[test]
 fn an_owner_disposes_what_it_made_when_it_runs_again() {
     let show = signal(1);
     let inner = signal(0);

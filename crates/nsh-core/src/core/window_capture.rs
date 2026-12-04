@@ -204,9 +204,10 @@ mod tests {
 
     fn desktop_core() -> Core<FakeEngine> {
         let mut core = Core::new(FakeEngine::default(), size(px(800.0), px(600.0)));
-        let mut env = Environment::default();
-        env.os = Os::Windows;
-        core.set_environment(env);
+        core.set_environment(Environment {
+            os: Os::Windows,
+            ..Environment::default()
+        });
         core
     }
 
@@ -214,8 +215,10 @@ mod tests {
     fn desktop_window_capture_dispatches_and_settles_js_promise() {
         let mut core = desktop_core();
         let win: NodeId = 10;
-        let mut open = OpenWindow::default();
-        open.options = WindowOptions::new("studio");
+        let open = OpenWindow {
+            options: WindowOptions::new("studio"),
+            ..OpenWindow::default()
+        };
         for op in [
             Op::Create {
                 id: win,
@@ -336,9 +339,10 @@ mod tests {
 
         // Non-desktop OS rejects with ERR_FEATURE_UNAVAILABLE_ON_PLATFORM.
         let mut mobile = Core::new(FakeEngine::default(), size(px(400.0), px(800.0)));
-        let mut env = Environment::default();
-        env.os = Os::Ios;
-        mobile.set_environment(env);
+        mobile.set_environment(Environment {
+            os: Os::Ios,
+            ..Environment::default()
+        });
         mobile
             .apply(Op::CaptureWindow {
                 id: ROOT_ID,

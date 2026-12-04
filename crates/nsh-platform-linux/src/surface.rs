@@ -191,12 +191,17 @@ pub(crate) struct Surface {
     keeper: Cell<Option<f64>>,
     on_error: RefCell<Option<ErrorHandler>>,
     on_hot_update_failed: RefCell<Option<Box<dyn Fn()>>>,
-    /// The model of a test session's app (`nsh test --target linux`).
+    /// The model of the app the agent's steps see: a test session's (`nsh
+    /// test --target linux`), or a development session's (`nsh test --attach`).
     #[cfg(feature = "dev")]
     test_model: RefCell<Option<Arc<nsh_testing::agent::Model>>>,
     /// Batches applied so far, for design mode's `settled` ([`crate::picture`]).
     #[cfg(feature = "dev")]
     applied: Cell<u64>,
+    /// Whether a test drives the app (`nsh test --target linux`), not only an
+    /// attached session's steps ([`Surface::testing`]).
+    #[cfg(feature = "dev")]
+    testing: Cell<bool>,
     /// The GPU device shader views render with, opened when the first
     /// shader is mounted (`None` inside: there is none).
     shader_renderer: std::cell::OnceCell<Option<Rc<nsh_engine::shader::Renderer>>>,
@@ -311,6 +316,8 @@ impl Surface {
             test_model: RefCell::default(),
             #[cfg(feature = "dev")]
             applied: Cell::new(0),
+            #[cfg(feature = "dev")]
+            testing: Cell::new(false),
             shader_renderer: std::cell::OnceCell::new(),
             audio: Default::default(),
             asset_base: RefCell::new(None),
@@ -400,8 +407,7 @@ impl Surface {
         self.key
     }
 
-    /// The surfaces of this (main) thread (the design host's windows).
-    #[cfg(feature = "dev")]
+    /// Every surface of this thread.
     pub(crate) fn all() -> Vec<Rc<Surface>> {
         SURFACES.with(|s| s.borrow().values().filter_map(Weak::upgrade).collect())
     }
@@ -433,11 +439,18 @@ impl Surface {
                 .map_or(true, |cbs| cbs.iter().any(|(_, at)| at.is_some()))
     }
 
-    /// Keeps the model `nsh test --target` steps see of the app
+    /// Keeps the model the agent's steps see of the app
     /// ([`nsh_testing::agent::Model`]): every batch applied and every error
-    /// go to it from now on.
+    /// go to it from now on. `testing`: a test drives the app (`nsh test
+    /// --target`, [`Surface::testing`]); otherwise `nsh test --attach` may
+    /// drive it as it runs.
     #[cfg(feature = "dev")]
-    pub(crate) fn set_test_model(&self, model: Option<Arc<nsh_testing::agent::Model>>) {
+    pub(crate) fn set_test_model(
+        &self,
+        model: Option<Arc<nsh_testing::agent::Model>>,
+        testing: bool,
+    ) {
+        self.testing.set(testing && model.is_some());
         *self.test_model.borrow_mut() = model;
     }
 
@@ -446,7 +459,7 @@ impl Surface {
     pub(crate) fn testing(&self) -> bool {
         // A dev tool's observing model leaves the app as the user runs it.
         #[cfg(feature = "dev")]
-        return nsh_testing::agent::drives_host(self.test_model.borrow().as_deref());
+        return self.testing.get();
         #[cfg(not(feature = "dev"))]
         false
     }
@@ -520,6 +533,7 @@ impl Surface {
     pub(crate) fn stop(&self) {
         crate::global_shortcut::clear(self);
         crate::tray::clear(self);
+        crate::quit_request::stopped(self);
         // Dropping the engine joins its thread.
         self.control.borrow_mut().take();
         self.engine.borrow_mut().take();
@@ -949,6 +963,26 @@ mod tests {
 
     use super::*;
     use crate::gtk_test;
+
+    /// A development session `nsh test --attach` drives keeps the model its
+    /// steps see, but the app runs as it does for its user: only a test
+    /// session (`nsh test --target linux`) takes the pointer over.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn an_attached_model_is_not_a_test() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            assert!(!surface.testing());
+            let model = Arc::new(nsh_testing::agent::Model::default());
+            surface.set_test_model(Some(model.clone()), false);
+            assert!(surface.test_model.borrow().is_some());
+            assert!(!surface.testing());
+            surface.set_test_model(Some(model), true);
+            assert!(surface.testing());
+            surface.set_test_model(None, true);
+            assert!(!surface.testing());
+        });
+    }
 
     /// Without frames (the root is in no window, as in a hidden one), a
     /// frame callback still runs by its deadline, and one that only draws

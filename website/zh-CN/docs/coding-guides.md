@@ -29,7 +29,7 @@ Rust 组件、嵌入 NSH 的原生应用），以及在 `nsh/base` 之上构建�
 NSH 提供原语（`nsh-core`，TSX 中为 `nsh`）和无样式的 `nsh-base` crate（TSX 中为 `nsh/base`）；应用或社区组件库拥有其上的风格层。普通界面应该导入应用自己的风格控件，把基础组件的组装与样式
 保留在共享层中。适配各目标平台的外观时，保留基础组件的行为、焦点与无障碍能力。
 
-主题颜色必须通过语义 token 读取：Rust 使用 `theme().primary` 或 `theme().color("warning")`，TSX 使用 `bg-primary`、
+主题颜色必须通过语义 token 读取：Rust 使用 `theme().primary` 或 `tokens().color("warning")`，TSX 使用 `bg-primary`、
 `text-warning` 或 `token("warning")`。十六进制、RGB/RGBA、HSL/HSLA 原始值定义在主题源中，页面与组件的样式中不直接写，
 包括状态样式、渐变和阴影。`bg-blue-500` 这样的色板类以及任意颜色类同样绕过应用的语义角色；应该补充所缺的角色。
 `bg-primary/90` 或 `theme().primary.opacity(0.9)` 这样的 token 透明度保留了颜色的语义来源。用户自选颜色、图片像素、
@@ -37,8 +37,8 @@ NSH 提供原语（`nsh-core`，TSX 中为 `nsh`）和无样式的 `nsh-base` cr
 
 有自己 token 结构的设计系统（按层级划分的表面、按强调程度划分的操作、自己的圆角和字号刻度）把它声明在一份[主题文档](./rust.md#主题文档与类型化键)中：
 一个用 `"tokens"` 部分声明每个令牌种类的主题文件，由它的 UI 集用 `registry.theme_document(include_str!("theme.json"))` 注册。它的 token 取代 shadcn 的 token 成为应用的主题：主题文件
-按名称设置它们，类名使用它们（`bg-surface-raised`、`rounded-card`），文档把 NSH 的角色（`popover`、`primary`、`border`）映射到自己的
-token 上，使 `nsh/base` 和各平台自己的控件都以它绘制。应用自己的 token 组成设计系统文档旁边的第二份文档，或由它的主题文件声明。结构与 shadcn 一致的应用保留默认
+按名称设置它们，类名使用它们（`bg-surface-raised`、`rounded-card`），文档把 NSH 绘制所用的名称（`popover`、`primary`、`border`）写成对自己
+token 的引用，使 `nsh/base` 和各平台自己的控件都以它绘制。应用自己的 token 组成设计系统文档旁边的第二份文档，或由它的主题文件声明。结构与 shadcn 一致的应用保留默认
 主题，并把自己的 token 加入主题文件。
 
 完成前，检查新增外观代码中的原始颜色值与色板类、共享组件的使用情况，并在浅色、深色和目标平台上操作各状态。无法验证的平台
@@ -639,8 +639,10 @@ token 随后不用 `dark:` 类名也会跟随。以角色而不是组件命名 t
 补丁修改令牌，即 `update_tokens(Patch::new().key(keys::ACTION, color))`（TSX 中是 `updateTheme({ values: { action: color } })`），用 `reset_tokens` 恢复；
 两者都和主题文件一样原生地重新设置样式。
 
-向外绘制的焦点环需要空间，带 `overflow: hidden`（`overflow-hidden`）的祖先会裁掉它。优先让布局留出空间；产品确实需要大量
-裁剪时，在控件内部绘制获得焦点的状态，不能悄悄消除键盘焦点。
+向外绘制的焦点环需要空间：会裁剪的祖先（`overflow: hidden`、滚动视图、列表）会裁掉超出其边缘的部分。视图处于焦点状态
+（`focus:`、`focus-visible:`、`focus-within:`）时，NSH 会对照这些祖先检查它向外的焦点环（`outline`、`ring-*`），会被裁掉的
+焦点环改画在视图边框内侧，键盘焦点不会消失。滚动视图按内容的边缘计算，而不是按可视区域。仍应优先让布局留出空间：
+画在内侧的焦点环会盖住控件边缘，也不如外侧醒目。
 
 ### 用户的字号就是应用的缩放
 

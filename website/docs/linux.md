@@ -89,6 +89,12 @@ WebKitGTK 6.0 must be installed where the app runs. To show the app in a desktop
 `PATH`, the `.desktop` file in `~/.local/share/applications` and the icon in an icon theme directory. `--run` launches
 the app after packaging it.
 
+A TSX app's executable has only the parts of `nsh/base` the app imports. On x86_64, `nsh package` links nsh's release
+runner again from its prebuilt objects (`runtime/linux/nsh-linux-app.link/`) and leaves out the other parts. This
+needs no Rust, C compiler or `-dev` packages: the linker is the `linux-linker` [component](./installation.md#components),
+which the first package downloads (a system `ld.lld` is used without it). If the link fails, the app gets the prebuilt
+runner, with every part.
+
 AppImage and Flatpak packages are in [Packaging](./packaging.md#appimage-and-flatpak); releases on Flathub in [Publishing](./publish.md#publish-to-flathub).
 
 ## Embedding in a GTK app
@@ -153,7 +159,7 @@ text size in place of the system's (`None` follows the system's again): `locale(
 follow at once ([Device and environment](./device-and-environment.md#in-an-embedding-app)).
 
 `AppView::set_theme_overrides(Some(json))` puts your app's brand over the app's [theme](./tailwind.md#theme-tokens): a
-theme patch, `{ "values": { token: value }, "roles": { role: token } }` as
+theme patch, `{ "values": { token: value } }` as
 [`updateTheme`](../modules/nsh.md#updatetheme-resettheme) takes one, whose values win over the app's theme, the contexts
 it picks (light and dark alike) and its own overrides, for tokens the app's theme declares, while the app's others
 stay; classes such as `bg-primary` restyle at once, and apps loaded later start with it (`None` clears it and gives the

@@ -39,7 +39,7 @@ or a community library owns the styled layer above them. App code
 should import its own styled controls for ordinary UI, keeping base-component assembly and styling in the shared
 layer. Preserve base behavior, focus and accessibility while adapting presentation for each supported platform.
 
-Theme colors must be read through semantic tokens: `theme().primary` or `theme().color("warning")` in Rust,
+Theme colors must be read through semantic tokens: `theme().primary` or `tokens().color("warning")` in Rust,
 `bg-primary`, `text-warning` or `token("warning")` in TSX. Define raw hex, RGB/RGBA and HSL/HSLA values in the theme
 source, not in page or component styles, including state styles, gradients and shadows. A palette class such as
 `bg-blue-500` or an arbitrary color class also bypasses the app's semantic roles. Add the missing role instead.
@@ -50,8 +50,8 @@ the surrounding controls still use theme tokens.
 A design system with a token structure of its own (surfaces by level, actions by emphasis, its own radii and type
 steps) declares it in a [theme document](./rust.md#theme-documents-and-typed-keys): a theme file whose `"tokens"` section declares each token's kind,
 registered by its UI set with `registry.theme_document(include_str!("theme.json"))`. Its tokens become the app's theme in place of the shadcn tokens: the theme file sets
-them by name, classes name them (`bg-surface-raised`, `rounded-card`), and the document maps NSH's roles (`popover`,
-`primary`, `border`) onto its tokens so `nsh/base` and the platforms' own controls draw in it. The app's own tokens
+them by name, classes name them (`bg-surface-raised`, `rounded-card`), and the document gives the names NSH draws
+with (`popover`, `primary`, `border`) as references to its tokens so `nsh/base` and the platforms' own controls draw in it. The app's own tokens
 form a second document beside the design system's, or its theme file declares them. A shadcn-shaped app keeps the default theme and adds its tokens to the
 theme file.
 
@@ -726,9 +726,11 @@ key does not compile. Change tokens at run time with a patch, `update_tokens(Pat
 (`updateTheme({ values: { action: color } })` in TSX), and put them back with `reset_tokens`; both restyle natively,
 as a theme file does.
 
-An outward focus ring needs physical room. An ancestor with `overflow: hidden` (`overflow-hidden`) clips it. Prefer
-layouts that leave room; if a product must clip heavily, draw the focused state inside the control instead of silently
-hiding all keyboard focus.
+An outward focus ring needs physical room: an ancestor that clips (`overflow: hidden`, a scroll view, a list) cuts the
+part past its edge. While a view shows a focus state (`focus:`, `focus-visible:`, `focus-within:`), NSH checks its
+outward ring (`outline`, `ring-*`) against those ancestors and draws a ring that would be cut inside the view's border
+instead, so the keyboard focus never disappears. A scroll view counts by its content's edges, not its viewport's.
+Still prefer layouts that leave room: a ring drawn inside covers the control's edge and reads weaker.
 
 ### The user's text size is the app's zoom
 

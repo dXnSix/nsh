@@ -72,6 +72,21 @@ test("the environment serves every export of nsh/device and nsh/accessibility", 
   }
 });
 
+test("the input modality is the engine's, none before any input", () => {
+  const { env, writes } = environment();
+  assert.equal(env.api.inputModality(), null);
+  env.setInputModality("pointer");
+  assert.equal(env.modules["nsh/device"].inputModality(), "pointer");
+  env.setInputModality("keyboard");
+  assert.equal(env.api.inputModality(), "keyboard");
+  // A report of the same input writes nothing; the environment leaves it.
+  env.setInputModality("keyboard");
+  env.update(engine());
+  assert.equal(env.api.inputModality(), "keyboard");
+  assert.deepEqual(writes.slice(0, 2), ["pointer", "keyboard"]);
+  assert.equal(writes.filter(value => value === "keyboard").length, 1);
+});
+
 test("the browser reports no system wakes", () => {
   const { env } = environment();
   assert.equal(env.api.wakeCount(), 0);
@@ -153,17 +168,17 @@ test("what read a token runs again only when that token changed, as the engine s
     },
   });
   const tracked = fn => { reads = new Set(); fn(); const out = reads; reads = null; return out; };
-  const a = tracked(() => env.api.token("a")), b = tracked(() => env.api.role("b"));
+  const a = tracked(() => env.api.token("a")), b = tracked(() => env.api.token("b"));
   const listed = tracked(() => env.api.tokens.names()), picked = tracked(() => env.api.modifiers());
   const ran = signals => [...signals].some(signal => written.has(signal));
   const change = changes => { written.clear(); env.changedTokens(JSON.stringify(changes)); return [ran(a), ran(b), ran(listed), ran(picked)]; };
   // `a`'s value changed (and names nothing read).
   assert.deepEqual(change({ names: ["a", "c"], whole: false, shape: false }), [true, false, false, false]);
-  // A role's name changes with the token it resolves to.
+  // `b`'s did.
   assert.deepEqual(change({ names: ["b"], whole: false, shape: false }), [false, true, false, false]);
   // The modifiers or the names changed: what lists them runs.
   assert.deepEqual(change({ names: [], whole: false, shape: true }), [false, false, true, true]);
-  // Roles mapped anew, or most of the names read: every reader.
+  // The first tokens, or most of the names read: every reader.
   assert.deepEqual(change({ names: [], whole: true, shape: false }), [true, true, false, false]);
   assert.deepEqual(change({ names: ["a", "b"], whole: false, shape: false }), [true, true, false, false]);
   // No word of what changed: everything.
@@ -352,12 +367,6 @@ test("what a ThemeScope renders reads the scope's appearance and tokens", () => 
   env.update(engine({ colorScheme: "dark" }));
   assert.equal(env.inScope({}, read), "dark");
   assert.equal(env.inScope({ appearance: "light" }, read), "light");
-  // `role()` asks as `token()` does, with its own call.
-  const roles = [];
-  const { env: other } = environment((op, args) => { if (op === 414) roles.push(args); });
-  other.update(engine({ colorScheme: "dark" }));
-  other.api.role("popover");
-  assert.deepEqual(roles, [["popover", true, null]]);
   // `token()` asks for the side the scope shows, of the surface's tokens.
   assert.deepEqual(asked, [["up", false, null], ["up", true, null], ["up", true, null], ["up", true, null], ["up", false, null]]);
   // A scope with a theme: the engine makes its tokens over the surface's,

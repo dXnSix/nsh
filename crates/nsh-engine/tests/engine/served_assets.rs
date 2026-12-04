@@ -14,19 +14,19 @@ use crate::{ChannelSink, rust_classes::shown};
 static ICONS: [AssetFile; 2] = [
     AssetFile {
         uri: "asset:/@acme-ui/icons/star.svg",
-        source: "/acme-ui/assets/icons/star.svg",
+        source: Some("/acme-ui/assets/icons/star.svg"),
         kind: AssetKind::Image,
     },
     AssetFile {
         uri: "asset:/@acme-ui/icons/bell.svg",
-        source: "/acme-ui/assets/icons/bell.svg",
+        source: Some("/acme-ui/assets/icons/bell.svg"),
         kind: AssetKind::Image,
     },
 ];
 
 static CLIPS: [AssetFile; 1] = [AssetFile {
     uri: "asset:/@acme-ui/media/intro.mp4",
-    source: "/acme-ui/assets/media/intro.mp4",
+    source: Some("/acme-ui/assets/media/intro.mp4"),
     kind: AssetKind::File,
 }];
 

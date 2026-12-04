@@ -120,10 +120,9 @@ const SCOPE_SLOTS: f64 = 1_048_576.0;
 /// What changed from tokens `old` (`None`: none yet) to `new` for what read
 /// them on the page (`environment.js`'s `changedTokens`), decided as
 /// nsh-js's `install` (`env.rs`) decides it: `names`, the tokens whose
-/// values changed (a name that came or went too) and the roles mapped onto
-/// them; `whole`, the roles were mapped anew (what read a role reads
-/// another token), or there were no tokens before; `shape`, the names,
-/// their kinds or the modifiers (their contexts, the ones shown) changed.
+/// values changed (a name that came or went too); `whole`, there were no
+/// tokens before; `shape`, the names, their kinds or the modifiers (their
+/// contexts, the ones shown) changed.
 /// `None`: nothing changed.
 fn token_changes(
     old: Option<&nsh_core::element::Tokens>,
@@ -366,10 +365,9 @@ impl Runtime {
             }
             // `setTheme(theme)`, as nsh-js's (`env.rs`): theme document
             // `theme` is the app's from now on, with this turn's ops; `null`
-            // gives the built-in one back. Returns the read's diagnostics
-            // and the role checks of its mappings; a text that is no
-            // document, or a theme of the old format (`legacy-format`),
-            // keeps the active document.
+            // gives the built-in one back. Returns the read's diagnostics;
+            // a text that is no document, or a theme of the old format
+            // (`legacy-format`), keeps the active document.
             406 => {
                 use nsh_core::element::JsError;
                 let value = args.index(0)?;
@@ -398,7 +396,7 @@ impl Runtime {
             // `updateTheme(patch)`, as nsh-js's (`env.rs`): the core merges
             // the theme patch into the app's one patch with this turn's
             // ops. Returns its diagnostics: what reading it and the active
-            // document refuse, and the role checks of its mappings.
+            // document refuse.
             409 => {
                 use nsh_core::element::JsError;
                 let value = args.index(0)?;

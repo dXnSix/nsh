@@ -232,6 +232,11 @@ for part in "${parts[@]}"; do
       ;;
     ios)
       group=apple
+      # As upstream's `ios.yml`, with nsh-extra's iOS modules.
+      step "iOS clippy" cargo clippy --locked --target aarch64-apple-ios \
+        -p nsh-platform-ios -p nsh-ios-host -p nsh-ios-app -p nsh-extra \
+        --features nsh-platform-ios/embed,nsh-platform-ios/dev,nsh-extra/camera,nsh-extra/photos,nsh-extra/location,nsh-extra/push,nsh-extra/share,nsh-extra/speech \
+        -- -D warnings
       # `nsh-platform-ios` is empty off iOS: Catalyst checks it on the Mac.
       step "iOS clippy (Mac Catalyst)" cargo clippy \
         -p nsh-platform-ios -p nsh-ios-host -p nsh-ios-app \

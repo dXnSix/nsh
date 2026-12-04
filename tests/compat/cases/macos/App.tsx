@@ -4,9 +4,11 @@
 // the steps after it are that case's.
 import { type JSX, View, mount, signal } from "nsh";
 import { Window } from "nsh/desktop";
+import BaseDialogFocus from "./base-dialog-focus";
 import BaseDock from "./base-dock";
 import BaseDockEdge from "./base-dock-edge";
 import BaseSelectCover from "./base-select-cover";
+import BaseSheetFocus from "./base-sheet-focus";
 import ModAccessDenied from "./mod-access-denied";
 import ModKeymapPass from "./mod-keymap-pass";
 import ModKeymapFocus from "./mod-keymap-focus";
@@ -23,6 +25,8 @@ const cases: Record<string, () => JSX.Element> = {
   "base-dock": BaseDock,
   "base-dock-edge": BaseDockEdge,
   "base-select-cover": BaseSelectCover,
+  "base-dialog-focus": BaseDialogFocus,
+  "base-sheet-focus": BaseSheetFocus,
   "desktop-props": DesktopProps,
   "mod-standard-system": ModStandardSystem,
   "mod-standard-files": ModStandardFiles,

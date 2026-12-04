@@ -42,7 +42,7 @@ nsh.send("message", Map.of("text", "Hello"));                      // `host.on("
 Handlers run on the UI thread and answer once, now or later from any thread (`reply.resolve`, `reply.reject`).
 
 Theme overrides: "Brand" puts the host's brand over the app's theme. A theme patch
-(`{ "values": { token: value }, "roles": { role: token } }`, `docs/dev/theme-format.md`) sets tokens
+(`{ "values": { token: value } }`, `docs/dev/theme-format.md`) sets tokens
 the app's theme declares, winning over every context the app picks, light and dark, and classes such
 as `bg-primary` restyle at once; a name the theme lacks is left out. `null` gives the app its own
 theme back:

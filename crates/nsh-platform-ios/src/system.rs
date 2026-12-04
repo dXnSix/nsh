@@ -10,7 +10,7 @@ use std::{
 
 use block2::RcBlock;
 use nsh_core::{
-    Dialog, DialogButtonStyle, EventKind, EventPayload, PayloadValue, StatusBarConfig,
+    AlertDialogRequest, DialogButtonStyle, EventKind, EventPayload, PayloadValue, StatusBarConfig,
     StatusBarStyle,
     platform::{Appearance, clipboard},
 };
@@ -408,7 +408,11 @@ impl DialogAnswer {
 /// actions already: return chooses its default action (UIKit's preferred
 /// one, drawn bold), and while a required field is empty only its cancel
 /// actions are enabled.
-fn add_text_field(alert: &UIAlertController, dialog: &Dialog, answer: &Rc<DialogAnswer>) {
+fn add_text_field(
+    alert: &UIAlertController,
+    dialog: &AlertDialogRequest,
+    answer: &Rc<DialogAnswer>,
+) {
     let Some(input) = dialog.input.as_ref().filter(|_| !dialog.sheet) else {
         return;
     };
@@ -467,7 +471,7 @@ fn add_text_field(alert: &UIAlertController, dialog: &Dialog, answer: &Rc<Dialog
 /// Shows `dialog` over `view`'s window (a `UIAlertController`), tinted
 /// with `tint` ([`alert_tint`]).
 pub(crate) fn show_dialog(
-    dialog: &Dialog,
+    dialog: &AlertDialogRequest,
     tint: Option<nsh_core::element::AdaptiveColor>,
     view: &UIView,
     control: &EngineControl,
@@ -1130,13 +1134,14 @@ mod tests {
         tokens
     }
 
-    /// A theme whose `primary` maps onto `brand`, dark by default.
+    /// A theme whose `primary` refers to `brand`, dark by default.
     const BRAND: &str = r##"{
-        "tokens": { "brand": { "kind": "color", "value": "#123456" } },
+        "tokens": {
+            "brand": { "kind": "color", "value": "#123456" },
+            "primary": { "kind": "color", "value": "{brand}" } },
         "modifiers": { "colorMode": { "default": "dark", "contexts": {
             "light": {}, "dark": { "brand": "#654321" } } } },
-        "resolutionOrder": ["colorMode"],
-        "roles": { "primary": "brand" }
+        "resolutionOrder": ["colorMode"]
     }"##;
 
     /// The tint (light, dark) as RGBA.
@@ -1155,11 +1160,11 @@ mod tests {
         assert_eq!(tint, Some((0x654321ff, 0x654321ff)));
     }
 
-    /// A `primary` that resolves to nothing tints with the default theme's
+    /// A theme without a `primary` tints with the default theme's
     /// light one, in both slots; a surface without a theme of its own
     /// keeps the system's.
     #[test]
-    fn an_unresolved_primary_tints_with_its_light_default_and_no_theme_with_none() {
+    fn a_theme_without_a_primary_tints_with_its_light_default_and_no_theme_with_none() {
         let gray = r##"{ "tokens": { "gray": { "kind": "color", "value": "#808080" } } }"##;
         let tint = alert_tint(&tokens_of(gray, true)).map(rgba);
         assert_eq!(tint, Some((0x171717ff, 0x171717ff)));

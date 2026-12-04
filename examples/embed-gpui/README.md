@@ -18,7 +18,7 @@ the app with the host and rebuilds it when a file under `app/` changes. Everythi
 name when it runs the app.
 
 - **The host's theme.** `src/theme.rs` turns GPUI Kit's current colors (its current mode's, as GPUI Kit resolved
-  them) and radius into a theme patch (`docs/dev/theme-format.md`, section 8) of shadcn/ui's token names, the
+  them) and radius into a theme patch (`docs/dev/theme-format.md`, section 7) of shadcn/ui's token names, the
   tokens of `nsh/base`'s default theme the app draws with: `{ "values": { "primary": "#7c3aed", "radius": 6, ... } }`.
   `AppView::set_theme_overrides` gives it to each surface as the engine's host layer, before the app starts and
   again whenever GPUI Kit's theme or mode changes (`observe_global::<Theme>`), each patch replacing the last. A

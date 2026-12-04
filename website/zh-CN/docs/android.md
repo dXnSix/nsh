@@ -46,7 +46,8 @@ Rust 应用的 APK 带有它自己的 `libnsh.so`，用你的 crate 构建，其
 
 APK 用 SDK 的 build tools 构建，不需要 Gradle；除非传入发布用的 keystore，否则用调试密钥签名。发布签名和图标见[打包](./packaging.md#android)。
 
-NSH 以 16 KB ELF 对齐构建 `libnsh.so`，并将未压缩的原生库按 16 KB ZIP 边界打包。
+NSH 以 16 KB ELF 对齐构建 `libnsh.so`。发布版 APK 中的原生库经过压缩，由 Android 在安装应用时解出；开发版 APK 和 App Bundle
+中的原生库不压缩，按 16 KB ZIP 边界存放。
 release APK 中的 `libnsh.so` 不带符号表和调试信息。完整的库位于运行时旁的 `symbols/<abi>/libnsh.so`（Rust 应用的在
 `.nsh/rust/android-rust-release/symbols/<abi>/`）：把它交给 `ndk-stack`，或作为原生调试符号上传到 Play Console，即可还原原生崩溃堆栈。
 
@@ -184,6 +185,29 @@ setContentView(column);
 视图的尺寸就是应用的窗口：NSH 按视图的尺寸布局应用，尺寸变化时重新布局。再次加载会替换正在运行的应用。完整示例见
 `examples/embed-android/src/com/longbridge/nsh/embeddemo/MainActivity.java`。
 
+### 宿主应用中的安全区域
+
+`NshView` 的安全区域来自它收到的 window insets：系统栏和刘海区域，减去视图没有压在下面的部分。应用用
+`safeAreaInsets()` 读取结果，再加上宿主用 `setAdditionalSafeAreaInsets` 额外设置的部分。
+
+- **窗口要画到系统栏下面。** 目标 Android 15（API 35）的应用默认就是 edge-to-edge。更早的版本要由宿主自己打开，
+  例如用 androidx 的 `EdgeToEdge.enable(activity)`，或 `WindowCompat.setDecorFitsSystemWindows(getWindow(), false)`。
+  否则系统栏在窗口外面，安全区域为 0。
+- **让 insets 传到视图。** 父视图上的监听器如果消费了 insets（返回 `WindowInsetsCompat.CONSUMED`，或给父视图加
+  padding 后往下传更小的 insets），`NshView` 的安全区域就是 0。请原样返回 insets。
+- **宿主自己的视图用同样的 insets 对齐。** 和应用并排的宿主视图（例如显示同一页面的 `WebView`）用
+  `ViewCompat.setOnApplyWindowInsetsListener` 读取，并原样返回 insets。insets 的单位是像素；除以
+  `getResources().getDisplayMetrics().density` 得到 dp，也就是默认缩放下 `WebView` 的 CSS 像素：
+
+```java
+ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
+    Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+    float density = v.getResources().getDisplayMetrics().density;
+    // 把 bars.top / density 和 bars.bottom / density 作为 CSS 变量交给页面。
+    return insets;
+});
+```
+
 ## `NshView`
 
 | 方法 | 说明 |
@@ -195,7 +219,7 @@ setContentView(column);
 | `setLocale(Locale locale)` | 代替用户设置的语言和地区：`Intl`、`locale()` 和组件立即跟随，此后加载的应用也从它开始。`null` 跟随系统。 |
 | `setFontScale(float scale)` | 代替系统字体大小的文字大小（1 为默认）：文字和输入框按它重新排版，`fontScale()` 读到它，立即生效，此后加载的应用也一样；长度保持原样。`0` 跟随系统。 |
 | `setAdditionalSafeAreaInsets(int left, int top, int right, int bottom)` | 宿主为自己悬浮在视图上方的界面（如盖在内容上的底部标签栏）额外加到安全区的像素，类似 UIKit 的 `additionalSafeAreaInsets`：`safeAreaInsets()` 读到的是系统栏覆盖部分加上它，内容可以滚到这些界面下方、末尾仍不被遮挡；修改后已显示的页面也会跟着更新。全部传 `0` 即移除。须在 UI 线程调用。 |
-| `setThemeOverrides(String json)` | 把宿主的品牌加在应用的[主题](./tailwind.md#主题-token)之上：一个主题补丁 `{ "values": { token: value }, "roles": { role: token } }`，形状与 [`updateTheme`](../modules/nsh.md#updatetheme-resettheme) 接受的相同。对应用主题声明的 token，其值覆盖应用的主题、主题的上下文（浅色和深色）以及应用自己的覆盖，应用的其他 token 保持不变。立即生效，并作用于之后加载的应用；`null` 清除它并恢复应用自己的主题。不是 JSON 对象的文本抛出 `IllegalArgumentException`。 |
+| `setThemeOverrides(String json)` | 把宿主的品牌加在应用的[主题](./tailwind.md#主题-token)之上：一个主题补丁 `{ "values": { token: value } }`，形状与 [`updateTheme`](../modules/nsh.md#updatetheme-resettheme) 接受的相同。对应用主题声明的 token，其值覆盖应用的主题、主题的上下文（浅色和深色）以及应用自己的覆盖，应用的其他 token 保持不变。立即生效，并作用于之后加载的应用；`null` 清除它并恢复应用自己的主题。不是 JSON 对象的文本抛出 `IllegalArgumentException`。 |
 | `registerFont(byte[] data)` | 注册宿主自带的字体文件（TrueType、OpenType、WOFF 或 WOFF2）。应用在 `fontFamily` 里写它的字体族名，不必把文件打进 bundle。加载前注册的字体在该应用的第一帧就可用；应用运行中注册的，从下一次排版开始使用。`data` 不是字体时抛出 `IllegalArgumentException`。同一文件再注册一次不会重复加入。 |
 | `setStorageDirectory(File dir)` | 接下来加载的应用保存其[存储](../modules/nsh.md#storage)的目录；`null`：应用私有目录内的 `files/nsh/<app id>`，按应用自己的 id。 |
 | `setCacheOptions(NshCacheOptions options)` | 接下来加载的应用保存缓存（[下载的图片](./images-and-assets.md#磁盘缓存)）的位置和每种缓存的大小。用 `NshCacheOptions.builder()` 构建：`location(File)`、`systemLocation()`（默认：缓存目录中的 `nsh`，每个应用在 `<app id>`）或 `noDiskCache()`；`imagesMaxMegabytes(int)`（默认 256）或 `imagesOff()`。 |
@@ -307,7 +331,7 @@ nsh.watchScroll("page", new NshView.ScrollWatcher() {
 
 ## 主题覆盖
 
-嵌入在多个品牌宿主应用中的同一个应用会采用各个宿主的品牌：宿主以主题补丁给出其品牌要改的 token，`{ "values": { token: value }, "roles": { role: token } }`，形状与 [`updateTheme`](../modules/nsh.md#updatetheme-resettheme) 接受的相同。每个值是其 token 的值类型、按主题格式书写（颜色 `"#e11d48"`，以点为单位的数字 `16`），或指向另一个 token 的引用（`"{blue-9}"`）；`roles` 把角色映射到主题的某个 token。补丁是宿主的一层：它覆盖应用的主题、应用选中的上下文（覆盖值在浅色和深色下相同）以及应用自己的覆盖，引用在它之后解析，所以覆盖一个调色板颜色会影响所有引用它的 token。补丁从不新增 token：应用当前主题没有声明的名字，或不符合其 token 类型的值，会被略去并记录日志（格式见[主题](./rust.md#主题)；仓库中的 `docs/dev/theme-format.md` 给出完整定义）。
+嵌入在多个品牌宿主应用中的同一个应用会采用各个宿主的品牌：宿主以主题补丁给出其品牌要改的 token，`{ "values": { token: value } }`，形状与 [`updateTheme`](../modules/nsh.md#updatetheme-resettheme) 接受的相同。每个值是其 token 的值类型、按主题格式书写（颜色 `"#e11d48"`，以点为单位的数字 `16`），或指向另一个 token 的引用（`"{blue-9}"`）。补丁是宿主的一层：它覆盖应用的主题、应用选中的上下文（覆盖值在浅色和深色下相同）以及应用自己的覆盖，引用在它之后解析，所以覆盖一个调色板颜色会影响所有引用它的 token。补丁从不新增 token：应用当前主题没有声明的名字，或不符合其 token 类型的值，会被略去并记录日志（格式见[主题](./rust.md#主题)；仓库中的 `docs/dev/theme-format.md` 给出完整定义）。
 
 ```java
 nsh.setThemeOverrides("{ \"values\": {"

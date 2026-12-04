@@ -1,6 +1,6 @@
 //! nsh-theme's tests, one module per group: `document` (reading, values,
-//! writing, editing), `resolve` (modifiers, references, layers, patches,
-//! roles) and `spec` (the examples of `docs/dev/theme-format.md`).
+//! writing, editing), `resolve` (modifiers, references, layers, patches)
+//! and `spec` (the examples of `docs/dev/theme-format.md`).
 
 mod document;
 mod layered;

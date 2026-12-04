@@ -347,6 +347,10 @@ pub(crate) struct Prepared {
     layout: pango::Layout,
     /// UTF-16 offset of each byte offset of the text.
     utf16: Box<[u32]>,
+    /// How far the root strut's baseline is below its line's top with a
+    /// fixed `lineHeight` (`None`: no fixed line height), and the root
+    /// font's size.
+    strut: Option<(f32, f32)>,
     /// Byte offsets of the attachments' placeholders, in order, with how
     /// far the attachment's top is above the baseline
     /// (`TextAttachment::ascent`).
@@ -403,6 +407,7 @@ fn natural_line_heights(
     s: &str,
     natural: &[(u32, u32, i32, i32)],
     placeholders: &[(u32, u32)],
+    root_height: i32,
 ) {
     if natural.is_empty() {
         return;
@@ -434,7 +439,7 @@ fn natural_line_heights(
     }
     let insert = |start: u32, end: u32, height: i32| {
         if end > start {
-            let mut attr = pango::AttrInt::new_line_height_absolute(height);
+            let mut attr = pango::AttrInt::new_line_height_absolute(height.max(root_height));
             attr.set_start_index(start);
             attr.set_end_index(end);
             attrs.insert(attr);
@@ -746,6 +751,25 @@ impl TextEngine for PangoTextEngine {
         self.prepare_aligned(text, &nsh_core::AttachmentAlignments::default())
     }
 
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+        options: &nsh_core::TextOptions,
+    ) -> Prepared {
+        let prepared = self.prepare_aligned(text, alignments);
+        // CSS's `text-indent`: Pango starts the first line of each paragraph
+        // (each line break of the text) `indent` in from the layout's edge.
+        // `TextOptions` has dropped a value that is not positive: Pango's
+        // negative indent is the opposite, a hanging indent of the lines
+        // after the first (its documentation), not CSS's first line
+        // outdented into the margin.
+        if let Some(indent) = options.indent {
+            prepared.layout.set_indent(to_pango(indent.0));
+        }
+        prepared
+    }
+
     fn prepare_aligned(
         &self,
         text: &AttributedText,
@@ -785,11 +809,21 @@ impl TextEngine for PangoTextEngine {
         hyphens.set_start_index(0);
         hyphens.set_end_index(u32::MAX);
         attrs.insert(hyphens);
-        let base = text
-            .spans
-            .first()
-            .map_or_else(ResolvedTextStyle::default, |s| s.style);
-        layout.set_font_description(Some(&font_description(&base, &self.ui_family)));
+        let root_strut = text.paragraph_strut_or_first();
+        layout.set_font_description(Some(&font_description(&root_strut, &self.ui_family)));
+        let root_height = if root_strut.line_height.0 > 0.0 {
+            to_pango(root_strut.line_height.0)
+        } else {
+            0
+        };
+        let strut = if root_height > 0 {
+            let desc = font_description(&root_strut, &self.ui_family);
+            let (ascent, descent) = self.natural_metrics(context, &desc);
+            let up = ascent + (root_height - ascent - descent) / 2;
+            Some((from_pango(up), root_strut.font_size.0))
+        } else {
+            None
+        };
         // The attachments' placeholders (byte ranges): they make their
         // line as tall as they are.
         let mut placeholders = Vec::with_capacity(text.attachments.len());
@@ -834,7 +868,7 @@ impl TextEngine for PangoTextEngine {
                 // run under it exactly that height, so an attachment
                 // taller than the line would not grow it. Their shapes
                 // reserve the line's own box instead (below).
-                let height = to_pango(style.line_height.0);
+                let height = to_pango(style.line_height.0).max(root_height);
                 let mut from = start;
                 for (a, b) in placeholders
                     .iter()
@@ -890,13 +924,22 @@ impl TextEngine for PangoTextEngine {
             let style = text
                 .span_at(a.index)
                 .map_or_else(Default::default, |s| s.style);
-            if style.line_height.0 > 0.0 {
-                let desc = font_description(&style, &self.ui_family);
+            let reserve = |style: &ResolvedTextStyle, height: f32| {
+                let desc = font_description(style, &self.ui_family);
                 let (ascent, descent) = self.natural_metrics(context, &desc);
-                let height = to_pango(style.line_height.0);
+                let height = to_pango(height);
                 let above = ascent + (height - ascent - descent) / 2;
+                (above, height - above)
+            };
+            if root_strut.line_height.0 > 0.0 {
+                let (above, below) = reserve(&root_strut, root_strut.line_height.0);
                 up = up.max(above);
-                down = down.max(height - above);
+                down = down.max(below);
+            }
+            if style.line_height.0 > 0.0 {
+                let (above, below) = reserve(&style, style.line_height.0);
+                up = up.max(above);
+                down = down.max(below);
             }
             let ink = pango::Rectangle::new(
                 0,
@@ -913,7 +956,7 @@ impl TextEngine for PangoTextEngine {
             attachment_extents.push((a.index, a.width.0));
         }
         layout.set_attributes(Some(&attrs));
-        natural_line_heights(&layout, &attrs, s, &natural, &placeholders);
+        natural_line_heights(&layout, &attrs, s, &natural, &placeholders, root_height);
         let flush = match alignment {
             pango::Alignment::Center => 0.5,
             pango::Alignment::Right => 1.0,
@@ -922,6 +965,7 @@ impl TextEngine for PangoTextEngine {
         Prepared {
             layout,
             utf16: utf16_offsets(s),
+            strut,
             attachments,
             attachment_extents,
             max_lines: text.max_lines,
@@ -1122,6 +1166,33 @@ impl TextEngine for PangoTextEngine {
                 baseline,
             });
         }
+        if let Some((strut_up, strut_size)) = prepared.strut {
+            for line in &mut out.lines {
+                let current = line.baseline - line.info.y.0;
+                if current >= strut_up - 0.01 {
+                    continue;
+                }
+                let runs = &out.runs[line.runs.clone()];
+                // Attachments reserve the strut themselves; larger fonts
+                // and ellipsis lines keep the layout they already had.
+                let large = runs.iter().any(|r| r.font.size > strut_size + 0.01);
+                let ellipsis = runs.iter().any(|r| r.ellipsis);
+                let attachment = prepared
+                    .attachment_extents
+                    .iter()
+                    .any(|&(at, _)| at >= line.info.start && at < line.info.end);
+                if large || ellipsis || attachment {
+                    continue;
+                }
+                let delta = strut_up - current;
+                line.baseline += delta;
+                line.info.ascender += Points(delta);
+                line.info.descender = Points((line.info.descender.0 - delta).max(0.0));
+                for run in &mut out.runs[line.runs.clone()] {
+                    run.baseline += delta;
+                }
+            }
+        }
         TextLayout(Arc::new(out))
     }
 
@@ -1166,12 +1237,8 @@ impl TextEngine for PangoTextEngine {
     }
 
     fn register_font(&self, data: &[u8]) -> Result<(), String> {
-        let face = ttf_parser::Face::parse(data, 0).map_err(|e| e.to_string())?;
-        let has_family = face.names().into_iter().any(|n| {
-            (n.name_id == ttf_parser::name_id::TYPOGRAPHIC_FAMILY
-                || n.name_id == ttf_parser::name_id::FAMILY)
-                && n.to_string().is_some_and(|s| !s.is_empty())
-        });
+        let font = parse_font(data)?;
+        let has_family = family_names(&font).next().is_some();
         if !has_family {
             return Err("the font has no family name".to_owned());
         }
@@ -1218,6 +1285,11 @@ mod fontconfig {
         pub(super) fn FcConfigDestroy(config: *mut c_void);
         pub(super) fn FcConfigAppFontAddFile(config: *mut c_void, file: *const c_char) -> c_int;
         pub(super) fn FcConfigCreate() -> *mut c_void;
+        pub(super) fn FcConfigParseAndLoadFromMemory(
+            config: *mut c_void,
+            buffer: *const u8,
+            complain: c_int,
+        ) -> c_int;
         pub(super) fn FcPatternGetString(
             pattern: *mut c_void,
             object: *const c_char,
@@ -1310,9 +1382,28 @@ fn font_file_of(font: &pango::Font) -> Option<String> {
     }
 }
 
+/// Fontconfig's `10-scale-bitmap-fonts.conf`, which every system config
+/// includes: a bitmap face (color emoji) is scaled from its strike to the
+/// size asked for. Without it, cairo draws the strike as is (Noto Color
+/// Emoji's is 109px), far bigger than the space the text was laid out in.
+const SCALE_BITMAP_FONTS: &std::ffi::CStr = cr#"<?xml version="1.0"?><fontconfig>
+<match target="font"><test name="outline" compare="eq"><bool>false</bool></test>
+<edit name="pixelsizefixupfactor" mode="assign"><divide>
+<name target="pattern">pixelsize</name><name target="font">pixelsize</name>
+</divide></edit></match>
+<match target="font"><test name="outline" compare="eq"><bool>false</bool></test>
+<test name="pixelsizefixupfactor" compare="not_eq"><double>1.0</double></test>
+<edit name="matrix" mode="assign"><times><name>matrix</name><matrix>
+<name>pixelsizefixupfactor</name><double>0</double>
+<double>0</double><name>pixelsizefixupfactor</name>
+</matrix></times></edit>
+<edit name="size" mode="assign"><divide><name>size</name><name>pixelsizefixupfactor</name></divide></edit>
+</match></fontconfig>"#;
+
 /// A font map whose Fontconfig configuration holds only `file`, without
 /// the user's rules: a description resolves to a face of that file, never
-/// to another font a `<match>` rule prefers (#3583).
+/// to another font a `<match>` rule prefers (#3583). Bitmap faces are still
+/// scaled to the size asked for ([`SCALE_BITMAP_FONTS`]).
 fn single_file_font_map(file: &str) -> Option<pango::FontMap> {
     struct Config(*mut c_void);
     impl Drop for Config {
@@ -1328,6 +1419,14 @@ fn single_file_font_map(file: &str) -> Option<pango::FontMap> {
         return None;
     }
     let config = Config(config);
+    // SAFETY: the config is ours alone; the rules are a NUL-terminated
+    // string that outlives the call.
+    if unsafe {
+        fontconfig::FcConfigParseAndLoadFromMemory(config.0, SCALE_BITMAP_FONTS.as_ptr().cast(), 1)
+    } == 0
+    {
+        log::warn!("cannot load the bitmap font scaling rules");
+    }
     // SAFETY: the config is ours alone; the path outlives the call.
     if unsafe { fontconfig::FcConfigAppFontAddFile(config.0, path.as_ptr()) } == 0 {
         return None;
@@ -2580,6 +2679,34 @@ impl LinuxLayout {
     }
 }
 
+/// `data`'s first font, if it has the tables every font does.
+fn parse_font(data: &[u8]) -> Result<skrifa::FontRef<'_>, String> {
+    use skrifa::raw::TableProvider as _;
+    let font = skrifa::FontRef::from_index(data, 0).map_err(|e| e.to_string())?;
+    font.head().map_err(|e| e.to_string())?;
+    Ok(font)
+}
+
+/// A font's non-empty family names in Unicode encodings (the Unicode
+/// platform, or Windows' symbol or BMP encoding): typographic (name 16)
+/// and family (name 1).
+fn family_names<'a>(font: &skrifa::FontRef<'a>) -> impl Iterator<Item = String> + 'a {
+    use skrifa::raw::{TableProvider as _, types::NameId};
+    let name = font.name().ok();
+    let data = name.as_ref().map(|n| n.string_data());
+    name.into_iter()
+        .flat_map(|n| n.name_record().iter())
+        .filter(|r| {
+            matches!(
+                r.name_id(),
+                NameId::TYPOGRAPHIC_FAMILY_NAME | NameId::FAMILY_NAME
+            ) && matches!((r.platform_id(), r.encoding_id()), (0, _) | (3, 0 | 1))
+        })
+        .filter_map(move |r| r.string(data?).ok())
+        .map(|s| s.chars().collect::<String>())
+        .filter(|s| !s.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2781,6 +2908,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The paragraph's fixed line height is its root strut's, not the line
+    /// height of a smaller inline span that happens to start the text.
+    #[test]
+    fn the_paragraph_line_height_is_the_root_struts() {
+        let root = ResolvedTextStyle {
+            font_size: Points(14.0),
+            line_height: Points(22.75),
+            ..Default::default()
+        };
+        let small = ResolvedTextStyle {
+            font_size: Points(12.6),
+            line_height: Points(20.475),
+            ..Default::default()
+        };
+        let make = |first_small| {
+            let mut t = if first_small {
+                text(&[("`code`", small), (" 中文正文", root)])
+            } else {
+                text(&[("中文正文 ", root), ("`code`", small)])
+            };
+            t.paragraph_strut = Some(root);
+            t
+        };
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let measure = |first_small| {
+            let t = make(first_small);
+            let prepared = engine.prepare(&t);
+            let size = engine.measure(&prepared, Some(Points(300.0)));
+            let baseline = engine
+                .first_baseline(&prepared, Points(300.0))
+                .expect("a first line");
+            (size.height.0, baseline.0)
+        };
+        let small_first = measure(true);
+        let plain_first = measure(false);
+        assert!(
+            (small_first.0 - plain_first.0).abs() < 0.01,
+            "height: small first {small_first:?}, plain first {plain_first:?}"
+        );
+        assert!(
+            (small_first.1 - plain_first.1).abs() < 0.01,
+            "baseline: small first {small_first:?}, plain first {plain_first:?}"
+        );
+        assert!(plain_first.0 >= 22.75, "{plain_first:?}");
+
+        // Even when no root-sized glyph is present, the strut keeps the
+        // smaller inline box from lowering the paragraph or moving its baseline.
+        let only = |small_style| {
+            let mut t = text(&[("`code`", if small_style { small } else { root })]);
+            t.paragraph_strut = Some(root);
+            t
+        };
+        let measure_only = |small_style| {
+            let t = only(small_style);
+            let prepared = engine.prepare(&t);
+            let size = engine.measure(&prepared, Some(Points(300.0)));
+            let baseline = engine
+                .first_baseline(&prepared, Points(300.0))
+                .expect("a first line");
+            (size.height.0, baseline.0)
+        };
+        let small_only = measure_only(true);
+        let root_only = measure_only(false);
+        assert!(
+            (small_only.0 - root_only.0).abs() < 0.01,
+            "height: small only {small_only:?}, root only {root_only:?}"
+        );
+        assert!(
+            (small_only.1 - root_only.1).abs() < 0.01,
+            "baseline: small only {small_only:?}, root only {root_only:?}"
+        );
     }
 
     /// A text's first baseline (what `align-items: baseline` lines it up
@@ -3218,6 +3418,33 @@ mod tests {
         let (_, shaped) = desc.split_once('\n').expect("the shaped face's file");
         let drawn = main_font(desc).expect("a font");
         assert_eq!(font_file_of(&drawn).as_deref(), Some(shaped));
+    }
+
+    /// A color emoji is drawn at the size it was laid out at, not at its
+    /// bitmap strike's (109px for Noto Color Emoji): the main thread's
+    /// single-file font map keeps Fontconfig's bitmap scaling.
+    #[test]
+    fn color_emoji_are_drawn_at_the_laid_out_size() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let style = ResolvedTextStyle::default();
+        let size = style.font_size.0;
+        let t = text(&[("\u{1F4A1}", style)]);
+        let prepared = engine.prepare(&t);
+        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+        let l = layout.downcast::<LinuxLayout>().unwrap();
+        let run = &l.runs[0];
+        if !run.font.desc.contains('\n') {
+            eprintln!("skipped: no font file for {}", run.font.desc);
+            return;
+        }
+        let drawn = main_font(&run.font.desc).expect("a font");
+        let (ink, _) = drawn.glyph_extents(run.glyphs[0].id);
+        let height = from_pango(ink.height());
+        assert!(
+            height > 0.0 && height < size * 2.0,
+            "{} drawn {height}pt tall at {size}pt",
+            run.font.desc
+        );
     }
 
     #[test]

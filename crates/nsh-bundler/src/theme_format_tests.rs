@@ -2,8 +2,8 @@
 //! `"theme"` and `"themeOverrides"` as a path and inline, their
 //! diagnostics as warnings naming the file and the pointer, a theme of the
 //! old format or no document shipping nothing, the class check through
-//! the active document and the sets' roles, `setup.ui`'s `{ document,
-//! overrides }`, and the three `.nsh/types` files.
+//! the active document, `setup.ui`'s `{ document, overrides }`, and the
+//! theme's `.nsh/types` files.
 
 use std::path::PathBuf;
 

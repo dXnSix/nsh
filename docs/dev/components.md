@@ -80,8 +80,8 @@ Visual rules are changed in the shared layer; `nsh-base` supplies the components
   `.bg(move || theme().primary)`, `.style_when(props.disabled, |s| ..)`); when what it read changes, only that part
   is updated. A prop is read with `props.x.get()` in a binding and `get_untracked()` in a listener. The root can be
   any element; the app's `class` (merged last, it wins) and `style` apply to it.
-- **Colors come from the theme** (`nsh_base::theme()`: shadcn/ui's roles, one value each in the active theme
-  document), not literals, so the app's `nsh.json` theme restyles its components and a pick of its light/dark
+- **Colors come from the theme** (`nsh_base::theme()`: shadcn/ui's tokens, one value each, from the app's look
+  or the active theme document), not literals, so the app's `nsh.json` theme restyles its components and a pick of its light/dark
   context recolors them. Read `theme()` inside the bindings that use it, so a new value reaches them.
 - **What never changes is plain Rust** (`.when(cond, |v| ..)`, `match` at build time); interaction states are
   variants (`.active(..)`, `.hover(..)`, `.focus(..)`). **What comes and goes is a region**: `when(cond, ||
@@ -183,7 +183,11 @@ reasons: `reactive-components.md`.
   `text_view::merge_styles`, which gathers declarations alone in one pass): later ones win among declarations and,
   at equal variant rank, among typed styles of one kind, static or bound, while an element applies its declarations
   after its typed styles and its bound typed styles after its static ones, so a component applies an app's part
-  style after its own bound styles), `PropEnum`s, `JsObject` structs). A field that can change is a `Prop<T>` (`Copy`): in the
+  style after its own bound styles; a bound style follows typed styles only when it has some as the element is made,
+  so the style of parts a component picks by its own state (a selected row, a focused block, a reused row's
+  decorations) goes through `text_view::state_part_style`, which binds it with `state_inline_style` when the styles
+  the element can pick are typed; an element that keeps one part all its life needs no such binding),
+  `PropEnum`s, `JsObject` structs). A field that can change is a `Prop<T>` (`Copy`): in the
   instance each is a memo of its own, so a new value from JS or from a parent reaches only what read it
   (`props.title.get()` in a binding, `get_untracked()` in a listener). A plain field is read once. The JS face
   decodes a prop when JS sets it and sends the typed value (`Prop::RustProp`, an `AnyValue`); one of the wrong type
@@ -206,7 +210,8 @@ reasons: `reactive-components.md`.
   - `children: Prop<Children>`: `.child(props.children)` puts them all at one place among the view's own children;
     `.children_each(props.children, |child, at| view().py_3().child(child))` wraps each one (an `Each` keyed by
     the child's node: a child that stays keeps its wrapper; `at` is a `Position`: `index()`, `count()`,
-    `is_first()`, `is_last()`, signals read in bindings).
+    `is_first()`, `is_last()`, signals read in bindings). `child.is_text()` says whether it is text (a string or a
+    `Text`), so a view can wrap only those in a text of its own and place an icon as it is.
   - `render_code: Prop<Option<Renderer<CodeBlock>>>`: a render function, `renderCode?: (value: CodeBlock) =>
     JSX.Element` in TS (optional; `T`'s TS type, its named types declared), for content the app draws for values the
     view has (a code block of a document, a mention). A renderer of `InContext<A, B>` (a value and what surrounds it) is `(value: A, context:
@@ -291,8 +296,7 @@ reasons: `reactive-components.md`.
   signal), effects never run, cleanups run at once (a task spawned there is cancelled), animated values and refs do
   nothing. An owner put back after a nested run that was disposed meanwhile is `DISPOSED` too
   (`Graph::enter_owner` / `leave_owner` keep its generation).
-- **What comes and goes is a region** (`element/flow.rs`): `when(cond, || el).otherwise(|| el)` (TSX `<If when={..} else={..}>`; `If::new`, deprecated, is
-  the same) makes a branch when the condition flips to it and drops the other; `dynamic(move || ..)` (an element, an `Option`, a `Vec` or an array) is made
+- **What comes and goes is a region** (`element/flow.rs`): `when(cond, || el).otherwise(|| el)` (TSX `<If when={..} else={..}>`) makes a branch when the condition flips to it and drops the other; `dynamic(move || ..)` (an element, an `Option`, a `Vec` or an array) is made
   again whenever what it read changes (a component in it is a new one: it runs once per element made, as in TSX);
   `each(items, |item| key, |item, index| row)` makes a row when its key comes and keeps it, its `item` and
   `index` signals updated, while the key stays; `catch_error(|| view, |error,
@@ -357,10 +361,10 @@ reasons: `reactive-components.md`.
   | `announce(message)`, `setAccessibilityFocus(ref)` (`nsh`'s accessibility API) | `announce_for_accessibility(msg)`, `note.set_accessibility_focus()` (an `ElementRef`) |
   | `safeAreaInsets()` | `cx.insets()`: the insets where the component is (the nearest screen's or modal's, else the surface's safe area) |
   | a signal or store at module level | `global::<G>()`: a `Signal<G>` of the surface, made with `Default` (shared by its components and modules) |
-  | `context(default)` / `<Ctx.Provider value>` / `Ctx()` | `provide_context(value)` in the body; `use_context::<T>()` below it (through the app's elements too: a component JS made among another's JS children is under where that one places them, and one JS made under a JS owner a synchronous call tied a Rust owner to, `CallCx::with_owner`, is under that owner); provide a signal to change what readers see |
+  | `context(default)` / `<Ctx.Provider value>` / `Ctx()` | `provide_context(value)` in the body; `use_context::<T>()` below it (through the app's elements too: a component passed as another's children or slot content, from JS or a Rust view, reads the context where that one places it, and one JS made under a JS owner a synchronous call tied a Rust owner to, `CallCx::with_owner`, is under that owner); provide a signal to change what readers see |
   | `createAnimatedValue`, `Animated.spring`, `interpolate` | `animated_value(0.0)` (`Copy`, kept by the current owner); `.bind_translate_y(&v)` / `.bind_opacity(..)` / `.bind_background(..)` / `.bind_border_color(..)` / `.bind_color(..)` / `.bind_scale(..)` / `.bind_rotate(..)`, `.pan_values(..)` (drags move it natively), `.pinch_value(&scale)` / `.rotation_value(&angle)` (TS `pinch={{ scale }}`, `rotation={{ angle }}`), `scroll().scroll_value(&v)`, canvas arguments (`Painter::new().fill_rect(0.0, 0.0, &v, 4.0)`); `v.spring(to, Spring::default())` / `.timing(to, ms, easing)` / `.timing_with(to, Timing { delay_ms, .. })` / `.decay(..)` / `.decay_within(.., (min, max), bounce)` return an `AnimationEnd` to await; `v.value()` (`getValue()`; after `v.stop()`, the `{ value }` of `stop()`'s promise) an `Answer<f32>`; `v.set_offset(..)` / `.flatten_offset()` / `.extract_offset()`; `element::sample_easing` / `sample_spring` / `sample_decay` (`Easing.sample`, `Animated.sampleSpring` / `sampleDecay`) the curves, to draw them; `v.interpolate(..)`, `.interpolate_with(.., Interpolation { extrapolate_left, extrapolate_right, easing })`, `.add(..)`, `.diff_clamp(..)` derive nodes |
   | `Animated.sequence / parallel / stagger / delay / loop`, `.start(cb)` / `.stop()` / `.reset()` | `Animation::sequence([Animation::timing(&v, to, Timing::new(ms, easing)), Animation::delay(ms), Animation::spring(..)])`, `::parallel(..)` (`.stop_together(false)`), `::stagger(ms, ..)`, `.looped(iterations)` (`.reset_before_iteration(false)`); `a.start()` returns an `AnimationEnd`, `a.stop()`, `a.reset()` |
-  | `keymap.bind("mod+k", f, { scope, when, repeat, passThrough, forFocus, overFocused })`, `keymap.label("mod+k")` (`nsh`'s `keymap`) | `on_key("mod+k", \|keystroke\| ..)` / `on_key_with(k, KeyOptions { scope, when, repeat, pass_through, for_focus, over_focused }, f)`, bound while the current owner lives and only in the window bound in (`current_window`, or, for a component JS places in a `Window`, the window its view is in: a binding fires only for keys pressed in that window, `KeyBinding::window`; JS bindings made inside a `<Window>` are that window's, and app-root ones are app-wide, as `KeyScope` says); `key_label("mod+k")` (`⌘K`, `Ctrl+K`). The core joins the views' bindings to JS's in the root's one table (a view's after JS's: it wins on the same keystroke; bindings `OverFocused::Always` (`overFocused: true`), JS's or a view's, come after both, so the app takes a key a focused component binds, and the overlay's Escape stays last) and runs a view's handler itself when the root's `KeyCommand` reports it; their ids start at 2^31, above JS's (`element/keys.rs`) |
+  | `keymap.bind("mod+k", f, { scope, when, repeat, passThrough, forFocus, overFocused })`, `keymap.label("mod+k")` (`nsh`'s `keymap`) | `on_key("mod+k", \|keystroke\| ..)` / `on_key_with(k, KeyOptions { scope, when, repeat, pass_through, for_focus, over_focused }, f)`, bound while the current owner lives and only in the window bound in (`current_window`, or, for a component JS places in a `Window`, the window its view is in: a binding fires only for keys pressed in that window, `KeyBinding::window`; JS bindings made inside a `<Window>` are that window's, and app-root ones are app-wide, as `KeyScope` says); `key_label("mod+k")` (`⌘K`, `Ctrl+K`). The core joins the views' bindings to JS's in the root's one table (a view's after JS's: it wins on the same keystroke; bindings `OverFocused::Always` (`overFocused: true`), JS's or a view's, come after both, so the app takes a key a focused component binds, and the overlay's Escape stays last) and runs a view's handler itself when the root's `KeyCommand` reports it; their ids start at 2^31, above JS's (`element/keys.rs`); `on_key_char(KeyOptions, \|text\| ..)` (Rust only) takes the characters a key types on the layout in use, in their case, while no text input edits or input method composes (a list's typeahead: Shift capitals, `é`, `ж`), which the platform matches with `Keymap::find_typed` after the keystroke bindings and reports with the binding's id and the text |
   | (none: a JS app's scroll view or list is its own; Rust views watch one they did not make) | `watch_scroll(target, \|e: &ScrollEvent\| ..)` (offset, content size and viewport, when first found and on every change, whoever listens to its `on_scroll`), while the current owner lives; `target` (`\|\| r.node()`) is resolved again in every commit, so a ref set later in the render is found; `NodeRef(id).scroll_to(offset, animated)` scrolls a node such a target names. The core runs a scroll watch at the end of the commit round that changed what it reports, and another round sends what it changed; a hover watch has the node listen to the pointer, as a hint's anchor (`element/watch.rs`, `core/watch.rs`; `nsh_base::Scrollbar`) |
   | (none: JS's elements are in the order JS makes them) | `nsh_core::element::watch_order(\|\| refs, \|order: &[usize]\| ..)` (`#[doc(hidden)]`, for `nsh-base`'s roving focus; not in the prelude), while the current owner lives: the order the tree has the elements in, as indices into the list `refs` gives (those no node in the tree carries last), heard only when it differs from the list's; the core looks at the end of the commit round the watch is made in, of one after the returned `OrderWatch` is `invalidate()`d (an item came) and of one that moved a node inside the subtree the elements share (`Core::insert` of a node with a parent notes the parents it left and joined; a watch looks again when its elements' nearest common ancestor at its last look is one of them or above one: an app's keyed reorder of its elements, never a list of rows each with a group of its own reordered), and another round sends what the handler changed. A round that moved nothing there and invalidated nothing costs nothing (`element/watch.rs`, `core/watch.rs`) |
   | `BackHandler.on("press", f)`, the function it returns | `on_back_press(\|\| -> bool)`: registered while the current owner lives (only while a signal holds: inside an `effect`). After modals and before stacks, the views' listeners run newest first, then JS's; when none returns true the core sends `Command::Back`: the top stack pops, else the app exits (`element/back.rs`) |
@@ -674,7 +678,7 @@ accessibility states the components report (listbox, tree and tab rows their sel
 | `Calendar` | `cal`'s month: each day its number, right-aligned in a column of two Cells, the columns two blank Cells apart (26 Cells a month; months two Cells further apart), the weekdays' and the header's labels the app's `renderItem`'s; the calendar draws the days, the years and the `‹` / `›` arrows itself as text and leaves out `itemClass` / `itemStyle`; today bold, the days of the months around muted; the painter bands the selected days and fades the disabled ones from their states; the weekdays over their columns (labels, 24pt apart); the month and year views (four years a row) centered in the days' width, so the calendar keeps its width as the view changes |
 | `Pagination` | a row of words: Previous, the pages, `…` and Next as text without `itemClass` / `itemStyle` (the app's `renderItem` content kept), two blank Cells apart (an ellipsis a Cell of padding on each side besides the row's gap); the painter bands the current page from its selected state |
 | `NumberInput` | with `controlsRight`, the decrement and the increment side by side on the field's row (− then +), not one over the other |
-| `Select` | one row: the app's `trigger` content, or without one the chosen titles (the app's `placeholder`, muted, while nothing is chosen); the marks over the end of the trigger's band (`terminal::trigger_marks`), each in a slot of three Cells that takes the press (`terminal::mark_slot`): `▾` on the Cell before its last (the last blank, matching the Cell of padding before the text), `×` three Cells before it in place of `clearButton`, muted, in the accent while the trigger is focused or open, pressed or hovered, dim with a disabled trigger; the app's `trigger` leaves those Cells free (three, six with the clear), base's own content leaves them as a box of their width after it; a press on `▾` opens or closes the list; the list opens under it (no cover) |
+| `Select` | one row as wide as the select (a width given to the select reaches the app's band): the app's `trigger` content, or without one the chosen titles (the app's `placeholder`, muted, while nothing is chosen); the marks over the end of the trigger's band (`terminal::trigger_marks`), each in a slot of three Cells that takes the press (`terminal::mark_slot`): `▾` on the Cell before its last (the last blank, matching the Cell of padding before the text), `×` three Cells before it in place of `clearButton`, muted, in the accent while the trigger is focused or open, pressed or hovered, dim with a disabled trigger; the app's `trigger` leaves those Cells free (three, six with the clear), base's own content leaves them as a box of their width after it; a press on `▾` opens or closes the list; the list opens under it (no cover) |
 | `Combobox` | the input one row (no `inputClass` / `inputStyle`), `×` and `▾` in place of `clearButton` and `triggerButton`, on its row in slots of three Cells side by side that take the press, a blank Cell after the `▾`, muted and lit as a `Select`'s; the app's `prefix` and `suffix` a Cell apart from them |
 | `DatePicker` | the app's `trigger` with a `Select`'s marks over its band's end (`▾`, and `×` in place of `clearButton` while it has a date to clear) |
 | list rows (`Select`, `Combobox`) | each item's title from the row's start, `✓` at the row's end while chosen (a blank Cell while not, a blank Cell before it), one full-width row; headers their title, bold and muted; the list as wide as its widest row, at least the trigger's width; no `renderItem`, `renderGroup` or row classes |
@@ -687,7 +691,7 @@ accessibility states the components report (listbox, tree and tab rows their sel
 | `AccordionTrigger` | `▸ ` closed / `▾ ` open, then the children in a row of their own a Cell apart (the trigger's own gap does not part them from the disclosure; an app's own chevron is the app's to leave out) |
 | `AccordionPanel` | its content after two blank Cells, under the trigger's title |
 | `Tree` | a row the tree draws (no `renderItem`): two Cells of indent a level, `▸ ` / `▾ ` on a folder, two spaces on a leaf, the label; an app's row (`renderItem`) is the app's, its folders marked by the painter in the leading columns the terminal's layout gives a disclosure |
-| `TextView` | blocks are one blank row apart, headings included, with no blank row after the last; a rule draws nothing; a heading is its text without the `#` marks, set in bold over its inline styles: h1 and h2 in the accent, h3 in the foreground, h4 and below muted, and h1 alone ruled with `─` across the view in the line color; list markers are text a Cell before the content (`1. ` right-aligned to the widest number, `• ` / `◦ ` / `▪ ` by depth) and stay on their item's first row, a task's `☐` / `☑` (the accent when checked); a footnote reference `[1]`; a quote has `▎` in the accent a Cell before its text, the text muted; a code block is a band one Cell wider than its longest line on each side (its lines wrap at the view's width), under its language as ` ts ` on the line color; an alert is one band from the body text's left edge to its right, a Cell of padding, its icon and then its text, tinted (on 16 colors and mono, a `│` in its color down its left side); a table is rows of Cells ruled `┌─┬─┐`, `│`, `├─┼─┤`, `└─┴─┘`, a Cell each side of a cell's text, the header bold, its widest column narrowed a Cell at a time (to six at least) until it fits the view, cells wrapping with the `│` sides on every line; an image is drawn in its box as on the desktops (the TUI shows its `[alt]` there where it cannot draw pictures); a formula without the app's `renderMath` is read as text on a band, its TeX's commands their Unicode symbols, `\text{…}` its content, `\frac{a}{b}` `a/b`, spacing a space (`text_view/math.rs`) |
+| `TextView` | blocks are one blank row apart, headings included, with no blank row after the last; a rule draws nothing; a heading is its text without the `#` marks, set in bold over its inline styles: h1 and h2 in the accent, h3 in the foreground, h4 and below muted, and h1 alone ruled with `─` across the view in the line color; list markers are text a Cell before the content (`1. ` right-aligned to the widest number, `• ` / `◦ ` / `▪ ` by depth) and stay on their item's first row, a task's `☐` / `☑` (the accent when checked); a footnote reference `[1]`; a quote has `▎` in the accent a Cell before its text, the text muted; a code block is a band one Cell wider than its longest line on each side (its lines wrap at the view's width), under its language as ` ts ` on the line color (unless `codeBlockLanguageLabel` is off); an alert is one band from the body text's left edge to its right, a Cell of padding, its icon and then its text, tinted (on 16 colors and mono, a `│` in its color down its left side); a table is rows of Cells ruled `┌─┬─┐`, `│`, `├─┼─┤`, `└─┴─┘`, a Cell each side of a cell's text, the header bold, its widest column narrowed a Cell at a time (to six at least) until it fits the view, cells wrapping with the `│` sides on every line; an image is drawn in its box as on the desktops (the TUI shows its `[alt]` there where it cannot draw pictures); a formula without the app's `renderMath` is read as text on a band, its TeX's commands their Unicode symbols, `\text{…}` its content, `\frac{a}{b}` `a/b`, spacing a space (`text_view/math.rs`) |
 | `RichEditor` | a list marker in flow before its item's content, a space after it, numbers right-aligned to the list's widest (Cells round the indent it sits in elsewhere); a table's box closed on every side; a `blockquote` (its `to_dom` tag) has `▎` in the accent down its left side, a Cell before its blocks; an `hr` is a row of `─` across the editor, in place of the app's hairline (`horizontalRule` part); the caret is the terminal's own cursor, at the sink, which sits on the caret's Cell |
 | `DataTable` | a sortable title's indicator is text: `↑` ascending, `↓` descending, `↕` unsorted |
 | `Scrollbar` | nothing: the terminal draws its own scroll bars |
@@ -714,7 +718,7 @@ macro cannot use usvg); one sized in `em` / `ex`, or by what it draws, fails the
 it as vectors, `image(asset!("icon.svg"))` as a raster.
 The URI is `asset:/@<package>/<path>`, apart from the app's own files. The registry
 ships the directory: `registry.assets(assets!())` lists every file (`AssetFile`: URI, the file where the crate was
-built, kind), which `nsh` (`rust_app.rs`, from the description of the set: each file's path and source) serves in development and
+built, kind; the file is `None` in a release build without nsh-core's `declarations`, so a packaged app's binary has no build path, and describing the set for `nsh` in such a build fails, naming the file), which `nsh` (`rust_app.rs`, from the description of the set: each file's path and source) serves in development and
 copies into packages next to the imported assets, and whose fonts the engine registers before the first view
 (`EngineConfig::ui_sets`, read through `EngineConfig::assets`). `registry.assets_for(&[Os::Web], assets!())`
 (`nsh_core::platform::Os`, the `platform.os` values) scopes files to the listed targets: the description carries each file's `targets` (none: every target), `Built::assets_for`
@@ -769,18 +773,10 @@ it changes, and they are resolved again when the tokens change (`Components::app
   from both (`Core::set_appearance`), and tells the platform (`MountItem::Appearance`: iOS
   `overrideUserInterfaceStyle` on the root view, presented modals and alerts, the status bar's default style; Android
   the status bar's default style and alert themes; native widgets elsewhere keep the system's).
-  A theme document maps roles in its `"roles"`, and a patch in its own (`Patch::role`, so `update_tokens` and
-  `updateTheme` map them too): `nsh_theme::resolve_role` takes the patches' mapping over the document's, else the
-  token of the role's name (`docs/dev/theme-format.md`, section 7). The build warns of a mapped role's name that no set
-  declares and no Tailwind namespace matches, unless it maps a color (`role-unknown`, `nsh-bundler` `read_app_theme`).
-  TS reads a role with `role(name)` (`nsh-js` `env.rs`, the web's op 414): `Tokens::mapped`, by name, then the
-  token of the role's name, as `Tokens::role`; it tracks both tokens, and a theme that maps roles onto other tokens
-  runs every reader again. The names are typed from the roles the UI sets list (`Registry::roles`,
-  `description::roles`, `roles.d.ts`). A class reads a role as a variable (`bg-(--popover)`): `ClassTokens` holds
-  the role map and `ClassTokens::variables` gives the token the role is mapped onto, else the token of the name; the
-  list records the token it read, and a change of the map resolves again only the classes that read its old or new
-  target (`ClassTokens::changed`). The build's class
-  check has the map with the tokens it reads (the theme documents' defaults, `nsh.json`'s `"roles"`).
+  A class reads a token as a variable too (`bg-(--popover)`): `ClassTokens::variable_class` gives any token by its
+  exact name whose value type fits the utility. The list records the token it read, and a change of its value
+  resolves again only the classes that read it (`ClassTokens::changed`). The build's class check reads the same
+  tokens (the active document's defaults under `nsh.json`'s `"themeOverrides"`).
   `ThemeScope` (`element/theme_scope.rs`, exported by `nsh` and the prelude) is a view with an appearance of its
   own for itself and what is in it. Classes and adaptive declarations need nothing from it: the core applies them
   by node (`Core::dark_at`, `styles.md`). What reads the appearance in code reads the nearest scope's: `dark()` and
@@ -838,55 +834,59 @@ it changes, and they are resolved again when the tokens change (`Components::app
 
 The core has no theme, as GPUI has none: it keeps **design tokens**, the resolved values of one active **theme
 document**, and gives no name a meaning but `font-sans` (the app's default font, as Tailwind's `--font-sans` is a
-page's; `font-mono` is the monospaced one). The format, its value types, modifiers, layers, references and roles
+page's; `font-mono` is the monospaced one). The format, its value types, modifiers, layers and references
 are `docs/dev/theme-format.md`'s, and `nsh-theme` (`crates/nsh-theme`) is its one implementation: the core reads,
-checks and resolves through it and re-implements none of its rules. The theme is `nsh/base`'s: `nsh_base::Theme`
-(`crates/nsh-base/src/theme.rs`) has shadcn/ui's tokens as roles: `background` / `foreground`, `card`, `popover`,
+checks and resolves through it and re-implements none of its rules. The theme is `nsh/base`'s: `nsh_base::BaseLook`
+(`crates/nsh-base/src/theme.rs`; `Theme` is another name of it) has shadcn/ui's tokens: `background` / `foreground`, `card`, `popover`,
 `primary`, `secondary`, `muted`, `accent` (each with its `-foreground`), `destructive`, `border`, `input`, `ring`,
 `chart-1` to `chart-5`, `sidebar`, `sidebar-foreground`, `sidebar-primary` / `-foreground`, `sidebar-accent` /
 `-foreground`, `sidebar-border`, `sidebar-ring` and `radius`, one field each and a single value (an `Hsla`,
 `radius` in `Points`: `theme().primary`, `theme().chart_1`, `theme().sidebar_ring`, `theme().radius`), plus
 Tailwind's fonts `font-sans` / `font-mono` (`theme().font_sans`, `theme().font_mono`; `None`, the system's fonts).
-Each field is read through its role in the active document alone, as any library's roles resolve: the token the
-document's or a patch's `"roles"` maps it onto, else the token of its name. A color whose role resolves to nothing is
-transparent and `radius` 0: nothing comes from nsh-base's default unless it is the active document. `selection()` is
-the `selection` role's color, else `primary` at 22 %. Outside a `ThemeScope`, `theme()` is a memo of the surface
-(made on its first read, under no owner) over its role reads (`element::role(r)`, each subscribing to its token and
-to the role mappings alone): what read it runs again when the value or the mapping of one of its roles changes, and
-not when a token none of them reads does. In a scope it is the scope's theme (`element::scope_tokens`), made once
-per change of the scope's tokens. `Theme::color(name)`, `number` and `font` read the tokens the theme was made of;
-a token no role reads is read where it is used, with `token(name)` (`theme().color("up")` does not follow `up`).
+Beside those it has colors that are `None` until a theme or a look sets them: `selection`, the status colors
+`success`, `warning`, `info` and `highlight`, `diff_added` / `diff_deleted` and the seven `syntax_*`. A component that
+draws with one falls back on a constant of its own: `Editor`'s `warning_color` / `info_color` / `match_color`,
+`TextView`'s `alert_color` / `mark_color`, `DiffView`'s `added_color` / `deleted_color` (each in a binding, so the rows
+follow the theme) and `syntax::Palette::of_theme`, which is read once per scope that styles spans
+(`Token::style(&palette)`; `Palette::default()` is Allsum's): the editor's and the diff view's row scopes and a scope
+of its own around a `TextView` block's spans, so that spans made once per change of the code are made again when a
+syntax color changes. `selection()` is the `selection` color, else `primary` at 22 %.
 
-**Roles** (`element/tokens.rs`). A role is what a part draws with, as data: `element::Role<V>` is a name and, in its
-type, what it reads (`RoleValue`, sealed over each value type's Rust type: an `Hsla` by default, `NumberRole` a
-`Role<f32>`, `FontRole` a `Role<Arc<str>>`, `Role<Typography>`, `Role<Arc<[BoxShadow]>>`, ...). Its declaration is
-`RoleSpec`, `nsh_theme::RoleDeclaration` (name, `ValueType`, doc, `required`): `roles!` writes the constants and
-`all()` from `$(#[doc])* pub NAME: Type = "name" [required]`, and a UI set registers them with `Registry::roles`.
-The host collects the served sets' declarations once, with the core's own (`RoleTable`): one listed again with the
-same type is one role, with another type it logs `role-conflict` and keeps the first; nothing panics. A role is a
-constant of the crate that draws with it and is its name, so two constants of one name are one role: the core's and
-the platforms' are `element::role` (`POPOVER`, `POPOVER_FOREGROUND`, `PRIMARY`, `ACCENT`, `ACCENT_FOREGROUND`,
-`MUTED_FOREGROUND`, `BORDER`, `DESTRUCTIVE`, `FONT_SANS`), nsh-base's `nsh_base::role` (48, none required: one
-`color` per color field of `Theme`, written by `theme!` from its one list, `FONT_SANS` and `FONT_MONO` fonts,
-`RADIUS` a number, and the colors `SELECTION`, the status roles `SUCCESS`, `WARNING`, `INFO` and `HIGHLIGHT`, which
-have no token in the default theme: `Editor`'s `warning_color` / `info_color` / `match_color` and `TextView`'s
-`alert_color` / `mark_color` read them with `element::role(..)` and fall back on their own constants; the diff roles
-`DIFF_ADDED` and `DIFF_DELETED`, which `DiffView`'s `added_color` / `deleted_color` read the same way, each in a
-binding so the rows follow the theme; and the seven `SYNTAX_*` roles, which `syntax::Palette::of_theme` reads once
-per scope that styles spans (`Token::style(&palette)`; `Palette::default()` is Allsum's): the editor's and the diff
-view's row scopes and a scope of its own around a `TextView` block's spans, so that spans made once per change of
-the code are made again when one of them changes), and another UI set declares its own. Every install checks the
-active layers' mappings (`nsh_theme::check_roles`, against the declarations and Tailwind's namespaces as patterns):
-a mapping onto a missing token or one of another type is reported and left out, and the role resolves through the
-layer below, else to the token of its name. `Tokens::role(role)` reads the token a role resolves to as its `V` (a
-token of another type gives `None` and logs `role-type` once), `Tokens::role_by_name(name)` whatever its type. The
-core's readers use roles too (the default font, `role(role::FONT_SANS)`; the mobile tab bar's tint,
-`role::PRIMARY`), and so do the platforms' (Linux's menus, iOS's alert tint, Android's `DIALOG_ROLES`; GPUI's host
-background is the host theme's `background` field, read through `role::BACKGROUND`). A role is no token; a class
-reads it as the core does (`styles.md`), so a role that resolves to no token is no class. The default theme is
-shadcn's `neutral` as a theme document (`default-theme.json`, `radius` 10 pt, its dark values in the `colorMode` modifier's `dark` context: the output of `nsh theme convert` for the old `cssVars`
-file), which nsh-base registers as the fallback document (`Registry::fallback_theme_document`); no component of
-`nsh/base` draws with it but `TextView`'s reading typography and the default looks of `Editor` and `DiffView`.
+`theme()` gives the look of the nearest `BaseLookProvider` (**Looks**, below). Without one it reads the active theme
+document's tokens by the fields' names (`popover_foreground` the token `popover-foreground`), and a field whose token
+the document doesn't declare takes `BaseLook::default()`'s value, shadcn's light `neutral`. Outside a `ThemeScope` that
+is a memo of the surface (made on its first read, under no owner) over `element::token(name)` of its own names: what
+read it runs again when one of those values changes, and not when another token does. In a scope it is the scope's
+(`element::scope_tokens`, `BaseLook::from_tokens`), made once per change of the scope's tokens. A token that is no
+field of the look is read where it is used, with `token(name)`.
+
+**Looks** (`element/look.rs`). A component library draws with a typed struct of concrete values, its look, and gives
+no token name a meaning beyond the names its look falls back on. A look has a `Default` that works with no theme, and a
+provider trait the app implements to bind its own tokens to it: the core's are `CoreLook` and `CoreLookProvider`
+(`popover`, `popover_foreground`, `primary`, `accent`, `accent_foreground`, `muted_foreground`, `border`,
+`destructive`, `font_sans`, `font_mono`: what the core and the platforms' own controls draw with), nsh-base's
+`BaseLook` and `BaseLookProvider`.
+
+- A provider is installed for a subtree or, outside an owner, for the surface (`provide_look_provider`), for the
+  surface (`set_look_provider`, `clear_look_provider`, `Root::look_provider`), or for the engine
+  (`EngineContext::with_look_provider`). `use_look_provider::<dyn P>()` gives the nearest, in that order; it is
+  reactive, so a provider set later reaches what read it.
+- `core_look()` reads the provider, else the active tokens of the fields' names, else `CoreLook::default()`;
+  `core_look_for(&tokens)` does the same for a given snapshot, which the platforms call as `Command::Tokens` arrives
+  (Linux's menus, iOS's alert tint, Android's dialog colors). A provider's look without fonts takes the tokens
+  `font-sans` and `font-mono`. The default font and the mobile tab bar's tint (`primary`) are the core look's. GPUI's
+  host background is `BaseLook`'s `background`, else the token `background` (`surface.rs` `theme_background`).
+- A library describes its looks for tools with `ComponentLookSchema`s (the library, the component, its axes such as
+  `variant` with their values, and its fields with their types and docs), registered with `Registry::look_schemas`:
+  `core_look_schemas()`, `nsh_base::look_schemas()`. The description carries them (`lookSchemas`, `tooling.md`).
+- To draw a library that reads the token names with a theme of other names, either the document declares the
+  library's names as references (`"popover": { "kind": "color", "value": "{surface-overlay}" }`), which follows
+  overrides and contexts, or the app installs a provider.
+
+The default theme is shadcn's `neutral` as a theme document (`default-theme.json`, `radius` 10 pt, its dark values in
+the `colorMode` modifier's `dark` context: the output of `nsh theme convert` for the old `cssVars` file), which
+nsh-base registers as the fallback document (`Registry::fallback_theme_document`); no component of `nsh/base` draws
+with it but `TextView`'s reading typography and the default looks of `Editor` and `DiffView`.
 
 **The store** (`element/tokens.rs`): `Tokens` is one map, name → `Token`, one value per name, of the type its
 declaration gives: `Token` has one variant per value type (`ValueType`, re-exported from `nsh-theme`), converted in
@@ -894,7 +894,7 @@ one place (`element/theme_values.rs`): a color an `Hsla`, a number an `f32` (poi
 `Arc<str>` (the whole family list), a string, a boolean, a `Duration`, an easing a `CubicBezier`, a `Typography`
 (`font_family`, `size`, `line_height` as `LineHeight::Multiple` or `Points`, `letter_spacing`, `font_weight`), a
 shadow an `Arc<[BoxShadow]>`, a `Gradient`, a `Blur`, a `Border` and a `TransitionToken`. A name decides nothing
-about a type, and no value is held per appearance. Beside the values it holds the resolved roles and what the active
+about a type, and no value is held per appearance. Beside the values it holds what the active
 document declares: `get` / `value`, the typed getters (`color`, `number`, `font`, `typography`, `shadow`, ...),
 `kind_of`, `path_of`, `doc_of`, `name_at`, `names()`, `document()`, `selection()`, `modifier(name)` and
 `modifiers()` (`ModifierAxis`). `Styled::typography(..)` sets a text's size, line height, letter spacing, weight and
@@ -923,10 +923,9 @@ Overrides win over contexts, and an override of a primitive reaches every token 
 
 - The app's patch is `themeOverrides`' entries (`Root::theme_overrides`), then every `element::update_tokens(patch)`
   (`ModuleCx::update_tokens`; TS's `updateTheme`, `Prop::UiThemeUpdate`) merged into it in call order, a later entry
-  replacing an earlier one for the same token or role, so it holds at most one entry per name. In Rust a patch is
-  built of typed values: `Patch::new().value("radius-card", 12.0)`, `.key(key, value)`, `.role(role, token)`
-  (`PatchValues`).
-- `reset_tokens(names)` removes each name from the patch's values and from its roles (TS's `resetTheme(names)`,
+  replacing an earlier one for the same token, so it holds at most one entry per name. In Rust a patch is
+  built of typed values: `Patch::new().value("radius-card", 12.0)`, `.key(key, value)` (`PatchValues`).
+- `reset_tokens(names)` removes each name from the patch's values (TS's `resetTheme(names)`,
   `Prop::UiThemeReset`), so it goes back to the layer below and stays there across modifier switches;
   `reset_all_tokens()` (`resetTheme()`) empties the patch, `themeOverrides`' entries included.
 - `set_modifier(name, context)` (TS's `setModifier`, `Prop::UiModifier`) picks a context; `modifier(name)` and
@@ -939,13 +938,12 @@ Overrides win over contexts, and an override of a primitive reaches every token 
   the app's: it overrides the names it sets and leaves the others the app's, so an embedded app looks like its host
   (`embedding.md`, "GPUI and GPUI Kit apps").
 
-**The change set.** An install diffs the new `Resolved` with the last (`Resolved::changed`: the token names and the
-role names whose resolved values changed, names added and removed included; `Core::theme_changes`), converts only
+**The change set.** An install diffs the new `Resolved` with the last (`Resolved::changed`: the token names whose
+resolved values changed, names added and removed included; `Core::theme_changes`), converts only
 those into the typed store, and hands the set on: to the readers in Rust, to the classes that read a changed token
 (`Core::class_tokens_changed`), to JS, and to the platform (`Command::Tokens` on the root, when the tokens differ).
-`tokens()` (`element/ambient.rs`) subscribes to every token. Outside a `ThemeScope`, `token(name)`, a typed key's
-`get()` and `role(r)` subscribe to that one name (a signal per name, made on its first read, and one for the role
-mappings), so a modifier switch runs again the readers of what it changed and no others; inside a scope they
+`tokens()` (`element/ambient.rs`) subscribes to every token. Outside a `ThemeScope`, `token(name)` and a typed key's
+`get()` subscribe to that one name (a signal per name, made on its first read), so a modifier switch runs again the readers of what it changed and no others; inside a scope they
 subscribe to the scope's tokens.
 
 **Diagnostics.** No theme input panics: a document, a patch, a registration, a scope or a host's overrides. Each
@@ -959,11 +957,13 @@ colors for their alerts. The core sends the tokens drawn with to the
 platform when they change (`Command::Tokens` on the root), which colors its own controls with them (Linux's menus:
 `docs/dev/linux.md`; Android's alerts and action sheets: `popover` behind, `popover-foreground` for the title and
 the options, `muted-foreground` for the message, `primary` for the buttons and `destructive` for a destructive action,
-over the system dialog's shape, each as a role; iOS's alerts take `role::PRIMARY` as their tint, which iOS 17 draws the
+over the system dialog's shape, each from `core_look_for`; iOS's alerts take its `primary` as their tint, which iOS 17 draws the
 regular and cancel actions in and iOS 26 fills an alert's preferred action (its text field's default button) with, under a white title,
 so there a `primary` white does not read on keeps the system's tint; an app without a theme of its own, `!Tokens::is_themed()`,
-keeps the system's colors on both). `nsh_base::theme()` reads its roles with `element::role`, each subscribing to
-its token: a change of one runs again the bindings that read the theme.
+keeps the system's colors on both). Platforms whose own controls take no tokens (macOS's AppKit
+alerts and menus, the system-colored dialogs and menus Windows and GPUI draw, the web, a terminal) take the command as
+nothing to do and log no warning for it. `nsh_base::theme()` subscribes to the look provider, or to each token it
+reads: a change of one runs again the bindings that read the theme.
 
 Names a document declares beyond shadcn's (`surface`, `up`, `radius-card`) are the app's own tokens, as the
 variables of a Tailwind 4 `@theme` are: classes name them (`bg-surface`, `bg-up/30`, `rounded-(--radius-card)`;
@@ -973,7 +973,7 @@ writes per app into `.nsh/types/nsh/tokens.d.ts` (`nsh_bundler::tokens_declarati
 ### Theme documents and typed keys
 
 There is no theme struct: the tokens stay flat and by name, so classes, `token()` and patches read them as they read
-any theme's, and code reads them by name, through roles or through typed keys (user docs: `website/docs/rust.md`,
+any theme's, and code reads them by name, through a look or through typed keys (user docs: `website/docs/rust.md`,
 "Theme documents and typed keys").
 
 **Registration** (`element/component.rs`): `Registry::theme_document(json)` and `fallback_theme_document(json)`
@@ -983,8 +983,8 @@ description carries each set's documents as written (`SetDescription::theme_docu
 and `description::theme_document(sets)` is the document the sets make active, read as the core takes it, with its
 diagnostics. A description of another format than this `nsh`'s is refused.
 
-**Typed keys** (`element/token_keys.rs`): `TokenKey<V>` is a token's name with the type of its value, a `Role<V>`
-without the role mapping. `V: TokenValue` (sealed; `TokenValue::TYPE` its `ValueType`) is one of the store's types
+**Typed keys** (`element/token_keys.rs`): `TokenKey<V>` is a token's name with the type of its value.
+`V: TokenValue` (sealed; `TokenValue::TYPE` its `ValueType`) is one of the store's types
 above, or `Points` for a number read as a length. `key.get()` reads `token(name)` where it is used (so it subscribes
 to that name, or to the nearest scope's tokens); `Tokens::key(key)` reads tokens in hand, and
 `Tokens::get_as::<V>(name)` reads by name with a `TokenError` (`Missing`, `WrongKind { expected, found }`).
@@ -1004,8 +1004,8 @@ and an enum of each modifier's contexts in `modifiers` (`NAME`, `ALL`, `DEFAULT`
 reader of `token()` does not run again for a name added. `tokens.d.ts` carries `interface TokenKinds` beside `Tokens`,
 and `modifiers.d.ts` `interface ThemeModifiers` (each modifier a union of its contexts).
 
-`nsh_base::Theme` is a view of the tokens with a field per shadcn token, each read through its role, so under a
-document that maps `popover` onto `surface-overlay`, `theme().popover` is that token.
+Without a look provider, `nsh_base::theme()` is a view of the tokens with a field per shadcn token, so under a
+document whose `popover` is `"{surface-overlay}"`, `theme().popover` is that token's value.
 
 ## The host node and ids
 
@@ -1017,7 +1017,7 @@ element: at the view's first mount, before the host's native view is sent, the c
 (`Core::retag`: a text, a screen, a modal, a list), so the root's props and children apply to it; a root that is a
 region goes in the host view. Besides the component's own props, JS sets a view's props on the host
 (`nsh_core::element::HOST_PROPS`, declared as `ComponentHostProps`): classes, styles, `testID`, its
-accessibility, `tooltip`,
+accessibility, `tooltip`, `focusable`,
 `onLayout`, the desktop file drops (`onFileDragEnter`, `onFileDragLeave`, `onFileDrop`), the mouse over it
 (`onMouseEnter`, `onMouseMove`, `onMouseLeave`, `onMouseUp`), `onContextMenu` and the actions assistive
 technologies perform (`onAccessibilityAction`), so a component is a drop
@@ -1025,8 +1025,19 @@ destination, and hears the mouse, only where the app listens. A component's own 
 takes its place (`ComponentSpec::host_props`: JS sets the rest on the host, in QuickJS and in the browser, and its
 declaration omits it from `ComponentHostProps`): `DataTable`'s and `Editor`'s `onContextMenu` report a row and column
 or a text position. A Rust view gives a nested component's element the
-same through `ComponentBuilder` (`test_id`, `on_layout`, `on_mouse_*`, `on_context_menu`, `on_file_*`; the
-listeners kept as the instance's `given_handlers` and run by the view that gave them). The host's node listens to the
+same through `ComponentBuilder` (`test_id`, `tooltip`, `focusable`, `accessibility_label`, `accessibility_description`,
+`accessibility_value`, `accessibility_actions`, `accessibility_active_descendant`, `accessibility_controls`,
+`on_accessibility_action`, `on_layout`, `on_mouse_*`, `on_context_menu`, `on_file_*`; the listeners kept as the
+instance's `given_handlers` and run by the view that gave them). Rust takes the part of `ComponentHostProps` that says
+how an app uses a control (its id, tooltip, focus stop, name, description, value, actions and related elements); for
+the rest (hint, role, state, described-by, live region, level, hidden) a component declares a prop where it fits
+(`Button`'s `accessibility_hint`). The attributes go on the root's node over the root's
+own, as the insets do: along a chain of components whose views' roots are components the outer wins,
+and accessibility actions add up. JS's on the top host are the outermost: the core keeps them on the instance rather
+than sending them to the node, so the root's own do not cover them, and one cleared (or a `None` given in Rust) lets
+the root's own back. The role and state stay the root's: they say what the component is. Where the root takes a
+slot's props, every change goes through the same merge as its first render (`core/slots.rs`). A tooltip given so is
+an element of the giving view, made out of the tree, which the root's node shows as it shows JS's `tooltip`. The host's node listens to the
 union of its root's events, JS's and those given (`Core::host_listen`); an event on it reaches the root's listeners,
 then the given ones, then JS's (`dispatch_event`: a host JS listens on is never reported handled), except a context
 menu, which has one listener: a root that handles it keeps it. Wheels, pinches, presses, touches, gestures and focus
@@ -1052,10 +1063,15 @@ forgotten.
 A view JS made (`<Chip>` in TSX) is made when its host is first in the root's tree, so it is under the view that
 placed it: it adopts the owner of the nearest component above it (where that one places its JS children, else its
 own owner), and `use_context` and failures reach that far (`owner_above`, `adopt`). Until then it waits
-(`components.waiting`). A component a Rust view passes as a nested component's content (`tabs().child(tab())`),
-directly or inside plain views of that content (`tabs().child(view().child(tab()))`), joins that host as JS
-children do (`Instance::joined`) and waits the same way, so it reads the context of the view that places it, not
-only its maker's.
+(`components.waiting`). Its view is paused when the view of that component above goes (`Owner::pause_with`),
+whatever order JS releases their nodes in: nothing in it runs on once the context it read is gone. JS alone ends it, by
+releasing its node; placed again before that (a dock's panel in the split a new layout makes, an element the app keeps
+while the component around it hides), it goes on with its state under the component it is in then
+(`resume_placed`), and what changed meanwhile runs. A component a Rust view passes as a nested component's content, its children (`tabs().child(tab())`) or a slot's
+fill (`submenu().trigger(label())`), directly or inside plain views of that content
+(`tabs().child(view().child(tab()))`), joins that host as JS children and JS slot content do (`Instance::joined`)
+and waits the same way, so it reads the context of the view that places it, not only its maker's. Only the context
+moves: its lifetime stays the run that made it, and its view goes with that run.
 
 JS allocates even node ids (from 2), the core odd ones (from 3), so both id spaces stay dense and never collide. JS
 never sees the made nodes; their events are the component's (below).
@@ -1440,7 +1456,7 @@ is for, never by replacing one popup with another everywhere:
 | `Popover` | anchored to its trigger; a press outside closes it and goes on to what is under the pointer | anchored to its trigger (what it shows belongs next to it); a press outside only closes it (a transparent backdrop overlay takes it) |
 | `Menu` | a popup at its trigger (`placement`, `align`, `offset`, `margin`), never taller than the room on its side (`onPosition`'s `available`), its items scrolling inside it; `Submenu`s cascade beside their item, on hover or press, or Right / Return on it (Left / Escape go back to it), each held to its own room, and close once the menu scrolls their item out of view; opened by a press (or the secondary button, a `ContextMenu`) with no item focused, Down / Home focus its first enabled item and Up / End its last; the keys bring the item they reach into view and page by the viewport; letters and digits move by `Select`'s typeahead among the items of the level the focus is in (an item's `accessibilityLabel`, else its text, `ElementRef::text_content`; a `MenuList`'s rows made) | a sheet at the bottom over a backdrop, below the status bar at most, its items scrolling; a `Submenu` shows its items in place of its menu's, with its `back` row (the app's: no built-in strings); Escape / back return a level. On an iPad whose horizontal size class is regular (UIKit's, as its own menus and popovers adapt; Mac Catalyst keeps the sheet) the desktops' popup, its press outside taken by a transparent backdrop overlay as a `Popover`'s on touch screens: `menu.rs`'s `as_sheet`, read in the `when` that makes the surface, so a window resized across the size class makes it again the other way, an open menu staying open |
 | `ContextMenu` | the secondary button opens it at the pointer (`onContextMenu`'s `page`) with no item focused; Shift+F10 and the Menu key on the focused trigger (the web) and a screen reader's "show menu" action (macOS VoiceOver's VO-Shift-M, Windows UI Automation) open it below the trigger (`pointerType: null`, the trigger's bottom-start corner) with the keyboard focus on its first enabled item, as WAI-ARIA has it; so does the app setting `open` itself (no request from the trigger: the popup goes against the trigger's box, and back to a point if the secondary button asks again) | a finger held 400 ms on the trigger opens it as the menu's sheet, or its popup at the finger on an iPad in a regular width (observed touches: the trigger's own presses and the scroll views around it go on; 10 points of movement cancel) |
-| `Tooltip` | after the pointer rests on the trigger for `delay` (500 ms); at once when the pointer comes to it within 300 ms after leaving a trigger whose tooltip it showed, or while that one is still up, so a toolbar's tools read in turn (a press on a trigger or Escape ends the period); and at once when the keyboard moves the focus to it (Tab, an arrow, a shortcut, the app's `focus()` after a key; a click that focuses it leaves it to the pointer); leaving or pressing hides it, and so do the focus leaving and Escape (resting on it again while it goes takes it back) | while the focus a hardware keyboard moved is on the trigger, else only when the app opens it (`open`, `defaultOpen`): no pointer to rest |
+| `Tooltip` | after the pointer rests on the trigger for `delay` (500 ms); at once when the pointer comes to it within 300 ms after leaving a trigger whose tooltip it showed, or while that one is still up, so a toolbar's tools read in turn (a press on a trigger or Escape ends the period); and, except on macOS outside a terminal (AppKit's tooltips follow only the pointer), at once when the keyboard moves the focus to it (Tab, an arrow, a shortcut, the app's `focus()` after a key; a click that focuses it, or a focus before any input such as `autoFocus` at launch, leaves it to the pointer); leaving or pressing hides it, and so do the focus leaving and Escape (resting on it again while it goes takes it back) | while the focus a hardware keyboard moved is on the trigger (not on iOS, whose tooltips follow only the pointer), else only when the app opens it (`open`, `defaultOpen`): no pointer to rest |
 | `HoverCard` | anchored to its trigger; opens after the pointer rests on the trigger for `openDelay` (600 ms) (the keyboard focus opens and holds nothing), stays while the pointer moves between the trigger and the card, closes `closeDelay` (300 ms) after the pointer left both; Escape and a press outside close it at once | anchored to its trigger; a press on the trigger opens and closes it (`gpui-base`'s), a press outside closes it and goes on |
 | `Sheet` | an edge panel (`side`) over a backdrop | the same |
 | `Select`, `Combobox`, `DatePicker` | a popup at its trigger (`placement`, `align`, `offset`, `margin`), at least as wide as the trigger and never taller than the room on its side (`onPosition`'s `available`); a press outside closes it and goes on, leaving the keyboard focus where it went (any other close gives it back to the trigger) | a sheet at the bottom over a backdrop, below the status bar at most, with `Menu`'s motion; its search field takes the keyboard only when pressed |
@@ -1479,7 +1495,7 @@ default there), and the card's press outside closes it without a backdrop, so th
 `Select` root leaves it to `gpui-component`'s styled `SearchableList` (`api-naming.md`): the rows for the query
 (search: a case-insensitive substring of the titles; adjacent items of one `group` under a header, a section with no
 match dropped), the highlight (Up / Down around the ends over the enabled items, Home / End, Page Up / Down by the
-rows wholly in view, typeahead from `a`–`z` and `0`–`9` keys, the pointer when it moved), revealing the highlighted
+rows wholly in view, typeahead from `a`–`z` (Shift too) and `0`–`9` keys and Space while a string is being typed, the pointer when it moved), revealing the highlighted
 row once per move and only when it is not wholly in view (`scrollToIndex` to the nearer edge, from the list's
 viewability report at 99.5%), and where the highlight goes when the items change (its value, else the first enabled
 item). The keys are bound while it is open (`When::Always` while the search field edits; Home and End stay the
@@ -1527,7 +1543,8 @@ crosses to JS in the HTML inputs' forms (`date`, `datetime-local`), at the preci
 `Calendar` (`calendar.rs`) is a grid of items (`Grid`: the shown page, the view, the cursor) over `gpui-base`'s
 `Date` and `Matcher`. Its days are one Tab stop: only the cursor's day (`stop`) is focusable, and the arrow, Home / End and
 Page keys move the cursor (past disabled days, which the core never focuses: `Grid::enabled_toward`; the stop
-itself skips a disabled selected day or today), turning the months past the shown ones (`gpui-base`'s days take presses only). A
+itself skips a disabled selected day or today), turning the months past the shown ones (`gpui-base`'s days take presses only). The month and year views are one Tab
+stop each too, the arrows moving among their items. A
 JS function (`Matcher::Js`, as `gpui-base`'s `Matcher::Custom`) is asked for the shown days in a spawned task (the
 next JS turn), its answers kept as a set; a newer page's answers replace an older one's. The grid fills the width it
 is given, as a table's columns do: the months share the body and the items of a row (weekdays, days, the months and

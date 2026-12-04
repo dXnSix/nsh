@@ -406,8 +406,9 @@ pub struct ComponentSpec {
 
 /// The props JS sets on a component's host as on a view (TSX's
 /// `ComponentHostProps` but `ref`): the app's classes and styles, its test
-/// id, its accessibility, its tooltip, layout, file drop, mouse and context
-/// menu events, and the actions assistive technologies perform.
+/// id, its accessibility, its tooltip, whether it is a stop of Tab, layout,
+/// file drop, mouse and context menu events, and the actions assistive
+/// technologies perform.
 pub const HOST_PROPS: &[&str] = &[
     "class",
     "classList",
@@ -435,6 +436,7 @@ pub const HOST_PROPS: &[&str] = &[
     "accessibilityControls",
     "accessibilityDescribedBy",
     "tooltip",
+    "focusable",
     "onLayout",
     "onFileDragEnter",
     "onFileDragLeave",
@@ -576,8 +578,9 @@ pub(crate) trait AnyInstance {
     fn failure_owner(&self) -> super::Owner;
     /// Made by JS (where no owner is): its view will be made under
     /// `parent`, the owner of the nearest component above it in the tree,
-    /// so it sees that one's context.
-    fn adopt(&mut self, parent: super::Owner);
+    /// so it sees that one's context, and is paused with `keeper`, that
+    /// component's view.
+    fn adopt(&mut self, parent: super::Owner, keeper: super::Owner);
     /// It is the component of `host`, made where `parent` owns.
     fn place(&mut self, host: crate::NodeId, parent: super::Owner);
 }
@@ -832,7 +835,7 @@ impl Root {
     }
 
     /// The status bar's default (`nsh.json` `"statusBar"`), under what
-    /// pages and dialogs set (`Screen::status_bar`, `Modal::status_bar`).
+    /// pages and dialogs set (`Screen::status_bar`, `Dialog::status_bar`).
     pub fn status_bar(mut self, setting: crate::StatusBarSetting) -> Self {
         self.status_bar = Some(setting);
         self
@@ -1943,8 +1946,8 @@ impl Registry {
     }
 
     /// Registers the set's theme document `json` (`include_str!` of it), in
-    /// the theme format (`docs/dev/theme-format.md`): the app's tokens,
-    /// modifiers and roles when the app has no theme of its own and this
+    /// the theme format (`docs/dev/theme-format.md`): the app's tokens
+    /// and modifiers when the app has no theme of its own and this
     /// set is the first, in the host's set order, to register one
     /// ([`super::theme`](super::theme)). Documents are never merged.
     ///

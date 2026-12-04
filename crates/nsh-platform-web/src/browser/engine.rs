@@ -246,6 +246,13 @@ impl Host for Runtime {
                 .map(|v| vec![Value(v.0[0] as u32)]),
         );
     }
+    fn set_input_modality(&self, modality: nsh_core::platform::InputModality) {
+        let name = match modality {
+            nsh_core::platform::InputModality::Keyboard => "keyboard",
+            nsh_core::platform::InputModality::Pointer => "pointer",
+        };
+        self.event("inputModality", Value::string(name).map(|v| vec![v]));
+    }
     /// The page's readers of what changed run again (`environment.js`'s
     /// `changedTokens`, told what changed as JSON: `token_changes`).
     fn set_tokens(&self, tokens: Arc<Tokens>) {

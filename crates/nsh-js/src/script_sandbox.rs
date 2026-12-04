@@ -1560,7 +1560,8 @@ mod tests {
     fn infinite_microtask_loop_terminates_with_timeout() {
         let out = ScriptSandbox::run_async(
             "",
-            "function spin() { return Promise.resolve().then(spin); } return await spin();",
+            // Holds no chain of promises: one that grew would end at the memory limit.
+            "for (;;) await null;",
             "microtask.js",
             SandboxLimits {
                 wall_budget: Duration::from_millis(80),

@@ -17,7 +17,7 @@
   `--profile` per bundle, chosen by bundle identifier (`crates/nsh-cli/src/provisioning.rs`). `nsh run --target ios`
   copies them into the simulator's development host as well (`run.rs` `dev_host_extensions`), each identifier's app
   prefix replaced by the host's, since iOS installs an extension only under its containing bundle's. NSH builds no Swift.
-  Android: an APK assembled without Gradle (`aapt2 link`, native libraries stored uncompressed and 16 KB ZIP aligned, `apksigner`;
+  Android: an APK assembled without Gradle (`aapt2 link`, native libraries compressed in release APKs (`extractNativeLibs="true"`), stored and 16 KB ZIP aligned in development APKs and App Bundles, `apksigner`;
   the debug key unless `--keystore`; `android.launchScreen` becomes a generated launch theme). Linux: a directory `<name>/` with the release runner (`crates/nsh-linux-app`) as
   the executable, `nsh/bundle.nshc`, `nsh/assets/` and `nsh/app.json` (the window title, the GTK application id and
   nsh.json `window`, the main window's options, which the runner reads next to itself), `<id>.desktop` (`StartupWMClass`
@@ -27,7 +27,13 @@
   `Contents/Resources/nsh/` holding `bundle.nshc`, `assets/` and `app.json` (the window title, appearance and nsh.json
   `window`), the icon as `AppIcon.icns` (`sips`), any `macos.extensions` in `Contents/PlugIns/`, signed ad hoc
   (`codesign -s -`) by default or with `--sign <identity>` (`--options runtime --timestamp`, Hardened Runtime) and
-  verified with `codesign --verify --deep --strict`; `--run` opens it.
+  verified with `codesign --verify --deep --strict`; `--run` opens it. `--profile <file.provisionprofile>` embeds the
+  app's profile as `Contents/embedded.provisionprofile`, read and checked before the build: the app's identity comes
+  from it and entitlements only a profile grants are checked against it (`provisioning.rs` `macos_entitlements`).
+  `--format pkg` is the Mac App Store package: sandboxed, signed under a Mac App Store profile, extended attributes
+  cleared (App Store Connect refuses quarantined files), then `productbuild --component <name>.app /Applications`
+  signed with `--installer-sign`; its options are checked first, the sandbox and category once the app's crates
+  have added theirs.
   Windows: a directory `<name>\` with the release runner (`crates/nsh-windows-app`, a windowed program: no console)
   as `<name>.exe` (characters Windows forbids in file names dropped), the icon embedded as its icon group 1 (which the
   window class loads, and Explorer and the taskbar show) with Windows' resource update API (`crates/nsh-cli/src/windows.rs`:
@@ -64,7 +70,7 @@
   `dist/nsh/embed/android/{nsh,nsh-dev}.aar` (`--no-dev` leaves out `nsh-dev.aar`; `--abi` repeats to build fewer than
   `arm64-v8a`, `armeabi-v7a` and `x86_64`). APK ZIP alignment is checked separately by `zipalign -c -P 16 -v 4 <app.apk>`.
 - Release runtimes' `lib/<abi>/libnsh.so` is stripped with the NDK's `llvm-strip --strip-unneeded` (a quarter of each
-  library, which APKs store uncompressed; the dynamic symbols JNI needs stay), and checked again; `symbols/<abi>/`
+  library; the dynamic symbols JNI needs stay), and checked again; `symbols/<abi>/`
   keeps the linked library for `ndk-stack` and Play Console. The AARs carry the linked libraries: Gradle strips what
   it packages and extracts the symbols itself. Debug runtimes (and the CLI's debug builds of apps' libraries) are
   stripped with `--strip-debug` instead: their debug info is most of the library and made development APKs too large
@@ -317,12 +323,12 @@
 - **The host's theme overrides**: a host that embeds one app in several branded host apps overrides the app's theme
   tokens (brand colors, `radius`, ...) at run time: Rust `AppView::set_theme_overrides(Option<&str>)` (AppKit, GTK,
   Win32; GPUI's takes `cx` as well; the iOS `AppView`'s too), Swift `NshAppView.setThemeOverrides(_:)` (C `nsh_app_set_theme_overrides`), Java
-  `NshView.setThemeOverrides`. The value is a theme patch (`docs/dev/theme-format.md` section 8):
-  `{ "values": { token: value }, "roles": { role: token } }`, each value of its token's value type in the format's
+  `NshView.setThemeOverrides`. The value is a theme patch (`docs/dev/theme-format.md` section 7):
+  `{ "values": { token: value } }`, each value of its token's value type in the format's
   forms (`"#e11d48"`, `16`) or a reference (`"{blue-9}"`). The SDK checks on the calling thread that it is a JSON
   object: text that is no JSON object is an error (Swift throws `NshError`, Java an `IllegalArgumentException`, C returns it) that changes
   nothing. The patch goes to the engine whole (`EngineControl::set_theme_overrides`, the same layer as `EngineControl::set_tokens`) and
-  is the host's layer of the stack (section 9, layer 4): over the document's values, the contexts the app picks and
+  is the host's layer of the stack (section 8, layer 4): over the document's values, the contexts the app picks and
   the app's own overrides (`themeOverrides`, `updateTheme`), under nothing but a `ThemeScope`'s patch, with
   references resolved after it. So an override holds in every context, light and dark alike, and an override of a
   primitive reaches every token that refers to it. A patch never adds a token: it is checked against the active
@@ -396,12 +402,12 @@ NSH draws (`src/layers.rs`).
   (`docs/dev/theme-format.md`, as `nsh.json`'s `"theme"`) the app's active one (`EngineControl::set_theme_document`; `None`
   gives the app its built-in document back), and `set_theme_overrides(Some(patch), cx)` puts a theme patch in the
   host's layer, as above. The surface keeps both and sends them to every engine at start, so apps loaded later have
-  them in their first frame, and it is drawn on the resolved `background` role. Classes naming the app's tokens
+  them in their first frame, and it is drawn on the resolved `background` color. Classes naming the app's tokens
   (`bg-primary`, `bg-sidebar`, `rounded-(--radius)`) restyle with them.
   `set_appearance(Appearance::Light | Dark, cx)` is the host's mode, standing in for the system's (`System` follows
   the window again); an app that sets its own appearance still wins, as over the system's. The example's
   `src/theme.rs` (`host_patch`) turns GPUI Kit's active `Theme` into a host patch: the current mode's colors as GPUI
-  Kit resolved them, each on the token of the same role (`background`, `primary`, `muted-foreground`, `border`,
+  Kit resolved them, each on the token of the same name (`background`, `primary`, `muted-foreground`, `border`,
   `ring`, ...), and its radius on `radius`, so NSH's components match GPUI Kit's widgets. A patch never adds a token,
   so GPUI Kit's fonts are not passed (nsh-base's default document declares none). It is sent again on every change, a
   mode switch included (`cx.observe_global::<Theme>`). The example's `themes/violet.json` is the host's own GPUI Kit
@@ -430,7 +436,14 @@ NSH draws (`src/layers.rs`).
   (`nsh_engine::support_dir()`) on the desktops, where `AppOptions::data_dir` names one app's directory instead (the
   release runners set it from `nsh.json` `dataDir`, the development hosts from `--data-dir`), `Application Support/nsh` on iOS,
   `filesDir/nsh` on Android. `AppOptions::storage`, `NshAppView.storageDirectory` and `NshView.setStorageDirectory`
-  override one app's place; all from the next load.
+  override one app's place from the next load. `nsh_core::prelude::data_dir()` reads the same engine data
+  directory as `process.dataDir` from the reactive runtime.
+- **Native extension files.** The engine resolves `nsh_core::data_dir()` and `nsh_core::cache_dir()` before
+  evaluating app code and carries them in the per-engine context. The data path agrees with
+  `nsh_core::prelude::data_dir()`, `process.dataDir`, and `${dataDir}`. The cache path is `<cache root>/<app id>`,
+  with downloaded images in its `images` subdirectory. On Android, `NshView` supplies the `filesDir/nsh` and
+  `cacheDir/nsh` roots over JNI. Each loaded app gets directories named by its id under those roots. Explicit
+  cache locations and the temporary roots used by Android test hosts follow the same resolution.
 - **Notifications.** The process's notifications (`nsh`'s `Notifications`) belong to the embedding app unless it
   hands them to the app it embeds: `AppOptions::notifications` on macOS and Windows (off by default; `run_app` sets
   it). Then the view's app owns them for the whole process: on macOS NSH becomes the notification center's delegate
@@ -454,7 +467,9 @@ NSH draws (`src/layers.rs`).
   from the next load. A new kind of cache is one more `CachePolicy` field, never another option per platform.
 - **Development.** With feature `dev`, `view.update(cx, |view, cx| view.connect_dev_server(url, cx))` loads the app
   from a `nsh dev` server and reloads it on every change, as `connectDevServer` on iOS and Android: the server's
-  assets, logs forwarded to the developer's terminal, the status line and the error overlay over the view, the reload
+  assets, logs forwarded to the developer's terminal (through the `DevLogger` of `dev::init_logging`, or, in an app
+  with a `log` logger of its own, through `dev::forward` called from that logger; `init_logging` warns when another
+  logger is installed), the status line and the error overlay over the view, the reload
   key. The embedding app's `on_error` keeps hearing the app's errors next to the overlay; connecting again replaces
   the session. `dev` keeps the optional parts the app's build chose ([features.md](features.md)), so an app
   importing a part its release leaves out fails here as it would there. `crates/gpui/nsh-platform-gpui/examples/embed.rs` takes a dev server's URL.
@@ -470,12 +485,16 @@ NSH draws (`src/layers.rs`).
 
 ## TestFlight uploads
 
-`nsh publish ios <IPA>` (`publish_ios.rs`) uploads a device IPA made by `nsh package` directly
-to App Store Connect's build uploads API. It reads the IPA's Info.plist, verifies the remote app's
-bundle ID, creates a build upload and file reservation, streams the prescribed ranges, and commits
-the SHA-256 checksum. Apple then processes the build; beta distribution and review remain in
-App Store Connect. The existing `.nshpkg` signing form of `publish` is preserved (`./ios` disambiguates
-an entry directory named `ios`).
+`nsh publish ios <IPA>` and `nsh publish macos <PKG>` (`publish_ios.rs`, one code path taking an
+`apple::ApplePlatform`) upload a package made by `nsh package` directly to App Store Connect's build
+uploads API. The IPA's version comes from its Info.plist, the Mac App Store package's from its
+`Distribution` file (`xar.rs`, a read-only XAR reader). It verifies the remote app's bundle ID,
+creates a build upload and file reservation, streams the prescribed ranges, and commits the SHA-256
+checksum. Apple then processes the build; the command then prepares the App Store version (all of
+the platform's versions are read, page by page: App Store Connect keeps one editable version per
+platform, which takes the package's version) and listing, and submits with `--submit`. The existing
+`.nshpkg` signing form of `publish` is preserved (`./ios` and `./macos` disambiguate entry
+directories with those names).
 
 Credentials use flags or `NSH_APP_STORE_{APP_ID,ISSUER_ID,KEY_ID,PRIVATE_KEY}` environment variables,
 never project configuration. Each control request gets a two-minute ES256 JWT; delivery requests
@@ -483,6 +502,6 @@ use only Apple's supplied headers. HTTP redirects are disabled, transfer errors 
 and upload ranges must cover the file exactly. The CLI uses the existing ring dependency tree for
 P-256 signing, and existing ureq, base64, sha2, zip and plist crates.
 
-Unit tests verify JWT signatures and claims, request bodies, IPA metadata and range validation.
-A real upload requires a macOS machine, an App Store-signed IPA and an owner's App Store Connect
+Unit tests verify JWT signatures and claims, request bodies, IPA and package metadata, paging and
+range validation. A real upload requires a macOS machine, an App Store-signed package and an owner's App Store Connect
 team API key; local tests do not prove Apple's signing validation or TestFlight processing.

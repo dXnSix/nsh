@@ -200,6 +200,23 @@ the app's own, and the module has the menus (`set_application_menu`,
 
 ## Files and folders
 
+Use `nsh_core::data_dir()` for files you need to keep, such as a SQLite database, and
+`nsh_core::cache_dir()` for files you can regenerate. These functions work in Rust components and in
+synchronous and asynchronous `#[native_module]` calls.
+
+Both paths are scoped to the loaded NSH app. The data path matches `process.dataDir` and
+`nsh_core::prelude::data_dir()` in components. The cache path is the app's directory under the configured cache
+root. On Android the defaults are `filesDir/nsh/<app id>` and `cacheDir/nsh/<app id>`.
+
+Handle `None` when a path is unavailable, such as on the web, in headless tests without configured paths,
+or for the cache path when disk caching is off. Create the directory before writing. To use a path in background
+work, read it on the engine thread and pass the returned `PathBuf` to the worker.
+
+```rust
+let database = nsh_core::data_dir().map(|dir| dir.join("app.sqlite"));
+let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
+```
+
 On the desktops, Rust code shows the system's file dialogs and hands local paths to
 the system, each answer awaited in a task: `pick_paths` with an `OpenDialog`
 (`OpenDialog::files()`, `::folders()` or `::files_and_folders()`), `pick_save_path`
@@ -424,7 +441,11 @@ taking `this: Instance<AppBuilder>` is a method of `AppBuilder` in TSX (`builder
 instance once a UI set the app serves registers it with `registry.class_extension::<I18nBuilder>()`, and the class's
 declaration lists it. A function that starts listening is named `on(event, listener)` and returns `Stop`
 (`Stop::new(|| …)`), which TSX gets as a function that stops it (`() => void`); it runs once, when TSX calls it or
-when what called `on` goes (a component, or the module's run under hot reload). An event's handler gets one object: a variant's value is its field `value`, which
+when what called `on` goes (a component, or the module's run under hot reload). State the app shares that Rust owns
+(a session, a sync engine's status) is a `Signal<T>` or `Memo<T>` a function with `cx` (or an `async` one) returns,
+often `global::<T>()`: TSX gets `Accessor<T>` (`const copies = await Ledger.copies()`), a read-only `() => T` its
+reactive graph tracks, so `{copies().count}` updates when Rust sets it, one JS turn later; TSX writes through the
+module's functions. An event's handler gets one object: a variant's value is its field `value`, which
 `#[args(price)]` on the variant names (`onSelect({ price })`), and `#[args(open, reason)]` names the fields of a
 variant of several. An argument of
 the wrong type throws a `TypeError` in the call, or rejects the Promise of one that returns a Promise; an `Err`
@@ -613,8 +634,8 @@ To change a few tokens of the theme and keep the others, override them with a pa
 }
 ```
 
-A theme document is JSON: each token with its `kind` and its `value`, the modifiers whose contexts change values
-(its light and dark appearance among them), and the roles NSH's own parts read:
+A theme document is JSON: each token with its `kind` and its `value`, and the modifiers whose contexts change values
+(its light and dark appearance among them):
 
 ```json
 {
@@ -662,7 +683,7 @@ A theme document is JSON: each token with its `kind` and its `value`, the modifi
   `token("up")` or a typed key's `get()` in Rust ([below](#theme-documents-and-typed-keys)), `bg-up` / `text-up/70` in
   classes and `token("up")` in TSX ([Theme tokens](./tailwind.md#theme-tokens)). A number such as `"radius-card"` is
   `TokenKey::<Points>::new("radius-card").get()` and `rounded-(--radius-card)`. Each follows its token where it is
-  read; `theme().color(name)` reads the tokens the theme was made of and does not follow a token no role reads.
+  read.
 - A document never stops the app: what it cannot use (a value that does not fit its kind, a reference to no token) is
   left out and logged (target `nsh::theme`), and the rest applies. The runtime refuses a shadcn theme file of the old
   format: `Root::theme` and `set_theme` report `legacy-format` and activate nothing, and the theme stays.
@@ -675,7 +696,7 @@ A theme document is JSON: each token with its `kind` and its `value`, the modifi
 
 The tokens, with their default light and dark values (shadcn's `neutral`; the dark ones are `colorMode`'s `dark`):
 
-| Token | `theme()` | Light | Dark | Role |
+| Token | `theme()` | Light | Dark | What it is for |
 |---|---|---|---|---|
 | `background` / `foreground` | `background` / `foreground` | `oklch(1 0 0)` / `oklch(0.145 0 0)` | `oklch(0.145 0 0)` / `oklch(0.985 0 0)` | The app's background, and the text on it |
 | `card` / `card-foreground` | `card` / `card_foreground` | `oklch(1 0 0)` / `oklch(0.145 0 0)` | `oklch(0.205 0 0)` / `oklch(0.985 0 0)` | Cards and grouped surfaces, and the text on them |
@@ -716,10 +737,9 @@ set_theme(None); // `nsh.json`'s again
 - An update replaces the patch's entry for the same token, so a thousand updates of one token are one entry. An
   override wins over a modifier's context: update `radius-card` to 12, pick a compact density, and it stays 12. An
   entry the theme does not declare, or of another kind than its token, is logged and left out (and applies again
-  under a theme that declares it). `Patch::new().role("popover", "surface")` maps a role.
-- `reset_tokens(names)` takes each name out of the patch, a token's override and a role's mapping alike, so the
-  theme's value (or the picked context's) is back and stays across modifier switches; `reset_all_tokens()` empties
-  the patch, `Root::theme_overrides`' entries included.
+  under a theme that declares it).
+- `reset_tokens(names)` takes each name out of the patch, so the theme's value (or the picked context's)
+  is back and stays across modifier switches; `reset_all_tokens()` empties the patch, `Root::theme_overrides`' entries included.
 - `set_theme(Some(json))` returns what it could not use of the document. A text that is no theme document is refused
   and the theme stays. Another theme keeps the modifier contexts picked that it has, and the overrides.
 - A synchronous `#[module]` function does the same with `cx.update_tokens(..)`, `cx.reset_tokens(..)`,
@@ -737,8 +757,8 @@ set_theme(None); // `nsh.json`'s again
 ### Theme documents and typed keys
 
 A design system with a token structure of its own (surfaces by level, an action color, a card radius) ships its
-tokens as a **theme document** whose tokens also say their place in the designer's tree and their doc, and whose
-roles map NSH's own parts onto them. The theme document is the app's theme in place of nsh-base's shadcn theme; an
+tokens as a **theme document** whose tokens also say their place in the designer's tree and their doc. NSH's own
+parts are drawn with tokens it refers to its own, or with a look of its crate's (below). The theme document is the app's theme in place of nsh-base's shadcn theme; an
 app with none keeps the shadcn theme above.
 
 ```json
@@ -747,7 +767,9 @@ app with none keeps the shadcn theme above.
     "surface-raised": { "kind": "color", "value": "#ffffff", "path": "surface.raised", "doc": "Cards and sheets." },
     "surface-overlay": { "kind": "color", "value": "#ffffff", "path": "surface.overlay", "doc": "Popovers and menus." },
     "action": { "kind": "color", "value": "#4f46e5", "doc": "The main action." },
-    "radius-card": { "kind": "number", "value": 14, "path": "radius.card", "doc": "Cards' corners." }
+    "radius-card": { "kind": "number", "value": 14, "path": "radius.card", "doc": "Cards' corners." },
+    "popover": { "kind": "color", "value": "{surface-overlay}" },
+    "primary": { "kind": "color", "value": "{action}" }
   },
   "modifiers": {
     "colorMode": {
@@ -758,8 +780,7 @@ app with none keeps the shadcn theme above.
       }
     }
   },
-  "resolutionOrder": ["colorMode"],
-  "roles": { "popover": "surface-overlay", "primary": "action" }
+  "resolutionOrder": ["colorMode"]
 }
 ```
 
@@ -768,9 +789,10 @@ app with none keeps the shadcn theme above.
 - `path` is the token's place in the designer's tree (`surface.raised`), and `doc` its description, which
   `.nsh/types/nsh/tokens.d.ts` shows on `token()`. A path names one token: a second token at the same path is
   left out and reported.
-- A theme document has these sections: `name`, `tokens`, `modifiers`, `resolutionOrder` and `roles` (and `$schema`,
-  for an editor). Another is reported and left out.
-- `"roles"` maps the roles NSH's own parts draw with onto the document's tokens (below).
+- A theme document has these sections: `name`, `tokens`, `modifiers` and `resolutionOrder` (and `$schema`, for an
+  editor). Another is reported and left out.
+- `popover` and `primary` are names NSH's own parts read. Here they refer to the design system's tokens, so what draws
+  them follows `surface-overlay` and `action` in every context and override.
 
 The UI set registers its document in its `#[native_module]` function, and `theme_keys!` makes a typed key of each
 token it declares, in modules by the token's path:
@@ -811,62 +833,66 @@ reset_tokens([keys::ACTION.name()]); // the theme's action again
   `type_scale::GUTTER`); a token without a path is named after its name (`ACTION`).
 - `tokens()` says what the active document declares: each name's kind (`kind_of`), path (`path_of`) and doc
   (`doc_of`), the token at a path (`name_at`) and every name (`names()`).
-- Code that does not know the app's names, such as `nsh_base`'s components, reads roles instead.
+- Code that does not know the app's names, such as `nsh_base`'s components, draws with a look instead.
 
-**Roles.** NSH's own parts draw with roles, constants of the crate that draws with them (`nsh_base::role`: `POPOVER`,
-`PRIMARY`, `BORDER`, `RADIUS`, `FONT_SANS`, …; [Theme roles](../modules/nsh-base.md#theme-roles)). A role is a name
-and the kind of token it reads, in its type: `Role` reads a color (an `Hsla`), `NumberRole` a number, `FontRole` a
-font, and `Role<Typography>`, `Role<Arc<[BoxShadow]>>` and the like the other kinds. A document's `"roles"` maps
-roles onto its tokens, a token of the kind the role reads, so `nsh_base`'s `theme()` fields and components, the tab
-bar, the platforms' menus and alerts, and the default font draw with the document's tokens: above, `theme().popover`
-is the design system's `surface-overlay` and `theme().primary` its `action`. Without a mapping a role reads the token
-of its own name. A token may play several roles (`"card": "surface", "popover": "surface"`): a design system with one
-surface for cards and popovers maps both onto it, and both follow every change of it. A role is played by one token.
+**Looks.** A component library draws with a look, a struct of concrete values such as `nsh_base`'s `BaseLook`
+(`popover`, `primary`, `radius`, `font_sans`, …; [What NSH draws with](../modules/nsh-base.md#what-nsh-draws-with)), and
+`theme()` gives the one to draw with. An app binds its theme to a look in one of two ways:
 
-- A role resolves in the active document alone, `nsh_base`'s as any library's: a document that neither maps one of
-  nsh-base's roles nor has a token of its name gives it nothing, and `theme()` draws that color transparent and the
-  `radius` as 0. nsh-base's default document is a theme only while it is the active one.
-- A mapping onto a token the theme does not have, or of another kind than the role reads, is reported and left out,
-  and the role reads what it would without it (a patch's mapping falls back on the document's).
-- `role(role::POPOVER)` reads a role where it is used, typed (`Option<Hsla>` for a color's), and outside a
-  [`ThemeScope`](../modules/nsh.md#themescope) runs again only when its token or its mapping changes; `tokens().role(..)`
-  reads it from tokens in hand. `theme()` reads its fields the same way: what reads it runs again when one of its
-  roles changes, and not for a token none of them reads.
-
-A crate with components of its own declares its roles, and lists them in its registry, mapped by a theme or not, so
-the toolchain and the theme's checks know them: `registry.roles(role::all())`, where
+- **By name.** Without a provider, `theme()` reads the theme's tokens of its fields' names: `popover_foreground` is the
+  token `popover-foreground`. A field the theme has no token for keeps the look's default, shadcn's light `neutral`
+  value. A theme with names of its own adds those names as references, as `popover` and `primary` do above; one
+  surface for cards and popovers is two references to it.
+- **With a provider.** `BaseLookProvider` gives a whole look, made from whatever the app has:
 
 ```rust
-pub mod role {
-    use nsh_core::element::{NumberRole, Role};
+use std::sync::Arc;
 
-    nsh_core::roles! {
-        /// A banner's surface.
-        pub BANNER: Role = "banner" required,
-        /// How round a chip is.
-        pub CHIP_RADIUS: NumberRole = "chip-radius",
+use nsh_base::{BaseLook, BaseLookProvider};
+use nsh_core::prelude::*;
+
+struct DsLook;
+
+impl BaseLookProvider for DsLook {
+    fn base(&self) -> Arc<BaseLook> {
+        Arc::new(BaseLook {
+            popover: keys::surface::OVERLAY.get().unwrap_or_default(),
+            primary: keys::ACTION.get().unwrap_or_default(),
+            ..BaseLook::default()
+        })
     }
 }
+
+// The whole app, on its root.
+Root::of::<App>().look_provider::<dyn BaseLookProvider>(Arc::new(DsLook));
+// Or what one component renders, from its body.
+provide_look_provider::<dyn BaseLookProvider>(Arc::new(DsLook));
 ```
 
-writes the constants with `all()` beside them, each with its doc and kind. `required` marks a role every theme should
-map: a theme that does not is warned of when it loads. Two sets that list one role with different kinds keep the
-first, with a warning. `nsh/base` lists its own: 48 roles, none required.
+- What reads `theme()` runs again when a token the look was read from changes, or when another provider is set
+  (`set_look_provider`, `clear_look_provider`). A provider in a component's subtree wins over the surface's.
+- The default font, the tab bar and the platforms' menus and alerts draw with the core's own look, `CoreLook`, the same
+  way: the tokens of its fields' names (`popover`, `primary`, `font-sans`, …), or a `CoreLookProvider`
+  (`nsh_core::element`).
+
+A crate with components of its own does the same: a look struct with a `Default` that needs no theme, a provider trait,
+and a function that reads `use_look_provider::<dyn ChipLookProvider>()` and falls back on tokens or on the default. It
+describes its looks to tools with `registry.look_schemas(..)`, a `ComponentLookSchema` per component: the axes its look
+varies by (`variant`, `size`) and the fields with their types and docs.
 
 **One document at a time.** The app's document (`nsh.json`'s `"theme"`, `Root::theme`, or `set_theme`'s) is the
 theme; without one, the first UI set's that registers one; without any, nsh-base's default. Documents are never
 merged, and a token of a document that is not active is read nowhere: an app that adds tokens of its own to a design
 system's (`odds-up` for a betting app) ships one document with both. A document that says what it cannot (a kind
-there is not, a value of another kind, a role mapped onto a token of another kind) loads with its good entries and
+there is not, a value of another kind, a reference to a token of another kind) loads with its good entries and
 reports the rest.
 
 **The app's overrides.** A patch, `Root::theme_overrides(json)` on the app's root, changes tokens of the theme by
-name, and its `"roles"` maps roles onto other tokens:
+name:
 
 ```json
 {
-  "values": { "surface-overlay": "#fafafa", "action": "#e11d48", "radius-card": 12 },
-  "roles": { "warning": "status-caution" }
+  "values": { "surface-overlay": "#fafafa", "action": "#e11d48", "radius-card": 12 }
 }
 ```
 
