@@ -1332,35 +1332,34 @@ mod tests {
         fn setup() -> Option<Split> {
             Some(("test/split", &[("__set", set_up), ("Badge", badges)]))
         }
-        let sets: [fn() -> Registry; 5] = [whole, set, whole, whole, whole];
-        let json = describe(&sets, &[split, none, other, fails, setup]);
+        let sets: [fn() -> Registry; 2] = [whole, set];
+        let json = describe(&sets, &[split, none]);
         // What any reader of the format reads.
         let made: Vec<Registry> = sets.iter().map(|set| set()).collect();
         assert_eq!(
             Description::from_json(&json).unwrap(),
             Description::of(&made)
         );
+        assert_eq!(
+            parts_from_json(&json).unwrap(),
+            [SetParts {
+                specifier: "test/split".into(),
+                parts: vec![
+                    part("__set", &["Stack"], true, &["test/split/charts"]),
+                    part("Badge", &["Badge"], false, &[]),
+                ],
+                split_changes: false,
+            }]
+        );
         let changes = SetParts {
             specifier: "test/split".into(),
             parts: Vec::new(),
             split_changes: true,
         };
-        assert_eq!(
-            parts_from_json(&json).unwrap(),
-            [
-                SetParts {
-                    specifier: "test/split".into(),
-                    parts: vec![
-                        part("__set", &["Stack"], true, &["test/split/charts"]),
-                        part("Badge", &["Badge"], false, &[]),
-                    ],
-                    split_changes: false,
-                },
-                changes.clone(),
-                changes.clone(),
-                changes,
-            ]
-        );
+        for bad in [other as fn() -> Option<Split>, fails, setup] {
+            let json = describe(&[whole], &[bad]);
+            assert_eq!(parts_from_json(&json).unwrap(), [changes.clone()]);
+        }
         // A set not split, and a description without parts, have none.
         let plain = Description::of(&[whole()]).to_json();
         assert!(parts_from_json(&plain).unwrap().is_empty());
