@@ -400,6 +400,7 @@ fn start(
     }
     #[cfg(windows)]
     crate::run::KillOnClose::prepare(&mut command);
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let (mut child, output) = match ui::quiet(&mut command) {
         Ok(spawned) => spawned,
         Err(e) => {
