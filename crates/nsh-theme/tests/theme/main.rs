@@ -3,6 +3,7 @@
 //! and `spec` (the examples of `docs/dev/theme-format.md`).
 
 mod document;
+mod layered;
 mod resolve;
 mod spec;
 

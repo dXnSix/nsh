@@ -1,9 +1,10 @@
-//! Component look providers and machine-readable look schemas.
+//! Component look providers and module default tokens.
 //!
 //! Component libraries (`nsh/core`, `nsh/base`, `my-lib/components`, etc.) define
 //! typed `*Look` structs of concrete values with sensible neutral `Default`
-//! implementations, plus a `*LookProvider` trait and a list of
-//! [`ComponentLookSchema`] entries registered via [`super::Registry::look_schemas`].
+//! implementations, plus a `*LookProvider` trait. Libraries that ship default
+//! component design tokens register [`ModuleTokens`] entries via
+//! [`super::Registry::module_tokens`].
 //!
 //! Apps and workspaces bind their design tokens to those looks by installing a
 //! provider:
@@ -29,109 +30,31 @@ use super::{
 };
 use crate::color::{Hsla, rgb};
 
-/// The kind of value a [`LookFieldSchema`] accepts in a `*.look.json` mapping.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LookFieldType {
-    /// A color (`Hsla` / `#RRGGBB` / `#RRGGBBAA`).
-    Color,
-    /// A numeric length or unitless number (`f32`).
-    Number,
-    /// A typography style (`Typography`).
-    Typography,
-    /// A font family list (`Arc<str>`).
-    Font,
-    /// A box shadow stack (`Arc<[BoxShadow]>`).
-    Shadow,
-    /// A blur radius/kind (`Blur`).
-    Blur,
-    /// A border color/width/style (`Border`).
-    Border,
-}
-
-/// One style axis a component's look varies across (e.g. `variant`, `size`,
-/// `outlined`, `disabled`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Default design tokens shipped by a component library / module, registered
+/// via [`super::Registry::module_tokens`] and serialized in
+/// `.nsh/rust/description.json` under `"moduleTokens"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LookAxisSchema {
-    /// The axis key used in `when` predicates (e.g. `"variant"`, `"size"`).
-    pub name: String,
-    /// Allowed values for this axis (e.g. `["neutral", "primary"]` or `["false", "true"]`).
-    pub values: Vec<String>,
+pub struct ModuleTokens {
+    /// Package / library identifier (e.g. `"my-components"`, `"my-editor"`).
+    pub module: String,
+    /// Human-readable label shown in token tools (e.g. `"My Components"`).
+    pub label: String,
+    /// Default `nsh-theme` `ThemeDocument` JSON string (base + optional light/dark/density modifiers).
+    pub theme_json: String,
 }
 
-impl LookAxisSchema {
-    /// Creates an axis schema with `name` and allowed `values`.
+impl ModuleTokens {
+    /// Creates a module default token registration.
     pub fn new(
-        name: impl Into<String>,
-        values: impl IntoIterator<Item = impl Into<String>>,
+        module: impl Into<String>,
+        label: impl Into<String>,
+        theme_json: impl Into<String>,
     ) -> Self {
         Self {
-            name: name.into(),
-            values: values.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
-/// One field of a component's `*Look` struct.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LookFieldSchema {
-    /// The camelCase JSON key in `set` (e.g. `"bg"`, `"bgHover"`, `"borderWidth"`).
-    pub name: String,
-    /// The expected value kind for this field.
-    pub field_type: LookFieldType,
-    /// Optional human-readable documentation for tooling and agents.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub doc: Option<String>,
-}
-
-impl LookFieldSchema {
-    /// Creates a field schema with `name` and `field_type`.
-    pub fn new(name: impl Into<String>, field_type: LookFieldType) -> Self {
-        Self {
-            name: name.into(),
-            field_type,
-            doc: None,
-        }
-    }
-
-    /// Attaches documentation to this field schema.
-    #[must_use]
-    pub fn with_doc(mut self, doc: impl Into<String>) -> Self {
-        self.doc = Some(doc.into());
-        self
-    }
-}
-
-/// Machine-readable description of a component's look axes and fields, exported
-/// in `.nsh/rust/description.json` under `"lookSchemas"`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ComponentLookSchema {
-    /// The library specifier (e.g. `"nsh/core"`, `"nsh/base"`, `"my-lib/components"`).
-    pub library: String,
-    /// The component name (e.g. `"Core"`, `"Base"`, `"Button"`, `"Select"`).
-    pub component: String,
-    /// Style axes queried when computing the component's look.
-    pub axes: Vec<LookAxisSchema>,
-    /// Concrete visual fields on the component's look struct.
-    pub fields: Vec<LookFieldSchema>,
-}
-
-impl ComponentLookSchema {
-    /// Creates a component look schema.
-    pub fn new(
-        library: impl Into<String>,
-        component: impl Into<String>,
-        axes: Vec<LookAxisSchema>,
-        fields: Vec<LookFieldSchema>,
-    ) -> Self {
-        Self {
-            library: library.into(),
-            component: component.into(),
-            axes,
-            fields,
+            module: module.into(),
+            label: label.into(),
+            theme_json: theme_json.into(),
         }
     }
 }
@@ -334,37 +257,6 @@ pub fn core_look_for(tokens: &Tokens) -> CoreLook {
     CoreLook::from_tokens(tokens)
 }
 
-/// Machine-readable look schema for NSH core (`nsh/core::Core`).
-pub fn core_look_schemas() -> Vec<ComponentLookSchema> {
-    vec![ComponentLookSchema::new(
-        "nsh/core",
-        "Core",
-        Vec::new(),
-        vec![
-            LookFieldSchema::new("popover", LookFieldType::Color)
-                .with_doc("Popovers, menus, tooltips, alerts."),
-            LookFieldSchema::new("popoverForeground", LookFieldType::Color)
-                .with_doc("Text on popovers."),
-            LookFieldSchema::new("primary", LookFieldType::Color)
-                .with_doc("The main action: buttons, the tab bar's and alerts' tint."),
-            LookFieldSchema::new("accent", LookFieldType::Color)
-                .with_doc("What is hovered or highlighted: menu items, list rows."),
-            LookFieldSchema::new("accentForeground", LookFieldType::Color)
-                .with_doc("Text on what is highlighted."),
-            LookFieldSchema::new("mutedForeground", LookFieldType::Color)
-                .with_doc("Secondary text: hints, captions, an alert's message."),
-            LookFieldSchema::new("border", LookFieldType::Color)
-                .with_doc("Borders and dividers."),
-            LookFieldSchema::new("destructive", LookFieldType::Color)
-                .with_doc("Destructive actions and errors."),
-            LookFieldSchema::new("fontSans", LookFieldType::Font)
-                .with_doc("The app's default font family."),
-            LookFieldSchema::new("fontMono", LookFieldType::Font)
-                .with_doc("The app's monospaced font family."),
-        ],
-    )]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,21 +270,19 @@ mod tests {
     }
 
     #[test]
-    fn look_schema_serializes_with_contract_casing() {
-        let schemas = core_look_schemas();
-        assert_eq!(schemas.len(), 1);
-        let json = serde_json::to_value(&schemas[0]).unwrap();
-        assert_eq!(json["library"], "nsh/core");
-        assert_eq!(json["component"], "Core");
-        assert_eq!(json["axes"], serde_json::json!([]));
-        assert_eq!(json["fields"][0]["name"], "popover");
-        assert_eq!(json["fields"][0]["fieldType"], "color");
-        assert_eq!(json["fields"][1]["name"], "popoverForeground");
-        assert_eq!(json["fields"][8]["name"], "fontSans");
-        assert_eq!(json["fields"][8]["fieldType"], "font");
+    fn module_tokens_serializes_with_contract_casing() {
+        let entry = ModuleTokens::new(
+            "example-kit",
+            "Example Kit",
+            r##"{ "tokens": { "kit.bg": { "kind": "color", "value": "#ffffff" } } }"##,
+        );
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["module"], "example-kit");
+        assert_eq!(json["label"], "Example Kit");
+        assert_eq!(json["themeJson"], entry.theme_json);
 
-        let round_trip: ComponentLookSchema = serde_json::from_value(json).unwrap();
-        assert_eq!(round_trip, schemas[0]);
+        let round_trip: ModuleTokens = serde_json::from_value(json).unwrap();
+        assert_eq!(round_trip, entry);
     }
 
     #[test]

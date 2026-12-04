@@ -117,6 +117,9 @@ pub(crate) struct Locked {
     /// Its TSX, by specifier (read by the bundler, `nsh_bundler::nshm`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub exports: BTreeMap<String, String>,
+    /// Its default theme document path, relative to its directory (`nsh_bundler::nshm::tokens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
     /// The packages it depends on.
@@ -677,6 +680,7 @@ fn finish(
             dir: rel,
             module: manifest.module.clone(),
             exports: manifest.exports.clone(),
+            tokens: manifest.tokens.clone(),
             platform: manifest.platform.clone(),
             dependencies,
         },
@@ -836,6 +840,7 @@ mod tests {
             dir: Some(format!("{name}/{version}")),
             module: None,
             exports: BTreeMap::new(),
+            tokens: None,
             platform: None,
             dependencies: deps.iter().map(|d| (*d).to_owned()).collect(),
         }
@@ -1282,6 +1287,58 @@ mod tests {
         )
         .unwrap();
         assert!(r.iter().all(|r| !r.own));
+        fs::remove_dir_all(&f.root).unwrap();
+    }
+
+    #[test]
+    fn tokens_path_persists_into_lock_and_reads_via_bundler() {
+        let mut f = fake("tokens-lock");
+        let app = f.root.join("app");
+        let pkg = f.root.join("design-kit");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::create_dir_all(pkg.join("tokens")).unwrap();
+        fs::write(pkg.join("src/index.tsx"), "export const x = 1;").unwrap();
+        fs::write(
+            pkg.join("tokens/default.theme.json"),
+            r##"{ "tokens": { "kit.bg": { "kind": "color", "value": "#ffffff" } } }"##,
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("nsh.json"),
+            r#"{
+                "name": "design-kit",
+                "version": "0.1.0",
+                "tokens": "tokens/default.theme.json",
+                "exports": { "design-kit": "src/index.tsx" }
+            }"#,
+        )
+        .unwrap();
+
+        let dep_kit = Dep {
+            name: "design-kit".to_owned(),
+            origin: Origin::Path("../design-kit".to_owned()),
+            req: None,
+            features: Vec::new(),
+            targets: Vec::new(),
+        };
+        let never = || -> anyhow::Result<Nsh> { panic!("asked for the nsh") };
+        let resolved = resolve(&app, &[dep_kit], &Lock::default(), &|_| false, &never, &mut f).unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(
+            resolved[0].locked.tokens.as_deref(),
+            Some("tokens/default.theme.json")
+        );
+
+        let lock = Lock::of(&resolved);
+        lock.write(&app).unwrap();
+        let reread = Lock::read(&app).unwrap();
+        assert_eq!(reread, lock);
+
+        let discovered = nsh_bundler::nshm::tokens(&app).unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].0, "design-kit");
+        assert!(discovered[0].1.ends_with("tokens/default.theme.json"));
         fs::remove_dir_all(&f.root).unwrap();
     }
 }

@@ -234,6 +234,40 @@ impl Tokens {
         (tokens, resolved.diagnostics.clone())
     }
 
+    /// Resolves `[Layer 1: module_defaults (base + module modifiers)]` →
+    /// `[Layer 2: workspace base tokens & module overrides]` →
+    /// `[Layer 3: workspace modifiers]`, wrapping [`nsh_theme::resolve_layered`].
+    pub fn resolve_layered(
+        module_defaults: &[&ThemeDocument],
+        workspace: &ThemeDocument,
+        selection: &std::collections::HashMap<String, String>,
+        color_mode_hint: Option<(&str, &str, &str)>,
+    ) -> (Tokens, Vec<nsh_theme::Diagnostic>) {
+        let (resolved, diagnostics) =
+            nsh_theme::resolve_layered(module_defaults, workspace, selection, color_mode_hint);
+        let composed = Arc::new(ThemeDocument::compose_layered(
+            module_defaults,
+            workspace,
+            selection,
+            color_mode_hint,
+        ));
+        let mut sel = Selection::new();
+        let mut keys: Vec<&String> = selection.keys().collect();
+        keys.sort();
+        for key in keys {
+            if let Some(value) = selection.get(key) {
+                sel.set(key.clone(), value.clone());
+            }
+        }
+        let layers = Arc::new(ThemeLayers {
+            document: composed,
+            selection: sel,
+            patches: Vec::new(),
+        });
+        let tokens = Tokens::from_resolved(&Arc::new(resolved), layers, None);
+        (tokens, diagnostics)
+    }
+
     /// The tokens of `layers`, and what resolving them gave.
     pub(crate) fn resolve_layers(layers: Arc<ThemeLayers>) -> (Tokens, Arc<Resolved>) {
         let resolved = Arc::new(nsh_theme::resolve(
@@ -656,3 +690,69 @@ const SAMPLE_COLORS: &[(&str, u32)] = &[
     ("popover", 0xffffff),
     ("popover-foreground", 0x0a0a0a),
 ];
+
+#[cfg(test)]
+mod layered_tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn tokens_resolve_layered_merges_module_and_workspace_layers() {
+        let module = nsh_theme::read(
+            r##"{
+                "name": "mod-kit",
+                "tokens": {
+                    "kit.bg": { "kind": "color", "value": "#ffffff", "hidden": true },
+                    "kit.fg": { "kind": "color", "value": "#111111", "hidden": true }
+                },
+                "modifiers": {
+                    "colorMode": {
+                        "default": "light",
+                        "contexts": {
+                            "light": {},
+                            "dark": { "kit.bg": "#18181b", "kit.fg": "#fafafa" }
+                        }
+                    }
+                },
+                "resolutionOrder": ["colorMode"]
+            }"##,
+        )
+        .document;
+        let workspace = nsh_theme::read(
+            r##"{
+                "name": "App",
+                "tokens": {
+                    "surface": { "kind": "color", "value": "#f4f4f5" },
+                    "kit.bg": { "kind": "color", "value": "{surface}", "hidden": true }
+                },
+                "modifiers": {
+                    "theme": {
+                        "default": "light",
+                        "contexts": {
+                            "light": {},
+                            "dark": { "surface": "#09090b" }
+                        }
+                    }
+                },
+                "resolutionOrder": ["theme"]
+            }"##,
+        )
+        .document;
+
+        let mut selection = HashMap::new();
+        selection.insert("theme".to_owned(), "dark".to_owned());
+
+        let (tokens, diags) = Tokens::resolve_layered(
+            &[&module],
+            &workspace,
+            &selection,
+            Some(("theme", "light", "dark")),
+        );
+        assert!(diags.is_empty(), "{diags:#?}");
+        assert_eq!(tokens.color("kit.bg"), Some(crate::color::rgb(0x09090b).into()));
+        assert_eq!(tokens.color("kit.fg"), Some(crate::color::rgb(0xfafafa).into()));
+        assert_eq!(tokens.kind_of("kit.fg"), Some(ValueType::Color));
+        assert_eq!(tokens.modifier("theme"), Some("dark"));
+    }
+}

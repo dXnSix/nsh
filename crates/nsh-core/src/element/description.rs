@@ -19,11 +19,11 @@
 
 use serde_json::{Map, Value, json};
 
-use super::{ComponentLookSchema, Registry};
+use super::{ModuleTokens, Registry};
 
 /// The version of the JSON format of a [`Description`]: bumped whenever
 /// what it holds or means changes.
-pub const FORMAT: u32 = 9;
+pub const FORMAT: u32 = 10;
 
 /// The version of nsh-core that writes descriptions: the version of nsh
 /// the app's crates were built with.
@@ -125,8 +125,8 @@ pub struct SetDescription {
     /// ([`Registry::theme_document`]), then its fallbacks
     /// ([`Registry::fallback_theme_document`]), marked.
     pub theme_documents: Vec<ThemeDocumentDescription>,
-    /// The component look schemas its components export ([`Registry::look_schemas`]).
-    pub look_schemas: Vec<ComponentLookSchema>,
+    /// The default module tokens this set exports ([`Registry::module_tokens`]).
+    pub module_tokens: Vec<ModuleTokens>,
     /// The class extensions it registers ([`Registry::class_extension`]):
     /// the methods `.nsh/types` adds to its classes' other declarations.
     pub class_extensions: Vec<ClassExtensionDescription>,
@@ -257,27 +257,16 @@ pub fn component_clash(sets: &[SetDescription]) -> Option<String> {
     None
 }
 
-/// The component look schemas `sets` export together with NSH core's own
-/// ([`super::core_look_schemas`]), deduplicated by `(library, component)` and
-/// sorted.
-pub fn look_schemas(sets: &[SetDescription]) -> Vec<ComponentLookSchema> {
-    let mut out: Vec<ComponentLookSchema> = Vec::new();
-    for schema in super::core_look_schemas()
-        .into_iter()
-        .chain(sets.iter().flat_map(|s| s.look_schemas.iter().cloned()))
-    {
-        if !out
-            .iter()
-            .any(|s| s.library == schema.library && s.component == schema.component)
-        {
-            out.push(schema);
+/// The module default tokens `sets` export, deduplicated by `module` and
+/// sorted by `module`.
+pub fn module_tokens(sets: &[SetDescription]) -> Vec<ModuleTokens> {
+    let mut out: Vec<ModuleTokens> = Vec::new();
+    for mt in sets.iter().flat_map(|s| s.module_tokens.iter().cloned()) {
+        if !out.iter().any(|existing| existing.module == mt.module) {
+            out.push(mt);
         }
     }
-    out.sort_by(|a, b| {
-        a.library
-            .cmp(&b.library)
-            .then_with(|| a.component.cmp(&b.component))
-    });
+    out.sort_by(|a, b| a.module.cmp(&b.module));
     out
 }
 
@@ -411,7 +400,7 @@ impl SetDescription {
                         .map(|(_, json)| ThemeDocumentDescription::new(json, true)),
                 )
                 .collect(),
-            look_schemas: registry.registered_look_schemas().to_vec(),
+            module_tokens: registry.registered_module_tokens().to_vec(),
             class_extensions: ClassExtensionDescription::of(registry),
             class_types: registry
                 .class_specs()
@@ -460,7 +449,7 @@ impl SetDescription {
                 "json": d.json,
                 "fallback": d.fallback,
             })).collect::<Vec<_>>(),
-            "lookSchemas": self.look_schemas,
+            "moduleTokens": self.module_tokens,
             "classExtensions": self.class_extensions.iter().map(|e| json!({
                 "class": e.class,
                 "classType": e.class_type,
@@ -557,12 +546,12 @@ impl SetDescription {
                     ))
                 })
                 .collect::<Result<Vec<_>, String>>()?,
-            look_schemas: array(set, "lookSchemas", &at)?
+            module_tokens: array(set, "moduleTokens", &at)?
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
-                    serde_json::from_value::<ComponentLookSchema>(s.clone())
-                        .map_err(|e| format!("{at}.lookSchemas[{i}]: {e}"))
+                    serde_json::from_value::<ModuleTokens>(s.clone())
+                        .map_err(|e| format!("{at}.moduleTokens[{i}]: {e}"))
                 })
                 .collect::<Result<Vec<_>, String>>()?,
             class_extensions: array(set, "classExtensions", &at)?
@@ -661,8 +650,8 @@ pub struct Description {
     pub nsh: String,
     /// The sets.
     pub sets: Vec<SetDescription>,
-    /// All component look schemas exported by core and the described sets.
-    pub look_schemas: Vec<ComponentLookSchema>,
+    /// All module default tokens exported by the described sets, deduplicated by `module`.
+    pub module_tokens: Vec<ModuleTokens>,
 }
 
 impl Description {
@@ -684,11 +673,11 @@ impl Description {
                 ..SetDescription::from(set)
             })
             .collect();
-        let look_schemas = look_schemas(&sets);
+        let module_tokens = module_tokens(&sets);
         Description {
             nsh: VERSION.to_owned(),
             sets,
-            look_schemas,
+            module_tokens,
         }
     }
 
@@ -698,7 +687,7 @@ impl Description {
             "format": FORMAT,
             "nsh": self.nsh,
             "sets": self.sets.iter().map(SetDescription::to_value).collect::<Vec<_>>(),
-            "lookSchemas": self.look_schemas,
+            "moduleTokens": self.module_tokens,
         })
         .to_string()
     }
@@ -723,22 +712,22 @@ impl Description {
             .enumerate()
             .map(|(i, set)| SetDescription::from_value(set, &format!("sets[{i}]")))
             .collect::<Result<Vec<_>, String>>()?;
-        let look_schemas = match doc.get("lookSchemas") {
+        let module_tokens = match doc.get("moduleTokens") {
             Some(Value::Array(items)) => items
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
-                    serde_json::from_value::<ComponentLookSchema>(s.clone())
-                        .map_err(|e| format!("the description.lookSchemas[{i}]: {e}"))
+                    serde_json::from_value::<ModuleTokens>(s.clone())
+                        .map_err(|e| format!("the description.moduleTokens[{i}]: {e}"))
                 })
                 .collect::<Result<Vec<_>, String>>()?,
-            Some(_) => return Err("the description: no list lookSchemas".to_owned()),
-            None => look_schemas(&sets),
+            Some(_) => return Err("the description: no list moduleTokens".to_owned()),
+            None => module_tokens(&sets),
         };
         Ok(Description {
             nsh: string(doc, "nsh", "the description")?,
             sets,
-            look_schemas,
+            module_tokens,
         })
     }
 }
@@ -1036,7 +1025,7 @@ mod theme_documents {
         let sets = vec![set("ds/native", DS)];
         let doc = Description {
             nsh: VERSION.into(),
-            look_schemas: look_schemas(&sets),
+            module_tokens: module_tokens(&sets),
             sets,
         };
         let text = doc.to_json();
@@ -1067,84 +1056,61 @@ mod theme_documents {
     }
 }
 
-/// The component look schemas a UI set lists ([`Registry::look_schemas`]): in
-/// its description, read back from JSON, and merged with the core's for the
-/// toolchain.
+/// The module default tokens a UI set lists ([`Registry::module_tokens`]): in
+/// its description, read back from JSON, and deduplicated by `module`.
 #[cfg(test)]
-mod set_look_schemas {
+mod set_module_tokens {
     use super::*;
-    use crate::element::{ComponentLookSchema, LookAxisSchema, LookFieldSchema, LookFieldType};
+    use crate::element::ModuleTokens;
 
-    fn banner_schema() -> ComponentLookSchema {
-        ComponentLookSchema {
-            library: "test/kit".into(),
-            component: "Banner".into(),
-            axes: vec![LookAxisSchema {
-                name: "tone".into(),
-                values: vec!["info".into(), "warn".into()],
-            }],
-            fields: vec![
-                LookFieldSchema {
-                    name: "background".into(),
-                    field_type: LookFieldType::Color,
-                    doc: Some("A banner's surface.".into()),
-                },
-                LookFieldSchema {
-                    name: "radius".into(),
-                    field_type: LookFieldType::Number,
-                    doc: Some("How round a banner is.".into()),
-                },
-            ],
-        }
+    fn kit_tokens() -> ModuleTokens {
+        ModuleTokens::new(
+            "test-kit",
+            "Test Kit",
+            r##"{ "tokens": { "kit.bg": { "kind": "color", "value": "#ffffff", "hidden": true } } }"##,
+        )
     }
 
     fn set() -> Registry {
         let mut registry = Registry::ui_set("test/kit");
-        registry.look_schemas([banner_schema()]);
+        registry.module_tokens(kit_tokens());
         registry
     }
 
     #[test]
-    fn a_sets_look_schemas_are_in_its_description() {
+    fn a_sets_module_tokens_are_in_its_description() {
         let described = SetDescription::of(&set()).unwrap();
-        assert_eq!(described.look_schemas, [banner_schema()]);
+        assert_eq!(described.module_tokens, [kit_tokens()]);
     }
 
     #[test]
-    fn the_look_schemas_survive_the_json() {
+    fn the_module_tokens_survive_the_json() {
         let registry = set();
         let json = Description::of(std::slice::from_ref(&registry)).to_json();
         let read = Description::from_json(&json).unwrap();
         assert_eq!(
-            read.sets[0].look_schemas,
-            SetDescription::of(&registry).unwrap().look_schemas
+            read.sets[0].module_tokens,
+            SetDescription::of(&registry).unwrap().module_tokens
         );
-        assert!(
-            read.look_schemas
-                .iter()
-                .any(|s| s.library == "nsh/core" && s.component == "Core")
-        );
-        assert!(
-            read.look_schemas
-                .iter()
-                .any(|s| s.library == "test/kit" && s.component == "Banner")
-        );
+        assert_eq!(read.module_tokens, [kit_tokens()]);
     }
 
     #[test]
-    fn the_toolchain_has_the_cores_schemas_and_every_sets_once() {
+    fn the_toolchain_deduplicates_module_tokens_by_module() {
         let mut other = Registry::ui_set("test/other");
-        other.look_schemas([banner_schema()]);
+        other.module_tokens(kit_tokens());
+        other.module_tokens(ModuleTokens::new(
+            "alpha-kit",
+            "Alpha Kit",
+            r##"{ "tokens": {} }"##,
+        ));
         let sets = [
             SetDescription::of(&set()).unwrap(),
             SetDescription::of(&other).unwrap(),
         ];
-        let all = look_schemas(&sets);
-        let keys: Vec<(&str, &str)> = all
-            .iter()
-            .map(|s| (s.library.as_str(), s.component.as_str()))
-            .collect();
-        assert_eq!(keys, [("nsh/core", "Core"), ("test/kit", "Banner")]);
+        let all = module_tokens(&sets);
+        let keys: Vec<&str> = all.iter().map(|mt| mt.module.as_str()).collect();
+        assert_eq!(keys, ["alpha-kit", "test-kit"]);
     }
 }
 

@@ -14,11 +14,11 @@
 //! remains. It costs O(tokens + references + patch entries) per run, and
 //! runs once per change, never per read.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::{
     diagnostic::{Diagnostic, code, pointer},
-    document::{Map, ThemeDocument},
+    document::{Map, Modifier, ThemeDocument, Token},
     json::Json,
     read::{RefProblem, bad_value, check_references, reference_diagnostic, undeclared},
     value::{self, Value, ValueType},
@@ -186,6 +186,9 @@ pub struct Resolved {
     /// `unknown-context`, `reference-missing` and `reference-cycle`.
     pub diagnostics: Vec<Diagnostic>,
 }
+
+/// Alias for [`Resolved`], used by [`resolve_layered`].
+pub type ResolvedTheme = Resolved;
 
 /// What differs between two [`Resolved`]s.
 #[non_exhaustive]
@@ -356,6 +359,369 @@ pub fn resolve(document: &ThemeDocument, selection: &Selection, patches: &[&Patc
         layer += 1;
     }
 
+    resolve_stacks(tokens, &mut stacks, diagnostics)
+}
+
+/// Resolves `[Layer 1: module_defaults (base + module modifiers)]` →
+/// `[Layer 2: workspace base tokens & module overrides]` →
+/// `[Layer 3: workspace modifiers]`.
+///
+/// - **Layer 1:** For each module default document, pushes its base tokens and
+///   then its own modifier contexts in its `resolution_order`. Each module
+///   modifier picks a context by matching `selection` on exact modifier name,
+///   else matching `color_mode_hint`'s light/dark role, else falling back to
+///   the module modifier's `default` context.
+/// - **Layer 2:** Overlays `workspace.tokens` on top of Layer 1, so a single
+///   workspace base alias (e.g. `{surface.panel}`) overrides Layer 1's module
+///   default and is never clobbered by Layer 1's module modifiers.
+/// - **Layer 3:** Applies `workspace.modifiers` in `workspace.resolution_order`
+///   according to `selection`, then resolves all `{alias}` chains across the
+///   merged map with cycle and missing-reference diagnostics.
+///
+/// `color_mode_hint`: optional `(workspace_modifier_name, light_ctx, dark_ctx)`
+/// so a workspace using e.g. `theme: light/dark` still activates a module's
+/// `colorMode: light/dark`.
+pub fn resolve_layered(
+    module_defaults: &[&ThemeDocument],
+    workspace: &ThemeDocument,
+    selection: &HashMap<String, String>,
+    color_mode_hint: Option<(&str, &str, &str)>,
+) -> (ResolvedTheme, Vec<Diagnostic>) {
+    // Build merged token declarations (Layer 1 modules in order, overlaid by Layer 2 workspace).
+    let mut tokens: Map<Token> = Map::new();
+    for module_doc in module_defaults {
+        for (name, token) in module_doc.tokens.iter() {
+            tokens.insert(name, token.clone());
+        }
+    }
+    for (name, token) in workspace.tokens.iter() {
+        tokens.insert(name, token.clone());
+    }
+
+    let mut diagnostics = Vec::new();
+    let mut stacks: Vec<Vec<Entry>> = (0..tokens.len()).map(|_| Vec::new()).collect();
+    let none = HashSet::new();
+
+    let push_entry = |index: usize,
+                      entry: Entry,
+                      ty: ValueType,
+                      what: &str,
+                      stacks: &mut [Vec<Entry>],
+                      diagnostics: &mut Vec<Diagnostic>| {
+        if value::validate(ty, &entry.value).is_err() {
+            return;
+        }
+        match check_references(ty, &entry.value, &tokens, &none) {
+            Ok(()) => stacks[index].push(entry),
+            Err(problem @ RefProblem::Missing(_)) => {
+                diagnostics.extend(reference_diagnostic(problem, &entry.pointer, what));
+            }
+            Err(_) => {}
+        }
+    };
+
+    let mut layer = 0usize;
+
+    // Layer 1: Module defaults (each module's base tokens + its own modifiers).
+    for module_doc in module_defaults {
+        let mod_label = module_doc.name.as_deref().unwrap_or("module");
+        for (position, (name, token)) in module_doc.tokens.iter().enumerate() {
+            let Some(index) = tokens.position(name) else {
+                continue;
+            };
+            let Some((_, merged)) = tokens.get_index(index) else {
+                continue;
+            };
+            if merged.value_type != token.value_type {
+                continue;
+            }
+            let entry = Entry {
+                rank: (layer, position),
+                value: token.value.clone(),
+                pointer: pointer(["tokens", name]),
+                place: format!("module `{mod_label}` default"),
+            };
+            push_entry(
+                index,
+                entry,
+                merged.value_type,
+                &format!("token `{name}` in module `{mod_label}`"),
+                &mut stacks,
+                &mut diagnostics,
+            );
+        }
+        layer += 1;
+
+        let mut seen = HashSet::new();
+        for modifier_name in &module_doc.resolution_order {
+            if !seen.insert(modifier_name.as_str()) {
+                continue;
+            }
+            let Some(modifier) = module_doc.modifiers.get(modifier_name) else {
+                continue;
+            };
+            let context_name =
+                pick_module_context(modifier_name, modifier, workspace, selection, color_mode_hint);
+            let Some(context) = modifier.contexts.get(context_name) else {
+                continue;
+            };
+            for (position, (token_name, value)) in context.values.iter().enumerate() {
+                let Some(index) = tokens.position(token_name) else {
+                    continue;
+                };
+                let Some((_, merged)) = tokens.get_index(index) else {
+                    continue;
+                };
+                if let Some(mod_tok) = module_doc.tokens.get(token_name)
+                    && mod_tok.value_type != merged.value_type
+                {
+                    continue;
+                }
+                let place = format!(
+                    "context `{context_name}` of modifier `{modifier_name}` in module `{mod_label}`"
+                );
+                let entry = Entry {
+                    rank: (layer, position),
+                    value: value.clone(),
+                    pointer: pointer([
+                        "modifiers",
+                        modifier_name,
+                        "contexts",
+                        context_name,
+                        token_name,
+                    ]),
+                    place: place.clone(),
+                };
+                push_entry(
+                    index,
+                    entry,
+                    merged.value_type,
+                    &format!("token `{token_name}` in {place}"),
+                    &mut stacks,
+                    &mut diagnostics,
+                );
+            }
+            layer += 1;
+        }
+    }
+
+    // Layer 2: Workspace base tokens & module overrides.
+    for (position, (name, token)) in workspace.tokens.iter().enumerate() {
+        let Some(index) = tokens.position(name) else {
+            continue;
+        };
+        let entry = Entry {
+            rank: (layer, position),
+            value: token.value.clone(),
+            pointer: pointer(["tokens", name]),
+            place: "its own value".to_owned(),
+        };
+        push_entry(
+            index,
+            entry,
+            token.value_type,
+            &format!("token `{name}`"),
+            &mut stacks,
+            &mut diagnostics,
+        );
+    }
+    layer += 1;
+
+    // Layer 3: Workspace modifiers in workspace.resolution_order.
+    let mut seen = HashSet::new();
+    for modifier_name in &workspace.resolution_order {
+        if !seen.insert(modifier_name.as_str()) {
+            continue;
+        }
+        let Some(modifier) = workspace.modifiers.get(modifier_name) else {
+            continue;
+        };
+        let picked = selection.get(modifier_name).map(String::as_str);
+        let context_name = match picked {
+            Some(pick) if modifier.contexts.contains_key(pick) => pick,
+            Some(pick) => {
+                diagnostics.push(Diagnostic::warning(
+                    code::UNKNOWN_CONTEXT,
+                    pointer(["modifiers", modifier_name]),
+                    format!(
+                        "Modifier `{modifier_name}` has no context `{pick}`; its default `{}` is used.",
+                        modifier.default
+                    ),
+                ));
+                modifier.default.as_str()
+            }
+            None => modifier.default.as_str(),
+        };
+        let Some(context) = modifier.contexts.get(context_name) else {
+            continue;
+        };
+        for (position, (token_name, value)) in context.values.iter().enumerate() {
+            let Some(index) = tokens.position(token_name) else {
+                continue;
+            };
+            let Some((_, merged)) = tokens.get_index(index) else {
+                continue;
+            };
+            let place = format!("context `{context_name}` of modifier `{modifier_name}`");
+            let entry = Entry {
+                rank: (layer, position),
+                value: value.clone(),
+                pointer: pointer([
+                    "modifiers",
+                    modifier_name,
+                    "contexts",
+                    context_name,
+                    token_name,
+                ]),
+                place: place.clone(),
+            };
+            push_entry(
+                index,
+                entry,
+                merged.value_type,
+                &format!("token `{token_name}` in {place}"),
+                &mut stacks,
+                &mut diagnostics,
+            );
+        }
+        layer += 1;
+    }
+
+    let resolved = resolve_stacks(&tokens, &mut stacks, diagnostics);
+    let diags = resolved.diagnostics.clone();
+    (resolved, diags)
+}
+
+impl ThemeDocument {
+    /// Composes `module_defaults` (Layer 1, with matched module modifier contexts
+    /// applied) beneath `workspace` (Layer 2 tokens + Layer 3 modifiers) into a
+    /// merged `ThemeDocument` for metadata lookup (token kinds, paths, docs,
+    /// `hidden`, `scopes`, and workspace modifiers).
+    pub fn compose_layered(
+        module_defaults: &[&ThemeDocument],
+        workspace: &ThemeDocument,
+        selection: &HashMap<String, String>,
+        color_mode_hint: Option<(&str, &str, &str)>,
+    ) -> ThemeDocument {
+        let mut doc = ThemeDocument::new();
+        doc.name = workspace.name.clone();
+        for module_doc in module_defaults {
+            for (name, token) in module_doc.tokens.iter() {
+                doc.tokens.insert(name, token.clone());
+            }
+            let mut seen = HashSet::new();
+            for modifier_name in &module_doc.resolution_order {
+                if !seen.insert(modifier_name.as_str()) {
+                    continue;
+                }
+                let Some(modifier) = module_doc.modifiers.get(modifier_name) else {
+                    continue;
+                };
+                let context_name = pick_module_context(
+                    modifier_name,
+                    modifier,
+                    workspace,
+                    selection,
+                    color_mode_hint,
+                );
+                let Some(context) = modifier.contexts.get(context_name) else {
+                    continue;
+                };
+                for (token_name, value) in context.values.iter() {
+                    if let Some(tok) = doc.tokens.get_mut(token_name) {
+                        tok.value = value.clone();
+                    }
+                }
+            }
+        }
+        for (name, token) in workspace.tokens.iter() {
+            doc.tokens.insert(name, token.clone());
+        }
+        doc.modifiers = workspace.modifiers.clone();
+        doc.resolution_order = workspace.resolution_order.clone();
+        doc
+    }
+}
+
+fn find_context_key<'a>(modifier: &'a Modifier, target: &str) -> Option<&'a str> {
+    if modifier.contexts.contains_key(target) {
+        return modifier.contexts.keys().find(|&k| k == target);
+    }
+    modifier
+        .contexts
+        .keys()
+        .find(|&k| k.eq_ignore_ascii_case(target))
+}
+
+fn pick_module_context<'a>(
+    mod_name: &str,
+    modifier: &'a Modifier,
+    workspace: &ThemeDocument,
+    selection: &HashMap<String, String>,
+    color_mode_hint: Option<(&str, &str, &str)>,
+) -> &'a str {
+    // 1. Exact modifier name match in selection.
+    if let Some(pick) = selection.get(mod_name) {
+        if let Some(found) = find_context_key(modifier, pick) {
+            return found;
+        }
+        if let Some((ws_mod, light_ctx, dark_ctx)) = color_mode_hint
+            && mod_name == ws_mod
+        {
+            if pick == light_ctx
+                && let Some(found) = find_context_key(modifier, "light")
+            {
+                return found;
+            }
+            if pick == dark_ctx
+                && let Some(found) = find_context_key(modifier, "dark")
+            {
+                return found;
+            }
+        }
+        return modifier.default.as_str();
+    }
+
+    // 2. Color-mode role match via color_mode_hint (e.g. workspace `theme: dark` -> module `colorMode: dark`).
+    if let Some((ws_mod, light_ctx, dark_ctx)) = color_mode_hint {
+        let ws_active = selection
+            .get(ws_mod)
+            .map(String::as_str)
+            .or_else(|| workspace.modifiers.get(ws_mod).map(|m| m.default.as_str()));
+        if let Some(ws_active) = ws_active {
+            let role = if ws_active == dark_ctx {
+                Some((dark_ctx, "dark"))
+            } else if ws_active == light_ctx {
+                Some((light_ctx, "light"))
+            } else {
+                None
+            };
+            if let Some((hint_ctx, canonical)) = role {
+                let has_color_pair = (find_context_key(modifier, "light").is_some()
+                    && find_context_key(modifier, "dark").is_some())
+                    || (find_context_key(modifier, light_ctx).is_some()
+                        && find_context_key(modifier, dark_ctx).is_some());
+                if has_color_pair {
+                    if let Some(found) = find_context_key(modifier, hint_ctx) {
+                        return found;
+                    }
+                    if let Some(found) = find_context_key(modifier, canonical) {
+                        return found;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Fallback to module modifier's default context.
+    modifier.default.as_str()
+}
+
+fn resolve_stacks(
+    tokens: &Map<Token>,
+    stacks: &mut [Vec<Entry>],
+    mut diagnostics: Vec<Diagnostic>,
+) -> Resolved {
     // 4. References, once, against the final values; a cycle loses its
     // highest entry until none remains. The walk's state survives a cycle's
     // break: a token already done never depends on one still on the walk,
@@ -368,8 +734,8 @@ pub fn resolve(document: &ThemeDocument, selection: &Selection, patches: &[&Patc
         }
         loop {
             visits[start] = Visit::Open(0);
-            walk.push((start, targets(document, &stacks, start), 0));
-            let Err(cycle) = advance(document, &stacks, &mut visits, &mut walk) else {
+            walk.push((start, targets(tokens, stacks, start), 0));
+            let Err(cycle) = advance(tokens, stacks, &mut visits, &mut walk) else {
                 break;
             };
             for (index, _, _) in walk.drain(..) {
@@ -436,8 +802,7 @@ enum Visit {
 type Step = (usize, Vec<Option<usize>>, usize);
 
 /// The tokens the top entry of `index`'s stack refers to.
-fn targets(document: &ThemeDocument, stacks: &[Vec<Entry>], index: usize) -> Vec<Option<usize>> {
-    let tokens = &document.tokens;
+fn targets(tokens: &Map<Token>, stacks: &[Vec<Entry>], index: usize) -> Vec<Option<usize>> {
     let (Some(entry), Some((_, token))) = (stacks[index].last(), tokens.get_index(index)) else {
         return Vec::new();
     };
@@ -454,12 +819,11 @@ fn targets(document: &ThemeDocument, stacks: &[Vec<Entry>], index: usize) -> Vec
 /// when the top entries form one, the walk left as it is. Iterative: no
 /// input recurses.
 fn advance(
-    document: &ThemeDocument,
+    tokens: &Map<Token>,
     stacks: &[Vec<Entry>],
     visits: &mut [Visit],
     walk: &mut Vec<Step>,
 ) -> Result<(), Vec<usize>> {
-    let tokens = &document.tokens;
     while let Some((index, deps, next)) = walk.last_mut() {
         if let Some(dep) = deps.get(*next).copied() {
             *next += 1;
@@ -471,7 +835,7 @@ fn advance(
                 }
                 Visit::New => {
                     visits[dep] = Visit::Open(walk.len());
-                    let dep_targets = targets(document, stacks, dep);
+                    let dep_targets = targets(tokens, stacks, dep);
                     walk.push((dep, dep_targets, 0));
                 }
             }

@@ -39,6 +39,15 @@ pub fn write(document: &ThemeDocument) -> String {
         if let Some(doc) = &token.doc {
             members.push(("doc".to_owned(), Json::String(doc.clone())));
         }
+        if token.hidden {
+            members.push(("hidden".to_owned(), Json::Bool(true)));
+        }
+        if !token.scopes.is_empty() {
+            members.push((
+                "scopes".to_owned(),
+                Json::Array(token.scopes.iter().cloned().map(Json::String).collect()),
+            ));
+        }
         Json::Object(members)
     });
     members.push(("tokens".to_owned(), tokens));

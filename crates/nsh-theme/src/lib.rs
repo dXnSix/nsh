@@ -53,7 +53,7 @@ pub mod write;
 pub use diagnostic::{Diagnostic, Severity, code};
 pub use document::{Context, Map, Modifier, ThemeDocument, Token};
 pub use read::{Read, check, object_members, read, read_patch};
-pub use resolve::{Changes, Patch, Resolved, Selection, resolve};
+pub use resolve::{Changes, Patch, Resolved, ResolvedTheme, Selection, resolve, resolve_layered};
 pub use value::{
     Blur, BlurKind, Border, BorderStyle, Color, Duration, Easing, EasingKeyword, Font, Gradient,
     GradientKind, GradientStop, LineHeight, Member, Shadow, ShadowLayer, Transition, Typography,

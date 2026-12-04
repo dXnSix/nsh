@@ -283,7 +283,10 @@ fn read_token(name: &str, entry: &Json, diagnostics: &mut Vec<Diagnostic>) -> Op
         return None;
     };
     for (key, _) in members {
-        if !matches!(key.as_str(), "kind" | "value" | "path" | "doc") {
+        if !matches!(
+            key.as_str(),
+            "kind" | "value" | "path" | "doc" | "hidden" | "scopes"
+        ) {
             diagnostics.push(unknown_member(
                 &["tokens", name, key],
                 &format!("token `{name}`"),
@@ -334,6 +337,55 @@ fn read_token(name: &str, entry: &Json, diagnostics: &mut Vec<Diagnostic>) -> Op
             return None;
         }
     };
+    let hidden = match entry.member("hidden") {
+        None => false,
+        Some(Json::Bool(flag)) => *flag,
+        Some(other) => {
+            diagnostics.push(Diagnostic::error(
+                code::BAD_VALUE,
+                at,
+                format!(
+                    "Token `{name}`'s `hidden` is {}, not a boolean; it is left out.",
+                    other.kind()
+                ),
+            ));
+            return None;
+        }
+    };
+    let scopes = match entry.member("scopes") {
+        None => Vec::new(),
+        Some(Json::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                match item {
+                    Json::String(scope) => out.push(scope.clone()),
+                    other => {
+                        diagnostics.push(Diagnostic::error(
+                            code::BAD_VALUE,
+                            pointer(["tokens", name, "scopes", &i.to_string()]),
+                            format!(
+                                "Item {i} of token `{name}`'s `scopes` is {}, not a string; it is left out.",
+                                other.kind()
+                            ),
+                        ));
+                        return None;
+                    }
+                }
+            }
+            out
+        }
+        Some(other) => {
+            diagnostics.push(Diagnostic::error(
+                code::BAD_VALUE,
+                at,
+                format!(
+                    "Token `{name}`'s `scopes` is {}, not an array; it is left out.",
+                    other.kind()
+                ),
+            ));
+            return None;
+        }
+    };
     let value = read_value(
         value_type,
         json,
@@ -347,6 +399,8 @@ fn read_token(name: &str, entry: &Json, diagnostics: &mut Vec<Diagnostic>) -> Op
         value,
         path,
         doc,
+        hidden,
+        scopes,
     })
 }
 

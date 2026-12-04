@@ -17,8 +17,8 @@ use std::{
 use nsh_core::{
     color::{Hsla, rgb, rgba},
     element::{
-        ComponentLookSchema, LookFieldSchema, LookFieldType, Memo, Owner, SharedString, Token,
-        Tokens, computed, scope_tokens, token, try_global, use_look_provider,
+        Memo, Owner, SharedString, Token, Tokens, computed, scope_tokens, token, try_global,
+        use_look_provider,
     },
     geometry::{Points, px},
 };
@@ -422,70 +422,6 @@ fn scoped(tokens: Arc<Tokens>) -> Arc<BaseLook> {
     })
 }
 
-/// The component look schema exported by `nsh/base` (`"nsh/base"`, `"Base"`).
-pub fn look_schemas() -> Vec<ComponentLookSchema> {
-    let field = |name: &str, field_type: LookFieldType, doc: &str| LookFieldSchema {
-        name: name.into(),
-        field_type,
-        doc: Some(doc.into()),
-    };
-    vec![ComponentLookSchema {
-        library: crate::SPECIFIER.into(),
-        component: "Base".into(),
-        axes: Vec::new(),
-        fields: vec![
-            field("background", LookFieldType::Color, "The app's background."),
-            field("foreground", LookFieldType::Color, "Text and icons on background."),
-            field("card", LookFieldType::Color, "Card surfaces."),
-            field("cardForeground", LookFieldType::Color, "Text on card surfaces."),
-            field("popover", LookFieldType::Color, "Popovers, menus, and tooltips."),
-            field("popoverForeground", LookFieldType::Color, "Text on popover surfaces."),
-            field("primary", LookFieldType::Color, "Primary action surface."),
-            field("primaryForeground", LookFieldType::Color, "Text on primary surfaces."),
-            field("secondary", LookFieldType::Color, "Secondary action surface."),
-            field("secondaryForeground", LookFieldType::Color, "Text on secondary surfaces."),
-            field("muted", LookFieldType::Color, "Muted surfaces."),
-            field("mutedForeground", LookFieldType::Color, "Secondary text, hints, and captions."),
-            field("accent", LookFieldType::Color, "Hovered or focused surfaces."),
-            field("accentForeground", LookFieldType::Color, "Text on accented surfaces."),
-            field("destructive", LookFieldType::Color, "Destructive actions and errors."),
-            field("border", LookFieldType::Color, "Borders and dividers."),
-            field("input", LookFieldType::Color, "Input borders."),
-            field("ring", LookFieldType::Color, "Focus rings."),
-            field("chart1", LookFieldType::Color, "Chart first series."),
-            field("chart2", LookFieldType::Color, "Chart second series."),
-            field("chart3", LookFieldType::Color, "Chart third series."),
-            field("chart4", LookFieldType::Color, "Chart fourth series."),
-            field("chart5", LookFieldType::Color, "Chart fifth series."),
-            field("sidebar", LookFieldType::Color, "Sidebar background."),
-            field("sidebarForeground", LookFieldType::Color, "Text on sidebar surfaces."),
-            field("sidebarPrimary", LookFieldType::Color, "Sidebar primary action."),
-            field("sidebarPrimaryForeground", LookFieldType::Color, "Text on sidebar primary."),
-            field("sidebarAccent", LookFieldType::Color, "Sidebar hovered or focused surface."),
-            field("sidebarAccentForeground", LookFieldType::Color, "Text on sidebar accent."),
-            field("sidebarBorder", LookFieldType::Color, "Sidebar borders."),
-            field("sidebarRing", LookFieldType::Color, "Sidebar focus rings."),
-            field("radius", LookFieldType::Number, "Base corner radius."),
-            field("fontSans", LookFieldType::Font, "Default sans font family."),
-            field("fontMono", LookFieldType::Font, "Monospaced font family."),
-            field("selection", LookFieldType::Color, "Text selection highlight."),
-            field("success", LookFieldType::Color, "Success status color."),
-            field("warning", LookFieldType::Color, "Warning status color."),
-            field("info", LookFieldType::Color, "Informational status color."),
-            field("highlight", LookFieldType::Color, "Search match and mark highlight."),
-            field("diffAdded", LookFieldType::Color, "Diff added lines color."),
-            field("diffDeleted", LookFieldType::Color, "Diff deleted lines color."),
-            field("syntaxComment", LookFieldType::Color, "Syntax comment color."),
-            field("syntaxKeyword", LookFieldType::Color, "Syntax keyword color."),
-            field("syntaxString", LookFieldType::Color, "Syntax string color."),
-            field("syntaxNumber", LookFieldType::Color, "Syntax number color."),
-            field("syntaxFunction", LookFieldType::Color, "Syntax function color."),
-            field("syntaxProperty", LookFieldType::Color, "Syntax property color."),
-            field("syntaxType", LookFieldType::Color, "Syntax type color."),
-        ],
-    }]
-}
-
 #[cfg(test)]
 mod tests {
     use nsh_core::element::description::SetDescription;
@@ -493,18 +429,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn base_look_schema_is_registered_on_registry() {
+    fn base_registry_emits_no_module_tokens() {
         let described = SetDescription::of(&crate::registry()).unwrap();
-        assert_eq!(described.look_schemas.len(), 1);
-        let schema = &described.look_schemas[0];
-        assert_eq!(schema.library, "nsh/base");
-        assert_eq!(schema.component, "Base");
-        assert!(schema.axes.is_empty());
-        assert_eq!(schema.fields.len(), 31 + 3 + 1 + 13);
-        assert!(schema.fields.iter().any(|f| f.name == "background" && f.field_type == LookFieldType::Color));
-        assert!(schema.fields.iter().any(|f| f.name == "radius" && f.field_type == LookFieldType::Number));
-        assert!(schema.fields.iter().any(|f| f.name == "fontSans" && f.field_type == LookFieldType::Font));
-        assert!(schema.fields.iter().any(|f| f.name == "fontMono" && f.field_type == LookFieldType::Font));
+        assert!(described.module_tokens.is_empty());
     }
 
     #[test]
