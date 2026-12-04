@@ -1086,7 +1086,7 @@ pub(crate) fn activate_design_live(surface: &Rc<Surface>, id: NodeId) {
             Err(err) => log::warn!("window: no composition for live design window: {err}"),
         }
     }
-    if !window.opened.get() && !window.closed.get() && !window.hidden.get() {
+    if !window.is_opened() && !window.closed.get() && !window.hidden.get() {
         first_show(surface, &window);
     }
     crate::gfx::set_cloaked(window.hwnd, false);
