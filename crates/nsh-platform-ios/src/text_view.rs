@@ -22,13 +22,13 @@ use objc2_core_graphics::{CGColor, CGContext};
 use objc2_core_text::{CTFont, CTRun, kCTFontAttributeName};
 use objc2_foundation::{
     NSArray, NSAttributedStringKey, NSComparisonResult, NSDictionary, NSInteger, NSObject,
-    NSObjectProtocol, NSRange, NSString,
+    NSObjectProtocol, NSRange, NSSet, NSString,
 };
 use objc2_ui_kit::{
-    NSWritingDirection, UIAccessibilityTraitStaticText, UIAccessibilityTraits, UIColor,
+    NSWritingDirection, UIAccessibilityTraitStaticText, UIAccessibilityTraits, UIColor, UIEvent,
     UIGraphicsGetCurrentContext, UIKeyInput, UIResponder, UITextInput, UITextInputDelegate,
     UITextInputTokenizer, UITextInputTraits, UITextLayoutDirection, UITextPosition, UITextRange,
-    UITextSelectionRect, UITextStorageDirection, UIView,
+    UITextSelectionRect, UITextStorageDirection, UITouch, UIView,
 };
 
 use crate::{
@@ -236,6 +236,13 @@ define_class!(
             self.selectable()
         }
 
+        #[unsafe(method(touchesBegan:withEvent:))]
+        fn touches_began(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
+            self.prepare_selection_haptic();
+            // SAFETY: calling the superclass implementation.
+            let _: () = unsafe { msg_send![super(self), touchesBegan: touches, withEvent: event] };
+        }
+
         #[unsafe(method(didMoveToWindow))]
         fn did_move_to_window(&self) {
             // SAFETY: calling the superclass implementation.
@@ -352,7 +359,7 @@ define_class!(
                 .ivars()
                 .color
                 .get()
-                .or_else(|| Some(self.ivars().transition.borrow().value()?.0));
+                .or_else(|| Some(self.ivars().transition.borrow().value()?.to_srgb_u32()));
             if color.is_some() {
                 // SAFETY: no auxiliary info.
                 unsafe { CGContext::begin_transparency_layer(c, None) };

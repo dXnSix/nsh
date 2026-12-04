@@ -3,11 +3,9 @@
 //!
 //! Both call the format's one implementation and restate none of its
 //! rules: `convert` nsh-core's converter (`theme_convert::convert`, section
-//! 12), `check` nsh-theme's reader and resolver, and the core's role table
-//! (`Tokens::resolve_with_roles`: the core's roles, the UI sets' and
-//! Tailwind's patterns, checked with `nsh_theme::check_roles`). Every
-//! diagnostic prints as `<severity> <code> <pointer>: <message>`, and the
-//! command exits 1 on any error or `role-unmapped`, else 0.
+//! 11), `check` nsh-theme's reader and resolver. Every diagnostic prints as
+//! `<severity> <code> <pointer>: <message>`, and the command exits 1 on any
+//! error, else 0.
 
 use std::{
     io::Write as _,
@@ -52,25 +50,22 @@ pub(crate) enum ThemeAction {
     /// Reads FILE (and with `--app` the app's `nsh.json`, its theme and its
     /// Rust crates, which it describes); writes nothing but the
     /// diagnostics, to standard output. A document is read, resolved at its
-    /// defaults, its references resolved under every combination of one
+    /// defaults, and its references resolved under every combination of one
     /// context per modifier (a cycle is reported with a combination that
-    /// makes it), and its roles checked. A patch is checked against the
-    /// app's active document: what it refuses of the patch, and what the
-    /// patch brings to resolving it and to its roles. Exits 1 on any error
-    /// or unmapped required role (`role-unmapped`), else 0.
+    /// makes it). A patch is checked against the app's active document: what
+    /// it refuses of the patch, and what the patch brings to resolving it.
+    /// Exits 1 on any error, else 0.
     Check {
         /// The theme document (or with `--patch`, the patch) to check.
         #[arg(value_name = "FILE")]
         file: PathBuf,
-        /// FILE is an override patch (`{ "values", "roles" }`), checked
+        /// FILE is an override patch (`{ "values" }`), checked
         /// against the active document of `--app`'s app, which it needs.
         #[arg(long, requires = "app")]
         patch: bool,
-        /// The app (its directory or entry) whose UI sets' roles the role
-        /// checks use, as its describe program lists them (default: the
-        /// roles of the core, `nsh/base` and Tailwind's patterns); with
-        /// `--patch`, also the app whose active document the patch is
-        /// checked against (`nsh.json`'s `"theme"`, else its sets').
+        /// The app (its directory or entry) whose active document `--patch`
+        /// checks the patch against (`nsh.json`'s `"theme"`, else its UI
+        /// sets', as its describe program lists them).
         #[arg(long, value_name = "DIR")]
         app: Option<PathBuf>,
     },

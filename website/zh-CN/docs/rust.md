@@ -175,6 +175,21 @@ fn window_bar() -> impl IntoElement {
 
 ## 文件和文件夹
 
+用 `nsh_core::data_dir()` 查找存放 SQLite 数据库等持久文件的目录，用 `nsh_core::cache_dir()` 查找
+存放可重新生成文件的目录。Rust 组件和 `#[native_module]` 中的同步、异步函数都可以调用这两个函数。
+
+两个路径都属于当前加载的 NSH 应用。数据目录与 `process.dataDir` 以及组件中调用的
+`nsh_core::prelude::data_dir()` 一致。缓存目录是所配置的缓存根目录下该应用的子目录。
+Android 上的默认路径分别为 `filesDir/nsh/<app id>` 和 `cacheDir/nsh/<app id>`。
+
+在 Web 上或未配置目录的无界面测试中，相应的函数返回 `None`。关闭磁盘缓存时，`cache_dir()` 返回 `None`。
+写入前请先创建目录。需要在后台任务中使用时，请先在引擎线程读取路径，再将返回的 `PathBuf` 传给后台任务。
+
+```rust
+let database = nsh_core::data_dir().map(|dir| dir.join("app.sqlite"));
+let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
+```
+
 在桌面平台上，Rust 代码可以显示系统的文件对话框，并把本地路径交给系统处理，
 每个结果都在任务中等待：`pick_paths` 接受 `OpenDialog`
 （`OpenDialog::files()`、`::folders()` 或 `::files_and_folders()`），`pick_save_path`
@@ -382,7 +397,10 @@ trait 是 TSX 对象为 Rust 实现的 TypeScript 接口：UI 集声明 `export 
 `this: Instance<AppBuilder>` 开头的函数就是 TSX 中 `AppBuilder` 的方法（`builder.addI18n((o) => …)`）；应用使用的某个 UI 集用
 `registry.class_extension::<I18nBuilder>()` 注册它之后，每个实例上都有这些方法，类的声明也会列出它们。开始监听的函数命名为
 `on(event, listener)`，返回 `Stop`（`Stop::new(|| …)`），TSX 得到的是停止监听的函数（`() => void`）；它只运行一次，在 TSX 调用它时，
-或在调用 `on` 的一方（组件，或热重载下模块的这次运行）消失时。事件处理函数
+或在调用 `on` 的一方（组件，或热重载下模块的这次运行）消失时。由 Rust 持有、全应用共享的状态（会话、同步引擎的状态）
+用带 `cx`（或 `async`）的函数返回 `Signal<T>` 或 `Memo<T>`，常见写法是 `global::<T>()`：TSX 得到 `Accessor<T>`
+（`const copies = await Ledger.copies()`），一个只读的 `() => T`，会被 TSX 的响应图追踪，Rust 改值后
+`{copies().count}` 在下一个 JS 轮次更新；TSX 通过模块的函数写入。事件处理函数
 接收一个对象：变体的值是它的字段 `value`，在变体上写 `#[args(price)]` 可以给它命名（`onSelect({ price })`），
 有多个值的变体用 `#[args(open, reason)]` 给各个字段命名。类型不对的参数在调用中抛出 `TypeError`，
 返回 Promise 的调用则以它 reject；`Err` 以其消息抛出（或 reject）。类的对象拥有它的
@@ -549,7 +567,7 @@ fn the_module_formats_money() {
 }
 ```
 
-主题文档是 JSON：每个令牌带有它的 `kind` 和 `value`，修饰器的上下文会改变令牌的值（浅色和深色外观也是其中之一），角色则供 NSH 自身的部件读取：
+主题文档是 JSON：每个令牌带有它的 `kind` 和 `value`，修饰器的上下文会改变令牌的值（浅色和深色外观也是其中之一）：
 
 ```json
 {
@@ -591,7 +609,7 @@ fn the_module_formats_money() {
 - **应用自己的令牌。** 其他任何名称都是应用的令牌，就像 Tailwind `@theme` 中的变量：上例的 `"up"` 在 Rust 中是 `token("up")`
   或类型化键的 `get()`（[见下文](#主题文档与类型化键)），在类名中是 `bg-up` / `text-up/70`，在 TSX 中是 `token("up")`
   （[主题 token](./tailwind.md#主题-token)）。数值如 `"radius-card"` 是 `TokenKey::<Points>::new("radius-card").get()` 和
-  `rounded-(--radius-card)`。它们在读取处跟随各自的令牌；`theme().color(name)` 读取主题生成时的令牌，不跟随没有角色读取的令牌。
+  `rounded-(--radius-card)`。它们在读取处跟随各自的令牌。
 - 文档从不会让应用停下：它无法使用的内容（与种类不符的值、指向不存在令牌的引用）会被忽略并记录日志（target `nsh::theme`），其余照常生效。
   运行时拒绝旧格式的 shadcn 主题文件：`Root::theme` 和 `set_theme` 报告 `legacy-format`，不启用任何内容，主题保持不变。
   [`nsh theme convert`](./cli.md#nsh-theme) 可把这样的文件写成主题文档；`nsh.json` 的 `"theme"` 是旧格式时，`nsh build`、`nsh dev` 和
@@ -640,8 +658,7 @@ set_theme(None); // 恢复 `nsh.json` 的
   平台自己的控件也一样。
 - 更新会替换补丁中同一令牌的条目，所以对一个令牌更新一千次也只有一个条目。覆盖优先于修饰器的上下文：把 `radius-card` 更新为 12，
   再选择紧凑密度，它仍是 12。主题没有声明的名称、或与令牌种类不同的值会记录日志并被忽略（在声明了它的主题下会再次生效）。
-  `Patch::new().role("popover", "surface")` 映射一个角色。
-- `reset_tokens(names)` 把每个名称从补丁中移除，令牌的覆盖和角色的映射都一样，于是主题的值（或所选上下文的值）恢复，并在切换修饰器后保持；
+- `reset_tokens(names)` 把每个名称从补丁中移除，于是主题的值（或所选上下文的值）恢复，并在切换修饰器后保持；
   `reset_all_tokens()` 清空补丁，包括 `Root::theme_overrides` 的条目。
 - `set_theme(Some(json))` 返回它无法使用的文档内容。不是主题文档的文本会被拒绝，主题保持不变。另一个主题保留它具有的已选修饰器上下文，以及覆盖。
 - 同步的 `#[module]` 函数可以用其 `ModuleCx` 的 `cx.update_tokens(..)`、`cx.reset_tokens(..)`、`cx.reset_all_tokens()`、
@@ -655,8 +672,8 @@ set_theme(None); // 恢复 `nsh.json` 的
 
 ### 主题文档与类型化键
 
-有自己令牌结构的设计系统（按层级划分的表面、操作色、卡片圆角）以**主题文档**提供它的令牌：令牌还说明它在设计师的树中的位置和说明文字，
-角色则把 NSH 自身的部件映射到这些令牌上。主题文档代替 nsh-base 的 shadcn 主题成为应用的主题；没有主题文档的应用继续使用上面的 shadcn 主题。
+有自己令牌结构的设计系统（按层级划分的表面、操作色、卡片圆角）以**主题文档**提供它的令牌：令牌还说明它在设计师的树中的位置和说明文字。
+NSH 自身的部件用文档中引用这些令牌的令牌绘制，或用所属 crate 的外观绘制（见下文）。主题文档代替 nsh-base 的 shadcn 主题成为应用的主题；没有主题文档的应用继续使用上面的 shadcn 主题。
 
 ```json
 {
@@ -664,7 +681,9 @@ set_theme(None); // 恢复 `nsh.json` 的
     "surface-raised": { "kind": "color", "value": "#ffffff", "path": "surface.raised", "doc": "Cards and sheets." },
     "surface-overlay": { "kind": "color", "value": "#ffffff", "path": "surface.overlay", "doc": "Popovers and menus." },
     "action": { "kind": "color", "value": "#4f46e5", "doc": "The main action." },
-    "radius-card": { "kind": "number", "value": 14, "path": "radius.card", "doc": "Cards' corners." }
+    "radius-card": { "kind": "number", "value": 14, "path": "radius.card", "doc": "Cards' corners." },
+    "popover": { "kind": "color", "value": "{surface-overlay}" },
+    "primary": { "kind": "color", "value": "{action}" }
   },
   "modifiers": {
     "colorMode": {
@@ -675,8 +694,7 @@ set_theme(None); // 恢复 `nsh.json` 的
       }
     }
   },
-  "resolutionOrder": ["colorMode"],
-  "roles": { "popover": "surface-overlay", "primary": "action" }
+  "resolutionOrder": ["colorMode"]
 }
 ```
 
@@ -684,8 +702,9 @@ set_theme(None); // 恢复 `nsh.json` 的
   `rounded-(--radius-card)` 读取。
 - `path` 是令牌在设计师的树中的位置（`surface.raised`），`doc` 是它的说明，`.nsh/types/nsh/tokens.d.ts` 会在 `token()` 上显示它。
   一个路径只对应一个令牌：同一路径上的第二个令牌会被忽略并报告。
-- 主题文档有这些部分：`name`、`tokens`、`modifiers`、`resolutionOrder` 和 `roles`（以及供编辑器使用的 `$schema`）。其他部分会被报告并忽略。
-- `"roles"` 把 NSH 自身部件绘制所用的角色映射到文档的令牌上（见下文）。
+- 主题文档有这些部分：`name`、`tokens`、`modifiers` 和 `resolutionOrder`（以及供编辑器使用的 `$schema`）。其他部分会被报告并忽略。
+- `popover` 和 `primary` 是 NSH 自身部件读取的名称。这里它们引用设计系统的令牌，所以用它们绘制的内容在每个上下文和覆盖下都跟随
+  `surface-overlay` 和 `action`。
 
 UI 集在它的 `#[native_module]` 函数中注册文档，`theme_keys!` 为文档声明的每个令牌生成类型化键，按令牌的路径放在模块中：
 
@@ -720,53 +739,59 @@ reset_tokens([keys::ACTION.name()]); // 恢复主题的 action
 - `theme_keys!` 在 crate 构建时读取文档（相对于它的 manifest），文档变化时重新构建 crate。路径的各段变成蛇形命名的模块和大写蛇形命名的键
   （`type-scale.gutter`：`type_scale::GUTTER`）；没有路径的令牌以其名称命名（`ACTION`）。
 - `tokens()` 说明当前文档声明的内容：每个名称的种类（`kind_of`）、路径（`path_of`）和说明（`doc_of`），某路径上的令牌（`name_at`），以及所有名称（`names()`）。
-- 不知道应用中名称的代码（例如 `nsh_base` 的组件）改为读取角色。
+- 不知道应用中名称的代码（例如 `nsh_base` 的组件）改用外观绘制。
 
-**角色。** NSH 自身的部件用角色绘制，角色是绘制它的 crate 的常量（`nsh_base::role`：`POPOVER`、`PRIMARY`、`BORDER`、`RADIUS`、
-`FONT_SANS` 等；[主题角色](../modules/nsh-base.md#theme-roles)）。角色是一个名称，它的类型说明它读取哪种令牌：`Role` 读取颜色
-（`Hsla`），`NumberRole` 读取数值，`FontRole` 读取字体，`Role<Typography>`、`Role<Arc<[BoxShadow]>>` 等读取其他种类。文档的
-`"roles"` 把角色映射到它的令牌上，令牌的种类须是角色读取的种类，因此 `nsh_base` 的 `theme()` 字段和组件、标签栏、平台的菜单和警告框
-以及默认字体都用文档的令牌绘制：上例中 `theme().popover` 是设计系统的 `surface-overlay`，`theme().primary` 是它的 `action`。
-没有映射时，角色读取与它同名的令牌。一个令牌可以担任多个角色（`"card": "surface", "popover": "surface"`）：卡片和弹出层共用一个表面的
-设计系统把两者都映射到它，两者都跟随它的每次变化。一个角色只由一个令牌担任。
+**外观（look）。** 组件库用一个外观绘制，外观是由具体值组成的结构体，例如 `nsh_base` 的 `BaseLook`（`popover`、`primary`、`radius`、
+`font_sans` 等；[NSH 用什么绘制](../modules/nsh-base.md#what-nsh-draws-with)），`theme()` 给出当前要用的外观。应用有两种方式把主题绑定到外观：
 
-- 角色只在当前生效的文档中解析，`nsh_base` 的角色与任何库的角色一样：文档既没有映射 nsh-base 的某个角色、也没有与它同名的令牌时，
-  该角色什么也读不到，`theme()` 把这种颜色画成透明，`radius` 为 0。nsh-base 的默认文档只在它是当前文档时才是主题。
-- 映射到主题中不存在的令牌，或种类与角色读取的种类不同的令牌，会被报告并忽略，角色读取没有这条映射时会读取的值（补丁的映射回退到文档的映射）。
-- `role(role::POPOVER)` 在使用处按类型读取角色（颜色角色为 `Option<Hsla>`），在 [`ThemeScope`](../modules/nsh.md#themescope)
-  之外只在它的令牌或映射变化时重新运行；`tokens().role(..)` 从手头的令牌中读取。`theme()` 以同样方式读取它的字段：读取它的代码在它的
-  某个角色变化时重新运行，没有角色读取的令牌变化时不会。
-
-有自己组件的 crate 声明它的角色，并在注册表中列出（不论是否被主题映射），以便工具链和主题检查知道它们：`registry.roles(role::all())`，其中
+- **按名称。** 没有提供者时，`theme()` 读取主题中与其字段同名的令牌：`popover_foreground` 是令牌 `popover-foreground`。主题没有对应令牌的
+  字段保留外观的默认值，即 shadcn `neutral` 的浅色值。使用自己名称的主题以引用的形式补上这些名称，如上例的 `popover` 和 `primary`；
+  卡片和弹出层共用一个表面时，就是对它的两个引用。
+- **用提供者。** `BaseLookProvider` 给出整个外观，可以由应用拥有的任何内容生成：
 
 ```rust
-pub mod role {
-    use nsh_core::element::{NumberRole, Role};
+use std::sync::Arc;
 
-    nsh_core::roles! {
-        /// A banner's surface.
-        pub BANNER: Role = "banner" required,
-        /// How round a chip is.
-        pub CHIP_RADIUS: NumberRole = "chip-radius",
+use nsh_base::{BaseLook, BaseLookProvider};
+use nsh_core::prelude::*;
+
+struct DsLook;
+
+impl BaseLookProvider for DsLook {
+    fn base(&self) -> Arc<BaseLook> {
+        Arc::new(BaseLook {
+            popover: keys::surface::OVERLAY.get().unwrap_or_default(),
+            primary: keys::ACTION.get().unwrap_or_default(),
+            ..BaseLook::default()
+        })
     }
 }
+
+// 整个应用：设置在根组件上。
+Root::of::<App>().look_provider::<dyn BaseLookProvider>(Arc::new(DsLook));
+// 或只作用于一个组件渲染的内容：在它的函数体中设置。
+provide_look_provider::<dyn BaseLookProvider>(Arc::new(DsLook));
 ```
 
-生成这些常量以及旁边的 `all()`，每个角色带有它的文档和种类。`required` 标记每个主题都应映射的角色：未映射它的主题在加载时收到警告。
-两个 UI 集以不同种类列出同一个角色时保留第一个，并给出警告。`nsh/base` 列出它自己的角色：48 个，都不是必需的。
+- 读取 `theme()` 的代码在外观所读取的令牌变化时，或设置了另一个提供者时（`set_look_provider`、`clear_look_provider`）重新运行。
+  组件子树中的提供者优先于整个界面的提供者。
+- 默认字体、标签栏以及平台的菜单和警告框以同样的方式用核心自己的外观 `CoreLook` 绘制：与其字段同名的令牌（`popover`、`primary`、
+  `font-sans` 等），或一个 `CoreLookProvider`（`nsh_core::element`）。
+
+有自己组件的 crate 也这样做：一个外观结构体，其 `Default` 不需要主题；一个提供者 trait；以及一个读取
+`use_look_provider::<dyn ChipLookProvider>()`、没有时回退到令牌或默认值的函数。它用 `registry.look_schemas(..)` 向工具说明自己的外观，
+每个组件一个 `ComponentLookSchema`：外观随之变化的轴（`variant`、`size`），以及各字段的类型和说明。
 
 **一次一份文档。** 应用的文档（`nsh.json` 的 `"theme"`、`Root::theme` 或 `set_theme` 设置的）就是主题；没有时，是第一个注册了文档的 UI 集的文档；
 都没有时，是 nsh-base 的默认主题。文档从不合并，未生效文档的令牌在任何地方都读不到：在设计系统的令牌之外还有自己令牌（博彩应用的 `odds-up`）
-的应用，提供一份同时包含两者的文档。写了它做不到的内容的文档（不存在的种类、种类不同的值、映射到与角色种类不同的令牌上的角色）
+的应用，提供一份同时包含两者的文档。写了它做不到的内容的文档（不存在的种类、种类不同的值、指向另一种类令牌的引用）
 会加载其中正确的条目，并报告其余的。
 
-**应用的覆盖。** 补丁，即应用根组件上的 `Root::theme_overrides(json)`，按名称修改主题的令牌，
-它的 `"roles"` 把角色映射到其他令牌上：
+**应用的覆盖。** 补丁，即应用根组件上的 `Root::theme_overrides(json)`，按名称修改主题的令牌：
 
 ```json
 {
-  "values": { "surface-overlay": "#fafafa", "action": "#e11d48", "radius-card": 12 },
-  "roles": { "warning": "status-caution" }
+  "values": { "surface-overlay": "#fafafa", "action": "#e11d48", "radius-card": 12 }
 }
 ```
 

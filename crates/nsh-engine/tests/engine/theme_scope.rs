@@ -229,7 +229,7 @@ fn at(rx: &crossbeam_channel::Receiver<MountBatch>, step: &str) -> (Vec<String>,
             _ => None,
         })
         .collect();
-    colors.sort_by_key(|c| c.0);
+    colors.sort_by_key(|c| c.to_srgb_u32());
     (texts, colors)
 }
 

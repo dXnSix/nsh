@@ -5,18 +5,17 @@
 //! sizes and indicators are NSH's (gpui-base's popover and menu), so they
 //! look the same under every GTK theme.
 //!
-//! The colors are `nsh-base`'s roles, each the value it resolves to in the
-//! active theme (the token the theme maps it onto, else the one of its
-//! name): `popover` and `popover-foreground` (the menu and its labels),
+//! The colors are the core's look ([`core_look_for`]: the provider the app
+//! installed, else the theme's tokens of the same names): `popover` and `popover-foreground` (the menu and its labels),
 //! `accent` and `accent-foreground` (the item under the pointer or the
 //! keyboard), `muted-foreground` (shortcuts, disabled items) and `border`
-//! (the menu's edge, separators). A resolved value is the current one, in
-//! whatever context the app picked (`colorMode`'s `light` or `dark`), so it
-//! applies to every menu, the same under `.nsh-dark` (on the root, around
-//! its context menus, and on the menu bar's slot) as outside it. A role
-//! that resolves to nothing takes the default theme's light value, in both.
-//! `background` (a role of `nsh-base`'s set, not the core's) paints the
-//! root surfaces (`.nsh-light` and `.nsh-dark`) the same way.
+//! (the menu's edge, separators). A value is the current one, in whatever
+//! context the app picked (`colorMode`'s `light` or `dark`), so it applies
+//! to every menu, the same under `.nsh-dark` (on the root, around its
+//! context menus, and on the menu bar's slot) as outside it. One the theme
+//! has no token of takes the default theme's light value, in both. The
+//! `background` token (not in the core's look) paints the root surfaces
+//! (`.nsh-light` and `.nsh-dark`) the same way.
 //!
 //! The indicators are drawn by the style sheet itself rather than taken
 //! from the icon theme (Yaru's submenu arrow is a hairline glyph): a
@@ -147,26 +146,26 @@ mod tests {
         Tokens::resolve(Arc::new(document), selection, Vec::new()).0
     }
 
-    /// A theme whose `popover` maps onto a token of its own, with a dark
+    /// A theme whose `popover` refers to a token of its own, with a dark
     /// context.
-    const MAPPED: &str = r##"{
-        "tokens": { "surface-overlay": { "kind": "color", "value": "#123456" } },
+    const REFERRING: &str = r##"{
+        "tokens": {
+            "surface-overlay": { "kind": "color", "value": "#123456" },
+            "popover": { "kind": "color", "value": "{surface-overlay}" } },
         "modifiers": { "colorMode": { "default": "light", "contexts": {
             "light": {}, "dark": { "surface-overlay": "#654321" } } } },
-        "resolutionOrder": ["colorMode"],
-        "roles": { "popover": "surface-overlay" }
+        "resolutionOrder": ["colorMode"]
     }"##;
 
-    /// A resolved role is drawn in its current value, the same outside
-    /// `.nsh-dark` and under it: the token the theme maps it onto, in the
-    /// context the app picked.
+    /// A token is drawn in its current value, its reference resolved in the
+    /// context the app picked, the same outside `.nsh-dark` and under it.
     #[test]
-    fn menu_style_draws_a_resolved_role_in_its_current_value_in_both_slots() {
+    fn menu_style_draws_a_token_in_its_current_value_in_both_slots() {
         for (picks, rgba) in [
             (&[][..], "rgba(18, 52, 86, 1)"),
             (&[("colorMode", "dark")][..], "rgba(101, 67, 33, 1)"),
         ] {
-            let sheet = css(&tokens_of(MAPPED, picks));
+            let sheet = css(&tokens_of(REFERRING, picks));
             for (scope, root) in [("", ".nsh-light"), (".nsh-dark ", ".nsh-dark")] {
                 assert!(
                     sheet.contains(&format!(
@@ -179,22 +178,22 @@ mod tests {
         }
     }
 
-    /// A role that resolves to nothing takes the default theme's light
+    /// What the theme has no token of takes the default theme's light
     /// value, in both slots, even under a dark pick.
     #[test]
-    fn menu_style_draws_an_unresolved_role_in_its_light_default_in_both_slots() {
-        let sheet = css(&tokens_of(MAPPED, &[("colorMode", "dark")]));
+    fn menu_style_draws_a_missing_token_in_its_light_default_in_both_slots() {
+        let sheet = css(&tokens_of(REFERRING, &[("colorMode", "dark")]));
         for (scope, root) in [("", ".nsh-light"), (".nsh-dark ", ".nsh-dark")] {
             assert!(sheet.contains(&format!(
                 "\n{scope}popover.menu modelbutton:hover, {scope}popover.menu modelbutton:selected {{ \
-                 background-color: #f5f5f5; color: #171717; }}"
+                 background-color: rgba(245, 245, 245, 1); color: rgba(23, 23, 23, 1); }}"
             )));
             assert!(sheet.contains(&format!(
                 "\n{scope}popover.menu separator, {root} text popover separator, \
-                 {root} textview popover separator {{ background-color: #e5e5e5; }}"
+                 {root} textview popover separator {{ background-color: rgba(229, 229, 229, 1); }}"
             )));
         }
-        assert!(!sheet.contains("#262626"));
+        assert!(!sheet.contains("rgba(38, 38, 38, 1)"));
     }
 
     /// The style sheet takes the app's colors, the default theme's where
@@ -213,7 +212,9 @@ mod tests {
                  background-color: rgba(255, 0, 0, 1);"
             )));
         }
-        assert!(sheet.contains("background-color: #ffffff; color: #0a0a0a"));
+        assert!(
+            sheet.contains("background-color: rgba(255, 255, 255, 1); color: rgba(10, 10, 10, 1)")
+        );
         crate::gtk_test::run(move || {
             let provider = gtk::CssProvider::new();
             let errors = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -498,7 +499,7 @@ mod tests {
         None
     }
 
-    /// The root surfaces and the text editors' popovers take the roles too,
+    /// The root surfaces and the text editors' popovers take the tokens too,
     /// each its current value in both slots, and the sheet parses.
     #[test]
     fn root_surface_and_text_edit_popovers_follow_tokens_and_parse() {

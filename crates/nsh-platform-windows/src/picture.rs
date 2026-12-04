@@ -281,8 +281,6 @@ fn draw(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use nsh_core::{Color, Points, ViewKind, geometry::bounds, runtime::design as core};
 
     use crate::{geom::rect, surface::Surface, view::NshView};
@@ -351,14 +349,14 @@ mod tests {
                     nsh_core::geometry::point(Points(0.0), Points(0.0)),
                     nsh_core::geometry::size(Points(100.0), Points(100.0)),
                 ),
-                path: PathBuf::from(dir.join("left.raw")),
+                path: dir.join("left.raw"),
             },
             core::PictureTileTarget {
                 rect: bounds(
                     nsh_core::geometry::point(Points(100.0), Points(0.0)),
                     nsh_core::geometry::size(Points(100.0), Points(100.0)),
                 ),
-                path: PathBuf::from(dir.join("right.raw")),
+                path: dir.join("right.raw"),
             },
         ];
         let chunks = core::plan_chunks(&tiles, 1.0, crate::render::max_picture_chunk());

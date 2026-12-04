@@ -5,7 +5,7 @@
 //! names, so the conversion sets each of shadcn's tokens to the GPUI Kit
 //! color of its role, as GPUI Kit resolved it (with its fallbacks), and
 //! `radius` to GPUI Kit's: a theme patch (`docs/dev/theme-format.md`,
-//! section 8) the surfaces take as their host layer
+//! section 7) the surfaces take as their host layer
 //! ([`nsh_platform_gpui::AppView::set_theme_overrides`]), so the embedded
 //! components match the host's widgets exactly. A patch holds in every
 //! context the app picks, light and dark alike, so it is the current mode's
@@ -32,7 +32,7 @@ fn color(c: Hsla) -> nsh_platform_gpui::Hsla {
 /// A GPUI color in the theme format's form: `#rrggbb`, with its alpha
 /// (`#rrggbbaa`) below full opacity.
 fn hex(c: Hsla) -> String {
-    let Color(rgba) = Color::from(color(c));
+    let rgba = Color::from(color(c)).to_srgb_u32();
     if rgba & 0xff == 0xff {
         format!("#{:06x}", rgba >> 8)
     } else {

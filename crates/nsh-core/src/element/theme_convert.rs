@@ -1,7 +1,8 @@
 //! Conversion only: an old `cssVars` theme (shadcn's `{ "cssVars": {
 //! "theme": { … }, "light": { … }, "dark": { … } } }`, with the old
 //! `tokens`, `modifiers` and `roles` sections) written as a theme document
-//! in the theme format (`docs/dev/theme-format.md`, section 12).
+//! in the theme format (`docs/dev/theme-format.md`, section 11). The format
+//! has no roles: only the references that name one follow it.
 //!
 //! [`convert`] reads the old file with the old reader, kept here and nowhere
 //! else (its `cssVars` reading, kind guessing, `var()` copying and
@@ -56,7 +57,7 @@ pub mod code {
 
 /// nsh-base's default theme as it was in the old format (shadcn's
 /// `neutral`): the library default that old app themes extended, to pass
-/// as `over` when converting one of them ([`convert`]'s rule 7).
+/// as `over` when converting one of them ([`convert`]'s rule 6).
 pub const OLD_DEFAULT: &str = include_str!("theme_convert/fixtures/default-theme.json");
 
 /// Converts the old `cssVars` theme `old` to a theme document in the theme
@@ -64,9 +65,9 @@ pub const OLD_DEFAULT: &str = include_str!("theme_convert/fixtures/default-theme
 ///
 /// With `over`, `old` is an app's theme that extended `over`, a library's
 /// default theme in the old format, and the document is complete, as the
-/// old runtime layered them (rule 7).
+/// old runtime layered them (rule 6).
 ///
-/// The rules (`docs/dev/theme-format.md`, section 12):
+/// The rules (`docs/dev/theme-format.md`, section 11):
 /// 1. every name of `cssVars`' sections and every declared token becomes a
 ///    token: number, radius, spacing, text, weight, tracking, leading and
 ///    blur become `number`, a typography a `typography` built from its size
@@ -91,12 +92,11 @@ pub const OLD_DEFAULT: &str = include_str!("theme_convert/fixtures/default-theme
 ///    read no value of (a font's, a boolean's) becomes `{x}` on the same
 ///    conditions, and its left-out is not reported. Any other `var()` is
 ///    copied;
-/// 6. roles are copied;
-/// 7. `over` makes one complete document, as the old runtime read it: a
+/// 6. `over` makes one complete document, as the old runtime read it: a
 ///    base that declares `tokens` is a registered theme document, and `old`
 ///    is read by its declarations; an `old` that declares `tokens` over a
 ///    base that declares none replaces it, and only its own names are kept;
-/// 8. what the format can't express is reported ([`code::INEXPRESSIBLE`])
+/// 7. what the format can't express is reported ([`code::INEXPRESSIBLE`])
 ///    and left out.
 ///
 /// Nothing is converted, and the text is empty, when `old` or `over` is no

@@ -165,6 +165,7 @@ view()
 - **文本保留空白。** 字符串中的空格和换行按原样绘制，`whitespace-*` 设置换行方式；JSX 编译器会像 JSX 一样合并字面 JSX 文本中的空白。
 - **过渡按属性组生效**：`transition` 对颜色、不透明度、阴影和变换做动画，`transition-all` 还包括圆角和边框宽度；滤镜、背景滤镜、渐变和布局会直接取新值。
 - **`focus-visible:` 与浏览器的 `:focus-visible` 一致**：在焦点显示时应用。Tab、组内的方向键和快捷键会显示焦点；按压或轻点不会；应用移动的焦点（`focus()`、日历或对话框打开时）在按键之后显示，在按压之后不显示；文本输入框获得焦点时总是显示。`focus:` 在元素获得焦点时就会应用，因此键盘的焦点环写在 `focus-visible:` 上。组件自己保留焦点时，按键作用的那一行（树的行、列表高亮的选项）在作为这一行时应用 `focus:`，组件的焦点显示时还应用 `focus-visible:`。
+- **焦点环不会被裁掉**：浏览器里，带 `overflow: hidden` 的祖先或滚动容器会裁掉超出其边缘的 outline 或 `ring-*`。视图处于焦点状态（`focus:`、`focus-visible:`、`focus-within:`）时，NSH 会把这样的焦点环改画在视图边框内侧（`outline-offset` 变为负的 outline 宽度，`ring-*` 变为 `inset-ring-*`），键盘焦点始终可见。其他 outline 和阴影按原样绘制。
 - **状态背景色显示在渐变之上。** 在 CSS 中渐变会盖住 `background-color`，因此 `bg-linear-*` 表面上的 `active:bg-*` 永远看不到；在 NSH 中，来自 `active:`、`hover:`、`focus:` 或 `group-*:` 的背景色会在该状态期间替换渐变（除非该状态设置了自己的渐变，例如 `active:from-*`）。`activeStyle` 等状态样式以及动画背景色也是如此。
 - **文字与触摸的设置都是样式键**：`line-clamp-*` 设置 `numberOfLines`，`text-ellipsis` 和 `text-clip` 设置 `textOverflow`，`truncate` 两者都设置，`select-*` 设置 `userSelect`，`pointer-events-*` 设置 `pointerEvents`，因此它们可以用在状态变体中，并且和所有类一样会被内联 `style` 覆盖；`caret-*`、`placeholder:text-*` 和 `selection:bg-*` 同样设置 `caretColor`、`placeholderColor` 和 `selectionColor` 样式。在 Rust 中它们是 `Styled` 方法（`.number_of_lines(..)`、`.truncate()`、`.text_overflow(..)`、`.select_text()`、`.pointer_events(..)` 等）。`whitespace-nowrap`（`.whitespace_nowrap()`）让文本保持一行，`text-pretty`（`.text_pretty()`）避免末行孤字；它们没有样式键，设在视图上会作用到其中的文本。`object-*` 设置图片和视频的 `objectFit` 与 `objectPosition` 样式，样式中的同名键会像其他样式一样替换它们。
 - **支持的范围**：Tailwind 4 中在原生层有意义的工具类和变体。`peer-*` 变体、伪元素（`before:`、`after:`）和任意属性（`[mask-type:luminance]`）会报告为未知类；NSH 在原生层没有对应含义的工具类也都是未知类，因此一个类不会有与浏览器不同的含义。渲染提示类（`antialiased`、`will-change-transform`、`appearance-none`、`box-border` 等）会被接受，但不改变任何东西。
@@ -250,40 +251,38 @@ view()
     )
 ```
 
-类名读取的是一个**角色**：主题把这个名称映射到的 token（`"roles": { "popover": "overlay" }`），没有映射时是同名的 token。因此 `bg-primary` 是 token `primary`，或主题把 `primary` 映射到的那个 token，在多个应用之间共享的组件只需写一次 `bg-popover rounded-card`，就适用于每个设计系统。在 Rust 中，shadcn 的令牌是 `theme()` 的字段（`primary`、`muted_foreground`、`radius`、`font_mono`），所有令牌也都可以用 `tokens().color("up")`、`tokens().number("radius-card")` 或 `tokens().font("font-display")` 读取，或用类型化键的 `get()` 读取，它只跟随那一个令牌（[主题文档与类型化键](./rust.md#主题文档与类型化键)）。
+类名读取主题中与其名称对应的 token：`bg-primary` 就是 token `primary`，无论主题给它什么值。在多个应用之间共享的组件只需写一次 `bg-popover rounded-card`，就适用于每个主题中有这些名称的设计系统，它们可以是自己的 token，也可以是对其他 token 的引用（`"popover": { "kind": "color", "value": "{overlay}" }`）。在 Rust 中，shadcn 的令牌是 `theme()` 的字段（`primary`、`muted_foreground`、`radius`、`font_mono`），所有令牌也都可以用 `tokens().color("up")`、`tokens().number("radius-card")` 或 `tokens().font("font-display")` 读取，或用类型化键的 `get()` 读取，它只跟随那一个令牌（[主题文档与类型化键](./rust.md#主题文档与类型化键)）。
 
-| 类名 | 读取的角色 | 种类 | 示例 |
+| 类名 | 读取的 token | 种类 | 示例 |
 |---|---|---|---|
 | 任意颜色工具类的 `<utility>-<n>`，也可带不透明度 | `<n>` | `color` | `bg-primary`、`text-muted-foreground/70`、`bg-up/30`、`border-t-border`、`ring-ring`、`from-accent`、`placeholder:text-muted-foreground` |
-| `rounded-<n>`、`rounded-t-<n>`、`rounded-bl-<n>` 等 | `radius-<n>` | `number` | `rounded-card` |
-| `p-<n>`、`m-<n>`、`gap-<n>`、`w-<n>`、`h-<n>`、`size-<n>`、`inset-<n>`、`top-<n>`、`space-x-<n>`、`translate-x-<n>` 等 | `spacing-<n>` | `number` | `p-gutter`、`-mt-gutter`、`gap-x-gutter` |
-| `text-<n>` | `text-<n>` | `typography`，或只设字号的 `number` | `text-title`、`text-body` |
-| `font-<n>` | `font-<n>`，其次 `font-weight-<n>` | `font`，其次 `number` | `font-display`、`font-strong` |
-| `tracking-<n>` | `tracking-<n>` | `number`，单位为点 | `tracking-label` |
-| `leading-<n>` | `leading-<n>` | `number`，字号的倍数 | `leading-body` |
-| `blur-<n>`、`backdrop-blur-<n>` | `blur-<n>` | `number`，或 `blur` 的半径 | `blur-soft`、`backdrop-blur-glass` |
-| `duration-<n>`、`delay-<n>` | `duration-<n>` | `duration` | `duration-quick` |
-| `ease-<n>` | `ease-<n>` | `easing` | `ease-snappy` |
-| `shadow-<n>` | `shadow-<n>` | `shadow` | `shadow-raised` |
-| `bg-<n>` | `background-image-<n>` | `gradient` | `bg-hero` |
+| `rounded-<n>`、`rounded-t-<n>`、`rounded-bl-<n>` 等 | `radius-<n>`，否则 `<n>` | `number` | `rounded-card` |
+| `p-<n>`、`m-<n>`、`gap-<n>`、`w-<n>`、`h-<n>`、`size-<n>`、`inset-<n>`、`top-<n>`、`space-x-<n>`、`translate-x-<n>` 等 | `spacing-<n>`，否则 `<n>` | `number` | `p-gutter`、`-mt-gutter`、`gap-x-gutter` |
+| `text-<n>` | `text-<n>`，否则 typography `<n>` | `typography`，或只设字号的 `number` `text-<n>` | `text-title`、`text-body` |
+| `font-<n>` | 字体 `font-<n>`，否则 `<n>`；其次字重 `font-weight-<n>`，否则 `<n>` | `font`，其次 `number` | `font-display`、`font-strong` |
+| `tracking-<n>` | `tracking-<n>`，否则 `<n>` | `number`，单位为点 | `tracking-label` |
+| `leading-<n>` | `leading-<n>`，否则 `<n>` | `number`，字号的倍数 | `leading-body` |
+| `blur-<n>`、`backdrop-blur-<n>` | `blur-<n>`，否则 `<n>` | `number`，或 `blur` 的半径 | `blur-soft`、`backdrop-blur-glass` |
+| `duration-<n>`、`delay-<n>` | `duration-<n>`，否则 `<n>` | `duration` | `duration-quick` |
+| `ease-<n>` | `ease-<n>`，否则 `<n>` | `easing` | `ease-snappy` |
+| `shadow-<n>` | `shadow-<n>`，否则 `<n>` | `shadow` | `shadow-raised` |
+| `bg-<n>` | `background-image-<n>`，否则 `<n>` | `gradient` | `bg-hero` |
 | `(--name)`，Tailwind 4 的变量简写，以及 `(color:--name)`、`(length:--name)`、`(number:--name)`、`(family-name:--name)`、`(image:--name)` | `name` | 任意种类，在一个工具类可接受多种值时由提示标明；数值是以点为单位的长度，给 `scale`、`scale-x`、`scale-y` 时是倍数 | `bg-(--popover)`、`rounded-(--radius)`、`text-(length:--text-title)`、`ring-(length:--ring-width)`、`active:scale-(--press-scale)`、`font-(family-name:--font-mono)`、`bg-(image:--background-image-hero)` |
 
-- **两种方式，同一结果。** 主题声明 `corner-card` 并映射 `"radius-card": "corner-card"` 时，`rounded-card` 绘制
-  `corner-card`；主题声明名为 `radius-card` 的 token 而不做映射时，结果相同。映射到所在行不接受的种类的 token
-  （把 `"radius-card"` 映射到颜色）会在主题加载时报告（`role-type`）并被略过，该角色读取同名的 token。长度的单位是点；
-  `(number:--name)` 传入不带单位的数值。
+- **带不带前缀都可以。** `rounded-card` 读取数值 `radius-card`；在不使用 Tailwind 前缀命名 token 的主题中，读取数值
+  `card`；两者都有时带前缀的优先。长度的单位是点；`(number:--name)` 传入不带单位的数值。
 - **谁先谁后。** 两行都能指名同一个类时，较长的工具类优先（`inset-shadow-card` 是内阴影的颜色 `card`，无论
-  `spacing-shadow-card` 是什么）。在同一个工具类下，带命名空间的角色先于同名的颜色，但 `text-<n>` 例外：颜色优先，
+  `spacing-shadow-card` 是什么）。在同一个工具类下，带命名空间的 token 先于同名的颜色，但 `text-<n>` 例外：颜色优先，
   其次是 typography，再次是数字；`font-<n>` 先是字体，再是字重；`bg-<n>` 先是颜色，再是渐变。种类不被所在行接受的
-  角色在该行被跳过：类名落到下一行，再落到 Tailwind 自己的工具类，两者都不适用时就是未知类。
+  token 在该行被跳过：类名落到下一行，再落到 Tailwind 自己的工具类，两者都不适用时就是未知类。
 - **复合值整体读取。** `text-title` 一起设置其 typography 的字号、行高（倍数或点）、字间距、字重和字体族；同一元素上的
   `leading-*`、`tracking-*` 或 `font-*` 类无论位置都胜过这些部分，与 Tailwind 4 的 `--text-*--line-height` 等一样。
   `shadow-raised` 绘制阴影的各层，包括内阴影；`bg-hero` 绘制渐变，线性、径向或锥形；`blur-glass` 和
   `backdrop-blur-glass` 把模糊的半径分别放进滤镜和背景滤镜，与模糊本身的类型无关。
-- **主题胜过 Tailwind 的值。** 类名同时也是 Tailwind 内置值的角色或 token 胜过内置值，与 Tailwind 4 的 `@theme`
+- **主题胜过 Tailwind 的值。** 类名同时也是 Tailwind 内置值的 token 胜过内置值，与 Tailwind 4 的 `@theme`
   一样：主题的 `shadow-md` 让类 `shadow-md` 成为它的阴影，所以 `token("shadow-md")` 与 `shadow-md` 绘制的相同；
   `radius-lg`、`text-lg`、`blur-md`、`ease-in`、`duration-150` 和 `spacing-4`（对应 `p-4`）也各自如此。没有这样的名称时，
-  Tailwind 的值不变；主题的角色种类不对时也不变：映射到数字的 `shadow-md` 绘制 Tailwind 的 `shadow-md`。颜色角色同样
+  Tailwind 的值不变；主题的 token 种类不对时也不变：名为 `shadow-md` 的数字不影响该类，它绘制 Tailwind 的阴影。颜色 token 同样
   胜过 `"tailwind"` 的 `colors` 或 Tailwind 调色板中的同名颜色。Tailwind 自己的类可带的修饰符同样适用于主题的类：
   `text-sm/6` 和 `text-title/6` 设置主题的字号（typography 则整体设置），行高取修饰符的值；`shadow-md/20` 和
   `shadow-raised/20` 以该不透明度绘制主题的各层阴影；除颜色的不透明度外，其他主题类不接受修饰符。
@@ -292,12 +291,12 @@ view()
   （主题的深色值、某个品牌，[`set_modifier`](./rust.md#在应用运行时修改令牌)）会重新解析读取了被它改变的 token 的类，
   其他类不变。`dark:` 跟随外观（系统的，或 `nsh.json` 的 `"appearance"`），与主题的修饰器无关：选择主题明暗修饰器的
   `dark` 上下文时，主题才显示它的深色值。
-- **主题可以在运行时改变。** 嵌入原生应用的 NSH 应用拿到宿主的主题时，以及主题每次变化时，读取主题的类、读取 `theme()` 的 Rust 绑定和读取 `token()` 的 TSX 代码都会更新，其中类和绑定在原生侧更新。只想加上自己品牌的宿主给出主题覆盖，即其品牌要改的值和角色组成的补丁（[iOS](./ios.md#主题覆盖)、[Android](./android.md#主题覆盖)，桌面端为 `AppView::set_theme_overrides`）。新值会重新解析读取它的类；只把某个角色映射到另一个 token 的补丁会重新解析读取该角色的类。
-- **应用可以换一个主题。** `nsh` 的 [`setTheme(theme)`](../modules/nsh.md#settheme) 在应用运行时把另一份主题文档设为应用的主题，取代它的 `"theme"`，在每个平台和 `nsh test` 里都一样；`setTheme(null)` 恢复应用自己的主题，`token()` 在本轮之后的那一帧读到新的 token。Rust 应用调用 `set_theme(Some(document))`。请从应用自己的主题出发构造新主题，这样类名读取的每个角色都还有 token。
+- **主题可以在运行时改变。** 嵌入原生应用的 NSH 应用拿到宿主的主题时，以及主题每次变化时，读取主题的类、读取 `theme()` 的 Rust 绑定和读取 `token()` 的 TSX 代码都会更新，其中类和绑定在原生侧更新。只想加上自己品牌的宿主给出主题覆盖，即其品牌要改的值组成的补丁（[iOS](./ios.md#主题覆盖)、[Android](./android.md#主题覆盖)，桌面端为 `AppView::set_theme_overrides`）。新值会重新解析读取它的类。
+- **应用可以换一个主题。** `nsh` 的 [`setTheme(theme)`](../modules/nsh.md#settheme) 在应用运行时把另一份主题文档设为应用的主题，取代它的 `"theme"`，在每个平台和 `nsh test` 里都一样；`setTheme(null)` 恢复应用自己的主题，`token()` 在本轮之后的那一帧读到新的 token。Rust 应用调用 `set_theme(Some(document))`。请从应用自己的主题出发构造新主题，这样类名读取的每个名称都还有 token。
 - **运行时调整密度和缩放。** Tailwind 的命名尺寸（`h-9`、`text-sm`、`gap-2`）和 bundle 的 `rem` 在构建时就固定了。要让用户在运行时缩放控件或文字，把需要跟着变的尺寸写成应用 `"theme"` 里的数字 token（`"control-h": "36px"`、`"text-body": "14px"`、`"icon": "16px"`），在组件的类名里引用它们（`h-(--control-h)`、`text-(length:--text-body)`、`size-(--icon)`），再用 `setTheme` 修改：引用它们的类名都会立即重新解析。
-- **与其他类名一样检查。** 既不是默认主题、也不是应用 `"theme"` 中角色的名称，在构建时会报告为未知类（`unknown class 'bg-chart-up'`）。要使用只有宿主或运行时设置的主题提供的 token，在应用的 `"theme"` 里也给它一个值：应用单独运行时显示这个值。
+- **与其他类名一样检查。** 不是应用主题（它的 `"theme"`，没有时为 UI 集合的或默认主题）中 token 的名称，在构建时会报告为未知类（`unknown class 'bg-chart-up'`）。要使用只有宿主或运行时设置的主题提供的 token，在应用的 `"theme"` 里也给它一个值：应用单独运行时显示这个值。
 
-读取主题的类和其他类一样，在它读取的内容每次变化时只解析一次：绘制时的开销与调色板颜色相同。主题不为之提供任何角色的类，首次解析时一次查找即可判定。
+读取主题的类和其他类一样，在它读取的内容每次变化时只解析一次：绘制时的开销与调色板颜色相同。主题没有对应 token 的类，首次解析时一次查找即可判定。
 
 ### TSX 中的 `token()`
 
@@ -323,7 +322,7 @@ import { Canvas, token } from "nsh";
 
 ### 应用某一部分的 token
 
-`ThemeScope` 让应用的一部分使用它自己的值，就像 Web 上设置 CSS 变量的类一样。它的 `theme` 是主题值和角色的补丁（`{ values: { ... }, roles: { ... } }`，与 `updateTheme` 接受的相同），叠加在它外层的 token 之上；它的 `modifiers` 为其中的内容选择主题修饰器的上下文。其中的 token 类、`token()` 和 Rust 组件都跟随它：
+`ThemeScope` 让应用的一部分使用它自己的值，就像 Web 上设置 CSS 变量的类一样。它的 `theme` 是主题值的补丁（`{ values: { ... } }`，与 `updateTheme` 接受的相同），叠加在它外层的 token 之上；它的 `modifiers` 为其中的内容选择主题修饰器的上下文。其中的 token 类、`token()` 和 Rust 组件都跟随它：
 
 ```rust tabs
 use nsh_base::theme;
@@ -350,7 +349,7 @@ import { Text, ThemeScope, View } from "nsh";
 </ThemeScope>
 ```
 
-作用域只设置主题已声明的 token 的值，且种类与主题中的相同：主题拒绝的条目（主题没有的名称、另一种类的值、映射到角色不接受的种类的 token）会被略过并给出警告，所以每个类在各处都对应同一种类的一个 token。其中的映射（`roles: { popover: "overlay" }`）只在该作用域内改变读取这个角色的类。它没有设置的 token 仍是应用的，并跟随 `setTheme` 和 `updateTheme`；嵌套在内的作用域从外层作用域的值和选择开始。设置 `appearance` 后，作用域还会以浅色或深色显示其内容（[设备与环境](./device-and-environment.md#a-part-of-the-app-in-its-own-appearance)）：它决定其中的 `dark:` 类，从不决定 token 的值，所以作用域要显示主题的深色值，还需选择它们：`modifiers={{ colorMode: "dark" }}`（Rust 中为 `.modifiers(Some(ScopeModifiers::new([("colorMode", "dark")])))`）。
+作用域只设置主题已声明的 token 的值，且种类与主题中的相同：主题拒绝的条目（主题没有的名称、另一种类的值）会被略过并给出警告，所以每个类在各处都对应同一种类的一个 token。其中的引用（`values: { popover: "{overlay}" }`）用该作用域的值解析，只在该作用域内生效。它没有设置的 token 仍是应用的，并跟随 `setTheme` 和 `updateTheme`；嵌套在内的作用域从外层作用域的值和选择开始。设置 `appearance` 后，作用域还会以浅色或深色显示其内容（[设备与环境](./device-and-environment.md#a-part-of-the-app-in-its-own-appearance)）：它决定其中的 `dark:` 类，从不决定 token 的值，所以作用域要显示主题的深色值，还需选择它们：`modifiers={{ colorMode: "dark" }}`（Rust 中为 `.modifiers(Some(ScopeModifiers::new([("colorMode", "dark")])))`）。
 
 ## 类名检查
 

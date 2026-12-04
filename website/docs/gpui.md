@@ -17,9 +17,11 @@ Taffy layout and the native modules are the same as on every other platform, so 
 everywhere. `os()` (`platform.os` in TSX) is the OS it runs on (macOS, Windows or Linux) and TSX's `desktop={{…}}`
 props apply.
 
-Every element and module of the [macOS](./macos.md) (AppKit), [Windows](./windows.md) (Win32) and
-[Linux](./linux.md) (GTK) backends is there; where GPUI draws something its own way, [Differences](#differences)
-says how.
+The backend covers what NSH content needs inside a GPUI app: drawing, layout, text, input, focus, accessibility and
+the components NSH builds from its own views. Application and window features (menus, the Dock, notifications,
+packaging, window chrome) belong to the GPUI app that embeds NSH, and the backend does not follow the
+[macOS](./macos.md), [Windows](./windows.md) and [Linux](./linux.md) backends feature for feature. A feature they
+have may do nothing here; [Differences](#differences) lists where GPUI draws or behaves differently.
 
 ## How it works
 
@@ -148,7 +150,7 @@ the view owns its host window (`AppView::own_window`), regardless of whether you
   nsh.json `window` settings applied before its first frame. A plain JS root opens in an
   implicit first window ([The app host and the first window](../modules/nsh-desktop.md#the-app-host-and-the-first-window)).
   GPUI's host window still follows the old main-window model: it is not a v2 hidden host. On Linux the empty host
-  shows as it opens, before the app's windows. The legacy `"defaultVisible"` key no longer controls host visibility.
+  shows as it opens, before the app's windows. The legacy `"defaultVisible"` key is ignored with a warning.
   The backend is 待平台验证.
 - `run_app(source, options)` starts GPUI and runs one app in a window until it closes (what the development host does).
   It comes with the default feature `platform` (GPUI's own platform crate, `gpui_platform`); an app that brings its
@@ -175,7 +177,11 @@ the view owns its host window (`AppView::own_window`), regardless of whether you
   `run_app` open a transparent window, so what the app leaves unpainted shows what is behind the window (desktop
   widgets, overlays). False by default.
 - `AppView::connect_dev_server(url, cx)` (feature `dev`) loads the app from `nsh dev` and reloads it as you edit,
-  with the error overlay over the view; `AppView::on_error` keeps hearing the app's errors.
+  with the error overlay over the view; `AppView::on_error` keeps hearing the app's errors. The app's logs
+  (`console.*`, uncaught exceptions, runtime warnings) reach the `nsh dev` terminal through the `log` crate: your
+  app has a logger of its own, so call `nsh_platform_gpui::dev::forward(record)` from its `log` and let `Info`
+  through (its `enabled` and `log::set_max_level`), or `console.log` never reaches it. Warnings and errors your app
+  logs under its own target show in that terminal too.
   `AppView::connect_dev_server_with(url, transport, platform, cx)` does the same over the connections your
   `nsh_dev::DevTransport` makes, for a device that reaches your machine through a port mapping; `platform` (a
   `nsh_dev::protocol::HostPlatform`) tells the dev server what kind of host it is.
@@ -187,7 +193,7 @@ the view owns its host window (`AppView::own_window`), regardless of whether you
   text size in place of the system's (`None` follows the system's again): `locale()`, `Intl`, `fontScale()` and text
   follow at once ([Device and environment](./device-and-environment.md#in-an-embedding-app)).
 - `AppView::set_theme_overrides(Some(json), cx)` puts your app's brand over the app's [theme](./tailwind.md#theme-tokens):
-  a theme patch, `{ "values": { token: value }, "roles": { role: token } }` as
+  a theme patch, `{ "values": { token: value } }` as
   [`updateTheme`](../modules/nsh.md#updatetheme-resettheme) takes one, whose values win over the app's theme, the
   contexts it picks (light and dark alike) and its own overrides, for tokens the theme declares, while the app's others
   stay; classes such as `bg-primary` restyle at once, and apps loaded later start with it (`None` clears it and gives

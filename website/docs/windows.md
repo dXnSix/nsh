@@ -94,7 +94,10 @@ JRSoftware.InnoSetup`). The installer needs no administrator rights: it installs
 and an entry in Installed apps that uninstalls it. Its AppId is the app id, so the installer of a newer version
 upgrades the installed one in place, closing the app first; the app's data is never touched, by upgrades or by the
 uninstaller, which removes the app's [login item](../modules/nsh-desktop.md#opening-at-login) when it starts the copy
-it uninstalls. The icon from `nsh.json` is embedded in the executable (Explorer and the taskbar show it)
+it uninstalls. The uninstaller also removes the app's notification registration (its AppUserModelID and the
+class that starts the app when a notification is pressed), so Settings stops listing the app and an old notification
+does not start the removed executable. With another installer (Velopack, MSIX tooling, your own), run the app with
+`--nsh-unregister` from its uninstall step: the app removes the same registration and exits without opening a window. The icon from `nsh.json` is embedded in the executable (Explorer and the taskbar show it)
 without any extra tools; packaging on another system keeps the default icon. The app id groups the app's windows in
 the taskbar. `--run` launches the app after packaging it. The executable is not signed: sign it with your own
 certificate (`signtool`) to distribute it.
@@ -172,7 +175,7 @@ text size in place of the system's (`None` follows the system's again): `locale(
 follow at once ([Device and environment](./device-and-environment.md#in-an-embedding-app)).
 
 `AppView::set_theme_overrides(Some(json))` puts your app's brand over the app's [theme](./tailwind.md#theme-tokens): a
-theme patch, `{ "values": { token: value }, "roles": { role: token } }` as
+theme patch, `{ "values": { token: value } }` as
 [`updateTheme`](../modules/nsh.md#updatetheme-resettheme) takes one, whose values win over the app's theme, the contexts
 it picks (light and dark alike) and its own overrides, for tokens the app's theme declares, while the app's others
 stay; classes such as `bg-primary` restyle at once, and apps loaded later start with it (`None` clears it and gives the
@@ -203,7 +206,9 @@ follows Settings > Personalization > Colors live, `fontScale()` the Text size se
 effects setting and the locale the user's regional format. See [Device and environment](./device-and-environment.md).
 
 The `cursor` style follows updates while the mouse rests over a view. When a batch changes the cursor,
-Windows applies the new shape or `"none"` after the whole batch, using the view under the pointer.
+Windows applies the new shape or `"none"` after the whole batch, using the view under the pointer in
+the client area of the app window, including an app-owned window. Removing a view with `cursor: "grab"`
+or `"grabbing"`, such as a drag preview, also refreshes the cursor under the pointer.
 The title bar and resize borders keep their system cursors.
 
 An app declares its windows with [`<Window>` and `Window.open`](../modules/nsh-desktop.md#windows): each is a

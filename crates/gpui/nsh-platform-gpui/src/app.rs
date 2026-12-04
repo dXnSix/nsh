@@ -593,7 +593,7 @@ impl AppView {
     /// own, over its built-in one (`nsh.json`'s `"theme"`), as the app's
     /// `setTheme` does, so the components of the UI sets and the classes
     /// naming its tokens (`bg-primary`) render with it, and the surface is
-    /// drawn on its `background` role. The overrides (the app's, and the
+    /// drawn on its `background` color. The overrides (the app's, and the
     /// host layer of [`AppView::set_theme_overrides`]) stay over it, and the app's own
     /// `setTheme` replaces it. `None` gives the app its built-in document
     /// back. It applies at once to what runs and to every app loaded later,
@@ -609,9 +609,9 @@ impl AppView {
     }
 
     /// The embedding app's theme overrides: a theme patch,
-    /// `{ "values": { token → value }, "roles": { role → token } }`
-    /// (`docs/dev/theme-format.md`, section 8), the engine's host layer
-    /// above the app's own overrides. Its values and role mappings win over
+    /// `{ "values": { token → value } }`
+    /// (`docs/dev/theme-format.md`, section 7), the engine's host layer
+    /// above the app's own overrides. Its values win over
     /// the app's theme (or the host's document, [`AppView::set_theme_json`])
     /// while the rest of it stays (a brand's `primary` and `radius`), in
     /// every context the app picks (`colorMode`'s `light` and `dark` alike):

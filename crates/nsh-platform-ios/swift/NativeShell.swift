@@ -285,10 +285,10 @@ public final class NshAppView: UIView {
     }
 
     /// Overrides the app's theme with the host's: a theme patch,
-    /// `{ "values": { token: value }, "roles": { role: token } }`
-    /// (`docs/dev/theme-format.md`, section 8, as `updateTheme` takes one),
+    /// `{ "values": { token: value } }`
+    /// (`docs/dev/theme-format.md`, section 7, as `updateTheme` takes one),
     /// the host layer above the app's theme and its own overrides. Its values
-    /// and role mappings win in every context the app picks (`colorMode`'s
+    /// win in every context the app picks (`colorMode`'s
     /// `light` and `dark` alike); the app's other tokens stay, so a branded
     /// host sets only what its brand changes (`primary`, `radius`, ...). A
     /// host that themes both modes sends the other mode's values when its

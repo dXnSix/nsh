@@ -19,16 +19,14 @@
   component it names and generic ones are inferred: `native-pipeline.md`), `nsh/globals.d.ts` (console, timers,
   frames, the web APIs and the control flow components `If` / `Each`), and from the bundler `nsh/assets.d.ts` (what
   image and font imports give), `nsh/set-assets.d.ts` (`nsh_bundler::set_assets_declaration`: each file the UI sets
-  ship declared by its URL, `asset:/@<package>/<path>`, as importing it gives it), and the three theme files, built from the active theme document
+  ship declared by its URL, `asset:/@<package>/<path>`, as importing it gives it), and the two theme files, built from the active theme document
   (`theme-format.md`: the app's `nsh.json` `"theme"`, else the first a UI set registers, else the fallback, under
-  `"themeOverrides"`; `nsh_bundler::app_theme`) and the sets' role declarations: `nsh/tokens.d.ts`
+  `"themeOverrides"`; `nsh_bundler::app_theme`): `nsh/tokens.d.ts`
   (`nsh_bundler::tokens_declaration`: `interface Tokens` of `nsh`, each token by name with its TS value type (`nsh_core::element::token_ts_type`: the canonical JSON form
   `token()` gives, compounds as objects of their members, durations as `` `${number}ms` ``) and its
   doc as a comment, which types `token()`, with `interface TokenKinds`, each token's value type, which types
-  `tokens.get`), `nsh/modifiers.d.ts` (`nsh_bundler::modifiers_declaration`: `interface ThemeModifiers` of `nsh`, each
-  modifier with its contexts as a union of string literals) and `nsh/roles.d.ts` (`nsh_bundler::roles_declaration`:
-  `interface Roles` of `nsh`, the roles the UI sets register and the core's own, `description::roles`, each with its
-  TS value type and its doc, which says whether it is required, which types `role()`). `nsh init` and every command
+  `tokens.get`) and `nsh/modifiers.d.ts` (`nsh_bundler::modifiers_declaration`: `interface ThemeModifiers` of `nsh`,
+  each modifier with its contexts as a union of string literals). `nsh init` and every command
   that writes them print the theme's diagnostics (`init::theme_types`), each naming its file and JSON pointer; a theme
   member the build cannot read (a missing file) is printed too, and the types are then the sets' document's. Each
   file declares its own names; the `import type` lines between them are worked out
@@ -94,15 +92,13 @@ and the integrities (`npm view @typescript/typescript-<os>-<arch>@<version> dist
 ### `nsh theme`
 
 `crates/nsh-cli/src/theme.rs` (user docs: `website/docs/cli.md`, "nsh theme") calls the theme format's one
-implementation and restates none of its rules (`theme-format.md`, sections 11 and 12). `nsh theme convert <OLD>
+implementation and restates none of its rules (`theme-format.md`, sections 10 and 11). `nsh theme convert <OLD>
 [--over <BASE>] [-o <NEW>]` is nsh-core's converter (`theme_convert::convert`; `--over nsh/base` names nsh-base's old
 default, `theme_convert::OLD_DEFAULT`): it writes the document either way and exits 1 on an error diagnostic.
 `nsh theme check <FILE> [--app <DIR>]` reads a document, resolves it at its defaults and its references under every
-combination of one context per modifier, and checks its roles against the core's role table
-(`Tokens::resolve_with_roles`: the core's roles, the UI sets' and Tailwind's patterns); `--app` describes the app's
-Rust crates for their sets' roles. With `--patch` (which needs `--app`) `FILE` is an override patch, checked against
-the app's active document. Each diagnostic prints as `<severity> <code> <pointer>: <message>`, and the command exits 1
-on any error or `role-unmapped`, else 0. The tests are `crates/nsh-cli/tests/cli/theme_format.rs`, with their
+combination of one context per modifier. With `--patch` (which needs `--app`) `FILE` is an override patch, checked
+against the active document of the app in `<DIR>`, whose Rust crates it describes for their sets' documents. Each diagnostic prints as `<severity> <code> <pointer>: <message>`, and the command exits 1
+on any error, else 0. The tests are `crates/nsh-cli/tests/cli/theme_format.rs`, with their
 fixtures in `crates/nsh-cli/tests/fixtures/theme-format/`.
 
 ## Project files
@@ -446,7 +442,9 @@ views that report it:
   (`clicks` 2 is a double press), as the platforms count them; `TestStep::PressAt` carries a point to a real host,
   `Headless::press_with` places it headless;
 - `long_press`: the match or its nearest ancestor hearing long presses or presses gets `PressIn`, then after its
-  `delayLongPress` (500 ms) `LongPress` and `PressOut`, at the match's center as `press` does;
+  `delayLongPress` (500 ms) `LongPress` and `PressOut`, at the match's center as `press` does. The finger either
+  step sends to the views listening to touches (`Headless::send_touch`) counts its `timestamp` from when it went down,
+  on the app's clock: a press lifts at once, a long press its delay later;
 - `clear`: the input takes the focus, gets a `KeyPress` of `Backspace` and an edit to nothing;
 - `type_text`: the input (the match or the first input in it) takes the focus (`Blur` to the one that had it,
   `Focus`), then each character is a `KeyPress` and a `ChangeText` with the edit count, within `maxLength`; a line
@@ -487,6 +485,9 @@ views that report it:
   `Menu { closed }`) or closed;
 - `drag_and_hold` / `drop_held` (`headless/pointer.rs`, `app.dragAndHold` / `app.drop`): a drag whose `Finger` stays
   in `Headless.finger` until `drop()` lifts it (a new drag lifts it first), so a test reads the screen mid-drag.
+- `touch` (`headless/touches.rs`, `app.touch`): W3C WebDriver Actions' touch pointers. Fingers live in
+  `Headless.touches` across steps; each tick sends one `TouchEvent` per phase (start, move, end, cancel) listing every
+  finger down, to the JS responder only (no native press, pan or scroll arbitration). Native agents reject it for now.
   On a real target `TestStep::DragAndHold` / `Drop` reach `Native::drag_and_hold` / `drop_at`
   (Linux with default timing, and iOS). `DragOptions.hold` is total milliseconds before movement, 100 by default;
   optional `TestStep::hold_ms` keeps old messages unchanged when omitted. Rust callers pass
@@ -517,8 +518,9 @@ views that report it:
   views `Blur` / `Focus` and the view its `FOCUSED` state, and Return or Space presses the view it is on when it takes
   presses (a press of the pointer takes it off; on such a view they reach only the focus' own bindings in the keymap
   above, `Keymap::find_at`, and the application menu not at all), and on the web and Linux Shift+F10 raises `ContextMenu` with no pointer on
-  the nearest view around it that listens (`pointerType: null`, at its bottom-start corner); else the focused input takes a character, Backspace or the return key, else
-  Escape goes back when there is something to go back from;
+  the nearest view around it that listens (`pointerType: null`, at its bottom-start corner); else the focused input takes a character, Backspace or the return key, and
+  on the desktops, the web and in a terminal Escape, which it reports (`KeyPress`) and which leaves it (`Blur`), as their
+  fields do, so a dialog around it closes on the next Escape; else Escape goes back when there is something to go back from;
 - `press_remote_key` (`headless/keyboard.rs`, `app.keyboard.remote`): a TV remote's key by name (`remote.rs`'s
   `RemoteKey`: the arrows `up` / `down` / `left` / `right`, `enter` (`ok`), `back`, and the media and TV keys of
   `nsh_core::keymap`, `mediaplaypause` … `info`; no number, volume or Exit keys, which Samsung's Smart Remote lacks
@@ -710,8 +712,8 @@ Only the engine of a test file serves it: an app's bundle cannot import it (the 
   bounded to `nsh_testing::SCREEN_TEXT_LIMIT` characters (around the first difference when two values are
   shown) so a long value cannot flood the message.
 
-`crates/nsh-cli/src/test.rs` finds the test files (a directory's, outside hidden directories, `node_modules` and
-`target`), prints a line per test (a failure with its message, its frames in the test file and the texts on screen,
+`crates/nsh-cli/src/test.rs` finds the test files (a directory's, outside hidden directories, `node_modules`,
+`target` and what Git ignores, through the `ignore` crate), prints a line per test (a failure with its message, its frames in the test file and the texts on screen,
 bounded to `nsh_testing::SCREEN_TEXT_LIMIT` characters of rendered output with the rest counted; `-v` shows the
 terminal's all, the JUnit report is always cut),
 writes a JUnit XML report with `--junit` (`Tally::junit`) and fails when any test failed. Given a directory of an
@@ -825,8 +827,8 @@ development session the engine keeps its content culling (`Model::engine_started
 setup). So the steps see the views the app made, and a row far down a long list is found after a `scroll`. A model
 in a development session sees reloads: `Model::engine_started` gives a restarted engine a fresh `Screen` that keeps
 the viewport and system bar (`Screen::restarted`). It keeps the latest 64 errors for the next step (`KEPT_ERRORS`),
-since no step may look for hours. The macOS (AppKit) and GPUI hosts take attached steps. The others say
-`attach: false` and are listed as taking none; the web page's hello has no `attach`. The cost is the model's: each
+since no step may look for hours. The macOS (AppKit), Linux (GTK), Windows and GPUI hosts take attached steps. The others
+say `attach: false` and are listed as taking none; the web page's hello has no `attach`. The cost is the model's: each
 batch applied to a `Screen` once more on the main thread, in development hosts only.
 
 The host's side is `nsh_testing::agent` (feature `agent`: no QuickJS, no network; the dev hosts link it). Its
@@ -876,7 +878,9 @@ without moving a view, and a touch then only catches the stretch) nor a window o
 AppKit gives a window that is not visible no mouse events, so a press sent before it shows would be lost; on Linux it
 stays hidden until the commit after the one that opened it is mounted, 150 ms at most, and its views have no place on
 screen to act on until then). `Native`'s calls do their work
-on the platform's main thread and return when the input is posted. Screenshots come back as base64 bytes: PNG
+on the platform's main thread and return when the input is posted. A screenshot (`TestStep::Screenshot`,
+`WindowScreenshot`) first settles as an action step does (`Agent::settled_unless_still`), so it shows the end of a
+finite transition rather than its first frames. Screenshots come back as base64 bytes: PNG
 on graphical targets, versioned UTF-8 Cell JSON on `tui`. The test's side saves them, as the host may run on another machine. `app.window(id)`'s steps (`TestStep::WindowState`, `PressWindowClose`, `WindowScreenshot`) name a window of the app by its id; the agent finds its root node in the model (`Scene::window_root`) and asks the platform (`Native::window_state`, `press_window_close`, `window_screenshot`), and `Native::target_window` names the window each step on a view acts in. Their defaults name the first app window (or no window), so a platform starts with the app's declared windows and adds `Window.open`'s. `open`'s manual clock reaches the host in the
 test's setup (`TestEnvironment::clock`, its start in Unix milliseconds): `Model::set_up_engine` starts the engine on
 `Clock::manual(start).with_frames()`, and the host hands the started engine back (`Model::engine_started`). The
@@ -1037,7 +1041,7 @@ normal dev session then calls `attach_observer` before the first bundle: the hos
 (the model and the platform's `Native` driver) on a thread of its own, `nsh-observer`, from which it may call the
 driver (its calls block on the host's main thread, so they are never made there or from the engine's thread). The app
 is not under test: an observing model swaps none of the engine's services (storage, network, clipboard and `openUrl`
-stay the app's) and leaves culling and the clock alone, and each host's `testing()` is `drives_host`, false for it, so
+stay the app's) and leaves culling and the clock alone, and each host attaches it without `testing` (`set_test_model(model, false)`), so
 the user's own pointer and keys, frame pacing and lifecycle are as they are. The mirror is reset as each engine is set
 up (`set_up_engine`), before its first batch. A real test session replaces the observing model with its own; a host
 with no observer registered behaves as before. Each platform's `dev.rs` calls `attach_observer` (macOS, Linux,
@@ -1134,9 +1138,10 @@ program that describes them, builds the hosts and runners with them, and does ev
     it registers, `theme_documents` (`{ json, fallback }`: each as written, its own `Registry::theme_document`s,
     then its `fallback_theme_document`s, marked), of which the bundler and `nsh` take the active one as the core
     does with `description::theme_document`; and the
-    roles it registers, `roles` (`Registry::roles`: each `RoleDeclaration`'s name, value type, doc and `required`, of
-    every role its components draw with, mapped or not), which `description::roles` merges with the core's own. Format
-    8; a description of another format, 7 included, is refused, naming both; and its class
+    look schemas it registers, `lookSchemas` (`Registry::look_schemas`: each `ComponentLookSchema`'s library,
+    component, axes and fields), which the description lists again at its top with the core's own
+    (`description::look_schemas`), each once. Format 9; a description of another format, 8 included, is refused,
+    naming both; and its class
     extensions, `classExtensions` (`ClassExtensionDescription`: the class's name, Rust type and type parameters, the
     method lines and the extension's Rust type), which `.nsh/types` adds to the class's other declarations, with the
     Rust type of each class it exports, `classTypes`, and of each component it registers, `componentTypes`);
@@ -1235,6 +1240,17 @@ program that describes them, builds the hosts and runners with them, and does ev
   without building the TSX first: the new session builds it against the sets described anew
   (`dev::rust_changed_until`). After a restart a failing build reports the error and waits for the next change
   (`RustApp::wait_after`).
+  While a host that asks before reloading is connected (`HostInfo::reload_prompt`, `DevServer::prompting_clients`),
+  a Rust change does not end the session: `DevSession::rust_changed` builds what the next one runs
+  (`RustApp::prebuild`: the describer and each host this command built, recorded by `RustApp::runtime`) while the
+  hosts keep running, then `DevServer::restart_ready` sends `ServerMessage::RestartReady`; the host shows its update
+  prompt and its reload sends `ClientMessage::Reload` (`ClientEvent::Reload`), which ends the session with
+  `rust_app::Restart`. A failing prebuild goes to the hosts as a build error and the session goes on.
+- **Update prompt.** A host with `HostInfo::reload_prompt` runs the first build as it comes; `DevClient` keeps later
+  patches and the latest bundle (`client::Held`), suppresses `Building` while one waits, and sends
+  `DevEvent::UpdateReady`. `DevClient::reload` applies them in order (the host skips the bundle the patches reached),
+  or after `RestartReady` sends `Reload`. A test session (`Hello.test`) never holds; an attached session's `Step`
+  applies what waits first.
 - **Rust apps.** With `"root": "<path in the crate>"` in `nsh.json` (in the first crate `"rust"` lists), the app's
   directory resolves to its `nsh.json` (`entry::resolve`; a named `App.tsx` stays the TSX entry), and the app runs with
   no JS: `rust_app::RootConfig` (with `"theme"`, `"themeOverrides"`, `"appearance"`, `"statusBar"` and `"id"`; the
@@ -1283,7 +1299,7 @@ for the release runner in both. The test runner links QuickJS, so the first `nsh
 `nsh build` no longer does.
 
 
-### nshm (`nsh.json` `"dependencies"`, `nsh add`, `nsh upgrade`, `nsh remove`)
+### nshm (`nsh.json` `"dependencies"`, `nsh add`, `nsh update`, `nsh remove`)
 
 `crates/nsh-cli/src/nshm/` resolves, installs and locks; `crates/nsh-bundler/src/nshm.rs` reads the lock for TSX.
 
@@ -1293,7 +1309,11 @@ for the release runner in both. The test runner links QuickJS, so the first `nsh
 - `manifest.rs`: an nshm's own description. A Rust nshm's name and version are its `Cargo.toml`'s and it needs a
   `#[native_module]` at its root; an `nsh.json` beside it (or alone, for a TSX nshm) adds `"exports"` (specifier →
   TSX entry inside the nshm, the specifier being the package name or `name/...`), `"dependencies"`, `"nsh"` (a
-  requirement on this CLI's version, as is the crate's `nsh-core` requirement) and `"platform"` (Rust only). An
+  requirement on this CLI's version) and `"platform"` (Rust only). The crate's `nsh-core` requirement, inline or as
+  `[dependencies.nsh-core]` (the form crates.io publishes), refuses the nshm only when it needs a later NSH: one
+  written for an earlier NSH is retargeted to this one when it builds, so nshm keep working across NSH releases
+  without releases of their own. Likewise an app's requirement on an nshm that comes with nsh (`nsh-extra` `"^0.7"`
+  with nsh 0.8) takes the one of the nsh it builds with; only one for a later nsh stops with "update nsh". An
   `nsh.json` counts as a manifest only with `"exports"` or `"platform"`, or without a `Cargo.toml`. A version or an
   `nsh-core` requirement inherited from the workspace (`version.workspace = true`, `nsh-core.workspace = true`) is read
   from `workspace_manifest`, the nearest manifest from the crate's directory up with a `[workspace]`, so a root package
@@ -1313,7 +1333,7 @@ for the release runner in both. The test runner links QuickJS, so the first `nsh
 - `mod.rs`: `crates` (called by `rust_app::of` for every command) resolves when the lock no longer fits, installs
   what is missing and returns the Rust nshm as `AppCrate`s with the app's features; the generated workspace
   patches crates.io / Git dependencies on them to the installed copies (`patch_table`), so the app's crates and other
-  nshm link one copy. A pure TSX app with TSX nshm stays without Rust. `add`, `remove` and `upgrade` edit `nsh.json`,
+  nshm link one copy. A pure TSX app with TSX nshm stays without Rust. `add`, `remove` and `update` edit `nsh.json`,
   `nsh.lock` and the app crate's `[dependencies]` (`cargo_toml.rs`), restoring them on error. `platform_program`
   builds a platform nshm's `nsh-platform-<name>` from a copy in the app's `.nsh/platforms/<name>` (so Cargo writes
   nothing into the shared installation), as a workspace of its own (`own_workspace`: a Rust app's `Cargo.toml` is a
@@ -1357,13 +1377,22 @@ binaries, cleaning old versions, per-target support checks and an OTA check of t
 
 `crates/nsh-cli/src/module_meta.rs`. A crate the app links (an nshm, the app's own crate or anything they depend on)
 may declare what the packaged app needs, for itself or per feature: `Info.plist` keys, their translations and
-entitlements on iOS and macOS, permissions, queries and components on Android. The CLI reads them from the app's dependency graph with the features
+entitlements on iOS and macOS, linker arguments on iOS, permissions, queries and components on Android. The CLI reads them from the app's dependency graph with the features
 Cargo turns on (for each architecture of a macOS package, in one `cargo metadata` run with `--filter-platform` once per
 triple) and adds them to iOS, macOS and Android packages; `nsh run`'s development hosts get the iOS `Info.plist`
-keys and the Android entries, not the entitlements. The app's `nsh.json` wins and settles what two crates disagree on
+keys, the Android entries and the linker arguments, not the entitlements. The app's `nsh.json` wins and settles what two crates disagree on
 (checked per target platform: an iOS clash never stops a macOS or Android package, nor does a macOS clash stop an iOS or
 Android one); keys NSH sets itself stay NSH's. Android permissions are checked and spelled out as `nsh.json`'s are. Keys
 this CLI does not know are reported and left out, so the format can grow.
+
+Linker arguments (`ios.linkerArgs`) are one per array entry and reach the link of the app's iOS binary
+through the `build.rs` of the generated package that links it (`RustApp::build_with` writes it again
+before each build): each one a `cargo:rustc-link-arg-bins` line. Nothing else in the dependency graph
+takes a new fingerprint, and the app's own `build.rustflags` stay as they are. A crate cannot write
+them itself: Cargo passes a dependency's `rustc-link-arg` to that package's own targets, not to the
+binary that links it. The declarations are read once per workspace and set of triples, and again when
+a development session restarts (`module_meta::clear_cache`); a failed reading fails the build rather
+than linking without what a crate needs.
 
 ## Finding the runtimes
 
@@ -1396,7 +1425,7 @@ In an installed distribution, a runtime other than this machine's own is a compo
 when the runtime is missing, `runtime.rs` asks `component::ensure` to download the component's archive from the
 CLI's own release (`v<version>`, or `nightly`), check its `.sha256` and its record (`components/<name>.json`, the
 version and commit it was built at, which must be the CLI's), and move its paths into place; `nsh component
-list|add|remove` does the same by hand, and `nsh update` adds the installed components again after replacing the
+list|add|remove` does the same by hand, and `nsh upgrade` adds the installed components again after replacing the
 directory. A checkout's build never downloads: it builds its runtimes with cargo.
 
 The terminal Development host uses `runtime/tui/nsh-tui-host[.exe]` in a prebuilt runtime tree. In a checkout it
@@ -1466,7 +1495,7 @@ How users get it (`website/docs/installation.md`):
   user's `PATH`. The CLI resolves its own symlink (`runtime::cli_exe`) to find `bin/../runtime`: macOS reports
   `current_exe` as it was run.
 - `install.sh --nightly` installs the `nightly` release the same way (`NSH_VERSION=nightly` does too).
-- `nsh update [stable|nightly]` (`crates/nsh-cli/src/self_update.rs`) replaces the installed
+- `nsh upgrade [stable|nightly]` (`crates/nsh-cli/src/self_update.rs`) replaces the installed
   distribution in place: the directory holding `bin/nsh` with a `runtime/` beside it, never a checkout's build or
   what Homebrew, Scoop or mise installed (it names their command). It stays on the channel stamped at build time
   unless one is named (as `rustup update nightly`); the stable channel reads the latest tag from the redirect of `releases/latest`, the
@@ -1478,8 +1507,10 @@ How users get it (`website/docs/installation.md`):
   are preserved and rejected. The checkout stays available for on-demand native runtime builds.
 - Homebrew: publishing a stable release runs `.github/workflows/packages.yml`, which fills in
   `.github/packages/nsh.rb` with the archives' checksums and pushes it to `longbridge/homebrew-tap` as
-  `Formula/nsh.rb`. It validates the tag and checksum sidecars, downloads and verifies both archives, then installs
-  and tests the formula on Apple silicon before updating the tap. The formula supports Apple-silicon macOS and
+  `Formula/nsh.rb`. It validates the tag and checksum sidecars (`.github/packages/formula.sh`), downloads and
+  verifies both archives, then installs and tests the formula on x86_64 Linux before updating the tap, in one job
+  that does not wait for the Apple-silicon install check running alongside it: every job queues behind pull request
+  CI for GitHub's runners, and waiting for two in turn left the tap up to two hours behind the release. The formula supports Apple-silicon macOS and
   x86_64 Linux, keeps the whole distribution in `libexec` (components are added there when needed), and tests a
   release build and `nsh component list` through the installed symlink.
   Pull requests and pushes to `main` that change the package files run these checks without writing to the tap.
@@ -1539,7 +1570,9 @@ the update, a rejected push can be retried with a fresh run. Use a new dispatch 
 old release: rerunning an old failed run keeps that run's original workflow revision.
 
 For local generator regression checks, run `python3 -m unittest discover -s .github/packages -v`. The `Packages` PR
-check additionally runs Homebrew style, strict audit, installation and the formula's CLI/web-runtime smoke test.
+check additionally runs Homebrew style, strict audit, installation and the formula's CLI/web-runtime smoke test on
+Apple silicon, and installs and tests it on x86_64 Linux. If the Apple-silicon check fails after a release, the tap
+already has the new formula: fix it, then dispatch **Packages** again.
 
 ## Entries and `cargo run`
 

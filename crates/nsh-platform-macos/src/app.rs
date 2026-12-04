@@ -553,6 +553,15 @@ impl AppView {
         }
     }
 
+    /// A test hook, only with the `dev` feature: how many views the surface
+    /// tracks for hover and how many for native gestures, by node id. The
+    /// native checks read it to see what a deleted view leaves behind
+    /// (`tests/native/deleted_tracking.rs`).
+    #[cfg(feature = "dev")]
+    pub fn input_tracking(&self) -> (usize, usize) {
+        crate::input::tracked_counts(&self.surface)
+    }
+
     /// What the performance monitor measured, while it shows
     /// ([`AppView::set_fps_monitor`]): [`nsh_engine::perf::PerfMonitor::snapshot`]
     /// reads it.
@@ -586,9 +595,9 @@ impl AppView {
     }
 
     /// The embedding app's theme overrides: a theme patch,
-    /// `{ "values": { token → value }, "roles": { role → token } }`
-    /// (`docs/dev/theme-format.md`, section 8), the host layer above the
-    /// app's own overrides. Its values and role mappings win over the app's
+    /// `{ "values": { token → value } }`
+    /// (`docs/dev/theme-format.md`, section 7), the host layer above the
+    /// app's own overrides. Its values win over the app's
     /// theme while the rest of it stays (a brand's `primary` and `radius`),
     /// in every context the app picks (`colorMode`'s `light` and `dark`
     /// alike): a host that themes both modes sends the other mode's values
@@ -1337,7 +1346,9 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     options.handoff |= nsh_platform_apple::handoff::declared();
     let mtm = MainThreadMarker::new().expect("run_app must be called on the main thread");
     let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(activation_policy(&options));
+    let policy = activation_policy(&options);
+    app.setActivationPolicy(policy);
+    crate::window::set_activation_policy(policy);
     if let Some(icon) = &options.icon {
         set_app_icon(&app, icon);
     }

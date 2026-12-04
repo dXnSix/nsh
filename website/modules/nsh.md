@@ -293,33 +293,6 @@ import { effect, token } from "nsh";
 effect(() => console.log("primary is", token("primary"), "radius", token("radius")));
 ```
 
-## role
-
-```ts
-function role<K extends keyof Roles>(name: K): Roles[K] | undefined;
-```
-
-What the theme role `name` draws with, as [`token()`](#token) gives a token: the token the app's overrides or its
-active document map the role onto (`"roles"`), else the token of the role's name, else `undefined`. A mapping onto a
-token of a type the role does not read is left out, and the role reads the layer below. A role is what a part of the
-UI is for (`popover`, `border`, `warning`), whatever an app's design system calls the token: a component written
-against roles is themed by any of them. Reading it is reactive, as `token()` is, and follows a new mapping too.
-
-`Roles` lists the roles the app's UI sets draw with (`nsh/base`'s: [Theme roles](./nsh-base.md#theme-roles)), each
-with what it reads; NSH writes it into `.nsh/types/nsh/roles.d.ts`. A role the theme has no token for is
-`undefined`, so a component keeps a color of its own for it:
-
-```tsx
-import { role } from "nsh";
-
-// The popover's surface, whatever this app calls it; amber until the theme has a warning color.
-<View style={{ backgroundColor: role("popover"), borderLeftWidth: 3, borderLeftColor: role("warning") ?? "#d97706" }} />
-```
-
-A class reads a role too: `bg-popover` and `bg-(--popover)` draw the token the theme maps `popover` onto, else the
-token `popover` ([Theme tokens](../docs/tailwind.md#theme-tokens)). Rust reads a role by its constant, reactive as
-`role()` is: `role(nsh_base::role::POPOVER)` (`nsh_core::element::role`).
-
 ## setTheme
 
 ```ts
@@ -331,7 +304,6 @@ interface Theme {
   tokens?: Record<string, TokenDeclaration>;
   modifiers?: Record<string, ThemeModifierDeclaration>;
   resolutionOrder?: string[];
-  roles?: Record<string, string>;
 }
 
 /** One per value type: `{ kind: "color", value: "#0090ff" }`, `{ kind: "number", value: 12 }`, … */
@@ -350,7 +322,7 @@ interface ThemeModifierDeclaration {
 
 interface ThemeDiagnostic {
   severity: "error" | "warning";
-  code: ThemeDiagnosticCode; // "bad-value", "undeclared-token", "role-type", "legacy-format", …
+  code: ThemeDiagnosticCode; // "bad-value", "undeclared-token", "unknown-member", "legacy-format", …
   pointer: string; // a JSON pointer into what was given: "/tokens/brand"
   message: string;
 }
@@ -358,8 +330,8 @@ interface ThemeDiagnostic {
 
 Makes theme document `theme` the app's while it runs, in place of `"theme"` in `nsh.json` (else the UI sets'). A
 document is the theme format NSH reads everywhere: each token with its value type (`kind`) and its value or a
-reference to another token (`"{blue-9}"`), the modifiers whose contexts change values, the order they apply in
-(`resolutionOrder`), and the roles mapped onto its tokens ([Theme](../docs/rust.md#theme)). Documents are never
+reference to another token (`"{blue-9}"`), the modifiers whose contexts change values, and the order they apply in
+(`resolutionOrder`; [Theme](../docs/rust.md#theme)). Documents are never
 merged: a token only the old one had is gone. The core applies it with the turn's other theme writes, resolving
 once: `token()`, the classes naming tokens, `nsh/base` and Rust components' `theme()` read the new tokens in the
 frame after the turn, and a read in the same turn still gives the values before it. The app's
@@ -368,10 +340,9 @@ document lacks left out while it is active, and an embedding app's [theme overri
 still win over it. Each context the app picked with [`setModifier`](#setmodifier-modifier-modifiers) stays picked where
 the new document has it. `null` gives back the document the app was built with.
 
-A bad entry (a value that does not fit its type, such as `"#zz"` for a color, a reference to no token, a role mapped
-onto no token) is left out, and the rest of the document is active. `setTheme` returns what it left out, with the role
-checks (a role mapped onto a token of another type), as `ThemeDiagnostic`s, and logs each. A value that is no document,
-or a theme of the old `cssVars` format (`legacy-format`: `nsh theme convert` converts it), is never activated: the
+A bad entry (a value that does not fit its type, such as `"#zz"` for a color, or a reference to no token) is left out,
+and the rest of the document is active. `setTheme` returns what it left out as `ThemeDiagnostic`s, and logs each. A
+value that is no document, or a theme of the old `cssVars` format (`legacy-format`: `nsh theme convert` converts it), is never activated: the
 active document stays, and `setTheme` returns that one diagnostic. Anything but an object or `null` throws a
 `TypeError`. Rust: `set_theme(Some(json))` ([Theme](../docs/rust.md#theme)).
 
@@ -393,17 +364,16 @@ setTheme(null); // the app's document again
 
 ```ts
 function updateTheme(patch: ThemePatch): ThemeDiagnostic[];
-function resetTheme(names?: (keyof Tokens | keyof Roles)[]): void;
+function resetTheme(names?: (keyof Tokens)[]): void;
 
 interface ThemePatch {
   values?: { [N in keyof Tokens]?: Tokens[N] | `{${string}}` };
-  roles?: Record<string, string>;
 }
 ```
 
 `updateTheme` merges theme patch `patch` into the app's overrides while it runs: `values` sets tokens by name, each
-to a value of the token's type or a reference, and `roles` maps roles onto tokens. A later entry replaces an earlier
-one for the same token or role, a value the document refuses included (a patch is kept as given, so it then reads
+to a value of the token's type or a reference. A later entry replaces an earlier one for the same token, a value the
+document refuses included (a patch is kept as given, so it then reads
 the layer below); the others stay. The app has one patch: `"themeOverrides"` in `nsh.json`, then every
 `updateTheme` merged into it in call order. Overrides win over the contexts picked, and references resolve after them,
 so an override of a primitive (`gray-1`) reaches every token that refers to it. As with `setTheme`, `token()`, the
@@ -412,11 +382,10 @@ turn. An embedding app's [theme overrides](../docs/tailwind.md#theme-tokens) sti
 
 A patch never adds a token: a value for a name the active document does not declare (`undeclared-token`), or one that
 does not fit the token's type (`bad-value`), is left out, and applies again once a document that declares it is
-active. A role mapped onto a token of a type it does not read (`role-type`) is left out, and the role reads the layer
-below. `updateTheme` returns what it left out as `ThemeDiagnostic`s, and logs each; anything but an object throws a
+active. `updateTheme` returns what it left out as `ThemeDiagnostic`s, and logs each; anything but an object throws a
 `TypeError`.
 
-`resetTheme` removes the tokens and roles `names` from the app's patch, so they read the layer below again: the context
+`resetTheme` removes the tokens `names` from the app's patch, so they read the layer below again: the context
 picked, else the document; without names, it empties the patch, `"themeOverrides"`' entries included. A reset never
 copies values. Rust: `update_tokens` and `reset_tokens` ([Theme](../docs/rust.md#theme)).
 
@@ -428,7 +397,7 @@ const said = updateTheme({ values: { primary: "#e11d48" } });
 resetTheme(["primary"]); // the document's primary again
 
 // The popover drawn with another of the document's tokens.
-updateTheme({ roles: { popover: "surface-overlay" } });
+updateTheme({ values: { popover: "{surface-overlay}" } });
 ```
 
 ## tokens
@@ -494,6 +463,14 @@ included. `modifier("brand")` is the context the modifier shows now, and `modifi
 the modifiers' types into `.nsh/types/nsh/modifiers.d.ts`, so `setModifier("brand", "jungle")` is a type error.
 Rust: `set_modifier`, `modifier` and `modifiers` ([Theme documents](../docs/rust.md#theme-documents-and-typed-keys)).
 
+## setSnapToWindowMargin
+
+```ts
+function setSnapToWindowMargin(points: number): void;
+```
+
+Sets how far overlays stay from the window's edges: menus and their submenus, popovers, tooltips, hover cards and popups are placed, flipped and shrunk inside the window's safe area minus this margin, so none touches the edge. The default is 8 points; `0` lets them reach the edges. An overlay's own `margin` prop wins. Rust: `set_snap_to_window_margin(px(points))`.
+
 ## appInfo
 
 ```ts
@@ -510,7 +487,9 @@ interface AppInfo {
 
 The app as it was built: its id, name, version and build number, and whether it is a development build. A package
 reports what `nsh package` and `nsh publish` name and version it as, their `--id`, `--name`, `--version` and `--build`
-included, with version `1.0.0` and build `1` where nothing gives them; other builds report `nsh.json`'s `"id"`,
+included, with version `1.0.0` and build `1` where nothing gives them. A signed package reports the id, name, version
+and build of its header, the release the device verified, even when its bundle was built with others (a host app that
+signs an earlier bundle again under a new build number to roll back); other builds report `nsh.json`'s `"id"`,
 `"name"`, `"version"` and `"build"`, `null` where it leaves them out. `nsh run`, `nsh dev`, `nsh test` and `nsh build`
 without `--release` make development builds; `nsh package`, `nsh publish` and `nsh build --release` make release
 builds. It reads the same on every platform and in any module, at its top level too: the build hands the information
@@ -1377,7 +1356,7 @@ A view that shows itself and everything in it in an appearance of its own, with 
 
 In a scope, everything that follows the appearance follows the scope's: `dark:` classes, [`colorScheme()`](#colorscheme) and the adaptive colors of components. The platform's own controls in it follow too on iOS, macOS and the web (a text input's keyboard and menus, web views, form controls), and so do the tab bar on Android and the scroll indicators the desktop backends draw. Scopes nest: the nearest one with an `appearance` decides, and a scope without one is shown as the view around it. The appearance changes no token: to show the theme's dark values, a scope also picks the theme's light/dark modifier (`modifiers={{ colorMode: "dark" }}`).
 
-A scope's tokens are the app's stack, resolved again for what it renders: its `modifiers` picks over the contexts picked around it, its `theme` patch (`{ values, roles }`, as [`updateTheme`](#updatetheme-resettheme) takes one) after every patch around it, references last. The classes of theme tokens, the components' theme, [`token()`](#token) and [`role()`](#role) take the scope's values. A patch sets tokens the active document has, and a patch that only maps a role reaches what reads the role; a name the document lacks, a value that does not fit and a role mapped onto a token of another type are left out with a warning, so the classes that exist are the same everywhere. A scope inside another starts from the outer one's tokens, and a change of the app's theme reaches every token a scope leaves alone.
+A scope's tokens are the app's stack, resolved again for what it renders: its `modifiers` picks over the contexts picked around it, its `theme` patch (`{ values }`, as [`updateTheme`](#updatetheme-resettheme) takes one) after every patch around it, references last. The classes of theme tokens, the components' theme and [`token()`](#token) take the scope's values. A patch sets tokens the active document has; a name the document lacks and a value that does not fit are left out with a warning, so the classes that exist are the same everywhere. A scope inside another starts from the outer one's tokens, and a change of the app's theme reaches every token a scope leaves alone.
 
 With `modifiers` the scope picks contexts of the theme's [modifiers](#setmodifier-modifier-modifiers) for itself: in it the tokens of `{ brand: "forest" }` are the forest context's, its `theme` set over them, and `modifier("brand")` says `forest`. A modifier it does not name keeps the context around it, so `setModifier("density", "compact")` reaches into the scope and one inside it adds its own picks to the outer one's. A modifier or context the theme has not is left out with a warning; the types of `.nsh/types/nsh/modifiers.d.ts` make it a type error.
 
@@ -1456,6 +1435,31 @@ What the monitor measured over the last second, read once a second while it meas
 <If when={perfStats()}>
   <Text>{`${Math.round(perfStats()!.fps)} FPS`}</Text>
 </If>
+```
+
+### inputModality
+
+```ts
+const inputModality: Accessor<"keyboard" | "pointer" | null>;
+```
+
+What the user last gave the app input with: `"keyboard"` after a key press (a modifier alone does not count), `"pointer"` after a mouse button, a pen or a finger went down, and `null` before any input. It is the input [`focus-visible:`](../docs/tailwind.md) follows. Each input is reported before it acts, so an event handler reads the input that caused its event: a press reads `"pointer"`, the Return or Space that pressed a focused control reads `"keyboard"`. Reactive; it changes when the user switches between the two. Rust: `input_modality() -> Option<InputModality>`.
+
+On phones and tablets a finger is `"pointer"` and a hardware keyboard's keys are `"keyboard"`. Whether an on-screen keyboard's keys count is the platform's (the web counts every `keydown`), so let the choices that depend on it come from presses and keys rather than typing there.
+
+A menu that closes on a choice can give the focus back the way the user came: to the button that opened it when the keyboard chose (the WAI-ARIA menu button pattern), to the field the user works in when a pointer did.
+
+```tsx
+import { inputModality, type InputRef, type ViewRef } from "nsh";
+
+let trigger: ViewRef | undefined;
+let field: InputRef | undefined;
+
+const choose = (item: string) => {
+  apply(item);
+  if (inputModality() === "keyboard") trigger?.focus();
+  else field?.focus();
+};
 ```
 
 ### shadersAvailable
@@ -3299,6 +3303,9 @@ const keymap: {
   bind(keystroke: string, handler: (e: { keystroke: string }) => void, options?: KeyBindingOptions): () => void;
   bind(bindings: Record<string, (e: { keystroke: string }) => void>, options?: KeyBindingOptions): () => void;
   label(keystroke: string): string;
+  bind(keystroke: string, action: string | null, options?: { context?: string }): void;
+  load(table: string | KeymapSection[]): void;
+  onAction(name: string, handler: (e: ActionEvent) => void): () => void;
 };
 
 interface KeyBindingOptions {
@@ -3321,6 +3328,39 @@ interface KeyBindingOptions {
 A binding made inside a `<Window>` is window-scoped: it fires only while that window has the focus. A binding made in the app root is app-wide; `scope: "app"` makes that explicit, and `scope: "window"` in the app root is an error (there is no window to scope to). A Rust binding lives as long as the component (the owner) that made it; the handler gets the keystroke as written.
 
 Shortcuts work on macOS, Windows, Linux and in browsers (the browser's own keys, such as Ctrl+T or Cmd+W, never reach the page), and on iOS and Android with a hardware keyboard: an iPad's, a Mac's running an iPad app, a tablet's or a Chromebook's, the simulator's and the emulator's. The same code runs everywhere; without a keyboard, no key fires the bindings.
+
+### Actions and the JSON keymap
+
+An **action** is a named command, `namespace::Name` (`editor::Rename`, `menu::SelectNext`). The keymap maps keystrokes to actions, and the code that does the work handles the action, not the key. Users and apps can then change a key without touching that code.
+
+```tsx
+import { keymap } from "nsh";
+
+keymap.load([
+  { bindings: { "mod+k": "workspace::Search" } },
+  { context: "Editor", bindings: { "mod+shift+r": "editor::Rename", "mod+]": ["editor::Indent", { levels: 1 }] } },
+]);
+keymap.onAction("workspace::Search", () => openSearch());
+keymap.onAction("editor::Indent", (e) => indent(e.args.levels));
+
+keymap.bind("mod+p", "workspace::Search");  // rebind
+keymap.bind("mod+shift+r", null, { context: "Editor" }); // unbind
+```
+
+| TS | Rust (`nsh_core::actions`) |
+|---|---|
+| `keymap.load(table)` | `ActionKeymap::load_json(json)` |
+| `keymap.bind(keystroke, action \| null, { context })` | `ActionKeymap::bind(keystroke, Some(Action::new(name)?) / None, context)` |
+| `keymap.onAction(name, handler)` | — (handlers on components come with the component migration) |
+
+- **Defaults per platform.** The keymap starts with the platform's table (macOS, Windows, Linux; iOS follows macOS, Android follows Linux, a browser follows the OS it runs on). Redo, for example, is `cmd+shift+z` on macOS, `ctrl+y` on Windows (which also accepts `ctrl+shift+z`) and `ctrl+shift+z` on Linux. `ActionKeymap::defaults(os, apple_keyboard)` gives it in Rust. [`defaults.matrix`](https://github.com/longbridge/nsh/blob/main/crates/nsh-core/src/actions/defaults.matrix) lists every default action with its keys on the three platforms side by side.
+- **Built-in contexts.** The default tables cover every built-in component: `Editor` (and `Editor && completing`), `TextField`, `RichEditor`, `Slider`, `NumberInput`, `TimeField`, `Tabs`, `Select`, `Combobox`, `Listbox`, `Tree`, `DataTable`, `Calendar`, `EmojiPicker`, `Menu`, `MenuBar`, `CommandPalette`, and `Dialog`, `Popover`, `Sheet`, `Tooltip` (Escape is `overlay::Dismiss`, so it can be unbound per context). Each platform keeps its own conventions: macOS uses Command and arrow combinations (`cmd+left` for line start, `ctrl+cmd+e` for rename) and no function keys; Windows and Linux use `home`, `ctrl+home`, `f2` and `f12`.
+- **Overrides.** Tables load in order. The same keystroke in the same context, loaded later, rebinds it; `null` unbinds it.
+- **Contexts.** A section's `context` is a predicate tested against the key contexts of the focused element and its ancestors, innermost first: a name (`Editor`), `!`, `&&`, `||`, `key == value`, `key != value` and parentheses. The innermost context with a binding of the keystroke decides, even when it unbinds it; bindings without a context belong to the root and come last.
+- **Arguments.** An action is its name or `[name, args]`; the handler gets `{ action, args, keystroke }`.
+
+> [!NOTE]
+> Elements do not carry key contexts yet, so only root bindings (no `context`) fire at runtime for now. Context bindings already load, override and resolve (`ActionKeymap::resolve`), and the built-in components move to them next.
 
 ### keymap.bind
 

@@ -987,7 +987,7 @@ fn write_keeps_the_line_height_form_and_writes_references_as_braces() {
     assert_eq!(json["tokens"]["d"]["value"], serde_json::json!("{n}"));
 }
 
-/// A document with every value type, modifiers, references and roles.
+/// A document with every value type, modifiers and references.
 pub(crate) const EVERY_TYPE: &str = r##"{
     "name": "Every type",
     "tokens": {

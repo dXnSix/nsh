@@ -287,19 +287,19 @@ use nsh_base::{
 | 页面和对话框的 `statusBar` | `.status_bar(..)` | 页面或对话框显示期间的状态栏。见[状态栏](#status-bar)。 |
 
 在 Rust 中，`theme()` 读取应用的主题（`theme().primary`、`theme().radius`），与 TSX 的[主题类](../docs/tailwind.md#主题-token)使用同样的 token：
-shadcn 的 31 种颜色、`radius`、`font-sans` 和 `font-mono`，每项一个值（`Hsla`，`radius` 以点为单位），都通过与其同名的角色读取。读取它的代码
-在它的某个角色变化时重新运行。`nsh/base` 的默认主题是一份[主题文档](../docs/rust.md#主题文档与类型化键)，即 shadcn 的 `neutral`，默认为浅色，
+shadcn 的 31 种颜色、`radius`、`font-sans` 和 `font-mono`，每项一个值（`Hsla`，`radius` 以点为单位），取自同名的 token。读取它的代码
+在其中某个 token 变化时重新运行。`nsh/base` 的默认主题是一份[主题文档](../docs/rust.md#主题文档与类型化键)，即 shadcn 的 `neutral`，默认为浅色，
 深色值是它的 `colorMode` 修饰器的 `dark` 上下文（`set_modifier("colorMode", "dark")` 显示它们）；应用自己的主题和 UI 集都没有文档时，它就是应用的主题。
 应用用 `update_tokens(patch)` 按名称修改部分 token，`reset_tokens(names)` 再把它们恢复；应用的主题文档会整体取代默认主题。
 
-<a id="theme-roles"></a>
+<a id="what-nsh-draws-with"></a>
 
-### 主题角色
+### NSH 用什么绘制
 
-NSH 自己绘制的部分通过**角色**读取主题：`theme()` 的各个字段、移动端标签栏的强调色、默认字体，以及各平台自己的控件（Linux
-的菜单、iOS 和 Android 的提示框）。角色是所绘制内容的名字，它读取同名的 token，除非主题把它映射到另一个 token：
+NSH 自己绘制的部分从一个**外观（look）**取得颜色、圆角和字体：`theme()` 的各个字段、移动端标签栏的强调色、默认字体，以及各平台自己的控件（Linux
+的菜单、iOS 和 Android 的提示框）。每个字段是主题中同名的 token，除非应用给出自己的外观：
 
-| 角色 | 由谁绘制 |
+| Token | 由谁绘制 |
 |---|---|
 | `background`、`foreground` | `theme().background` / `foreground`；嵌入在宿主主题中的 GPUI 应用的界面 |
 | `card`、`card-foreground`、`secondary`、`secondary-foreground`、`muted`、`input`、`chart-1` … `chart-5`、`sidebar` … `sidebar-ring` | 同名的 `theme()` 字段 |
@@ -320,25 +320,19 @@ NSH 自己绘制的部分通过**角色**读取主题：`theme()` 的各个字�
 | `font-sans` | 所有文本的默认字体；`theme().font_sans` |
 | `font-mono` | `theme().font_mono` |
 
-`selection`、`success`、`warning`、`info`、`highlight`、`diff-added`、`diff-deleted` 和各 `syntax-*` 角色在默认主题中没有 token：在主题文档拥有同名 token
-（它的 `tokens` 中的 `"warning": { "kind": "color", "value": "#b45309" }`）或把该角色映射到自己的某个 token（它的 `"roles": { "warning": "caution" }`，
-或覆盖补丁的 `"roles"`）之前，各部件绘制自己的颜色。各部件以半透明绘制 `highlight` 和 diff 的底色；token 是不透明的颜色。
+`selection`、`success`、`warning`、`info`、`highlight`、`diff-added`、`diff-deleted` 和各 `syntax-*` 名称在默认主题中没有 token：在主题文档拥有同名 token
+（它的 `tokens` 中的 `"warning": { "kind": "color", "value": "#b45309" }`，或以 `"value": "{caution}"` 引用自己的某个 token）之前，各部件绘制自己的颜色。
+各部件以半透明绘制 `highlight` 和 diff 的底色；token 是不透明的颜色。
 
-这些角色只在当前生效的主题文档中解析，与任何库的角色一样：文档既没有映射其他某个角色、也没有与它同名的 token 时，该颜色画成透明，
-`radius` 为 0，绝不取默认主题的值。用自己名称命名 token 的主题要映射它希望绘制的每个角色。
+用自己名称命名 token 的主题以引用的形式给出这些名称：在 `surface-overlay` 旁边写上 `"popover": { "kind": "color", "value": "{surface-overlay}" }` 后，
+`theme().popover` 就是 `surface-overlay`，`nsh/base` 的组件、标签栏和各平台的控件都以该设计系统绘制，并跟随每个上下文和覆盖。
+文档没有声明的其他名称用默认外观的值绘制，即 shadcn `neutral` 的浅色值。
 
-角色不是 token：它读取主题把它映射到的 token，没有映射时读取同名的 token，类名也以同样方式读取它（在 `"roles": { "popover": "surface-overlay" }` 下，
-`bg-popover` 绘制 `surface-overlay`；[主题 token](../docs/tailwind.md#主题-token)），所以解析不到 token 的角色不是类名。TSX 用 `nsh` 的 [`role()`](./nsh.md#role) 读取角色。在 Rust 中，
-角色是某种种类的常量，类型为 `nsh_core::element::Role`：上表中的角色在 `nsh_base::role` 里（`role::POPOVER.name()` 为 `"popover"`；颜色是读取
-`Hsla` 的 `Role`，`role::RADIUS` 是 `NumberRole`，`role::FONT_SANS` 和 `role::FONT_MONO` 是 `FontRole`），`role::all()` 列出它们的声明，共 48 个，
-都不是必需的，由 `nsh/base` 的注册表注册。`role(role::POPOVER)` 在使用处读取角色，`tokens().role(role::POPOVER)` 从手头的 token 中读取：
-主题把它映射到的 token，否则是同名的 token。映射到种类与角色读取的种类不同的 token 会被报告并忽略。有自己组件的 crate 在
-`nsh_core::roles!` 中声明这些组件所用的角色（`pub BANNER: Role = "banner"`）及其种类：角色就是它的名字，不论由谁声明。
-只有应用有自己的主题时（`Tokens::is_themed`，由核心设置），各平台的控件才采用主题的颜色；使用默认主题的应用保留系统的提示框颜色。
-
-已注册的[主题文档](../docs/rust.md#主题文档与类型化键)把角色映射到自己的 token 上（它的 `"roles"`），`theme()` 的字段随之读取这些 token：
-设计系统把 `role::POPOVER` 映射到 `surface-overlay` 时，`theme().popover` 就是 `surface-overlay`，`nsh/base` 的组件、标签栏和各平台的控件
-都以该设计系统绘制。
+在 Rust 中，外观是一个结构体：`nsh/base` 的是 `nsh_base::BaseLook`，由 `theme()` 返回；默认字体、标签栏和各平台控件的是
+`nsh_core::element::CoreLook`。应用或设计系统也可以不用 token，而用 `BaseLookProvider` 和 `CoreLookProvider` 给出整个外观
+（[外观](../docs/rust.md#主题文档与类型化键)）。TSX 直接读取 token：用 `nsh` 的 [`token()`](./nsh.md#token)，或在类名中引用
+（[主题 token](../docs/tailwind.md#主题-token)）。只有应用有自己的主题时（`Tokens::is_themed`，由核心设置），各平台的控件才采用主题的颜色；
+使用默认主题的应用保留系统的提示框颜色。
 
 <a id="controls"></a>
 
@@ -590,7 +584,7 @@ function PhotoViewer() {
 use nsh_base::nav_page;
 use nsh_core::prelude::*;
 
-fn photo_viewer() -> Screen {
+fn photo_viewer() -> NavPage {
     nav_page().header_visible(false).status_bar(
         StatusBarSetting::default()
             .foreground(StatusBarStyle::Light)

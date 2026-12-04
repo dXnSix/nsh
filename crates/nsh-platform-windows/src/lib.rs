@@ -63,6 +63,7 @@ mod picker;
 mod picture;
 mod presence;
 mod presenting;
+mod quit_request;
 mod render;
 mod richedit;
 mod scroll;

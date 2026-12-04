@@ -44,7 +44,7 @@ fn config(dir: &Path) -> serde_json::Value {
 
 /// `app_root()` of the app in `dir`, as the runners generate it.
 fn runner(dir: &Path, workspace: &Path) -> String {
-    let root = root_config(dir, &config(dir), workspace).unwrap();
+    let root = root_config(dir, &config(dir), workspace, None).unwrap();
     root_fn("", "app_native", &root)
 }
 
@@ -126,7 +126,7 @@ fn an_old_cssvars_theme_is_not_passed_and_is_warned_of() {
         ),
         ("overrides.json", r#"{ "values": { "radius": 10 } }"#),
     ]);
-    let root = root_config(&dir, &config(&dir), &workspace).unwrap();
+    let root = root_config(&dir, &config(&dir), &workspace, None).unwrap();
     let code = root_fn("", "app_native", &root);
     let base: SetDescription = nsh_base::registry().into();
     let warned = theme_warnings(&root, &[base]).unwrap();
@@ -155,7 +155,7 @@ fn the_runners_warnings_name_the_file_and_the_pointer() {
             r##"{ "tokens": { "brand": { "kind": "color", "value": "blue" } }, "roles": { "banner": "brand" } }"##,
         ),
     ]);
-    let root = root_config(&dir, &config(&dir), &workspace).unwrap();
+    let root = root_config(&dir, &config(&dir), &workspace, None).unwrap();
     let kit = Registry::ui_set("kit/native");
     let warned = theme_warnings(&root, &[SetDescription::from(&kit)]).unwrap();
     let _ = std::fs::remove_dir_all(&dir);

@@ -189,6 +189,7 @@ pub(crate) fn draw(
 
 /// Renders `layer` (of a view `flipped` or not, `height` points tall) into
 /// `pixels`, `rect` of it at `scale`, top row first, in `format`.
+#[allow(clippy::too_many_arguments)]
 fn render_with_format(
     layer: &CALayer,
     pixels: &mut [u8],

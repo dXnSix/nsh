@@ -814,6 +814,7 @@ mod tests {
 
         let open_design_window = |node_id: NodeId, design_id: &str| {
             let root = NshView::new(node_id, ViewKind::Modal);
+            root.insert_before(&surface.root, None);
             let child = NshView::new(node_id + 100, ViewKind::View);
             child.state_mut().frame = crate::geom::rect(0.0, 0.0, 80.0, 60.0);
             child.state_mut().style.background_color = nsh_core::Color::rgba(40, 120, 240, 255);

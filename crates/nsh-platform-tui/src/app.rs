@@ -1165,6 +1165,15 @@ impl AppView {
             self.surface.wake.notify();
             return Handled::Yes;
         }
+        // A key no binding took types its character for the bindings of
+        // typed characters (a list's typeahead).
+        if self
+            .keyboard
+            .typed(&self.tree, key, stroke, modifiers, repeat, &control)
+        {
+            self.surface.wake.notify();
+            return Handled::Yes;
+        }
         // The focused view and its ancestors hear the key before the
         // terminal's defaults do; a capture of theirs takes it from them.
         if let Some(phase) = phase
@@ -1207,7 +1216,7 @@ impl AppView {
             && let Some(action) = crate::key_scheme::terminal(stroke)
         {
             self.keyboard
-                .action(action, &mut self.tree, &self.geometry, &control, modifiers)
+                .action(action, &mut self.tree, &self.geometry, &control)
         } else {
             Handled::Ignored
         };
@@ -1624,6 +1633,7 @@ impl AppView {
 
     fn draw(&mut self, area: Rect, buffer: &mut Buffer) {
         let started = self.perf.as_ref().map(|_| Instant::now());
+        let drawn = area;
         // The application menu's bar is the top row; the app has the rows
         // below it (all of them while the bar hides itself).
         let reserved = self.tree.menus.reserves_row() && area.height > 1;
@@ -1913,6 +1923,9 @@ impl AppView {
             perf.pending.draw = drawing.elapsed();
             perf.draw(area, buffer);
         }
+        // Everything is drawn: no wide character is left cut by what was
+        // drawn over its second half (a menu's line, an overlay's frame).
+        crate::render::keep_wide_glyphs_whole(buffer, drawn);
         self.tree.images.finish(buffer);
         self.report_images();
         let painted = if self.options.capabilities.hyperlinks {

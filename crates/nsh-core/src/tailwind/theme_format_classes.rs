@@ -16,8 +16,7 @@ use crate::{
     style::{Color, FontFamily, Style},
 };
 
-/// The tokens of the theme document `json` as the core resolves them: its
-/// roles against the core's declarations and Tailwind's namespaces.
+/// The tokens of the theme document `json` as the core resolves them.
 pub(super) fn resolved(json: &str) -> Tokens {
     resolved_with(json, Selection::new(), &[])
 }
@@ -408,9 +407,9 @@ fn the_longer_utility_comes_first() {
     assert!(l.reads_token("card") && !l.reads_token("spacing-shadow-card"));
 }
 
-/// At one utility, a namespaced role before a bare color of the same name.
+/// At one utility, a namespaced token before a bare color of the same name.
 #[test]
-fn a_namespaced_role_comes_before_a_bare_color() {
+fn a_namespaced_token_comes_before_a_bare_color() {
     let t = resolved(
         r##"{ "tokens": { "raised": { "kind": "color", "value": "#ff0000" },
               "shadow-raised": { "kind": "shadow", "value": [{ "color": "#0000001a", "y": 4 }] } } }"##,

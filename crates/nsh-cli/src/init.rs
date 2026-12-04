@@ -443,8 +443,7 @@ fn write_types_of(dir: &Path, app: &Path) {
 /// `.nsh/types`' theme files for the app in `dir` whose UI sets are `sets`:
 /// `tokens.d.ts` and `modifiers.d.ts` of its active theme document (the
 /// app's `nsh.json` `"theme"`, else the sets', under `"themeOverrides"`;
-/// `nsh_bundler::app_theme`), and `roles.d.ts` of the roles the sets
-/// register. With the warnings of the theme's members, each naming its file
+/// `nsh_bundler::app_theme`). With the warnings of the theme's members, each naming its file
 /// and JSON pointer, and of a theme the build cannot read, whose types are
 /// then the sets' document's: printed, never a silent fallback.
 pub(crate) fn theme_types(

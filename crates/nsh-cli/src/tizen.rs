@@ -1005,7 +1005,7 @@ pub(crate) fn record_install(record: &str, serial: &str, version: &str) -> Strin
 
 fn digest(text: &str) -> String {
     use sha2::{Digest as _, Sha256};
-    format!("{:x}", Sha256::digest(text.as_bytes()))[..16].to_owned()
+    crate::hex(&Sha256::digest(text.as_bytes()))[..16].to_owned()
 }
 
 /// Builds (when the runtime changed) and signs the development TPK for the
