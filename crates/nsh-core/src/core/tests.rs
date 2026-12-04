@@ -10830,7 +10830,7 @@ fn a_clipped_nowrap_text_with_an_ellipsis_is_cut_at_its_box() {
     // `(max_lines, no_wrap, width)` of a long text in an 80pt view.
     fn laid(view: &str, text: Op) -> (u32, bool, f32) {
         let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
-        c.set_tokens(crate::element::tokens::sample());
+        c.set_test_tokens(crate::element::tokens::sample());
         apply(
             &mut c,
             vec![
@@ -10921,7 +10921,7 @@ fn a_clipped_nowrap_text_with_an_ellipsis_is_cut_at_its_box() {
 
     // Toggling the clipping updates the line.
     let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
-    c.set_tokens(crate::element::tokens::sample());
+    c.set_test_tokens(crate::element::tokens::sample());
     apply(
         &mut c,
         vec![
@@ -65387,7 +65387,7 @@ fn a_box_shorter_than_its_lines_keeps_the_lines_that_fit() {
     // `(max_lines, ellipsize)` of a long wrapping text with `classes`.
     fn laid(classes: &str) -> (u32, crate::EllipsizeMode) {
         let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
-        c.set_tokens(crate::element::tokens::sample());
+        c.set_test_tokens(crate::element::tokens::sample());
         apply(
             &mut c,
             vec![

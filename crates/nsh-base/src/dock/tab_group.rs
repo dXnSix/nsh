@@ -948,10 +948,13 @@ impl AreaCx {
     /// there moves nothing, so it shows no insertion line (as the source
     /// group's own content shows no indicator) and drops nothing.
     fn is_own_slot(self, drag: &TabDrag, target: &DropAt) -> bool {
+        let Some(group) = target.group else {
+            return false;
+        };
         target.side.is_none()
             && self.area.with(|area| {
-                area.group_of_panel(drag.panel.as_str()) == Some(target.group)
-                    && area.group(target.group).is_some_and(|g| {
+                area.group_of_panel(drag.panel.as_str()) == Some(group)
+                    && area.group(group).is_some_and(|g| {
                         g.panels.iter().position(|p| *p == drag.panel) == target.index
                     })
             })
