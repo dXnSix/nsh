@@ -117,6 +117,7 @@ These come from the [performance report](./performance-report.md) and the [NSH p
 | Measurement | Result |
 |---|---|
 | Engine start | ~75–155 µs |
+| TSX counter app, process start to window on screen (macOS) | 180–193 ms, against 181–205 ms for an AppKit window ([Startup, memory and CPU](./performance-report.md#startup-memory-and-cpu-against-a-native-window)) |
 | Counter app first frame (Mac Catalyst) | ~1.05–1.15 ms |
 | One tap (JS plus commit) | ~0.12 ms |
 | Rust app memory on macOS | ~19 MB, against ~17 MB for an AppKit window with one label |
@@ -425,3 +426,4 @@ NSH is designed for custom UI. The app styles its components and can use system 
 - [Introduction](./index.md): what NSH is, and what native means in it.
 - [Architecture](./architecture.md): what runs where inside NSH.
 - [Performance](./performance.md): the rules NSH follows, and how to measure an app.
+- [GUI Bench](https://huacnlee.github.io/gui-bench/): NSH measured beside other GUI frameworks on the same app.

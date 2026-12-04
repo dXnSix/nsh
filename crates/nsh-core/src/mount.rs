@@ -72,6 +72,10 @@ pub struct WebProps {
     /// backend checks its navigations with
     /// [`Access::allows_webview_with`](crate::access::Access::allows_webview_with).
     pub allow_origin: Option<crate::access::WebOrigin>,
+    /// The hosts this web view may show, narrower than the app's grant
+    /// (`allowNavigation`; none: not narrowed). Checked with
+    /// [`Access::allows_webview_in`](crate::access::Access::allows_webview_in).
+    pub allow_navigation: Option<crate::access::WebHosts>,
     /// Script run after each page loads.
     pub injected_js: Option<Arc<str>>,
     /// Script run before each page's own scripts.
@@ -110,6 +114,7 @@ impl Default for WebProps {
             src: None,
             base_url: None,
             allow_origin: None,
+            allow_navigation: None,
             injected_js: None,
             injected_js_before: None,
             user_agent: None,
@@ -393,20 +398,22 @@ fn nearest(points: &[f32], to: f32) -> Option<f32> {
         .min_by(|a, b| (a - to).abs().total_cmp(&(b - to).abs()))
 }
 
-/// A list cell that sticks to the start of the viewport (or the list's
-/// sticky offset from it): at scroll offset `offset` (along the main axis)
-/// it shows `clamp(offset - start, 0, end - start)` past where it is laid
-/// out.
+/// A sticky cell that sticks to the start of the viewport (or the list's
+/// sticky offset from it), or, when `end` is before `start`, to its end less
+/// the inset: at scroll offset `offset` (along the main axis) it shows
+/// `offset - start` past where it is laid out, clamped between 0 and
+/// `end - start`, or between `end - start` and 0.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[non_exhaustive]
 pub struct StickyCell {
     /// The cell.
     pub cell: NodeId,
     /// The scroll offset from which it moves with the scroll: its position
-    /// in the content less the list's sticky offset.
+    /// in the content less the list's sticky offset, or its position plus
+    /// its size and inset less the viewport for an end inset.
     pub start: Points,
     /// The scroll offset at which the next sticky cell pushes it out (may be
-    /// infinite).
+    /// infinite), or where its containing block starts for an end inset.
     pub end: Points,
     /// An animated value added to the scroll offset: it sticks that much
     /// further from the viewport's start (below a header that moves), at
@@ -449,6 +456,9 @@ pub struct ScreenConfig {
     pub header_background_on_scroll: bool,
     /// The system tab bar leaves while this page is on top.
     pub hides_bottom_bar_when_pushed: bool,
+    /// The opaque background in the window's color under the page's content
+    /// (the desktops; on by default).
+    pub content_background: bool,
     /// Color of the back button and bar buttons.
     pub tint_color: Option<Color>,
     /// Header background.
@@ -470,6 +480,10 @@ pub struct ScreenConfig {
     pub prevent_back: bool,
     /// Push / pop transition.
     pub animation: ScreenAnimation,
+    /// The view the page zooms from and back into (`ios={{ zoomTransition
+    /// }}`, iOS 18+): the shared element of that key showing outside the
+    /// page, as the core found it when it sent the options.
+    pub zoom_source: Option<NodeId>,
     /// Leading header item view.
     pub left: Option<NodeId>,
     /// Trailing header item view.
@@ -488,6 +502,9 @@ pub struct ScreenConfig {
     /// non-empty list wins over `right_system_item` / `right_symbol` and
     /// leaves `right`'s view out of the iOS bar. Empty is unset.
     pub right_items: Vec<crate::HeaderItem>,
+    /// As `right_items`, the leading bar buttons (`ios={{ headerLeftItems
+    /// }}`), over `left_system_item` / `left_symbol` and `left`'s view.
+    pub left_items: Vec<crate::HeaderItem>,
     /// Custom title view.
     pub title_view: Option<NodeId>,
     /// The app's header (`header`): on a platform without a native header
@@ -512,6 +529,7 @@ impl Default for ScreenConfig {
             title_align: HeaderTitleAlign::Left,
             header_background_on_scroll: false,
             hides_bottom_bar_when_pushed: false,
+            content_background: true,
             tint_color: None,
             background_color: None,
             title_color: None,
@@ -520,6 +538,7 @@ impl Default for ScreenConfig {
             gesture_enabled: true,
             prevent_back: false,
             animation: ScreenAnimation::Default,
+            zoom_source: None,
             left: None,
             right: None,
             right_system_item: None,
@@ -527,6 +546,7 @@ impl Default for ScreenConfig {
             left_system_item: None,
             left_symbol: None,
             right_items: Vec::new(),
+            left_items: Vec::new(),
             title_view: None,
             header_view: None,
             header_height: Points::ZERO,
@@ -671,6 +691,8 @@ pub struct InputConfig {
     pub auto_fill: crate::ops::AutoFill,
     /// The text runs right to left.
     pub rtl: bool,
+    /// Active BCP 47 locale for platform glyph selection (such as CJK Han unification variants).
+    pub locale: Option<crate::platform::Locale>,
     /// No caret is drawn (`caret={false}`).
     pub caret_hidden: bool,
     /// `inputAccessoryViewID` as set.
@@ -742,6 +764,7 @@ impl Default for InputConfig {
             caret_color: None,
             auto_fill: crate::ops::AutoFill::Default,
             rtl: false,
+            locale: None,
             caret_hidden: false,
             accessory_id: None,
             accessory: None,

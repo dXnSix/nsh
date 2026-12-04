@@ -361,6 +361,13 @@ pub struct AttributedText {
     pub text: String,
     /// Non-overlapping, sorted style runs covering `text`.
     pub spans: Vec<TextSpan>,
+    /// The root paragraph's strut when the core mounted the text (`None`
+    /// for a directly constructed text, whose engines keep their historic
+    /// first-span fallback). A nested span's smaller resolved line height
+    /// never lowers the paragraph below this strut, while a taller inline
+    /// box can still grow its own line.
+    #[doc(hidden)]
+    pub paragraph_strut: Option<ResolvedTextStyle>,
     /// Paragraph alignment.
     pub align: TextAlign,
     /// Maximum number of lines; 0 means no limit (`numberOfLines`).
@@ -396,6 +403,8 @@ pub struct AttributedText {
     /// The block is laid out right to left: `auto` alignment is the right
     /// side.
     pub rtl: bool,
+    /// Active BCP 47 locale for platform glyph selection (such as CJK Han unification variants).
+    pub locale: Option<crate::platform::Locale>,
     /// A long press copies the text (`userSelect: "text"` or `select-text`;
     /// drawing only): `Some(false)` when set off, `None` when not set, which
     /// is not selectable except where text is by default (desktop
@@ -744,6 +753,34 @@ impl AttributedText {
         self.spans.iter().any(|s| s.style.background.is_some())
     }
 
+    /// The explicit root strut, or the first span's style for a directly
+    /// constructed text without one (the platform engines' historic input).
+    #[doc(hidden)]
+    pub fn paragraph_strut_or_first(&self) -> ResolvedTextStyle {
+        self.paragraph_strut.unwrap_or_else(|| {
+            self.spans
+                .first()
+                .map_or_else(ResolvedTextStyle::default, |s| s.style)
+        })
+    }
+
+    /// Whether the root struts reserve the same line box. The reused style
+    /// is plumbing for a zero-width inline box: colors, decorations,
+    /// transforms and letter spacing change nothing of it.
+    #[inline]
+    fn paragraph_strut_layout_eq(&self, other: &Self) -> bool {
+        let (a, b) = (
+            self.paragraph_strut_or_first(),
+            other.paragraph_strut_or_first(),
+        );
+        a.font_size == b.font_size
+            && a.font_weight == b.font_weight
+            && a.line_height == b.line_height
+            && a.font_family == b.font_family
+            && a.italic == b.italic
+            && a.font_variant == b.font_variant
+    }
+
     /// The largest clamped font size across spans (`14 pt` when empty) and
     /// the tallest [`ResolvedTextStyle::approx_line_height`] across spans,
     /// shared by [`ApproxTextEngine`] and offscreen text estimates.
@@ -752,15 +789,16 @@ impl AttributedText {
             let font = px(14.0);
             return (font, font * 1.2);
         }
-        self.spans
-            .iter()
-            .fold((Points::ZERO, Points::ZERO), |(font, line), span| {
+        self.spans.iter().fold(
+            (Points::ZERO, self.paragraph_strut_or_first().line_height),
+            |(font, line), span| {
                 let s = &span.style;
                 (
                     font.max(s.font_size.max(px(1.0))),
                     line.max(s.approx_line_height()),
                 )
-            })
+            },
+        )
     }
 
     /// The color every character is drawn in, decoration lines included,
@@ -1129,6 +1167,7 @@ impl AttributedText {
         let Self {
             text,
             spans,
+            paragraph_strut: _,
             align,
             max_lines,
             ellipsize,
@@ -1137,6 +1176,7 @@ impl AttributedText {
             links,
             writing_direction,
             rtl,
+            locale,
             selectable,
             selection_color,
             attachments,
@@ -1145,6 +1185,7 @@ impl AttributedText {
             link_hrefs: _,
         } = self;
         text == &other.text
+            && self.paragraph_strut_layout_eq(other)
             && align == &other.align
             && max_lines == &other.max_lines
             && ellipsize == &other.ellipsize
@@ -1153,6 +1194,7 @@ impl AttributedText {
             && links == &other.links
             && writing_direction == &other.writing_direction
             && rtl == &other.rtl
+            && locale == &other.locale
             && selectable == &other.selectable
             && selection_color == &other.selection_color
             && attachments == &other.attachments
@@ -1220,6 +1262,7 @@ impl AttributedText {
         let Self {
             text,
             spans,
+            paragraph_strut: _,
             align,
             max_lines,
             ellipsize,
@@ -1228,6 +1271,7 @@ impl AttributedText {
             links,
             writing_direction,
             rtl,
+            locale,
             selectable,
             selection_color,
             attachments,
@@ -1238,6 +1282,7 @@ impl AttributedText {
         } = self;
         text == &other.text
             && spans == &other.spans
+            && self.paragraph_strut_layout_eq(other)
             && align == &other.align
             && max_lines == &other.max_lines
             && ellipsize == &other.ellipsize
@@ -1246,6 +1291,7 @@ impl AttributedText {
             && links == &other.links
             && writing_direction == &other.writing_direction
             && rtl == &other.rtl
+            && locale == &other.locale
             && selectable == &other.selectable
             && selection_color == &other.selection_color
             && attachments == &other.attachments
@@ -1255,8 +1301,10 @@ impl AttributedText {
     /// metrics and alignment. Decorative attributes (colors) are ignored.
     pub fn layout_eq(&self, other: &Self) -> bool {
         self.align == other.align
+            && self.paragraph_strut_layout_eq(other)
             && self.writing_direction == other.writing_direction
             && self.rtl == other.rtl
+            && self.locale == other.locale
             && self.max_lines == other.max_lines
             && self.ellipsize == other.ellipsize
             && self.no_wrap == other.no_wrap
@@ -1275,7 +1323,23 @@ impl AttributedText {
     pub fn layout_hash(&self) -> u64 {
         let mut h = std::hash::DefaultHasher::new();
         self.text.hash(&mut h);
-        (self.align as u8, self.writing_direction, self.rtl).hash(&mut h);
+        let strut = self.paragraph_strut_or_first();
+        strut.line_height.0.to_bits().hash(&mut h);
+        (
+            strut.font_size.0.to_bits(),
+            strut.font_weight,
+            strut.font_family,
+            strut.italic,
+            strut.font_variant,
+        )
+            .hash(&mut h);
+        (
+            self.align as u8,
+            self.writing_direction,
+            self.rtl,
+            self.locale,
+        )
+            .hash(&mut h);
         (self.max_lines, self.ellipsize, self.no_wrap).hash(&mut h);
         for s in &self.spans {
             (s.start, s.end, s.style.font_weight).hash(&mut h);
@@ -1310,6 +1374,39 @@ impl fmt::Debug for TextLayout {
     }
 }
 
+/// What a text block asks of its engine besides its characters, runs and
+/// attachments: CSS's `text-indent`, and whatever a later release adds.
+///
+/// Passed to [`TextEngine::prepare_with`]; an engine that does not opt into
+/// that method lays the text out without them, as it did before.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
+pub struct TextOptions {
+    /// `textIndent`: how far the first line of each paragraph starts in
+    /// from the leading edge, in points. `None` is no indent.
+    ///
+    /// CSS's `text-indent` also takes a negative value, which hangs the
+    /// first line into the margin; the engines here cannot do that the
+    /// same way on every platform (DirectWrite has no width to hang into,
+    /// Pango indents the lines after the first instead, a terminal has no
+    /// margin), so a value that is not positive is no indent, as
+    /// [`Self::indent`] keeps it.
+    pub indent: Option<Points>,
+}
+
+impl TextOptions {
+    /// Sets [`Self::indent`], dropping a value that is not positive (or
+    /// not finite): it would hang the first line, which no engine does the
+    /// same way on every platform.
+    #[must_use]
+    pub fn indent(mut self, indent: impl Into<Option<Points>>) -> Self {
+        self.indent = indent
+            .into()
+            .filter(|indent| indent.0.is_finite() && indent.0 > 0.0);
+        self
+    }
+}
+
 /// The platform text engine (CoreText, Android `StaticLayout`, ...).
 ///
 /// All methods run on the engine thread, so implementations must not touch
@@ -1333,6 +1430,18 @@ pub trait TextEngine {
     ) -> Self::Prepared {
         let _ = alignments;
         self.prepare(text)
+    }
+
+    /// Prepares text with the block's [`TextOptions`]. Existing engines keep
+    /// their layout until they opt into this extension.
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &AttachmentAlignments,
+        options: &TextOptions,
+    ) -> Self::Prepared {
+        let _ = options;
+        self.prepare_aligned(text, alignments)
     }
 
     /// Size of the prepared text with an optional maximum width.
@@ -1454,6 +1563,15 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
         alignments: &AttachmentAlignments,
     ) -> Self::Prepared {
         (**self).prepare_aligned(text, alignments)
+    }
+
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &AttachmentAlignments,
+        options: &TextOptions,
+    ) -> Self::Prepared {
+        (**self).prepare_with(text, alignments, options)
     }
 
     fn breaks_lines_greedily(&self) -> bool {
@@ -1667,8 +1785,14 @@ mod estimate {
 pub struct ApproxPrepared {
     chars: usize,
     font: Points,
+    /// The root strut's font for the baseline when a fixed paragraph line
+    /// height is set (otherwise `font`, preserving the natural model).
+    strut_font: Points,
     line: Points,
     max_lines: u32,
+    /// `textIndent`: how far each paragraph's first line starts in, in
+    /// points (0 by default).
+    indent: Points,
     attachments: Vec<TextAttachment>,
     astral: Vec<u32>,
     breaks: Vec<usize>,
@@ -1688,8 +1812,10 @@ impl Default for ApproxPrepared {
         Self {
             chars: 0,
             font,
+            strut_font: font,
             line: font * 1.2,
             max_lines: 0,
+            indent: Points::ZERO,
             attachments: Vec::new(),
             astral: Vec::new(),
             breaks: Vec::new(),
@@ -1705,7 +1831,8 @@ impl Default for ApproxPrepared {
 /// half-leading around the natural `1.2 × font size` ascent (its descent 0 when
 /// unspaced, its x height `0.5 × font size`), where attachments are placed by
 /// [`TextAttachment::ascent`] on the line their character wraps to (its lines,
-/// carets and hits are those of one line).
+/// carets and hits are those of one line). A `textIndent` starts each
+/// paragraph's first line that far in and narrows it by as much.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ApproxTextEngine;
 
@@ -1739,8 +1866,15 @@ impl TextEngine for ApproxTextEngine {
         ApproxPrepared {
             chars: text.text.chars().count(),
             font,
+            strut_font: match text.paragraph_strut {
+                Some(strut) if strut.line_height.0 > 0.0 => strut.font_size,
+                // A directly constructed text has no root strut: keep the
+                // historic estimate based on its largest span font.
+                _ => font,
+            },
             line,
             max_lines: text.max_lines,
+            indent: Points::ZERO,
             attachments: text
                 .attachments
                 .iter()
@@ -1754,10 +1888,22 @@ impl TextEngine for ApproxTextEngine {
         }
     }
 
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &AttachmentAlignments,
+        options: &TextOptions,
+    ) -> Self::Prepared {
+        let mut prepared = self.prepare_aligned(text, alignments);
+        // `TextOptions` keeps an indent that is not positive out.
+        prepared.indent = options.indent.unwrap_or(Points::ZERO);
+        prepared
+    }
+
     /// The first line's baseline from the top of the box (natural ascent plus
     /// half-leading).
     fn first_baseline(&self, prepared: &Self::Prepared, _: Points) -> Option<Points> {
-        let natural = prepared.font * 1.2;
+        let natural = prepared.strut_font * 1.2;
         Some(natural + (prepared.line - natural) * 0.5)
     }
 
@@ -1766,8 +1912,28 @@ impl TextEngine for ApproxTextEngine {
         let wrap = |chars: usize| {
             let width = Points(chars as f32 * prepared.font.0 * 0.55);
             match max_width {
-                Some(max) if width > max && max > Points::ZERO => (max, (width / max).ceil()),
-                _ => (width, 1.0),
+                // No indent: the historic product order decides the last
+                // bit, and with it how many lines a width gives.
+                Some(max) if max > Points::ZERO && prepared.indent == Points::ZERO => {
+                    match width > max {
+                        true => (max, (width / max).ceil()),
+                        false => (width, 1.0),
+                    }
+                }
+                Some(max) if max > Points::ZERO => {
+                    // A paragraph's first line starts `indent` in, so it
+                    // holds `indent` less and is `indent` wider as a box.
+                    let first = (max - prepared.indent).max(Points::ZERO);
+                    if width <= first {
+                        (width + prepared.indent, 1.0)
+                    } else {
+                        (
+                            first + prepared.indent,
+                            1.0 + ((width - first) / max).ceil(),
+                        )
+                    }
+                }
+                _ => (width + prepared.indent, 1.0),
             }
         };
         let (width, mut lines) = match prepared.breaks.is_empty() {
@@ -1790,7 +1956,7 @@ impl TextEngine for ApproxTextEngine {
         // Each character as wide as the others, reported as one line.
         let line = prepared.line;
         let font = prepared.font;
-        let natural = font * 1.2;
+        let natural = prepared.strut_font * 1.2;
         let baseline = natural + (line - natural) * 0.5;
         let advance = font * 0.55;
         let units = prepared.chars.saturating_add(prepared.astral.len());
@@ -2052,6 +2218,13 @@ pub(crate) struct MeasureCache {
     /// The commit of a burst of resizes under way (`Core::set_resizing`):
     /// text it did not find near the screen is not measured.
     pub(crate) resizing: Option<u32>,
+    /// The height of a line of each style (with the paragraph's strut) a
+    /// text far from the screen was estimated in, measured on one
+    /// character ([`MeasureCache::line`]): a few styles make most texts.
+    lines: Vec<(ResolvedTextStyle, Option<ResolvedTextStyle>, Points)>,
+    /// How many times the text engine measured a text, which no clearing
+    /// resets ([`crate::WorkCounts::text_measures`]).
+    pub(crate) measures: u64,
 }
 
 impl Default for MeasureCache {
@@ -2062,12 +2235,17 @@ impl Default for MeasureCache {
             pixel_ratio: 1.0,
             cell: None,
             resizing: None,
+            lines: Vec::new(),
+            measures: 0,
         }
     }
 }
 
 impl MeasureCache {
     const GENERATION: usize = 512;
+    /// The most line heights [`MeasureCache::learn_line`] keeps; a text in
+    /// another style is estimated as before.
+    const LINES: usize = 32;
 
     /// The device pixels per point the measurements are rounded to.
     pub(crate) fn pixel_ratio(&self) -> f32 {
@@ -2118,6 +2296,33 @@ impl MeasureCache {
     pub(crate) fn clear(&mut self) {
         self.current.clear();
         self.previous.clear();
+        self.lines.clear();
+    }
+
+    /// The height of a line of text in `style` under `strut`, as measured
+    /// and kept by [`MeasureCache::learn_line`].
+    pub(crate) fn line(
+        &self,
+        style: &ResolvedTextStyle,
+        strut: &Option<ResolvedTextStyle>,
+    ) -> Option<Points> {
+        self.lines
+            .iter()
+            .find(|(s, t, _)| s == style && t == strut)
+            .map(|&(_, _, line)| line)
+    }
+
+    /// Keeps the height of a line of text in `style` under `strut`, up to
+    /// [`MeasureCache::LINES`] styles.
+    pub(crate) fn learn_line(
+        &mut self,
+        style: ResolvedTextStyle,
+        strut: Option<ResolvedTextStyle>,
+        line: Points,
+    ) {
+        if self.lines.len() < Self::LINES {
+            self.lines.push((style, strut, line));
+        }
     }
 
     #[inline]
@@ -2236,16 +2441,32 @@ fn woff_tables_size(data: &[u8]) -> Result<Option<u64>, String> {
 /// 1). A WOFF or WOFF2 font's is the one of the font it holds.
 pub fn font_family(data: &[u8]) -> Result<String, String> {
     let data = font_data(data)?;
-    let face = ttf_parser::Face::parse(&data, 0).map_err(|e| format!("not a font: {e}"))?;
-    let name = |id| {
-        face.names()
-            .into_iter()
-            .filter(|n| n.name_id == id && n.is_unicode())
-            .find_map(|n| n.to_string())
-    };
-    name(ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
-        .or_else(|| name(ttf_parser::name_id::FAMILY))
+    let font = parse_font(&data).map_err(|e| format!("not a font: {e}"))?;
+    font_name(&font, skrifa::raw::types::NameId::TYPOGRAPHIC_FAMILY_NAME)
+        .or_else(|| font_name(&font, skrifa::raw::types::NameId::FAMILY_NAME))
         .ok_or_else(|| "the font has no family name".to_owned())
+}
+
+/// `data`'s first font, if it has the tables every font does.
+fn parse_font(data: &[u8]) -> Result<skrifa::FontRef<'_>, String> {
+    use skrifa::raw::TableProvider as _;
+    let font = skrifa::FontRef::from_index(data, 0).map_err(|e| e.to_string())?;
+    font.head().map_err(|e| e.to_string())?;
+    Ok(font)
+}
+
+/// A font's first name `id` in a Unicode encoding (the Unicode platform, or
+/// Windows' symbol or BMP encoding), the ones a family name is read from.
+fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Option<String> {
+    use skrifa::raw::TableProvider as _;
+    let name = font.name().ok()?;
+    name.name_record()
+        .iter()
+        .filter(|r| {
+            r.name_id() == id && matches!((r.platform_id(), r.encoding_id()), (0, _) | (3, 0 | 1))
+        })
+        .find_map(|r| r.string(name.string_data()).ok())
+        .map(|s| s.chars().collect())
 }
 
 #[cfg(test)]
@@ -2268,6 +2489,79 @@ mod tests {
         assert_eq!(t.spans.len(), 2);
         assert_eq!((t.spans[0].start, t.spans[0].end), (0, 4));
         assert_eq!((t.spans[1].start, t.spans[1].end), (4, 5));
+    }
+
+    #[test]
+    fn a_direct_text_falls_back_to_its_first_span_until_the_root_strut_is_set() {
+        let small = ResolvedTextStyle {
+            font_size: px(12.6),
+            line_height: px(20.475),
+            ..Default::default()
+        };
+        let root = ResolvedTextStyle {
+            font_size: px(14.0),
+            line_height: px(22.75),
+            ..Default::default()
+        };
+        let mut text = AttributedText::default();
+        text.push("`code`", small);
+        text.push(" body", root);
+
+        let fallback = text.paragraph_strut_or_first();
+        assert_eq!(fallback.font_size, small.font_size);
+        assert_eq!(fallback.line_height, small.line_height);
+
+        text.paragraph_strut = Some(root);
+        let explicit = text.paragraph_strut_or_first();
+        assert_eq!(explicit.font_size, root.font_size);
+        assert_eq!(explicit.line_height, root.line_height);
+
+        // An explicit zero is meaningful too: the core can say the root has
+        // no fixed line height even when the first span has one.
+        text.paragraph_strut = Some(ResolvedTextStyle {
+            line_height: Points::ZERO,
+            ..root
+        });
+        assert_eq!(text.paragraph_strut_or_first().line_height, Points::ZERO);
+    }
+
+    #[test]
+    fn only_the_root_struts_layout_metrics_compare() {
+        let root = ResolvedTextStyle {
+            color: Color(0xff00_00ff),
+            font_size: px(14.0),
+            line_height: px(22.75),
+            letter_spacing: px(2.0),
+            decoration: TextDecoration {
+                underline: true,
+                line_through: false,
+            },
+            ..Default::default()
+        };
+        let mut a = AttributedText::default();
+        a.push("hello", root);
+        a.paragraph_strut = Some(root);
+        let mut b = a.clone();
+        b.paragraph_strut = Some(ResolvedTextStyle {
+            color: Color(0x0000_ffff),
+            letter_spacing: Points::ZERO,
+            decoration: TextDecoration::default(),
+            transform: TextTransform::Uppercase,
+            hidden: true,
+            ..root
+        });
+
+        assert!(a.layout_eq(&b));
+        assert_eq!(a.layout_hash(), b.layout_hash());
+        assert!(a.rendering_eq(&b));
+        assert!(a.same_but_colors(&b));
+
+        let mut c = b.clone();
+        c.paragraph_strut.as_mut().unwrap().font_weight = 700;
+        assert!(!a.layout_eq(&c));
+        assert_ne!(a.layout_hash(), c.layout_hash());
+        assert!(!a.rendering_eq(&c));
+        assert!(!a.same_but_colors(&c));
     }
 
     #[test]
@@ -2742,13 +3036,14 @@ mod tests {
         let ttf: &[u8] =
             include_bytes!("../../../tests/compat/cases/layout/fonts/Pacifico-Regular.ttf");
         let face = |data: &[u8]| {
-            let face = ttf_parser::Face::parse(data, 0).expect("a font");
-            let family = face
-                .names()
-                .into_iter()
-                .find(|n| n.name_id == ttf_parser::name_id::FAMILY && n.is_unicode())
-                .and_then(|n| n.to_string());
-            (family, face.number_of_glyphs(), face.glyph_index('P'))
+            use skrifa::{MetadataProvider as _, raw::TableProvider as _};
+            let font = parse_font(data).expect("a font");
+            let family = font_name(&font, skrifa::raw::types::NameId::FAMILY_NAME);
+            (
+                family,
+                font.maxp().expect("maxp").num_glyphs(),
+                font.charmap().map('P'),
+            )
         };
         let original = face(ttf);
         assert_eq!(original.0.as_deref(), Some("Pacifico"));

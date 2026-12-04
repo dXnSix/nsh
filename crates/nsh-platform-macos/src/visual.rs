@@ -32,9 +32,9 @@ use objc2::{
     runtime::{AnyClass, AnyObject},
 };
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSColor, NSResponder, NSUserInterfaceItemIdentification as _,
-    NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
-    NSVisualEffectView, NSWindowOrderingMode,
+    NSColor, NSResponder, NSUserInterfaceItemIdentification as _, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindowOrderingMode,
 };
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGMutablePath;
@@ -112,6 +112,7 @@ pub(crate) struct Visual {
     gradients: Vec<Retained<CAGradientLayer>>,
     outline: Option<Retained<CAShapeLayer>>,
     veil: Option<Retained<CALayer>>,
+    foreground_blur: Option<(Retained<AnyObject>, Points)>,
     backdrop: Option<Backdrop>,
     /// `maskImage`'s layer, held so it is not rebuilt every frame.
     mask_image: Option<Retained<CAGradientLayer>>,
@@ -145,6 +146,9 @@ struct Backdrop {
     glass_style: GlassEffect,
     /// The tint `glass` was given.
     tint: Option<Color>,
+    /// The size `glass` was given: the box's, or larger while the box's
+    /// frame animates ([`glass_size`]).
+    glass_size: CGSize,
     /// The material, blending and state `view` was given (material only).
     material: MacOsBackdrop,
     /// The frame and corners `view` (and its layer) were last shaped to:
@@ -559,6 +563,7 @@ impl Visual {
             gradients,
             outline,
             veil,
+            foreground_blur,
             backdrop,
             mask_image,
             clip,
@@ -568,6 +573,7 @@ impl Visual {
             && gradients.is_empty()
             && outline.is_none()
             && veil.is_none()
+            && foreground_blur.is_none()
             && backdrop.is_none()
             && mask_image.is_none()
             && clip.is_none()
@@ -575,7 +581,8 @@ impl Visual {
 
     /// Shapes the effect layers of `view` (in its own `layer`) after
     /// `style`; `filled`: an opaque fill layer covers the box; `corner`: the
-    /// decoration's corner mask when it is on `layer` (see [`Self::set_masks`]).
+    /// decoration's corner mask when it is on `layer` (see [`Self::set_masks`]);
+    /// `heading`: the size a running layout animation takes the box to.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply(
         &mut self,
@@ -584,11 +591,14 @@ impl Visual {
         style: &ViewStyle,
         local: CGRect,
         radii: CornerRadii,
-        text: bool,
+        kind: crate::decor::Kind,
         filled: bool,
         corner: Option<&CALayer>,
+        heading: Option<CGSize>,
     ) {
+        let text = kind == crate::decor::Kind::Text;
         let effects = style.effects.as_deref();
+        self.set_foreground_blur(Some(view), layer, style, kind);
         let shadows = effects.map_or(&[][..], |e| &e.box_shadows[..]);
         let outer: Vec<&BoxShadow> = shadows
             .iter()
@@ -640,7 +650,7 @@ impl Visual {
                 .sum::<f32>()
         });
         let masked = effects.is_some_and(|e| !e.mask_images.is_empty());
-        self.set_backdrop(view, style, blur, masked, local, radii);
+        self.set_backdrop(view, style, blur, masked, local, radii, heading);
         // Last: the masks cover everything above, the backdrop's view
         // included.
         self.set_masks(
@@ -982,6 +992,79 @@ impl Visual {
         });
     }
 
+    /// Filters the already decoded layer tree; no image requests or bitmap baking.
+    fn set_foreground_blur(
+        &mut self,
+        view: Option<&NSView>,
+        layer: &CALayer,
+        style: &ViewStyle,
+        kind: crate::decor::Kind,
+    ) {
+        // Image owns its baked blur-before-color pipeline.
+        let radius = if kind == crate::decor::Kind::Image {
+            Points::ZERO
+        } else {
+            style
+                .effects
+                .as_deref()
+                .map_or(Points::ZERO, |e| nsh_core::blur_radius(&e.filters))
+        };
+        if radius <= Points::ZERO {
+            if self.foreground_blur.take().is_some() {
+                // SAFETY: this Visual is the sole owner of the view layer's
+                // Core Image filter list.
+                unsafe { layer.setFilters(None) };
+                if let Some(view) = view {
+                    view.setLayerUsesCoreImageFilters(false);
+                }
+            }
+            return;
+        }
+        if self
+            .foreground_blur
+            .as_ref()
+            .is_some_and(|(_, old)| *old == radius)
+        {
+            return;
+        }
+        // SAFETY: QuartzCore registers Core Image's CIFilter class; CIFilter's
+        // documented factory and inputRadius KVC take NSString and NSNumber.
+        // CALayer supplies inputImage from its composited content.
+        unsafe {
+            if self.foreground_blur.is_none() {
+                let Some(class) = AnyClass::get(c"CIFilter") else {
+                    return;
+                };
+                let filter: Option<Retained<AnyObject>> =
+                    msg_send![class, filterWithName: ns_string!("CIGaussianBlur")];
+                let Some(filter) = filter else {
+                    return;
+                };
+                let _: () = msg_send![&*filter, setName: ns_string!("nshForegroundBlur")];
+                self.foreground_blur = Some((filter, Points::ZERO));
+            }
+            let Some(filter) = self.foreground_blur.as_mut() else {
+                return;
+            };
+            if filter.1 == Points::ZERO {
+                if let Some(view) = view {
+                    // Layer-backed NSViews require opting into Core Image
+                    // filters before attaching CIFilters to `layer.filters`.
+                    view.setLayerUsesCoreImageFilters(true);
+                }
+                let _: () = msg_send![&*filter.0,
+                    setValue: &*NSNumber::new_f64(radius.0 as f64),
+                    forKey: ns_string!("inputRadius")];
+                layer.setFilters(Some(&NSArray::from_slice(&[&*filter.0])));
+            } else {
+                let _: () = msg_send![layer,
+                    setValue: &*NSNumber::new_f64(radius.0 as f64),
+                    forKeyPath: ns_string!("filters.nshForegroundBlur.inputRadius")];
+            }
+            filter.1 = radius;
+        }
+    }
+
     /// `brightness()` below 1: a black veil over the view (exact for opaque
     /// content). Brighter values are not drawn.
     fn set_veil(&mut self, layer: &CALayer, brightness: f32, local: CGRect, radii: CornerRadii) {
@@ -1016,6 +1099,7 @@ impl Visual {
     /// written to it (only changes are), and switching between glass, a
     /// material and a blur drops the old native view instead of leaving it
     /// stale behind the new one.
+    #[allow(clippy::too_many_arguments)]
     fn set_backdrop(
         &mut self,
         view: &NshView,
@@ -1024,6 +1108,7 @@ impl Visual {
         masked: bool,
         local: CGRect,
         radii: CornerRadii,
+        heading: Option<CGSize>,
     ) {
         let kind = backdrop_kind(style, radius, masked, glass_class().is_some());
         if self.backdrop.as_ref().is_some_and(|b| Some(b.kind) != kind) {
@@ -1072,6 +1157,19 @@ impl Visual {
                     if b.tint != style.glass_tint_color {
                         set_glass_tint(glass, style.glass_tint_color);
                         b.tint = style.glass_tint_color;
+                    }
+                    // The glass lays its SwiftUI content out again for every
+                    // size it is given, which made up most of a layout
+                    // animation's frame where one resized on each (Noop's
+                    // composer beside its sidebar). While the box's frame
+                    // animates, the glass takes the larger of where the box
+                    // is and where it is heading, once, and the host's
+                    // rounded clip below shows the box as it moves; the
+                    // animation's last frame gives it the box's size.
+                    let size = glass_size(local.size, b.glass_size, heading);
+                    if size != b.glass_size {
+                        glass.setFrame(CGRect::new(CGPoint::ZERO, size));
+                        b.glass_size = size;
                     }
                     // The glass draws its own rounded shape.
                     if b.shape.is_none_or(|(_, old)| old != radii) {
@@ -1131,6 +1229,7 @@ fn new_backdrop(
                 glass: None,
                 glass_style: GlassEffect::None,
                 tint: None,
+                glass_size: CGSize::ZERO,
                 material,
                 shape: None,
             }
@@ -1147,17 +1246,16 @@ fn new_backdrop(
                 glass: None,
                 glass_style: GlassEffect::None,
                 tint: None,
+                glass_size: CGSize::ZERO,
                 material,
                 shape: None,
             }
         }
         BackdropKind::Glass => {
+            // Sized by `set_backdrop`, not by its host's autoresizing.
             let glass = new_glass(style.glass_effect, CGRect::new(CGPoint::ZERO, local.size))?;
-            glass.setAutoresizingMask(
-                NSAutoresizingMaskOptions::ViewWidthSizable
-                    | NSAutoresizingMaskOptions::ViewHeightSizable,
-            );
             let host = GlassBackdrop::new(local, view.mtm());
+            host.setAutoresizesSubviews(false);
             host.addSubview(&glass);
             Backdrop {
                 view: Retained::into_super(host),
@@ -1165,6 +1263,7 @@ fn new_backdrop(
                 glass: Some(glass),
                 glass_style: style.glass_effect,
                 tint: None,
+                glass_size: local.size,
                 material: MacOsBackdrop::default(),
                 shape: None,
             }
@@ -1178,6 +1277,21 @@ fn new_backdrop(
     view.ns()
         .addSubview_positioned_relativeTo(&backdrop.view, NSWindowOrderingMode::Below, None);
     Some(backdrop)
+}
+
+/// The size a glass view takes in a box of `size`: the box's own, or, while
+/// the box's frame animates towards `heading`, the largest of that, the
+/// box's and the size `given` the glass already, so that it changes size
+/// (and lays its content out again) once as the animation starts and once
+/// as it ends instead of on every frame.
+fn glass_size(size: CGSize, given: CGSize, heading: Option<CGSize>) -> CGSize {
+    match heading {
+        None => size,
+        Some(to) => CGSize::new(
+            size.width.max(to.width).max(given.width),
+            size.height.max(to.height).max(given.height),
+        ),
+    }
 }
 
 /// Makes `l` cast `s`'s shadow of `path`, moved by `(x, y)`.
@@ -1428,6 +1542,69 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn foreground_blur_updates_and_removes_the_layer_filter() {
+        let style = |filter: &str| {
+            let mut style = nsh_core::Style::default();
+            style
+                .set("filter", nsh_core::StyleValue::Str(filter))
+                .unwrap();
+            style.view
+        };
+        let layer = CALayer::new();
+        let mut visual = Visual::default();
+        visual.set_foreground_blur(None, &layer, &style("blur(18px)"), crate::decor::Kind::View);
+        assert_eq!(layer.filters().map(|f| f.count()), Some(1));
+        assert!(!visual.is_empty());
+        for (filter, expected) in [("blur(9px)", 9.0), ("blur(3px) blur(5px)", 8.0)] {
+            visual.set_foreground_blur(None, &layer, &style(filter), crate::decor::Kind::View);
+            // SAFETY: this named CIFilter's documented numeric inputRadius.
+            let radius: Retained<NSNumber> = unsafe {
+                msg_send![&layer, valueForKeyPath: ns_string!("filters.nshForegroundBlur.inputRadius")]
+            };
+            assert_eq!(radius.doubleValue(), expected, "{filter}");
+        }
+        visual.set_foreground_blur(None, &layer, &style("none"), crate::decor::Kind::View);
+        assert!(layer.filters().is_none());
+        assert!(visual.is_empty());
+        visual.set_foreground_blur(
+            None,
+            &layer,
+            &style("blur(18px) brightness(2)"),
+            crate::decor::Kind::Image,
+        );
+        assert!(layer.filters().is_none());
+        assert!(visual.is_empty());
+    }
+
+    /// A glass keeps the box's size, except while the box's frame animates:
+    /// then it takes the largest size of the animation at once and keeps it
+    /// until the last frame.
+    #[test]
+    fn glass_sizes_once_per_layout_animation() {
+        let size = |w, h| CGSize::new(w, h);
+        assert_eq!(
+            glass_size(size(300.0, 40.0), size(280.0, 40.0), None),
+            size(300.0, 40.0)
+        );
+        // Shrinking: keeps the size it started at.
+        let start = size(900.0, 40.0);
+        let heading = Some(size(640.0, 40.0));
+        assert_eq!(glass_size(start, start, heading), start);
+        assert_eq!(glass_size(size(700.0, 40.0), start, heading), start);
+        // Growing: the end size at once.
+        let heading = Some(size(900.0, 56.0));
+        assert_eq!(
+            glass_size(size(640.0, 40.0), size(640.0, 40.0), heading),
+            size(900.0, 56.0)
+        );
+        // The last frame: the box's size.
+        assert_eq!(
+            glass_size(size(640.0, 40.0), start, None),
+            size(640.0, 40.0)
+        );
+    }
 
     /// The view style that asks for `radius`'s backdrop blur.
     fn blur_style(radius: f32) -> ViewStyle {

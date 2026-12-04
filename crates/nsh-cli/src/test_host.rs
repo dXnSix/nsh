@@ -198,7 +198,7 @@ fn start(
     foreground: bool,
     release: bool,
 ) -> Result<TestHost, String> {
-    let server = serve(entry, options, release)?;
+    let server = serve(entry, options, release, target)?;
     let entry = resolve(entry)?;
     if matches!(
         target,
@@ -315,13 +315,25 @@ pub(crate) fn serve(
     entry: &Path,
     options: &HostOptions,
     release: bool,
+    target: Target,
 ) -> Result<DevServer, String> {
     let entry = &resolve(entry)?;
+    let android_id = if target == Target::Android {
+        let config = crate::package::read_config(entry).map_err(|e| format!("{e:#}"))?;
+        config
+            .id
+            .as_deref()
+            .map(crate::android::derive_application_id)
+            .transpose()
+            .map_err(|e| format!("{e:#}"))?
+    } else {
+        None
+    };
     let root = crate::rust_app::is_root(entry);
     let built = if root {
         None
     } else {
-        Some(build::compile(entry, release).map_err(|e| e.plain)?)
+        Some(build::compile_with_id(entry, release, android_id.as_deref()).map_err(|e| e.plain)?)
     };
     // The media files a literal `asset:/` URL names, from where the build
     // named the imported ones: the app's directory, as a package has them.
@@ -383,7 +395,8 @@ pub(crate) fn serve(
         built.source_map,
         AppInfo {
             capabilities,
-            id: crate::package::app_id(entry).ok(),
+            url_schemes: built.url_schemes,
+            id: android_id.or_else(|| crate::package::app_id(entry).ok()),
             window: crate::package::window_json(entry),
             application: crate::package::application_json(entry),
         },
@@ -420,6 +433,63 @@ pub(crate) fn indented(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_test_publish_keeps_url_claims_and_uses_the_android_id() {
+        use nsh_dev::protocol::{PROTOCOL_VERSION, ServerMessage, WS_PATH};
+        use tungstenite::Message;
+        let dir =
+            std::env::temp_dir().join(format!("nsh-native-test-claims-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{"id":"com.my-app.1x","schemes":["Claim-Test"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("App.tsx"), "export {};\n").unwrap();
+        let server = serve(
+            &dir.join("App.tsx"),
+            &HostOptions::default(),
+            false,
+            Target::Android,
+        )
+        .unwrap();
+        let (mut socket, _) =
+            tungstenite::connect(format!("ws://{}{WS_PATH}", server.local_addr())).unwrap();
+        if let tungstenite::stream::MaybeTlsStream::Plain(stream) = socket.get_mut() {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+        }
+        socket
+            .send(Message::Text(
+                serde_json::json!({
+                    "type": "hello",
+                    "protocol": PROTOCOL_VERSION,
+                    "bytecode_version": "source-fallback",
+                    "device": "claims-test",
+                    "ui_sets": []
+                })
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+        loop {
+            if let Message::Text(text) = socket.read().unwrap()
+                && let Ok(ServerMessage::Bundle {
+                    app_id,
+                    url_schemes,
+                    ..
+                }) = serde_json::from_str(&text)
+            {
+                assert_eq!(url_schemes, ["claim-test"]);
+                assert_eq!(app_id.as_deref(), Some("com.my_app.a1x"));
+                break;
+            }
+        }
+        let _ = socket.close(None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// `--foreground` goes with the hosts that run apps in the background:
     /// the other targets refuse it before anything is built or started.

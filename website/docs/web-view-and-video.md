@@ -84,6 +84,7 @@ In Rust each prop is a builder method in snake case (`injected_java_script`, `ja
 | `html` | `string` | | Inline HTML, shown instead of `src`. |
 | `baseUrl` | `string` | | What `html`'s relative URLs resolve against. It needs the same grant as a page there (`webview.hosts`); without it the HTML loads with no base URL and `onError` reports `ERR_ACCESS_DENIED`. |
 | `allowOrigin` | `string` | | One more origin this web view may show and navigate to besides `webview.hosts`, for an origin known only while the app runs (a server the user named): `scheme://host[:port]`, `http` or `https`, matched exactly (same scheme, host and port; never a subdomain). Needs `"runtimeOrigin": true` in [`capabilities.webview`](../docs/sandbox-and-capabilities.md#webview); another value is refused with a message. Set in the same render as `src`, it applies to it; changed later, from the next navigation. Other web views and the windows a page opens do not have it. |
+| `allowNavigation` | `string[]` | | Narrows the hosts this web view may show and navigate to, with the same host patterns as `webview.hosts` (`*`, `*.example.com`, a host name). A page outside them is refused before its request is made and reported to `onError` with `code` `ERR_ACCESS_DENIED` and its `url`. It never widens the app's grant, an empty list refuses every web page, and a pattern that does not read is refused with a message. Other schemes (`about:blank`, the app's files and URL schemes) keep the app's own rules. |
 | `injectedJavaScript` | `string` | | Runs after each page loads. |
 | `injectedJavaScriptBeforeContentLoaded` | `string` | | Runs before each page's own scripts. |
 | `javaScriptEnabled` | `boolean` | `true` | Pages run scripts. |
@@ -311,7 +312,7 @@ web_view("https://example.com")
 
 A page can load bytes the app holds (images it has in memory or on disk, a message's attachments) from a URL scheme
 of the app's own. `url_scheme` names the scheme and the Rust function that answers its requests; the page refers to
-its URLs as to any other (`<img src="app-image:42">`, `fetch("app-image:42")`), and the web engine loads them as it
+its URLs as to any other (`<img src="app-image://img/42">`, `fetch("app-image://img/42")`), and the web engine loads them as it
 loads any subresource, bytes as they are, beside the page's scripts. Images of tens of megabytes load at the speed
 of a file.
 
@@ -341,8 +342,21 @@ scripts can `fetch` them whatever the page's origin, and a Content-Security-Poli
 
 A scheme is a letter followed by letters, digits, `+`, `-` or `.`, and none of the web's or the system's (`http`,
 `https`, `file`, `data`, `blob`, `about`, ...). Several schemes are several calls. Like `incognito`, the schemes are
-read when the web view is made. iOS, macOS and Linux serve them (WebKit's `WKURLSchemeHandler` and
-`webkit_web_context_register_uri_scheme`).
+read when the web view is made. iOS, macOS, Linux and Windows serve them (WebKit's `WKURLSchemeHandler`,
+`webkit_web_context_register_uri_scheme` and WebView2's custom scheme registrations).
+
+Write the URLs as `scheme://host/path` (`app-image://img/42`): every platform hands them to the handler as the page
+wrote them. Windows reads a scheme's URLs as it reads `https` ones, so that pages can `fetch` them, and there
+`app-image:42` reaches the handler as `app-image://42/`, its first segment a host in lower case.
+
+On Windows, WebView2 registers schemes once for all of the app's web views, when the first ones are made: a page's web
+views register theirs together, and a scheme that a web view made later brings is not registered, with a warning in
+the log: pages still load its URLs as images, but cannot `fetch` them or read them with `XMLHttpRequest`. An app that
+serves several schemes gives them to the web views it shows first. A failed request answers HTTP 404 there (the
+image's `error` event; `fetch` resolves with a response that is not `ok`), and a page loaded from HTML without a base
+URL can load the scheme's images but cannot `fetch` it or read it with `XMLHttpRequest`, since WebView2 lets no
+request with an `Origin` header through from that page's opaque origin; give such a page a base URL when its scripts
+read the scheme.
 
 ### Signed-in pages: request headers
 
@@ -403,7 +417,7 @@ In Rust these are `WebInput::Click { x, y }`, `WebInput::Text(text)` and `WebInp
 
 Trusted input carries user activation (it may open windows, write the clipboard, open the system's file panel or press a page's confirm button), so it is a capability of its own: the app needs `"webview": { "input": true }` in `nsh.json`'s `capabilities` ([`webview`](./sandbox-and-capabilities.md#webview)), also when it declares none, and the core drops the call otherwise.
 
-Like a click, `sendInput` takes the keyboard focus for the web view, away from the app's own `Input`. The page handles input on its own schedule: a click's events can still be on their way when the next call starts, so let a click settle (a frame or so) before typing after it. macOS delivers the input; the other platforms ignore it for now.
+Like a click, `sendInput` takes the keyboard focus for the web view, away from the app's own `Input`. The page handles input on its own schedule: a click's events can still be on their way when the next call starts, so let a click settle (a frame or so) before typing after it. macOS and Windows deliver the input. On Windows a click goes through WebView2's own mouse input, and text and keys through the browser's key path, with `KeyboardEvent.code` naming the US layout's key (empty for characters no US key types). Linux (WebKitGTK has no way to hand a page trusted input without moving the system's pointer), iOS and Android ignore it for now.
 
 Before offering anything that depends on it, ask whether it works here: `web_input_available()` (`WebView.inputAvailable()`) resolves `true` only where the platform delivers the input and the app holds `webview.input`, so it is `false` on platforms that ignore the call and in apps without the grant.
 

@@ -13,9 +13,9 @@ use std::{
 };
 
 use nsh_core::{
-    AccessibilityRole, AccessibilityState, Bounds, Command, Dialog, EventKind, EventMask,
-    GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation, MountBatch, MountItem,
-    NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size, ViewKind,
+    AccessibilityRole, AccessibilityState, AlertDialogRequest, Bounds, Command, EventKind,
+    EventMask, GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation, MountBatch,
+    MountItem, NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size, ViewKind,
     element::{ClipboardItem, PropEnum},
     keymap::Keystroke,
 };
@@ -175,7 +175,7 @@ pub struct Screen {
     /// Modals presented since the last call (`onShow`).
     presented: Vec<NodeId>,
     /// The dialogs shown, in order, and how many were answered.
-    dialogs: Vec<Dialog>,
+    dialogs: Vec<AlertDialogRequest>,
     answered: usize,
     /// The dialogs the app closed itself (`DialogCloser::close`), by id.
     closed_dialogs: HashSet<u32>,
@@ -200,17 +200,6 @@ pub struct Screen {
     url_opens: Vec<(u32, String)>,
     /// The screen colors asked for (`pick_screen_color`), to answer.
     screen_colors: Vec<u32>,
-    /// What the app shared (`Share.show`), in order.
-    shares: Vec<nsh_core::share::ShareSheet>,
-    /// The shares to answer.
-    share_answers: Vec<u32>,
-    /// The web sign-in sessions the app opened in the app, in order.
-    auth_sessions: Vec<nsh_core::auth_session::AuthSessionPage>,
-    /// The sign-in sessions to answer.
-    auth_session_answers: Vec<u32>,
-    /// The sign-in session showing: not answered, closed by the app nor
-    /// replaced yet.
-    auth_session_showing: Option<u32>,
     /// The requests on local paths that reached the platform
     /// (`pick_paths`, `open_path`, ...), in order.
     file_requests: Vec<nsh_core::file_dialog::FileRequest>,
@@ -300,6 +289,9 @@ struct ScreenHeader {
     /// How many trailing system buttons (`ios.headerRightItems`) stand at
     /// the bar's end.
     right_items: usize,
+    /// How many leading system buttons (`ios.headerLeftItems`) stand at
+    /// the bar's start.
+    left_items: usize,
 }
 
 #[derive(Debug, Default)]
@@ -375,6 +367,9 @@ struct View {
     hidden: bool,
     /// It clips what it holds to its bounds (`overflow: hidden`).
     clips: bool,
+    /// The radii of its corners (top left, top right, bottom right,
+    /// bottom left).
+    corners: [Points; 4],
     /// `clipPath`: outside it, neither it nor what it holds is hit.
     clip_path: Option<nsh_core::ClipInset>,
     /// Its own `opacity`, `None` until its style arrives (fully opaque).
@@ -398,6 +393,9 @@ struct View {
     /// Its children are read in screen order along this axis (a list in
     /// its parent's viewport, `ViewProps::screen_order`).
     screen_order: Option<nsh_core::geometry::Axis>,
+    /// An overlay the platform shows beyond its root view
+    /// (`ViewProps::beyond_root`): its window's bounds do not hide it.
+    beyond_root: bool,
     /// A node of a canvas's drawing, not a view of its own.
     canvas_node: bool,
 }
@@ -454,6 +452,9 @@ pub struct AccessibilityNode {
     pub busy: bool,
     /// Its `accessibilityValue.text`.
     pub value: Option<String>,
+    /// It is a multi-line text field (an input's `multiline`); `false` for
+    /// other views.
+    pub multiline: bool,
     /// Its `accessibilityLevel`.
     pub level: Option<u32>,
     /// Its `accessibilityDescription`.
@@ -525,6 +526,9 @@ pub struct LayoutNode {
     pub hidden: bool,
     /// It clips what it holds (`overflow: hidden`).
     pub clips: bool,
+    /// The radii of its corners, which a view that clips clips to: top
+    /// left, top right, bottom right, bottom left.
+    pub corners: [Points; 4],
     /// Its scrolling, for a scroll view.
     pub scroll: Option<LayoutScroll>,
     /// Its text, for a text view.
@@ -541,6 +545,7 @@ impl Default for LayoutNode {
             bounds: Bounds::default(),
             hidden: false,
             clips: false,
+            corners: [Points::ZERO; 4],
             scroll: None,
             text: None,
         }
@@ -738,6 +743,7 @@ impl Screen {
                             large_title: config.large_title,
                             back_visible: config.back_visible,
                             right_items: config.right_items.len(),
+                            left_items: config.left_items.len(),
                         },
                     );
                 }
@@ -755,6 +761,9 @@ impl Screen {
                 let view = self.nodes.entry(*id).or_default();
                 view.hidden = style.hidden;
                 view.clips = style.overflow_hidden;
+                let c = style.corner_radius;
+                view.corners = [c.top_left, c.top_right, c.bottom_right, c.bottom_left]
+                    .map(|r| r.unwrap_or(style.border_radius));
                 view.clip_path = style.clip_path().copied();
                 view.opacity = Some(style.opacity);
                 view.background = style.background_color.0;
@@ -794,6 +803,7 @@ impl Screen {
                 view.pan_activation = props.pan_activation;
                 view.pointer_events = props.pointer_events;
                 view.screen_order = props.screen_order;
+                view.beyond_root = props.beyond_root;
             }
             MountItem::Keymap(keymap) => self.keymap = Some(keymap.clone()),
             MountItem::TrackStates { id, states } => {
@@ -956,18 +966,6 @@ impl Screen {
                 self.url_opens.push((*id, url.clone()));
             }
             Command::PickScreenColor { id } => self.screen_colors.push(*id),
-            // Recorded, never shared: a test's machine has no share sheet.
-            Command::Share { id, sheet } => {
-                self.shares.push((**sheet).clone());
-                self.share_answers.push(*id);
-            }
-            // Recorded, never shown: a test's machine signs in nowhere.
-            Command::AuthSession { id, page } => {
-                self.auth_sessions.push((**page).clone());
-                self.auth_session_answers.push(*id);
-                self.auth_session_showing = Some(*id);
-            }
-            Command::CloseAuthSession(id) => self.auth_session_ended(*id),
             // Recorded, never carried out: a test's machine opens, shows
             // and trashes nothing.
             Command::FileRequest { id, request } => {
@@ -1285,6 +1283,7 @@ impl Screen {
                 pressed: v.accessibility_state.pressed,
                 busy: v.accessibility_state.busy,
                 value: v.value_text.as_deref().map(str::to_owned),
+                multiline: v.input.as_ref().is_some_and(|i| i.config.multiline),
                 level: v.level,
                 description: v.description.as_deref().map(str::to_owned),
                 children: Vec::new(),
@@ -1431,6 +1430,7 @@ impl Screen {
                     bounds,
                     hidden,
                     clips: view.clips,
+                    corners: view.corners,
                     scroll: view.scroll.as_ref().map(|s| LayoutScroll {
                         horizontal: s.horizontal,
                         content_size: s.content,
@@ -1606,6 +1606,17 @@ impl Screen {
         children
     }
 
+    /// A screen for the app that replaces this one's (a reload), in the
+    /// same window: its viewport and system bar, none of its views.
+    #[cfg(feature = "agent")]
+    pub(crate) fn restarted(&self) -> Screen {
+        Screen {
+            viewport: self.viewport,
+            system_bar: self.system_bar,
+            ..Screen::default()
+        }
+    }
+
     /// The window is `size` (what lies outside it is not on screen).
     pub(crate) fn set_viewport(&mut self, size: Size<Points>) {
         self.viewport = Some(size);
@@ -1683,8 +1694,10 @@ impl Screen {
                     places.push((id, INSET, size));
                     INSET + size.width.0 + INSET
                 }
-                None if back => INSET + BACK,
-                None => INSET,
+                None => {
+                    let start = if back { INSET + BACK } else { INSET };
+                    start + header.left_items as f32 * BUTTON
+                }
             };
             let trailing = match right {
                 Some((id, size)) => {
@@ -1921,6 +1934,25 @@ impl Screen {
         }
     }
 
+    /// Whether view `id` is in an overlay the platform shows beyond its root
+    /// view (`ViewProps::beyond_root`: a desktop's popup window), which its
+    /// window's bounds do not hide.
+    #[cfg_attr(not(feature = "agent"), allow(dead_code))]
+    pub(crate) fn beyond_root(&self, mut id: NodeId) -> bool {
+        loop {
+            let Some(view) = self.nodes.get(&id) else {
+                return false;
+            };
+            if view.beyond_root {
+                return true;
+            }
+            match view.parent {
+                Some(parent) => id = parent,
+                None => return false,
+            }
+        }
+    }
+
     /// Where the window that view `id` is in lies, in the root's points: the
     /// edges an edge pan starts at. `None` before the window has a size.
     pub(crate) fn window_area(&self, id: NodeId) -> Option<Bounds<Points>> {
@@ -1976,7 +2008,7 @@ impl Screen {
     }
 
     /// The dialogs shown so far, in order (`AlertDialog.show`, action sheets).
-    pub fn dialogs(&self) -> &[Dialog] {
+    pub fn dialogs(&self) -> &[AlertDialogRequest] {
         &self.dialogs
     }
 
@@ -1993,7 +2025,7 @@ impl Screen {
     }
 
     /// The oldest dialog neither answered nor closed yet.
-    pub(crate) fn pending_dialog(&self) -> Option<&Dialog> {
+    pub(crate) fn pending_dialog(&self) -> Option<&AlertDialogRequest> {
         self.pending_dialog_at().map(|at| &self.dialogs[at])
     }
 
@@ -2087,48 +2119,6 @@ impl Screen {
     /// The requests on local paths to answer since the last call.
     pub(crate) fn take_file_answers(&mut self) -> Vec<(u32, nsh_core::file_dialog::FileRequest)> {
         std::mem::take(&mut self.file_answers)
-    }
-
-    /// What the app shared (`Share.show`, [`nsh_core::element::share`]),
-    /// in order: what reached the platform, past the content's checks and
-    /// the `share` capability (only once the environment has
-    /// [`nsh_core::platform::Environment::share`]).
-    pub fn shares(&self) -> &[nsh_core::share::ShareSheet] {
-        &self.shares
-    }
-
-    /// The web sign-in sessions the app opened in the app
-    /// ([`nsh_core::element::open_auth_session`]), in order: those that
-    /// reached the platform, past the request's checks (only once the
-    /// environment has [`nsh_core::platform::Environment::auth_session`];
-    /// elsewhere the page is in [`Screen::opened_urls`]).
-    pub fn auth_sessions(&self) -> &[nsh_core::auth_session::AuthSessionPage] {
-        &self.auth_sessions
-    }
-
-    /// Whether a sign-in session the app opened in the app still shows:
-    /// the user has not ended it (as
-    /// [`crate::Headless::keep_auth_sessions_open`] leaves it), and the app
-    /// has not closed it ([`nsh_core::element::close_auth_session`]).
-    pub fn auth_session_showing(&self) -> bool {
-        self.auth_session_showing.is_some()
-    }
-
-    /// Sign-in session `id` is no longer showing.
-    pub(crate) fn auth_session_ended(&mut self, id: u32) {
-        if self.auth_session_showing == Some(id) {
-            self.auth_session_showing = None;
-        }
-    }
-
-    /// The sign-in sessions to answer since the last call.
-    pub(crate) fn take_auth_session_answers(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.auth_session_answers)
-    }
-
-    /// The share requests to answer since the last call.
-    pub(crate) fn take_share_answers(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.share_answers)
     }
 
     /// The screen color requests to answer since the last call.
@@ -2296,6 +2286,18 @@ impl Screen {
         }
     }
 
+    /// The text the input `selector` names holds in its native field, even
+    /// when [`Screen::input_text`] reads an accessibility value in its
+    /// place (a composed editor's sink); an error when it names several.
+    pub fn input_field_text(&self, selector: &str) -> Result<Option<&str>, String> {
+        let parsed = Selector::parse(selector)?;
+        match self.input_view(&parsed) {
+            Pick::One(id) => Ok(self.input(id).map(|input| input.text.as_str())),
+            Pick::Many(n) => Err(format!("`{selector}` matches {n} inputs")),
+            Pick::None | Pick::Disabled => Ok(None),
+        }
+    }
+
     /// The input `selector` names, as [`Screen::input_text`] finds it.
     #[cfg(feature = "agent")]
     pub(crate) fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String> {
@@ -2368,42 +2370,28 @@ impl Screen {
         found
     }
 
-    /// The texts of selectable view `area` that take part in its selection,
-    /// in document order: each text view, its text and its content box in
-    /// `area`'s points. Hidden views and texts kept out
-    /// (`selectable={false}`) are left out.
-    pub(crate) fn area_texts(&self, area: NodeId) -> Vec<AreaText> {
-        let mut out = Vec::new();
-        let Some(origin) = self.bounds_in_root(area).map(|b| b.origin) else {
-            return out;
-        };
-        // The last text selection leaves out: a list marker, maybe.
-        let mut chrome = None;
-        let mut stack = vec![area];
-        while let Some(id) = stack.pop() {
-            let Some(view) = self.nodes.get(&id) else {
-                continue;
-            };
-            if view.hidden {
-                continue;
+    /// True if view `id` is an `Input` or sits inside one.
+    pub(crate) fn in_input(&self, id: NodeId) -> bool {
+        let mut at = Some(id);
+        while let Some(view) = at.and_then(|id| self.nodes.get(&id)) {
+            if view.kind == Some(ViewKind::Input) {
+                return true;
             }
-            if let Some(text) = &view.attributed
-                && let Some(bounds) = self.bounds_in_root(id)
-            {
-                let content = view.text_content;
-                let frame = Bounds::new(bounds.origin - origin + content.origin, content.size);
-                if text.selectable == Some(false) {
-                    chrome = Some((text.text.clone(), frame));
-                } else {
-                    let marker = nsh_core::selection::marker_of(chrome.take().as_ref(), frame);
-                    out.push((id, Arc::clone(text), frame, marker));
-                }
-            }
-            if let Some(children) = self.children.get(&id) {
-                stack.extend(children.iter().rev());
-            }
+            at = view.parent;
         }
-        out
+        false
+    }
+
+    /// The texts of selectable view `area` that take part in its selection,
+    /// in document order, as the backends list them
+    /// (`selection::list_texts`): each text view, its text, its content box
+    /// in `area`'s points and the list marker beside it. Hidden views and
+    /// texts kept out (`selectable={false}`) are left out.
+    pub(crate) fn area_texts(&self, area: NodeId) -> Vec<AreaText> {
+        nsh_core::selection::list_texts(&AreaViews(self), &area)
+            .into_iter()
+            .map(|t| (t.view, t.text, t.frame, t.marker))
+            .collect()
     }
 
     /// Whether the view `selector` names is selected (its accessibility
@@ -3220,7 +3208,23 @@ impl Screen {
 
     /// The view a right click on `id` asks for a context menu: it, or the
     /// nearest around it listening to `onContextMenu`.
+    ///
+    /// Outside the overlays watching presses shown in its root view, the
+    /// root hears it, which only closes them
+    /// ([`nsh_core::input::ContextMenuTarget::Dismiss`], as the desktops
+    /// pick it).
     pub(crate) fn context_menu_target(&self, id: NodeId) -> Option<NodeId> {
+        let mut chain = Vec::new();
+        let mut at = Some(id);
+        while let Some(view) = at.and_then(|id| self.nodes.get(&id).map(|v| (id, v))) {
+            chain.push((view.0, view.1.events.contains(EventKind::PressOutside)));
+            at = view.1.parent;
+        }
+        if let Some(((root, true), inner)) = chain.split_last()
+            && !inner.iter().any(|&(_, p)| p)
+        {
+            return Some(*root);
+        }
         self.up_to(id, |v| v.events.contains(EventKind::ContextMenu))
     }
 
@@ -3530,6 +3534,16 @@ impl Screen {
         })
     }
 
+    /// Whether `id` or a view it is in is `focusable={false}`: a press
+    /// there leaves the focus where it is (a completion list, a toolbar).
+    pub(crate) fn keeps_focus(&self, id: NodeId) -> bool {
+        self.window_chain(id).iter().any(|id| {
+            self.nodes
+                .get(id)
+                .is_some_and(|v| v.focusable == Some(false))
+        })
+    }
+
     /// The views `id` is in, innermost first, up to and including the root
     /// of its window (a window of the app's own is a window of its own on a
     /// platform, so nothing above its root takes part).
@@ -3774,6 +3788,35 @@ pub(crate) type AreaText = (
     Bounds<Points>,
     Option<String>,
 );
+
+/// The screen's views as `selection::list_texts` walks them: frames from
+/// where each view is in the root, so scroll offsets are in them already.
+struct AreaViews<'a>(&'a Screen);
+
+impl nsh_core::selection::TextTree for AreaViews<'_> {
+    type View = NodeId;
+
+    fn hidden(&self, id: &NodeId) -> bool {
+        self.0.nodes.get(id).is_none_or(|v| v.hidden)
+    }
+
+    fn text(&self, id: &NodeId) -> Option<(Arc<nsh_core::AttributedText>, Bounds<Points>)> {
+        let view = self.0.nodes.get(id)?;
+        self.0.bounds_in_root(*id)?;
+        Some((Arc::clone(view.attributed.as_ref()?), view.text_content))
+    }
+
+    fn children(&self, id: &NodeId, out: &mut Vec<(NodeId, Bounds<Points>)>) {
+        let Some(origin) = self.0.bounds_in_root(*id).map(|b| b.origin) else {
+            return;
+        };
+        for &child in self.0.children.get(id).into_iter().flatten() {
+            if let Some(b) = self.0.bounds_in_root(child) {
+                out.push((child, Bounds::new(b.origin - origin, b.size)));
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

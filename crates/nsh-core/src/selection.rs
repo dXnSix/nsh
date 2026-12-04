@@ -20,11 +20,16 @@
 //! order: a point inside a text's frame is in that text; otherwise, when the
 //! point sits below a text in a closer, horizontally disjoint column than any
 //! text whose row contains the point, it stays in that column (clamping to the
-//! vertically nearer text above or below in the column) so multi-column gaps,
-//! card margins, space beneath a shorter sidebar and unequal-height table
-//! cells do not jump sideways; otherwise, among the texts whose rows (vertical
+//! vertically nearer text above or below in the column, but not one below the
+//! end of the point's row) so multi-column gaps, card margins, space beneath a
+//! shorter sidebar and unequal-height table cells do not jump sideways or into
+//! the next row (a text on one line with the line just above the point's row,
+//! in that row's column, is that line's tail and no column: past the end of a
+//! shorter row the point stays on its row, as a browser hit-tests the row's
+//! line box); otherwise, among the texts whose rows (vertical
 //! extent) contain the point, the horizontally nearest one; above every text,
-//! the first text's start; between rows or below a column, the vertically
+//! the first text's start; below every text and in no text's column, the last
+//! text's end; between rows or below a column, the vertically
 //! nearer text above or below in the point's column (with the text above on a
 //! tie). A point is clamped into the chosen text's frame before
 //! [`SelectionTexts::offset_at`].
@@ -39,7 +44,7 @@
 //! (`foo.`) is still the word alone. A double click selects the word alone, as
 //! desktops and browsers do.
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use crate::{
     AttributedText,
@@ -727,23 +732,27 @@ impl SelectionModel {
     /// [`Self::text`] gives once everything is selected), in UTF-16 code
     /// units: what maps it back to the document the texts show.
     pub fn start_offset(&self, texts: &impl SelectionTexts) -> u32 {
-        let Some((start, _)) = self.bounds() else {
-            return 0;
-        };
-        if texts.is_empty() || (start.text == 0 && start.offset == 0) {
-            return 0;
+        self.bounds()
+            .map_or(0, |(start, _)| copy_offset(texts, start))
+    }
+
+    /// The anchor and the focus, in the order the user made them (a drag
+    /// upward has its focus first): each as the key of its text
+    /// ([`SelectionTexts::key`], the text's view node) and the UTF-16
+    /// offset in it. `None` while nothing is selected. The core turns them
+    /// into the list items they are in (`onSelectionChange`'s `anchor` and
+    /// `focus`, [`end_fields`]).
+    pub fn ends(&self, texts: &impl SelectionTexts) -> Option<[(u64, u32); 2]> {
+        if self.is_empty() {
+            return None;
         }
-        let before = Self {
-            anchor: Some(TextPosition { text: 0, offset: 0 }),
-            focus: Some(start),
-            ..Self::default()
-        };
-        let mut len = utf16_len(&before.text(texts));
-        // A selection from the start of a text: the break before it.
-        if start.offset == 0 && len > 0 {
-            len += 1;
-        }
-        len
+        let (anchor, focus) = (self.anchor?, self.focus?);
+        (anchor.text < texts.len() && focus.text < texts.len()).then(|| {
+            [
+                (texts.key(anchor.text), anchor.offset),
+                (texts.key(focus.text), focus.offset),
+            ]
+        })
     }
 
     /// Puts the anchor at `pos` and selects the unit of `granularity`
@@ -781,8 +790,210 @@ impl SelectionModel {
     }
 }
 
+/// Where `pos` is in the copy of all of `texts` (what
+/// [`SelectionModel::text`] gives once everything is selected), in UTF-16
+/// code units.
+pub fn copy_offset(texts: &impl SelectionTexts, pos: TextPosition) -> u32 {
+    if texts.is_empty() || (pos.text == 0 && pos.offset == 0) {
+        return 0;
+    }
+    let copied = |to: TextPosition| {
+        let before = SelectionModel {
+            anchor: Some(TextPosition { text: 0, offset: 0 }),
+            focus: Some(to),
+            ..SelectionModel::default()
+        };
+        utf16_len(&before.text(texts))
+    };
+    if pos.offset > 0 || pos.text >= texts.len() {
+        return copied(pos);
+    }
+    // The start of a text: where its part begins in a copy up to its end
+    // (after the break before it, a line, a blank line or a tab, and
+    // before its marker).
+    let end = utf16_len(texts.content(pos.text));
+    if end > 0 {
+        let own = SelectionModel {
+            anchor: Some(pos),
+            focus: Some(TextPosition::new(pos.text, end)),
+            ..SelectionModel::default()
+        };
+        return copied(TextPosition::new(pos.text, end)) - utf16_len(&own.text(texts));
+    }
+    // An empty text: a line after what comes before it.
+    match copied(pos) {
+        0 => 0,
+        len => len + 1,
+    }
+}
+
+/// The payload keys of a selectable view's `onSelectionChange` that carry
+/// [`SelectionModel::ends`] from a platform to the core: the anchor's and
+/// the focus's text node and the UTF-16 offset in it. The core replaces
+/// them with the list items they are in (`Core::name_selection_ends`).
+/// Hidden: a backend's wire to the core, which [`end_fields`] writes.
+#[doc(hidden)]
+pub const END_FIELDS: [(&str, &str); 2] = [
+    ("anchorNode", "anchorNodeOffset"),
+    ("focusNode", "focusNodeOffset"),
+];
+
+/// [`SelectionModel::ends`] as the fields of a platform's
+/// `onSelectionChange` payload ([`END_FIELDS`]).
+#[doc(hidden)]
+pub fn end_fields(ends: [(u64, u32); 2]) -> [(&'static str, crate::PayloadValue); 4] {
+    let number = |n: u64| crate::PayloadValue::Number(n as f64);
+    let [(anchor, anchor_offset), (focus, focus_offset)] = END_FIELDS;
+    let [(a, a_at), (f, f_at)] = ends;
+    [
+        (anchor, number(a)),
+        (anchor_offset, number(u64::from(a_at))),
+        (focus, number(f)),
+        (focus_offset, number(u64::from(f_at))),
+    ]
+}
+
+/// The payload keys of an end as listeners take it: the item's key and the
+/// offset in the copy of the item
+/// ([`crate::element::TextSelectionEvent::anchor`]). `tests/compat/`
+/// reports events with these keys, so the compatibility record freezes
+/// them as it freezes the keys of the other events.
+#[doc(hidden)]
+pub const ITEM_FIELDS: [(&str, &str); 2] =
+    [("anchorKey", "anchorOffset"), ("focusKey", "focusOffset")];
+
+/// What the app's runtime calls a row of a virtual list: the key a
+/// selection's end names the row's item by (`onSelectionChange`'s `anchor`
+/// and `focus`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ListItemKey {
+    /// The item's key, as the list names its items (a TSX `List`'s
+    /// `keyExtractor`, else the item's `key` or `id`, else its index).
+    Named(String),
+    /// The list is not the runtime's (a Rust component's `list`):
+    /// a list around it may name the item, else the row goes by its index.
+    NotMine,
+    /// The list is the runtime's but has no key for the row: its
+    /// `keyExtractor` threw (reported as the runtime reports exceptions)
+    /// or gave neither a string nor a number, or the row is past its
+    /// items. The end is left out rather than named by a guess.
+    Failed,
+}
+
 /// U+FFFC, which stands for an attachment in a text's content.
 const OBJECT_REPLACEMENT: char = '\u{FFFC}';
+
+/// A tree of views a backend lists a selectable view's texts from
+/// ([`list_texts`]): the views the platform shows, or the core's nodes
+/// (the texts of a list item, for `onSelectionChange`'s ends), so both
+/// list them alike.
+pub trait TextTree {
+    /// A view.
+    type View: Clone;
+
+    /// Whether `view` is hidden: it and its subtree take no part.
+    fn hidden(&self, view: &Self::View) -> bool;
+
+    /// `view`'s text, when it draws one: its content and its content box
+    /// in `view`'s coordinates.
+    fn text(&self, view: &Self::View) -> Option<(Arc<AttributedText>, Bounds<Points>)>;
+
+    /// `view`'s children in mount order, each with its frame in `view`'s
+    /// content (before `view` scrolls it).
+    fn children(&self, view: &Self::View, out: &mut Vec<(Self::View, Bounds<Points>)>);
+
+    /// How `view` moves its content: its scroll offset (in the content's
+    /// points) and zoom. None and 1 by default.
+    fn content_offset(&self, view: &Self::View) -> (Point<Points>, f32) {
+        let _ = view;
+        (Point::default(), 1.0)
+    }
+}
+
+/// A text [`list_texts`] listed.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ListedText<V> {
+    /// Its view.
+    pub view: V,
+    /// Its content.
+    pub text: Arc<AttributedText>,
+    /// Where its view's top left is in the root.
+    pub origin: Point<Points>,
+    /// The zoom it shows at there (of the scroll views around it).
+    pub zoom: f32,
+    /// Its content box in the root's coordinates ([`SelectionTexts::frame`]).
+    pub frame: Bounds<Points>,
+    /// The list marker beside it ([`marker_of`], [`SelectionTexts::marker`]).
+    pub marker: Option<String>,
+}
+
+/// The texts of `root`'s subtree that take part in a selection, in document
+/// order: the subtree depth first, each view's children in reading order
+/// ([`reading_order`]: a virtual list's recycled cells by their tops);
+/// hidden views with their subtrees and texts kept out (`selectable={false}`)
+/// left out, the latter maybe the marker of the next. Frames are in
+/// `root`'s coordinates, the scroll offsets and zooms of the views between
+/// applied.
+pub fn list_texts<T: TextTree>(tree: &T, root: &T::View) -> Vec<ListedText<T::View>> {
+    fn walk<T: TextTree>(
+        tree: &T,
+        view: &T::View,
+        origin: Point<Points>,
+        zoom: f32,
+        out: &mut Vec<ListedText<T::View>>,
+        chrome: &mut Option<(String, Bounds<Points>)>,
+    ) {
+        if tree.hidden(view) {
+            return;
+        }
+        if let Some((text, content)) = tree.text(view) {
+            let frame = Bounds::new(
+                point(
+                    origin.x + content.origin.x * zoom,
+                    origin.y + content.origin.y * zoom,
+                ),
+                size(content.size.width * zoom, content.size.height * zoom),
+            );
+            if text.selectable == Some(false) {
+                // A list marker, maybe: the next text's copy starts with it.
+                *chrome = Some((text.text.clone(), frame));
+            } else {
+                let marker = marker_of(chrome.take().as_ref(), frame);
+                out.push(ListedText {
+                    view: view.clone(),
+                    text,
+                    origin,
+                    zoom,
+                    frame,
+                    marker,
+                });
+            }
+        }
+        let (offset, own_zoom) = tree.content_offset(view);
+        let inner = zoom * own_zoom;
+        let mut children = Vec::new();
+        tree.children(view, &mut children);
+        let start = out.len();
+        let mut runs = Vec::with_capacity(children.len());
+        for (child, frame) in children {
+            let at = point(
+                origin.x + (frame.origin.x - offset.x) * inner,
+                origin.y + (frame.origin.y - offset.y) * inner,
+            );
+            let from = out.len();
+            walk(tree, &child, at, inner, out, chrome);
+            runs.push((frame, from..out.len()));
+        }
+        if let Some(order) = reading_order(&runs) {
+            reorder(out, start, &order);
+        }
+    }
+    let mut out = Vec::new();
+    walk(tree, root, Point::default(), 1.0, &mut out, &mut None);
+    out
+}
 
 /// The order of the texts a backend listed child by child, in mount order:
 /// `runs` are the children's frames (in their parent) and the ranges of
@@ -882,6 +1093,11 @@ pub const AUTOSCROLL_MIN: Points = Points(12.0);
 pub const AUTOSCROLL_MAX: Points = Points(64.0);
 /// How far from where it starts it reaches [`AUTOSCROLL_MAX`].
 pub const AUTOSCROLL_RAMP: Points = Points(96.0);
+
+/// How far a text may stand above or below another on the same line (a
+/// smaller or larger font beside it) for [`hit`] to take it as part of
+/// that line.
+const LINE_SLACK: Points = Points(2.0);
 
 /// The position under `point` ([module docs](self): the hit-testing rule),
 /// `None` without texts.
@@ -1063,9 +1279,12 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
 
     // 3. The texts on the point's row: the horizontally nearest.
     let mut nearest: Option<(usize, Points)> = None;
+    // Where the row ends: the bottom of its tallest text.
+    let mut row_bottom = Points::ZERO;
     for i in 0..count {
         let frame = texts.frame(i);
         if point.y >= frame.top() && point.y < frame.bottom() {
+            row_bottom = row_bottom.max(frame.bottom());
             let distance = h_dist(frame);
             if nearest.is_none_or(|(_, best)| distance < best) {
                 nearest = Some((i, distance));
@@ -1074,6 +1293,31 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
     }
     if let Some((i, row_h_dist)) = nearest {
         let row_frame = texts.frame(i);
+        // Whether text `a` is the tail of the line just above the point's
+        // row rather than a column of its own: it sits on one line with a
+        // text above the point that is in the row's column (a key-value
+        // list's `1,891.5 - 3,026  Physical` over a shorter
+        // `105 - 592.5  Lightning`). Past the end of the shorter row, the
+        // point is on that row, as a browser hit-tests the row's line box.
+        let tail_of_line_above = |a: usize| {
+            let af = texts.frame(a);
+            // The bottom of the line above the row, in the row's column.
+            let line_above = (0..count)
+                .map(|q| texts.frame(q))
+                .filter(|qf| h_overlaps(*qf, row_frame) && qf.bottom() <= row_frame.top())
+                .map(|qf| qf.bottom())
+                .reduce(Points::max);
+            line_above.is_some_and(|bottom| {
+                (0..count).any(|p| {
+                    let pf = texts.frame(p);
+                    p != a
+                        && pf.bottom() == bottom
+                        && h_overlaps(pf, row_frame)
+                        && af.top() >= pf.top() - LINE_SLACK
+                        && af.bottom() <= pf.bottom() + LINE_SLACK
+                })
+            })
+        };
         // When `point` sits below a text in a closer, horizontally disjoint
         // column, stay in that column instead of jumping sideways across
         // columns (gaps in a left column, card margins, space below a shorter
@@ -1082,10 +1326,16 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
         if let Some((a, to_above)) = col_above
             && !h_overlaps(texts.frame(a), row_frame)
             && h_dist(texts.frame(a)) < row_h_dist
+            && !tail_of_line_above(a)
         {
             return Some(match col_below {
+                // A text starting past the row's end is the next row's (a
+                // table row a wrapped cell makes taller): the point is
+                // still on its own row.
                 Some((b, to_below))
-                    if to_below < to_above && h_dist(texts.frame(b)) < row_h_dist =>
+                    if to_below < to_above
+                        && h_dist(texts.frame(b)) < row_h_dist
+                        && texts.frame(b).top() < row_bottom =>
                 {
                     start_of(b)
                 }
@@ -1100,6 +1350,11 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
         return Some(start_of(0));
     }
     let below_all = (0..count).all(|i| texts.frame(i).bottom() <= point.y);
+    // Below and beside every text, in no text's column: the end, as a
+    // browser's pointer past the end of a page's content selects to its end.
+    if below_all && !any_covering_x {
+        return Some(end_of(count - 1));
+    }
     let v_overlaps =
         |a: Bounds<Points>, b: Bounds<Points>| a.top() < b.bottom() && b.top() < a.bottom();
     match (col_above, col_below) {
@@ -2495,6 +2750,37 @@ mod tests {
     }
 
     #[test]
+    fn the_ends_keep_the_order_the_user_made_them_in() {
+        let texts = Keyed(column(), vec![10, 20, 30]);
+        let mut model = SelectionModel::new();
+        assert_eq!(model.ends(&texts), None);
+        // A drag upward: from "Last" back into "Second line".
+        model.press(&texts, at(16.0, 105.0), 1, false);
+        assert_eq!(model.ends(&texts), None, "a caret has no ends");
+        model.drag(&texts, at(8.0, 45.0));
+        assert_eq!(model.ends(&texts), Some([(30, 2), (20, 1)]));
+        assert_eq!(
+            end_fields([(30, 2), (20, 1)]).map(|(k, _)| k),
+            [
+                "anchorNode",
+                "anchorNodeOffset",
+                "focusNode",
+                "focusNodeOffset"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_copy_offset_counts_the_breaks_a_copy_puts_between_texts() {
+        let texts = column();
+        // "Hello world" and a blank line (a block gap) before "Second".
+        assert_eq!(copy_offset(&texts, pos(0, 0)), 0);
+        assert_eq!(copy_offset(&texts, pos(1, 0)), 13);
+        assert_eq!(copy_offset(&texts, pos(1, 3)), 16);
+        assert_eq!(copy_offset(&texts, pos(2, 0)), 13 + 21 + 2);
+    }
+
+    #[test]
     fn a_selection_follows_its_texts_by_key() {
         let texts = Keyed(column(), vec![10, 20, 30]);
         let mut model = SelectionModel::new();
@@ -2993,6 +3279,74 @@ mod tests {
         model.drag(&texts, at(260.0, 75.0));
         assert_eq!(model.bounds(), Some((pos(1, 1), pos(1, 5))));
         assert_eq!(model.text(&texts), "IKit");
+    }
+
+    #[test]
+    fn a_tall_wrapped_cell_keeps_a_drag_beside_it_in_its_row() {
+        // A Markdown table laid out as a TextView draws it: each cell's
+        // text as wide as the cell less its padding, the cells of a row
+        // as tall as its tallest, whose last cell wraps onto four lines.
+        let texts = Fake::new(&[
+            ("Name", (12.0, 8.0, 136.0, 20.0)),
+            ("Notes", (172.0, 8.0, 236.0, 20.0)),
+            ("Alpha", (12.0, 44.0, 136.0, 20.0)),
+            ("One\nTwo\nThree\nFour", (172.0, 44.0, 236.0, 80.0)),
+            ("Beta", (12.0, 140.0, 136.0, 20.0)),
+            ("Five", (172.0, 140.0, 236.0, 20.0)),
+        ]);
+        let mut model = SelectionModel::new();
+        model.press(&texts, at(12.0, 50.0), 1, false);
+        // Down the first column through the blank under `Alpha`, still in
+        // its row (the cells end at y=132): the selection keeps to `Alpha`
+        // and does not reach into the next row's `Beta`.
+        for y in [70.0, 90.0, 110.0, 123.0] {
+            model.drag(&texts, at(80.0, y));
+            assert_eq!(model.bounds(), Some((pos(2, 0), pos(2, 5))), "at y={y}");
+            assert_eq!(model.text(&texts), "Alpha", "at y={y}");
+        }
+        // Into the next row, it reaches it.
+        model.drag(&texts, at(36.0, 150.0));
+        assert_eq!(model.bounds(), Some((pos(2, 0), pos(4, 3))));
+    }
+
+    #[test]
+    fn past_the_end_of_a_shorter_row_selects_to_its_end() {
+        // A card of key-value rows, each a value and its kind side by
+        // side, the first row wider than the ones under it.
+        let texts = Fake::new(&[
+            ("1,891.5 - 3,026", (0.0, 0.0, 120.0, 20.0)),
+            ("Phys", (128.0, 0.0, 32.0, 20.0)),
+            ("105 - 592.5", (0.0, 30.0, 88.0, 20.0)),
+            ("Ltng", (96.0, 30.0, 32.0, 20.0)),
+            ("190 - 280", (0.0, 60.0, 72.0, 20.0)),
+            ("Cold", (80.0, 60.0, 32.0, 20.0)),
+        ]);
+        // From the second row's start, right past its end (under the wider
+        // first row's kind, and far beyond it): the whole row, as a browser
+        // selects to the end of the line the pointer is beside.
+        for x in [136.0, 150.0, 300.0] {
+            for y in [32.0, 40.0, 49.0] {
+                let mut model = SelectionModel::new();
+                model.press(&texts, at(0.0, 40.0), 1, false);
+                model.drag(&texts, at(x, y));
+                assert_eq!(
+                    model.bounds(),
+                    Some((pos(2, 0), pos(3, 4))),
+                    "at ({x}, {y})"
+                );
+                assert_eq!(model.text(&texts), "105 - 592.5\tLtng", "at ({x}, {y})");
+            }
+        }
+        // Backwards from the row's end, left past its start: the whole row.
+        let mut model = SelectionModel::new();
+        model.press(&texts, at(128.0, 40.0), 1, false);
+        model.drag(&texts, at(-40.0, 40.0));
+        assert_eq!(model.bounds(), Some((pos(2, 0), pos(3, 4))));
+        // Below the last row and right of it: to the end of the last row.
+        let mut model = SelectionModel::new();
+        model.press(&texts, at(0.0, 40.0), 1, false);
+        model.drag(&texts, at(300.0, 120.0));
+        assert_eq!(model.bounds(), Some((pos(2, 0), pos(5, 4))));
     }
 
     #[test]

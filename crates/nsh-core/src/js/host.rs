@@ -122,7 +122,7 @@ pub fn element_bits(tag: crate::Tag) -> u32 {
             Tag::Video => on::VIDEO,
             Tag::InputAccessory => on::INPUT_ACCESSORY,
             Tag::View | Tag::GpuView => on::VIEW,
-            Tag::Shader => on::VIEW | on::SHADER,
+            Tag::Shader => on::VIEW | on::SHADER | on::FILL,
             Tag::ShaderEffect => on::VIEW | on::SHADER | on::EFFECT,
             Tag::ShaderTransition => on::VIEW | on::SHADER | on::TRANSITION,
             Tag::ScreenEffect => on::SHADER | on::EFFECT,
@@ -272,6 +272,9 @@ pub mod on {
     pub const EFFECT: u32 = 1 << 15;
     /// Shader transitions (`ShaderTransition`, `ScreenTransition`).
     pub const TRANSITION: u32 = 1 << 16;
+    /// `<Shader>` only (a shader that fills its box, not an effect or a
+    /// transition).
+    pub const FILL: u32 = 1 << 17;
     /// Set by the runtime itself, not part of the elements' types.
     pub const INTERNAL: u32 = 1 << 31;
 }
@@ -685,6 +688,14 @@ export interface CaretEvent {
   pageBounds: Bounds;
 }
 
+/** One end of a selection across a list's items: `onSelectionChange`'s `anchor` and `focus`. */
+export interface TextSelectionEndpoint {
+  /** The item's key, as the list names it (`keyExtractor`, else the item's `key` or `id`, else its index). */
+  key: string;
+  /** Where the end is in the item's text, as a copy of the whole item gives it (UTF-16 units). */
+  offset: number;
+}
+
 /** What the user pasted into an input: the payload of `onPaste`. The platform read the clipboard as the user pasted; the app never reads it for this. */
 export interface PasteEvent {
   /** The plain text, `""` when there was none. */
@@ -935,6 +946,12 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         "The source failed to load. `code` is `\"ERR_ACCESS_DENIED\"` when the app's capabilities do not grant it (an image's or video's URL: `network`; a web view's page or `html`: `webview`), `\"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM\"` for a web view where the platform shows none (`WebView.available()`), and `\"ERR_NSH_WEBVIEW_TERMINATED\"` when a web view's web content process ended (it shows no page until `reload()`, `load()` or a new source).",
     ),
     (
+        EventKind::Error,
+        on::FILL,
+        "(e: { message: string }) => void",
+        "The device refused this fill's pipeline. Fires once for the current source.",
+    ),
+    (
         EventKind::LoadEnd,
         on::IMAGE,
         "() => void",
@@ -1029,8 +1046,8 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
     (
         EventKind::SelectionChange,
         on::VIEW,
-        "(e: { text: string; start?: number; bounds?: Bounds; pageBounds?: Bounds }) => void",
-        "The selection across the texts of a `selectable` view changed: `text` is what a copy would give, empty once nothing is selected; `start` is where it starts in the view's whole text (UTF-16 units) when the platform knows it; `bounds` is the box around the selected text in the view and `pageBounds` in the root view it is in, as of the event (an `Overlay`'s `anchor`: a bar of actions on the selection), while something is selected and the platform knows them. Only the outermost selectable view of an area reports it.",
+        "(e: { text: string; start?: number; bounds?: Bounds; pageBounds?: Bounds; anchor?: TextSelectionEndpoint; focus?: TextSelectionEndpoint; dragging: boolean }) => void",
+        "The selection across the texts of a `selectable` view changed: `text` is what a copy would give, empty once nothing is selected; `start` is where it starts in the view's whole text (UTF-16 units) when the platform knows it; `bounds` is the box around the selected text in the view and `pageBounds` in the root view it is in, as of the event (an `Overlay`'s `anchor`: a bar of actions on the selection), while something is selected and the platform knows them. `anchor` (where the selection started) and `focus` (where it goes now, before `anchor` when the user selected backward) name the `List` item each end is in by its key, with the offset in that item's text, while something is selected and the end is in a list item. `dragging` is `true` while a pointer or selection-handle drag is still extending the selection, then flips to `false` once the drag ends. Only the outermost selectable view of an area reports it.",
     ),
     (
         EventKind::Paste,
@@ -1060,7 +1077,7 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::KeyUp,
         on::ALL,
         "(e: KeyEvent) => void",
-        "A hardware key came up on the focused view, with this transition's `defaultPrevented` decision; it bubbles as `onKeyDown` does. A window that loses the focus invents no releases.",
+        "A hardware key came up on the focused view, with this transition's `defaultPrevented` decision; it bubbles as `onKeyDown` does. A window that loses the focus invents no releases, so not every key down gets its up: when `lifecycle()` leaves `active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released.",
     ),
     (
         EventKind::CompositionChange,
@@ -1109,7 +1126,7 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::Cancel,
         on::OVERLAY,
         "() => void",
-        "Escape or the Android back button, while this is the top overlay listening to it (it takes the key from the overlays below, the pages and `BackHandler`). Closing is the app's.",
+        "Escape or the Android back button, while this is the top overlay listening to it (it takes the key from the overlays below, the pages and `BackHandler`). A `Dialog` shown above takes the key first: this hears it once no dialog is above. Closing is the app's.",
     ),
     (
         EventKind::DetentChange,
@@ -1150,8 +1167,6 @@ pub const INTERNAL_EVENTS: &[EventKind] = &[
     EventKind::OpenAppSettings,
     EventKind::ClipboardWrite,
     EventKind::ScreenColor,
-    EventKind::Share,
-    EventKind::AuthSession,
     EventKind::CanvasImage,
     EventKind::FileRequest,
     EventKind::Notification,
@@ -1196,6 +1211,7 @@ const GROUPS: &[(u32, &str, &str)] = &[
     (on::SHADER, "Shader", "shaders"),
     (on::EFFECT, "ShaderEffect", "shader effects"),
     (on::TRANSITION, "ShaderTransition", "shader transitions"),
+    (on::FILL, "ShaderFill", "`<Shader>`"),
     (on::INPUT_ACCESSORY, "InputAccessory", "input accessories"),
     (on::OVERLAY, "Overlay", "`<Overlay>`"),
 ];

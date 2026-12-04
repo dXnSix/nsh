@@ -130,7 +130,7 @@ jobs:
         with:
           cache: rust-app
       - name: Clippy
-        run: cargo clippy -p gallery-native -p nsh-extra --all-targets --features nsh-extra/camera,nsh-extra/location,nsh-extra/photos,nsh-extra/push,nsh-extra/speech --locked -- -D warnings
+        run: cargo clippy -p gallery-native -p nsh-extra --all-targets --features nsh-extra/camera,nsh-extra/location,nsh-extra/photos,nsh-extra/push,nsh-extra/share,nsh-extra/speech --locked -- -D warnings
       # Without the optional features: no naga, wgpu, syntect, RaTeX, ropey,
       # imara-diff; no `zlib` or `crypto` module.
       - name: Check macOS without optional features
@@ -143,7 +143,7 @@ jobs:
       # gallery's features, so nothing is built twice. nsh-extra's with
       # every module on: off the phones, their APIs and backends.
       - name: Test the crate
-        run: cargo test -p gallery-native -p nsh-extra --features nsh-extra/camera,nsh-extra/location,nsh-extra/photos,nsh-extra/push,nsh-extra/speech ${{ runner.os == 'macOS' && '-p nsh-platform-apple' || '' }} --locked
+        run: cargo test -p gallery-native -p nsh-extra --features nsh-extra/camera,nsh-extra/location,nsh-extra/photos,nsh-extra/push,nsh-extra/share,nsh-extra/speech ${{ runner.os == 'macOS' && '-p nsh-platform-apple' || '' }} --locked
       - name: Check the native dependency graph
         run: |
           cargo tree -p gallery-native --locked -e normal > "$RUNNER_TEMP/rust-app-dependencies.txt"
@@ -179,16 +179,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+      # The script of the page `nsh package --target web` writes.
+      - name: Test the packaged page's script
+        run: node --test crates/nsh-cli/src/web/start.test.mjs
       # huacnlee/cargo, and the dependencies' builds: main's runs save
       # them, pull requests restore them.
       - name: Cargo
         uses: ./.github/actions/cargo
         with:
           cache: rust-app-web
-      # nsh-extra's web code (the browser's Web Speech API), which no other
-      # job compiles: the native jobs build it empty.
+      # nsh-extra's web code (the browser's geolocation, Web Share and Web
+      # Speech APIs), which no other job compiles: the native jobs build it
+      # empty.
       - name: Clippy nsh-extra for the web
-        run: cargo clippy -p nsh-extra --target wasm32-unknown-unknown --features nsh-extra/location,nsh-extra/speech --locked -- -D warnings
+        run: cargo clippy -p nsh-extra --target wasm32-unknown-unknown --features nsh-extra/location,nsh-extra/share,nsh-extra/speech --locked -- -D warnings
       - name: Build the command line
         run: cargo build -p nsh-cli --locked
       - name: Publish the Rust gallery for the web
@@ -279,6 +283,8 @@ jobs:
           ./target/debug/nsh test examples/gallery/tests/rich-editor.test.tsx --target web --filter 'Backspace after the caret moves'
           # The browser's own `<video>`: its end, seeks and leaving the page.
           ./target/debug/nsh test crates/nsh-platform-web/tests/video --target web
+          # A copy across blocks: a blank line between them (#4139).
+          ./target/debug/nsh test crates/nsh-platform-web/tests/selection --target web
           # Apps with Rust crates, in their hosts' runtime: a TSX app and a
           # Rust app (its root).
           ./target/debug/nsh test examples/rust-exports/App.test.tsx --target web

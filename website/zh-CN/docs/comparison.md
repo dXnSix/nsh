@@ -117,6 +117,7 @@ GPUI 与 GPUI Fast 合为一列：两者运行的平台相同，GPUI Fast 在 GP
 | 测量 | 结果 |
 |---|---|
 | 引擎启动 | ~75–155 µs |
+| TSX 计数器应用从启动进程到窗口上屏（macOS） | 180–193 ms，AppKit 窗口为 181–205 ms（[和原生窗口比](./performance-report.md#和原生窗口比启动内存与-cpu)） |
 | 计数器应用首帧（Mac Catalyst） | ~1.05–1.15 ms |
 | 一次点击（JS 加 commit） | ~0.12 ms |
 | Rust 应用在 macOS 上的内存 | ~19 MB，只有一个 label 的 AppKit 窗口为 ~17 MB |
@@ -424,3 +425,4 @@ NSH 的界面以自定义外观为主。应用决定组件的样式，也可以�
 - [简介](./index.md)：NSH 是什么，以及它所说的 Native 是什么意思。
 - [架构](./architecture.md)：NSH 内部什么在哪里运行。
 - [性能](./performance.md)：NSH 遵循的规则，以及如何测量一个应用。
+- [GUI Bench](https://huacnlee.github.io/gui-bench/)：NSH 与其他 GUI 框架用同一个应用的实测对比。

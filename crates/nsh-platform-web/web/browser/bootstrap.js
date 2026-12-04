@@ -1941,7 +1941,7 @@
 //#endregion
 //#region ../nsh-platform-web/web/browser/standard.js
 	const { Buffer: Buffer$1 } = buffer_exports;
-	const bytes = (value, encoding) => typeof value === "string" ? Buffer$1.from(value, encoding) : Buffer$1.from(value);
+	const bytes = (value, encoding) => typeof value === "string" ? Buffer$1.from(value, encoding) : Buffer$1.from(new Uint8Array(value.buffer ?? value, value.byteOffset ?? 0, value.byteLength));
 	function createStandard(invoke, live) {
 		const nativeCrypto = globalThis.crypto;
 		const finalizers = new FinalizationRegistry((id) => {
@@ -1974,7 +1974,7 @@
 			size(offset);
 			size(count);
 			if (offset + count > target.byteLength) throw new RangeError("random fill exceeds buffer");
-			const view = new Uint8Array(target.buffer, target.byteOffset + offset, count);
+			const view = new Uint8Array(target.buffer ?? target, (target.byteOffset ?? 0) + offset, count);
 			for (let at = 0; at < view.length; at += 65536) nativeCrypto.getRandomValues(view.subarray(at, at + 65536));
 			return target;
 		};
@@ -1992,10 +1992,17 @@
 				cb(null, result);
 			});
 		};
+		const randomUUID = () => {
+			const value = nativeCrypto.getRandomValues(/* @__PURE__ */ new Uint8Array(16));
+			value[6] = value[6] & 15 | 64;
+			value[8] = value[8] & 63 | 128;
+			const hex = Array.from(value, (byte) => byte.toString(16).padStart(2, "0")).join("");
+			return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+		};
 		const crypto = {
 			createHash: (name) => hash(name),
 			createHmac: (name, key) => hash(name, bytes(key)),
-			randomUUID: () => nativeCrypto.randomUUID(),
+			randomUUID: () => nativeCrypto.randomUUID ? nativeCrypto.randomUUID() : randomUUID(),
 			getRandomValues: (target) => nativeCrypto.getRandomValues(target),
 			randomBytes(n, cb) {
 				const result = () => randomFillSync(Buffer$1.alloc(size(n)));
@@ -2175,10 +2182,12 @@
 			const read = () => value();
 			finalizers.register(read, id);
 			let refetching = false;
+			let controller;
 			const settle = (run, ok, result) => {
 				if (!live()) return;
 				const next = invoke(ok ? 804 : 805, [id, run]);
 				if (next === void 0) return;
+				controller = void 0;
 				reactive.batch(() => {
 					if (ok) value.set(result);
 					error.set(ok ? void 0 : result);
@@ -2207,7 +2216,6 @@
 			reactive.renderEffect(() => {
 				trigger();
 				const key = sourced ? typeof source === "function" ? source() : source : void 0;
-				let controller;
 				reactive.cleanup(() => {
 					invoke(803, [id]);
 					controller?.abort();
@@ -2377,7 +2385,7 @@
 			if ("empty" in props) {
 				let empty;
 				reactive.renderEffect(() => {
-					if (!props.each?.length) {
+					if (!state.items()?.length) {
 						if (!empty) {
 							empty = extra("empty");
 							state.extras.push(empty);
@@ -2396,7 +2404,7 @@
 					const [first, last] = state.latest, [before, after] = state.reported;
 					if (first === before && last === after) return;
 					state.reported = state.latest;
-					const each = props.each ?? [], viewableItems = [], changed = [];
+					const each = state.items() ?? [], viewableItems = [], changed = [];
 					const token = (index, isViewable) => {
 						const item = each[index];
 						return {
@@ -2473,7 +2481,7 @@
 										let separator, made = false;
 										const owner = reactive.getOwner();
 										rt.insert(cell, () => {
-											if (index() >= (state.props.each?.length ?? 0) - 1) return content;
+											if (index() >= (state.items()?.length ?? 0) - 1) return content;
 											if (!made) {
 												separator = reactive.runWithOwner(owner, () => slot(state.props.separator));
 												made = true;
@@ -2543,6 +2551,7 @@
 				generation: 0
 			}));
 			this.freeSlots = [];
+			this.resting = [];
 			this.closed = false;
 			this.error = null;
 			this.hasError = false;
@@ -2679,6 +2688,10 @@
 				this.mirrors = mirrors;
 				this.edges = null;
 			} finally {
+				if (this.resting.length) {
+					this.freeSlots.push(...this.resting);
+					this.resting.length = 0;
+				}
 				this.depth--;
 				this.lastCollectCost = pageNow() - this.lastCollect;
 			}
@@ -2695,6 +2708,7 @@
 			return id;
 		}
 		release(id) {
+			id >>>= 0;
 			if (this.closed || id < 4) return;
 			const slot = this.slot(id);
 			if (--slot.refs !== 0) return;
@@ -2705,6 +2719,9 @@
 			if (slot.generation < MAX_GENERATION) {
 				slot.generation++;
 				this.freeSlots.push(id & INDEX_MASK);
+			} else {
+				slot.generation = 0;
+				this.resting.push(id & INDEX_MASK);
 			}
 		}
 		with(values, body) {
@@ -2736,6 +2753,7 @@
 			this.collectTimer = 0;
 			this.slots.length = 0;
 			this.freeSlots.length = 0;
+			this.resting.length = 0;
 			this.nodes.clear();
 			this.classPeers.clear();
 			this.accessors.clear();
@@ -2947,6 +2965,7 @@
 							lastModified: Number.isNaN(number) ? Date.now() : number
 						}));
 						case 51: return this.put(new Blob([this.get(a)], { type: this.get(b) }));
+						case 52: return this.put(this.rustSignal(this.get(a)));
 						case 43: return this.put(String(this.get(a)));
 						case 45: return Number(this.hasError);
 						case 46:
@@ -3054,6 +3073,14 @@
 			values?.reconcile();
 			return read;
 		};
+		if (values) values.rustSignal = (handle) => {
+			const read = accessor(handle), key = values.accessorKey(handle[0], handle[1]);
+			return [read, (value) => {
+				if (!live() || !values.accessors.get(key)?.deref()) return false;
+				call(102, handle, value);
+				return true;
+			}];
+		};
 		const signal = (value, options) => {
 			const handle = call(100, value, options?.equals);
 			const read = accessor(handle);
@@ -3094,6 +3121,7 @@
 		}));
 		const getOwner = () => call(110);
 		const runWithOwner = (owner, fn) => call(111, owner, fn);
+		const memoize = (value) => typeof value === "function" ? computed(() => memoize(value())) : Array.isArray(value) ? value.map(memoize) : value;
 		const context = (defaultValue) => {
 			const key = {}, fallback = { value: defaultValue };
 			const read = () => call(112, key, fallback.value);
@@ -3103,14 +3131,13 @@
 				return root((dispose) => {
 					if (parent) runWithOwner(parent, () => cleanup(dispose));
 					call(113, key, props.value);
-					return props.children;
+					return untracked(() => memoize(props.children));
 				});
 			};
 			return read;
 		};
 		const ErrorBoundary = (props) => {
 			const failed = signal(void 0);
-			const memoize = (value) => typeof value === "function" ? computed(() => memoize(value())) : Array.isArray(value) ? value.map(memoize) : value;
 			return computed(() => {
 				const state = failed();
 				if (state) return untracked(() => typeof props.fallback === "function" ? props.fallback(state[0], () => failed.set(void 0)) : props.fallback);
@@ -3376,6 +3403,7 @@
 			"focus",
 			"blur",
 			"clearSelection",
+			"selectAll",
 			"scrollTo",
 			"zoomTo",
 			"scrollToIndex",
@@ -3491,7 +3519,7 @@
 		const prop = (node, name, value) => {
 			if (name === "children") return;
 			if (touches?.isProp(name)) {
-				touches.set(node, name, value);
+				touches.set(node, name, value, owners.get(node));
 				return;
 			}
 			if (name === "panActivation") touches?.gate(node, value);
@@ -3917,7 +3945,7 @@
 			...questions.map((n) => n + "Capture"),
 			...responderNames
 		]);
-		const handlers = /* @__PURE__ */ new WeakMap(), gated = /* @__PURE__ */ new WeakSet(), paths = /* @__PURE__ */ new Map();
+		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), gated = /* @__PURE__ */ new WeakSet(), paths = /* @__PURE__ */ new Map();
 		let responder = null, blocks = false, nextState = 0;
 		const call = (op, args) => {
 			if (!live()) throw new Error("the app was disposed");
@@ -3943,7 +3971,8 @@
 		const node = (id) => values.nodes.get(id)?.deref();
 		const handler = (id, name) => handlers.get(node(id))?.get(name);
 		const run = (id, name, ...args) => {
-			return handler(id, name)?.(...args);
+			const fn = handler(id, name);
+			if (fn) return reactive.runWithOwner(owners.get(node(id)), () => reactive.protect(() => fn(...args)));
 		};
 		const command = (id, name, value) => call(314, [
 			id,
@@ -4129,11 +4158,13 @@
 				if (value == null) gated.delete(node);
 				else gated.add(node);
 			},
-			set(node, name, value) {
+			set(node, name, value, owner) {
 				let map = handlers.get(node);
 				if (!map) handlers.set(node, map = /* @__PURE__ */ new Map());
-				if (typeof value === "function") map.set(name, value);
-				else map.delete(name);
+				if (typeof value === "function") {
+					map.set(name, value);
+					owners.set(node, owner);
+				} else map.delete(name);
 				dom.listen(node, "onTouch", map.size ? () => {} : void 0);
 			},
 			dispatch
@@ -4392,7 +4423,8 @@
 				record(this, 30, [dash]);
 			},
 			getLineDash() {
-				return [...data(this).state.lineDash ?? []];
+				const dash = [...data(this).state.lineDash ?? []];
+				return dash.length % 2 ? [...dash, ...dash] : dash;
 			},
 			fill(first, rule) {
 				fillLike(this, 18, first, rule);
@@ -4423,7 +4455,7 @@
 				return { width: call(603, [
 					this.font,
 					this.fontVariantNumeric,
-					typeof text === "string" ? text : ""
+					String(text)
 				]) };
 			},
 			isPointInPath(...args) {
@@ -4826,7 +4858,7 @@
 				ms
 			}, []),
 			stagger(ms, list, options) {
-				return group("parallel", (Array.isArray(list) ? list : []).map((item, index) => group("sequence", [this.delay(Number(ms) * call(506, [
+				return group("parallel", (Array.isArray(list) ? list : []).map((item, index) => group("sequence", [Animated.delay(Number(ms) * call(506, [
 					options,
 					index,
 					list.length
@@ -4949,7 +4981,7 @@
 					}, channels.map((channel) => motion[channel]));
 				},
 				play(value, config) {
-					return rejecting(() => this.animation(value, config).start());
+					return rejecting(() => motion.animation(value, config).start());
 				},
 				stop() {
 					for (const channel of channels) send(5, idOf(motion[channel]));
@@ -5420,6 +5452,7 @@
 			}
 		}).map(([name, value]) => [name, reactive.signal(value)]));
 		const tokens = reactive.signal(0);
+		const inputModality = reactive.signal(null);
 		const insets = reactive.context(() => fields.safeArea());
 		const platform = {
 			name: "web",
@@ -5430,9 +5463,9 @@
 			catalyst: false,
 			select(spec) {
 				if (!spec || typeof spec !== "object") return void 0;
-				const keys = this.name !== this.os ? [this.name, this.os] : [this.os];
-				keys.push(this.desktop ? "desktop" : "mobile");
-				if (this.os !== "web") keys.push("native");
+				const keys = platform.name !== platform.os ? [platform.name, platform.os] : [platform.os];
+				keys.push(platform.desktop ? "desktop" : "mobile");
+				if (platform.os !== "web") keys.push("native");
 				keys.push("default");
 				for (const key of keys) {
 					const value = spec[key];
@@ -5468,7 +5501,8 @@
 			wakeCount: () => fields.wakeCount(),
 			network: () => fields.network(),
 			fpsEnabled: () => false,
-			perfStats: () => null
+			perfStats: () => null,
+			inputModality: () => inputModality()
 		};
 		const accessibility = {
 			reduceMotion: () => fields.reduceMotion(),
@@ -5517,6 +5551,9 @@
 			},
 			changedTokens() {
 				tokens.update((value) => value + 1);
+			},
+			setInputModality(modality) {
+				if (reactive.untracked(inputModality) !== modality) inputModality.set(modality);
 			},
 			showLocale(tag) {
 				reactive.batch(() => {
@@ -5583,7 +5620,7 @@
 					const { locale = shown(), ...args } = options && typeof options === "object" ? options : {};
 					const text = lookup(String(locale), key);
 					if (text === void 0) return `${locale}.${key}`;
-					return text.replace(/%\{(\w+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
+					return text.replace(/%\{([^{}]+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
 				},
 				setLocale(locale) {
 					if (locale == null) {

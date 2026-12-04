@@ -114,7 +114,7 @@ pub(crate) fn root() -> PathBuf {
 /// `target/android/<profile>[-dev]`, returning that directory.
 ///
 /// Release libraries go into `lib/<abi>` without their symbol tables and
-/// debug info, which APKs store uncompressed (a quarter of each library),
+/// debug info (a quarter of each library),
 /// debug ones without their debug info (most of them), keeping the symbol
 /// table for the names in crash reports; `symbols/<abi>` keeps them whole,
 /// for `ndk-stack`, debuggers, Play Console and the AAR (Gradle strips what
@@ -122,6 +122,8 @@ pub(crate) fn root() -> PathBuf {
 pub(crate) fn build(release: bool, dev: bool, abis: &[String]) -> anyhow::Result<PathBuf> {
     let sdk = Sdk::find()?;
     let profile = if release { "release" } else { "debug" };
+    // The checkout's `target/`, wherever Cargo builds: a checkout's `nsh`
+    // looks for it next to its own profile directory there.
     let out = root().join("target/android").join(if dev {
         format!("{profile}-dev")
     } else {
@@ -322,7 +324,7 @@ pub(crate) fn clippy() -> anyhow::Result<()> {
             "-p",
             "nsh-extra",
             "--features",
-            "nsh-extra/camera,nsh-extra/speech",
+            "nsh-extra/camera,nsh-extra/share,nsh-extra/speech",
             "--target",
             "aarch64-linux-android",
             "--all-targets",
@@ -354,8 +356,7 @@ fn cargo_lib(
     }
     term::cargo(&mut cmd, &format!("libnsh.so for {abi}"))?;
     let profile = if release { "release" } else { "debug" };
-    Ok(root()
-        .join("target")
+    Ok(crate::cargo::target_dir()?
         .join(triple)
         .join(profile)
         .join("libnsh.so"))
@@ -541,6 +542,11 @@ pub(crate) fn make_aar(built: &Path, abis: &[String], dev: bool, aar: &Path) -> 
             r#"<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.longbridge.nsh">
     <uses-sdk android:minSdkVersion="{MIN_SDK}" />
+    <!-- Keeps the receivers registered at run time to the app before
+        Android 13, as `RECEIVER_NOT_EXPORTED` does from 13: androidx's
+        name, so an app with androidx gets one permission. -->
+    <permission android:name="${{applicationId}}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" android:protectionLevel="signature" />
+    <uses-permission android:name="${{applicationId}}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" />
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- The default network's callback (`network()`). -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />

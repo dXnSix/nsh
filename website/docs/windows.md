@@ -94,10 +94,18 @@ JRSoftware.InnoSetup`). The installer needs no administrator rights: it installs
 and an entry in Installed apps that uninstalls it. Its AppId is the app id, so the installer of a newer version
 upgrades the installed one in place, closing the app first; the app's data is never touched, by upgrades or by the
 uninstaller, which removes the app's [login item](../modules/nsh-desktop.md#opening-at-login) when it starts the copy
-it uninstalls. The icon from `nsh.json` is embedded in the executable (Explorer and the taskbar show it)
+it uninstalls. The uninstaller also removes the app's notification registration (its AppUserModelID and the
+class that starts the app when a notification is pressed), so Settings stops listing the app and an old notification
+does not start the removed executable. With another installer (Velopack, MSIX tooling, your own), run the app with
+`--nsh-unregister` from its uninstall step: the app removes the same registration and exits without opening a window. The icon from `nsh.json` is embedded in the executable (Explorer and the taskbar show it)
 without any extra tools; packaging on another system keeps the default icon. The app id groups the app's windows in
 the taskbar. `--run` launches the app after packaging it. The executable is not signed: sign it with your own
 certificate (`signtool`) to distribute it.
+
+A TSX app's executable has only the parts of `nsh/base` the app imports. On x86_64, `nsh package` links nsh's release
+runner again from its prebuilt objects (`runtime\windows\nsh-windows-app.link\`) and leaves out the other parts. This
+needs neither Rust nor Visual Studio: the linker is the `windows-linker` [component](./installation.md#components),
+which the first package downloads. If the link fails, the app gets the prebuilt runner, with every part.
 
 ## Embedding in a Win32 app
 
@@ -162,6 +170,10 @@ value of the current user's `Run` key named by `app_id`, starting this executabl
 [images they download](./images-and-assets.md#kept-on-disk), and how much each keeps (`CacheOptions`: the system's
 cache directory and 256 MiB of images by default).
 
+The app's [anchored overlays](../elements/overlay.md) (menus, popovers, a `Select`'s list, tooltips) reach past your
+window's edges, each in a popup window of its own over it, as the system's menus show. The popups belong to your
+top-level window and follow it.
+
 `AppView::set_locale(Some(locale))` and `AppView::set_font_scale(Some(scale))` give the app your app's language and
 text size in place of the system's (`None` follows the system's again): `locale()`, `Intl`, `fontScale()` and text
 follow at once ([Device and environment](./device-and-environment.md#in-an-embedding-app)).
@@ -176,6 +188,17 @@ Native components are registered with `AppView::register_component`; see
 engine serves: NSH's (`nsh_base::registry()`) and your crates' (`my_app::registry()`, which `#[native_module]`
 makes), so the TSX a view loads imports your Rust components and modules too.
 
+## Presenting from Rust
+
+Rust code that shows system UI (a menu, a dialog, a share flyout) shows it from the surface whose code asked. In a
+main-thread task (`run_on_main_thread`), `nsh_platform_windows::presenting_window()` is the top-level window to own
+UI that no element anchors: the surface's visible window the user is in; `None` when the surface shows in no visible
+window. NSH draws its elements itself, so an element has no window of its own: `element_bounds(node)` gives the window
+an element of that surface shows in (the node of its `ref`, a `NodeRef` argument of a module function; `ROOT_ID` for
+the surface's root), its bounds in that window's client area in points, and the window's scale factor, for a menu
+that opens at the element. Read both while the task runs. They are for anchoring and presenting system UI only: a
+module never changes, re-parents, restyles or destroys a window NSH owns, nor draws into it.
+
 ## What differs on Windows
 
 The environment is a desktop's: the safe area and the keyboard height are 0, `idiom()` is the desktop
@@ -184,7 +207,9 @@ follows Settings > Personalization > Colors live, `fontScale()` the Text size se
 effects setting and the locale the user's regional format. See [Device and environment](./device-and-environment.md).
 
 The `cursor` style follows updates while the mouse rests over a view. When a batch changes the cursor,
-Windows applies the new shape or `"none"` after the whole batch, using the view under the pointer.
+Windows applies the new shape or `"none"` after the whole batch, using the view under the pointer in
+the client area of the app window, including an app-owned window. Removing a view with `cursor: "grab"`
+or `"grabbing"`, such as a drag preview, also refreshes the cursor under the pointer.
 The title bar and resize borders keep their system cursors.
 
 An app declares its windows with [`<Window>` and `Window.open`](../modules/nsh-desktop.md#windows): each is a

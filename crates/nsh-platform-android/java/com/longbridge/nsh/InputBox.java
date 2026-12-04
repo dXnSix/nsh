@@ -78,7 +78,7 @@ final class InputBox extends FrameLayout implements Node {
     private boolean watching;
     /** `pasteBehavior` is `"insert"`: a paste inserts its text. */
     boolean pasteInserts = true;
-    /** `pasteMaxSize`: the largest pasted file read, in bytes (-1: any the heap holds). */
+    /** `pasteMaxSize`: the largest pasted file read, in bytes (-1: any up to {@code Integer.MAX_VALUE}). */
     int pasteMaxSize = -1;
     /** The EditText's own floating text toolbar (its selection or insertion action mode), while it is open. */
     private android.view.ActionMode textActions;
@@ -96,6 +96,16 @@ final class InputBox extends FrameLayout implements Node {
     /** `pointerEvents` (`Box`'s codes): `none` and `box-none` let touches through to the views below. */
     int pointerEvents;
 
+    /** Press handling, once the input listens to presses. */
+    Pressable press;
+
+    /**
+     * A touch that went down on the padding: how far its events move to land in the field, the same for each of
+     * them until it lifts, so the field sees the whole touch where it went down (a finger's small moves stay in it).
+     */
+    private boolean padTouch;
+    private float padDx, padDy;
+
     @Override
     public boolean dispatchTouchEvent(MotionEvent e) {
         // No target (an editor's hidden input at its caret, over the
@@ -104,7 +114,39 @@ final class InputBox extends FrameLayout implements Node {
         if (pointerEvents == 1 || pointerEvents == 2) return false;
         // Where its clip path cuts it away, the touch goes to the views below.
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) return false;
-        return super.dispatchTouchEvent(e);
+        // Under a sibling box that takes touches there, the touch is that box's (Box.covered).
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            // A touch on the padding is the field's, at the nearest point
+            // in it, as on the other platforms: the field takes the focus
+            // and the caret, and no view around hears a press.
+            padTouch = !onField(e.getX(), e.getY());
+            padDx = clamp(e.getX(), edit.getLeft(), edit.getRight() - 1) - e.getX();
+            padDy = clamp(e.getY(), edit.getTop(), edit.getBottom() - 1) - e.getY();
+        }
+        boolean handled;
+        if (padTouch) {
+            MotionEvent inside = MotionEvent.obtain(e);
+            inside.offsetLocation(padDx, padDy);
+            handled = super.dispatchTouchEvent(inside);
+            inside.recycle();
+        } else {
+            handled = super.dispatchTouchEvent(e);
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) padTouch = false;
+        // After the field: its press comes after the focus a tap gives it.
+        if (press != null) press.onTouchEvent(e);
+        return handled;
+    }
+
+    /** Whether ({@code x}, {@code y}) is on the field, not on the padding around it. */
+    private boolean onField(float x, float y) {
+        return x >= edit.getLeft() && x < edit.getRight() && y >= edit.getTop() && y < edit.getBottom();
+    }
+
+    private static float clamp(float v, float min, float max) {
+        return Math.max(min, Math.min(max, v));
     }
 
     InputBox(Context context, Mounter mounter, int id) {
@@ -158,7 +200,7 @@ final class InputBox extends FrameLayout implements Node {
             @Override
             protected void onSelectionChanged(int start, int end) {
                 super.onSelectionChanged(start, end);
-                if (mounter != null && mounter.wants(InputBox.this.id, Native.SELECTION_CHANGE)) {
+                if (!applying && mounter != null && mounter.wants(InputBox.this.id, Native.SELECTION_CHANGE)) {
                     mounter.eventMap(InputBox.this.id, Native.SELECTION_CHANGE, new String[] {"start", "end"},
                             new Object[] {(double) start, (double) end});
                 }
@@ -334,20 +376,26 @@ final class InputBox extends FrameLayout implements Node {
 
     /**
      * Reports what {@code clip} holds (`onPaste`), if the app listens: its text,
-     * its images' bytes (read from their content URIs as the user pastes; one
-     * larger than {@link #pasteMaxSize} or the Java heap holds is not read, only
-     * its name, type and size reported) and local files' URLs. True when it
-     * reported.
+     * its images' bytes (opened from their content URIs as the user pastes and
+     * read by the engine into native memory; one larger than {@link
+     * #pasteMaxSize} or than memory holds is not read, only its name, type and
+     * size reported) and local files' URLs. True when it reported.
      */
     boolean pasted(android.content.ClipData clip) {
         if (!mounter.wants(id, Native.PASTE)) return false;
+        java.util.ArrayList<Picker.Opened> images = new java.util.ArrayList<>();
+        try {
+            pasted(clip, images);
+        } finally {
+            Picker.Opened.closeAll(images);
+        }
+        return true;
+    }
+
+    /** {@link #pasted(android.content.ClipData)}, the images it opens kept in {@code images} for it to close. */
+    private void pasted(android.content.ClipData clip, java.util.ArrayList<Picker.Opened> images) {
         StringBuilder text = new StringBuilder();
-        java.util.ArrayList<byte[]> images = new java.util.ArrayList<>();
         java.util.ArrayList<String> uris = new java.util.ArrayList<>();
-        java.util.ArrayList<String> largeNames = new java.util.ArrayList<>();
-        java.util.ArrayList<String> largeTypes = new java.util.ArrayList<>();
-        java.util.ArrayList<Long> largeLengths = new java.util.ArrayList<>();
-        int maxBytes = pasteMaxSize < 0 ? Integer.MAX_VALUE : pasteMaxSize;
         android.content.ContentResolver resolver = getContext().getContentResolver();
         for (int i = 0; i < clip.getItemCount(); i++) {
             android.content.ClipData.Item item = clip.getItemAt(i);
@@ -364,27 +412,17 @@ final class InputBox extends FrameLayout implements Node {
             String type = resolver.getType(uri);
             if (type != null && type.startsWith("image/")) {
                 try {
-                    Picker.Picked file = Picker.readFile(resolver, uri, maxBytes);
-                    if (file.bytes != null) {
-                        images.add(file.bytes);
-                    } else {
-                        largeNames.add(file.name);
-                        largeTypes.add(file.type);
-                        largeLengths.add(file.length);
-                    }
+                    images.add(Picker.open(resolver, uri));
                 } catch (Exception e) {
-                    android.util.Log.w("nsh", "a pasted image could not be read: " + e);
+                    android.util.Log.w("nsh", "a pasted image could not be opened: " + e);
                 }
             } else {
                 CharSequence t = item.coerceToText(getContext());
                 if (t != null) text.append(t);
             }
         }
-        long[] lengths = new long[largeLengths.size()];
-        for (int i = 0; i < lengths.length; i++) lengths[i] = largeLengths.get(i);
-        mounter.paste(id, text.toString(), images.toArray(new byte[0][]), uris.toArray(new String[0]),
-                largeNames.toArray(new String[0]), largeTypes.toArray(new String[0]), lengths);
-        return true;
+        int maxBytes = pasteMaxSize < 0 ? Integer.MAX_VALUE : pasteMaxSize;
+        mounter.paste(id, text.toString(), images, maxBytes, uris.toArray(new String[0]));
     }
 
     void configure(float fontSizeDp, int weight, boolean italic, int color, String family, float letterSpacingDp,
@@ -891,23 +929,39 @@ final class InputBox extends FrameLayout implements Node {
     /**
      * Sets the text from JS unless the user typed since JS saw `count`. During
      * a composition the newest value waits for its end (see
-     * {@link #syncComposition}), where `count` is checked again.
+     * {@link #syncComposition}), where `count` is checked again. True when it
+     * is dropped as stale now: a selection JS set with it is stale too.
      */
-    void setValue(String text, int count) {
+    boolean setValue(String text, int count) {
         if (inComposition) {
             pendingText = text;
             pendingCount = count;
-            return;
+            return false;
         }
         // A newer value replaces one still waiting for the composition's end.
         pendingText = null;
-        if (count != this.count || text.contentEquals(edit.getText())) return;
+        if (count != this.count) return true;
+        if (text.contentEquals(edit.getText())) return false;
         applying = true;
         known = text;
-        int selection = edit.getSelectionEnd();
+        int start = edit.getSelectionStart(), selection = edit.getSelectionEnd();
+        // A caret at the end stays at the end, as UIKit's and the web's do:
+        // a value that grows (an editor's hidden input holding the text
+        // before its caret) keeps the caret after it, where an input method
+        // reads the text it moves through.
+        boolean atEnd = start == selection && selection == edit.length();
         edit.setText(text);
-        edit.setSelection(Math.min(Math.max(selection, 0), text.length()));
+        edit.setSelection(atEnd ? text.length() : Math.min(Math.max(selection, 0), text.length()));
         applying = false;
+        // `setText` puts the caret at 0 on the way, which is not a move to
+        // report: only where it ends up, when that changed.
+        int newStart = edit.getSelectionStart(), newEnd = edit.getSelectionEnd();
+        if ((newStart != start || newEnd != selection) && mounter != null
+                && mounter.wants(id, Native.SELECTION_CHANGE)) {
+            mounter.eventMap(id, Native.SELECTION_CHANGE, new String[] {"start", "end"},
+                    new Object[] {(double) newStart, (double) newEnd});
+        }
+        return false;
     }
 
     /**

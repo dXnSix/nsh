@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use nsh_core::{
-    Dialog, ResolvedTextStyle,
+    AlertDialogRequest, ResolvedTextStyle,
     element::ClipboardItem,
     geometry::{Point, Points, Size},
     platform::{ColorScheme, Lifecycle},
@@ -58,6 +58,11 @@ pub(crate) trait Driver: Send {
     /// Lifts the finger `drag_and_hold` left down.
     fn drop_held(&mut self) -> Result<(), String> {
         Err("`drop` runs headless and on Linux for now".into())
+    }
+    /// Several fingers at once, an action of each per tick (`app.touch`).
+    fn touch(&mut self, pointers: &[crate::TouchPointer]) -> Result<(), String> {
+        let _ = pointers;
+        Err(headless_only("touch"))
     }
     fn press_key(&mut self, keys: &str) -> Result<(), String>;
     /// Holds (`down`) or lets go of modifier keys for the pointer's steps.
@@ -136,21 +141,21 @@ pub(crate) trait Driver: Send {
         let _ = url;
         Err(headless_only("failOpenUrls"))
     }
-    /// The platform shows a share sheet, and the user answers every share
-    /// with `outcome` (`onShare`).
-    fn on_share(&mut self, outcome: nsh_core::share::ShareOutcome) -> Result<(), String> {
-        let _ = outcome;
-        Err(headless_only("onShare"))
-    }
-    /// What the app shared, in order (`shares()`).
-    fn shares(&mut self) -> Result<Vec<nsh_core::share::ShareSheet>, String> {
-        Err(headless_only("`shares()`"))
-    }
     fn run_for(&mut self, time: Duration) -> Result<(), String>;
     fn fast_forward(&mut self, time: Duration) -> Result<(), String>;
     fn set_system_time(&mut self, at: std::time::SystemTime) -> Result<(), String>;
+    /// Only the test's explicit steps move the manual clock from now on
+    /// (`clock.pause`).
+    fn pause_clock(&mut self) -> Result<(), String> {
+        Err(headless_only("clock.pause"))
+    }
+    /// Steps move the manual clock again while the app animates
+    /// (`clock.resume`).
+    fn resume_clock(&mut self) -> Result<(), String> {
+        Err(headless_only("clock.resume"))
+    }
     /// The oldest dialog not answered yet.
-    fn pending_dialog(&mut self) -> Option<Dialog>;
+    fn pending_dialog(&mut self) -> Option<AlertDialogRequest>;
     fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), String>;
     /// The oldest pick (`Picker.pickImages`, `Picker.pickFiles`) not answered yet; a real
     /// platform shows its picker and has none to answer.
@@ -177,6 +182,10 @@ pub(crate) trait Driver: Send {
         let _ = (method, args);
         Err(headless_only(&format!("the fake {name:?}")))
     }
+    /// The work the app's core did since it started (`app.workCounts()`).
+    fn work_counts(&mut self) -> Result<nsh_core::WorkCounts, String> {
+        Err(headless_only("`workCounts()`"))
+    }
     /// What the app asked of the speaker, in order.
     fn audio_calls(&mut self) -> Result<Vec<crate::headless::AudioCall>, String> {
         Err(headless_only("`audio()`"))
@@ -186,6 +195,12 @@ pub(crate) trait Driver: Send {
         Err(headless_only("ending a player"))
     }
     fn texts(&mut self) -> Result<Vec<String>, String>;
+    /// Why the app's engine stopped (its thread panicked), when no step
+    /// failed with it yet: the test fails with it even when no step came
+    /// after. Given once.
+    fn unreported_stop(&mut self) -> Option<String> {
+        None
+    }
     fn count(&mut self, selector: &str) -> Result<usize, String>;
     fn enabled(&mut self, selector: &str) -> Result<bool, String>;
     fn shows(&mut self, selector: &str) -> Result<bool, String>;
@@ -197,7 +212,7 @@ pub(crate) trait Driver: Send {
         &mut self,
         selector: Option<&str>,
     ) -> Result<Option<nsh_dev::protocol::AccessibilityNode>, String>;
-    fn dialogs(&mut self) -> Result<Vec<Dialog>, String>;
+    fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, String>;
     /// The open context menu's actions, `None` when none is open.
     fn menu(&mut self) -> Result<Option<Vec<crate::menu::Entry>>, String>;
     fn clipboard(&mut self) -> Result<Option<String>, String>;
@@ -286,6 +301,9 @@ impl Driver for Headless {
     fn drop_held(&mut self) -> Result<(), String> {
         Headless::drop_held(self)
     }
+    fn touch(&mut self, pointers: &[crate::TouchPointer]) -> Result<(), String> {
+        Headless::touch(self, pointers)
+    }
     fn press_key(&mut self, keys: &str) -> Result<(), String> {
         Headless::press_key(self, keys)
     }
@@ -363,13 +381,6 @@ impl Driver for Headless {
     fn fail_open_urls(&mut self, url: &str) -> Result<(), String> {
         Headless::fail_open_urls(self, url)
     }
-    fn on_share(&mut self, outcome: nsh_core::share::ShareOutcome) -> Result<(), String> {
-        Headless::on_share(self, outcome)
-    }
-    fn shares(&mut self) -> Result<Vec<nsh_core::share::ShareSheet>, String> {
-        self.catch_up();
-        Ok(self.screen().shares().to_vec())
-    }
     fn open_with_url(&mut self, url: &str) -> Result<(), String> {
         Headless::open_with_url(self, url)
     }
@@ -382,7 +393,13 @@ impl Driver for Headless {
     fn set_system_time(&mut self, at: std::time::SystemTime) -> Result<(), String> {
         Headless::set_system_time(self, at)
     }
-    fn pending_dialog(&mut self) -> Option<Dialog> {
+    fn pause_clock(&mut self) -> Result<(), String> {
+        Headless::pause_clock(self)
+    }
+    fn resume_clock(&mut self) -> Result<(), String> {
+        Headless::resume_clock(self)
+    }
+    fn pending_dialog(&mut self) -> Option<AlertDialogRequest> {
         Headless::pending_dialog(self).cloned()
     }
     fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), String> {
@@ -406,12 +423,19 @@ impl Driver for Headless {
     ) -> Result<nsh_core::JsonValue, String> {
         Headless::call_fake(self, name, method, args)
     }
+    fn work_counts(&mut self) -> Result<nsh_core::WorkCounts, String> {
+        self.catch_up();
+        Headless::work_counts(self)
+    }
     fn audio_calls(&mut self) -> Result<Vec<crate::headless::AudioCall>, String> {
         self.catch_up();
         Ok(Headless::audio_calls(self))
     }
     fn end_audio(&mut self) -> Result<(), String> {
         Headless::end_audio(self)
+    }
+    fn unreported_stop(&mut self) -> Option<String> {
+        Headless::unreported_stop(self)
     }
     fn texts(&mut self) -> Result<Vec<String>, String> {
         self.catch_up();
@@ -463,7 +487,7 @@ impl Driver for Headless {
             .accessibility(selector)?
             .map(crate::screen::protocol_accessibility))
     }
-    fn dialogs(&mut self) -> Result<Vec<Dialog>, String> {
+    fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, String> {
         self.catch_up();
         Ok(self.screen().dialogs().to_vec())
     }
@@ -871,7 +895,7 @@ impl Driver for Remote {
         };
         self.clock("setSystemTime", ClockChange::SetSystemTime { unix_ms })
     }
-    fn pending_dialog(&mut self) -> Option<Dialog> {
+    fn pending_dialog(&mut self) -> Option<AlertDialogRequest> {
         self.query(TestStep::PendingDialog).ok().flatten()
     }
     fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), String> {
@@ -958,7 +982,7 @@ impl Driver for Remote {
             ..ResolvedTextStyle::default()
         })
     }
-    fn dialogs(&mut self) -> Result<Vec<Dialog>, String> {
+    fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, String> {
         self.query(TestStep::Dialogs)
     }
     fn menu(&mut self) -> Result<Option<Vec<crate::menu::Entry>>, String> {

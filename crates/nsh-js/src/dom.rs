@@ -464,6 +464,14 @@ pub(crate) const NODE_METHODS: &[(&str, c_int, &str, &str)] = &[
         ),
     ),
     (
+        "selectAll",
+        0,
+        decl!("(): void"),
+        decl!(
+            "Selects all the text of the `selectable` view this view is or is inside, as the selection menu's Select All does: the texts are highlighted (on phones with the handles and the edit menu) and the selectable view hears `onSelectionChange`."
+        ),
+    ),
+    (
         "setSelection",
         2,
         decl!("(start: number, end?: number): void"),
@@ -1049,7 +1057,7 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
             // Not the op queue: a finalizer may run while it is borrowed.
             d.shared.releases.borrow_mut().push(data.id);
         }
-        // Trailing header bar handlers live as long as the page, a
+        // Header bar handlers live as long as the page, a
         // selection menu's as long as its view.
         if data.tag == Some(Tag::Screen) || data.selection_menu {
             crate::desktop::clear_header_rt(rt, data.id);
@@ -1100,6 +1108,42 @@ unsafe extern "C" fn node_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs:
 
 // --- The tree mirror ----------------------------------------------------------
 
+/// Where `node` is among `children`, looked for from both ends at once: a
+/// node rows are inserted before is most often near the end (what follows an
+/// `<Each>`), one moved or removed near either end. Looked for from the
+/// front alone, mounting n rows before what follows them looked at n²/2
+/// children.
+fn child_position(children: &[JsValue], node: JsValue) -> Option<usize> {
+    let (mut front, mut back) = (0, children.len());
+    while front < back {
+        looking(2);
+        if same(children[front], node) {
+            return Some(front);
+        }
+        back -= 1;
+        if same(children[back], node) {
+            return Some(back);
+        }
+        front += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Children [`child_position`] looked at, for tests of how that grows.
+    pub(crate) static CHILDREN_LOOKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn looking(n: usize) {
+    CHILDREN_LOOKED.with(|c| c.set(c.get() + n));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn looking(_: usize) {}
+
 /// The node after `child` in its parent (`None`: the last one, or not a
 /// child).
 fn next_sibling(cx: *mut JsContext, child: JsValue) -> Option<JsValue> {
@@ -1114,7 +1158,7 @@ fn next_sibling(cx: *mut JsContext, child: JsValue) -> Option<JsValue> {
         return None;
     }
     let children = unsafe { &(*p).children };
-    let i = children.iter().position(|&v| same(v, child))?;
+    let i = child_position(children, child)?;
     children.get(i + 1).copied()
 }
 
@@ -1210,14 +1254,14 @@ fn insert_before(
         let op = d.by_id(old);
         if !op.is_null() {
             let children = unsafe { &mut (*op).children };
-            if let Some(i) = children.iter().position(|&v| same(v, child)) {
+            if let Some(i) = child_position(children, child) {
                 held = Some(children.remove(i));
             }
         }
     }
     let children = unsafe { &mut (*p).children };
     let (pos, before_id) = match before {
-        Some(b) => match children.iter().position(|&v| same(v, b)) {
+        Some(b) => match child_position(children, b) {
             Some(i) => (i, Some(unsafe { (*node_ptr(cx, b)).id })),
             None => (children.len(), None),
         },
@@ -1330,7 +1374,7 @@ fn remove_child(cx: *mut JsContext, parent: JsValue, child: JsValue) -> Result<(
         return Ok(());
     }
     let children = unsafe { &mut (*p).children };
-    let Some(i) = children.iter().position(|&v| same(v, child)) else {
+    let Some(i) = child_position(children, child) else {
         return Ok(());
     };
     let owned = children.remove(i);
@@ -1539,8 +1583,8 @@ fn set_prop(
         unsafe { (*p).selection_menu = true };
         return crate::desktop::set_selection_menu(cx, id, value);
     }
-    if name == "headerRightItems" {
-        return crate::desktop::set_header_right_items(cx, id, value);
+    if name == "headerLeftItems" || name == "headerRightItems" {
+        return crate::desktop::set_header_items(cx, id, name == "headerLeftItems", value);
     }
     if let Some(prop) = nsh_core::js::host::style_patch_prop(name) {
         let prop = prop(part_style(cx, name, value)?);
@@ -3719,7 +3763,11 @@ pub(crate) unsafe extern "C" fn mount(
             // The root declares the app's windows: they live in its node,
             // which stays unopened. The old model's main window was not
             // one of an app's windows either.
-            crate::window::forget_implicit(cx, implicit);
+            if let Err(e) = crate::window::forget_implicit(cx, implicit) {
+                free_values(cx, before);
+                reactive::dispose_owner(cx, owner);
+                return e;
+            }
         } else {
             // Views and text, or nothing: the main window a released app
             // rendered in, opened around its content.
@@ -4282,6 +4330,11 @@ pub(crate) const RT_EXPORTS: &[crate::modules::Item] = &[
     ("font", Export::Function(font, 2), Ts::Internal),
     ("metaUrl", Export::Function(meta_url, 1), Ts::Internal),
     ("ref", Export::Function(ref_, 3), Ts::Internal),
+    (
+        "target",
+        Export::Function(crate::env::set_target, 1),
+        Ts::Internal,
+    ),
 ];
 
 /// `metaUrl(path)`: what `import.meta.url` of the app's module `path`
@@ -4709,6 +4762,41 @@ mod tests {
         host.eval_script("body.js", "failBody = true; reset()")
             .unwrap();
         assert_eq!(texts(&host), ["outer caught body"]);
+    }
+
+    #[test]
+    fn reentrant_memo_failure_still_routes_to_its_error_boundary() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{BOUNDARY}
+            import {{ computed, untracked }} from "nsh";
+            const s = signal(0);
+            globalThis.s = s;
+            const Reentrant = () => {{
+                const m = computed(() => {{
+                    const v = s();
+                    if (v === 1) {{
+                        s.set(2);
+                        untracked(m);
+                        throw new Error("binding");
+                    }}
+                    return v;
+                }});
+                const t = element("text");
+                insert(t, () => "v" + m());
+                return t;
+            }};
+            mount(() => {{
+                const v = element("view");
+                insert(v, boundary(() => component(Reentrant, {{}}), "outer"));
+                return v;
+            }});
+            "#
+        ))
+        .unwrap();
+        assert_eq!(texts(&host), ["v0"]);
+        assert!(host.eval_script("reenter.js", "s.set(1)").is_ok());
+        assert_eq!(texts(&host), ["set v2", "outer caught binding"]);
     }
 
     /// A function fallback is called with the error and the reset whatever

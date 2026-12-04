@@ -89,6 +89,12 @@ WebKitGTK 6.0 must be installed where the app runs. To show the app in a desktop
 `PATH`, the `.desktop` file in `~/.local/share/applications` and the icon in an icon theme directory. `--run` launches
 the app after packaging it.
 
+A TSX app's executable has only the parts of `nsh/base` the app imports. On x86_64, `nsh package` links nsh's release
+runner again from its prebuilt objects (`runtime/linux/nsh-linux-app.link/`) and leaves out the other parts. This
+needs no Rust, C compiler or `-dev` packages: the linker is the `linux-linker` [component](./installation.md#components),
+which the first package downloads (a system `ld.lld` is used without it). If the link fails, the app gets the prebuilt
+runner, with every part.
+
 AppImage and Flatpak packages are in [Packaging](./packaging.md#appimage-and-flatpak); releases on Flathub in [Publishing](./publish.md#publish-to-flathub).
 
 ## Embedding in a GTK app
@@ -147,6 +153,10 @@ by `run_app` alone, so an embedded app never launches at login; the runner of th
 [images they download](./images-and-assets.md#kept-on-disk), and how much each keeps (`CacheOptions`: the system's
 cache directory and 256 MiB of images by default).
 
+The app's [anchored overlays](../elements/overlay.md) (menus, popovers, a `Select`'s list, tooltips) reach past your
+window's edges, each in a popup surface of its own that the compositor places against the overlay's anchor, as it
+places the system's menus. Without a compositing manager (an X11 desktop without one) they stay within the view.
+
 `AppView::set_locale(Some(locale))` and `AppView::set_font_scale(Some(scale))` give the app your app's language and
 text size in place of the system's (`None` follows the system's again): `locale()`, `Intl`, `fontScale()` and text
 follow at once ([Device and environment](./device-and-environment.md#in-an-embedding-app)).
@@ -198,6 +208,17 @@ Native components are registered with `AppView::register_component`; see [Native
 `set_ui_sets(sets)` sets the UI sets every engine serves: NSH's (`nsh_base::registry()`) and your crates'
 (`my_app::registry()`, which `#[native_module]` makes), so the TSX a view loads imports your Rust components and
 modules too.
+
+## Presenting from Rust
+
+Rust code that shows system UI (a popover, a dialog, a file chooser) shows it from the surface whose code asked. In a
+main-thread task (`run_on_main_thread`), `nsh_platform_linux::presenting_window()` is the window to make a dialog
+transient for: the surface's visible window the user is in; `None` when the surface shows in no visible window.
+`native_view(node)` is the GTK widget of an element of that surface (the node of its `ref`, a `NodeRef` argument of a
+module function; `ROOT_ID` for the surface's root widget), in whatever window of the surface it is: the parent of a
+popover that belongs to the element (unparent the popover once it closes, as NSH's own menus do). Take both while the
+task runs. They are for anchoring and presenting system UI only: a module never changes, re-parents, restyles or
+removes a widget NSH owns.
 
 ## What differs on Linux
 
