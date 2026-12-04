@@ -736,6 +736,153 @@ fn dock_tab_bar_keep_primary_keeps_first_group_projected_on_split() {
     );
 }
 
+#[component]
+fn DynamicDockScopeApp() -> impl IntoElement {
+    let layout = signal(DockAreaLayout::new(
+        DockLayout::h_split().child(DockLayout::tabs().panel("a").panel("b"), None),
+    ));
+    let dock_id = signal(SharedString::new_static("main"));
+    let when_split = signal(DockTabBarSplitBehavior::Inline);
+    let show_bar = signal(true);
+
+    view().w(px(800.0)).h(px(600.0)).flex_col().child(
+        dock_scope()
+            .dock_id(move || Some(dock_id.get()))
+            .child(
+                title_bar()
+                    .test_id("titlebar")
+                    .h(px(32.0))
+                    .child(when(
+                        move || show_bar.get(),
+                        move || {
+                            dock_tab_bar()
+                                .test_id("external-tabbar")
+                                .dock_id(move || Some(dock_id.get()))
+                                .when_split(move || when_split.get())
+                                .h(px(32.0))
+                        },
+                    )),
+            )
+            .child(
+                dock_area()
+                    .dock_id(move || Some(dock_id.get()))
+                    .layout(move || layout.get())
+                    .tab_bar_class("flex-row h-6")
+                    .render_tab(|tab: &DockTab| {
+                        view()
+                            .test_id(&format!("tab-{}", tab.panel))
+                            .w(px(80.0))
+                            .h(px(24.0))
+                            .child(text(format!("Tab {}", tab.panel)))
+                    })
+                    .render_panel(|p: &DockPanel| {
+                        view().flex_1().child(text(format!("Panel {}", p.id)))
+                    })
+                    .on_layout_change(move |n: &DockAreaLayout| layout.set(n.clone()))
+                    .flex_1(),
+            )
+            .child(text(move || {
+                format!("Mode {}:{:?}:{}", dock_id.get(), when_split.get(), show_bar.get())
+            }))
+            .child(
+                view()
+                    .flex_row()
+                    .child(
+                        view()
+                            .test_id("toggle-split-mode")
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .on_press(move || {
+                                when_split.update(|m| {
+                                    *m = match *m {
+                                        DockTabBarSplitBehavior::Inline => {
+                                            DockTabBarSplitBehavior::KeepPrimary
+                                        }
+                                        DockTabBarSplitBehavior::KeepPrimary => {
+                                            DockTabBarSplitBehavior::Inline
+                                        }
+                                    };
+                                });
+                            }),
+                    )
+                    .child(
+                        view()
+                            .test_id("switch-dock-id")
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .on_press(move || {
+                                dock_id.update(|id| {
+                                    *id = if id.as_str() == "main" {
+                                        SharedString::new_static("alt")
+                                    } else {
+                                        SharedString::new_static("main")
+                                    };
+                                });
+                            }),
+                    )
+                    .child(
+                        view()
+                            .test_id("toggle-bar")
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .on_press(move || show_bar.update(|s| *s = !*s)),
+                    ),
+            ),
+    )
+}
+
+#[test]
+fn dock_scope_registry_survives_tab_bar_and_area_effect_reruns() {
+    let mut app = start_web(
+        nsh_testing::windowed_root::<DynamicDockScopeApp>(),
+        800.0,
+        600.0,
+    );
+    assert!(
+        bounds_of(&app, "tab-a").origin.y < px(32.0),
+        "initially projected into titlebar"
+    );
+
+    // 1. Re-run DockTabBar's effect/computed by toggling `whenSplit`.
+    app.press("id:toggle-split-mode").unwrap();
+    app.wait_for("text:Mode main:KeepPrimary:true").unwrap();
+    assert!(
+        bounds_of(&app, "tab-a").origin.y < px(32.0),
+        "still projected after whenSplit re-run"
+    );
+
+    // 2. Re-run BOTH DockTabBar and DockArea registration effects by switching `dockId`
+    //    to a new id and back again (previously panicked with disposed Signal owner!).
+    app.press("id:switch-dock-id").unwrap();
+    app.wait_for("text:Mode alt:KeepPrimary:true").unwrap();
+    assert!(
+        bounds_of(&app, "tab-a").origin.y < px(32.0),
+        "projected under switched dockId `alt`"
+    );
+
+    app.press("id:switch-dock-id").unwrap();
+    app.wait_for("text:Mode main:KeepPrimary:true").unwrap();
+    assert!(
+        bounds_of(&app, "tab-a").origin.y < px(32.0),
+        "projected back under `main`"
+    );
+
+    // 3. Unmount DockTabBar -> inline tab bar restores; remount -> projects back into titlebar!
+    app.press("id:toggle-bar").unwrap();
+    app.wait_for("text:Mode main:KeepPrimary:false").unwrap();
+    assert!(
+        bounds_of(&app, "tab-a").origin.y >= px(32.0),
+        "inline tab bar restored when DockTabBar unmounts"
+    );
+
+    app.press("id:toggle-bar").unwrap();
+    app.wait_for("text:Mode main:KeepPrimary:true").unwrap();
+    assert!(
+        bounds_of(&app, "tab-a").origin.y < px(32.0),
+        "projected back into titlebar when DockTabBar remounts"
+    );
+}
+
 // --- 4. Native Desktop Floating Window + MoveDrag (with/without Alt) --------
 
 #[component]

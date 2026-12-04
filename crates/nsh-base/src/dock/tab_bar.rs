@@ -76,16 +76,31 @@ impl DockSlotEntry {
 }
 
 /// Map of `dockId -> DockSlotEntry` shared inside a [`DockScope`].
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct DockSlotRegistry {
+    /// Reactive owner of the [`DockScope`] that created this registry, so
+    /// lazily created [`DockSlotEntry`] signals outlive inner `computed` /
+    /// `effect` re-runs in descendant `<DockTabBar>` and `<DockArea>` views.
+    owner: Owner,
     entries: Rc<RefCell<HashMap<SharedString, DockSlotEntry>>>,
 }
 
 impl DockSlotRegistry {
+    pub(crate) fn new() -> Self {
+        Self {
+            owner: Owner::current(),
+            entries: Rc::default(),
+        }
+    }
+
+    pub(crate) fn get(&self, dock_id: &SharedString) -> Option<DockSlotEntry> {
+        self.entries.borrow().get(dock_id).copied()
+    }
+
     pub(crate) fn entry(&self, dock_id: &SharedString) -> DockSlotEntry {
         let mut map = self.entries.borrow_mut();
         *map.entry(dock_id.clone())
-            .or_insert_with(DockSlotEntry::new)
+            .or_insert_with(|| self.owner.run(DockSlotEntry::new))
     }
 }
 
@@ -103,8 +118,10 @@ fn resolve_dock_id(explicit: Option<SharedString>, scope: Option<&DockScopeConte
     {
         return id;
     }
-    if let Some(scope) = scope {
-        return scope.default_id.get();
+    if let Some(scope) = scope
+        && let Some(id) = scope.default_id.try_get()
+    {
+        return id;
     }
     SharedString::new_static(DEFAULT_DOCK_ID)
 }
@@ -141,14 +158,13 @@ pub(crate) fn register_area_in_scope(area: AreaCx) -> Option<Signal<Option<DockS
     });
 
     cleanup(move || {
-        if let Some(key) = registered_key.borrow_mut().take() {
-            let entry = scope.registry.entry(&key);
-            if untracked(|| entry.area.try_get())
+        if let Some(key) = registered_key.borrow_mut().take()
+            && let Some(entry) = scope.registry.get(&key)
+            && untracked(|| entry.area.try_get())
                 .flatten()
                 .is_some_and(|a| a.id == area.id)
-            {
-                entry.area.try_set(None);
-            }
+        {
+            entry.area.try_set(None);
         }
     });
 
@@ -196,11 +212,12 @@ pub(crate) fn is_compact_hosted_externally(a: AreaCx) -> bool {
 }
 
 fn external_bars_for(a: AreaCx) -> Vec<ExternalBarReg> {
-    let mut out = a.floating_bars.get();
+    let mut out = a.floating_bars.try_get().unwrap_or_default();
     if let Some(entry_sig) = a.scope_entry
-        && let Some(entry) = entry_sig.get()
+        && let Some(Some(entry)) = entry_sig.try_get()
+        && let Some(bars) = entry.bars.try_get()
     {
-        out.extend(entry.bars.get());
+        out.extend(bars);
     }
     out
 }
@@ -241,10 +258,10 @@ pub fn DockScope(props: DockScopeProps, _cx: Scope<NoEvent>) -> impl IntoElement
         }
     });
     // Inherit parent scope registry when nested so cross-id lookups still work,
-    // or create a fresh registry at this scope.
+    // or create a fresh registry owned by this `<DockScope>`.
     let registry = use_context::<DockScopeContext>()
         .map(|parent| parent.registry)
-        .unwrap_or_default();
+        .unwrap_or_else(DockSlotRegistry::new);
     provide_context(DockScopeContext {
         default_id,
         registry,
@@ -312,7 +329,7 @@ pub fn DockTabBar(props: DockTabBarProps, _cx: Scope<NoEvent>) -> impl IntoEleme
             }
             let scope = scope.as_ref()?;
             let dock_id = resolve_dock_id(props.dock_id.get(), Some(scope));
-            scope.registry.entry(&dock_id).area.get()
+            scope.registry.entry(&dock_id).area.try_get().flatten()
         }
     });
 
@@ -341,6 +358,10 @@ pub fn DockTabBar(props: DockTabBarProps, _cx: Scope<NoEvent>) -> impl IntoEleme
         effect(move || {
             let when_split = props.when_split.get();
             let window = target_window.get();
+            let dock_id_prop = props.dock_id.get();
+            let resolved_dock_id = scope_reg
+                .as_ref()
+                .map(|scope| resolve_dock_id(dock_id_prop.clone(), Some(scope)));
             let reg = ExternalBarReg {
                 id: reg_id,
                 window: window.clone(),
@@ -373,8 +394,7 @@ pub fn DockTabBar(props: DockTabBarProps, _cx: Scope<NoEvent>) -> impl IntoEleme
                     old_a.floating_bars.try_set(bars);
                 }
 
-                if let Some(scope) = &scope_reg {
-                    let dock_id = resolve_dock_id(props.dock_id.get_untracked(), Some(scope));
+                if let (Some(scope), Some(dock_id)) = (&scope_reg, resolved_dock_id) {
                     let entry = scope.registry.entry(&dock_id);
                     if let Some(old_entry) = last_entry_eff.borrow_mut().replace(entry)
                         && old_entry != entry
