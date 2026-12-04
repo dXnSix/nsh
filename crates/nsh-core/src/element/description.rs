@@ -837,27 +837,35 @@ fn describe_with(
     split: &[fn() -> Option<Split>],
     parted: impl Fn(usize) -> Option<Value>,
 ) -> String {
-    let mut written = Vec::new();
-    for (i, set) in sets.iter().enumerate() {
-        let set = set();
-        let described = Description::of(std::slice::from_ref(&set)).sets;
-        let mut values: Vec<Value> = described.iter().map(SetDescription::to_value).collect();
-        if let Some(split) = split.get(i).and_then(|split| split()) {
-            if parted(i).is_some_and(|parted| parted == compared(&set)) {
-                values[0]["parts"] = parts_of(split, &described)
-                    .iter()
-                    .map(PartDescription::to_value)
-                    .collect();
-            } else {
-                values[0]["split_changes"] = Value::Bool(true);
-            }
+    let built: Vec<Registry> = sets.iter().map(|set| set()).collect();
+    let description = Description::of(&built);
+    let mut written: Vec<Value> = description
+        .sets
+        .iter()
+        .map(SetDescription::to_value)
+        .collect();
+    for (i, set) in built.iter().enumerate() {
+        let Some(split) = split.get(i).and_then(|split| split()) else {
+            continue;
+        };
+        let Some(first) = description.sets.iter().position(|s| s.entry == i) else {
+            continue;
+        };
+        let own_described = Description::of(std::slice::from_ref(set)).sets;
+        if parted(i).is_some_and(|parted| parted == compared(set)) {
+            written[first]["parts"] = parts_of(split, &own_described)
+                .iter()
+                .map(PartDescription::to_value)
+                .collect();
+        } else {
+            written[first]["split_changes"] = Value::Bool(true);
         }
-        written.extend(values);
     }
     json!({
         "format": FORMAT,
         "nsh": VERSION,
         "sets": written,
+        "lookSchemas": description.look_schemas,
     })
     .to_string()
 }
