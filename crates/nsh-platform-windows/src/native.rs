@@ -563,6 +563,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             placement: Placement::default(),
             composes: Cell::new(false),
             composed: RefCell::new(None),
+            composed_window: Cell::new(None),
         })),
     };
     fill(view, &host.item());
@@ -838,6 +839,15 @@ struct ComponentItem {
     /// Its visual and the composition it is in, once its view was drawn in
     /// a window (kept: the window composes while it holds it).
     composed: RefCell<Option<(Rc<Composition>, IDCompositionVisual2)>>,
+    /// The window `(NodeId, HWND)` that `composed` is bound to: detects
+    /// cross-window reparenting so the visual re-binds onto the new window's
+    /// `Composition`.
+    composed_window: Cell<Option<(NodeId, HWND)>>,
+}
+
+/// True when a composed item bound to `bound` must re-bind for `current`.
+pub(crate) fn should_rebind_window(bound: Option<(NodeId, HWND)>, current: (NodeId, HWND)) -> bool {
+    bound != Some(current)
 }
 
 impl ComponentItem {
@@ -856,16 +866,42 @@ impl ComponentItem {
     }
 
     /// Asks the component for its visual on the composition of the window
-    /// its view is in; false while it is in none, or when it has no visual
-    /// (then it is drawn instead).
+    /// its view is in; re-binds cleanly when the view moves to another window.
+    /// False while it is in none, or when it has no visual (then it is drawn
+    /// instead).
     fn bind(&self, surface: &Surface) -> bool {
-        if self.composed.borrow().is_some() {
-            return true;
-        }
         let Some(view) = view_of(surface, self.id).filter(NshView::attached) else {
             return false;
         };
         let window = crate::app_window::window_of(surface, &view);
+        let hwnd = if window == nsh_core::ROOT_ID {
+            surface.hwnd()
+        } else {
+            crate::app_window::hwnd_of(surface, window).unwrap_or_default()
+        };
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let target = (window, hwnd);
+        if self.composed.borrow().is_some()
+            && !should_rebind_window(self.composed_window.get(), target)
+        {
+            return true;
+        }
+        let previous = self.composed_window.take();
+        let had_old = self.composed.borrow_mut().take().is_some();
+        if had_old {
+            if let Ok(mut component) = self.component.try_borrow_mut()
+                && let Some(component) = component.as_mut()
+            {
+                component.placed(None);
+            }
+            if let Some((old_window, _)) = previous
+                && old_window != window
+            {
+                crate::app_window::invalidate_window(surface, old_window);
+            }
+        }
         let made = if window == nsh_core::ROOT_ID {
             surface.compose()
         } else {
@@ -894,12 +930,14 @@ impl ComponentItem {
             return false;
         };
         *self.composed.borrow_mut() = Some((composition, visual));
+        self.composed_window.set(Some(target));
         // The window draws again with it in its composition.
         view.changed();
         true
     }
 
     fn close(&self) {
+        self.composed_window.set(None);
         self.composed.borrow_mut().take();
         if let Some(hwnd) = self.window.take() {
             // SAFETY: plain calls on a window the component made; it
@@ -966,11 +1004,29 @@ impl Hosted for ComponentItem {
     }
 
     fn compose_at(&self, at: Option<&crate::compose::Placement>) {
-        if at.is_some()
-            && let Some(surface) = self.surface.upgrade()
-            && !self.bind(&surface)
-        {
-            return;
+        if let Some(surface) = self.surface.upgrade() {
+            if at.is_some() {
+                if !self.bind(&surface) {
+                    return;
+                }
+            } else if let Some(painting) = crate::app_window::painting_window(&surface)
+                && let Some((bound, _)) = self.composed_window.get()
+            {
+                if bound != painting {
+                    // The old window painted after this component already
+                    // rebound to its new window: leave the live placement intact.
+                    return;
+                }
+                if let Some(view) = view_of(&surface, self.id).filter(NshView::attached)
+                    && crate::app_window::window_of(&surface, &view) != painting
+                {
+                    // The old window painted before the new window: detach the old
+                    // composition cleanly and trigger the new window to re-bind.
+                    self.composed.borrow_mut().take();
+                    self.composed_window.set(None);
+                    view.changed();
+                }
+            }
         }
         // Not while its own code runs: the next frame places it.
         if let Ok(mut component) = self.component.try_borrow_mut()
@@ -984,6 +1040,19 @@ impl Hosted for ComponentItem {
         let (Some(hwnd), Some(surface)) = (self.window.get(), self.surface.upgrade()) else {
             return;
         };
+        if rect.is_none()
+            && let Some(painting) = crate::app_window::painting_window(&surface)
+        {
+            let painting_hwnd = if painting == nsh_core::ROOT_ID {
+                surface.hwnd()
+            } else {
+                crate::app_window::hwnd_of(&surface, painting).unwrap_or_default()
+            };
+            if self.parent.get().is_some_and(|p| p != painting_hwnd) {
+                // Old window painted after this child HWND already moved to another parent.
+                return;
+            }
+        }
         if rect.is_some()
             && let Some(view) = view_of(&surface, self.id)
         {
@@ -1046,7 +1115,7 @@ pub(crate) fn window_closing(surface: &Surface, hwnd: HWND) {
             })
             .collect();
         for web in webs {
-            web.close();
+            web.on_window_closing(surface, hwnd);
         }
     }
     let components: Vec<_> = {
@@ -1054,18 +1123,42 @@ pub(crate) fn window_closing(surface: &Surface, hwnd: HWND) {
         hosts
             .values()
             .filter_map(|h| match h {
-                Host::Component(c) if c.parent.get() == Some(hwnd) => Some(c.clone()),
+                Host::Component(c)
+                    if c.parent.get() == Some(hwnd)
+                        || c.composed_window.get().is_some_and(|(_, h)| h == hwnd) =>
+                {
+                    Some(c.clone())
+                }
                 _ => None,
             })
             .collect()
     };
     let main = surface.hwnd();
     for item in components {
-        if let Some(child) = item.window.get() {
-            adopt(main, child);
+        if item.composed_window.get().is_some_and(|(_, h)| h == hwnd) {
+            item.composed_window.set(None);
+            item.composed.borrow_mut().take();
+            if let Ok(mut component) = item.component.try_borrow_mut()
+                && let Some(component) = component.as_mut()
+            {
+                component.placed(None);
+            }
+            if let Some(view) = view_of(surface, item.id).filter(NshView::attached) {
+                view.changed();
+            }
         }
-        item.parent.set(Some(main));
-        item.placement.last.set(None);
+        if item.parent.get() == Some(hwnd) {
+            let next_parent = view_of(surface, item.id)
+                .filter(NshView::attached)
+                .map(|v| crate::app_window::hwnd_showing(surface, &v))
+                .filter(|&h| !h.is_invalid() && h != hwnd)
+                .unwrap_or(main);
+            if let Some(child) = item.window.get() {
+                adopt(next_parent, child);
+            }
+            item.parent.set(Some(next_parent));
+            item.placement.last.set(None);
+        }
     }
 }
 
@@ -1163,8 +1256,11 @@ impl Placement {
 /// ancestors leave visible, and its corner radius in pixels when it clips
 /// its own content; `None` when nothing is visible.
 fn clip(surface: &Surface, view: &NshView, rect: RECT) -> Option<(RECT, i32)> {
-    let scale = surface.scale();
-    let (sw, sh) = surface.pixel_size();
+    let (scale, (sw, sh)) = match crate::app_window::window_of(surface, view) {
+        nsh_core::ROOT_ID => (surface.scale(), surface.pixel_size()),
+        id => crate::app_window::pixel_size_and_scale(surface, id)
+            .unwrap_or_else(|| (surface.scale(), surface.pixel_size())),
+    };
     let mut visible = intersect(
         rect,
         RECT {
@@ -1460,6 +1556,7 @@ mod tests {
             placement: Placement::default(),
             composes: Cell::new(false),
             composed: RefCell::new(None),
+            composed_window: Cell::new(None),
         }
     }
 
@@ -1528,5 +1625,53 @@ mod tests {
         let _running = busy.component.borrow_mut();
         assert!(!busy.hit(12.0, 12.0, (100.0, 100.0)));
         assert!(!busy.pointer(&event(crate::input::PointerKind::Down, 12.0)));
+    }
+
+    #[test]
+    fn component_item_detects_cross_window_rebind_and_view_propagation() {
+        let hwnd_a = HWND(0x1001 as *mut _);
+        let hwnd_b = HWND(0x2002 as *mut _);
+        let hwnd_c = HWND(0x3003 as *mut _);
+
+        assert!(should_rebind_window(None, (nsh_core::ROOT_ID, hwnd_a)));
+        assert!(!should_rebind_window(
+            Some((nsh_core::ROOT_ID, hwnd_a)),
+            (nsh_core::ROOT_ID, hwnd_a)
+        ));
+        assert!(should_rebind_window(
+            Some((nsh_core::ROOT_ID, hwnd_a)),
+            (42, hwnd_b)
+        ));
+        assert!(should_rebind_window(Some((42, hwnd_b)), (42, hwnd_c)));
+
+        // Cross-window `NshView::insert_before` clears stale painted/queued
+        // state from the old window and propagates `composed_below` up the new
+        // window's ancestor chain.
+        let root_a = NshView::new(nsh_core::ROOT_ID, nsh_core::ViewKind::View);
+        let root_b = NshView::new(42, nsh_core::ViewKind::View);
+        let container_b = NshView::new(43, nsh_core::ViewKind::View);
+        container_b.insert_before(&root_b, None);
+
+        let panel = NshView::new(100, nsh_core::ViewKind::View);
+        let composed_child = NshView::new(101, nsh_core::ViewKind::Native);
+        panel.insert_before(&root_a, None);
+        composed_child.insert_before(&panel, None);
+        composed_child.mark_composed_below();
+        panel.set_painted(Some(crate::view::WindowRect {
+            left: 10.0,
+            top: 20.0,
+            right: 210.0,
+            bottom: 220.0,
+        }));
+        panel.set_queued(true);
+
+        assert!(panel.composed_below());
+        assert!(!root_b.composed_below());
+
+        panel.insert_before(&container_b, None);
+        assert!(root_b.composed_below());
+        assert!(container_b.composed_below());
+        assert!(panel.painted_subtree().is_none());
+        assert!(!panel.is_queued());
     }
 }

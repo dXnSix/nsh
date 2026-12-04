@@ -14,7 +14,7 @@ use std::cell::RefCell;
 
 use nsh_core::{
     desktop::{Display, DisplayId, WindowFrame, WindowMode, WindowPlacement, WindowState},
-    geometry::{Bounds, Points, point},
+    geometry::{Bounds, Point, Points, point},
 };
 pub(crate) use screens::{Screen, Screens};
 use windows::Win32::{
@@ -791,6 +791,62 @@ pub(crate) fn bounds_of(hwnd: HWND) -> Option<Bounds<Points>> {
 /// the app's window.
 pub(crate) fn screen_bounds(rect: RECT) -> Option<Bounds<Points>> {
     with_screens(|screens| Some(screens.native_screen(rect)?.bounds(rect)))
+}
+
+/// Converts a physical screen pixel `pixel` into NSH screen points (matching
+/// `WindowState::bounds`).
+pub(crate) fn screen_point(pixel: POINT) -> Option<Point<Points>> {
+    with_screens(|screens| screens.native_point_to_screen(pixel))
+}
+
+/// Converts an NSH screen point `pt` into physical virtual-screen pixels.
+pub(crate) fn native_screen_point(pt: Point<Points>) -> Option<POINT> {
+    with_screens(|screens| screens.screen_point_to_native(pt))
+}
+
+/// Converts `(x, y)` in `hwnd`'s client points (at `scale`) into NSH screen
+/// points via `ClientToScreen` + [`Screens`]. Works across mixed-DPI monitors
+/// during `SetCapture` drags.
+pub(crate) fn client_to_screen_point(
+    hwnd: HWND,
+    x: f32,
+    y: f32,
+    scale: f32,
+) -> Option<Point<Points>> {
+    if hwnd.is_invalid() || !x.is_finite() || !y.is_finite() || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let mut pt = POINT {
+        x: (x * scale).round() as i32,
+        y: (y * scale).round() as i32,
+    };
+    // SAFETY: plain coordinate query on a live window handle.
+    if !unsafe { ClientToScreen(hwnd, &mut pt) }.as_bool() {
+        return None;
+    }
+    screen_point(pt)
+}
+
+/// Current OS cursor position in NSH screen points (`GetCursorPos` + [`Screens`]).
+pub(crate) fn cursor_screen_point() -> Option<Point<Points>> {
+    let mut pt = POINT::default();
+    // SAFETY: plain query with a local out value.
+    unsafe { GetCursorPos(&mut pt) }.ok()?;
+    screen_point(pt)
+}
+
+/// Converts a live outer window `rect` (e.g. from `WM_MOVING`) into visible
+/// NSH screen bounds (stripping invisible resize margins), matching
+/// [`bounds_of`].
+pub(crate) fn visible_bounds_for_rect(hwnd: HWND, rect: RECT) -> Option<Bounds<Points>> {
+    let visible = inset(rect, margins(hwnd, rect));
+    with_screens(|screens| Some(screen_of(screens, hwnd, visible)?.bounds(visible)))
+}
+
+/// The visible rectangle of `hwnd` in physical screen pixels (stripping
+/// Windows 10/11 invisible resize borders).
+pub(crate) fn visible_rect_of(hwnd: HWND) -> Option<RECT> {
+    visible_rect(hwnd)
 }
 
 #[cfg(test)]

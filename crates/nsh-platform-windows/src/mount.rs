@@ -157,7 +157,30 @@ impl Mounter {
                 let before = before
                     .and_then(|b| self.views.get(b))
                     .filter(|b| b.parent_view().as_ref() == Some(parent));
+                let was_detached_queued = child.parent_view().is_none() && child.is_queued();
+                let old_window = child
+                    .parent_view()
+                    .map(|_| crate::app_window::window_of(surface, child));
+                let new_window = crate::app_window::window_of(surface, parent);
+                let cross_window = old_window.is_some_and(|old| old != new_window);
+                if let Some(old) = old_window
+                    && cross_window
+                {
+                    // Invalidate the old window whole before detaching so its
+                    // next frame never depends on `child`'s moved `painted`
+                    // record or `queued` flag.
+                    crate::app_window::invalidate_window(surface, old);
+                } else if was_detached_queued {
+                    // `child` was removed from some window earlier before that
+                    // window painted, and is now being re-inserted: ensure any
+                    // window still holding `child` in its dirty list repaints.
+                    surface.invalidate();
+                    crate::app_window::invalidate_all(surface);
+                }
                 child.insert_before(parent, before.as_ref());
+                if cross_window {
+                    crate::app_window::invalidate_window(surface, new_window);
+                }
                 crate::transition::inserted(surface, child, self.layout_animation.as_ref());
                 if parent.kind() == ViewKind::Stack {
                     crate::navigation::stack_changed(surface, parent, Some(child));

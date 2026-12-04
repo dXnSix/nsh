@@ -58,6 +58,9 @@ pub(crate) struct Mounter {
     /// selection JS set with it in the batch is stale too (its offsets are
     /// for the text JS had, not for what the user typed since).
     stale_values: Vec<NodeId>,
+    /// A subtree moved between windows in this batch: run `revisit()` at
+    /// `end_batch` so deferred text rasters repaint in the target window.
+    cross_window_moved: bool,
 }
 
 /// The time a frame spends releasing deleted views ([`release_later`]).
@@ -83,6 +86,7 @@ impl Mounter {
             released: Rc::default(),
             rasters: crate::text::Rasters::default(),
             stale_values: Vec::new(),
+            cross_window_moved: false,
         }
     }
 
@@ -100,6 +104,7 @@ impl Mounter {
         self.views.insert(ROOT_ID, root);
         self.layout_animation = None;
         self.stale.borrow_mut().clear();
+        self.cross_window_moved = false;
     }
 
     /// `view`'s drawing changed in `damage` (on every frame of an animation
@@ -337,6 +342,9 @@ impl Mounter {
         // Pictures of items the batch did not apply (their views gone).
         self.rasters = crate::text::Rasters::default();
         self.draw_shown();
+        if std::mem::take(&mut self.cross_window_moved) {
+            self.revisit();
+        }
         crate::view::compact_gone_leaves();
         self.deleting.clear();
         self.layout_animation = None;
@@ -413,10 +421,28 @@ impl Mounter {
                 {
                     return;
                 }
+                let old_window = child.ns().window();
+                let new_window = parent.ns().window();
+                let cross_window = old_window.as_deref().map(std::ptr::from_ref)
+                    != new_window.as_deref().map(std::ptr::from_ref);
+                let scale_changed = match (&old_window, &new_window) {
+                    (Some(a), Some(b)) => {
+                        (a.backingScaleFactor() - b.backingScaleFactor()).abs() > 1e-3
+                    }
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
                 if child.has_parent() {
                     child.unparent();
                 }
                 child.insert_before(parent, before);
+                if cross_window {
+                    crate::sight::moved();
+                    if scale_changed {
+                        child.rescale_subtree();
+                    }
+                    self.cross_window_moved = true;
+                }
                 crate::transition::inserted(surface, child, self.layout_animation.as_ref());
                 if parent.kind() == ViewKind::Stack {
                     crate::navigation::stack_changed(surface, parent, Some(child));

@@ -1675,8 +1675,12 @@ define_class!(
             for leaf in NshView(self.retain()).leaf_children() {
                 leaf.rescale();
             }
-            if self.ivars().window.borrow().strong_count() > 0 {
+            let window_surface = self.ivars().window.borrow().upgrade();
+            if let Some(surface) = window_surface {
                 self.install_tracking();
+                if self.window().is_some() {
+                    surface.revisit();
+                }
             }
             if let Some(surface) = self.surface() {
                 self.install_tracking();
@@ -3085,6 +3089,19 @@ impl NshView {
         }
         let zoom = raster_zoom(self.inherited_scale() * self.layer_scale());
         self.draw_zoomed(self.backing_scale(), zoom);
+    }
+
+    /// Refreshes backing density across this view, its leaves, and every
+    /// descendant view after moving between windows on different displays
+    /// (e.g. Retina <-> non-Retina).
+    pub(crate) fn rescale_subtree(&self) {
+        self.rescale();
+        for leaf in self.leaf_children() {
+            leaf.rescale();
+        }
+        for child in self.child_views() {
+            child.rescale_subtree();
+        }
     }
 
     /// Draws its content at `zoom` times the window's backing `scale`: the

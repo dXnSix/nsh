@@ -253,6 +253,14 @@ pub(crate) fn styles(kind: WindowKind, attrs: &Attrs, owned: bool) -> (u32, u32)
         // In the taskbar although owned, or a tool window.
         ex &= !WS_EX_TOOLWINDOW.0;
         ex |= WS_EX_APPWINDOW.0;
+    } else if !attrs.taskbar && !owned {
+        // Unowned window asked out of the taskbar: `WS_EX_TOOLWINDOW` keeps it
+        // out of the Windows taskbar natively (without relying on
+        // `ITaskbarList::DeleteTab`, which can return E_NOTIMPL) while keeping
+        // `WS_THICKFRAME`, `WS_MAXIMIZEBOX`, `WS_MINIMIZEBOX`, hidden title
+        // bars (`WM_NCCALCSIZE`), and cross-monitor dragging.
+        ex &= !WS_EX_APPWINDOW.0;
+        ex |= WS_EX_TOOLWINDOW.0;
     }
     (style, ex)
 }
@@ -519,6 +527,10 @@ pub(crate) struct Shell {
     pub(crate) inactive: Cell<bool>,
     /// Inside the system's move or resize loop.
     pub(crate) sizing: Cell<bool>,
+    /// The `WM_SYSCOMMAND` entering the size/move loop was `SC_MOVE` (not `SC_SIZE`).
+    pub(crate) pending_move: Cell<bool>,
+    /// Inside a live native window move drag (`WindowEvent::MoveDrag` started).
+    pub(crate) moving: Cell<bool>,
     /// Alt+F4 was pressed, for the `WM_CLOSE` it makes.
     pub(crate) close_key: Cell<bool>,
     /// The `SC_CLOSE` the `WM_CLOSE` comes from.
@@ -549,6 +561,8 @@ impl Shell {
             pressed: Cell::new(0),
             inactive: Cell::new(false),
             sizing: Cell::new(false),
+            pending_move: Cell::new(false),
+            moving: Cell::new(false),
             close_key: Cell::new(false),
             close_command: Cell::new(None),
             close_caption: Cell::new(false),
@@ -688,9 +702,10 @@ pub(crate) fn sync(surface: &Surface, hwnd: HWND, before: Option<Attrs>, after: 
         set_level(hwnd, after.level);
     }
     if changed(&|b| b.taskbar != after.taskbar) {
-        shell.tab_deleted.set(!after.taskbar);
+        let style_hides = style_hides_taskbar(hwnd);
+        shell.tab_deleted.set(!after.taskbar && !style_hides);
         // SAFETY: a plain query.
-        if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        if unsafe { IsWindowVisible(hwnd) }.as_bool() && (before.is_some() || !style_hides) {
             set_tab(hwnd, after.taskbar);
         }
     }
@@ -828,6 +843,22 @@ fn set_level(hwnd: HWND, level: WindowLevel) {
     }
 }
 
+/// True when `hwnd`'s Win32 extended styles and ownership already keep it out
+/// of the Windows taskbar (`WS_EX_TOOLWINDOW`, or owned without `WS_EX_APPWINDOW`).
+fn style_hides_taskbar(hwnd: HWND) -> bool {
+    // SAFETY: plain queries on a live window of this thread.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_APPWINDOW.0 != 0 {
+            return false;
+        }
+        if ex & WS_EX_TOOLWINDOW.0 != 0 {
+            return true;
+        }
+        GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid())
+    }
+}
+
 /// Shows the window's taskbar button, or takes it away. The taskbar
 /// forgets a deleted tab when the window is shown again (or Explorer
 /// restarts): [`shown`] deletes it again.
@@ -851,7 +882,7 @@ fn set_tab(hwnd: HWND, show: bool) {
         )
     };
     if let Err(err) = result {
-        log::warn!("window: taskbar: {err}");
+        log::debug!("window: taskbar: {err}");
     }
 }
 
@@ -1398,5 +1429,43 @@ mod tests {
             caption_buttons(&Attrs::default()),
             vec![HTCLOSE, HTMAXBUTTON, HTMINBUTTON]
         );
+    }
+
+    #[test]
+    fn floating_taskbar_false_keeps_resize_maximize_and_hidden_titlebar() {
+        let mut attrs = Attrs::of_kind(WindowKind::Normal);
+        let mut diff = WindowAttributes::default();
+        diff.taskbar = Some(false);
+        diff.resizable = Some(true);
+        diff.maximizable = Some(true);
+        diff.minimizable = Some(true);
+        let mut tb = TitleBarOptions::default();
+        tb.style = TitleBarStyle::Hidden;
+        tb.height = Some(Points(32.0));
+        diff.title_bar = Some(tb);
+        attrs.merge(&diff);
+
+        assert!(attrs.hidden_title_bar());
+        assert!(attrs.can_maximize());
+        assert_eq!(
+            caption_buttons(&attrs),
+            vec![HTCLOSE, HTMAXBUTTON, HTMINBUTTON]
+        );
+
+        // Unowned floating window: stays out of taskbar via WS_EX_TOOLWINDOW
+        // while keeping full resize/maximize styles.
+        let (style_unowned, ex_unowned) = styles(WindowKind::Normal, &attrs, false);
+        assert_ne!(style_unowned & WS_THICKFRAME.0, 0);
+        assert_ne!(style_unowned & WS_MAXIMIZEBOX.0, 0);
+        assert_ne!(style_unowned & WS_MINIMIZEBOX.0, 0);
+        assert_ne!(ex_unowned & WS_EX_TOOLWINDOW.0, 0);
+        assert_eq!(ex_unowned & WS_EX_APPWINDOW.0, 0);
+
+        // Owned floating window: stays out of taskbar without WS_EX_APPWINDOW
+        // and keeps full resize/maximize styles.
+        let (style_owned, ex_owned) = styles(WindowKind::Normal, &attrs, true);
+        assert_ne!(style_owned & WS_THICKFRAME.0, 0);
+        assert_ne!(style_owned & WS_MAXIMIZEBOX.0, 0);
+        assert_eq!(ex_owned & WS_EX_APPWINDOW.0, 0);
     }
 }

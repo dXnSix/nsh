@@ -944,11 +944,12 @@ fn follow_full_screen(surface: &Surface, id: NodeId, bar: &TitleBar, window: &NS
 /// the main window's attributes and requests.
 pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
     match command {
-        // The main window's: its attributes, requests and captures.
+        // The main window's: its attributes, requests, captures, and screen queries.
         DesktopCommand::OpenWindow(_)
         | DesktopCommand::SetAttributes(_)
         | DesktopCommand::Request(_)
-        | DesktopCommand::CaptureWindow { .. } => {
+        | DesktopCommand::CaptureWindow { .. }
+        | DesktopCommand::WindowAtScreenPoint { .. } => {
             crate::window::command(surface, ROOT_ID, None, command)
         }
         // As the Quit item: the standalone runner stops and returns, also
@@ -1018,8 +1019,8 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::UnregisterGlobalShortcut(id) => {
             crate::global_shortcut::unregister(surface, *id)
         }
-        // Wave 2 stub (`nsh-desktop-win-mac` replaces with native implementation).
-        DesktopCommand::StartDockDrag { .. } | DesktopCommand::WindowAtScreenPoint { .. } => {}
+        // Global screen coordinates handle cross-window dock drag natively on macOS.
+        DesktopCommand::StartDockDrag { .. } => {}
     }
 }
 
@@ -1227,7 +1228,14 @@ pub(crate) fn mouse_down(surface: &Surface, event: &NSEvent, x: f32, y: f32) -> 
             _ => window.zoom(None),
         }
     } else {
+        let root_id = crate::input::event_root(surface).id();
+        let target = if root_id == ROOT_ID {
+            crate::window_state::Target::Main
+        } else {
+            crate::window_state::Target::Own(root_id)
+        };
         window.performWindowDragWithEvent(event);
+        crate::window_state::end_move_drag(surface, target);
     }
     true
 }

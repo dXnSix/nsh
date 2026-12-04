@@ -30,9 +30,11 @@ use std::{
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use nsh_core::{
-    NodeId,
-    desktop::{self, Display, DisplayId, WindowMode, WindowPlacement, WindowState},
-    geometry::{Bounds, Points, point, px, size},
+    EventKind, EventPayload, NodeId, ROOT_ID,
+    desktop::{
+        self, Display, DisplayId, DragPhase, WindowEvent, WindowMode, WindowPlacement, WindowState,
+    },
+    geometry::{Bounds, Point, Points, point, px, size},
 };
 use objc2::{
     MainThreadMarker, Message,
@@ -40,13 +42,14 @@ use objc2::{
     runtime::ProtocolObject,
 };
 use objc2_app_kit::{
-    NSApplication, NSScreen, NSWindow, NSWindowDidBecomeKeyNotification,
+    NSApplication, NSEvent, NSScreen, NSWindow, NSWindowDidBecomeKeyNotification,
     NSWindowDidChangeOcclusionStateNotification, NSWindowDidChangeScreenNotification,
     NSWindowDidDeminiaturizeNotification, NSWindowDidEndLiveResizeNotification,
     NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
     NSWindowDidMiniaturizeNotification, NSWindowDidMoveNotification,
     NSWindowDidResignKeyNotification, NSWindowDidResizeNotification,
     NSWindowWillEnterFullScreenNotification, NSWindowWillExitFullScreenNotification,
+    NSWindowWillMoveNotification,
 };
 use objc2_core_graphics::{
     CGDisplayModelNumber, CGDisplaySerialNumber, CGDisplayUnitNumber, CGDisplayVendorNumber,
@@ -95,6 +98,13 @@ pub(crate) struct Watch {
     full_screen_on_show: Cell<bool>,
     /// Counts moves and resizes, so only the last one of a burst reports.
     settle: Cell<u64>,
+    /// True while a live native window move drag (`WindowEvent::MoveDrag`) is active.
+    move_dragging: Cell<bool>,
+    /// Generation counter for [`poll_move_drag_end`].
+    move_drag_gen: Cell<u64>,
+    /// Last observed window frame size, used to ignore origin shifts caused by
+    /// top/left border resizes.
+    last_size: Cell<Option<NSSize>>,
 }
 
 impl Watch {
@@ -104,6 +114,10 @@ impl Watch {
             // SAFETY: an observer token of the default center.
             unsafe { center.removeObserver(observer.as_ref()) };
         }
+        self.move_dragging.set(false);
+        self.move_drag_gen
+            .set(self.move_drag_gen.get().wrapping_add(1));
+        self.last_size.set(None);
         self.window.replace(None);
     }
 
@@ -353,6 +367,8 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
     watch.zooming.set(false);
     watch.full_screen.set(FullScreenHide::default());
     watch.full_screen_on_show.set(false);
+    watch.move_dragging.set(false);
+    watch.last_size.set(window.map(|w| w.frame().size));
     let Some(window) = window else {
         return;
     };
@@ -372,15 +388,85 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
             });
             if miniaturized == Some(true) {
                 let id = match target {
-                    Target::Main => nsh_core::ROOT_ID,
+                    Target::Main => ROOT_ID,
                     Target::Own(id) => id,
                 };
                 crate::input::window_hidden(&surface, id);
+            } else {
+                // Visibility, occlusion, or screen changed: ensure any deferred
+                // text rasters cleared while hidden repaint immediately.
+                crate::sight::moved();
+                surface.revisit();
             }
             report(&surface, target);
             // Shown, hidden, minimized, covered, on another screen or the
             // key one: the display link follows a window that shows.
             surface.follow_windows();
+        }
+    });
+    let will_move_block = RcBlock::new(move |_: NonNull<NSNotification>| {
+        let Some(surface) = Surface::with_key(key) else {
+            return;
+        };
+        if NSEvent::pressedMouseButtons() & 1 == 0 {
+            return;
+        }
+        let started = with_watch(&surface, target, |w| {
+            let window = w.window()?;
+            if window.inLiveResize() || w.zooming.get() {
+                return None;
+            }
+            w.last_size.set(Some(window.frame().size));
+            if w.move_dragging.replace(true) {
+                return None;
+            }
+            let generation = w.move_drag_gen.get().wrapping_add(1);
+            w.move_drag_gen.set(generation);
+            Some((window, generation))
+        })
+        .flatten();
+        if let Some((window, generation)) = started {
+            emit_move_drag(&surface, target, &window, DragPhase::Start);
+            poll_move_drag_end(key, target, generation);
+        }
+    });
+    let did_move_live_block = RcBlock::new(move |_: NonNull<NSNotification>| {
+        let Some(surface) = Surface::with_key(key) else {
+            return;
+        };
+        let step = with_watch(&surface, target, |w| {
+            let window = w.window()?;
+            let size = window.frame().size;
+            let resized = w.last_size.replace(Some(size)).is_some_and(|prev| {
+                (prev.width - size.width).abs() > 0.5 || (prev.height - size.height).abs() > 0.5
+            });
+            if window.inLiveResize() || w.zooming.get() || resized {
+                return None;
+            }
+            let pressed = NSEvent::pressedMouseButtons() & 1 != 0;
+            if w.move_dragging.get() {
+                Some((window, false, !pressed, None))
+            } else if pressed {
+                w.move_dragging.set(true);
+                let generation = w.move_drag_gen.get().wrapping_add(1);
+                w.move_drag_gen.set(generation);
+                Some((window, true, false, Some(generation)))
+            } else {
+                None
+            }
+        })
+        .flatten();
+        if let Some((window, start_first, ended_now, poll_gen)) = step {
+            if start_first {
+                emit_move_drag(&surface, target, &window, DragPhase::Start);
+            }
+            emit_move_drag(&surface, target, &window, DragPhase::Move);
+            if let Some(generation) = poll_gen {
+                poll_move_drag_end(key, target, generation);
+            }
+            if ended_now {
+                end_move_drag(&surface, target);
+            }
         }
     });
     let settling_block = RcBlock::new(move |_: NonNull<NSNotification>| {
@@ -448,7 +534,7 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
             [NSWindowDidMoveNotification, NSWindowDidResizeNotification],
         )
     };
-    let mut observers = Vec::with_capacity(changes.len() + settling.len() + 4);
+    let mut observers = Vec::with_capacity(changes.len() + settling.len() + 6);
     let mut add = |name, block: &RcBlock<dyn Fn(NonNull<NSNotification>)>| {
         // SAFETY: AppKit posts these on the main thread, where the block
         // runs (no queue: at once, so the state is current after a
@@ -466,6 +552,8 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
     }
     // SAFETY: immutable AppKit constants.
     unsafe {
+        add(NSWindowWillMoveNotification, &will_move_block);
+        add(NSWindowDidMoveNotification, &did_move_live_block);
         add(NSWindowWillEnterFullScreenNotification, &will_enter);
         add(NSWindowDidEnterFullScreenNotification, &entered_full_screen);
         add(NSWindowWillExitFullScreenNotification, &will_leave);
@@ -475,6 +563,67 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
     watch
         .window
         .replace(Some(Weak::from_retained(&window.retain())));
+}
+
+/// Emits an un-debounced `WindowEvent::MoveDrag` for a live native window move.
+fn emit_move_drag(surface: &Surface, target: Target, window: &NSWindow, phase: DragPhase) {
+    let mtm = MainThreadMarker::from(window);
+    let primary = primary_height(mtm);
+    let cursor = mouse_screen_point(mtm);
+    let bounds = to_bounds(window.frame(), primary);
+    let modifiers = crate::input::modifiers(NSEvent::modifierFlags_class());
+    let id = match target {
+        Target::Main => ROOT_ID,
+        Target::Own(id) => id,
+    };
+    surface.event(
+        id,
+        EventKind::Window,
+        EventPayload::Window(Box::new(WindowEvent::MoveDrag {
+            phase,
+            cursor,
+            bounds,
+            modifiers,
+        })),
+    );
+}
+
+/// Polls for primary mouse release during a native system titlebar move drag
+/// (for drags initiated by AppKit outside `performWindowDragWithEvent:`).
+fn poll_move_drag_end(key: u64, target: Target, generation: u64) {
+    crate::surface::after(16, move || {
+        let Some(surface) = Surface::with_key(key) else {
+            return;
+        };
+        let active = with_watch(&surface, target, |w| {
+            w.move_dragging.get() && w.move_drag_gen.get() == generation
+        });
+        if active != Some(true) {
+            return;
+        }
+        if NSEvent::pressedMouseButtons() & 1 == 0 {
+            end_move_drag(&surface, target);
+        } else {
+            poll_move_drag_end(key, target, generation);
+        }
+    });
+}
+
+/// Ends an active native move drag for `target`, emitting `DragPhase::End`
+/// immediately if one was in progress (called synchronously on return from
+/// `performWindowDragWithEvent:` or when mouse-up is observed).
+pub(crate) fn end_move_drag(surface: &Surface, target: Target) {
+    let window = with_watch(surface, target, |w| {
+        if !w.move_dragging.replace(false) {
+            return None;
+        }
+        w.move_drag_gen.set(w.move_drag_gen.get().wrapping_add(1));
+        w.window()
+    })
+    .flatten();
+    if let Some(window) = window {
+        emit_move_drag(surface, target, &window, DragPhase::End);
+    }
 }
 
 /// `target`'s window is on its desktop again at the end of a transition:
@@ -888,6 +1037,22 @@ pub(crate) fn from_bounds(bounds: Bounds<Points>, primary_height: f64) -> NSRect
     )
 }
 
+/// Converts a Cocoa screen point (primary bottom-left, `y` up) to NSH screen
+/// points (primary top-left, `y` down), matching [`to_bounds`].
+pub(crate) fn to_screen_point(pt: NSPoint, primary_height: f64) -> Point<Points> {
+    point(px(pt.x as f32), px((primary_height - pt.y) as f32))
+}
+
+/// [`to_screen_point`]'s inverse: NSH screen points to Cocoa bottom-left.
+pub(crate) fn from_screen_point(pt: Point<Points>, primary_height: f64) -> NSPoint {
+    NSPoint::new(f64::from(pt.x.0), primary_height - f64::from(pt.y.0))
+}
+
+/// Current OS cursor position in NSH screen points (`NSEvent::mouseLocation()`).
+pub(crate) fn mouse_screen_point(mtm: MainThreadMarker) -> Point<Points> {
+    to_screen_point(NSEvent::mouseLocation(), primary_height(mtm))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1077,6 +1242,34 @@ mod tests {
         assert_eq!(
             centered(NSSize::new(400.0, 1000.0), area),
             NSPoint::new(300.0, -200.0)
+        );
+    }
+
+    #[test]
+    fn screen_points_flip_to_the_primary_screens_top() {
+        let primary = 900.0;
+        let cocoa = NSPoint::new(120.0, 700.0);
+        let nsh = to_screen_point(cocoa, primary);
+        assert_eq!(nsh, point(px(120.0), px(200.0)));
+        assert_eq!(from_screen_point(nsh, primary), cocoa);
+
+        // Matches top-left corner of `to_bounds`.
+        let rect = NSRect::new(NSPoint::new(40.0, 200.0), NSSize::new(800.0, 600.0));
+        let top_left_cocoa = NSPoint::new(rect.origin.x, rect.origin.y + rect.size.height);
+        assert_eq!(
+            to_screen_point(top_left_cocoa, primary),
+            to_bounds(rect, primary).origin
+        );
+
+        // Secondary display above primary has negative NSH y.
+        let above = NSPoint::new(200.0, 1100.0);
+        assert_eq!(
+            to_screen_point(above, primary),
+            point(px(200.0), px(-200.0))
+        );
+        assert_eq!(
+            from_screen_point(point(px(200.0), px(-200.0)), primary),
+            above
         );
     }
 }

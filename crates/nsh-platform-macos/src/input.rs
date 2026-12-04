@@ -277,6 +277,9 @@ struct Pointer {
     id: u32,
     x: f32,
     y: f32,
+    /// Global desktop screen position in NSH screen points (`to_screen_point`),
+    /// preserved across multi-monitor drags and on cancel.
+    screen: Option<nsh_core::geometry::Point<Points>>,
     start: (f32, f32),
     time: f64,
     /// The down event's timestamp; `time` follows moves and the release.
@@ -2228,6 +2231,7 @@ fn down(
             id,
             x,
             y,
+            screen: screen_point(surface, x, y),
             start: (x, y),
             time,
             down_time: time,
@@ -2327,6 +2331,7 @@ fn down(
         id,
         x,
         y,
+        screen: screen_point(surface, x, y),
         start: (x, y),
         time,
         down_time: time,
@@ -2380,6 +2385,8 @@ fn motion(surface: &Rc<Surface>, x: f32, y: f32, time: f64) {
     }
     p.x = x;
     p.y = y;
+    p.screen = screen_point(surface, x, y).or(p.screen);
+    p.modifiers = modifiers(NSEvent::modifierFlags_class());
     p.time = time;
     p.velocity.add(time, point(Points(x), Points(y)));
     let moved = std::mem::replace(&mut p.moved, true);
@@ -2484,7 +2491,14 @@ fn window_press_drag(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32) {
     }
     surface.input.window_press.borrow_mut().take();
     if let Some(window) = event_root(surface).ns().window() {
+        let root_id = event_root(surface).id();
+        let target = if root_id == ROOT_ID {
+            crate::window_state::Target::Main
+        } else {
+            crate::window_state::Target::Own(root_id)
+        };
         window.performWindowDragWithEvent(event);
+        crate::window_state::end_move_drag(surface, target);
     }
 }
 
@@ -2678,6 +2692,8 @@ fn up(surface: &Rc<Surface>, x: f32, y: f32, time: f64) {
     }
     p.x = x;
     p.y = y;
+    p.screen = screen_point(surface, x, y).or(p.screen);
+    p.modifiers = modifiers(NSEvent::modifierFlags_class());
     p.time = time;
     p.velocity.add(time, point(Points(x), Points(y)));
     finish(surface, p, false);
@@ -2822,6 +2838,23 @@ fn with_pen(event: MouseEvent) -> MouseEvent {
     }
 }
 
+/// Converts `(x, y)` in the active event root's coordinates into global
+/// desktop screen points (NSH top-left origin), matching `window_state::to_bounds`.
+fn screen_point(surface: &Surface, x: f32, y: f32) -> Option<nsh_core::geometry::Point<Points>> {
+    let primary = crate::window_state::primary_height(surface.mtm);
+    let root = event_root(surface);
+    if let Some(window) = root.ns().window() {
+        let in_window = root.ns().convertPoint_toView(
+            objc2_foundation::NSPoint::new(f64::from(x), f64::from(y)),
+            None,
+        );
+        let in_screen = window.convertPointToScreen(in_window);
+        Some(crate::window_state::to_screen_point(in_screen, primary))
+    } else {
+        Some(crate::window_state::mouse_screen_point(surface.mtm))
+    }
+}
+
 /// Sends the pointer's touch, which `phase` is about, and the view whose
 /// pan activation fired with it.
 fn report(surface: &Surface, phase: TouchPhase, p: &Pointer, activated: Option<NodeId>) {
@@ -2859,8 +2892,7 @@ fn report(surface: &Surface, phase: TouchPhase, p: &Pointer, activated: Option<N
         coalesced: Vec::new(),
         eraser: pen.is_some_and(|pen| pen.eraser),
         barrel: pen.is_some_and(|pen| pen.barrel),
-        // Wave 2 stub (`nsh-desktop-win-mac` populates global screen coordinates).
-        screen: None,
+        screen: p.screen,
     };
     let event = TouchEvent {
         phase,

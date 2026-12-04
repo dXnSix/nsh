@@ -13,7 +13,7 @@ use nsh_core::{
 };
 use windows::{
     Win32::{
-        Foundation::{LPARAM, RECT},
+        Foundation::{LPARAM, POINT, RECT},
         Graphics::Gdi::{
             DEVMODEW, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW,
             EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
@@ -68,6 +68,24 @@ impl Screen {
             top,
             right: left.saturating_add((bounds.size.width.0 * self.scale).round() as i32),
             bottom: top.saturating_add((bounds.size.height.0 * self.scale).round() as i32),
+        }
+    }
+
+    /// `pixel` (physical screen pixels on this monitor) in screen points.
+    pub(crate) fn point(&self, pixel: POINT) -> Point<Points> {
+        point(
+            self.display.bounds.origin.x + Points((pixel.x - self.native.left) as f32 / self.scale),
+            self.display.bounds.origin.y + Points((pixel.y - self.native.top) as f32 / self.scale),
+        )
+    }
+
+    /// `pt` (screen points) in physical screen pixels, on this monitor.
+    pub(crate) fn native_point(&self, pt: Point<Points>) -> POINT {
+        POINT {
+            x: self.native.left
+                + ((pt.x - self.display.bounds.origin.x).0 * self.scale).round() as i32,
+            y: self.native.top
+                + ((pt.y - self.display.bounds.origin.y).0 * self.scale).round() as i32,
         }
     }
 }
@@ -312,6 +330,46 @@ impl Screens {
     /// The display with most of `rect` (screen points), else the nearest.
     pub(crate) fn logical_screen(&self, rect: Bounds<Points>) -> Option<&Screen> {
         self.best(rect, true)
+    }
+
+    /// Converts physical screen pixel `pixel` to NSH screen points on the
+    /// monitor containing it (else the nearest monitor).
+    pub(crate) fn native_point_to_screen(&self, pixel: POINT) -> Option<Point<Points>> {
+        let screen = self
+            .0
+            .iter()
+            .find(|s| {
+                pixel.x >= s.native.left
+                    && pixel.x < s.native.right
+                    && pixel.y >= s.native.top
+                    && pixel.y < s.native.bottom
+            })
+            .or_else(|| {
+                self.native_screen(RECT {
+                    left: pixel.x,
+                    top: pixel.y,
+                    right: pixel.x.saturating_add(1),
+                    bottom: pixel.y.saturating_add(1),
+                })
+            })?;
+        Some(screen.point(pixel))
+    }
+
+    /// Converts NSH screen point `pt` to physical screen pixels on the monitor
+    /// containing it (else the nearest monitor).
+    pub(crate) fn screen_point_to_native(&self, pt: Point<Points>) -> Option<POINT> {
+        let screen = self
+            .0
+            .iter()
+            .find(|s| {
+                let b = s.display.bounds;
+                pt.x >= b.origin.x
+                    && pt.x < b.origin.x + b.size.width
+                    && pt.y >= b.origin.y
+                    && pt.y < b.origin.y + b.size.height
+            })
+            .or_else(|| self.logical_screen(Bounds::new(pt, size(Points(0.0), Points(0.0)))))?;
+        Some(screen.native_point(pt))
     }
 
     fn best(&self, bounds: Bounds<Points>, logical: bool) -> Option<&Screen> {
@@ -571,5 +629,24 @@ mod tests {
         );
         assert_eq!(screens.primary().unwrap().display.id, DisplayId(1));
         assert_eq!(screens.by_id(DisplayId(2)).unwrap().scale, 2.0);
+    }
+
+    #[test]
+    fn screen_points_round_trip_across_mixed_dpi_monitors() {
+        let screens = Screens::layout(vec![
+            screen(1, rect(0, 0, 1920, 1080), 1.0, true),
+            screen(2, rect(1920, 0, 5760, 2160), 2.0, false),
+        ]);
+        // On primary 100% monitor.
+        let px_a = POINT { x: 400, y: 300 };
+        let pt_a = screens.native_point_to_screen(px_a).unwrap();
+        assert_eq!(pt_a, point(Points(400.0), Points(300.0)));
+        assert_eq!(screens.screen_point_to_native(pt_a).unwrap(), px_a);
+
+        // On secondary 200% monitor starting at x=1920px (1920pt).
+        let px_b = POINT { x: 2320, y: 400 };
+        let pt_b = screens.native_point_to_screen(px_b).unwrap();
+        assert_eq!(pt_b, point(Points(2120.0), Points(200.0)));
+        assert_eq!(screens.screen_point_to_native(pt_b).unwrap(), px_b);
     }
 }

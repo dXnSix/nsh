@@ -502,6 +502,10 @@ struct Pointer {
     touch: bool,
     x: f32,
     y: f32,
+    /// Global desktop screen position in NSH screen points (`ClientToScreen`
+    /// and `window_state::Screens`), preserved across `SetCapture` drags and on
+    /// cancel.
+    screen: Option<nsh_core::geometry::Point<Points>>,
     start: (f32, f32),
     /// When it last moved (ms).
     time: f64,
@@ -1595,7 +1599,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 hover(surface, x, y, event.modifiers, button);
                 mouse_moved(surface, x, y, event.modifiers, button);
             }
-            motion(surface, key, x, y, time);
+            motion(surface, key, x, y, time, event.modifiers);
         }
         PointerKind::Up => {
             if mouse {
@@ -1607,11 +1611,18 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                     return;
                 }
             }
-            up(surface, key, Some((x, y)), time, false);
+            up(
+                surface,
+                key,
+                Some((x, y)),
+                time,
+                Some(event.modifiers),
+                false,
+            );
         }
         // Where a cancel happens means nothing: the pointer stays where it
         // last was.
-        PointerKind::Cancel => up(surface, key, None, time, true),
+        PointerKind::Cancel => up(surface, key, None, time, None, true),
         PointerKind::Leave => {
             // Leaving the window has no position of its own: the views
             // hear where the mouse last was.
@@ -2200,6 +2211,7 @@ fn down(
             touch,
             x,
             y,
+            screen: screen_point(surface, x, y),
             start: (x, y),
             time,
             velocity: VelocityTracker::default(),
@@ -2335,6 +2347,7 @@ fn down(
         touch,
         x,
         y,
+        screen: screen_point(surface, x, y),
         start: (x, y),
         time,
         velocity: VelocityTracker::default(),
@@ -2395,16 +2408,19 @@ fn down(
     put(surface, p);
 }
 
-fn motion(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64) {
+fn motion(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: Modifiers) {
     let Some(mut p) = take(surface, key) else {
         return;
     };
     if p.x == x && p.y == y {
+        p.modifiers = modifiers;
         put(surface, p);
         return;
     }
     p.x = x;
     p.y = y;
+    p.screen = screen_point(surface, x, y).or(p.screen);
+    p.modifiers = modifiers;
     p.time = time;
     p.velocity.add(time, point(Points(x), Points(y)));
     if let Some(item) = &p.item {
@@ -2492,10 +2508,20 @@ fn motion(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64) {
 }
 
 /// The pointer lifted at `at` (or was cancelled where it last was).
-fn up(surface: &Rc<Surface>, key: Key, at: Option<(f32, f32)>, time: f64, cancelled: bool) {
+fn up(
+    surface: &Rc<Surface>,
+    key: Key,
+    at: Option<(f32, f32)>,
+    time: f64,
+    modifiers: Option<Modifiers>,
+    cancelled: bool,
+) {
     let Some(mut p) = take(surface, key) else {
         return;
     };
+    if let Some(modifiers) = modifiers {
+        p.modifiers = modifiers;
+    }
     if let Some((x, y)) = at {
         // The release's own movement still scrolls or pans.
         if let Mode::Scroll(view, last) = &mut p.mode
@@ -2512,6 +2538,7 @@ fn up(surface: &Rc<Surface>, key: Key, at: Option<(f32, f32)>, time: f64, cancel
         }
         p.x = x;
         p.y = y;
+        p.screen = screen_point(surface, x, y).or(p.screen);
     }
     p.time = time;
     p.velocity.add(time, point(Points(p.x), Points(p.y)));
@@ -2565,6 +2592,21 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
     }
 }
 
+/// Converts `(x, y)` in the active input window's client points into global
+/// desktop screen points (`ClientToScreen` + `window_state::Screens`), matching
+/// `WindowState::bounds`.
+fn screen_point(surface: &Surface, x: f32, y: f32) -> Option<nsh_core::geometry::Point<Points>> {
+    let root = surface.input_root();
+    let (hwnd, scale) = if root.id() != ROOT_ID
+        && let Some(hwnd) = crate::app_window::hwnd_of(surface, root.id())
+    {
+        (hwnd, crate::window::dpi(hwnd) as f32 / 96.0)
+    } else {
+        (surface.hwnd(), surface.scale())
+    };
+    crate::window_state::client_to_screen_point(hwnd, x, y, scale)
+}
+
 /// Sends the touches of the reporting pointers, `changed` being the one
 /// that `phase` is about (it is not in the list while it is handled), and
 /// the view whose pan activation fired with it.
@@ -2614,8 +2656,7 @@ fn report(surface: &Surface, phase: TouchPhase, changed: &Pointer, activated: Op
                     coalesced: Vec::new(),
                     eraser: sample.is_some_and(|s| s.eraser),
                     barrel: sample.is_some_and(|s| s.barrel),
-                    // Wave 2 stub (`nsh-desktop-win-mac` populates global screen coordinates).
-                    screen: None,
+                    screen: p.screen,
                 };
                 // The merged samples belong to the message being handled: a
                 // cancel follows another report of the same message.
@@ -4290,7 +4331,7 @@ mod tests {
             "timer must have fired"
         );
 
-        up(&surface, Key::Mouse, Some((20.0, 20.0)), 0.05, false);
+        up(&surface, Key::Mouse, Some((20.0, 20.0)), 0.05, None, false);
         let events = surface.take_events();
         assert!(
             !events
@@ -4385,6 +4426,7 @@ mod tests {
                 touch: true,
                 x: 10.0,
                 y: 10.0,
+                screen: None,
                 start: (10.0, 10.0),
                 time: 0.0,
                 velocity: VelocityTracker::default(),
@@ -4442,8 +4484,22 @@ mod tests {
             "held first finger must still participate in two-finger pinch"
         );
 
-        up(&surface, Key::Touch(1), Some((10.0, 10.0)), 0.02, false);
-        up(&surface, Key::Touch(2), Some((100.0, 70.0)), 0.02, false);
+        up(
+            &surface,
+            Key::Touch(1),
+            Some((10.0, 10.0)),
+            0.02,
+            None,
+            false,
+        );
+        up(
+            &surface,
+            Key::Touch(2),
+            Some((100.0, 70.0)),
+            0.02,
+            None,
+            false,
+        );
         let events = surface.take_events();
         assert!(
             !events
@@ -4566,6 +4622,7 @@ mod tests {
                 touch: true,
                 x: 20.0,
                 y: 20.0,
+                screen: None,
                 start: (20.0, 20.0),
                 time: 0.0,
                 velocity: VelocityTracker::default(),

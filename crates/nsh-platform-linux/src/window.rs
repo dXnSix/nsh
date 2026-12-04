@@ -467,7 +467,7 @@ pub(crate) fn window_of(surface: &Surface, id: NodeId) -> Option<gtk::Window> {
 }
 
 /// The `gtk::Window` of window `id` (its root node).
-fn gtk_window(surface: &Surface, id: NodeId) -> Option<gtk::Window> {
+pub(crate) fn gtk_window(surface: &Surface, id: NodeId) -> Option<gtk::Window> {
     if id == ROOT_ID {
         main_window(surface)
     } else {
@@ -541,9 +541,29 @@ pub(crate) fn command(
         DesktopCommand::CaptureWindow { id: req_id, rect } => {
             crate::capture::capture_command(surface, id, gtk_window(surface, id), *req_id, *rect);
         }
+        DesktopCommand::StartDockDrag {
+            token,
+            preview_size,
+        } => crate::dock_dnd::start(surface, id, token, *preview_size),
+        DesktopCommand::WindowAtScreenPoint { call, .. } => {
+            answer_window_at_screen_point(surface, *call);
+        }
         // Menus, the tray and shortcuts are the root's.
         _ => {}
     }
+}
+
+/// Answers [`DesktopCommand::WindowAtScreenPoint`] with `None`.
+///
+/// GTK 4 exposes no global window coordinates on Wayland (and this backend
+/// routes cross-window dock drag uniformly through [`crate::dock_dnd`] on both
+/// Wayland and X11), so screen-point queries answer `None` immediately.
+pub(crate) fn answer_window_at_screen_point(surface: &Surface, call: nsh_core::desktop::CallId) {
+    report(
+        surface,
+        ROOT_ID,
+        WindowEvent::WindowAtScreenPoint { call, window: None },
+    );
 }
 
 /// Shows dialog root `view` in a new window, hidden until its first frame
@@ -666,6 +686,8 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
     crate::keymap::attach(surface, view);
     // File drops into this window when any view listens to `onFileDrop`.
     crate::file_drop::attach(surface, view);
+    // In-process cross-window dock drags (Wayland and X11).
+    crate::dock_dnd::attach(surface, id, view);
     // The keyboard scrolls its scroll views.
     crate::scroll::watch_keys(surface, window, view);
     // The mouse's back button goes back in it, as Escape does.
@@ -1988,6 +2010,7 @@ fn state_before_show(window: &gtk::Window, seen: Option<WindowState>) -> Option<
 
 /// Follows the main window's state (once per window: `chrome`'s watch).
 pub(crate) fn watch_main(surface: &Rc<Surface>, window: &gtk::Window) {
+    crate::dock_dnd::attach(surface, ROOT_ID, &surface.root);
     let changed = move |surface: &Rc<Surface>| {
         let weak = Rc::downgrade(surface);
         move |_: &gtk::Window| {
@@ -2466,6 +2489,7 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) -> bool {
         return false;
     }
     parent_closed(surface, id);
+    crate::dock_dnd::detach(surface, id);
     let Some(w) = surface.windows.borrow_mut().remove(&id) else {
         return false;
     };
@@ -2520,6 +2544,7 @@ pub(crate) fn primary(surface: &Surface) -> Option<(Size<Points>, f32)> {
 
 /// The app stopped: its windows go.
 pub(crate) fn clear(surface: &Surface) {
+    crate::dock_dnd::reset(surface);
     let windows: Vec<AppWindow> = surface
         .windows
         .borrow_mut()

@@ -27,7 +27,10 @@ use std::{
     },
 };
 
-use nsh_core::{NodeId, ROOT_ID};
+use nsh_core::{
+    EventKind, EventPayload, NodeId, ROOT_ID,
+    desktop::{DragPhase, WindowEvent},
+};
 use windows::{
     Win32::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -50,8 +53,8 @@ use windows::{
             Input::{
                 KeyboardAndMouse::{
                     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus,
-                    VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON,
-                    VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
+                    VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU,
+                    VK_RBUTTON, VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
                 },
                 Pointer::{GetPointerInfo, POINTER_INFO},
             },
@@ -1864,6 +1867,7 @@ fn window_api(
             Some(Some(LRESULT(0)))
         }
         WM_SIZING => {
+            shell.pending_move.set(false);
             let attrs = shell.attrs();
             // SAFETY: `lparam` is the drag's RECT, which the handler may change.
             let rect = unsafe { &mut *(lparam.0 as *mut RECT) };
@@ -1900,6 +1904,11 @@ fn window_api(
             if !crate::shell::command_allowed(command, &attrs) {
                 return Some(Some(LRESULT(0)));
             }
+            if command == SC_MOVE {
+                shell.pending_move.set(true);
+            } else if command == SC_SIZE {
+                shell.pending_move.set(false);
+            }
             if command == SC_CLOSE && shell.close_command.get().is_none() {
                 shell.close_command.set(Some(sys_close(hwnd, lparam)));
             }
@@ -1917,10 +1926,40 @@ fn window_api(
         WM_MOUSEACTIVATE if !shell.attrs().focusable => Some(Some(LRESULT(MA_NOACTIVATE as isize))),
         WM_ENTERSIZEMOVE => {
             shell.sizing.set(true);
+            if shell.pending_move.replace(false) {
+                shell.moving.set(true);
+                emit_move_drag(
+                    surface,
+                    data.window.unwrap_or(ROOT_ID),
+                    hwnd,
+                    DragPhase::Start,
+                    None,
+                );
+            }
+            None
+        }
+        WM_MOVING => {
+            // SAFETY: `lparam` is the proposed outer window RECT during a move drag.
+            let rect = unsafe { *(lparam.0 as *const RECT) };
+            let target = data.window.unwrap_or(ROOT_ID);
+            if !shell.moving.replace(true) {
+                emit_move_drag(surface, target, hwnd, DragPhase::Start, Some(rect));
+            }
+            emit_move_drag(surface, target, hwnd, DragPhase::Move, Some(rect));
             None
         }
         WM_EXITSIZEMOVE => {
             shell.sizing.set(false);
+            shell.pending_move.set(false);
+            if shell.moving.replace(false) {
+                // SAFETY: plain key-state query to detect Escape-cancelled move drags.
+                let phase = if unsafe { GetKeyState(VK_ESCAPE.0 as i32) } < 0 {
+                    DragPhase::Cancel
+                } else {
+                    DragPhase::End
+                };
+                emit_move_drag(surface, data.window.unwrap_or(ROOT_ID), hwnd, phase, None);
+            }
             crate::chrome::hold_ended(hwnd);
             match data.window {
                 Some(id) => crate::app_window::state_changed(surface, id),
@@ -1997,6 +2036,36 @@ fn window_api(
         }
         _ => None,
     }
+}
+
+/// Emits an un-debounced `WindowEvent::MoveDrag` for a live native window move.
+fn emit_move_drag(
+    surface: &Surface,
+    id: NodeId,
+    hwnd: HWND,
+    phase: DragPhase,
+    proposed: Option<RECT>,
+) {
+    let bounds = match proposed {
+        Some(rect) => crate::window_state::visible_bounds_for_rect(hwnd, rect)
+            .or_else(|| crate::window_state::bounds_of(hwnd)),
+        None => crate::window_state::bounds_of(hwnd),
+    };
+    let Some(bounds) = bounds else {
+        return;
+    };
+    let cursor = crate::window_state::cursor_screen_point().unwrap_or(bounds.origin);
+    let modifiers = modifiers().core();
+    surface.event(
+        id,
+        EventKind::Window,
+        EventPayload::Window(Box::new(WindowEvent::MoveDrag {
+            phase,
+            cursor,
+            bounds,
+            modifiers,
+        })),
+    );
 }
 
 /// Where the `SC_CLOSE` with `lparam` (the pointer, in screen pixels, or

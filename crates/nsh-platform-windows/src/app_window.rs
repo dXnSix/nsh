@@ -42,16 +42,19 @@ use std::{
 };
 
 use nsh_core::{
-    Bounds, Color, EdgeInsets, EventKind, EventPayload, NodeId, Points, ROOT_ID, Size,
+    Bounds, Color, EdgeInsets, EventKind, EventPayload, NodeId, Point, Points, ROOT_ID, Size,
     desktop::{
-        Backdrop, CloseReason, DesktopCommand, OpenWindow, WindowCloseCause, WindowEvent,
+        Backdrop, CallId, CloseReason, DesktopCommand, OpenWindow, WindowCloseCause, WindowEvent,
         WindowKind, WindowPosition, WindowRequest, WindowState,
     },
     geometry::Edges,
 };
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::{
+        Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+        Gdi::{BeginPaint, EndPaint, PAINTSTRUCT},
+    },
     UI::{
         Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled},
         WindowsAndMessaging::*,
@@ -165,6 +168,33 @@ pub(crate) fn ids(surface: &Surface) -> Vec<NodeId> {
 /// The native window showing dialog root `id`.
 pub(crate) fn hwnd_of(surface: &Surface, id: NodeId) -> Option<HWND> {
     get(surface, id).map(|w| w.hwnd)
+}
+
+/// Client pixel size and backing scale of the window showing dialog root `id`.
+pub(crate) fn pixel_size_and_scale(surface: &Surface, id: NodeId) -> Option<(f32, (u32, u32))> {
+    let w = get(surface, id)?;
+    Some((w.scale.get(), w.pixels.get()))
+}
+
+/// Invalidates window `id` whole (`ROOT_ID` for the main window, else the
+/// corresponding `AppWindow`).
+pub(crate) fn invalidate_window(surface: &Surface, id: NodeId) {
+    if id == ROOT_ID {
+        surface.invalidate();
+    } else if let Some(window) = get(surface, id) {
+        invalidate(&window);
+    }
+}
+
+/// The window currently mid-frame (`Some(id)` for an `AppWindow`,
+/// `Some(ROOT_ID)` for the main window, or `None` outside painting).
+pub(crate) fn painting_window(surface: &Surface) -> Option<NodeId> {
+    if let Ok(windows) = surface.windows.try_borrow()
+        && let Some(w) = windows.iter().find(|w| w.painting.get())
+    {
+        return Some(w.id);
+    }
+    surface.is_painting().then_some(ROOT_ID)
 }
 
 /// The size in pixels of what native window `hwnd` of the app's own
@@ -401,6 +431,240 @@ fn report(surface: &Surface, id: NodeId, event: WindowEvent) {
     surface.event(id, EventKind::Window, EventPayload::Window(Box::new(event)));
 }
 
+/// Snapshot of a single top-level OS window inspected in z-order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ZOrderWindow {
+    hwnd: isize,
+    rect: RECT,
+    visible: bool,
+    minimized: bool,
+    cloaked: bool,
+    click_through: bool,
+    owner_node: Option<NodeId>,
+}
+
+/// Outcome of testing one top-level window at a target pixel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZOrderHit {
+    /// Window does not participate at this point; continue walking lower windows.
+    Skip,
+    /// Topmost non-excluded window belongs to this surface (`NodeId`).
+    Matched(NodeId),
+    /// Topmost non-excluded window belongs to another OS application (occluded).
+    Occluded,
+}
+
+fn classify_z_order_window(
+    window: &ZOrderWindow,
+    pixel: POINT,
+    excluded_hwnds: &[isize],
+) -> ZOrderHit {
+    if excluded_hwnds.contains(&window.hwnd)
+        || !window.visible
+        || window.minimized
+        || window.cloaked
+        || window.click_through
+        || window.rect.right <= window.rect.left
+        || window.rect.bottom <= window.rect.top
+    {
+        return ZOrderHit::Skip;
+    }
+    if pixel.x >= window.rect.left
+        && pixel.x < window.rect.right
+        && pixel.y >= window.rect.top
+        && pixel.y < window.rect.bottom
+    {
+        match window.owner_node {
+            Some(node) => ZOrderHit::Matched(node),
+            None => ZOrderHit::Occluded,
+        }
+    } else {
+        ZOrderHit::Skip
+    }
+}
+
+/// Resolves the topmost matching app window from a top-to-bottom z-order list.
+#[cfg(test)]
+fn resolve_window_at_point(
+    z_order_top_to_bottom: &[ZOrderWindow],
+    pixel: POINT,
+    excluded_hwnds: &[isize],
+) -> Option<NodeId> {
+    for window in z_order_top_to_bottom {
+        match classify_z_order_window(window, pixel, excluded_hwnds) {
+            ZOrderHit::Skip => continue,
+            ZOrderHit::Matched(node) => return Some(node),
+            ZOrderHit::Occluded => return None,
+        }
+    }
+    None
+}
+
+fn is_dwm_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    // SAFETY: plain DWM query with a local u32 out value.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok()
+        && cloaked != 0
+}
+
+fn is_click_through(hwnd: HWND) -> bool {
+    // SAFETY: plain window style queries.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TRANSPARENT.0 != 0 {
+            return true;
+        }
+        if ex & WS_EX_LAYERED.0 != 0 {
+            let mut alpha: u8 = 255;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+                && flags.contains(LWA_ALPHA)
+                && alpha == 0
+            {
+                return true;
+            }
+        }
+    }
+    crate::window::shell(hwnd).is_some_and(|s| s.attrs().click_through)
+}
+
+fn external_visible_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    // SAFETY: plain DWM / Win32 rect queries with a local out value.
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+    };
+    if ok && rect.right > rect.left && rect.bottom > rect.top {
+        return Some(rect);
+    }
+    unsafe { GetWindowRect(hwnd, &mut rect) }
+        .is_ok()
+        .then_some(rect)
+}
+
+/// Answers `DesktopCommand::WindowAtScreenPoint` by walking top-level visible
+/// OS windows in z-order at `point`, skipping `exclude` and click-through
+/// windows, and returning `None` if another OS application occludes `point`.
+pub(crate) fn window_at_screen_point(
+    surface: &Surface,
+    call: CallId,
+    point: Point<Points>,
+    exclude: &[NodeId],
+) {
+    let answer = window_at_screen_point_sync(surface, point, exclude);
+    report(
+        surface,
+        ROOT_ID,
+        WindowEvent::WindowAtScreenPoint {
+            call,
+            window: answer,
+        },
+    );
+}
+
+fn window_at_screen_point_sync(
+    surface: &Surface,
+    point: Point<Points>,
+    exclude: &[NodeId],
+) -> Option<NodeId> {
+    let pixel = crate::window_state::native_screen_point(point)?;
+    let mut ours: Vec<(HWND, NodeId)> = Vec::new();
+    let main_hwnd = surface.hwnd();
+    if crate::window_state::top_level(main_hwnd) {
+        ours.push((main_hwnd, ROOT_ID));
+    }
+    if let Ok(windows) = surface.windows.try_borrow() {
+        for w in windows.iter() {
+            ours.push((w.hwnd, w.id));
+        }
+    }
+    let mut excluded: Vec<isize> = Vec::with_capacity(exclude.len());
+    for &node_id in exclude {
+        if node_id == ROOT_ID {
+            if !main_hwnd.is_invalid() {
+                excluded.push(main_hwnd.0 as isize);
+            }
+        } else if let Some(h) = hwnd_of(surface, node_id) {
+            excluded.push(h.0 as isize);
+        }
+    }
+    struct EnumCx<'a> {
+        pixel: POINT,
+        ours: &'a [(HWND, NodeId)],
+        excluded: &'a [isize],
+        answer: Option<Option<NodeId>>,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        // SAFETY: `lparam` points to `EnumCx` on the stack for the duration of `EnumWindows`.
+        let cx = unsafe { &mut *(lparam.0 as *mut EnumCx<'_>) };
+        let raw = hwnd.0 as isize;
+        if cx.excluded.contains(&raw) {
+            return true.into();
+        }
+        // SAFETY: plain window visibility queries.
+        let (visible, minimized) =
+            unsafe { (IsWindowVisible(hwnd).as_bool(), IsIconic(hwnd).as_bool()) };
+        if !visible || minimized {
+            return true.into();
+        }
+        let cloaked = is_dwm_cloaked(hwnd);
+        let click_through = is_click_through(hwnd);
+        if cloaked || click_through {
+            return true.into();
+        }
+        let owner_node = cx.ours.iter().find(|(h, _)| *h == hwnd).map(|(_, id)| *id);
+        let rect = if owner_node.is_some() {
+            crate::window_state::visible_rect_of(hwnd)
+        } else {
+            external_visible_rect(hwnd)
+        }
+        .unwrap_or_default();
+        let entry = ZOrderWindow {
+            hwnd: raw,
+            rect,
+            visible,
+            minimized,
+            cloaked,
+            click_through,
+            owner_node,
+        };
+        match classify_z_order_window(&entry, cx.pixel, cx.excluded) {
+            ZOrderHit::Skip => true.into(),
+            ZOrderHit::Matched(node) => {
+                cx.answer = Some(Some(node));
+                false.into()
+            }
+            ZOrderHit::Occluded => {
+                cx.answer = Some(None);
+                false.into()
+            }
+        }
+    }
+    let mut cx = EnumCx {
+        pixel,
+        ours: &ours,
+        excluded: &excluded,
+        answer: None,
+    };
+    // SAFETY: `visit` only dereferences `cx` during `EnumWindows`.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut cx as *mut _ as isize)) };
+    cx.answer.flatten()
+}
+
 /// A desktop command addressed to dialog root `id`.
 pub(crate) fn command(
     surface: &Rc<Surface>,
@@ -457,6 +721,13 @@ pub(crate) fn command(
             let root = root_view(surface, id);
             crate::capture::capture_command(surface, id, hwnd, root.as_ref(), *req_id, *rect);
         }
+        DesktopCommand::WindowAtScreenPoint {
+            call,
+            point,
+            exclude,
+        } => window_at_screen_point(surface, *call, *point, exclude),
+        // Global screen coordinates handle cross-window dock drag natively on Windows.
+        DesktopCommand::StartDockDrag { .. } => {}
         // The application menu, the tray and shortcuts are the host's.
         _ => {}
     }
@@ -2837,5 +3108,70 @@ mod tests {
         close_all(surface);
         // SAFETY: the test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn window_at_screen_point_respects_z_order_exclusions_and_occlusion() {
+        let r = |l, t, r, b| RECT {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        };
+        let win = |hwnd, rect, owner_node| ZOrderWindow {
+            hwnd,
+            rect,
+            visible: true,
+            minimized: false,
+            cloaked: false,
+            click_through: false,
+            owner_node,
+        };
+        let pt = POINT { x: 250, y: 250 };
+
+        // Ghost overlay (click-through), dragged floating window (excluded),
+        // cloaked UWP shell window, then dock window 10 above main ROOT_ID.
+        let stack = vec![
+            ZOrderWindow {
+                click_through: true,
+                ..win(1, r(0, 0, 1000, 1000), Some(99))
+            },
+            win(2, r(100, 100, 600, 600), Some(20)),
+            ZOrderWindow {
+                cloaked: true,
+                ..win(3, r(0, 0, 1000, 1000), None)
+            },
+            ZOrderWindow {
+                minimized: true,
+                ..win(4, r(0, 0, 1000, 1000), None)
+            },
+            win(5, r(200, 200, 500, 500), Some(10)),
+            win(6, r(0, 0, 1000, 1000), Some(ROOT_ID)),
+        ];
+
+        // Without excluding window 20, window 20 wins (click-through 99 is skipped).
+        assert_eq!(resolve_window_at_point(&stack, pt, &[]), Some(20));
+        // Excluding dragged window 20 skips cloaked/minimized OS windows and hits 10.
+        assert_eq!(resolve_window_at_point(&stack, pt, &[2]), Some(10));
+        // Excluding both 20 and 10 falls through to ROOT_ID.
+        assert_eq!(resolve_window_at_point(&stack, pt, &[2, 5]), Some(ROOT_ID));
+        // Outside all windows returns None.
+        assert_eq!(
+            resolve_window_at_point(&stack, POINT { x: 1500, y: 1500 }, &[2]),
+            None
+        );
+
+        // An opaque visible external OS app above our windows occludes them -> None.
+        let occluded = vec![
+            win(2, r(100, 100, 600, 600), Some(20)),
+            win(7, r(150, 150, 400, 400), None),
+            win(5, r(0, 0, 1000, 1000), Some(10)),
+        ];
+        assert_eq!(resolve_window_at_point(&occluded, pt, &[2]), None);
+        // Outside the external OS app's rect, our underlying app window is hit.
+        assert_eq!(
+            resolve_window_at_point(&occluded, POINT { x: 500, y: 500 }, &[2]),
+            Some(10)
+        );
     }
 }

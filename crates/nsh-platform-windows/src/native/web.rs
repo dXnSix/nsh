@@ -658,17 +658,28 @@ impl WebItem {
         self.host.get().map(|(_, hwnd)| hwnd)
     }
 
-    /// Binds it to the window its view is in: its page's visuals go into
-    /// that window's composition. False while its view is in no window
-    /// (or when the window cannot compose it: the placeholder shows).
+    /// Binds (or re-binds after cross-window reparenting) the web view to the
+    /// window its view is in: its page's visuals go into that window's
+    /// composition, and any live WebView2 controller is reparented via
+    /// `SetParentWindow` + `SetRootVisualTarget` without losing page state.
     fn bind(&self, surface: &Surface) -> bool {
-        if self.host.get().is_some() {
-            return true;
-        }
         let Some(view) = surface.view(self.id).filter(NshView::attached) else {
             return false;
         };
         let window = crate::app_window::window_of(surface, &view);
+        let target_hwnd = if window == ROOT_ID {
+            surface.hwnd()
+        } else {
+            crate::app_window::hwnd_of(surface, window).unwrap_or_default()
+        };
+        if target_hwnd.is_invalid() {
+            return false;
+        }
+        let target = (window, target_hwnd);
+        if self.portal.borrow().is_some() && !super::should_rebind_window(self.host.get(), target) {
+            return true;
+        }
+        let previous = self.host.get();
         let made = if window == ROOT_ID {
             surface.compose().map(|c| (surface.hwnd(), c))
         } else {
@@ -676,8 +687,30 @@ impl WebItem {
         };
         match made.and_then(|(hwnd, c)| Ok((hwnd, Portal::new(c)?))) {
             Ok((hwnd, portal)) => {
+                let comp = self.composition.borrow().clone();
+                let ctrl = self.controller.borrow().clone();
+                if let (Some(comp), Some(ctrl)) = (comp, ctrl) {
+                    // SAFETY: WebView2 COM calls on the live UI-thread controller.
+                    unsafe {
+                        let _ = comp.SetRootVisualTarget(None::<&IUnknown>);
+                        if let Err(err) = ctrl.SetParentWindow(hwnd) {
+                            log::warn!("web view: cannot reparent controller: {err}");
+                        }
+                        if let Err(err) = comp.SetRootVisualTarget(portal.target()) {
+                            log::warn!("web view: cannot rebind visual target: {err}");
+                        }
+                    }
+                    self.bounds.set(None);
+                    self.raster.set(0.0);
+                }
                 *self.portal.borrow_mut() = Some(portal);
                 self.host.set(Some((window, hwnd)));
+                if let Some((old_window, _)) = previous
+                    && old_window != window
+                {
+                    crate::app_window::invalidate_window(surface, old_window);
+                }
+                self.invalidate();
                 true
             }
             Err(err) => {
@@ -686,6 +719,20 @@ impl WebItem {
                 false
             }
         }
+    }
+
+    /// Called when `closing_hwnd` is closing: if this web view's `NshView` was
+    /// already reparented into another live window (e.g. docking back a panel
+    /// from a closing floating window), rebind immediately so page state
+    /// survives; otherwise close it.
+    pub(crate) fn on_window_closing(&self, surface: &Surface, closing_hwnd: HWND) {
+        if let Some(view) = surface.view(self.id).filter(NshView::attached) {
+            let new_hwnd = crate::app_window::hwnd_showing(surface, &view);
+            if !new_hwnd.is_invalid() && new_hwnd != closing_hwnd && self.bind(surface) {
+                return;
+            }
+        }
+        self.close();
     }
 
     /// Its view changed how it draws: the window it is in draws again.
@@ -842,6 +889,12 @@ impl WebItem {
         // SAFETY: as above; the visual belongs to this thread's
         // composition.
         unsafe {
+            if let Some(hwnd) = self.hwnd() {
+                let mut current = HWND::default();
+                if controller.ParentWindow(&mut current).is_ok() && current != hwnd {
+                    let _ = controller.SetParentWindow(hwnd);
+                }
+            }
             if let Err(err) = composition.SetRootVisualTarget(&target) {
                 log::warn!("web view: cannot compose it: {err}");
                 let _ = controller.Close();
@@ -2522,20 +2575,51 @@ impl Hosted for WebItem {
     }
 
     fn compose_at(&self, at: Option<&Placement>) {
-        if at.is_some()
-            && self.host.get().is_none()
-            && let Some(surface) = self.surface.upgrade()
-        {
-            // Drawn in a window: its page goes there, and the window draws
-            // again with it in its composition.
-            if let Some(item) = super::web_item(&surface, self.id) {
-                if self.props.borrow().is_some() {
-                    item.start(&surface);
-                } else {
-                    self.bind(&surface);
+        if let Some(surface) = self.surface.upgrade() {
+            if at.is_some() {
+                let needs_bind = self.host.get().is_none()
+                    || surface
+                        .view(self.id)
+                        .filter(NshView::attached)
+                        .is_some_and(|v| {
+                            let window = crate::app_window::window_of(&surface, &v);
+                            let hwnd = if window == ROOT_ID {
+                                surface.hwnd()
+                            } else {
+                                crate::app_window::hwnd_of(&surface, window).unwrap_or_default()
+                            };
+                            super::should_rebind_window(self.host.get(), (window, hwnd))
+                        });
+                if needs_bind {
+                    // Drawn in a window (first time or after cross-window move):
+                    // its page goes there, and the window draws again with it
+                    // in its composition.
+                    if let Some(item) = super::web_item(&surface, self.id) {
+                        if !self.started.get() && self.props.borrow().is_some() {
+                            item.start(&surface);
+                        } else {
+                            self.bind(&surface);
+                        }
+                    }
+                    self.invalidate();
+                }
+            } else if let Some(painting) = crate::app_window::painting_window(&surface)
+                && let Some((bound, _)) = self.host.get()
+            {
+                if bound != painting {
+                    // Old window painted after this web view already rebound to
+                    // another window: keep its live placement and visibility.
+                    return;
+                }
+                if let Some(view) = surface.view(self.id).filter(NshView::attached)
+                    && crate::app_window::window_of(&surface, &view) != painting
+                {
+                    if !self.bind(&surface) {
+                        view.changed();
+                    }
+                    return;
                 }
             }
-            self.invalidate();
         }
         self.at.set(at.copied());
         if let Some(portal) = &*self.portal.borrow() {

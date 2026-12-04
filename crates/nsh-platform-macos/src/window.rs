@@ -38,11 +38,11 @@ use std::{
 
 use dispatch2::DispatchQueue;
 use nsh_core::{
-    Bounds, EdgeInsets, EventKind, EventPayload, NodeId, Points, ROOT_ID, Size,
+    Bounds, EdgeInsets, EventKind, EventPayload, NodeId, Point, Points, ROOT_ID, Size,
     desktop::{
-        Backdrop, CloseReason, DesktopCommand, MainWindowOptions, OpenWindow, ProgressState,
-        TitleBarStyle, WindowAttributes, WindowCloseCause, WindowControl, WindowEvent,
-        WindowFrameStyle, WindowKind, WindowLevel, WindowMode, WindowPlacement,
+        Backdrop, CallId, CloseReason, DesktopCommand, MainWindowOptions, OpenWindow,
+        ProgressState, TitleBarStyle, WindowAttributes, WindowCloseCause, WindowControl,
+        WindowEvent, WindowFrameStyle, WindowKind, WindowLevel, WindowMode, WindowPlacement,
         WindowPointerEvents, WindowPosition, WindowProgress, WindowRequest, WindowState,
         Workspaces,
     },
@@ -62,7 +62,7 @@ use objc2_app_kit::{
     NSWindowDelegate, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_core_graphics::kCGDesktopIconWindowLevel;
-use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSInteger, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 
 use crate::{
     chrome::TitleBar,
@@ -884,8 +884,79 @@ pub(crate) fn command(
             let win = window_of(surface, id);
             crate::capture::capture_command(surface, id, win.as_deref(), *req_id, *rect);
         }
+        DesktopCommand::WindowAtScreenPoint {
+            call,
+            point,
+            exclude,
+        } => window_at_screen_point(surface, *call, *point, exclude),
+        // Global screen coordinates handle cross-window dock drag natively on macOS;
+        // other non-window commands are ignored here.
         _ => {}
     }
+}
+
+/// Resolves the topmost matching app window root by stepping through OS
+/// window numbers in front-to-back z-order, skipping `excluded` windows and
+/// returning `None` if an external OS app window is hit first.
+fn resolve_window_number_at_point(
+    mut next_below: impl FnMut(NSInteger) -> NSInteger,
+    ours: &[(NSInteger, NodeId)],
+    excluded: &[NSInteger],
+) -> Option<NodeId> {
+    let mut below: NSInteger = 0;
+    for _ in 0..64 {
+        let num = next_below(below);
+        if num <= 0 || num == below {
+            return None;
+        }
+        if excluded.contains(&num) {
+            below = num;
+            continue;
+        }
+        return ours.iter().find(|(n, _)| *n == num).map(|(_, id)| *id);
+    }
+    None
+}
+
+/// Answers `DesktopCommand::WindowAtScreenPoint` using AppKit's OS z-order
+/// query `+[NSWindow windowNumberAtPoint:belowWindowWithWindowNumber:]`.
+fn window_at_screen_point(
+    surface: &Surface,
+    call: CallId,
+    point: Point<Points>,
+    exclude: &[NodeId],
+) {
+    let mtm = surface.mtm;
+    let primary = crate::window_state::primary_height(mtm);
+    let cocoa = crate::window_state::from_screen_point(point, primary);
+    let mut ours: Vec<(NSInteger, NodeId)> = Vec::new();
+    if let Some(main) = surface.root.ns().window() {
+        ours.push((main.windowNumber(), ROOT_ID));
+    }
+    if let Ok(windows) = surface.windows.try_borrow() {
+        for (&id, w) in windows.iter() {
+            ours.push((w.window.windowNumber(), id));
+        }
+    }
+    let mut excluded: Vec<NSInteger> = Vec::with_capacity(exclude.len());
+    for &id in exclude {
+        if let Some((num, _)) = ours.iter().find(|(_, n)| *n == id) {
+            excluded.push(*num);
+        }
+    }
+    let answer = resolve_window_number_at_point(
+        |below| NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(cocoa, below, mtm),
+        &ours,
+        &excluded,
+    );
+    surface.event(
+        ROOT_ID,
+        EventKind::Window,
+        EventPayload::Window(Box::new(WindowEvent::WindowAtScreenPoint {
+            call,
+            window: answer,
+        })),
+    );
 }
 
 /// Applies the attributes that are set in `a` to window `id`.
@@ -1435,6 +1506,10 @@ fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, 
         window.orderFrontRegardless();
     }
     crate::box_none::shown(window);
+    // Window became visible: invalidate visibility cache and repaint any
+    // deferred `<Text>` rasters cleared while hidden (`drop_raster`).
+    crate::sight::moved();
+    surface.revisit();
 }
 
 /// How [`order_front`] activates the app (and [`panel_window`], for an
@@ -2796,6 +2871,42 @@ pub(crate) mod dock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_number_at_screen_point_respects_exclusions_and_occlusion() {
+        let ours = vec![(500, 20), (400, 10), (300, ROOT_ID)];
+        let walk = |stack: &[NSInteger]| {
+            let stack = stack.to_vec();
+            move |below: NSInteger| -> NSInteger {
+                if below == 0 {
+                    return stack.first().copied().unwrap_or(0);
+                }
+                stack
+                    .iter()
+                    .position(|&n| n == below)
+                    .and_then(|idx| stack.get(idx + 1).copied())
+                    .unwrap_or(0)
+            }
+        };
+
+        // Topmost window 500 -> node 20.
+        assert_eq!(
+            resolve_window_number_at_point(walk(&[500, 400, 300]), &ours, &[]),
+            Some(20)
+        );
+        // Excluding dragged window 500 -> hits underlying window 400 (node 10).
+        assert_eq!(
+            resolve_window_number_at_point(walk(&[500, 400, 300]), &ours, &[500]),
+            Some(10)
+        );
+        // External OS app window 999 above 400 occludes it -> None.
+        assert_eq!(
+            resolve_window_number_at_point(walk(&[500, 999, 400]), &ours, &[500]),
+            None
+        );
+        // Empty desktop -> None.
+        assert_eq!(resolve_window_number_at_point(walk(&[]), &ours, &[]), None);
+    }
 
     #[test]
     fn deferred_blur_respects_the_policy_when_focus_was_lost() {

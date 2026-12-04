@@ -176,6 +176,13 @@ pub(crate) struct Input {
     next_id: Cell<u32>,
     /// Next press generation (invalidates callbacks of earlier ones).
     next_gen: Cell<u64>,
+    /// The GDK device that delivered the most recent real pointer event, used
+    /// by [`crate::dock_dnd`] when starting an in-process GTK 4 drag.
+    last_device: RefCell<Option<gdk::Device>>,
+    /// Active pointers parked while an in-process GTK 4 dock drag owns the
+    /// pointer grab so GTK's `GrabBroken` does not cancel the coordinator's
+    /// drag prematurely.
+    deferred_dock_pointers: RefCell<Vec<Pointer>>,
 }
 
 /// What a pointer is doing.
@@ -331,6 +338,8 @@ pub(crate) fn reset(surface: &Surface) {
     input.button.set(None);
     input.gestures.borrow_mut().clear();
     input.js_block.set(false);
+    input.last_device.borrow_mut().take();
+    input.deferred_dock_pointers.borrow_mut().clear();
 }
 
 /// `TrackStates`.
@@ -666,6 +675,13 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event) -> glib::Propagation {
     };
     if !event.is_pointer_emulated() {
         record_button(surface, event);
+        if matches!(
+            ty,
+            T::ButtonPress | T::MotionNotify | T::TouchBegin | T::TouchUpdate
+        ) && let Some(device) = event.device()
+        {
+            *surface.input.last_device.borrow_mut() = Some(device);
+        }
     }
     let Some((x, y)) = point else {
         return glib::Propagation::Proceed;
@@ -2076,6 +2092,46 @@ fn cancel_all(surface: &Rc<Surface>) {
     let pointers = std::mem::take(&mut *surface.input.pointers.borrow_mut());
     for p in pointers {
         // Each with the others gone: JS hears one cancel per finger.
+        finish(surface, p, true);
+    }
+}
+
+/// The GDK pointer device of the most recent real pointer event.
+pub(crate) fn last_pointer_device(surface: &Surface) -> Option<gdk::Device> {
+    surface.input.last_device.borrow().clone()
+}
+
+/// Parks active pointers before starting an in-process GTK 4 dock drag so
+/// GTK's pointer-grab transfer (`GrabBroken`) does not send `TouchPhase::Cancel`
+/// and abort the coordinator before `DropTarget` takes over.
+pub(crate) fn begin_dock_drag_handoff(surface: &Surface) {
+    surface.input.window_press.borrow_mut().take();
+    let mut pointers = std::mem::take(&mut *surface.input.pointers.borrow_mut());
+    for p in &mut pointers {
+        release_pressed(surface, p);
+    }
+    surface
+        .input
+        .deferred_dock_pointers
+        .borrow_mut()
+        .append(&mut pointers);
+    release_buttons(surface);
+}
+
+/// Restores parked pointers if `gdk::Drag::begin` could not start a drag.
+pub(crate) fn abort_dock_drag_handoff(surface: &Surface) {
+    let mut parked = std::mem::take(&mut *surface.input.deferred_dock_pointers.borrow_mut());
+    if !parked.is_empty() {
+        surface.input.pointers.borrow_mut().append(&mut parked);
+    }
+}
+
+/// Finishes any pointers parked for an in-process GTK 4 dock drag once the
+/// drag has emitted its terminal `WindowEvent::DockDrag`, releasing `nsh-core`'s
+/// touch responder cleanly.
+pub(crate) fn finish_dock_drag_handoff(surface: &Rc<Surface>) {
+    let parked = std::mem::take(&mut *surface.input.deferred_dock_pointers.borrow_mut());
+    for p in parked {
         finish(surface, p, true);
     }
 }

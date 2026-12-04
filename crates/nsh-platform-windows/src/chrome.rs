@@ -395,6 +395,19 @@ pub(crate) fn frame_changed(surface: &Surface, hwnd: HWND) {
 
 /// A desktop command on the main window (on the root).
 pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
+    if let DesktopCommand::WindowAtScreenPoint {
+        call,
+        point,
+        exclude,
+    } = command
+    {
+        crate::app_window::window_at_screen_point(surface, *call, *point, exclude);
+        return;
+    }
+    if matches!(command, DesktopCommand::StartDockDrag { .. }) {
+        // Global screen coordinates handle cross-window dock drag natively on Windows.
+        return;
+    }
     let hwnd = surface.hwnd();
     if hwnd.is_invalid() {
         if let DesktopCommand::CaptureWindow { id, .. } = command {
@@ -498,7 +511,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::CaptureWindow { id, rect } => {
             crate::capture::capture_command(surface, ROOT_ID, hwnd, None, *id, *rect);
         }
-        // Wave 2 stub (`nsh-desktop-win-mac` replaces with native implementation).
+        // Handled before the top-level guard above.
         DesktopCommand::StartDockDrag { .. } | DesktopCommand::WindowAtScreenPoint { .. } => {}
     }
 }

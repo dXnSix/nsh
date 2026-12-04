@@ -118,11 +118,39 @@ impl Mounter {
                 let before = before
                     .and_then(|b| self.views.get(&b))
                     .filter(|b| b.parent().as_ref() == Some(parent.upcast_ref()));
+                let old_parent = child.parent_view();
+                let old_root = child.root();
+                let new_root = parent.root();
+                let moved_window = old_root.is_some() && old_root != new_root;
+                if old_parent.is_some() {
+                    // Refresh any selectable view in the departing subtree/window
+                    // before `child` detaches from its old parent chain.
+                    crate::selectable_view::touched(surface, child);
+                }
+                if moved_window {
+                    // Moving an existing subtree between `GtkWindow`s: clear old
+                    // window focus, hover, and link-hover before detaching.
+                    crate::input::removed(surface, child);
+                }
                 if child.parent().is_some() {
                     child.unparent();
                 }
+                if let Some(old_parent) = old_parent
+                    && old_parent != *parent
+                {
+                    old_parent.queue_allocate();
+                    old_parent.queue_draw();
+                    if old_parent.kind() == ViewKind::Stack {
+                        crate::navigation::stack_changed(surface, &old_parent, None);
+                    }
+                }
                 child.insert_before(parent, before);
                 parent.queue_allocate();
+                parent.queue_draw();
+                if moved_window {
+                    child.queue_allocate();
+                    child.queue_draw();
+                }
                 crate::transition::inserted(surface, child, self.layout_animation.as_ref());
                 if parent.kind() == ViewKind::Stack {
                     crate::navigation::stack_changed(surface, parent, Some(child));
@@ -513,5 +541,77 @@ impl Mounter {
             }
             other => crate::system::command(surface, id, other),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gtk4::{self as gtk, prelude::*};
+    use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+    use crate::gtk_test;
+
+    #[test]
+    fn reparenting_a_subtree_across_windows_updates_roots_and_old_parent() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let win_a = gtk::Window::new();
+            win_a.set_child(Some(&surface.root));
+
+            gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 10,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Create {
+                        id: 20,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Create {
+                        id: 21,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 20,
+                        before: None,
+                    },
+                    MountItem::Insert {
+                        parent: 20,
+                        child: 21,
+                        before: None,
+                    },
+                ],
+            );
+
+            let win_b_root = gtk_test::view(&surface, 10);
+            let win_b = gtk::Window::new();
+            win_b.set_child(Some(&win_b_root));
+
+            let panel = gtk_test::view(&surface, 20);
+            let leaf = gtk_test::view(&surface, 21);
+            assert_eq!(panel.root(), Some(win_a.clone().upcast()));
+            assert_eq!(leaf.root(), Some(win_a.clone().upcast()));
+
+            // Move the live panel subtree from `win_a` to `win_b`.
+            gtk_test::apply(
+                &surface,
+                &[MountItem::Insert {
+                    parent: 10,
+                    child: 20,
+                    before: None,
+                }],
+            );
+
+            assert_eq!(panel.parent_view().map(|p| p.id()), Some(10));
+            assert_eq!(panel.root(), Some(win_b.clone().upcast()));
+            assert_eq!(leaf.root(), Some(win_b.clone().upcast()));
+            assert!(surface.root.first_child().is_none());
+
+            win_b.destroy();
+            win_a.destroy();
+        });
     }
 }

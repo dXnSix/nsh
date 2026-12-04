@@ -739,7 +739,16 @@ impl NshView {
     /// Inserts this view into `parent`, below `before` (on top when `None`
     /// or not a child of `parent`). Detaches it from its old parent first.
     pub(crate) fn insert_before(&self, parent: &NshView, before: Option<&NshView>) {
+        let same_root = self.parent_view().is_some() && self.root_view() == parent.root_view();
         self.unparent();
+        if !same_root {
+            // Moving across windows (or re-inserting after detaching from
+            // another window): drop stale painted records from the old
+            // window's coordinate space and clear any stale `queued` bit so
+            // `self.changed()` notifies the new window's root.
+            self.forget_painted();
+            self.set_queued(false);
+        }
         *self.0.parent.borrow_mut() = Rc::downgrade(&parent.0);
         let mut children = parent.0.children.borrow_mut();
         let at = before
@@ -756,6 +765,15 @@ impl NshView {
         }
         // Where it draws now (its parent draws nothing new of its own).
         self.changed();
+    }
+
+    /// Topmost ancestor of this view (itself when detached or a root).
+    fn root_view(&self) -> NshView {
+        let mut top = self.clone();
+        while let Some(p) = top.parent_view() {
+            top = p;
+        }
+        top
     }
 
     /// Takes this view out of its parent.
