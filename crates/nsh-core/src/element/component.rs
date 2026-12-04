@@ -581,6 +581,13 @@ pub(crate) trait AnyInstance {
     /// so it sees that one's context, and is paused with `keeper`, that
     /// component's view.
     fn adopt(&mut self, parent: super::Owner, keeper: super::Owner);
+    /// Whether this instance's adopted parent owner already provides a
+    /// `WindowRef` matching `window` (or an unattached Rust `window()` ref).
+    fn has_window_context(&self, window: crate::NodeId) -> bool;
+    /// Provides the enclosing JS `<Window>`'s ref on this component's view
+    /// owner when its adopted live parent owner (e.g. a JS-tied `ScreenScope`
+    /// owner) lacks a matching `WindowRef` in context.
+    fn set_window(&mut self, window: super::desktop::WindowRef);
     /// It is the component of `host`, made where `parent` owns.
     fn place(&mut self, host: crate::NodeId, parent: super::Owner);
 }

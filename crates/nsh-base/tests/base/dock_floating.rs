@@ -883,6 +883,89 @@ fn dock_scope_registry_survives_tab_bar_and_area_effect_reruns() {
     );
 }
 
+#[component]
+fn UnmountableDockScopeApp() -> impl IntoElement {
+    let mounted = signal(true);
+    let layout = signal(DockAreaLayout::new(
+        DockLayout::h_split().child(DockLayout::tabs().panel("a").panel("b"), None),
+    ));
+
+    view()
+        .w(px(800.0))
+        .h(px(600.0))
+        .flex_col()
+        .child(when(
+            move || mounted.get(),
+            move || {
+                dock_scope()
+                    .child(
+                        title_bar()
+                            .test_id("titlebar")
+                            .h(px(32.0))
+                            .child(dock_tab_bar().test_id("external-tabbar").h(px(32.0))),
+                    )
+                    .child(
+                        dock_area()
+                            .layout(move || layout.get())
+                            .tab_bar_class("flex-row h-6")
+                            .render_tab(|tab: &DockTab| {
+                                view()
+                                    .test_id(&format!("tab-{}", tab.panel))
+                                    .w(px(80.0))
+                                    .h(px(24.0))
+                                    .child(text(format!("Tab {}", tab.panel)))
+                            })
+                            .render_panel(|p: &DockPanel| {
+                                view().flex_1().child(text(format!("Panel {}", p.id)))
+                            })
+                            .on_layout_change(move |n: &DockAreaLayout| layout.set(n.clone()))
+                            .flex_1(),
+                    )
+            },
+        ))
+        .child(text(move || {
+            if mounted.get() {
+                "Scope mounted"
+            } else {
+                "Scope unmounted"
+            }
+        }))
+        .child(
+            view()
+                .test_id("toggle-scope")
+                .w(px(40.0))
+                .h(px(20.0))
+                .on_press(move || mounted.update(|m| *m = !*m)),
+        )
+}
+
+#[test]
+fn unmounting_dock_scope_with_tab_bar_and_area_does_not_panic() {
+    let mut app = start_web(
+        nsh_testing::windowed_root::<UnmountableDockScopeApp>(),
+        800.0,
+        600.0,
+    );
+    assert!(
+        bounds_of(&app, "tab-a").origin.y < px(32.0),
+        "projected before unmount"
+    );
+
+    // Unmount entire `<DockScope>` + `<DockTabBar>` + `<DockArea>` subtree:
+    // `DockArea`'s owner disposes `self.refs` before `<DockTabBar>`'s cleanup runs.
+    app.press("id:toggle-scope").unwrap();
+    app.wait_for("text:Scope unmounted").unwrap();
+
+    // Remount cleanly and verify projection works again.
+    app.press("id:toggle-scope").unwrap();
+    app.wait_for("text:Scope mounted").unwrap();
+    app.wait_for("Tab a").unwrap();
+    assert!(
+        bounds_of(&app, "tab-a").origin.y < px(32.0),
+        "projected again after remount"
+    );
+}
+
 // --- 4. Native Desktop Floating Window + MoveDrag (with/without Alt) --------
 
 #[component]

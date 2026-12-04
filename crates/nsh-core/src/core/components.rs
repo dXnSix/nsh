@@ -3616,20 +3616,22 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The owner a component JS made in a window JS opened renders under
-    /// when no component is above it: one per window, providing its ref,
-    /// so [`crate::element::desktop::current_window`] is that window (its
-    /// title bar area, its dialogs). `None` in the main window.
-    fn js_window_owner(&mut self, host: NodeId) -> Option<crate::element::Owner> {
+    /// The owner and ref of a window JS opened around `host`, created once per
+    /// window so [`crate::element::desktop::current_window`] finds that window.
+    /// `None` in the main window.
+    fn js_window_entry(
+        &mut self,
+        host: NodeId,
+    ) -> Option<(crate::element::Owner, crate::element::desktop::WindowRef)> {
         let key = self.key(host).ok()?;
         let window = self.key_window(key);
         if window == ROOT_ID {
             return None;
         }
-        if let Some((owner, _)) = self.components.js_windows.get(&window)
+        if let Some((owner, this)) = self.components.js_windows.get(&window)
             && owner.is_live()
         {
-            return Some(*owner);
+            return Some((*owner, this.clone()));
         }
         let id = self
             .window_ids
@@ -3643,8 +3645,25 @@ impl<M: TextEngine> Core<M> {
             .unwrap_or_default();
         let (owner, this) =
             crate::element::desktop::js_window(&id, window, &self.components.executor, reported);
-        self.components.js_windows.insert(window, (owner, this));
-        Some(owner)
+        self.components
+            .js_windows
+            .insert(window, (owner, this.clone()));
+        Some((owner, this))
+    }
+
+    /// The owner a component JS made in a window JS opened renders under
+    /// when no component is above it: one per window, providing its ref,
+    /// so [`crate::element::desktop::current_window`] is that window (its
+    /// title bar area, its dialogs). `None` in the main window.
+    fn js_window_owner(&mut self, host: NodeId) -> Option<crate::element::Owner> {
+        self.js_window_entry(host).map(|(owner, _)| owner)
+    }
+
+    /// The [`crate::element::desktop::WindowRef`] of a window JS opened around
+    /// `host`, for live adopted component owners that lack a matching ref in
+    /// context. `None` in the main window.
+    fn js_window_ref(&mut self, host: NodeId) -> Option<crate::element::desktop::WindowRef> {
+        self.js_window_entry(host).map(|(_, this)| this)
     }
 
     /// The host of the component that runs once whose owner is `owner`, or
@@ -3724,13 +3743,30 @@ impl<M: TextEngine> Core<M> {
                     return None;
                 }
                 let (owner, keeper) = self.view_owner(host);
-                let (owner, keeper) = if owner.is_live() {
+                let live_owner = owner.is_live();
+                let (owner, keeper) = if live_owner {
                     (owner, keeper)
                 } else {
                     let window = self.js_window_owner(host).unwrap_or(owner);
                     (window, window)
                 };
                 inner.adopt(owner, keeper);
+                // When `host` lives inside a non-root window (e.g. JS `<Window>`)
+                // and its adopted live parent owner (such as a JS-tied
+                // `ScreenScope` owner created under `Owner::detached()`) lacks a
+                // matching `WindowRef` in context, provide that window's ref on
+                // the component's view owner while preserving existing context.
+                if live_owner
+                    && let Some(window) = self
+                        .key(host)
+                        .ok()
+                        .map(|k| self.key_window(k))
+                        .filter(|&w| w != ROOT_ID)
+                    && !inner.has_window_context(window)
+                    && let Some(window_ref) = self.js_window_ref(host)
+                {
+                    inner.set_window(window_ref);
+                }
                 // A view that fails shows nothing.
                 caught(|| inner.view()).unwrap_or_else(|message| {
                     failure = Some(message);

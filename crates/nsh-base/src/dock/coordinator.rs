@@ -217,7 +217,9 @@ pub(crate) fn register_surface(reg: SurfaceRegistration) {
         let Some(global) = nsh_core::element::try_global::<DockCoordinatorGlobal>() else {
             return;
         };
-        let c = global.get_untracked().0;
+        let Some(c) = untracked(|| global.try_get()).map(|g| g.0) else {
+            return;
+        };
         let mut inner = c.inner.borrow_mut();
         inner.surfaces.retain(|s| s.surface_id != surface_id);
     });
@@ -229,7 +231,9 @@ pub(crate) fn set_ghost_window_node(area_id: u64, node: Option<nsh_core::NodeId>
     let Some(global) = nsh_core::element::try_global::<DockCoordinatorGlobal>() else {
         return;
     };
-    let c = global.get_untracked().0;
+    let Some(c) = untracked(|| global.try_get()).map(|g| g.0) else {
+        return;
+    };
     let mut inner = c.inner.borrow_mut();
     match node {
         Some(n) => {

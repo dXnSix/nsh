@@ -975,7 +975,7 @@ fn native_tear_off_ghost(a: AreaCx) -> AnyElement {
                 ghost_win_ref.replace(Some(win_ref.clone()));
                 coordinator::set_ghost_window_node(a.id, win_ref.node_id());
                 cleanup(move || {
-                    ghost_win_ref.replace(None);
+                    ghost_win_ref.try_with(|slot| *slot = None);
                     coordinator::set_ghost_window_node(a.id, None);
                 });
                 view()

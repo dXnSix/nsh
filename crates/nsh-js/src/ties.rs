@@ -45,13 +45,16 @@ const MAX_DEPTH: usize = 4096;
 /// A JS owner: its node and the node's generation.
 type Key = (u32, u32);
 
-/// A tied owner, and whether it was made in the eager children of a Rust
-/// component (whose view was not made then): the Rust components made under
-/// it are left to the core.
+/// A tied owner, and the nearest Rust component host whose eager children it
+/// was made in (whose view was not made yet when this tie was created): Rust
+/// components made directly under this tie are left to the core (since this
+/// owner sits outside that component's `children_owner`), while new ties
+/// created lazily after that host renders dynamically drop the eager marker
+/// once `rust::children_owner(host)` becomes `Some`.
 #[derive(Clone, Copy)]
 struct Tie {
     owner: Owner,
-    in_eager: bool,
+    eager_host: Option<NodeId>,
 }
 
 /// The VM's ties: the core's Rust graph, the tied owners and the JS owners
@@ -133,11 +136,11 @@ pub(crate) fn with_owner(cx: *mut JsContext, f: &mut dyn FnMut()) {
 /// The nearest owner at or above JS owner `id` that the Rust code under it
 /// sees the context of: a tied owner, or where a Rust component placed the
 /// children made under it. Eager children of a Rust component (its place
-/// known, its view not made yet) are passed, and the result says so
-/// (`in_eager`); with none found, no owner. In a call's entry.
+/// known, its view not made yet) are passed, and the result records that host
+/// (`eager_host`); with none found, no owner. In a call's entry.
 fn nearest(cx: *mut JsContext, mut id: u32) -> Option<Tie> {
     let ties = ties(cx);
-    let mut in_eager = false;
+    let mut eager_host: Option<NodeId> = None;
     for _ in 0..MAX_DEPTH {
         // SAFETY: short reads of the graph.
         if !unsafe { reactive::graph(cx) }.is_live_owner(id) {
@@ -148,22 +151,24 @@ fn nearest(cx: *mut JsContext, mut id: u32) -> Option<Tie> {
         if let Some(tie) = tie.filter(|t| t.owner.is_live()) {
             return Some(Tie {
                 owner: tie.owner,
-                in_eager: tie.in_eager || in_eager,
+                eager_host: eager_host.or(tie.eager_host),
             });
         }
         let place = ties.places.borrow().get(&k).copied();
         if let Some(host) = place {
             match rust::children_owner(host) {
-                Some(owner) => return Some(Tie { owner, in_eager }),
-                None => in_eager = true,
+                Some(owner) => return Some(Tie { owner, eager_host }),
+                None => {
+                    eager_host.get_or_insert(host);
+                }
             }
         }
         // SAFETY: a short read of the graph.
         id = unsafe { reactive::graph(cx) }.parent(id);
     }
-    in_eager.then(|| Tie {
+    eager_host.map(|host| Tie {
         owner: Owner::detached(),
-        in_eager,
+        eager_host: Some(host),
     })
 }
 
@@ -178,12 +183,18 @@ fn tied(cx: *mut JsContext, id: u32) -> Tie {
     // From `id` itself: it may be where a component's children are made.
     let parent = nearest(cx, id).unwrap_or(Tie {
         owner: Owner::detached(),
-        in_eager: false,
+        eager_host: None,
     });
     let (owner, ()) = parent.owner.run(|| create_root(|| ()));
     let tie = Tie {
         owner,
-        in_eager: parent.in_eager,
+        // Re-check `children_owner` dynamically: once an enclosing eager host
+        // has rendered its view, a new tie made later (e.g. inside a lazy
+        // `renderPanel` callback) is no longer inside an unrendered eager
+        // subtree, so components created under it inherit its context normally.
+        eager_host: parent
+            .eager_host
+            .filter(|&host| rust::children_owner(host).is_none()),
     };
     ties(cx).owners.borrow_mut().insert(k, tie);
     // It goes with the JS owner (the one current: `id`).
@@ -261,7 +272,7 @@ pub(crate) fn place_component(cx: *mut JsContext, host: NodeId) {
         return;
     };
     if let Some(tie) = nearest(cx, reactive::current_owner(cx))
-        && !tie.in_eager
+        && tie.eager_host.is_none()
         && tie.owner.is_live()
     {
         rust::set_component_owner(host, tie.owner);
@@ -336,4 +347,189 @@ unsafe extern "C" fn unplace(
         ties.places.borrow_mut().remove(&k);
     }
     UNDEFINED
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use nsh_core::{
+        ApproxTextEngine, Core, NodeId, Op, Prop, ROOT_ID, Tag,
+        element::{
+            Children, Component, IntoElement, NoEvent, ParentElement as _, Registry, Scope,
+            provide_context, use_context, view,
+        },
+        geometry::{px, size},
+    };
+
+    use super::*;
+    use crate::Host;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ScopeLabel(&'static str);
+
+    thread_local! {
+        static PROBED_SCOPES: RefCell<Vec<(NodeId, Option<ScopeLabel>)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    struct EagerScope;
+
+    impl Component for EagerScope {
+        type Props = ();
+        type Event = NoEvent;
+
+        fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+            provide_context(ScopeLabel("eager-scope"));
+            view().child(Children::default())
+        }
+    }
+
+    struct ScopeProbe;
+
+    impl Component for ScopeProbe {
+        type Props = ();
+        type Event = NoEvent;
+
+        fn view(_: (), scope: Scope<NoEvent>) -> impl IntoElement {
+            let label = use_context::<ScopeLabel>();
+            PROBED_SCOPES.with(|s| s.borrow_mut().push((scope.__host(), label)));
+            view()
+        }
+    }
+
+    #[test]
+    fn lazy_render_under_eager_parent_places_components_once_eager_host_renders() {
+        PROBED_SCOPES.with(|s| s.borrow_mut().clear());
+
+        let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+        let mut registry = Registry::new();
+        registry.register::<EagerScope>();
+        registry.register::<ScopeProbe>();
+        core.set_components(registry);
+
+        let host = Host::new().unwrap();
+        host.set_rust_runtime(Some(core.runtime_handle()));
+
+        let eager_host: NodeId = 10;
+        let dock_area_host: NodeId = 20;
+        let floating_tab_bar_host: NodeId = 30;
+        let resizable_group_host: NodeId = 40;
+
+        // 1. Before `EagerScope` renders (`children_owner(eager_host) == None`):
+        //    - JS `Studio` creates a tied owner (`studio`).
+        //    - `EagerScope` marks `JS_EagerChildren` in `ties.places`.
+        //    - `Workspace` calls `with_owner` synchronously under `JS_EagerChildren`,
+        //      capturing `eager_host = Some(10)`.
+        //    - Synchronously creating `<DockArea>` (`dock_area_host = 20`) under
+        //      `JS_Workspace` skips `set_component_owner` so Core places it under
+        //      `EagerScope` (`eager-scope`).
+        let mut workspace_js_owner = 0u32;
+        host.with_raw_cx(|cx| {
+            let (_studio_root, ()) = reactive::with_root_under(cx, 0, || {
+                with_owner(cx, &mut || {
+                    provide_context(ScopeLabel("studio"));
+                });
+                let (_eager_children_root, ()) =
+                    reactive::with_root_under(cx, reactive::current_owner(cx), || {
+                        let k = key(cx, reactive::current_owner(cx));
+                        ties(cx).places.borrow_mut().insert(k, eager_host);
+
+                        let (ws_root, ()) =
+                            reactive::with_root_under(cx, reactive::current_owner(cx), || {
+                                with_owner(cx, &mut || {
+                                    // `useViewModel` in Workspace before EagerScope renders.
+                                });
+                                place_component(cx, dock_area_host);
+                            });
+                        workspace_js_owner = ws_root;
+                    });
+            });
+        });
+
+        // 2. Mount and commit `EagerScope` with eager child `dock_area_host`.
+        for op in [
+            Op::Create {
+                id: eager_host,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: eager_host,
+                prop: Prop::Component(std::any::type_name::<EagerScope>().into()),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: eager_host,
+                before: None,
+            },
+            Op::Create {
+                id: dock_area_host,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: dock_area_host,
+                prop: Prop::Component(std::any::type_name::<ScopeProbe>().into()),
+            },
+            Op::Insert {
+                parent: eager_host,
+                child: dock_area_host,
+                before: None,
+            },
+        ] {
+            core.apply(op).unwrap();
+        }
+        let _ = core.commit().unwrap();
+
+        // 3. After `EagerScope` has rendered (`children_owner(eager_host)` is `Some`):
+        //    - A component created directly under `JS_Workspace` without a new
+        //      `with_owner` (e.g. `<DockTabBar>` in `renderFloatingHeader`) STILL
+        //      skips `set_component_owner` so it inherits `EagerScope`'s context.
+        //    - A lazy `renderPanel` child (`DocumentWorkspace`) under `JS_Workspace`
+        //      that calls `with_owner` (`useDocumentScreen()`) dynamically drops the
+        //      stale `eager_host` marker and places `<ResizablePanelGroup>` under
+        //      `DocumentWorkspace`'s own tied owner (`document-screen`)!
+        host.with_raw_cx(|cx| {
+            let (_header_root, ()) = reactive::with_root_under(cx, workspace_js_owner, || {
+                place_component(cx, floating_tab_bar_host);
+            });
+            let (_panel_root, ()) = reactive::with_root_under(cx, workspace_js_owner, || {
+                with_owner(cx, &mut || {
+                    provide_context(ScopeLabel("document-screen"));
+                });
+                place_component(cx, resizable_group_host);
+            });
+        });
+
+        for (id, parent) in [
+            (floating_tab_bar_host, eager_host),
+            (resizable_group_host, eager_host),
+        ] {
+            for op in [
+                Op::Create { id, tag: Tag::View },
+                Op::SetProp {
+                    id,
+                    prop: Prop::Component(std::any::type_name::<ScopeProbe>().into()),
+                },
+                Op::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ] {
+                core.apply(op).unwrap();
+            }
+        }
+        let _ = core.commit().unwrap();
+
+        let mut probed = PROBED_SCOPES.with(|s| s.borrow().clone());
+        probed.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            probed,
+            vec![
+                (dock_area_host, Some(ScopeLabel("eager-scope"))),
+                (floating_tab_bar_host, Some(ScopeLabel("eager-scope"))),
+                (resizable_group_host, Some(ScopeLabel("document-screen"))),
+            ]
+        );
+    }
 }

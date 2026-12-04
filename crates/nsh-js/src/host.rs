@@ -766,6 +766,11 @@ impl Host {
             .with(|cx| crate::ties::set_runtime(cx.as_raw().as_ptr(), runtime));
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_raw_cx<R>(&self, f: impl FnOnce(*mut rquickjs::qjs::JSContext) -> R) -> R {
+        self.cx.with(|ctx| f(ctx.as_raw().as_ptr()))
+    }
+
     /// Whether `<Each>` leaves the rows the core may cull unrendered, as
     /// placeholders, until the core asks for them (`content_culling`);
     /// off by default. Set before evaluating the bundle.

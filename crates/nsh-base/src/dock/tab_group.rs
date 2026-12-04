@@ -724,10 +724,10 @@ impl AreaCx {
     /// making them lives.
     pub(crate) fn register(self, refs: GroupRefs) {
         let mine = refs.tabs.clone();
-        self.refs.with(|all| all.push(refs));
+        self.refs.try_with(|all| all.push(refs));
         cleanup(move || {
             self.refs
-                .with(|all| all.retain(|r| !Rc::ptr_eq(&r.tabs, &mine)));
+                .try_with(|all| all.retain(|r| !Rc::ptr_eq(&r.tabs, &mine)));
         });
     }
 

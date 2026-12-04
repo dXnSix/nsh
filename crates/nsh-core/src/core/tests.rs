@@ -64947,4 +64947,133 @@ mod cross_window_drag_and_reparenting {
         c.component_event(ROOT_ID, EventKind::Touch, &touch);
         assert_eq!(RESPONDER_SCREEN.with(|s| *s.borrow()), Some(Some(screen_pt)));
     }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ScreenScopeTag(&'static str);
+
+    thread_local! {
+        static WINDOW_CTX_PROBE: RefCell<Option<(Option<ScreenScopeTag>, String, Option<NodeId>)>> =
+            const { RefCell::new(None) };
+        static WINDOW_CTX_DOCK_DRAG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[component]
+    fn WindowAndContextProbe() -> impl IntoElement {
+        let tag = crate::element::use_context::<ScreenScopeTag>();
+        let win = current_window();
+        WINDOW_CTX_PROBE.with(|slot| {
+            *slot.borrow_mut() = Some((tag, win.id().to_owned(), win.node_id()));
+        });
+        win.on_dock_drag(|e| {
+            WINDOW_CTX_DOCK_DRAG.with(|log| log.borrow_mut().push(e.token.clone()));
+        });
+        view()
+    }
+
+    #[test]
+    fn js_window_adopted_live_owner_receives_window_ref_while_preserving_context() {
+        WINDOW_CTX_PROBE.with(|slot| *slot.borrow_mut() = None);
+        WINDOW_CTX_DOCK_DRAG.with(|log| log.borrow_mut().clear());
+
+        let mut c = core();
+        c.set_environment(Environment {
+            os: Os::Windows,
+            ..Default::default()
+        });
+        let mut registry = Registry::new();
+        registry.register::<WindowAndContextProbe>();
+        c.set_components(registry);
+
+        let studio_win: NodeId = 10;
+        let comp_host: NodeId = 20;
+
+        // Open a JS-managed `<Window id="studio">` at `studio_win`.
+        let open = crate::desktop::OpenWindow {
+            options: crate::desktop::WindowOptions::new("studio"),
+            ..Default::default()
+        };
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: studio_win,
+                    tag: Tag::Modal,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: studio_win,
+                    before: None,
+                },
+                Op::Command {
+                    id: studio_win,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+                },
+            ],
+        );
+        let _ = c.commit().unwrap();
+
+        // Simulate JS `useScreenScope()` creating a live detached owner with
+        // custom context and no `WindowRef`, then placing a Rust component
+        // (`<DockArea>`) under that tied owner inside `studio_win`.
+        let tied_owner = {
+            let _entered = c.components.runtime.enter();
+            let (owner, ()) = crate::element::Owner::detached().run(|| {
+                crate::element::create_root(|| {
+                    crate::element::provide_context(ScreenScopeTag("studio-scope"));
+                })
+            });
+            crate::element::reactive::set_component_owner(comp_host, owner);
+            owner
+        };
+
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: comp_host,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: comp_host,
+                    prop: Prop::Component(std::any::type_name::<WindowAndContextProbe>().into()),
+                },
+                Op::Insert {
+                    parent: studio_win,
+                    child: comp_host,
+                    before: None,
+                },
+            ],
+        );
+        let _ = c.commit().unwrap();
+
+        assert_eq!(
+            WINDOW_CTX_PROBE.with(|slot| slot.borrow().clone()),
+            Some((
+                Some(ScreenScopeTag("studio-scope")),
+                "studio".to_owned(),
+                Some(studio_win),
+            )),
+            "component adopted under a live tied owner inside a JS <Window> must see both its existing context and the JS window's WindowRef"
+        );
+
+        // Verify `WindowEvent::DockDrag` dispatched on `studio_win` reaches
+        // `current_window().on_dock_drag(...)` registered by the component.
+        c.component_event(
+            studio_win,
+            EventKind::Window,
+            &EventPayload::Window(Box::new(WindowEvent::DockDrag {
+                phase: DragPhase::Move,
+                token: "dock:studio-main:1".into(),
+                local: Some(point(px(24.0), px(12.0))),
+                modifiers: Modifiers::default(),
+            })),
+        );
+        assert_eq!(
+            WINDOW_CTX_DOCK_DRAG.with(|log| log.borrow().clone()),
+            vec!["dock:studio-main:1"]
+        );
+
+        let _entered = c.components.runtime.enter();
+        tied_owner.dispose();
+    }
 }

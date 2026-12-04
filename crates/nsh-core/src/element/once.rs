@@ -94,6 +94,9 @@ struct OnceState {
     /// context its view reads ([`Self::adopt`]).
     keeper: Owner,
     host: NodeId,
+    /// Optional JS `<Window>` ref to provide on this component's view owner
+    /// when adopted under a live owner that lacks a matching `WindowRef`.
+    window: Option<super::desktop::WindowRef>,
 }
 
 impl<C: Component> OnceInstance<C> {
@@ -108,6 +111,7 @@ impl<C: Component> OnceInstance<C> {
                 lifetime: Owner::detached(),
                 keeper: Owner::detached(),
                 host: 0,
+                window: None,
             },
             _component: PhantomData,
         }
@@ -133,7 +137,15 @@ impl OnceState {
             return ElNode::empty_view();
         }
         let host = self.host;
-        let (owner, node) = self.parent.run(|| super::create_root(|| make(host)));
+        let window = self.window.take();
+        let (owner, node) = self.parent.run(|| {
+            super::create_root(|| {
+                if let Some(window) = window {
+                    super::provide_context(window);
+                }
+                make(host)
+            })
+        });
         // Placement can adopt another context, but the creating run owns its
         // lifetime: the view goes with the run, before what the run made
         // (state its view may read), as a component a run makes goes in
@@ -270,6 +282,20 @@ impl<C: Component> super::component::AnyInstance for OnceInstance<C> {
 
     fn adopt(&mut self, parent: Owner, keeper: Owner) {
         self.state.adopt(parent, keeper);
+    }
+
+    fn has_window_context(&self, window: NodeId) -> bool {
+        self.state.parent.is_live()
+            && self.state.parent.run(|| {
+                super::use_context::<super::desktop::WindowRef>()
+                    .is_some_and(|existing| existing.node_id().is_none_or(|id| id == window))
+            })
+    }
+
+    fn set_window(&mut self, window: super::desktop::WindowRef) {
+        if self.state.owner.is_none() {
+            self.state.window = Some(window);
+        }
     }
 
     fn place(&mut self, host: NodeId, parent: Owner) {

@@ -1281,11 +1281,11 @@ impl AreaCx {
     /// Registers a native floating window's `WindowRef` while mounted.
     pub(crate) fn register_native_window(self, id: SharedString, win: WindowRef) {
         let key = id.clone();
-        self.native_windows.with(|map| {
+        self.native_windows.try_with(|map| {
             map.insert(id, win);
         });
         cleanup(move || {
-            self.native_windows.with(|map| {
+            self.native_windows.try_with(|map| {
                 map.remove(&key);
             });
         });
