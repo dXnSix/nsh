@@ -562,6 +562,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             parent: Cell::new(None),
             placement: Placement::default(),
             composes: Cell::new(false),
+            had_composed: Cell::new(false),
             composed: RefCell::new(None),
             composed_window: Cell::new(None),
         })),
@@ -836,6 +837,10 @@ struct ComponentItem {
     placement: Placement,
     /// The component brings a visual ([`NativeComponent::composed`]).
     composes: Cell<bool>,
+    /// True once this component has ever successfully supplied a composed
+    /// visual: prevents transient cross-window rebind failures from permanently
+    /// disabling `composes`.
+    had_composed: Cell<bool>,
     /// Its visual and the composition it is in, once its view was drawn in
     /// a window (kept: the window composes while it holds it).
     composed: RefCell<Option<(Rc<Composition>, IDCompositionVisual2)>>,
@@ -889,7 +894,12 @@ impl ComponentItem {
             return true;
         }
         let previous = self.composed_window.take();
-        let had_old = self.composed.borrow_mut().take().is_some();
+        let had_old = if let Some((old_comp, old_visual)) = self.composed.borrow_mut().take() {
+            old_comp.detach_visual(&old_visual);
+            true
+        } else {
+            false
+        };
         if had_old {
             if let Ok(mut component) = self.component.try_borrow_mut()
                 && let Some(component) = component.as_mut()
@@ -911,8 +921,10 @@ impl ComponentItem {
             Ok(c) => c,
             Err(err) => {
                 log::warn!("native: a component cannot compose: {err}");
-                self.composes.set(false);
-                // The next frame draws it instead.
+                if !self.had_composed.get() {
+                    self.composes.set(false);
+                }
+                // The next frame draws it instead (or retries on rebind).
                 view.changed();
                 return false;
             }
@@ -925,10 +937,13 @@ impl ComponentItem {
             return false;
         };
         let Some(visual) = component.visual(composition.device()) else {
-            self.composes.set(false);
+            if !self.had_composed.get() {
+                self.composes.set(false);
+            }
             view.changed();
             return false;
         };
+        self.had_composed.set(true);
         *self.composed.borrow_mut() = Some((composition, visual));
         self.composed_window.set(Some(target));
         // The window draws again with it in its composition.
@@ -938,7 +953,9 @@ impl ComponentItem {
 
     fn close(&self) {
         self.composed_window.set(None);
-        self.composed.borrow_mut().take();
+        if let Some((old_comp, old_visual)) = self.composed.borrow_mut().take() {
+            old_comp.detach_visual(&old_visual);
+        }
         if let Some(hwnd) = self.window.take() {
             // SAFETY: plain calls on a window the component made; it
             // destroys it when it drops.
@@ -1022,7 +1039,9 @@ impl Hosted for ComponentItem {
                 {
                     // The old window painted before the new window: detach the old
                     // composition cleanly and trigger the new window to re-bind.
-                    self.composed.borrow_mut().take();
+                    if let Some((old_comp, old_visual)) = self.composed.borrow_mut().take() {
+                        old_comp.detach_visual(&old_visual);
+                    }
                     self.composed_window.set(None);
                     view.changed();
                 }
@@ -1137,7 +1156,9 @@ pub(crate) fn window_closing(surface: &Surface, hwnd: HWND) {
     for item in components {
         if item.composed_window.get().is_some_and(|(_, h)| h == hwnd) {
             item.composed_window.set(None);
-            item.composed.borrow_mut().take();
+            if let Some((old_comp, old_visual)) = item.composed.borrow_mut().take() {
+                old_comp.detach_visual(&old_visual);
+            }
             if let Ok(mut component) = item.component.try_borrow_mut()
                 && let Some(component) = component.as_mut()
             {
@@ -1555,6 +1576,7 @@ mod tests {
             parent: Cell::new(None),
             placement: Placement::default(),
             composes: Cell::new(false),
+            had_composed: Cell::new(false),
             composed: RefCell::new(None),
             composed_window: Cell::new(None),
         }

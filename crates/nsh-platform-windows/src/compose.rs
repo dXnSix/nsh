@@ -45,7 +45,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
 use windows::{
@@ -111,11 +111,36 @@ impl Placement {
     }
 }
 
+thread_local! {
+    /// One UI-thread DirectComposition device shared across every window's
+    /// [`Composition`] so caller-provided visuals and shared surfaces (e.g.
+    /// `NativeComponent` visuals) can move between windows on the same device
+    /// without recreation. Automatically released when the last `Composition`
+    /// on this thread drops.
+    static SHARED_DEVICE: RefCell<Weak<IDCompositionDesktopDevice>> = const { RefCell::new(Weak::new()) };
+}
+
+/// Returns the UI thread's shared DirectComposition device, creating it when
+/// no live [`Composition`] currently holds one.
+fn shared_device() -> Result<Rc<IDCompositionDesktopDevice>> {
+    SHARED_DEVICE.with(|cell| {
+        if let Some(device) = cell.borrow().upgrade() {
+            return Ok(device);
+        }
+        // SAFETY: plain DirectComposition call on this thread; no rendering
+        // device (only swap chains and caller visuals are composed).
+        let device: IDCompositionDesktopDevice = unsafe { DCompositionCreateDevice2(None)? };
+        let device = Rc::new(device);
+        *cell.borrow_mut() = Rc::downgrade(&device);
+        Ok(device)
+    })
+}
+
 /// The DirectComposition tree of one surface's window. Made with its first
 /// web view or composed component, gone with the last (each [`Portal`],
 /// and each composed component's item, holds it).
 pub(crate) struct Composition {
-    device: IDCompositionDesktopDevice,
+    device: Rc<IDCompositionDesktopDevice>,
     /// The window, and the target on it: in its lower slot, or in its
     /// upper one while it shows backdrops ([`Composition::backdrops_placed`]).
     hwnd: HWND,
@@ -168,10 +193,10 @@ impl Composition {
     /// A composition for `hwnd` (above its swap chain, below its child
     /// windows).
     pub(crate) fn new(hwnd: HWND) -> Result<Rc<Composition>> {
-        // SAFETY: plain DirectComposition calls on objects made here; no
-        // rendering device (only swap chains are composed).
+        let device = shared_device()?;
+        // SAFETY: plain DirectComposition calls on the shared UI-thread device;
+        // multiple `CreateTargetForHwnd` targets on one device are supported.
         unsafe {
-            let device: IDCompositionDesktopDevice = DCompositionCreateDevice2(None)?;
             let target = device.CreateTargetForHwnd(hwnd, false)?;
             let root = device.CreateVisual()?;
             target.SetRoot(&root)?;
@@ -407,12 +432,42 @@ impl Composition {
                 for visual in &order {
                     // Above the one added before it: with no reference,
                     // `insertAbove` puts a visual below all its siblings.
-                    let _ = self.root.AddVisual(visual, true, below);
-                    below = Some(visual);
+                    if let Err(err) = self.root.AddVisual(visual, true, below) {
+                        log::warn!("compose: AddVisual failed: {err}");
+                    } else {
+                        below = Some(visual);
+                    }
                 }
                 *self.order.borrow_mut() = order;
             }
         }
+    }
+
+    /// Detaches `visual` from this composition's root immediately so the same
+    /// visual can be attached to another window's [`Composition`] on the shared
+    /// DirectComposition device without `DCOMPOSITION_ERROR_ALREADY_CONNECTED`,
+    /// or cleanly removed when a composed item closes.
+    ///
+    /// Returns `true` if `visual` was present in `self.order`.
+    pub(crate) fn detach_visual(&self, visual: &IDCompositionVisual2) -> bool {
+        let removed = {
+            let mut order = self.order.borrow_mut();
+            let before = order.len();
+            order.retain(|v| v.as_raw() != visual.as_raw());
+            order.len() != before
+        };
+        if removed {
+            *self.last_layers.borrow_mut() = None;
+        }
+        // SAFETY: plain DirectComposition call on the live root visual on its
+        // thread. Calling `RemoveVisual` is safe even if the visual was not
+        // currently parented here.
+        let dcomp_removed = unsafe { self.root.RemoveVisual(visual) }.is_ok();
+        if removed || dcomp_removed {
+            // SAFETY: plain call on the live device, on its thread.
+            let _ = unsafe { self.device.Commit() };
+        }
+        removed
     }
 
     /// Commits pending DirectComposition visual updates (placements, clips,
@@ -649,6 +704,21 @@ impl Composition {
     }
 }
 
+impl Drop for Composition {
+    fn drop(&mut self) {
+        // Detach all visuals from this window's root and clear its target so
+        // any caller-owned visual on the shared DirectComposition device is
+        // never left parented to a torn-down window root.
+        // SAFETY: plain calls on the live DirectComposition objects on their
+        // thread.
+        unsafe {
+            let _ = self.root.RemoveAllVisuals();
+            let _ = self.target.get_mut().SetRoot(None);
+            let _ = self.device.Commit();
+        }
+    }
+}
+
 /// A swap chain for composition of `size` pixels, premultiplied, made with
 /// `flags` (a window's base: [`gfx::SWAP_CHAIN_FLAGS`], paced; a layer's:
 /// none, presented with the base).
@@ -815,6 +885,13 @@ impl Portal {
     /// is drawn again (the next arrangement leaves it out).
     pub(crate) fn hidden(&self) {
         self.applied.set(None);
+    }
+}
+
+#[cfg_attr(not(feature = "webview"), allow(dead_code))]
+impl Drop for Portal {
+    fn drop(&mut self) {
+        self._composition.detach_visual(&self.outer);
     }
 }
 
@@ -1060,5 +1137,77 @@ mod tests {
         }
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn shared_device_reparents_visual_across_windows() {
+        let (app_a, comp_a) = see_through();
+        let (app_b, comp_b) = see_through();
+        assert_eq!(
+            comp_a.device().as_raw(),
+            comp_b.device().as_raw(),
+            "all Composition instances on the UI thread must share one IDCompositionDesktopDevice"
+        );
+
+        // SAFETY: plain DirectComposition calls on the live shared device and roots.
+        let visual = unsafe { comp_a.device().CreateVisual() }.unwrap();
+
+        // Attach to Window A's composition.
+        comp_a.arrange(std::slice::from_ref(&visual), &[]);
+        comp_a.commit();
+
+        // DirectComposition rejects attaching an already-parented visual to Window B.
+        // SAFETY: plain call on the live root visual.
+        assert!(
+            unsafe { comp_b.root.AddVisual(&visual, true, None) }.is_err(),
+            "DirectComposition must reject adding a visual still parented to Window A"
+        );
+
+        // Detaching from Window A removes it from `order` and from `comp_a.root`
+        // so Window B can adopt the exact same visual cleanly.
+        assert!(comp_a.detach_visual(&visual));
+        assert!(!comp_a.detach_visual(&visual));
+        comp_b.arrange(std::slice::from_ref(&visual), &[]);
+        comp_b.commit();
+
+        // Confirm `visual` is genuinely parented under `comp_b.root`, then
+        // round-trip it back to Window A (dock-back path).
+        // SAFETY: plain call on the live root visual.
+        assert!(
+            unsafe { comp_b.root.RemoveVisual(&visual) }.is_ok(),
+            "visual must have been genuinely attached to Window B's root"
+        );
+        // Re-add into Window B via arrange, then detach cleanly and return to Window A.
+        comp_b.order.borrow_mut().clear();
+        comp_b.arrange(std::slice::from_ref(&visual), &[]);
+        comp_b.commit();
+        assert!(comp_b.detach_visual(&visual));
+
+        comp_a.arrange(std::slice::from_ref(&visual), &[]);
+        comp_a.commit();
+        // SAFETY: plain call on the live root visual.
+        assert!(
+            unsafe { comp_a.root.RemoveVisual(&visual) }.is_ok(),
+            "visual must re-attach cleanly to Window A's root on dock-back"
+        );
+
+        let hwnd_a = app_a.hwnd();
+        let hwnd_b = app_b.hwnd();
+        drop(visual);
+        drop(comp_a);
+        drop(comp_b);
+        drop(app_a);
+        drop(app_b);
+        // SAFETY: the test's own windows.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd_a);
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd_b);
+        }
+        SHARED_DEVICE.with(|cell| {
+            assert!(
+                cell.borrow().upgrade().is_none(),
+                "shared DirectComposition device must drop once the last Composition drops"
+            );
+        });
     }
 }
