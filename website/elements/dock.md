@@ -147,6 +147,7 @@ content go when the panel leaves the layout (`onPanelRemove`).
 | `zoomable` | `true` | Its group may zoom while it is displayed. |
 | `visible` | `true` | It shows. A hidden panel keeps its place and comes back there; a group or split whose panels are all hidden takes no room. |
 | `placements` | every region | The regions it may be dropped in or moved to (`"center"`, `"left"`, `"right"`, `"bottom"`). A drag shows no drop indicator where it may not go, and its release does nothing there; `addPanel`, `movePanel` and `splitAt` refuse it and log a warning. Removing or closing it, and the layout the app passes, are not checked. |
+| `floatable` | `true` (when floating enabled) | Whether this panel may be torn off into a floating window. |
 
 Keep documents in the center and tool panels on the edges:
 
@@ -289,6 +290,60 @@ const terminalOpen = signal(true);
 </Toggle>
 ```
 
+## Floating windows
+
+Enable Rider-style tear-off floating windows with `floating={true}` or `floating={{ enabled: true, ... }}`. Each detached floating window holds a full `DockNode` (`PaneTree`) in `layout.floating`, so users can drag multiple tabs into a floating window or split it side by side across monitors; emptying a floating window removes it automatically. Panels keep their state when moving between the main window and floating windows.
+
+- **Tear-off drag (Option A):** Dragging a floatable tab past `tearOffThreshold` (default `28` pt) outside dock bounds shows a translucent drag-ghost preview across monitors and materializes the floating window on drop (or docks immediately if dropped over any valid target).
+- **Native desktop vs. inline fake windows (`mode`):** `"auto"` (default) opens real OS windows on desktop (hidden from the OS taskbar by default via `taskbar: false`, resizable, maximizable, freely draggable across monitors; customizable per window via `floating.windowOptions(win)`) and renders z-ordered, draggable, 8-way resizable, maximizable inline fake windows on Web and Mobile (`mode: "inline"` forces inline everywhere).
+- **Re-docking & snap suppression:** Dragging a tab from a floating window always activates live drop zones across windows. Dragging a floating window by its titlebar also shows live drop zones when hovering dock edges or groups; hold **`Alt`** or **`Ctrl`** while dragging to suppress snapping and freely park the window on top of another window.
+- **Custom floating headers:** Pass `renderFloatingHeader={(win) => ...}` to render custom header chrome using `win.titleBarInsets`, `win.isNative`, `win.maximized`, and `<DockTabBar window={win.id} whenSplit="inline" />`.
+- **Multi-window coordination (`group`):** Give two or more `<DockArea group="workspace" />` components in separate `<Window>`s the same `group` string so tabs drag and dock live between all participating windows and every floating window they spawn.
+
+```tsx
+<DockScope dockId="main">
+  <TitleBar>
+    <DockTabBar dockId="main" whenSplit="inline" class="flex-row h-full" />
+  </TitleBar>
+  <DockArea
+    dockId="main"
+    group="workspace"
+    floating={{
+      enabled: true,
+      mode: "auto",
+      tearOffThreshold: 28,
+      defaultSize: { width: 720, height: 500 },
+      minSize: { width: 300, height: 200 },
+    }}
+    renderFloatingHeader={(win) => (
+      <View
+        desktop={win.isNative ? { windowDrag: true } : undefined}
+        style={{ height: win.titleBarInsets.height || 32, paddingLeft: win.titleBarInsets.left, paddingRight: win.titleBarInsets.right }}
+        class="flex-row items-center border-b border-border bg-muted"
+      >
+        <DockTabBar window={win.id} whenSplit="inline" class="flex-row h-full" />
+        <View class="flex-1" />
+        <Button desktop={{ windowDrag: false }} onPress={() => area.dockWindow(win.id)}>
+          <Text>Dock Back</Text>
+        </Button>
+      </View>
+    )}
+    layout={layout()}
+    onLayoutChange={(e) => layout.set(e.layout)}
+    renderTab={(tab) => <Text class="text-sm">{titles[tab.panel]}</Text>}
+    renderPanel={(panel) => <Editor file={panel.id} />}
+  />
+</DockScope>
+```
+
+## External tab-bar projection (`<DockScope>` & `<DockTabBar>`)
+
+Wrap a custom titlebar (or header) and its `<DockArea>` in `<DockScope>` and place `<DockTabBar>` where you want the primary tabs to appear:
+
+- `whenSplit="inline"` *(default)*: While Center (or the target `window` inside `renderFloatingHeader`) has a single tab group (or in compact mode), `<DockTabBar>` renders the live draggable tab strip in the external container and `DockArea` hides that group's redundant inline tab bar. Splitting into 2+ groups collapses `<DockTabBar>` cleanly and shows inline tab bars on each pane until merged back to 1 group.
+- `whenSplit="keepPrimary"`: Keeps hosting the primary (first) tab group inside `<DockTabBar>` while additional split panes display inline tab bars.
+- Pass an explicit `dockId` on `<DockTabBar>` and `<DockArea>` when your panels contain nested `<DockArea>`s so inner docks never claim the outer titlebar.
+
 ## Zoom
 
 A zoomed group fills the whole area until it is zoomed out or leaves the layout (`area.toggleZoom(group)`, and `area.toggleZoom()` to zoom
@@ -322,6 +377,14 @@ does not have leaves the layout as it is and logs a warning naming the method an
 | `toggleZoom(group?)` | Zooms a group in, or out when it is zoomed; without `group`, the zoomed group out. |
 | `zoomedGroup()` | `Promise<number \| null>`: the zoomed group's id. |
 | `groupOf(panel)` | `Promise<number \| null>`: the id of the tab group holding a panel. |
+| `floatPanel(panel, options?)` | Detaches `panel` into a new floating window (`{ bounds?, display?, alwaysOnTop? }`). |
+| `floatGroup(group, options?)` | Detaches every panel in tab group `group` into a new floating window. |
+| `dockPanel(panel, target?)` | Moves a floating `panel` back to `target` (`DockTarget` or `DockPlacement`), or its remembered `lastDocked` anchor. |
+| `dockWindow(windowId, target?)` | Moves every panel in floating window `windowId` back into the main dock (auto-closing the floating window). |
+| `closeFloatingWindow(windowId)` | Closes floating window `windowId` and removes its panels. |
+| `focusFloatingWindow(windowId)` | Brings floating window `windowId` to the front. |
+| `setFloatingBounds(windowId, bounds)` | Updates the bounds of floating window `windowId`. |
+| `toggleFloatingMaximize(windowId)` | Toggles maximized/normal mode for floating window `windowId`. |
 
 In Rust, `component_ref::<DockArea>()` and `.component_ref(&r)` on the area give a ref whose `r.api::<DockAreaApi>()` has
 the same methods in snake case.
@@ -386,7 +449,14 @@ rest of the area.
 | `defaultLayout` | `.default_layout(..)` | `DockAreaLayout` | an empty center | The layout at first, when `layout` is not set; the area keeps its own from then on. |
 | `locked` | `.locked(..)` | `boolean` | `false` | No tab drags, drops or closes. |
 | `compact` | `.compact(..)` | `boolean` | by width | The phone presentation (`true`) or the full one (`false`); without it, compact while the area is narrower than 600 points. |
-| `panels` | `.panels(..)` | `DockPanelOptions[]` | `[]` | What each panel allows, by key: `closable`, `zoomable`, `visible`, `placements`. |
+| `group` | `.group(..)` | `string` | none | Shared drag-and-drop group id enabling live cross-window drag & drop across multiple `<DockArea>`s and their floating windows. |
+| `dockId` | `.dock_id(..)` | `string` | `"default"` | Links this area with an external `<DockTabBar dockId="...">` inside an enclosing `<DockScope>`. |
+| `floating` | `.floating(..)` | `boolean \| DockFloatingOptions` | `false` | Enables Rider-style floating windows (`enabled`, `mode`: `"auto" \| "native" \| "inline"`, `tearOffThreshold`, `defaultSize`, `minSize`, `maxSize`, `windowOptions`). |
+| `renderFloatingHeader` | `.render_floating_header(\|win\| ..)` | `(win: DockFloatingWindowInfo) => JSX.Element` | default header | Custom header rendered at the top of each detached floating window (may contain `<DockTabBar window={win.id} />`). |
+| `floatingWindowClass`, `floatingWindowStyle` | `.floating_window_class(..)`, `.floating_window_style(\|s\| ..)` | `string`, `StyleProp<ViewStyle>` | none | Detached floating window frame styling. |
+| `floatingHeaderClass`, `floatingHeaderStyle` | `.floating_header_class(..)`, `.floating_header_style(\|s\| ..)` | `string`, `StyleProp<ViewStyle>` | none | Detached floating window header container styling. |
+| `floatingDragPreviewClass`, `floatingDragPreviewStyle` | `.floating_drag_preview_class(..)`, `.floating_drag_preview_style(\|s\| ..)` | `string`, `StyleProp<ViewStyle>` | none | Option A translucent tear-off drag-ghost preview styling. |
+| `panels` | `.panels(..)` | `DockPanelOptions[]` | `[]` | What each panel allows, by key: `closable`, `zoomable`, `visible`, `placements`, `floatable`. |
 | `renderPanel` | `.render_panel(\|panel\| ..)` | `(panel: DockPanel) => JSX.Element` | none | A panel's content, by its key (`panel.id`). |
 | `renderTab` | `.render_tab(\|tab\| ..)` | `(tab: DockTab) => JSX.Element` | the key | What a tab shows. |
 | `renderToolbar` | `.render_toolbar(\|tab\| ..)` | `(tab: DockTab) => JSX.Element` | none | The toolbar at the end of a group's tab bar, for its displayed tab: that panel's actions (a new tab, a zoom button). |

@@ -1,5 +1,5 @@
 import { signal, Text, untracked, View } from "nsh";
-import { Button, DockArea, type DockAreaLayout, type DockAreaRef } from "nsh/base";
+import { Button, DockArea, DockScope, DockTabBar, type DockAreaLayout, type DockAreaRef, type DockFloatingWindowInfo } from "nsh/base";
 import { platform, windowSize } from "nsh";
 import { Button as GalleryButton, colors, desktop, dockClasses, DockDragPreview, DockTab, dockTabCloseClass, hint, IconTile, radius, terminal, ToggleButton } from "../ui";
 
@@ -179,6 +179,7 @@ function Status(props: { children: string }) {
 export function Dock() {
   const layout = signal<DockAreaLayout>(initial());
   const locked = signal(false);
+  const titlebarTabs = signal(true);
   const last = signal("—");
   // Whether the editors' tabs offer to close them: `panels` says which
   // may close, and `renderTab` shows a close button where `closable` is.
@@ -202,6 +203,8 @@ export function Dock() {
         <Tool label="Toggle files" name="Files" toggle on={shown().left} onPress={() => area.toggleDock("left")} />
         <Tool label="Toggle terminal" name="Terminal" toggle on={shown().bottom} onPress={() => area.toggleDock("bottom")} />
         <Tool label="Lock the layout" name="Lock" toggle on={locked()} onPress={() => locked.set(!locked())} />
+        <Tool label="Project single-group tabs into header" name="Titlebar Tabs" toggle on={titlebarTabs()} onPress={() => titlebarTabs.set(!titlebarTabs())} />
+        <Tool label="Float active panel" name="Float" onPress={() => area.floatPanel(current)} />
         <Tool label="Show close buttons" name="Close" toggle on={closing()} onPress={() => closing.set(!closing())} />
         <Tool
           label="Zoom the group"
@@ -212,80 +215,139 @@ export function Dock() {
         />
         <Tool label="Reset the layout" name="Reset" onPress={() => layout.set(initial())} />
         <Text class="min-w-40 flex-1 text-right text-[13px] text-muted-foreground">
-          {hint("Hold a tab to reorder it", "Drag a tab onto another group, or to a group's edge to split it")}
+          {hint("Hold a tab to reorder it", "Drag a tab onto another group, to an edge to split, or outside to float")}
         </Text>
       </View>
       {/* One frame: the workspace and its status bar under a hairline. */}
       <View class="flex-1 overflow-hidden border border-border bg-card" style={{ borderRadius: radius.card, borderCurve: "continuous" }}>
-        <View class="flex-1 bg-inset">
-          <DockArea
-            ref={area}
-            class="flex-1"
-            layout={layout()}
-            onLayoutChange={({ layout: next }) => layout.set(next)}
-            onPanelRemove={({ panel }) => last.set(`Closed ${title(panel)}`)}
-            onPanelActiveChange={({ panel, active }) => {
-              if (!active) return;
-              current = panel;
-              last.set(`Showing ${title(panel)}`);
-            }}
-            onZoomChange={({ panel }) => zoomed.set(panel)}
-            panels={closing() ? [] : Object.keys(TITLES).map((id) => ({ id, closable: false }))}
-            onDockOpenChange={({ placement, open }) => shown.set({ ...shown(), [placement]: open })}
-            locked={locked()}
-            // The parts in the shared look: groups and docks on the inset, the
-            // handles' hairlines that stay as they are, their thumbs, pills
-            // that grow in under the pointer and further while dragged
-            // (gpui-component's), the drop target in the brand color.
-            {...dockClasses}
-            handleAccessibilityLabel="Resize"
-            renderTab={(tab) => {
-              groups.set(tab.panel, tab.group);
-              return (
-              // Sized to its title (`DockTab`): the shown tab is lit and
-              // underlined in citrus (the sidebar's selection). With a pointer,
-              // the close button fades in over the tab's end while the pointer
-              // is on it; a touch screen keeps it beside the shown tab's title.
-              <DockTab testID={`tab-${tab.panel}`} title={title(tab.panel)} active={tab.active}>
-                <If when={tab.closable && (pointer || tab.active)}>
-                  <Button onPress={() => area.closePanel(tab.panel)} accessibilityLabel={`Close ${title(tab.panel)}`} class={dockTabCloseClass}>
-                    <Text class="text-[13px] text-muted-foreground">×</Text>
-                  </Button>
-                </If>
-              </DockTab>
-              );
-            }}
-            renderDock={(dock) => (
-              <View class="h-8 flex-row items-center border-b border-line pl-3 pr-1">
-                {/* The region's name: its tab already names the panel in it. */}
-                <Text class="flex-1 text-xs font-medium text-muted-foreground">{REGIONS[dock.placement] ?? dock.placement}</Text>
-                <Button
-                  // Toggled: at compact width that dismisses the drawer, in
-                  // the full presentation it closes the open dock.
-                  onPress={() => area.toggleDock(dock.placement)}
-                  accessibilityLabel={`Hide ${DOCKS[dock.placement] ?? dock.placement}`}
-                  class="rounded-md px-2 py-0.5 hover:bg-hover active:opacity-70"
+        <DockScope dockId="gallery-dock">
+          <If when={titlebarTabs()}>
+            <View class="h-9 flex-row items-center gap-2 border-b border-line bg-card px-2">
+              <Text class="text-xs font-medium text-muted-foreground">Workspace</Text>
+              <DockTabBar dockId="gallery-dock" whenSplit="inline" class="h-full min-w-0 flex-1 flex-row items-stretch" />
+            </View>
+          </If>
+          <View class="flex-1 bg-inset">
+            <DockArea
+              ref={area}
+              dockId="gallery-dock"
+              group="gallery-dock"
+              floating={{
+                enabled: true,
+                mode: "auto",
+                tearOffThreshold: 28,
+                defaultSize: { width: 520, height: 360 },
+                minSize: { width: 260, height: 180 },
+              }}
+              floatingWindowClass="rounded-lg border border-border bg-card shadow-lg"
+              floatingHeaderClass="border-b border-line bg-card"
+              floatingDragPreviewClass="rounded-md border border-brand bg-card opacity-90"
+              renderFloatingHeader={(win: DockFloatingWindowInfo) => (
+                <View
+                  desktop={win.isNative ? { windowDrag: true } : undefined}
+                  style={{
+                    height: win.titleBarInsets.height || 32,
+                    paddingLeft: Math.max(6, win.titleBarInsets.left),
+                    paddingRight: Math.max(6, win.titleBarInsets.right),
+                  }}
+                  class="flex-1 flex-row items-center gap-2 min-w-0"
                 >
-                  <Text class="text-xs font-medium text-muted-foreground">Hide</Text>
-                </Button>
-              </View>
-            )}
-            renderDragPreview={(tab) => <DockDragPreview title={title(tab.panel)} />}
-            renderPanel={(panel) => <Panel panel={panel.id} />}
-            renderEmpty={() => (
-              <View class="flex-1 items-center justify-center gap-1">
-                <Text class="text-sm font-semibold text-foreground">Every editor is closed</Text>
-                <Text class="text-xs text-muted-foreground">Reset brings them back</Text>
-              </View>
-            )}
-          />
-        </View>
+                  <DockTabBar window={win.id} whenSplit="inline" class="h-full min-w-0 shrink flex-row items-stretch" />
+                  <View class="min-w-6 flex-1" />
+                  <Button
+                    desktop={{ windowDrag: false }}
+                    onPress={() => area.dockWindow(win.id)}
+                    accessibilityLabel="Dock Back"
+                    class="rounded-md px-2 py-0.5 hover:bg-hover active:opacity-70"
+                  >
+                    <Text class="text-xs font-medium text-muted-foreground">Dock Back</Text>
+                  </Button>
+                  <If when={!win.isNative}>
+                    <Button
+                      onPress={() => area.toggleFloatingMaximize(win.id)}
+                      accessibilityLabel={win.maximized ? "Restore" : "Maximize"}
+                      class="rounded-md px-1.5 py-0.5 hover:bg-hover active:opacity-70"
+                    >
+                      <Text class="text-xs text-muted-foreground">{win.maximized ? "❐" : "□"}</Text>
+                    </Button>
+                    <Button
+                      onPress={() => area.closeFloatingWindow(win.id)}
+                      accessibilityLabel="Close window"
+                      class="rounded-md px-1.5 py-0.5 hover:bg-hover active:opacity-70"
+                    >
+                      <Text class="text-xs text-muted-foreground">×</Text>
+                    </Button>
+                  </If>
+                </View>
+              )}
+              class="flex-1"
+              layout={layout()}
+              onLayoutChange={({ layout: next }) => layout.set(next)}
+              onPanelRemove={({ panel }) => last.set(`Closed ${title(panel)}`)}
+              onPanelActiveChange={({ panel, active }) => {
+                if (!active) return;
+                current = panel;
+                last.set(`Showing ${title(panel)}`);
+              }}
+              onZoomChange={({ panel }) => zoomed.set(panel)}
+              panels={closing() ? [] : Object.keys(TITLES).map((id) => ({ id, closable: false }))}
+              onDockOpenChange={({ placement, open }) => shown.set({ ...shown(), [placement]: open })}
+              locked={locked()}
+              // The parts in the shared look: groups and docks on the inset, the
+              // handles' hairlines that stay as they are, their thumbs, pills
+              // that grow in under the pointer and further while dragged
+              // (gpui-component's), the drop target in the brand color.
+              {...dockClasses}
+              handleAccessibilityLabel="Resize"
+              renderTab={(tab) => {
+                groups.set(tab.panel, tab.group);
+                return (
+                // Sized to its title (`DockTab`): the shown tab is lit and
+                // underlined in citrus (the sidebar's selection). With a pointer,
+                // the close button fades in over the tab's end while the pointer
+                // is on it; a touch screen keeps it beside the shown tab's title.
+                <DockTab testID={`tab-${tab.panel}`} title={title(tab.panel)} active={tab.active}>
+                  <If when={tab.closable && (pointer || tab.active)}>
+                    <Button onPress={() => area.closePanel(tab.panel)} accessibilityLabel={`Close ${title(tab.panel)}`} class={dockTabCloseClass}>
+                      <Text class="text-[13px] text-muted-foreground">×</Text>
+                    </Button>
+                  </If>
+                </DockTab>
+                );
+              }}
+              renderDock={(dock) => (
+                <View class="h-8 flex-row items-center border-b border-line pl-3 pr-1">
+                  {/* The region's name: its tab already names the panel in it. */}
+                  <Text class="flex-1 text-xs font-medium text-muted-foreground">{REGIONS[dock.placement] ?? dock.placement}</Text>
+                  <Button
+                    // Toggled: at compact width that dismisses the drawer, in
+                    // the full presentation it closes the open dock.
+                    onPress={() => area.toggleDock(dock.placement)}
+                    accessibilityLabel={`Hide ${DOCKS[dock.placement] ?? dock.placement}`}
+                    class="rounded-md px-2 py-0.5 hover:bg-hover active:opacity-70"
+                  >
+                    <Text class="text-xs font-medium text-muted-foreground">Hide</Text>
+                  </Button>
+                </View>
+              )}
+              renderDragPreview={(tab) => <DockDragPreview title={title(tab.panel)} />}
+              renderPanel={(panel) => <Panel panel={panel.id} />}
+              renderEmpty={() => (
+                <View class="flex-1 items-center justify-center gap-1">
+                  <Text class="text-sm font-semibold text-foreground">Every editor is closed</Text>
+                  <Text class="text-xs text-muted-foreground">Reset brings them back</Text>
+                </View>
+              )}
+            />
+          </View>
+        </DockScope>
         {/* Two columns apart in a terminal (gap-x-6, 24 pt), so each status reads on its own. */}
         <View class={`flex-row flex-wrap ${terminal ? "gap-x-6 px-2.5 pb-1 pt-0.5" : "gap-x-5 border-t border-line px-3 py-2"} gap-y-1`}>
           <Status>{`Center: ${describe(layout().center)}`}</Status>
           <Status>{`First group: ${firstSlot(layout().center)}`}</Status>
           <Status>{describeDock("Left", layout().left)}</Status>
           <Status>{describeDock("Bottom", layout().bottom)}</Status>
+          <Status>{`Floating: ${layout().floating?.length ?? 0}`}</Status>
           <Status>{`Showing docks: ${["left", "bottom"].filter((p) => shown()[p]).map((p) => DOCKS[p]).join(", ") || "none"}`}</Status>
           <Status>{`Zoomed: ${zoomed() === null ? "none" : title(zoomed()!)}`}</Status>
           <If when={last() !== "—"}>
