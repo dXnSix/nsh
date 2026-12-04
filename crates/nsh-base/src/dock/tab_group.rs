@@ -43,7 +43,8 @@ use std::{
 };
 
 use nsh_core::{
-    AccessibilityState, RevealOptions, ScrollAlignment,
+    AccessibilityState, PropertyValue, RevealOptions, ScrollAlignment, StyleDecl, StyleKey,
+    StyleValue,
     element::{LayoutAnimation, LayoutCurve, LayoutTransition, Renderer, Style},
     geometry::{Bounds, Point, Points, Size},
     prelude::*,
@@ -53,8 +54,8 @@ use super::{
     area::{AreaRegion, Group, Shape},
     coordinator::{self, SurfaceId},
     dock_area::{
-        AreaCx, DockDropIndicator, DockPanel, DockTab, DropAt, GroupRefs, TabDrag, Zone, dock_key,
-        edge_drop,
+        AreaCx, DockDropIndicator, DockPanel, DockTab, DropAt, GroupRefs, SurfaceTitleBarContext,
+        TabDrag, Zone, dock_key, edge_drop,
     },
     drag::{DropPlaceholderBounds, split_placement_at},
     floating::current_surface_id,
@@ -105,14 +106,22 @@ pub(crate) fn tab_value(a: AreaCx, panel: &PanelId) -> Option<DockTab> {
 /// It takes the room the tabs leave in the bar, so what it draws can fill
 /// it (`flex-1`) or sit at its end (`ml-auto`).
 pub(crate) fn toolbar(a: AreaCx, group: Memo<Option<Group>>) -> AnyElement {
-    bar_part(a, group, true, |a| a.props.render_toolbar.get())
+    bar_part(a, group, true, None, |a| a.props.render_toolbar.get())
 }
 
 /// The content at the start of the tab bar of `group`, before its tabs:
 /// what `renderTabBarPrefix` draws for its displayed tab, nothing without
 /// the prop or a shown panel.
 pub(crate) fn prefix(a: AreaCx, group: Memo<Option<Group>>) -> AnyElement {
-    bar_part(a, group, false, |a| a.props.render_tab_bar_prefix.get())
+    bar_part(a, group, false, None, |a| {
+        a.props.render_tab_bar_prefix.get()
+    })
+}
+
+fn prefix_in_bar(a: AreaCx, group: Memo<Option<Group>>, in_title_bar: Memo<bool>) -> AnyElement {
+    bar_part(a, group, false, Some(in_title_bar), |a| {
+        a.props.render_tab_bar_prefix.get()
+    })
 }
 
 /// The render of `group`'s displayed tab by `renderer`, in a view of its
@@ -121,6 +130,7 @@ fn bar_part(
     a: AreaCx,
     group: Memo<Option<Group>>,
     grow: bool,
+    disable_window_drag: Option<Memo<bool>>,
     renderer: impl Fn(AreaCx) -> Option<Renderer<DockTab>> + 'static,
 ) -> AnyElement {
     let value = computed(move || {
@@ -130,7 +140,12 @@ fn bar_part(
     dynamic(move || {
         let render = renderer(a)?;
         let value = value.get()?;
-        let part = render.render(value.panel.to_string(), value);
+        let mut part = render.render(value.panel.to_string(), value);
+        if let Some(in_tb) = disable_window_drag
+            && in_tb.get()
+        {
+            part = part.window_drag(false);
+        }
         Some(match grow {
             // From what it draws, it grows into the room the tabs leave
             // and never shrinks below it: the tabs scroll first. Not
@@ -158,10 +173,7 @@ pub(crate) fn tab_strip(tabs: impl IntoElement) -> AnyElement {
         .into_element()
 }
 
-fn merge_classes(
-    base: Option<SharedString>,
-    extra: Option<SharedString>,
-) -> Option<SharedString> {
+fn merge_classes(base: Option<SharedString>, extra: Option<SharedString>) -> Option<SharedString> {
     let base = base.filter(|s| !s.trim().is_empty());
     let extra = extra.filter(|s| !s.trim().is_empty());
     match (base, extra) {
@@ -172,10 +184,53 @@ fn merge_classes(
     }
 }
 
+/// Computes `(pad_left, pad_right)` for a top-edge tab bar spanning
+/// `[x0, x0 + bar_width]` relative to a surface root of width `surface_width`
+/// with reserved top-corner insets `left_inset` and `right_inset`.
+pub(crate) fn top_edge_corner_insets(
+    x0: Points,
+    bar_width: Points,
+    surface_width: Points,
+    left_inset: Points,
+    right_inset: Points,
+) -> (Points, Points) {
+    if !bar_width.0.is_finite()
+        || !surface_width.0.is_finite()
+        || bar_width.0 <= 0.0
+        || surface_width.0 <= 0.0
+    {
+        return (Points::ZERO, Points::ZERO);
+    }
+    let left = if left_inset.0.is_finite() {
+        left_inset.0.max(0.0)
+    } else {
+        0.0
+    };
+    let right = if right_inset.0.is_finite() {
+        right_inset.0.max(0.0)
+    } else {
+        0.0
+    };
+    let x0 = x0.0;
+    let x1 = x0 + bar_width.0;
+    let pad_left = (left - x0).clamp(0.0, bar_width.0);
+    let pad_right = (x1 - (surface_width.0 - right)).clamp(0.0, bar_width.0);
+    (px(pad_left), px(pad_right))
+}
+
 /// Tab group `node`: its frame, tab bar (hidden when projected into an
 /// external `<DockTabBar>`) and content frame.
-pub(crate) fn tab_group(a: AreaCx, node: NodeId) -> AnyElement {
+pub(crate) fn tab_group(a: AreaCx, node: NodeId, is_top_edge: Memo<bool>) -> AnyElement {
     let surface = current_surface_id(a);
+    let title_bar_ctx = use_context::<SurfaceTitleBarContext>();
+    let title_bar_opts = computed(move || {
+        if !is_top_edge.get() {
+            return None;
+        }
+        title_bar_ctx.and_then(|ctx| ctx.options.get())
+    });
+    let in_title_bar = computed(move || title_bar_opts.with(Option::is_some));
+
     let group = computed(move || a.area.with(|area| area.group(node)));
     let panels =
         computed(move || group.with(|g| g.as_ref().map(|g| g.panels.clone()).unwrap_or_default()));
@@ -200,6 +255,7 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId) -> AnyElement {
     });
 
     let bar_surface = surface.clone();
+    let disable_tab_window_drag = title_bar_ctx.is_some();
     view()
         .flex_1()
         .flex_col()
@@ -219,13 +275,101 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId) -> AnyElement {
                     content: None,
                     tabs: tab_refs.clone(),
                 });
+
+                // Measure `[x0, bar_width]` relative to the surface root so
+                // top-edge corner-inset padding (`pad_left`, `pad_right`) stays
+                // exact across window resizes, splitter drags, and dock toggles.
+                let bar_span = signal((Points::ZERO, Points::ZERO, Points::ZERO));
+                let measure_bar = move || {
+                    if !untracked(|| in_title_bar.get()) {
+                        return;
+                    }
+                    let Some(ctx) = title_bar_ctx else {
+                        return;
+                    };
+                    let bar_f = bar_ref.measure();
+                    let root_f = ctx.root.measure();
+                    spawn(async move {
+                        let (bar_m, root_m) = (bar_f.await, root_f.await);
+                        if let (Some(bar_m), Some(root_m)) = (bar_m, root_m) {
+                            let next = (
+                                bar_m.page.x - root_m.page.x,
+                                bar_m.frame.size.width,
+                                root_m.frame.size.width,
+                            );
+                            if untracked(|| bar_span.try_get()) != Some(next) {
+                                bar_span.try_set(next);
+                            }
+                        }
+                    });
+                };
+                effect(move || {
+                    let active = in_title_bar.get();
+                    if let Some(ctx) = title_bar_ctx {
+                        let _ = (
+                            ctx.surface_size.get(),
+                            ctx.options.get(),
+                            a.area.with(|_| ()),
+                            a.dock_drag.get(),
+                        );
+                    }
+                    if active {
+                        untracked(measure_bar);
+                    }
+                });
+
+                let bar_style = move || {
+                    let base = a.props.tab_bar_style.get();
+                    let Some(tb) = title_bar_opts.get() else {
+                        return base;
+                    };
+                    let (x0, bar_w, root_w) = bar_span.get();
+                    let surface_w = if root_w > Points::ZERO {
+                        root_w
+                    } else {
+                        title_bar_ctx
+                            .map(|ctx| ctx.surface_size.get().width)
+                            .unwrap_or(Points::ZERO)
+                    };
+                    let (pad_left, pad_right) = top_edge_corner_insets(
+                        x0,
+                        bar_w,
+                        surface_w,
+                        tb.left_inset.unwrap_or(Points::ZERO),
+                        tb.right_inset.unwrap_or(Points::ZERO),
+                    );
+                    let mut decls = Vec::with_capacity(4);
+                    if let Ok(v) = StyleKey::Height.parse_value(StyleValue::Number(tb.height.0)) {
+                        decls.push(StyleDecl::Set(StyleKey::Height, v));
+                    }
+                    decls.push(StyleDecl::Set(
+                        StyleKey::Overflow,
+                        PropertyValue::Bool(true),
+                    ));
+                    if pad_left > Points::ZERO
+                        && let Ok(v) =
+                            StyleKey::PaddingLeft.parse_value(StyleValue::Number(pad_left.0))
+                    {
+                        decls.push(StyleDecl::Set(StyleKey::PaddingLeft, v));
+                    }
+                    if pad_right > Points::ZERO
+                        && let Ok(v) =
+                            StyleKey::PaddingRight.parse_value(StyleValue::Number(pad_right.0))
+                    {
+                        decls.push(StyleDecl::Set(StyleKey::PaddingRight, v));
+                    }
+                    base.then(&Style::from_decls(decls))
+                };
+
                 let tab_surface = bar_surface.clone();
                 view()
                     .role(AccessibilityRole::Tablist)
                     .element_ref(&bar_ref)
+                    .window_drag(move || in_title_bar.get())
+                    .on_layout(move |_: &Bounds<Points>| measure_bar())
                     .app_class(a.props.tab_bar_class)
-                    .inline_style(a.props.tab_bar_style)
-                    .child(prefix(a, group))
+                    .state_inline_style(bar_style)
+                    .child(prefix_in_bar(a, group, in_title_bar))
                     .child(tab_strip(each(
                         move || tabs.get(),
                         |panel: &PanelId| panel.clone(),
@@ -245,7 +389,7 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId) -> AnyElement {
                                 tab_refs.clone(),
                                 None,
                                 None,
-                                false,
+                                disable_tab_window_drag,
                             )
                         },
                     )))
@@ -423,9 +567,7 @@ pub(crate) fn drop_line(a: AreaCx) -> AnyElement {
 /// floating window).
 pub(crate) fn drop_line_for_surface(a: AreaCx, surface: SurfaceId) -> AnyElement {
     let terminal = crate::terminal::is_terminal();
-    let line = computed(move || {
-        coordinator::active_drop_for(&surface).and_then(|d| d.target.line)
-    });
+    let line = computed(move || coordinator::active_drop_for(&surface).and_then(|d| d.target.line));
     when(
         move || line.with(Option::is_some),
         move || {
@@ -1111,5 +1253,49 @@ mod tests {
         assert_eq!(line(120.0), (0, frame(10.0, 149.0, 30.0, 2.0)));
         assert_eq!(line(180.0), (1, frame(10.0, 194.0, 30.0, 2.0)));
         assert_eq!(line(300.0), (2, frame(10.0, 239.0, 30.0, 2.0)));
+    }
+
+    #[test]
+    fn top_edge_corner_insets_cascade_when_edge_column_is_narrower_than_inset() {
+        let w = px(1000.0);
+        // Full-width bar gets both insets directly.
+        assert_eq!(
+            top_edge_corner_insets(px(0.0), w, w, px(78.0), px(138.0)),
+            (px(78.0), px(138.0))
+        );
+        // Two equal columns on Windows (`right_inset = 138`): only right column pads.
+        assert_eq!(
+            top_edge_corner_insets(px(0.0), px(500.0), w, px(0.0), px(138.0)),
+            (px(0.0), px(0.0))
+        );
+        assert_eq!(
+            top_edge_corner_insets(px(500.0), px(500.0), w, px(0.0), px(138.0)),
+            (px(0.0), px(138.0))
+        );
+        // Rightmost column dragged narrower than `right_inset` (100 < 138):
+        // rightmost column pads its full 100pt and the column to its left picks up 38pt!
+        assert_eq!(
+            top_edge_corner_insets(px(900.0), px(100.0), w, px(0.0), px(138.0)),
+            (px(0.0), px(100.0))
+        );
+        assert_eq!(
+            top_edge_corner_insets(px(400.0), px(500.0), w, px(0.0), px(138.0)),
+            (px(0.0), px(38.0))
+        );
+        // Leftmost column dragged narrower than macOS `left_inset` (50 < 78):
+        // leftmost column pads 50pt and the adjacent column picks up 28pt!
+        assert_eq!(
+            top_edge_corner_insets(px(0.0), px(50.0), w, px(78.0), px(0.0)),
+            (px(50.0), px(0.0))
+        );
+        assert_eq!(
+            top_edge_corner_insets(px(50.0), px(950.0), w, px(78.0), px(0.0)),
+            (px(28.0), px(0.0))
+        );
+        // Zero / unmeasured width yields zero padding.
+        assert_eq!(
+            top_edge_corner_insets(px(0.0), px(0.0), w, px(78.0), px(138.0)),
+            (px(0.0), px(0.0))
+        );
     }
 }

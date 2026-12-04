@@ -1251,8 +1251,9 @@ pub struct ContextMenuHop {
     /// A selectable view (`<View selectable>`, `ViewProps::selectable_view`).
     pub selectable_view: bool,
     /// It hears `onPressOutside`: an overlay watching presses, or the
-    /// root view such an overlay is shown in (the core has it listen
-    /// while the overlay is shown).
+    /// root view such a dismiss-blocking overlay is shown in (the core
+    /// has it listen while a non-passive, non-`StaysOpen` overlay is shown;
+    /// passive hover overlays such as `HoverCard` do not mark the root).
     pub press_outside: bool,
 }
 
@@ -1397,6 +1398,11 @@ mod tests {
         assert_eq!(menu(&["T", "P", "P"]), Some(EditMenu(0)));
         assert_eq!(menu(&["F", "P", "", "P"]), Some(Field(0)));
         assert_eq!(menu(&["", "P", "P"]), None);
+        // When only a passive overlay (e.g. HoverCard) is open, the root
+        // does not carry `press_outside`, so secondary clicks on its trigger
+        // or outside views still reach their `onContextMenu` listener.
+        assert_eq!(menu(&["", "L", ""]), Some(Listener(1)));
+        assert_eq!(menu(&["L", ""]), Some(Listener(0)));
     }
 
     #[test]

@@ -1454,6 +1454,16 @@ impl Overlay {
         self.bind_prop(stays, |s| Prop::Overlay(OverlayProp::StaysOpen(s)))
     }
 
+    /// Internal (components): a passive overlay (such as `HoverCard`) whose
+    /// [`Self::on_press_outside`] dismisses it without swallowing secondary
+    /// clicks underneath: a secondary click outside the overlay (including on
+    /// its anchor/trigger) both notifies `onPressOutside` and opens the
+    /// clicked view's context menu.
+    #[doc(hidden)]
+    pub fn passive_press_outside(self, passive: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(passive, |p| Prop::Overlay(OverlayProp::Passive(p)))
+    }
+
     /// Escape or the Android back button, while it is the top overlay
     /// listening (it takes them from those below, the pages and
     /// [`super::on_back_press`]).

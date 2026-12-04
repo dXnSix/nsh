@@ -293,6 +293,7 @@ pub fn HoverCard(props: HoverCardProps, cx: Scope<HoverCardEvent>) -> impl IntoE
                     .on_position(move |p: &OverlayPosition| {
                         cx.emit(HoverCardEvent::Position(p.placement, p.bounds, p.available))
                     })
+                    .passive_press_outside(true)
                     .on_press_outside(move |_: &Point<Points>| {
                         if open.get_untracked() {
                             at_once(false, OpenChangeReason::PressOutside);

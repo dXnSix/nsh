@@ -16,8 +16,8 @@ use std::{fmt, rc::Rc};
 use nsh_core::{
     Cursor,
     desktop::{
-        DisplayId, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowFrame,
-        WindowFrameStyle, WindowKind, WindowLevel, WindowMode, WindowPosition,
+        DisplayId, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowFrame, WindowFrameStyle,
+        WindowKind, WindowLevel, WindowMode, WindowPosition,
     },
     element::{
         Callback, JsHost, JsIn, JsKind, JsObject, JsOwned, JsValue, PropEnum, PropError, TsTypes,
@@ -29,10 +29,13 @@ use nsh_core::{
 
 use super::{
     coordinator::{
-        self, SurfaceId, SurfaceRegistration, clamp_inline_bounds, display_id_to_string,
-        parse_display_id,
+        self, ActiveDragPreview, SurfaceId, SurfaceRegistration, clamp_inline_bounds,
+        display_id_to_string, parse_display_id,
     },
-    dock_area::{AreaCx, DockTarget, node_view},
+    dock_area::{
+        AreaCx, DockTarget, DockTitleBarOptions, SurfaceTitleBarContext, drag_preview_for_surface,
+        node_view,
+    },
     layout::PanelId,
     state::DockPlacement,
     tab_group::{DRAG_SLOP, drop_indicator_for_surface, drop_line_for_surface},
@@ -216,7 +219,10 @@ impl FloatingWindowOptionsFn {
         Self::Rust(Rc::new(f))
     }
 
-    pub(crate) fn invoke(&self, info: &DockFloatingWindowInfo) -> Option<DockFloatingWindowOptions> {
+    pub(crate) fn invoke(
+        &self,
+        info: &DockFloatingWindowInfo,
+    ) -> Option<DockFloatingWindowOptions> {
         match self {
             Self::Rust(f) => Some(f(info)),
             Self::Js(cb) => {
@@ -302,6 +308,11 @@ pub struct DockFloatingOptions {
     /// Per-floating-window desktop `WindowOptions` override callback.
     #[prop(skip_none)]
     pub window_options: Option<FloatingWindowOptionsFn>,
+    /// Whether dragging a floating window by its OS titlebar activates
+    /// cross-window redocking (default `false`: dragging the window moves it
+    /// freely; dragging a tab docks across windows).
+    #[prop(skip_none)]
+    pub window_drag_redock: Option<bool>,
 }
 
 impl DockFloatingOptions {
@@ -352,8 +363,19 @@ impl DockFloatingOptions {
         self
     }
 
+    /// Sets whether dragging a floating window by its titlebar triggers
+    /// cross-window redocking (default `false`).
+    pub fn with_window_drag_redock(mut self, enabled: bool) -> Self {
+        self.window_drag_redock = Some(enabled);
+        self
+    }
+
     pub(crate) fn is_enabled(&self) -> bool {
         self.enabled.unwrap_or(true)
+    }
+
+    pub(crate) fn allows_window_drag_redock(&self) -> bool {
+        self.window_drag_redock.unwrap_or(false)
     }
 }
 
@@ -576,7 +598,7 @@ pub(crate) fn floating_window_info(
 }
 
 /// Renders the `PaneTree` root of floating window `window_id`.
-fn floating_region(a: AreaCx, window_id: SharedString) -> AnyElement {
+fn floating_region(a: AreaCx, window_id: SharedString, is_top_edge: Memo<bool>) -> AnyElement {
     let win_id = window_id.clone();
     let root = computed(move || {
         a.area
@@ -586,11 +608,132 @@ fn floating_region(a: AreaCx, window_id: SharedString) -> AnyElement {
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .child(dynamic(move || root.get().map(|r| node_view(a, r))))
+        .child(dynamic(move || {
+            root.get().map(|r| node_view(a, r, is_top_edge))
+        }))
         .into_element()
 }
 
 // --- Top-level Floating Hosts Mounted inside DockArea -----------------------
+
+/// Whether the compact tab drag preview should render inside a click-through
+/// transparent native desktop popup window (rather than an in-surface overlay).
+pub(crate) fn should_use_native_preview_popup(a: AreaCx, preview: &ActiveDragPreview) -> bool {
+    is_desktop()
+        && !crate::terminal::is_terminal()
+        && desktop::can_open_windows()
+        && a.effective_floating_mode() != Some(EffectiveFloatingMode::Inline)
+        && preview.screen_point.is_some()
+        && !preview.tear_off
+}
+
+/// Mounts the lightweight click-through transparent native popup window that
+/// carries the compact tab drag preview across desktop window boundaries while
+/// `!tear_off`.
+pub(crate) fn drag_preview_popup_host(a: AreaCx) -> AnyElement {
+    let preview = computed(move || coordinator::active_drag_preview_for(a.id));
+    let shown = computed(move || {
+        if a.props.render_drag_preview.with(Option::is_none) {
+            return false;
+        }
+        preview.with(|p| {
+            p.as_ref()
+                .is_some_and(|p| should_use_native_preview_popup(a, p))
+        })
+    });
+    let popup_win_ref = stored(None::<WindowRef>);
+    let chip_size = signal(size(px(220.0), px(44.0)));
+
+    effect(move || {
+        if let Some(p) = preview.get()
+            && should_use_native_preview_popup(a, &p)
+            && let Some(screen_pt) = p.screen_point
+            && let Some(win_ref) = popup_win_ref.get()
+        {
+            let sz = chip_size.get();
+            win_ref.set_bounds(WindowFrame {
+                x: Some(screen_pt.x + px(10.0)),
+                y: Some(screen_pt.y + px(10.0)),
+                width: Some(sz.width),
+                height: Some(sz.height),
+                animated: Some(false),
+            });
+        }
+    });
+
+    when(
+        move || shown.get(),
+        move || {
+            let initial = preview.get_untracked();
+            let sz = chip_size.get_untracked();
+            let pos = initial
+                .as_ref()
+                .and_then(|p| p.screen_point)
+                .map(|pt| WindowPosition::At(point(pt.x + px(10.0), pt.y + px(10.0))));
+            let mut attrs = WindowAttributes::default();
+            attrs.frame = Some(WindowFrameStyle::None);
+            attrs.resizable = Some(false);
+            attrs.movable = Some(false);
+            attrs.minimizable = Some(false);
+            attrs.maximizable = Some(false);
+            attrs.closable = Some(false);
+            attrs.focusable = Some(false);
+            attrs.activate = Some(false);
+            attrs.close_on_escape = Some(false);
+            attrs.close_on_blur = Some(false);
+            attrs.level = Some(WindowLevel::Floating);
+            attrs.taskbar = Some(false);
+            attrs.transparent = Some(true);
+            attrs.shadow = Some(false);
+
+            let mut win = desktop::window()
+                .id(format!("__dock-drag-preview-{}", a.id))
+                .kind(WindowKind::Popup)
+                .default_size(sz)
+                .attributes(attrs)
+                .open(true);
+            if let Some(pos) = pos {
+                win = win.default_position(pos);
+            }
+            win.content(move || {
+                let win_ref = desktop::current_window();
+                popup_win_ref.replace(Some(win_ref.clone()));
+                coordinator::set_preview_window_node(a.id, win_ref.node_id());
+                cleanup(move || {
+                    popup_win_ref.try_with(|slot| *slot = None);
+                    coordinator::set_preview_window_node(a.id, None);
+                });
+                view()
+                    .flex_1()
+                    .flex_row()
+                    .items_start()
+                    .pointer_events(PointerEvents::None)
+                    .focusable(false)
+                    .child(
+                        view()
+                            .flex_shrink_0()
+                            .on_layout(move |frame: &Bounds<Points>| {
+                                let w = frame.size.width.0.ceil().clamp(40.0, 480.0);
+                                let h = frame.size.height.0.ceil().clamp(24.0, 200.0);
+                                let next = size(px(w), px(h));
+                                if untracked(|| chip_size.try_get()) != Some(next) {
+                                    chip_size.try_set(next);
+                                }
+                            })
+                            .child(dynamic(move || {
+                                let p = preview.get()?;
+                                let tab = untracked(|| super::tab_group::tab_value(a, &p.panel))?;
+                                a.props
+                                    .render_drag_preview
+                                    .get()
+                                    .map(|r| r.render("drag-preview-popup", tab))
+                            })),
+                    )
+            })
+        },
+    )
+    .into_element()
+}
 
 /// Mounts the active floating window host (native desktop `<Window>`s or
 /// inline fake window frames) inside `DockArea`.
@@ -639,11 +782,7 @@ fn native_floating_host(a: AreaCx) -> AnyElement {
     .into_element()
 }
 
-fn native_floating_window(
-    a: AreaCx,
-    win_id: SharedString,
-    owner_window_id: String,
-) -> AnyElement {
+fn native_floating_window(a: AreaCx, win_id: SharedString, owner_window_id: String) -> AnyElement {
     let surface_id = SurfaceId::Floating(a.id, win_id.clone());
     let initial_info = untracked(|| {
         floating_window_info(
@@ -688,9 +827,13 @@ fn native_floating_window(
     attrs.maximizable = Some(true);
     attrs.minimizable = Some(true);
     attrs.closable = Some(true);
+    let title_bar_height = untracked(|| a.props.title_bar.get())
+        .map(|tb| tb.height)
+        .filter(|h| h.0.is_finite() && *h > Points::ZERO)
+        .unwrap_or(DEFAULT_FLOATING_HEADER_HEIGHT);
     let mut title_bar = TitleBarOptions::default();
     title_bar.style = TitleBarStyle::Hidden;
-    title_bar.height = Some(DEFAULT_FLOATING_HEADER_HEIGHT);
+    title_bar.height = Some(title_bar_height);
     attrs.title_bar = Some(title_bar);
     attrs.min_size = Some(Some(min_size));
     if let Some(max) = max_size {
@@ -703,14 +846,9 @@ fn native_floating_window(
     });
 
     let mut kind = WindowKind::Normal;
-    let mut parent: Option<String> = initial_info
-        .always_on_top
-        .then_some(owner_window_id);
+    let mut parent: Option<String> = initial_info.always_on_top.then_some(owner_window_id);
     let mut modal = false;
-    let mut win_default_size = initial_info
-        .bounds
-        .map(|b| b.size)
-        .unwrap_or(default_size);
+    let mut win_default_size = initial_info.bounds.map(|b| b.size).unwrap_or(default_size);
     let mut win_default_pos = initial_info.bounds.map(|b| WindowPosition::At(b.origin));
     let mut win_display = untracked(|| {
         a.area.with(|area| {
@@ -789,7 +927,9 @@ fn native_floating_window(
         }
     })
     .on_move_drag(move |event| {
-        coordinator::handle_native_move_drag(a, move_id.as_str(), event);
+        if untracked(|| a.floating_options().allows_window_drag_redock()) {
+            coordinator::handle_native_move_drag(a, move_id.as_str(), event);
+        }
     })
     .on_dock_drag(move |event| {
         coordinator::handle_window_dock_drag(dock_surface.clone(), event);
@@ -820,6 +960,7 @@ fn native_floating_window(
         }
 
         let root_ref = element_ref();
+        let win_size = signal(Size::<Points>::default());
         coordinator::register_surface(SurfaceRegistration {
             surface_id: content_surface.clone(),
             area: a,
@@ -835,6 +976,34 @@ fn native_floating_window(
             surface_id: content_surface.clone(),
         });
 
+        let tb_win_ref = win_ref.clone();
+        let floating_title_bar = computed(move || {
+            if a.props.render_floating_header.with(Option::is_some) {
+                return None;
+            }
+            let main_tb = a
+                .props
+                .title_bar
+                .get()
+                .filter(|tb| tb.height.0.is_finite() && tb.height > Points::ZERO)?;
+            let insets = tb_win_ref.title_bar();
+            let height = if insets.top > Points::ZERO {
+                insets.top
+            } else {
+                main_tb.height
+            };
+            Some(DockTitleBarOptions {
+                height,
+                left_inset: (insets.left > Points::ZERO).then_some(insets.left),
+                right_inset: (insets.right > Points::ZERO).then_some(insets.right),
+            })
+        });
+        provide_context(SurfaceTitleBarContext {
+            root: root_ref,
+            surface_size: win_size,
+            options: floating_title_bar,
+        });
+
         let info_id = content_id.clone();
         let info_ref = win_ref.clone();
         let info = computed(move || {
@@ -846,16 +1015,21 @@ fn native_floating_window(
         let header_id = content_id.clone();
         let header = dynamic(move || {
             let info = info.get()?;
-            Some(match a.props.render_floating_header.get() {
-                Some(r) => view()
-                    .flex_shrink(0.0)
-                    .app_class(a.props.floating_header_class)
-                    .inline_style(a.props.floating_header_style)
-                    .child(r.render(header_id.clone(), info))
-                    .into_element(),
-                None => default_native_floating_header(a, info).into_element(),
-            })
+            match a.props.render_floating_header.get() {
+                Some(r) => Some(
+                    view()
+                        .flex_shrink(0.0)
+                        .app_class(a.props.floating_header_class)
+                        .inline_style(a.props.floating_header_style)
+                        .child(r.render(header_id.clone(), info))
+                        .into_element(),
+                ),
+                None if floating_title_bar.with(Option::is_some) => None,
+                None => Some(default_native_floating_header(a, info).into_element()),
+            }
         });
+
+        let region_top_edge = computed(move || floating_title_bar.with(Option::is_some));
 
         view()
             .relative()
@@ -865,12 +1039,14 @@ fn native_floating_window(
             .min_h(px(0.0))
             .overflow_hidden()
             .element_ref(&root_ref)
+            .on_layout(move |frame: &Bounds<Points>| win_size.set(frame.size))
             .app_class(a.props.floating_window_class)
             .inline_style(a.props.floating_window_style)
             .child(header)
-            .child(floating_region(a, content_id.clone()))
+            .child(floating_region(a, content_id.clone(), region_top_edge))
             .child(drop_indicator_for_surface(a, content_surface.clone()))
             .child(drop_line_for_surface(a, content_surface.clone()))
+            .child(drag_preview_for_surface(a, content_surface.clone()))
     })
     .into_element()
 }
@@ -1277,7 +1453,9 @@ fn inline_floating_window(
                 window_id: drag_id_grant.clone(),
                 bounds: start,
             }));
-            coordinator::start_inline_window_drag(a, drag_id_grant.as_str(), e.page);
+            if untracked(|| a.floating_options().allows_window_drag_redock()) {
+                coordinator::start_inline_window_drag(a, drag_id_grant.as_str(), e.page);
+            }
         })
         .on_responder_move(move |e: &ResponderEvent| {
             let Some(start) = drag_start.get() else {
@@ -1299,7 +1477,9 @@ fn inline_floating_window(
                 window_id: drag_id_move.clone(),
                 bounds: next,
             }));
-            coordinator::move_inline_window_drag(a, drag_id_move.as_str(), e.page, e.modifiers);
+            if untracked(|| a.floating_options().allows_window_drag_redock()) {
+                coordinator::move_inline_window_drag(a, drag_id_move.as_str(), e.page, e.modifiers);
+            }
         })
         .on_responder_release(move |e: &ResponderEvent| {
             let start = drag_start.replace(None);
@@ -1309,15 +1489,12 @@ fn inline_floating_window(
                 .map(|d| d.bounds)
                 .or(start);
             live_drag.set(None);
-            let docked = coordinator::end_inline_window_drag(
-                a,
-                drag_id_end.as_str(),
-                e.page,
-                e.modifiers,
-            );
-            if !docked
-                && let Some(bounds) = final_bounds
-            {
+            let docked = if untracked(|| a.floating_options().allows_window_drag_redock()) {
+                coordinator::end_inline_window_drag(a, drag_id_end.as_str(), e.page, e.modifiers)
+            } else {
+                false
+            };
+            if !docked && let Some(bounds) = final_bounds {
                 a.edit(|area| area.set_floating_bounds(drag_id_end.as_str(), bounds));
             }
         })
@@ -1349,7 +1526,8 @@ fn inline_floating_window(
         .inline_style(a.props.floating_window_style)
         .on_press_down(move || a.raise_inline_window(raise_id_frame.as_str()))
         .child(header)
-        .child(floating_region(a, win_id.clone()));
+        .child(floating_region(a, win_id.clone(), computed(|| false)))
+        .child(drag_preview_for_surface(a, surface_id.clone()));
 
     // 8-way resize bands (hidden while maximized).
     for dir in ResizeDir::ALL {

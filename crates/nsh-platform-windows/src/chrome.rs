@@ -470,7 +470,11 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::PerformMenuRole(role) => {
             // SAFETY: reads this thread's active window.
             let active = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
-            let hwnd = if active.0.is_null() { surface.hwnd() } else { active };
+            let hwnd = if active.0.is_null() {
+                surface.hwnd()
+            } else {
+                active
+            };
             choose(surface, hwnd, 0, Some(*role), None);
         }
         // Quits as above, then the runner starts the app again; an
@@ -494,7 +498,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             show_menu_bar(surface);
         }
         DesktopCommand::PopupMenu { items, at } => {
-            let hwnd = surface.hwnd();
+            let hwnd = active_popup_hwnd(surface);
             popup(
                 surface,
                 hwnd,
@@ -514,6 +518,32 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         // Handled before the top-level guard above.
         DesktopCommand::StartDockDrag { .. } | DesktopCommand::WindowAtScreenPoint { .. } => {}
     }
+}
+
+/// Picks the window a top-level `Menu.popup` anchors to: the thread's active
+/// window when it belongs to this surface (`main` or one of `app_windows`),
+/// else the focused app window (e.g. in background/test mode where
+/// `GetActiveWindow` is null), else `main`.
+fn resolve_popup_hwnd(
+    active: HWND,
+    main: HWND,
+    app_windows: &[HWND],
+    focused: Option<HWND>,
+) -> HWND {
+    if !active.0.is_null() && (active == main || app_windows.contains(&active)) {
+        active
+    } else {
+        focused.unwrap_or(main)
+    }
+}
+
+/// The window of `surface` that an app-level `Menu.popup` belongs to.
+fn active_popup_hwnd(surface: &Surface) -> HWND {
+    // SAFETY: reads this thread's active top-level window.
+    let active = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
+    let app_windows = crate::app_window::hwnds(surface);
+    let focused = crate::app_window::focused_hwnd(surface);
+    resolve_popup_hwnd(active, surface.hwnd(), &app_windows, focused)
 }
 
 /// Asks the message loop to show the context menu waiting; it takes the
@@ -618,9 +648,14 @@ pub(crate) fn popup_actions_at(
             }
         })
         .collect();
+    let hwnd = if surface.input_root.borrow().is_some() {
+        crate::app_window::hwnd_showing(surface, &surface.input_root())
+    } else {
+        active_popup_hwnd(surface)
+    };
     popup(
         surface,
-        surface.hwnd(),
+        hwnd,
         Popup {
             items: items.into(),
             at,
@@ -3732,5 +3767,39 @@ mod tests {
         let step = window.send(Mouse::ClientLeave, Some(HTCAPTION));
         assert_eq!(step.heard, Heard::Here);
         assert!(!step.after_hold);
+    }
+
+    #[test]
+    fn resolve_popup_hwnd_prefers_owned_active_window_then_focused_then_main() {
+        let null = HWND(std::ptr::null_mut());
+        let main = HWND(1 as *mut _);
+        let main_app = HWND(2 as *mut _);
+        let floating = HWND(3 as *mut _);
+        let foreign = HWND(99 as *mut _);
+        let windows = [main_app, floating];
+
+        // Active floating app window wins over main and focused.
+        assert_eq!(
+            resolve_popup_hwnd(floating, main, &windows, Some(main_app)),
+            floating
+        );
+        // Active main window wins even if focused is stale.
+        assert_eq!(
+            resolve_popup_hwnd(main, main, &windows, Some(floating)),
+            main
+        );
+        // Background/test mode (null active): falls back to focused app window.
+        assert_eq!(
+            resolve_popup_hwnd(null, main, &windows, Some(floating)),
+            floating
+        );
+        // Foreign active window is ignored; falls back to focused app window.
+        assert_eq!(
+            resolve_popup_hwnd(foreign, main, &windows, Some(floating)),
+            floating
+        );
+        // No active owned window and no focused app window: falls back to main.
+        assert_eq!(resolve_popup_hwnd(null, main, &windows, None), main);
+        assert_eq!(resolve_popup_hwnd(foreign, main, &windows, None), main);
     }
 }
