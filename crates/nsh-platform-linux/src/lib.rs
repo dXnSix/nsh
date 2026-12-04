@@ -51,6 +51,7 @@ mod navigation;
 mod notifications;
 #[cfg(feature = "dev")]
 mod picture;
+mod popup;
 mod presenting;
 mod quit_request;
 mod scroll;

@@ -264,7 +264,8 @@ fn app_sets(app: &Path) -> anyhow::Result<(PathBuf, Arc<[SetDescription]>)> {
         .to_path_buf();
     if let Some(rust) = crate::rust_app::of(&entry, false, None)? {
         crate::rust_app::set_current(rust.clone());
-        crate::set_app_sets(rust.describe()?);
+        let (sets, splits) = rust.describe()?;
+        crate::set_app_sets(sets, splits);
     }
     Ok((dir, crate::ui_sets()))
 }

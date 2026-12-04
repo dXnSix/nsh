@@ -117,6 +117,9 @@ pub(crate) struct Visual {
     gradients: Vec<Retained<CAGradientLayer>>,
     outline: Option<Retained<CAShapeLayer>>,
     veil: Option<Retained<CALayer>>,
+    /// Named `"nshForegroundBlur"` `CIGaussianBlur` filter for the blur-only
+    /// fast path (upstream #4148), updated in place via KVC on radius edits.
+    foreground_blur: Option<(Retained<AnyObject>, Points)>,
     backdrop: Option<Backdrop>,
     /// `maskImage`'s layer, held so it is not rebuilt every frame.
     mask_image: Option<Retained<CAGradientLayer>>,
@@ -526,8 +529,13 @@ pub(crate) enum LayerFilterPlan {
     /// `Filter::Blur`, rendered by `CALayer`'s native `shadow*` properties
     /// (zero Core Image overhead, stays out-of-process in Window Server).
     NativeShadow(DropShadowSpec),
-    /// Core Image path: multiple `Filter::DropShadow` entries, any
-    /// element-level `Filter::Blur`, or a combination of both, evaluated in
+    /// Fast path (upstream #4148): one or more element-level `Filter::Blur`
+    /// entries with no visible `Filter::DropShadow`, rendered by a single named
+    /// `"nshForegroundBlur"` `CIGaussianBlur` filter whose `inputRadius` updates
+    /// in place via KVC without reallocating `CIFilter` objects.
+    ForegroundBlur(Points),
+    /// General Core Image path: multiple `Filter::DropShadow` entries or any
+    /// combination of `Filter::Blur` and `Filter::DropShadow`, evaluated in
     /// CSS order via `CALayer.filters` with `layerUsesCoreImageFilters = true`.
     CoreImage(Vec<LayerFilterStep>),
 }
@@ -619,8 +627,8 @@ pub(crate) fn has_layer_blur(style: &ViewStyle) -> bool {
 /// [`crate::image`] already bakes `nsh_core::blur_radius` into the decoded
 /// bitmap/SVG pixels (preventing double-blurring).
 pub(crate) fn plan_layer_filters(style: &ViewStyle, is_image: bool) -> LayerFilterPlan {
+    let shadows = drop_shadows(style);
     if is_image || !has_layer_blur(style) {
-        let shadows = drop_shadows(style);
         return match shadows.as_slice() {
             [] => LayerFilterPlan::None,
             [only] => LayerFilterPlan::NativeShadow(*only),
@@ -635,6 +643,16 @@ pub(crate) fn plan_layer_filters(style: &ViewStyle, is_image: bool) -> LayerFilt
     let Some(effects) = style.effects.as_ref() else {
         return LayerFilterPlan::None;
     };
+    // Blur-only fast path (upstream #4148): no drop shadows, so a single named
+    // `CIGaussianBlur` can update `inputRadius` in place via KVC.
+    if shadows.is_empty() {
+        let sigma = clamp_blur_sigma(nsh_core::blur_radius(&effects.filters).0) as f32;
+        return if sigma > 0.0 {
+            LayerFilterPlan::ForegroundBlur(px(sigma))
+        } else {
+            LayerFilterPlan::None
+        };
+    }
     let mut steps = Vec::new();
     for f in &effects.filters {
         match *f {
@@ -700,6 +718,7 @@ impl Visual {
             gradients,
             outline,
             veil,
+            foreground_blur,
             backdrop,
             mask_image,
             clip,
@@ -710,6 +729,7 @@ impl Visual {
             && gradients.is_empty()
             && outline.is_none()
             && veil.is_none()
+            && foreground_blur.is_none()
             && backdrop.is_none()
             && mask_image.is_none()
             && clip.is_none()
@@ -730,12 +750,13 @@ impl Visual {
         style: &ViewStyle,
         local: CGRect,
         radii: CornerRadii,
-        text: bool,
-        image: bool,
+        kind: crate::decor::Kind,
         filled: bool,
         corner: Option<&CALayer>,
         heading: Option<CGSize>,
     ) {
+        let text = kind == crate::decor::Kind::Text;
+        let image = kind == crate::decor::Kind::Image;
         let effects = style.effects.as_deref();
         let shadows = effects.map_or(&[][..], |e| &e.box_shadows[..]);
         let outer: Vec<&BoxShadow> = shadows
@@ -826,12 +847,13 @@ impl Visual {
         layer: &CALayer,
         plan: &LayerFilterPlan,
         scale: CGFloat,
-        set_uses_ci: impl FnOnce(bool),
+        mut set_uses_ci: impl FnMut(bool),
     ) {
         match plan {
             LayerFilterPlan::None => {
                 clear_native_drop_shadow(layer);
-                if self.has_layer_filters {
+                let had_ci = self.has_layer_filters || self.foreground_blur.take().is_some();
+                if had_ci {
                     // SAFETY: clearing `CALayer.filters` before turning off
                     // `layerUsesCoreImageFilters`.
                     unsafe { layer.setFilters(None) };
@@ -840,7 +862,8 @@ impl Visual {
                 }
             }
             LayerFilterPlan::NativeShadow(spec) => {
-                if self.has_layer_filters {
+                let had_ci = self.has_layer_filters || self.foreground_blur.take().is_some();
+                if had_ci {
                     // SAFETY: clearing `CALayer.filters` before turning off
                     // `layerUsesCoreImageFilters`.
                     unsafe { layer.setFilters(None) };
@@ -849,19 +872,30 @@ impl Visual {
                 }
                 apply_native_drop_shadow(layer, *spec);
             }
+            LayerFilterPlan::ForegroundBlur(radius) => {
+                clear_native_drop_shadow(layer);
+                if self.has_layer_filters {
+                    self.has_layer_filters = false;
+                    self.foreground_blur = None;
+                }
+                self.apply_foreground_blur(layer, *radius, scale, set_uses_ci);
+            }
             LayerFilterPlan::CoreImage(steps) => {
+                let had_blur = self.foreground_blur.take().is_some();
                 let filters = build_core_image_filters(steps);
                 if !filters.is_empty() {
                     clear_native_drop_shadow(layer);
                     // AppKit requires `layerUsesCoreImageFilters = true` before
                     // `CALayer.filters` is set on a layer-backed `NSView`.
-                    set_uses_ci(true);
+                    if !self.has_layer_filters && !had_blur {
+                        set_uses_ci(true);
+                    }
                     layer.setContentsScale(scale.max(1.0));
                     // SAFETY: every element is a public `CIFilter` instance.
                     unsafe { layer.setFilters(Some(&NSArray::from_retained_slice(&filters))) };
                     self.has_layer_filters = true;
                 } else {
-                    if self.has_layer_filters {
+                    if self.has_layer_filters || had_blur {
                         // SAFETY: clearing `CALayer.filters`.
                         unsafe { layer.setFilters(None) };
                         set_uses_ci(false);
@@ -879,6 +913,91 @@ impl Visual {
                 }
             }
         }
+    }
+
+    /// Named `"nshForegroundBlur"` `CIGaussianBlur` fast path (upstream #4148):
+    /// attaches the filter on first non-zero radius and updates
+    /// `filters.nshForegroundBlur.inputRadius` in place via KVC on radius edits.
+    fn apply_foreground_blur(
+        &mut self,
+        layer: &CALayer,
+        radius: Points,
+        scale: CGFloat,
+        mut set_uses_ci: impl FnMut(bool),
+    ) {
+        if radius <= Points::ZERO {
+            if self.foreground_blur.take().is_some() {
+                // SAFETY: this Visual is the sole owner of the view layer's
+                // Core Image filter list.
+                unsafe { layer.setFilters(None) };
+                set_uses_ci(false);
+            }
+            return;
+        }
+        if self
+            .foreground_blur
+            .as_ref()
+            .is_some_and(|(_, old)| *old == radius)
+        {
+            return;
+        }
+        // SAFETY: QuartzCore registers Core Image's CIFilter class; CIFilter's
+        // documented factory and inputRadius KVC take NSString and NSNumber.
+        // CALayer supplies inputImage from its composited content.
+        unsafe {
+            if self.foreground_blur.is_none() {
+                let Some(class) = AnyClass::get(c"CIFilter") else {
+                    return;
+                };
+                let filter: Option<Retained<AnyObject>> =
+                    msg_send![class, filterWithName: ns_string!("CIGaussianBlur")];
+                let Some(filter) = filter else {
+                    return;
+                };
+                let _: () = msg_send![&*filter, setName: ns_string!("nshForegroundBlur")];
+                self.foreground_blur = Some((filter, Points::ZERO));
+            }
+            let Some(filter) = self.foreground_blur.as_mut() else {
+                return;
+            };
+            if filter.1 == Points::ZERO {
+                set_uses_ci(true);
+                layer.setContentsScale(scale.max(1.0));
+                let _: () = msg_send![&*filter.0,
+                    setValue: &*NSNumber::new_f64(radius.0 as f64),
+                    forKey: ns_string!("inputRadius")];
+                layer.setFilters(Some(&NSArray::from_slice(&[&*filter.0])));
+            } else {
+                let _: () = msg_send![layer,
+                    setValue: &*NSNumber::new_f64(radius.0 as f64),
+                    forKeyPath: ns_string!("filters.nshForegroundBlur.inputRadius")];
+            }
+            filter.1 = radius;
+        }
+    }
+
+    /// Filters the already decoded layer tree for blur-only styles (upstream #4148).
+    #[cfg(test)]
+    fn set_foreground_blur(
+        &mut self,
+        view: Option<&NSView>,
+        layer: &CALayer,
+        style: &ViewStyle,
+        kind: crate::decor::Kind,
+    ) {
+        let radius = if kind == crate::decor::Kind::Image {
+            Points::ZERO
+        } else {
+            style.effects.as_deref().map_or(Points::ZERO, |e| {
+                px(clamp_blur_sigma(nsh_core::blur_radius(&e.filters).0) as f32)
+            })
+        };
+        let scale = view.map_or(1.0, |v| crate::view::backing_scale_of(v).max(1.0));
+        self.apply_foreground_blur(layer, radius, scale, |enabled| {
+            if let Some(view) = view {
+                view.setLayerUsesCoreImageFilters(enabled);
+            }
+        });
     }
 
     /// `clip-path` and `mask-image`, on the view's own layer, so they cover
@@ -2046,6 +2165,41 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn foreground_blur_updates_and_removes_the_layer_filter() {
+        let style = |filter: &str| {
+            let mut style = nsh_core::Style::default();
+            style
+                .set("filter", nsh_core::StyleValue::Str(filter))
+                .unwrap();
+            style.view
+        };
+        let layer = CALayer::new();
+        let mut visual = Visual::default();
+        visual.set_foreground_blur(None, &layer, &style("blur(18px)"), crate::decor::Kind::View);
+        assert_eq!(layer.filters().map(|f| f.count()), Some(1));
+        assert!(!visual.is_empty());
+        for (filter, expected) in [("blur(9px)", 9.0), ("blur(3px) blur(5px)", 8.0)] {
+            visual.set_foreground_blur(None, &layer, &style(filter), crate::decor::Kind::View);
+            // SAFETY: this named CIFilter's documented numeric inputRadius.
+            let radius: Retained<NSNumber> = unsafe {
+                msg_send![&layer, valueForKeyPath: ns_string!("filters.nshForegroundBlur.inputRadius")]
+            };
+            assert_eq!(radius.doubleValue(), expected, "{filter}");
+        }
+        visual.set_foreground_blur(None, &layer, &style("none"), crate::decor::Kind::View);
+        assert!(layer.filters().is_none());
+        assert!(visual.is_empty());
+        visual.set_foreground_blur(
+            None,
+            &layer,
+            &style("blur(18px) brightness(2)"),
+            crate::decor::Kind::Image,
+        );
+        assert!(layer.filters().is_none());
+        assert!(visual.is_empty());
+    }
+
     /// A glass keeps the box's size, except while the box's frame animates:
     /// then it takes the largest size of the animation at once and keeps it
     /// until the last frame.
@@ -2341,16 +2495,23 @@ mod tests {
         assert_eq!(plan_layer_filters(&multi, false), expected_multi);
         assert_eq!(plan_layer_filters(&multi, true), expected_multi);
 
-        // Layer blur on non-image -> CoreImage([Blur]); on image -> None (no double-blur).
+        // Blur-only on non-image -> ForegroundBlur (upstream #4148 KVC fast path);
+        // on image -> None (no double-blur).
         let blur_only = style_with_filters(vec![Filter::Blur(px(5.0))]);
         assert_eq!(
             plan_layer_filters(&blur_only, false),
-            LayerFilterPlan::CoreImage(vec![LayerFilterStep::Blur(5.0)])
+            LayerFilterPlan::ForegroundBlur(px(5.0))
         );
         assert_eq!(
             plan_layer_filters(&blur_only, true),
             LayerFilterPlan::None,
             "image views already bake Filter::Blur in image.rs"
+        );
+        // Stacked blurs with no drop shadow also take the ForegroundBlur KVC fast path.
+        let stacked_blur = style_with_filters(vec![Filter::Blur(px(3.0)), Filter::Blur(px(5.0))]);
+        assert_eq!(
+            plan_layer_filters(&stacked_blur, false),
+            LayerFilterPlan::ForegroundBlur(px(8.0))
         );
 
         // Mixed blur + single drop shadow:
@@ -2486,7 +2647,32 @@ mod tests {
         assert!(visual.is_empty());
         assert!(uses_ci_events.is_empty());
 
-        // 2) Upgrade to multi-drop-shadow + blur (CoreImage).
+        // 2) Switch to blur-only fast path (upstream #4148 KVC update).
+        visual.apply_layer_filters_to_layer(
+            &layer,
+            &LayerFilterPlan::ForegroundBlur(px(6.0)),
+            2.0,
+            |v| uses_ci_events.push(v),
+        );
+        assert_eq!(layer.shadowOpacity(), 0.0);
+        assert_eq!(layer.filters().map(|f| f.count()), Some(1));
+        assert!(!visual.is_empty());
+        assert_eq!(uses_ci_events, vec![true]);
+        // In-place KVC radius update does not re-toggle uses_ci.
+        visual.apply_layer_filters_to_layer(
+            &layer,
+            &LayerFilterPlan::ForegroundBlur(px(12.0)),
+            2.0,
+            |v| uses_ci_events.push(v),
+        );
+        // SAFETY: reading named filter's numeric inputRadius via KVC.
+        let radius: Retained<NSNumber> = unsafe {
+            msg_send![&layer, valueForKeyPath: ns_string!("filters.nshForegroundBlur.inputRadius")]
+        };
+        assert_eq!(radius.doubleValue(), 12.0);
+        assert_eq!(uses_ci_events, vec![true]);
+
+        // 3) Upgrade to multi-drop-shadow + blur (CoreImage CSS-order chain).
         visual.apply_layer_filters_to_layer(
             &layer,
             &LayerFilterPlan::CoreImage(vec![
@@ -2502,7 +2688,7 @@ mod tests {
         assert!(!visual.is_empty());
         assert_eq!(uses_ci_events, vec![true]);
 
-        // 3) Downgrade back to single drop shadow (fast path).
+        // 4) Downgrade back to single drop shadow (fast path).
         visual.apply_layer_filters_to_layer(&layer, &LayerFilterPlan::NativeShadow(s2), 2.0, |v| {
             uses_ci_events.push(v)
         });
@@ -2511,7 +2697,7 @@ mod tests {
         assert!(visual.is_empty());
         assert_eq!(uses_ci_events, vec![true, false]);
 
-        // 4) Clear completely.
+        // 5) Clear completely.
         visual.apply_layer_filters_to_layer(&layer, &LayerFilterPlan::None, 2.0, |v| {
             uses_ci_events.push(v)
         });

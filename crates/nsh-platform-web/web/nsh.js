@@ -139,6 +139,10 @@ function setAriaAttribute(el, name, value) {
  * links and `web={{ element }}` values). */
 const NATIVE_STOPS = "a[href], button, input, select, textarea, summary, [contenteditable]";
 
+/** Elements that can be Tab stops (`trapTab`, `overlayTab`): those with a
+ * `tabindex` of 0 or more among them are. */
+const TAB_STOPS = "[tabindex], input, textarea, select, button, [contenteditable]";
+
 /**
  * The HTML element a view or text is drawn as, from what its props say it
  * is: a heading (`role="header"`, `h1` to `h6` by `accessibilityLevel`,
@@ -241,7 +245,12 @@ function sameOrigin(src) {
 /** `logo@2x.png` → 2: the pixel density a file name declares, 1 without
  * (`nsh_core::image::loader::density`). */
 function imageDensity(uri) {
-  const name = String(uri).split(/[/\\]/).pop();
+  let s = String(uri);
+  if (s.startsWith("http://") || s.startsWith("https://")) {
+    const cut = s.search(/[?#]/);
+    if (cut >= 0) s = s.slice(0, cut);
+  }
+  const name = s.split(/[/\\]/).pop();
   const dot = name.lastIndexOf(".");
   const stem = dot < 0 ? name : name.slice(0, dot);
   const at = stem.lastIndexOf("@");
@@ -964,6 +973,9 @@ function runPoint(run, offset) {
 
 /** The character standing for an attachment in a text's content. */
 const ATTACHMENT = String.fromCharCode(0xfffc);
+/** The vertical gap (points) between two texts from which a copy puts a
+ * blank line between them, as `nsh_core::selection::BLOCK_BREAK`. */
+const BLOCK_BREAK = 8;
 
 /**
  * The copy texts (`copyText`) of a text's attachments that a copy puts
@@ -986,6 +998,78 @@ function runOffset(run, container, offset) {
   range.setStart(run, 0);
   range.setEnd(container, offset);
   return range.toString().length;
+}
+
+/** The start (or, with `end`, the end) of `run`'s characters, as a
+ * selection boundary in its first or last text node; null when it has
+ * none. */
+function runEdge(run, end) {
+  const walker = document.createTreeWalker(run, NodeFilter.SHOW_TEXT);
+  let first = null;
+  let last = null;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    first ??= node;
+    last = node;
+  }
+  if (!first) return null;
+  return end ? [last, last.data.length] : [first, 0];
+}
+
+/**
+ * Where a selection at the viewport point (`x`, `y`) goes in `text`, a
+ * text's element of absolutely placed runs, as a page's text would take
+ * it: on the line nearest `y` (the one whose runs reach it, else the
+ * nearest below or above), at its start left of it, at its end right of
+ * it (in a right-to-left line the other way), else at the character
+ * there. Null when the text has no characters. A browser hit-tests a
+ * point beside the runs (past a line's end, between lines) to the text's
+ * element itself, before every run.
+ */
+function textCaretAt(text, x, y) {
+  const runs = [...text.querySelectorAll(":scope > .nsh-run")].filter((run) => run.textContent);
+  if (!runs.length) return null;
+  const boxes = runs.map((run) => [run, run.getBoundingClientRect()]);
+  const away = (box) => (y < box.top ? box.top - y : y > box.bottom ? y - box.bottom : 0);
+  // The line: the nearest run's (the first, the upper one, of two as
+  // near), its runs left to right.
+  const [, near] = boxes.reduce((best, b) => (away(b[1]) < away(best[1]) ? b : best));
+  const line = boxes
+    .filter(([, box]) => box.top < near.bottom && near.top < box.bottom)
+    .sort((a, b) => a[1].left - b[1].left);
+  const [first, firstBox] = line[0];
+  const [last, lastBox] = line[line.length - 1];
+  const rtl = getComputedStyle(first).direction === "rtl";
+  if (x <= firstBox.left) return rtl ? runEdge(first, true) : runEdge(first, false);
+  if (x >= lastBox.right) return rtl ? runEdge(last, false) : runEdge(last, true);
+  // Over the line, above or below its runs: the character at `x` on it.
+  const [run, box] = line.find(([, b]) => x <= b.right) ?? line[line.length - 1];
+  const middle = (box.top + box.bottom) / 2;
+  const caret = document.caretPositionFromPoint?.(x, middle);
+  if (caret && run.contains(caret.offsetNode)) return [caret.offsetNode, caret.offset];
+  const range = document.caretRangeFromPoint?.(x, middle);
+  if (range && run.contains(range.startContainer)) return [range.startContainer, range.startOffset];
+  return runEdge(run, x - box.left > box.right - x);
+}
+
+/** The runs of the paragraph `run` is in: from the run after the last hard
+ * break before it to the run its own paragraph's hard break follows (a
+ * soft break, where a long line wrapped, is `" "`; a hard one `"\n"`). */
+function paragraphRuns(run) {
+  const isRun = (el) => el?.classList?.contains("nsh-run");
+  const sibling = (el, back) => {
+    let next = back ? el.previousElementSibling : el.nextElementSibling;
+    while (next && !isRun(next)) next = back ? next.previousElementSibling : next.nextElementSibling;
+    return next;
+  };
+  let first = run;
+  for (let before = sibling(first, true); before && before._after !== "\n"; before = sibling(before, true)) first = before;
+  let last = run;
+  while (last._after !== "\n") {
+    const after = sibling(last, false);
+    if (!after) break;
+    last = after;
+  }
+  return [first, last];
 }
 
 /** How many players the page made, kept on the document: every copy of the
@@ -3426,7 +3510,14 @@ class Player {
       if (e.pointerType !== "mouse") return;
       const link = e.type === "pointerleave" ? null : (e.target?._link ?? null);
       const old = el._linkHover;
-      if ((old?.node ?? null) === (link?.node ?? null)) return;
+      if ((old?.node ?? null) === (link?.node ?? null)) {
+        // Moving on the same link: a hint waiting on it follows the
+        // pointer, to show below where it rests.
+        if (e.type === "pointermove" && link?.events.has("onMouseEnter")) {
+          this.event(link.node, "onMouseMove", this.mouseEvent(el, e, true));
+        }
+        return;
+      }
       el._linkHover = link;
       if (old?.events.has("onMouseLeave")) this.event(old.node, "onMouseLeave", this.mouseEvent(el, e, true));
       if (link?.events.has("onMouseEnter")) this.event(link.node, "onMouseEnter", this.mouseEvent(el, e, true));
@@ -3537,8 +3628,12 @@ class Player {
     else this.mouseTracked.delete(id);
     if (el._events.has("onWheel")) this.wheelTracked.add(id);
     else this.wheelTracked.delete(id);
-    const pressable = PRESS_EVENTS.some((e) => el._events.has(e));
-    el._pressable = pressable;
+    // Taking presses (`onPress`) makes a Tab stop that Return and Space
+    // press (`ViewProps::focus_stop`); a view that hears only its press
+    // going down or up, or a long press, is none, as on the other
+    // platforms. A long press still makes a button (`updateAria`).
+    el._pressable = el._events.has("onPress");
+    el._button = el._pressable || el._events.has("onLongPress");
     this.updateFocusable(el);
     this.updateTouchAction(el);
     if (el._kind === "scroll" && el._events.has("onRefresh")) this.installPull(el);
@@ -3642,6 +3737,10 @@ class Player {
       el._autoFocused = true;
       (this.autoFocusing ??= new Set()).add(el);
     }
+    // A shown overlay's place in the Tab order (`overlayTab`).
+    el._tabAfter = props.tabAfter ?? null;
+    if (el._tabAfter == null) this.tabAfters?.delete(el);
+    else (this.tabAfters ??= new Set()).add(el);
     // A list in its parent's viewport: its cells are read in screen order.
     if (el._screenOrder !== props.screenOrder) {
       el._screenOrder = props.screenOrder;
@@ -3714,7 +3813,7 @@ class Player {
     const set = (name, value) => setAriaAttribute(el, name, value);
     // An input that takes presses is still a text box, read on its field:
     // its view is no button around it.
-    const button = el._pressable && el._kind !== "input";
+    const button = el._button && el._kind !== "input";
     const role = ARIA_ROLES[p.role] ?? (p.role && p.role !== "none" ? p.role : button ? "button" : null);
     // A combo box or text box that is an input is its field, which keeps
     // the focus (`fieldAria`); the view around it is no second element.
@@ -3874,7 +3973,8 @@ class Player {
   updateTouchAction(el) {
     const pan = el._gestures?.pan || el._events.has("onPanStart") || el._events.has("onPanEnd");
     const pinch = el._gestures?.pinch || el._gestures?.rotation;
-    el.classList.toggle("nsh-press", !!(el._pressable || pan || pinch || el._events.has("onTouch")));
+    const presses = PRESS_EVENTS.some((e) => el._events.has(e));
+    el.classList.toggle("nsh-press", !!(presses || pan || pinch || el._events.has("onTouch")));
     const gate = el._props?.panActivation;
     const way = gate ? this.panWay(gate) : undefined;
     const horizontal = gate && (way ? way === "left" || way === "right" : gate[0] != null && gate[1] == null);
@@ -5634,9 +5734,10 @@ class Player {
     return el._kind === "scroll" && !!b && b.maxZoom > b.minZoom;
   }
 
-  /** Where the zoomed content starts in the scrolled area: centered while smaller than the viewport (`centerContent`). */
+  /** Where the zoomed content starts in the scrolled area: centered while smaller than the viewport in a zoomable
+   * view with `centerContent` (`ScrollState::centered`); a layer that only pulls (to refresh) centers nothing. */
   layerOffset(el) {
-    if (!el._behavior?.centerContent || !el._frame || !el._content) return [0, 0];
+    if (!this.zooms(el) || !el._behavior.centerContent || !el._frame || !el._content) return [0, 0];
     const z = el._zoom ?? 1;
     return [Math.max(0, (el._frame[2] - el._content[0] * z) / 2), Math.max(0, (el._frame[3] - el._content[1] * z) / 2)];
   }
@@ -7555,8 +7656,12 @@ class Player {
     }
     this.scopeFocus();
     this.syncHistorySoon();
+    // Back to what had the focus when it came in, unless a modal or dialog
+    // left over it keeps that out of reach: closing a modal opened from
+    // another, the focus returns into the one under it.
     const restore = el._restoreFocus;
-    if (restore?.isConnected && !this.topModal()) restore.focus({ preventScroll: true });
+    const top = this.dialogs?.[this.dialogs.length - 1] ?? this.topModal();
+    if (restore?.isConnected && (!top || top.contains(restore))) restore.focus({ preventScroll: true });
     if (shader) return;
     setTimeout(() => {
       if (el._leaving) {
@@ -9784,8 +9889,15 @@ class Player {
     root.addEventListener("mousedown", (e) => this.mouseDown(e));
     root.addEventListener("contextmenu", (e) => this.contextMenu(e));
     root.addEventListener("copy", (e) => this.copyText(e));
+    // A mouse drag that selects text, for `mendTextSelection`.
+    root.addEventListener("pointerdown", (e) => this.textDragPointer(e), true);
+    window.addEventListener("pointermove", (e) => this.textDragPointer(e), true);
+    window.addEventListener("pointerup", (e) => this.textDragPointer(e), true);
     // A selectable view's `onSelectionChange`: what a copy would give.
-    document.addEventListener("selectionchange", () => this.areaSelectionChanged());
+    document.addEventListener("selectionchange", () => {
+      this.mendTextSelection();
+      this.areaSelectionChanged();
+    });
     root.addEventListener("wheel", (e) => this.wheel(e), { passive: false });
     // Safari's touchpad pinches (it sends no ctrl+wheel).
     root.addEventListener("gesturestart", (e) => this.pinchEvent(e, 0) || this.gestureZoom(e, 0));
@@ -10091,7 +10203,7 @@ class Player {
       if (e.key === "Enter") this.keyPressEnd(true);
       return;
     }
-    if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey && this.trapTab(e.shiftKey, focus)) {
+    if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey && (this.overlayTab(e.shiftKey, focus) || this.trapTab(e.shiftKey, focus))) {
       e.preventDefault();
       return;
     }
@@ -10139,14 +10251,111 @@ class Player {
     if (this.dialogs?.length) return false;
     const modal = this.topModal();
     if (!modal) return false;
-    const stops = [...modal.querySelectorAll("[tabindex], input, textarea, select, button, [contenteditable]")]
+    const stops = [...modal.querySelectorAll(TAB_STOPS)]
       .filter((el) => el.tabIndex >= 0 && !el.disabled && !el.closest("[inert]") && el.getClientRects().length > 0);
     if (!stops.length) return false;
-    const at = stops.indexOf(focus?.closest?.("[tabindex], input, textarea, select, button, [contenteditable]") ?? focus);
+    const at = stops.indexOf(focus?.closest?.(TAB_STOPS) ?? focus);
     const inside = at >= 0 && modal.contains(focus);
     if (inside && (back ? at > 0 : at < stops.length - 1)) return false;
     stops[back ? stops.length - 1 : 0].focus();
     return true;
+  }
+
+  /** Tab (`back`: with Shift) while overlays shown are placed in the Tab
+   * order (`ViewProps::tab_after`, `tabAfter`): their views are at the end
+   * of the root (or of the newest modal), but their content comes right
+   * after the view the core names, as the other backends order it
+   * (`nsh_core::input::tab_order`): a popover's content follows its
+   * trigger. Where that order and the DOM's agree, the browser moves the
+   * focus itself; elsewhere this does. In a modal the focus wraps around,
+   * as `trapTab` has it; out of the page, the browser takes it from the
+   * last stop, with those overlays passed over. True when it moved the
+   * focus. */
+  overlayTab(back, focus) {
+    if (!this.tabAfters?.size || this.dialogs?.length) return false;
+    for (const el of this.tabAfters) if (!el.isConnected) this.tabAfters.delete(el);
+    const modal = this.topModal();
+    const scope = modal ?? this.root;
+    const overlays = [...this.tabAfters].filter((el) => scope.contains(el));
+    if (!overlays.length) return false;
+    const order = this.tabStops(scope, true);
+    if (!scope.contains(focus)) {
+      // From outside the modal: to the stop at its end the key goes to.
+      if (!modal || !order.length) return false;
+      order[back ? order.length - 1 : 0].focus();
+      return true;
+    }
+    const stop = focus?.closest?.(TAB_STOPS) ?? focus;
+    const at = order.indexOf(stop);
+    if (at < 0) return false;
+    const dom = this.tabStops(scope, false);
+    const near = dom[dom.indexOf(stop) + (back ? -1 : 1)];
+    let next = order[at + (back ? -1 : 1)];
+    if (!next && modal) next = order[back ? order.length - 1 : 0];
+    if (!next) {
+      // Out of the page: past the overlays the DOM puts after this stop
+      // (they came before it), until the browser has moved the focus.
+      if (!near) return false;
+      const passed = overlays.filter((el) => !el.inert && !el.contains(stop));
+      for (const el of passed) el.inert = true;
+      setTimeout(() => {
+        for (const el of passed) el.inert = false;
+        // A modal shown since makes what is under it inert again.
+        if (this.dialogs?.length || this.topModal()) this.scopeFocus();
+      });
+      return false;
+    }
+    if (next === near) return false;
+    next.focus();
+    return true;
+  }
+
+  /** The Tab stops under `scope`, in DOM order (a scroll view's content
+   * in its `reading-order`, as the browser reads it, `orderReading`), with
+   * overlays placed after the view their `tabAfter` names when `placed`,
+   * as `nsh_core::input::tab_order` walks: right after it, before its
+   * children; one whose view is not met stays where it is. */
+  tabStops(scope, placed) {
+    const out = [];
+    const waiting = new Map();
+    const visit = (el) => {
+      if (el.inert) return;
+      if (el.matches(TAB_STOPS) && el.tabIndex >= 0 && !el.disabled && el.getClientRects().length > 0) out.push(el);
+      let children = [...el.children];
+      if (el.style?.readingFlow === "source-order") {
+        children.sort((a, b) => (Number(a.style?.readingOrder) || 0) - (Number(b.style?.readingOrder) || 0));
+      }
+      const rest = [];
+      const overlays = [];
+      for (const child of children) {
+        const after = placed && child._tabAfter != null ? this.view(child._tabAfter) : null;
+        if (!after) {
+          rest.push(child);
+          continue;
+        }
+        overlays.push([after, child]);
+        const list = waiting.get(after);
+        if (list) list.push(child);
+        else waiting.set(after, [child]);
+      }
+      const own = waiting.get(el);
+      if (own) {
+        waiting.delete(el);
+        for (const overlay of own) visit(overlay);
+      }
+      for (const child of rest) visit(child);
+      // Not met under this view: where they are.
+      for (const [after, overlay] of overlays) {
+        const list = waiting.get(after);
+        const i = list ? list.indexOf(overlay) : -1;
+        if (i < 0) continue;
+        list.splice(i, 1);
+        if (!list.length) waiting.delete(after);
+        visit(overlay);
+      }
+    };
+    visit(scope);
+    return out;
   }
 
   keyUp(e) {
@@ -10184,6 +10393,39 @@ class Player {
     return el?.closest(".nsh-selectable") ?? this.textAt(el);
   }
 
+  /** The list marker of each selectable text (as
+   * `nsh_core::selection::marker_of`): the last unselectable text of its
+   * area before it, when that is short (up to 4 characters, one line) and
+   * drawn to its left on its first row (a list item's `•`, `2.` or `a)`). */
+  listMarkers() {
+    const out = new Map();
+    let chrome = null;
+    let last = null;
+    for (const run of this.root.querySelectorAll(".nsh-run")) {
+      const el = run.parentNode;
+      if (el === last) continue;
+      last = el;
+      const area = this.areaOf(el);
+      if (!area) continue;
+      if (!this.selectableText(run)) {
+        chrome = { el, area };
+        continue;
+      }
+      if (!chrome) continue;
+      const { el: c, area: chromeArea } = chrome;
+      chrome = null;
+      if (chromeArea !== area) continue;
+      const text = c.textContent.trim();
+      if (!text || [...text].length > 4 || text.includes("\n")) continue;
+      const scale = area.offsetHeight ? area.getBoundingClientRect().height / area.offsetHeight : 1;
+      const at = c.getBoundingClientRect();
+      const frame = el.getBoundingClientRect();
+      const beside = at.right <= frame.left + scale && at.top < frame.top + 24 * scale && frame.top < at.bottom;
+      if (beside) out.set(el, text);
+    }
+    return out;
+  }
+
   /** What copying the selection in text gives: its runs in order, each
    * line's break after its last run (`_after`) and a newline between
    * texts; absolutely placed runs would each be a line of their own. In a
@@ -10213,7 +10455,11 @@ class Player {
       if (!sel?.rangeCount || sel.isCollapsed || !this.root.contains(sel.anchorNode)) return null;
       range = sel.getRangeAt(0);
     }
-    let out = "";
+    // The copy's rows, each its texts' cells (side by side texts are a
+    // tab apart) and whether a block gap lies above it: a blank line
+    // goes between two single-text rows a gap of `BLOCK_BREAK` or more
+    // apart (two paragraphs), as on the native platforms.
+    const rows = [];
     let last = null;
     let lastArea = null;
     let lastBox = null;
@@ -10245,19 +10491,33 @@ class Player {
       const area = this.areaOf(run.parentNode);
       if (last !== run.parentNode) {
         const box = area ? run.parentNode.getBoundingClientRect() : null;
+        const cells = rows.at(-1)?.cells;
         if (last && area && area === lastArea && run.parentNode._props?.continuesText) {
-          out = out.replace(/\n$/, "");
+          cells[cells.length - 1] = cells.at(-1).replace(/\n$/, "");
         } else if (last && area && area === lastArea && box.top < lastBox.bottom && lastBox.top < box.bottom) {
-          out = out.replace(/\n$/, "") + "\t";
-        } else if (last && !out.endsWith("\n")) out += "\n";
+          cells[cells.length - 1] = cells.at(-1).replace(/\n$/, "");
+          cells.push("");
+        } else {
+          const scale = area && area.offsetHeight ? area.getBoundingClientRect().height / area.offsetHeight : 1;
+          const gap = !!last && !!area && area === lastArea && (box.top - lastBox.bottom) / scale >= BLOCK_BREAK - 0.5;
+          rows.push({ cells: [""], gap });
+        }
         last = run.parentNode;
         lastArea = area;
         lastBox = box;
       }
-      out += s;
+      const cells = rows.at(-1).cells;
+      cells[cells.length - 1] += s;
     };
+    let markers = null;
     for (const [run, text, from, to] of reached) {
       const span = covered.get(run.parentNode);
+      // A text taken from its start gets its list marker before it.
+      if (from === 0 && from < to) {
+        markers ??= this.listMarkers();
+        const marker = markers.get(run.parentNode);
+        if (marker && run === run.parentNode.querySelector(".nsh-run")) write(run, marker + " ");
+      }
       const copies = (before) => span ? copiesAround(run.parentNode._copyTexts, run._run, before, span[0], span[1]) : "";
       write(run, copies(true));
       if (from < to) {
@@ -10273,6 +10533,15 @@ class Player {
       if (from < to && to === text.length && run._after) write(run, run._after);
     }
     if (!found) return null;
+    let out = "";
+    rows.forEach((row, n) => {
+      if (n > 0) {
+        const block = row.gap && row.cells.length === 1 && rows[n - 1].cells.length === 1;
+        const breaks = block ? "\n\n" : "\n";
+        while (!out.endsWith(breaks)) out += "\n";
+      }
+      out += row.cells.join("\t");
+    });
     return given ? out : out.replace(/\s+$/, "");
   }
 
@@ -11292,6 +11561,10 @@ class Player {
       e.preventDefault();
       return;
     }
+    if (e.button === 0 && e.detail === 3 && this.selectParagraph(e.target)) {
+      e.preventDefault();
+      return;
+    }
     if (this.editable(e.target)) return;
     // A press on an input around its field (its padding) is the field's,
     // as on Linux and Windows: it takes the focus there, from a click as it
@@ -11317,6 +11590,68 @@ class Player {
     }
     // Which would also keep the keys from an app in an iframe.
     if (!document.hasFocus()) window.focus();
+  }
+
+  /** A triple click in selectable text selects the paragraph under it, as
+   * on a page: the text's characters from its last hard break before the
+   * press to the next. A browser selects the line instead (each line is
+   * an absolutely placed run, a block of its own). False when `target` is
+   * no selectable text's. */
+  selectParagraph(target) {
+    const run = target?.closest?.(".nsh-run");
+    if (!run || !this.selectableText(run) || run.closest(".nsh-noselect")) return false;
+    const [first, last] = paragraphRuns(run);
+    const start = runEdge(first, false);
+    const end = runEdge(last, true);
+    if (!start || !end) return false;
+    getSelection()?.setBaseAndExtent(...start, ...end);
+    return true;
+  }
+
+  /** A primary mouse button's press, moves and release: where a drag that
+   * selects text went down and where it is (viewport points) while the
+   * button is held. On the release the selection is mended once more, as
+   * the drag left it. */
+  textDragPointer(e) {
+    if (e.pointerType !== "mouse") return;
+    if (e.type === "pointerdown") {
+      this.textDrag = e.button === 0 && this.editable(e.target)
+        ? { from: [e.clientX, e.clientY], to: [e.clientX, e.clientY] }
+        : null;
+      return;
+    }
+    if (!this.textDrag) return;
+    this.textDrag.to = [e.clientX, e.clientY];
+    if (e.type === "pointerup") {
+      this.mendTextSelection();
+      this.textDrag = null;
+    }
+  }
+
+  /** While a mouse drag selects text: an end of the selection whose point
+   * is beside a text's lines (over the text's element, on none of its
+   * runs) goes where that point is on the lines (`textCaretAt`). A browser
+   * hit-tests such a point (past the end of a line, between two lines) to
+   * the element, before every run, so a drag past the end of a short last
+   * line selected back to the text's start. The selection is set only
+   * when an end moves, so the `selectionchange` it makes mends nothing
+   * and sets nothing again. True when it was set. */
+  mendTextSelection() {
+    const drag = this.textDrag;
+    const sel = getSelection();
+    if (!drag || !sel?.rangeCount) return false;
+    const mend = ([x, y]) => {
+      const el = document.elementFromPoint(x, y);
+      if (!el || !this.root.contains(el) || !el.querySelector(":scope > .nsh-run") || !this.selectableText(el)) return null;
+      return textCaretAt(el, x, y);
+    };
+    const anchor = mend(drag.from);
+    const focus = mend(drag.to);
+    const [a, ao] = anchor ?? [sel.anchorNode, sel.anchorOffset];
+    const [f, fo] = focus ?? [sel.focusNode, sel.focusOffset];
+    if (a === sel.anchorNode && ao === sel.anchorOffset && f === sel.focusNode && fo === sel.focusOffset) return false;
+    sel.setBaseAndExtent(a, ao, f, fo);
+    return true;
   }
 
   pointerDown(e) {

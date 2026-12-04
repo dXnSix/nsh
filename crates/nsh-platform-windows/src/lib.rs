@@ -61,6 +61,7 @@ mod notifications;
 mod picker;
 #[cfg(feature = "dev")]
 mod picture;
+mod popup;
 mod presence;
 mod presenting;
 mod quit_request;

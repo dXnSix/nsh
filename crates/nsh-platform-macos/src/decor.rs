@@ -583,8 +583,6 @@ impl Decor {
         }
 
         let covered = covers_shadows && kind != Kind::Text;
-        let text = kind == Kind::Text;
-        let image = kind == Kind::Image;
         // The corner mask sits on the view's own layer when there is no
         // container: the visual masks that layer too, and chains its masks
         // under this one.
@@ -612,12 +610,12 @@ impl Decor {
             .map(|to| CGSize::new(to.size.width.0 as CGFloat, to.size.height.0 as CGFloat));
         match &mut self.visual {
             Some(visual) => visual.apply(
-                view, layer, style, local, radii, text, image, covered, corner, heading,
+                view, layer, style, local, radii, kind, covered, corner, heading,
             ),
             None => {
                 let mut visual = crate::visual::Visual::default();
                 visual.apply(
-                    view, layer, style, local, radii, text, image, covered, corner, heading,
+                    view, layer, style, local, radii, kind, covered, corner, heading,
                 );
                 if !visual.is_empty() {
                     self.visual = Some(Box::new(visual));
