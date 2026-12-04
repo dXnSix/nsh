@@ -329,7 +329,20 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     void shaderSize() {
         long handle = mounter.handle();
         View v = shown();
-        if (handle != 0 && Native.shaderSize(handle, id, v.getWidth(), v.getHeight())) mounter.host.requestFrames();
+        int w = v.getWidth(), h = v.getHeight();
+        if (w <= 0 || h <= 0) {
+            boolean hadShown = shaderBitmap != null || fromBitmap != null || replaced || transitionEnd != 0;
+            shaderBitmap = null;
+            fromBitmap = null;
+            replaced = false;
+            transitionEnd = 0;
+            if (handle != 0) Native.shaderSize(handle, id, w, h);
+            watch();
+            if (hadShown) shown().invalidate();
+            return;
+        }
+        if (handle != 0 && Native.shaderSize(handle, id, w, h)) mounter.host.requestFrames();
+        watch();
     }
 
     /** What its pictures show changed (`SHADER_INPUT`). */
@@ -361,6 +374,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /** Whether pictures are taken before every window frame. */
     private boolean needsPictures() {
         if (!shader || !Pictures.supported()) return false;
+        View v = shown();
+        if (v.getWidth() <= 0 || v.getHeight() <= 0) return false;
         boolean effect = shaderRole == EFFECT || shaderRole == SCREEN;
         boolean transition = shaderRole == TRANSITION || shaderRole == SCREEN_TRANSITION;
         return effect && reads(CONTENT) || transition && reads(TO) && transitioning() || reads(BACKDROP);
@@ -413,31 +428,31 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             watch();
             return;
         }
-        boolean more = false;
+        boolean[] wants = new boolean[1];
         if (stale) {
             int input = shaderRole == EFFECT || shaderRole == SCREEN ? CONTENT : TO;
-            if (reads(input)) more |= picture(input, false);
+            if (reads(input)) picture(input, false, wants);
             stale = false;
         }
-        if (reads(BACKDROP)) more |= picture(BACKDROP, false);
-        if (more) mounter.host.requestFrames();
+        if (reads(BACKDROP)) picture(BACKDROP, false, wants);
+        if (wants[0]) mounter.host.requestFrames();
     }
 
     /**
      * Takes picture `input` (the backdrop, or what the children draw: `now`,
      * what shows on screen, the frame where it replaces them), covering the
-     * box and its overflow; whether libnsh wants a frame.
+     * box and its overflow; returns whether a picture was taken, and sets
+     * `wants[0]` when non-null if libnsh wants a frame.
      */
-    private boolean picture(int input, boolean now) {
+    private boolean picture(int input, boolean now, boolean[] wants) {
         View v = shown();
         int m = screen() ? 0 : shaderOverflow;
         int w = v.getWidth() + 2 * m, h = v.getHeight() + 2 * m;
         boolean backdrop = input == BACKDROP;
         if (backdrop && backdropPictures == null) backdropPictures = new Pictures();
         if (!backdrop && pictures == null) pictures = new Pictures();
-        boolean[] wants = new boolean[1];
         long handle = mounter.handle();
-        boolean taken = (backdrop ? backdropPictures : pictures).take(w, h, canvas -> {
+        return (backdrop ? backdropPictures : pictures).take(w, h, canvas -> {
             canvas.translate(m, m);
             if (backdrop) Pictures.drawBehind(canvas, v);
             else if (now && (replaced || fromBitmap != null)) drawFrame(canvas);
@@ -445,9 +460,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             else drawChildren(canvas);
         }, (pixels, pw, ph, stride) -> {
             if (input == FROM) keepFrom(pixels, pw, ph, stride);
-            wants[0] = Native.shaderInput(handle, id, input, pixels, pw, ph, stride);
+            boolean wantsFrame = Native.shaderInput(handle, id, input, pixels, pw, ph, stride);
+            if (wants != null) wants[0] |= wantsFrame;
         });
-        return taken && wants[0];
     }
 
     /** Copies the `from` rows (`stride` bytes apart) into {@link #fromBitmap}. */
@@ -477,7 +492,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         boolean transition = shaderRole == TRANSITION || shaderRole == SCREEN_TRANSITION;
         if (!shader || !transition || handle == 0 || !Pictures.supported()) return;
         if (shown().getWidth() <= 0 || shown().getHeight() <= 0) return;
-        if (!picture(FROM, true) || !Native.shaderTransition(handle, id, ms)) {
+        if (!picture(FROM, true, null) || !Native.shaderTransition(handle, id, ms)) {
             // No run (no GPU): the children show as they are, not the
             // picture of what showed.
             if (!transitioning()) fromBitmap = null;
@@ -879,9 +894,107 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private boolean hoverPassed;
     /** The last hover this box handled itself was not an exit. */
     private boolean hoverSelf;
+    /** Whether the installed listener received an enter without its exit. */
+    private boolean hoverListenerInside;
+    /** The installed listener, as given (the view holds it wrapped). */
+    private View.OnHoverListener hoverListener;
+    /**
+     * A move that would bring the pointer in, held until the dispatch it came in ends. ViewGroup counts itself
+     * hovered whenever no child takes the hover, even while the box ignores it (box-none); when a child takes it
+     * then, ViewGroup sends the box a last move and its exit, and that move is no arrival.
+     */
+    private MotionEvent hoverEnterHeld;
+
+    @Override
+    public void setOnHoverListener(View.OnHoverListener listener) {
+        dropHeldHoverEnter();
+        hoverListener = listener;
+        if (listener == null) {
+            // A listener installed later starts outside: its first move
+            // brings the enter.
+            hoverListenerInside = false;
+            super.setOnHoverListener(null);
+            return;
+        }
+        // A listener replacing another (the view's events or tracked states
+        // changed under the pointer) reports for the same view, so it goes
+        // on from where the last one was: no second enter while inside.
+        // View invokes the listener before onHoverEvent, so that method's
+        // pointerEvents guard cannot protect the engine's hover state.
+        super.setOnHoverListener((view, event) -> {
+            int action = event.getActionMasked();
+            if (pointerEvents == 1 || pointerEvents == 2) {
+                dropHeldHoverEnter();
+                if (hoverListenerInside) {
+                    hoverListenerInside = false;
+                    listenerAs(listener, event, MotionEvent.ACTION_HOVER_EXIT);
+                }
+                return false;
+            }
+            if (!hoverListenerInside && action == MotionEvent.ACTION_HOVER_MOVE) {
+                // Sent on with its enter once the dispatch ends without an exit (dispatchHoverEvent).
+                dropHeldHoverEnter();
+                hoverEnterHeld = MotionEvent.obtainNoHistory(event);
+                return false;
+            }
+            if (action == MotionEvent.ACTION_HOVER_ENTER) {
+                dropHeldHoverEnter();
+                hoverListenerInside = true;
+            }
+            if (action == MotionEvent.ACTION_HOVER_EXIT) {
+                if (hoverEnterHeld != null) {
+                    // The held move was the last before this exit: the pointer never came in.
+                    dropHeldHoverEnter();
+                    return false;
+                }
+                if (!hoverListenerInside) return false;
+                hoverListenerInside = false;
+            }
+            return listener.onHover(view, event);
+        });
+    }
+
+    private boolean listenerAs(View.OnHoverListener listener, MotionEvent event, int action) {
+        MotionEvent copy = MotionEvent.obtainNoHistory(event);
+        copy.setAction(action);
+        try {
+            return listener.onHover(this, copy);
+        } finally {
+            copy.recycle();
+        }
+    }
+
+    private void dropHeldHoverEnter() {
+        if (hoverEnterHeld != null) {
+            hoverEnterHeld.recycle();
+            hoverEnterHeld = null;
+        }
+    }
+
+    /** The dispatch ended with no exit after a held move: the pointer came in, so the listener gets the enter and the move. */
+    private void sendHeldHoverEnter() {
+        MotionEvent move = hoverEnterHeld;
+        View.OnHoverListener listener = hoverListener;
+        if (move == null) return;
+        hoverEnterHeld = null;
+        try {
+            if (listener == null) return;
+            hoverListenerInside = true;
+            listenerAs(listener, move, MotionEvent.ACTION_HOVER_ENTER);
+            listener.onHover(this, move);
+        } finally {
+            move.recycle();
+        }
+    }
 
     @Override
     protected boolean dispatchHoverEvent(MotionEvent e) {
+        boolean handled = dispatchHoverRouted(e);
+        sendHeldHoverEnter();
+        return handled;
+    }
+
+    private boolean dispatchHoverRouted(MotionEvent e) {
         boolean exit = e.getActionMasked() == MotionEvent.ACTION_HOVER_EXIT;
         if (pointerEvents == 1) {
             if (!hoverPassed) return false;

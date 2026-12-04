@@ -85,6 +85,12 @@ Things that were found the hard way. Read the section of the area you change bef
   of layouts at many sizes) and measures them again; all the same, and only the text is mounted again. The record is cleared with the
   cache, never alone: an answer dropped while a layout above still holds what it was computed from would let a change through
   unseen. Texts with attachments always relayout (their views are placed by the text's final layout).
+- **Layouts are cached by the sides of the parent's size they read** (`layout_tree::reads_parent`, in `View::compute_child_layout`):
+  Taffy keys a node's final layout by its parent's size, so each row of a column whose height changed missed its cache and was laid
+  out again. The key leaves out a side the node's style reads nothing against: the height unless a percentage (or `calc`) is in its
+  size, minimum or maximum height; the width unless one is in those widths or in its padding, border or margins. The node is still
+  laid out with the whole parent size. A style property or a Taffy version that resolves something else against the parent's size
+  must be added there, or its layout stays at the size it was first cached at (`layouts_follow_the_parent_sizes_their_percentages_read`).
 - **List cells are independent Taffy roots** (not children of the list's Taffy node; their width follows the list's cross axis): scrolling only
   relays out dirty cells and only emits frames for relaid cell subtrees; when the main tree is clean, `compute_layout` and the frame walk of the
   main tree are skipped.
@@ -438,7 +444,8 @@ Things that were found the hard way. Read the section of the area you change bef
   `AccessibilityManager.isEnabled()` is false throws on the main thread.
 - **Android, JNI**: cache classes and method ids in `JNI_OnLoad`; wrap every call from the (permanently attached) engine thread in
   a local frame (`java::with_env`), or local references pile up.
-- **Android, text**: `StaticLayout` ignores `maxLines` without an ellipsis (clip mode counts lines itself and the view clips);
+- **Android, text**: `StaticLayout` ignores `maxLines` without an ellipsis: clip mode counts lines itself, and the view
+  clips at the last line shown, reported and hit (`TextLayouts.shownLines`), not at its box, which may be taller;
   build layouts from `PrecomputedText` with the same break strategy / hyphenation / text direction as its params, or it
   measures again. A layout of precomputed text does not draw `UnderlineSpan` / `StrikethroughSpan` (even ones set after
   `create`): runs carry a `TextLayouts.Decoration` marker and `TextBox` draws the lines. `Layout.Alignment` is relative to each
@@ -542,7 +549,11 @@ Things that were found the hard way. Read the section of the area you change bef
   overlay that took them kept the screen reader from the views under it. `ViewGroup` keeps its own hover state
   (hover targets, whether it is hovered itself) and sends no exit or enter when only `pointerEvents` changes, so `Box`
   sends itself the exit when it turns inert while hovered, and the enter when it stops being `box-none` under the
-  pointer. `tests/hover-routing/run.py` checks the routing on a device or emulator.
+  pointer. `OnHoverListener` runs before `onHoverEvent`, so the listener is gated separately and receives
+  balanced enter/exit events too; one that replaces another under the pointer (the view's events changed) gets no
+  second enter. `ViewGroup` counts itself hovered whenever no child takes the hover, even while `box-none` ignores it,
+  and when a child takes it sends the box a last move before the exit, so the move that would bring the listener in is
+  held until the box's dispatch ends, and dropped if the exit follows. `tests/hover-routing/run.py` checks native and listener state on a device or emulator.
 - **Android, touches on overlapping siblings**: `ViewGroup` offers a DOWN to every child under it, top to bottom, until
   one takes it, so a press on a box that takes none itself (a sheet panel's text or padding) reached a pressable
   sibling under it (the dialog's backdrop, which closed the sheet, #3866). UIKit's hit test stops at the topmost view.

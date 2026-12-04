@@ -3956,6 +3956,7 @@ name = "nsh-macros"
 version = "0.8.0"
 dependencies = [
  "imagesize",
+ "log",
  "nsh-core",
  "nsh-theme",
  "proc-macro-crate",
@@ -4234,6 +4235,7 @@ dependencies = [
  "nsh-platform-tui",
  "ratatui-core",
  "ratatui-crossterm",
+ "serde_json",
  "windows-sys 0.61.2",
 ]
 

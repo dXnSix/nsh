@@ -40,6 +40,7 @@ use std::{
 };
 
 use anyhow::{Context as _, bail};
+use nsh_core::element::description::{ExportKind, PartDescription, SetDescription};
 use sha2::{Digest as _, Sha256};
 
 use crate::{
@@ -217,6 +218,9 @@ pub(crate) fn write_site(
         let plan = GatePlan::of(built);
         if let Some(whole) = &plan.whole {
             ui::warn(whole);
+        }
+        for warning in plan.warnings() {
+            ui::warn(warning);
         }
         // `EmojiPicker`'s emoji, fetched by the first picker, wherever it is.
         let has_emoji =
@@ -956,6 +960,161 @@ struct GatePlan {
     /// Why `main` keeps every gate when the bundler could have told which
     /// ones the app uses ([`whole_because`]), and in which code.
     whole: Option<Whole>,
+    /// The names the app uses of one of its sets made of parts that no
+    /// part exports, by set: each keeps every part of its set
+    /// ([`AppSet::gates_of`]). An import by name is checked against the
+    /// set's exports when the app is built, so these are the members the
+    /// app reads off a namespace import (`ui.Buton`) and the names it
+    /// re-exports (`export { Buton } from`), which the bundle imports by
+    /// name.
+    unmatched: BTreeMap<String, BTreeSet<String>>,
+    /// By set, the components every import of it links though the app
+    /// imports only some of them ([`kept_with_set`]).
+    kept_with_set: BTreeMap<String, KeptWithSet>,
+}
+
+/// Components of one of an app's UI sets that every import of the set
+/// links ([`AppSet::linked_with_set`]), when the app imports only some of
+/// them.
+#[derive(Debug, PartialEq, Eq)]
+struct KeptWithSet {
+    /// Whether the set is one gate: `#[native_module]` left its function
+    /// whole. Otherwise the components are those it registers in `__set`.
+    whole: bool,
+    /// [`AppSet::split_changes`].
+    split_changes: bool,
+    /// [`AppSet::foreign`].
+    foreign: bool,
+    /// How many components every import links.
+    components: usize,
+    /// How many of them the app does not import.
+    unused: usize,
+}
+
+impl GatePlan {
+    /// What to tell of the sets the app links whole for a name no part
+    /// exports ([`GatePlan::unmatched`]), and of those that link
+    /// components the app does not import whenever it imports them
+    /// ([`GatePlan::kept_with_set`]), one line per set.
+    fn warnings(&self) -> impl Iterator<Item = String> + '_ {
+        self.unmatched.iter().map(|(specifier, names)| {
+            let names: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+            format!(
+                "no part of the UI set {specifier:?} exports {}, which the app reads off a namespace import or re-exports, so the app keeps every part of the set",
+                names.join(", ")
+            )
+        })
+        .chain(self.kept_with_set.iter().map(|(specifier, kept)| {
+            let KeptWithSet {
+                whole,
+                split_changes,
+                foreign,
+                components,
+                unused,
+            } = kept;
+            let (all, why, fix) = if *split_changes {
+                (
+                    "all ",
+                    "would register something else made of parts: it reads the set while registering (in a helper function or a macro), or making the set from its parts failed",
+                    "register them in statements of their own, with no code that reads the set before they are all registered",
+                )
+            } else if *whole {
+                (
+                    "all ",
+                    "is kept whole",
+                    "register them in statements of their own through the registry's methods (`registry.register::<Button>();`), in a function with no early `return`, no items but `use`s, no `macro_rules!` and no macro statement before them but `log`'s or the standard library's by its crate (`log::info!`), that does not rebind the registry and names it under a `cfg` only in such statements",
+                )
+            } else {
+                (
+                    "",
+                    "registers them other than in statements of their own (in a block, a loop, a helper function or under a `cfg`)",
+                    "register each in a statement of its own (`registry.register::<Button>();`)",
+                )
+            };
+            let (library, fix) = if *foreign {
+                ("the library of ", "Only the library can change that: report it to its authors".to_owned())
+            } else {
+                ("", format!("To link only the components the app imports, {fix}"))
+            };
+            format!(
+                "{library}the UI set {specifier:?} links {all}{components} of its components whenever the app imports it, {unused} of them not imported: its `#[native_module]` function {why}. {fix}"
+            )
+        }))
+    }
+}
+
+/// The components of `app_sets` that every import of their set links
+/// ([`AppSet::linked_with_set`]) though code that uses `uses` imports only
+/// some of them, by set: of the sets it imports by name, not whole, and
+/// when it computes no specifier (which links everything).
+fn kept_with_set(
+    uses: &[&nsh_bundler::NativeUse],
+    app_sets: &[AppSet],
+) -> BTreeMap<String, KeptWithSet> {
+    let mut out = BTreeMap::new();
+    if uses.iter().any(|u| u.computed_import) {
+        return out;
+    }
+    for set in app_sets.iter().filter(|s| !s.linked_with_set.is_empty()) {
+        let mut imported = false;
+        let mut whole = false;
+        let mut names = BTreeSet::new();
+        for (module, how) in uses.iter().flat_map(|u| &u.imports) {
+            if !set.serves(module) {
+                continue;
+            }
+            imported = true;
+            if *module == set.specifier {
+                match how {
+                    nsh_bundler::Imported::All => whole = true,
+                    nsh_bundler::Imported::Names(n) => names.extend(n.iter().map(String::as_str)),
+                }
+            }
+        }
+        let unused = set
+            .linked_with_set
+            .iter()
+            .filter(|c| !names.contains(c.as_str()))
+            .count();
+        if imported && !whole && unused > 0 {
+            out.insert(
+                set.specifier.clone(),
+                KeptWithSet {
+                    whole: set.parts.is_empty(),
+                    split_changes: set.split_changes,
+                    foreign: set.foreign,
+                    components: set.linked_with_set.len(),
+                    unused,
+                },
+            );
+        }
+    }
+    out
+}
+
+/// The names `uses` imports from one of `app_sets` made of parts that no
+/// part exports, into `out` by set.
+fn unmatched_imports(
+    uses: &nsh_bundler::NativeUse,
+    app_sets: &[AppSet],
+    out: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    for (module, imported) in &uses.imports {
+        let nsh_bundler::Imported::Names(names) = imported else {
+            continue;
+        };
+        let Some(set) = app_sets
+            .iter()
+            .find(|s| s.specifier == *module && !s.parts.is_empty())
+        else {
+            continue;
+        };
+        for name in set.unexported(names) {
+            out.entry(set.specifier.clone())
+                .or_default()
+                .insert(name.to_owned());
+        }
+    }
 }
 
 /// What made a runtime linked for an app keep every gate: `why`, found in
@@ -981,6 +1140,11 @@ impl GatePlan {
     /// modules; everything in the main module when that is not known for
     /// every chunk (a development or Rust app's build).
     fn of(built: &Built) -> Self {
+        Self::with_sets(built, &described_app_sets())
+    }
+
+    /// [`GatePlan::of`] for an app whose own UI sets are `app_sets`.
+    fn with_sets(built: &Built, app_sets: &[AppSet]) -> Self {
         let per_chunk = built.entry_native_use.as_ref().and_then(|entry| {
             let chunks: Option<Vec<(&str, &nsh_bundler::NativeUse)>> = built
                 .chunks
@@ -998,10 +1162,17 @@ impl GatePlan {
                     why,
                     code: "the app".to_owned(),
                 });
+            let mut unmatched = BTreeMap::new();
+            if let Some(uses) = &built.native_use {
+                unmatched_imports(uses, app_sets, &mut unmatched);
+            }
+            let uses: Vec<&nsh_bundler::NativeUse> = built.native_use.iter().collect();
             return Self {
-                main: linked_gates(built.native_use.as_ref()),
+                main: linked_gates_of(built.native_use.as_ref(), app_sets),
                 chunks: BTreeMap::new(),
                 whole,
+                unmatched,
+                kept_with_set: kept_with_set(&uses, app_sets),
             };
         };
         let mut whole = whole_because(entry).map(|why| Whole {
@@ -1020,13 +1191,20 @@ impl GatePlan {
                 }
             }
         }
-        let main = linked_gates(Some(&first));
+        let main = linked_gates_of(Some(&first), app_sets);
+        let mut unmatched = BTreeMap::new();
+        unmatched_imports(entry, app_sets, &mut unmatched);
+        let every: Vec<&nsh_bundler::NativeUse> = std::iter::once(entry)
+            .chain(chunks.iter().map(|(_, uses)| *uses))
+            .collect();
+        let kept_with_set = kept_with_set(&every, app_sets);
         let mut plan = BTreeMap::new();
         for (id, uses) in chunks {
+            unmatched_imports(uses, app_sets, &mut unmatched);
             if built.entry_imports.iter().any(|e| e == id) {
                 continue;
             }
-            let gates: Vec<String> = linked_gates(Some(uses))
+            let gates: Vec<String> = linked_gates_of(Some(uses), app_sets)
                 .into_iter()
                 .filter(|g| !main.contains(g))
                 .collect();
@@ -1038,6 +1216,8 @@ impl GatePlan {
             main,
             chunks: plan,
             whole,
+            unmatched,
+            kept_with_set,
         }
     }
 
@@ -1101,7 +1281,7 @@ impl GatePlan {
 /// imports ([`ui_set_gate`]): a set a crate serves (its submodules, a
 /// library's set), the gate of that crate.
 pub(crate) fn linked_gates(uses: Option<&nsh_bundler::NativeUse>) -> Vec<String> {
-    linked_gates_of(uses, &app_set_gates(&crate::app_sets()))
+    linked_gates_of(uses, &described_app_sets())
 }
 
 /// Why [`linked_gates`] keeps every gate for code that uses `uses`, when
@@ -1137,27 +1317,210 @@ pub(crate) fn ui_set_gate(specifier: &str) -> String {
     format!("{UI_SET_GATE}{name}")
 }
 
-/// The specifier of each of the app's own UI sets `sets` (described:
-/// [`crate::app_sets`]) with the gate that registers it: its crate's
-/// (`SetDescription::entry`), named by the crate's own set, the first of
-/// that crate's sets. A crate's gate registers its whole set, the sets it
-/// serves with it (`rust_app.rs` `set_gates`).
-fn app_set_gates(sets: &[nsh_core::element::description::SetDescription]) -> Vec<(String, String)> {
-    sets.iter()
-        .filter_map(|set| {
-            let own = sets.iter().find(|s| s.entry == set.entry)?;
-            Some((set.specifier.clone(), ui_set_gate(&own.specifier)))
+/// The gate of part `part` of the app's UI set imported as `specifier`,
+/// one registered in parts (`#[native_module]`): its set's
+/// gate ([`ui_set_gate`]), `__`, the part's name
+/// (`nsh_ui_set_app_charts__maps`). The generated runtime exports it
+/// (`rust_app.rs`, `nsh_platform_web::ui_set_part!`).
+pub(crate) fn ui_set_part_gate(specifier: &str, part: &str) -> String {
+    format!("{}__{part}", ui_set_gate(specifier))
+}
+
+/// How one of the app's own UI sets is split, as its describe program
+/// found (`rust_app.rs`, nsh-core's `description::describe_split`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SetSplit {
+    /// What the app imports it by.
+    pub(crate) specifier: String,
+    /// Its parts, in order; none: one gate for the whole set.
+    pub(crate) parts: Vec<PartDescription>,
+    /// `#[native_module]` split its function, but the parts register
+    /// something else than the function as written: the set is whole.
+    pub(crate) split_changes: bool,
+    /// Its crate is a library the app depends on (an nshm, a Cargo
+    /// dependency), not one of the app's own: what makes it whole is the
+    /// library's to change.
+    pub(crate) foreign: bool,
+}
+
+/// One of the app's own UI sets, as the gates of its runtime see it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AppSet {
+    /// What the app imports it by.
+    pub(crate) specifier: String,
+    /// Other UI sets this crate serves (`Registry::serve`, submodules) under
+    /// the same crate entry (`SetDescription::entry`).
+    pub(crate) served: Vec<String>,
+    /// Its parts, in order; none: one gate for the whole set.
+    pub(crate) parts: Vec<PartDescription>,
+    /// The components every import of the set links, whatever it
+    /// imports: all of them for a set of one gate, those `__set` registers
+    /// for one in parts ([`GatePlan::kept_with_set`]).
+    pub(crate) linked_with_set: Vec<String>,
+    /// [`SetSplit::split_changes`].
+    pub(crate) split_changes: bool,
+    /// [`SetSplit::foreign`].
+    pub(crate) foreign: bool,
+}
+
+impl AppSet {
+    /// Whether an import of `module` is one of the set: its specifier, one of
+    /// the sets its crate serves (`Registry::serve`, submodules), or that of
+    /// one of its parts' submodules.
+    fn serves(&self, module: &str) -> bool {
+        module == self.specifier
+            || self.served.iter().any(|s| module == s)
+            || self.parts.iter().flat_map(|p| &p.submodules).any(|sub| {
+                module == sub
+                    || module
+                        .strip_prefix(sub.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+    }
+
+    /// The gates of the parts `keep` selects, in order, or the set's one
+    /// gate when it has no parts.
+    fn gates(&self, keep: impl Fn(&PartDescription) -> bool) -> Vec<String> {
+        if self.parts.is_empty() {
+            return vec![ui_set_gate(&self.specifier)];
+        }
+        self.parts
+            .iter()
+            .filter(|p| keep(p))
+            .map(|p| ui_set_part_gate(&self.specifier, &p.name))
+            .collect()
+    }
+
+    /// The gates of every part, or the set's one gate.
+    fn every_gate(&self) -> Vec<String> {
+        self.gates(|_| true)
+    }
+
+    /// The names of `names` no part of the set exports: an import of one
+    /// keeps every part ([`Self::gates_of`]), and the app is warned
+    /// ([`GatePlan::unmatched`]).
+    fn unexported<'n>(
+        &self,
+        names: &'n BTreeSet<String>,
+    ) -> impl Iterator<Item = &'n str> + use<'_, 'n> {
+        names
+            .iter()
+            .filter(|name| !self.parts.iter().any(|p| p.exports.contains(*name)))
+            .map(String::as_str)
+    }
+
+    /// The gates an import of `imported` from `module` (the set, or one of
+    /// its submodules, [`Self::serves`]) keeps, in the parts' order: the
+    /// set's one gate; or the parts that register for the set as a whole
+    /// (a setup, tokens, a submodule, ...), which any import of the set
+    /// keeps, even one for its effects only, and the parts that export the
+    /// names imported from the set itself. A submodule's exports are the
+    /// part's that registered it, which registers for the set as a whole.
+    /// Every part for the set taken whole, or for a name no part exports
+    /// (it cannot tell which part the code needs).
+    fn gates_of(&self, module: &str, imported: &nsh_bundler::Imported) -> Vec<String> {
+        let nsh_bundler::Imported::Names(names) = imported else {
+            return self.every_gate();
+        };
+        if module != self.specifier {
+            return self.gates(|p| p.set_level);
+        }
+        if self.unexported(names).next().is_some() {
+            return self.every_gate();
+        }
+        self.gates(|p| p.set_level || names.iter().any(|name| p.exports.contains(name)))
+    }
+}
+
+/// The app's own UI sets: those the command serves beyond nsh's own, as
+/// the app's description has them. A submodule or library set a crate serves
+/// is folded into that crate's set ([`AppSet::serves`]), not one of its own.
+pub(crate) fn described_app_sets() -> Vec<AppSet> {
+    app_sets_of(crate::app_sets().iter(), &crate::app_splits())
+}
+
+/// [`app_sets_of`] the sets `sets` as Rust makes them, each with the
+/// parts beside it.
+#[cfg(test)]
+pub(crate) fn app_sets_of_registries(
+    sets: Vec<(nsh_core::element::Registry, Vec<PartDescription>)>,
+) -> Vec<AppSet> {
+    let (sets, splits): (Vec<_>, Vec<SetSplit>) = sets
+        .into_iter()
+        .map(|(set, parts)| {
+            let specifier = set.specifier().unwrap_or_default().to_owned();
+            let split = SetSplit {
+                specifier,
+                parts,
+                ..SetSplit::default()
+            };
+            (set, split)
         })
+        .unzip();
+    let described = nsh_core::element::description::Description::of(&sets);
+    app_sets_of(described.sets.iter(), &splits)
+}
+
+/// [`described_app_sets`] of the sets `described`, split as `splits` say.
+pub(crate) fn app_sets_of<'a>(
+    described: impl Iterator<Item = &'a SetDescription>,
+    splits: &[SetSplit],
+) -> Vec<AppSet> {
+    let all: Vec<&SetDescription> = described.collect();
+    let sets: Vec<AppSet> = all
+        .iter()
+        .enumerate()
+        .filter(|(i, set)| {
+            // Only each crate entry's own set (the first of its sets) has a
+            // gate; the sets it serves (`Registry::serve`, submodules) belong
+            // to it (`AppSet::served`).
+            all[..*i].iter().all(|prev| prev.entry != set.entry)
+        })
+        .map(|(_, set)| {
+            let served: Vec<String> = all
+                .iter()
+                .filter(|other| other.entry == set.entry && other.specifier != set.specifier)
+                .map(|other| other.specifier.clone())
+                .collect();
+            let split = splits.iter().find(|s| s.specifier == set.specifier);
+            let parts = split.map(|s| s.parts.clone()).unwrap_or_default();
+            let components = set.exports_of(ExportKind::Component);
+            let linked_with_set = if parts.is_empty() {
+                components.map(str::to_owned).collect()
+            } else {
+                components
+                    .filter(|c| {
+                        parts
+                            .iter()
+                            .any(|p| p.set_level && p.exports.iter().any(|e| e == c))
+                    })
+                    .map(str::to_owned)
+                    .collect()
+            };
+            AppSet {
+                specifier: set.specifier.clone(),
+                served,
+                parts,
+                linked_with_set,
+                split_changes: split.is_some_and(|s| s.split_changes),
+                foreign: split.is_some_and(|s| s.foreign),
+            }
+        })
+        .collect();
+    sets.iter()
+        .filter(|set| {
+            !sets
+                .iter()
+                .any(|other| other.specifier != set.specifier && other.serves(&set.specifier))
+        })
+        .cloned()
         .collect()
 }
 
-/// [`linked_gates`] for an app whose own UI sets are `app_sets`, each with
-/// the gate that registers it ([`app_set_gates`]): each one it imports
-/// keeps its gate, and keeping everything keeps all of them.
-fn linked_gates_of(
-    uses: Option<&nsh_bundler::NativeUse>,
-    app_sets: &[(String, String)],
-) -> Vec<String> {
+/// [`linked_gates`] for an app whose own UI sets are `app_sets`: each one
+/// it imports keeps its gate, or the gates of the parts it imports from
+/// ([`AppSet::gates_of`]), and keeping everything keeps all of them.
+fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -> Vec<String> {
     let all = || {
         let mut gates: Vec<String> = nsh_base::parts::ALL
             .iter()
@@ -1167,11 +1530,7 @@ fn linked_gates_of(
         gates.push("nsh_std_crypto".into());
         gates.push("nsh_std_url".into());
         gates.push("nsh_feature_shader".into());
-        for (_, gate) in app_sets {
-            if !gates.contains(gate) {
-                gates.push(gate.clone());
-            }
-        }
+        gates.extend(app_sets.iter().flat_map(AppSet::every_gate));
         gates
     };
     let Some(uses) = uses else { return all() };
@@ -1220,8 +1579,10 @@ fn linked_gates_of(
                 }
             }
             module => {
-                if let Some((_, gate)) = app_sets.iter().find(|(s, _)| s == module) {
-                    add(gate.clone());
+                if let Some(set) = app_sets.iter().find(|s| s.serves(module)) {
+                    for gate in set.gates_of(module, imported) {
+                        add(gate);
+                    }
                 }
             }
         }
@@ -1235,12 +1596,12 @@ fn linked_gates_of(
 /// a scroll bar theme of its own (the core draws built-in bars). An app
 /// that only imports `nsh` gets the platform's scroll indicators either
 /// way, and `AlertDialog` and `Toast` are `nsh/base`'s.
-fn needs_base_core(uses: &nsh_bundler::NativeUse, app_sets: &[(String, String)]) -> bool {
+fn needs_base_core(uses: &nsh_bundler::NativeUse, app_sets: &[AppSet]) -> bool {
     uses.scrollbar_theme
         || uses.imports.keys().any(|module| {
             module == nsh_base::SPECIFIER
                 || module.starts_with(&format!("{}/", nsh_base::SPECIFIER))
-                || app_sets.iter().any(|(s, _)| s == module)
+                || app_sets.iter().any(|s| s.serves(module))
         })
 }
 
@@ -2126,6 +2487,8 @@ fn side_file_name(gates: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use nsh_core::element::Registry;
+
     use super::*;
 
     #[test]
@@ -2508,13 +2871,11 @@ mod tests {
 
     #[test]
     fn a_linked_runtime_keeps_the_app_sets_the_app_imports() {
-        let sets = app_set_gates(
-            &nsh_core::element::description::Description::of(&[
-                nsh_core::element::Registry::ui_set("app/charts"),
-                nsh_core::element::Registry::ui_set("app/storage"),
-            ])
-            .sets,
-        );
+        let set = |specifier: &str| AppSet {
+            specifier: specifier.to_owned(),
+            ..AppSet::default()
+        };
+        let sets = [set("app/charts"), set("app/storage")];
         let gates = linked_gates_of(
             Some(&uses(&[
                 ("app/charts", Some(&["Chart"])),
@@ -2547,16 +2908,22 @@ mod tests {
         let mut storage = Registry::ui_set("app/storage");
         storage.serve(Registry::ui_set("acme/ui"));
         let described = nsh_core::element::description::Description::of(&[charts, storage]).sets;
-        let sets = app_set_gates(&described);
+        let sets = app_sets_of(described.iter(), &[]);
         let gate_of = |module: &str| {
             sets.iter()
-                .find(|(s, _)| s == module)
-                .map(|(_, gate)| gate.as_str())
+                .find(|s| s.serves(module))
+                .map(|s| ui_set_gate(&s.specifier))
         };
-        assert_eq!(gate_of("app/charts/axes"), Some("nsh_ui_set_app_charts"));
+        assert_eq!(
+            gate_of("app/charts/axes").as_deref(),
+            Some("nsh_ui_set_app_charts")
+        );
         // Served by both crates, through the first.
-        assert_eq!(gate_of("acme/ui"), Some("nsh_ui_set_app_charts"));
-        assert_eq!(gate_of("app/storage"), Some("nsh_ui_set_app_storage"));
+        assert_eq!(gate_of("acme/ui").as_deref(), Some("nsh_ui_set_app_charts"));
+        assert_eq!(
+            gate_of("app/storage").as_deref(),
+            Some("nsh_ui_set_app_storage")
+        );
         let gates = linked_gates_of(Some(&uses(&[("acme/ui", Some(&["Chip"]))])), &sets);
         assert!(gates.contains(&"nsh_ui_set_app_charts".to_owned()));
         assert!(!gates.contains(&"nsh_ui_set_app_storage".to_owned()));
@@ -2565,6 +2932,298 @@ mod tests {
         let mut all = linked_gates_of(None, &sets);
         all.retain(|g| g.starts_with("nsh_ui_set_"));
         assert_eq!(all, ["nsh_ui_set_app_charts", "nsh_ui_set_app_storage"]);
+    }
+
+    /// A part of an app's UI set, as the description has it.
+    fn part(name: &str, exports: &[&str]) -> PartDescription {
+        let mut part = PartDescription::default();
+        part.name = name.to_owned();
+        part.exports = exports.iter().map(|e| (*e).to_owned()).collect();
+        part
+    }
+
+    /// A part that registers for its set as a whole, serving `submodules`
+    /// under it.
+    fn set_level_part(name: &str, submodules: &[&str]) -> PartDescription {
+        let mut part = part(name, &[]);
+        part.set_level = true;
+        part.submodules = submodules.iter().map(|s| (*s).to_owned()).collect();
+        part
+    }
+
+    /// `app/ui`, registered in parts: a theme (tokens) first, then
+    /// components, a setup, and charts served as `app/ui/charts`.
+    fn parted_set() -> AppSet {
+        AppSet {
+            specifier: "app/ui".to_owned(),
+            parts: vec![
+                set_level_part("theme", &[]),
+                part("button", &["Button"]),
+                part("dialog", &["Dialog", "DialogTitle"]),
+                part("toast", &["Toaster", "Toasts"]),
+                set_level_part("languages", &[]),
+                set_level_part("charts", &["app/ui/charts"]),
+            ],
+            ..AppSet::default()
+        }
+    }
+
+    /// The gates of `app/ui` in `gates`.
+    fn ui_gates(gates: &[String]) -> Vec<&str> {
+        gates
+            .iter()
+            .filter_map(|g| g.strip_prefix("nsh_ui_set_app_ui__"))
+            .collect()
+    }
+
+    #[test]
+    fn a_linked_runtime_keeps_the_parts_of_an_app_set_the_app_imports() {
+        let sets = [parted_set()];
+        assert_eq!(
+            ui_set_part_gate("app/ui", "date_picker"),
+            "nsh_ui_set_app_ui__date_picker"
+        );
+        // The parts of the names imported, and those of the set as a whole,
+        // in the parts' order.
+        let gates = linked_gates_of(
+            Some(&uses(&[("app/ui", Some(&["DialogTitle", "Button"]))])),
+            &sets,
+        );
+        assert_eq!(
+            ui_gates(&gates),
+            ["theme", "button", "dialog", "languages", "charts"]
+        );
+        assert!(!gates.contains(&"nsh_ui_set_app_ui".to_owned()));
+        // Imported for its effects only: the parts of the set as a whole.
+        let effects = linked_gates_of(Some(&uses(&[("app/ui", Some(&[]))])), &sets);
+        assert_eq!(ui_gates(&effects), ["theme", "languages", "charts"]);
+        assert!(effects.contains(&"nsh_part_core".to_owned()));
+        // Not imported: no part, nor the set's one gate.
+        let other = linked_gates_of(Some(&uses(&[("nsh/base", Some(&["Text"]))])), &sets);
+        assert!(
+            !other.iter().any(|g| g.starts_with("nsh_ui_set_app_ui")),
+            "{other:?}"
+        );
+        // A name no part exports (a set's own value, or one of a later
+        // version), the set taken whole (`import * as` used as a value,
+        // `import()` of the set), a specifier computed (`import(name)`), or
+        // nothing known: every part.
+        let mut computed = uses(&[("app/ui", Some(&["Button"]))]);
+        computed.computed_import = true;
+        let every = ["theme", "button", "dialog", "toast", "languages", "charts"];
+        for gates in [
+            linked_gates_of(
+                Some(&uses(&[("app/ui", Some(&["Button", "Unknown"]))])),
+                &sets,
+            ),
+            linked_gates_of(Some(&uses(&[("app/ui", None)])), &sets),
+            linked_gates_of(Some(&computed), &sets),
+            linked_gates_of(None, &sets),
+        ] {
+            assert_eq!(ui_gates(&gates), every);
+        }
+    }
+
+    /// A submodule of a set registered in parts is the part's that
+    /// registered it: an import from it keeps that part, with the others
+    /// of the set as a whole, and it is no set of its own.
+    #[test]
+    fn an_import_of_a_submodule_keeps_the_part_that_serves_it() {
+        let sets = [parted_set()];
+        for imported in [Some(&["Chart"][..]), Some(&[][..])] {
+            let gates = linked_gates_of(Some(&uses(&[("app/ui/charts", imported)])), &sets);
+            assert_eq!(ui_gates(&gates), ["theme", "languages", "charts"]);
+            assert!(
+                !gates
+                    .iter()
+                    .any(|g| g.starts_with("nsh_ui_set_app_ui_charts"))
+            );
+            assert!(gates.contains(&"nsh_part_core".to_owned()));
+        }
+        // Taken whole: every part.
+        let gates = linked_gates_of(Some(&uses(&[("app/ui/charts", None)])), &sets);
+        assert_eq!(ui_gates(&gates).len(), 6);
+        // The description lists the submodule as a set: it is folded into
+        // the set that serves it.
+        let mut ui = Registry::ui_set("app/ui");
+        let mut charts = Registry::ui_set("app/ui/charts");
+        charts.native_values(&["Chart"]);
+        ui.submodule(charts);
+        let sets = vec![
+            (ui, vec![set_level_part("__set", &["app/ui/charts"])]),
+            (Registry::ui_set("app/storage"), Vec::new()),
+        ];
+        let folded: Vec<String> = app_sets_of_registries(sets)
+            .into_iter()
+            .map(|s| s.specifier)
+            .collect();
+        assert_eq!(folded, ["app/ui", "app/storage"]);
+    }
+
+    /// `__set` is for its set as a whole whenever it does anything, even
+    /// only a side effect: an import of one component keeps it.
+    #[test]
+    fn the_rest_of_a_split_set_is_kept_with_any_import() {
+        let mut ui = Registry::ui_set("app/ui");
+        ui.register::<nsh_base::Accordion>()
+            .register::<nsh_base::AccordionItem>();
+        let parts = vec![
+            set_level_part("__set", &[]),
+            part("Accordion", &["Accordion"]),
+            part("AccordionItem", &["AccordionItem"]),
+        ];
+        let sets = app_sets_of_registries(vec![(ui, parts)]);
+        let gates = linked_gates_of(Some(&uses(&[("app/ui", Some(&["Accordion"]))])), &sets);
+        assert_eq!(ui_gates(&gates), ["__set", "Accordion"]);
+        let effects = linked_gates_of(Some(&uses(&[("app/ui", Some(&[]))])), &sets);
+        assert_eq!(ui_gates(&effects), ["__set"]);
+        // It registers no component: nothing to warn of.
+        assert!(sets[0].linked_with_set.is_empty());
+    }
+
+    /// An app that imports only some of the components a set links
+    /// whenever it is imported (a set kept whole, or the components its
+    /// `__set` registers) is told so, one line per set; an app that imports
+    /// them all, or takes the set whole, is not.
+    #[test]
+    fn a_set_that_links_components_with_any_import_is_warned_of() {
+        use nsh_base::{Accordion, AccordionItem, AccordionPanel};
+        let mut whole = Registry::ui_set("app/whole");
+        whole
+            .register::<Accordion>()
+            .register::<AccordionItem>()
+            .register::<AccordionPanel>();
+        let one = |specifier: &'static str| {
+            let mut set = Registry::ui_set(specifier);
+            set.register::<Accordion>().register::<AccordionItem>();
+            set
+        };
+        let mut set = set_level_part("__set", &[]);
+        set.exports = vec!["AccordionItem".to_owned()];
+        let mut sets = app_sets_of_registries(vec![
+            (whole, Vec::new()),
+            (
+                one("app/split"),
+                vec![set, part("Accordion", &["Accordion"])],
+            ),
+            (one("app/changed"), Vec::new()),
+            (one("app/library"), Vec::new()),
+        ]);
+        // Split, its function registers something else: whole.
+        sets[2].split_changes = true;
+        // A library the app depends on: the app cannot change it.
+        sets[3].foreign = true;
+        sets[3].split_changes = true;
+        let mut built = crate::build::rust_root();
+        built.rust_root = false;
+        let plan = |built: &Built| {
+            GatePlan::with_sets(built, &sets)
+                .warnings()
+                .collect::<Vec<_>>()
+        };
+        built.native_use = Some(uses(&[
+            ("app/whole", Some(&["Accordion"])),
+            ("app/split", Some(&["Accordion"])),
+            ("app/changed", Some(&["Accordion"])),
+            ("app/library", Some(&["Accordion"])),
+        ]));
+        assert_eq!(
+            plan(&built),
+            [
+                "the UI set \"app/changed\" links all 2 of its components whenever the app imports it, 1 of them not imported: its `#[native_module]` function would register something else made of parts: it reads the set while registering (in a helper function or a macro), or making the set from its parts failed. To link only the components the app imports, register them in statements of their own, with no code that reads the set before they are all registered",
+                "the library of the UI set \"app/library\" links all 2 of its components whenever the app imports it, 1 of them not imported: its `#[native_module]` function would register something else made of parts: it reads the set while registering (in a helper function or a macro), or making the set from its parts failed. Only the library can change that: report it to its authors",
+                "the UI set \"app/split\" links 1 of its components whenever the app imports it, 1 of them not imported: its `#[native_module]` function registers them other than in statements of their own (in a block, a loop, a helper function or under a `cfg`). To link only the components the app imports, register each in a statement of its own (`registry.register::<Button>();`)",
+                "the UI set \"app/whole\" links all 3 of its components whenever the app imports it, 2 of them not imported: its `#[native_module]` function is kept whole. To link only the components the app imports, register them in statements of their own through the registry's methods (`registry.register::<Button>();`), in a function with no early `return`, no items but `use`s, no `macro_rules!` and no macro statement before them but `log`'s or the standard library's by its crate (`log::info!`), that does not rebind the registry and names it under a `cfg` only in such statements",
+            ]
+        );
+        for imports in [
+            uses(&[
+                (
+                    "app/whole",
+                    Some(&["Accordion", "AccordionItem", "AccordionPanel"]),
+                ),
+                ("app/split", Some(&["AccordionItem"])),
+            ]),
+            uses(&[("app/whole", None), ("app/split", None)]),
+            uses(&[("nsh", Some(&["View"]))]),
+        ] {
+            built.native_use = Some(imports);
+            assert!(plan(&built).is_empty());
+        }
+    }
+
+    /// The parts the entry imports are in the main module; those only a
+    /// chunk loaded with `import()` imports load with it, as side modules.
+    #[test]
+    fn the_parts_of_an_app_set_split_like_nsh_base_s() {
+        let sets = [parted_set()];
+        let chunk = |id: &str, uses: nsh_bundler::NativeUse| crate::build::BuiltChunk {
+            id: id.to_owned(),
+            code: String::new(),
+            bytecode: Vec::new(),
+            source_map: None,
+            native_use: Some(uses),
+        };
+        let mut built = crate::build::rust_root();
+        built.rust_root = false;
+        built.entry_native_use = Some(uses(&[("app/ui", Some(&["Button"]))]));
+        built.entry_imports = vec!["shared.js".into()];
+        built.chunks = vec![
+            chunk("shared.js", uses(&[("app/ui", Some(&["Toaster"]))])),
+            chunk(
+                "Settings.js",
+                uses(&[("app/ui", Some(&["Dialog", "Button"]))]),
+            ),
+            chunk("Charts.js", uses(&[("app/ui/charts", Some(&["Chart"]))])),
+        ];
+        let mut all = uses(&[]);
+        for c in &built.chunks {
+            all.merge(c.native_use.as_ref().unwrap());
+        }
+        built.native_use = Some(all);
+        let plan = GatePlan::with_sets(&built, &sets);
+        assert_eq!(
+            ui_gates(&plan.main),
+            ["theme", "button", "toast", "languages", "charts"]
+        );
+        assert_eq!(
+            plan.chunks,
+            BTreeMap::from([(
+                "Settings.js".to_owned(),
+                vec!["nsh_ui_set_app_ui__dialog".to_owned()]
+            )])
+        );
+        let published = BTreeSet::from(["nsh_ui_set_app_ui__dialog".to_owned()]);
+        assert_eq!(
+            serde_json::Value::Object(plan.chunk_sides(&published)),
+            serde_json::json!({ "Settings.js": ["nsh_ui_set_app_ui__dialog"] })
+        );
+        assert_eq!(plan.entry_sides(&published, false), Vec::<String>::new());
+        assert!(plan.unmatched.is_empty());
+        // A name no part exports (an import by name is checked when the
+        // app is built), read off a namespace import in the entry, or
+        // re-exported in a chunk loaded later (the bundle imports it by
+        // name): every part, and a warning naming them.
+        let read = |code: &str| {
+            let mut uses = nsh_bundler::NativeUse::default();
+            uses.add(code, |s| s.starts_with("app/ui"));
+            uses
+        };
+        built.entry_native_use = Some(read(
+            "import * as ui from \"app/ui\";\nexport const used = [ui.Button, ui.Buton];",
+        ));
+        built.chunks.push(chunk(
+            "Old.js",
+            read("import { LegacyDialog as e } from \"app/ui\";\nexport { e as LegacyDialog };"),
+        ));
+        let plan = GatePlan::with_sets(&built, &sets);
+        assert_eq!(ui_gates(&plan.main).len(), 6);
+        assert_eq!(
+            plan.warnings().collect::<Vec<_>>(),
+            [
+                "no part of the UI set \"app/ui\" exports `Buton`, `LegacyDialog`, which the app reads off a namespace import or re-exports, so the app keeps every part of the set"
+            ]
+        );
     }
 
     #[test]

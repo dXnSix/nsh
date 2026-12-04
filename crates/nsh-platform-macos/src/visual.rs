@@ -730,12 +730,13 @@ impl Visual {
         style: &ViewStyle,
         local: CGRect,
         radii: CornerRadii,
-        text: bool,
-        image: bool,
+        kind: crate::decor::Kind,
         filled: bool,
         corner: Option<&CALayer>,
         heading: Option<CGSize>,
     ) {
+        let text = kind == crate::decor::Kind::Text;
+        let image = kind == crate::decor::Kind::Image;
         let effects = style.effects.as_deref();
         let shadows = effects.map_or(&[][..], |e| &e.box_shadows[..]);
         let outer: Vec<&BoxShadow> = shadows
