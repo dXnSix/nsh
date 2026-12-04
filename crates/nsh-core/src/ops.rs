@@ -444,6 +444,10 @@ pub struct TouchPoint {
     /// The pen's barrel (side) button is held, as the DOM's `buttons & 2`
     /// for a pen.
     pub barrel: bool,
+    /// Position in global desktop screen coordinates (points, primary top-left origin),
+    /// when the platform exposes global coordinates (Windows, macOS, Linux X11).
+    /// `None` on Wayland, Web, iOS, Android, and Terminal.
+    pub screen: Option<Point<Points>>,
 }
 
 /// A pointer sample merged into a [`TouchPoint`] (its
@@ -4552,6 +4556,7 @@ mod tests {
             coalesced: Vec::new(),
             eraser: false,
             barrel: false,
+            screen: None,
         };
         // A sample the platform merged in, half a step back.
         point.push_coalesced(

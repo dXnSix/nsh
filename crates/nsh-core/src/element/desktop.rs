@@ -65,6 +65,8 @@ use crate::{
     platform::Os,
 };
 
+pub use crate::desktop::{DragPhase, WindowDockDragEvent, WindowMoveDragEvent};
+
 /// The current window's ([`current_window`]) custom title bar: its height
 /// (`top`) and the widths its native window controls occupy (`left` and
 /// `right`), in points (TS: `titleBar()`). Reading subscribes to changes,
@@ -113,6 +115,127 @@ pub fn display(id: DisplayId) -> Option<Display> {
     displays().into_iter().find(|d| d.id == id)
 }
 
+/// Queries which app window root (`NodeId`) is topmost at global screen
+/// `point`, ignoring any windows listed in `exclude` (e.g. a floating window
+/// currently being dragged or a drag-ghost overlay). Returns `None` off
+/// desktops, on platforms without global screen coordinates (e.g. Wayland),
+/// or when another OS application covers `point` or no app window is there.
+pub fn window_at_screen_point(
+    point: Point<Points>,
+    exclude: Vec<crate::NodeId>,
+) -> Answer<Option<crate::NodeId>> {
+    super::ambient::window_at_screen_point(point, exclude)
+}
+
+/// Whether the app can open native desktop windows of its own: requires a
+/// desktop OS, non-terminal idiom, and `capabilities.windows` granting at
+/// least normal or panel windows when an access policy is active.
+pub fn can_open_windows() -> bool {
+    if !super::os().is_desktop() || super::idiom() == crate::platform::Idiom::Terminal {
+        return false;
+    }
+    let Some(access) = super::global::<WindowAccess>().get_untracked().0 else {
+        return true;
+    };
+    let defaults = WindowAttributes::default();
+    access.check_window(WindowKind::Normal, &defaults, 0).is_ok()
+        || access.check_window(WindowKind::Panel, &defaults, 0).is_ok()
+}
+
+type MoveDragFn = Rc<dyn Fn(&WindowMoveDragEvent)>;
+type DockDragFn = Rc<dyn Fn(&WindowDockDragEvent)>;
+
+struct DragListenerList<F> {
+    next_id: u64,
+    items: Vec<(u64, Owner, F)>,
+}
+
+impl<F> Default for DragListenerList<F> {
+    fn default() -> Self {
+        Self {
+            next_id: 0,
+            items: Vec::new(),
+        }
+    }
+}
+
+impl<F: Clone> DragListenerList<F> {
+    fn add(&mut self, owner: Owner, f: F) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.items.push((id, owner, f));
+        id
+    }
+
+    fn remove(&mut self, id: u64) {
+        self.items.retain(|(entry_id, _, _)| *entry_id != id);
+    }
+
+    fn snapshot(&self) -> Vec<(Owner, F)> {
+        self.items
+            .iter()
+            .map(|(_, owner, f)| (*owner, f.clone()))
+            .collect()
+    }
+}
+
+#[derive(Default, Clone)]
+struct DragListeners {
+    move_drag: Rc<RefCell<DragListenerList<MoveDragFn>>>,
+    dock_drag: Rc<RefCell<DragListenerList<DockDragFn>>>,
+}
+
+impl DragListeners {
+    fn on_move_drag(&self, f: impl Fn(&WindowMoveDragEvent) + 'static) {
+        let owner = Owner::current();
+        let id = self.move_drag.borrow_mut().add(owner, Rc::new(f));
+        let weak = Rc::downgrade(&self.move_drag);
+        cleanup(move || {
+            if let Some(list) = weak.upgrade() {
+                list.borrow_mut().remove(id);
+            }
+        });
+    }
+
+    fn on_dock_drag(&self, f: impl Fn(&WindowDockDragEvent) + 'static) {
+        let owner = Owner::current();
+        let id = self.dock_drag.borrow_mut().add(owner, Rc::new(f));
+        let weak = Rc::downgrade(&self.dock_drag);
+        cleanup(move || {
+            if let Some(list) = weak.upgrade() {
+                list.borrow_mut().remove(id);
+            }
+        });
+    }
+
+    fn fire_move_drag(&self, event: &WindowMoveDragEvent) {
+        let listeners = self.move_drag.borrow().snapshot();
+        for (owner, f) in listeners {
+            owner.run(|| f(event));
+        }
+    }
+
+    fn fire_dock_drag(&self, event: &WindowDockDragEvent) {
+        let listeners = self.dock_drag.borrow().snapshot();
+        for (owner, f) in listeners {
+            owner.run(|| f(event));
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct MainWindowDragListeners(DragListeners);
+
+pub(crate) fn dispatch_main_move_drag(event: &WindowMoveDragEvent) {
+    let listeners = super::global::<MainWindowDragListeners>().get_untracked().0;
+    listeners.fire_move_drag(event);
+}
+
+pub(crate) fn dispatch_main_dock_drag(event: &WindowDockDragEvent) {
+    let listeners = super::global::<MainWindowDragListeners>().get_untracked().0;
+    listeners.fire_dock_drag(event);
+}
+
 // --- Windows ---------------------------------------------------------------------------
 
 /// Where a [`WindowRef`]'s commands go.
@@ -149,6 +272,8 @@ pub struct WindowRef {
     /// What a window of the app's own was set to and asked for before its
     /// element was mounted (its content's first render): opened with it.
     early: Option<Signal<Early>>,
+    /// Synchronous listeners for live `MoveDrag` and `DockDrag` events on this window.
+    drag_listeners: Option<DragListeners>,
 }
 
 /// What a window's ref was given before its element was mounted.
@@ -194,6 +319,7 @@ pub fn main_window() -> WindowRef {
         close: None,
         close_press: None,
         early: None,
+        drag_listeners: None,
     }
 }
 
@@ -232,6 +358,7 @@ pub(crate) fn js_window(
                 close: None,
                 close_press: None,
                 early: None,
+                drag_listeners: Some(DragListeners::default()),
             };
             super::provide_context(this.clone());
             this
@@ -250,6 +377,15 @@ impl WindowRef {
     /// is no privileged window).
     pub fn is_main(&self) -> bool {
         self.id.as_ref() == "main"
+    }
+
+    /// The window's root [`crate::NodeId`], or `None` while an own window is
+    /// not yet mounted or after it has closed.
+    pub fn node_id(&self) -> Option<crate::NodeId> {
+        match self.target {
+            Target::Main => Some(crate::ROOT_ID),
+            Target::Own(element) => element.node(),
+        }
     }
 
     /// The ref on a window of the app's own's dialog root (its node is the
@@ -273,6 +409,7 @@ impl WindowRef {
                     command,
                     DesktopCommand::SetAttributes(_)
                         | DesktopCommand::Request(WindowRequest::RequestAttention { .. })
+                        | DesktopCommand::StartDockDrag { .. }
                 ) {
                     super::ambient::desktop_command(command);
                 }
@@ -368,6 +505,36 @@ impl WindowRef {
                     title_bar.try_set(*area);
                 }
             }
+            WindowEvent::MoveDrag {
+                phase,
+                cursor,
+                bounds,
+                modifiers,
+            } => {
+                if let Some(listeners) = &self.drag_listeners {
+                    listeners.fire_move_drag(&WindowMoveDragEvent {
+                        phase: *phase,
+                        cursor: *cursor,
+                        bounds: *bounds,
+                        modifiers: *modifiers,
+                    });
+                }
+            }
+            WindowEvent::DockDrag {
+                phase,
+                token,
+                local,
+                modifiers,
+            } => {
+                if let Some(listeners) = &self.drag_listeners {
+                    listeners.fire_dock_drag(&WindowDockDragEvent {
+                        phase: *phase,
+                        token: token.clone(),
+                        local: *local,
+                        modifiers: *modifiers,
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -436,6 +603,49 @@ impl WindowRef {
         self.command(DesktopCommand::Request(WindowRequest::RequestAttention {
             critical,
         }));
+    }
+
+    /// Begins an OS-managed in-process cross-window dock drag from this window
+    /// (used primarily on Linux Wayland via `GtkDragSource`).
+    pub fn start_dock_drag(&self, token: impl Into<String>, preview_size: Option<Size<Points>>) {
+        self.command(DesktopCommand::StartDockDrag {
+            token: token.into(),
+            preview_size,
+        });
+    }
+
+    /// Queries which app window root (`NodeId`) is topmost at global screen
+    /// `point`, ignoring any windows listed in `exclude`.
+    pub fn window_at_screen_point(
+        &self,
+        point: Point<Points>,
+        exclude: Vec<crate::NodeId>,
+    ) -> Answer<Option<crate::NodeId>> {
+        window_at_screen_point(point, exclude)
+    }
+
+    /// Runs `f` on every un-debounced live native move drag event of this
+    /// window (`WindowEvent::MoveDrag`), under the current owner.
+    pub fn on_move_drag(&self, f: impl Fn(&WindowMoveDragEvent) + 'static) {
+        match &self.drag_listeners {
+            Some(listeners) => listeners.on_move_drag(f),
+            None => super::global::<MainWindowDragListeners>()
+                .get_untracked()
+                .0
+                .on_move_drag(f),
+        }
+    }
+
+    /// Runs `f` on every in-process cross-window dock drag event delivered to
+    /// this window (`WindowEvent::DockDrag`), under the current owner.
+    pub fn on_dock_drag(&self, f: impl Fn(&WindowDockDragEvent) + 'static) {
+        match &self.drag_listeners {
+            Some(listeners) => listeners.on_dock_drag(f),
+            None => super::global::<MainWindowDragListeners>()
+                .get_untracked()
+                .0
+                .on_dock_drag(f),
+        }
     }
 
     /// Captures this window's content area (or `rect` in logical content
@@ -565,6 +775,8 @@ pub struct Window {
     content: Option<ContentFn>,
     on_open_change: Option<OpenChangeFn>,
     on_close_press: Option<ClosePressFn>,
+    on_move_drag: Option<MoveDragFn>,
+    on_dock_drag: Option<DockDragFn>,
     /// Its ref, made before it opens ([`open_window`]).
     opened: Option<WindowRef>,
 }
@@ -597,6 +809,8 @@ pub fn window() -> Window {
         content: None,
         on_open_change: None,
         on_close_press: None,
+        on_move_drag: None,
+        on_dock_drag: None,
         opened: None,
     }
 }
@@ -704,6 +918,20 @@ impl Window {
         self
     }
 
+    /// Runs `f` on every un-debounced live native window move drag event
+    /// (`WindowEvent::MoveDrag`).
+    pub fn on_move_drag(mut self, f: impl Fn(&WindowMoveDragEvent) + 'static) -> Self {
+        self.on_move_drag = Some(Rc::new(f));
+        self
+    }
+
+    /// Runs `f` on every in-process cross-window dock drag event
+    /// (`WindowEvent::DockDrag`).
+    pub fn on_dock_drag(mut self, f: impl Fn(&WindowDockDragEvent) + 'static) -> Self {
+        self.on_dock_drag = Some(Rc::new(f));
+        self
+    }
+
     /// What it shows, made each time it opens; [`current_window`] in it is
     /// this window.
     pub fn content<E: IntoElements>(mut self, content: impl Fn() -> E + 'static) -> Self {
@@ -732,6 +960,8 @@ impl IntoElement for Window {
             content,
             on_open_change,
             on_close_press,
+            on_move_drag,
+            on_dock_drag,
             opened,
         } = self;
         let open = open.unwrap_or(super::Reactive::Static(true));
@@ -753,21 +983,30 @@ impl IntoElement for Window {
         let bound = Rc::new(bound);
         let reactive = Rc::new(reactive);
         super::when(is_open, move || {
-            let (element, state, title_bar, close_press, early) = match &opened {
+            let (element, state, title_bar, close_press, early, drag_listeners) = match &opened {
                 Some(WindowRef {
                     target: Target::Own(element),
                     state: Some(state),
                     title_bar: Some(title_bar),
                     close_press: Some(close_press),
                     early: Some(early),
+                    drag_listeners: Some(drag_listeners),
                     ..
-                }) => (*element, *state, *title_bar, *close_press, *early),
+                }) => (
+                    *element,
+                    *state,
+                    *title_bar,
+                    *close_press,
+                    *early,
+                    drag_listeners.clone(),
+                ),
                 _ => (
                     super::element_ref(),
                     super::signal(None::<WindowState>),
                     super::signal(Edges::<Points>::default()),
                     super::signal((0u64, CloseReason::default())),
                     super::signal(Early::default()),
+                    DragListeners::default(),
                 ),
             };
             // Closed, its ref reaches nothing: what it is asked for then is
@@ -798,6 +1037,7 @@ impl IntoElement for Window {
                 close: Some(close.clone()),
                 close_press: Some(close_press),
                 early: Some(early),
+                drag_listeners: Some(drag_listeners.clone()),
             };
             LiveWindows::add(this.clone());
             super::provide_context(this);
@@ -830,6 +1070,9 @@ impl IntoElement for Window {
                 // while it first renders (`early`) joins them.
                 node.bind_attr(super::Reactive::Bound(Rc::new(resolve)), apply);
                 let on_close_press = on_close_press.clone();
+                let on_move_drag = on_move_drag.clone();
+                let on_dock_drag = on_dock_drag.clone();
+                let drag_listeners = drag_listeners.clone();
                 let close_on_dismiss = close.clone();
                 node.handlers.push((
                     EventKind::Window,
@@ -856,10 +1099,45 @@ impl IntoElement for Window {
                                 }
                             }
                             WindowEvent::Closed { cause } => close(*cause),
-                            // The root's ([`Core`](crate::Core) hears them) and capture answers.
+                            WindowEvent::MoveDrag {
+                                phase,
+                                cursor,
+                                bounds,
+                                modifiers,
+                            } => {
+                                let drag_event = WindowMoveDragEvent {
+                                    phase: *phase,
+                                    cursor: *cursor,
+                                    bounds: *bounds,
+                                    modifiers: *modifiers,
+                                };
+                                if let Some(f) = &on_move_drag {
+                                    f(&drag_event);
+                                }
+                                drag_listeners.fire_move_drag(&drag_event);
+                            }
+                            WindowEvent::DockDrag {
+                                phase,
+                                token,
+                                local,
+                                modifiers,
+                            } => {
+                                let drag_event = WindowDockDragEvent {
+                                    phase: *phase,
+                                    token: token.clone(),
+                                    local: *local,
+                                    modifiers: *modifiers,
+                                };
+                                if let Some(f) = &on_dock_drag {
+                                    f(&drag_event);
+                                }
+                                drag_listeners.fire_dock_drag(&drag_event);
+                            }
+                            // The root's ([`Core`](crate::Core) hears them) and async answers.
                             WindowEvent::QuitRequest
                             | WindowEvent::Reopen
-                            | WindowEvent::Capture { .. } => {}
+                            | WindowEvent::Capture { .. }
+                            | WindowEvent::WindowAtScreenPoint { .. } => {}
                         }
                     }),
                 ));
@@ -1059,6 +1337,7 @@ pub fn open_window(mut window: Window) -> Option<WindowRef> {
             }),
             close_press: Some(super::signal((0, CloseReason::default()))),
             early: Some(super::signal(Early::default())),
+            drag_listeners: Some(DragListeners::default()),
         })
     });
     window.on_open_change = Some(on_open_change);
@@ -1100,6 +1379,8 @@ impl super::Component for OpenedWindowsHost {
                     content: w.content.clone(),
                     on_open_change: w.on_open_change.clone(),
                     on_close_press: w.on_close_press.clone(),
+                    on_move_drag: w.on_move_drag.clone(),
+                    on_dock_drag: w.on_dock_drag.clone(),
                     opened: w.opened.clone(),
                 });
                 let reactive = w

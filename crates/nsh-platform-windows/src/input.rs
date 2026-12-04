@@ -2614,6 +2614,8 @@ fn report(surface: &Surface, phase: TouchPhase, changed: &Pointer, activated: Op
                     coalesced: Vec::new(),
                     eraser: sample.is_some_and(|s| s.eraser),
                     barrel: sample.is_some_and(|s| s.barrel),
+                    // Wave 2 stub (`nsh-desktop-win-mac` populates global screen coordinates).
+                    screen: None,
                 };
                 // The merged samples belong to the message being handled: a
                 // cancel follows another report of the same message.

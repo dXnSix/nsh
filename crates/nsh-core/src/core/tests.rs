@@ -24033,6 +24033,7 @@ mod touch {
                 coalesced: Vec::new(),
                 eraser: false,
                 barrel: false,
+                screen: None,
             }],
         }))
     }
@@ -39149,6 +39150,7 @@ fn touch_down(path: Vec<NodeId>) -> EventPayload {
             coalesced: Vec::new(),
             eraser: false,
             barrel: false,
+            screen: None,
         }],
         modifiers: Default::default(),
         activated: None,
@@ -64318,4 +64320,631 @@ fn a_focus_ring_in_a_scroll_view_fits_its_content_not_its_viewport() {
     );
     let style = view_style_of(&c.commit().unwrap(), 4).unwrap();
     assert_eq!(style.outline.offset, px(-2.0));
+}
+
+mod cross_window_drag_and_reparenting {
+    use std::cell::RefCell;
+
+    use nsh_macros::component;
+
+    use super::*;
+    use crate::{
+        Command, EventKind, EventPayload, MountItem, Op, Prop, ROOT_ID, Tag, TouchEvent,
+        TouchPhase, TouchPoint,
+        desktop::{
+            DesktopCommand, DragPhase, WindowDockDragEvent, WindowEvent, WindowMoveDragEvent,
+        },
+        element::{
+            AnyValue, Environment, Interactive as _, IntoElement, JsEvent, ParentElement as _,
+            Props, Registry, Rendered, Renderer, ResponderEvent, Root, Signal, TouchClaim,
+            desktop::{
+                can_open_windows, current_window, main_window, window, window_at_screen_point,
+            },
+            dynamic, on_key, signal, view, when,
+        },
+        geometry::{Bounds, point, px, size},
+        keymap::{KeyMatch, Keystroke, Modifiers},
+        platform::{Idiom, Os},
+        tailwind::state,
+    };
+
+    thread_local! {
+        static FLOAT_SIGNAL: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+        static PANEL_KEY_HITS: RefCell<u32> = const { RefCell::new(0) };
+        static DRAG_LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static RESPONDER_SCREEN: RefCell<Option<Option<Point<Points>>>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn PanelShortcut() -> impl IntoElement {
+        on_key("ctrl+s", |_| {
+            PANEL_KEY_HITS.with(|h| *h.borrow_mut() += 1);
+        });
+        view()
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct CrossWindowHostProps {
+        render_panel: crate::element::Prop<Option<Renderer<String>>>,
+    }
+
+    #[component]
+    fn CrossWindowHost(props: CrossWindowHostProps) -> impl IntoElement {
+        let floated = signal(false);
+        FLOAT_SIGNAL.with(|slot| *slot.borrow_mut() = Some(floated));
+        let docked_renderer = props.render_panel;
+        let floated_renderer = props.render_panel;
+        view()
+            .child(when(
+                move || !floated.get(),
+                move || {
+                    view().child(dynamic(move || -> Option<Rendered> {
+                        docked_renderer
+                            .get()
+                            .map(|r| r.render("panel-a", "A".to_owned()))
+                    }))
+                },
+            ))
+            .child(
+                window()
+                    .id("float-1")
+                    .default_size(size(px(320.0), px(240.0)))
+                    .open(floated)
+                    .content(move || {
+                        view().child(dynamic(move || -> Option<Rendered> {
+                            floated_renderer
+                                .get()
+                                .map(|r| r.render("panel-a", "A".to_owned()))
+                        }))
+                    }),
+            )
+    }
+
+    #[test]
+    fn render_slot_reparenting_across_windows_preserves_node_clears_state_and_rebinds_keymap() {
+        PANEL_KEY_HITS.with(|h| *h.borrow_mut() = 0);
+        FLOAT_SIGNAL.with(|s| *s.borrow_mut() = None);
+
+        let mut c = core();
+        c.set_environment(Environment {
+            os: Os::Windows,
+            ..Default::default()
+        });
+        let mut registry = Registry::new();
+        registry.register::<CrossWindowHost>();
+        registry.register::<PanelShortcut>();
+        c.set_components(registry);
+
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Component(std::any::type_name::<CrossWindowHost>().into()),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::RustProp(
+                        "renderPanel",
+                        Some(AnyValue::new(Some(Renderer::<String>::__js_of(
+                            "renderPanel",
+                            2,
+                        )))),
+                    ),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let _ = c.commit().unwrap();
+        let mut events = Vec::new();
+        c.take_events(&mut events);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, JsEvent::Render { host: 2, key, .. } if key.as_ref() == "panel-a")),
+            "expected initial Render event for panel-a, got {events:?}"
+        );
+
+        // JS creates holder 100 containing a focusable view 102 and a nested
+        // Rust component 104 that registers a window-scoped `ctrl+s` shortcut.
+        let holder: NodeId = 100;
+        let inner_input: NodeId = 102;
+        let shortcut_host: NodeId = 104;
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: holder,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: holder,
+                    prop: Prop::ComponentRender("renderPanel\u{1f}panel-a".into()),
+                },
+                Op::Create {
+                    id: inner_input,
+                    tag: Tag::View,
+                },
+                Op::Insert {
+                    parent: holder,
+                    child: inner_input,
+                    before: None,
+                },
+                Op::Create {
+                    id: shortcut_host,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: shortcut_host,
+                    prop: Prop::Component(std::any::type_name::<PanelShortcut>().into()),
+                },
+                Op::Insert {
+                    parent: holder,
+                    child: shortcut_host,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: holder,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        let holder_key = c.key(holder).unwrap();
+        assert_eq!(c.key_window(holder_key), ROOT_ID);
+
+        // Confirm `ctrl+s` is bound in ROOT_ID initially.
+        let ctrl_s = Keystroke::parse("ctrl+s", Os::Windows).unwrap();
+        let initial_keymap = batch
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Keymap(k) => Some(k.clone()),
+                _ => None,
+            })
+            .expect("initial keymap mounted");
+        assert!(
+            matches!(
+                initial_keymap.find_at(ROOT_ID, ctrl_s, false, false, false),
+                KeyMatch::Fire(_)
+            ),
+            "ctrl+s should match in ROOT_ID before float"
+        );
+
+        // Put focus, hover, and pressed state on `inner_input` while docked in Window A.
+        c.set_states(inner_input, state::FOCUSED | state::HOVERED | state::PRESSED);
+        let _ = c.commit();
+        assert!(c.focus.is_some());
+        let inner_key = c.key(inner_input).unwrap();
+        assert_ne!(c.nodes[inner_key as usize].states & state::FOCUSED, 0);
+        assert_ne!(c.nodes[inner_key as usize].states & state::HOVERED, 0);
+        assert_ne!(c.nodes[inner_key as usize].states & state::PRESSED, 0);
+
+        // Tear off: move panel-a into floating window "float-1".
+        {
+            let _entered = c.components.runtime.enter();
+            FLOAT_SIGNAL.with(|s| s.borrow().unwrap().set(true));
+        }
+        let move_batch = c.commit().unwrap();
+
+        // 1. Zero Unrender events emitted!
+        events.clear();
+        c.take_events(&mut events);
+        assert!(
+            !events.iter().any(|e| matches!(e, JsEvent::Unrender { .. })),
+            "moving a RenderSlot across windows must never emit Unrender: {events:?}"
+        );
+
+        // 2. Floating window opened and holder 100 preserved inside it!
+        let float_win_id = move_batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Command {
+                    id,
+                    command: Command::Desktop(cmd),
+                } if matches!(cmd.as_ref(), DesktopCommand::OpenWindow(_)) => Some(*id),
+                _ => None,
+            })
+            .expect("float-1 window opened");
+        let holder_key = c.key(holder).unwrap();
+        assert_eq!(c.key_window(holder_key), float_win_id);
+
+        // 3. Stale focus, hover, and press were cleared on the moved subtree, and Blur sent!
+        assert!(c.focus.is_none(), "stale focus must be cleared on cross-window move");
+        assert_eq!(c.nodes[inner_key as usize].states & state::FOCUSED, 0);
+        assert_eq!(c.nodes[inner_key as usize].states & state::HOVERED, 0);
+        assert_eq!(c.nodes[inner_key as usize].states & state::PRESSED, 0);
+        assert!(
+            move_batch.items.iter().any(|item| matches!(
+                item,
+                MountItem::Command {
+                    id,
+                    command: Command::Blur
+                } if *id == inner_input
+            )),
+            "expected Command::Blur for moved focused node"
+        );
+
+        // 4. Both old window root (ROOT_ID) and new window root (float_win_id) laid out cleanly.
+        assert!(
+            !c.layout.dirty(c.nodes[c.root as usize].layout.unwrap()),
+            "old window root should have been laid out"
+        );
+        let float_key = c.key(float_win_id).unwrap();
+        assert!(
+            !c.layout.dirty(c.nodes[float_key as usize].layout.unwrap()),
+            "new window root should have been laid out"
+        );
+
+        // 5. Window-scoped `ctrl+s` keymap binding followed PanelShortcut into float_win_id!
+        let moved_keymap = move_batch
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Keymap(k) => Some(k.clone()),
+                _ => None,
+            })
+            .expect("updated keymap mounted after cross-window move");
+        assert!(
+            matches!(
+                moved_keymap.find_at(float_win_id, ctrl_s, false, false, false),
+                KeyMatch::Fire(_)
+            ),
+            "ctrl+s must match inside floating window {float_win_id}"
+        );
+        assert!(
+            matches!(
+                moved_keymap.find_at(ROOT_ID, ctrl_s, false, false, false),
+                KeyMatch::None
+            ),
+            "ctrl+s must no longer match in ROOT_ID after moving to {float_win_id}"
+        );
+
+        // 6. Dock back into Window A: zero Unrender, keymap follows back to ROOT_ID!
+        {
+            let _entered = c.components.runtime.enter();
+            FLOAT_SIGNAL.with(|s| s.borrow().unwrap().set(false));
+        }
+        let back_batch = c.commit().unwrap();
+        events.clear();
+        c.take_events(&mut events);
+        assert!(
+            !events.iter().any(|e| matches!(e, JsEvent::Unrender { .. })),
+            "docking back must never emit Unrender: {events:?}"
+        );
+        assert_eq!(c.key_window(c.key(holder).unwrap()), ROOT_ID);
+        let back_keymap = back_batch
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Keymap(k) => Some(k.clone()),
+                _ => None,
+            })
+            .expect("updated keymap mounted after docking back");
+        assert!(
+            matches!(
+                back_keymap.find_at(ROOT_ID, ctrl_s, false, false, false),
+                KeyMatch::Fire(_)
+            ),
+            "ctrl+s must follow panel back to ROOT_ID"
+        );
+    }
+
+    #[component]
+    fn DragEventsHost() -> impl IntoElement {
+        main_window().on_move_drag(|e: &WindowMoveDragEvent| {
+            DRAG_LOG.with(|log| {
+                log.borrow_mut().push(format!(
+                    "main:move:{:?}:alt={}",
+                    e.phase, e.modifiers.alt
+                ))
+            });
+        });
+        main_window().on_dock_drag(|e: &WindowDockDragEvent| {
+            DRAG_LOG.with(|log| {
+                log.borrow_mut()
+                    .push(format!("main:dock:{:?}:{}", e.phase, e.token))
+            });
+        });
+        view().child(
+            window()
+                .id("floater")
+                .on_move_drag(|e| {
+                    DRAG_LOG.with(|log| {
+                        log.borrow_mut().push(format!(
+                            "builder:move:{:?}:{:.0},{:.0}:alt={}",
+                            e.phase, e.cursor.x.0, e.cursor.y.0, e.modifiers.alt
+                        ))
+                    });
+                })
+                .on_dock_drag(|e| {
+                    DRAG_LOG.with(|log| {
+                        log.borrow_mut()
+                            .push(format!("builder:dock:{:?}:{}", e.phase, e.token))
+                    });
+                })
+                .content(|| {
+                    let this = current_window();
+                    this.on_move_drag(|e| {
+                        DRAG_LOG.with(|log| {
+                            log.borrow_mut().push(format!("ref:move:{:?}", e.phase))
+                        });
+                    });
+                    this.on_dock_drag(|e| {
+                        DRAG_LOG.with(|log| {
+                            log.borrow_mut()
+                                .push(format!("ref:dock:{:?}:{}", e.phase, e.token))
+                        });
+                    });
+                    view()
+                }),
+        )
+    }
+
+    #[test]
+    fn move_drag_dock_drag_and_window_at_screen_point_route_cleanly() {
+        DRAG_LOG.with(|log| log.borrow_mut().clear());
+
+        let mut c = core();
+        c.set_environment(Environment {
+            os: Os::Windows,
+            ..Default::default()
+        });
+        c.mount_root(&Root::of::<DragEventsHost>());
+        let batch = c.commit().unwrap();
+        let floater = batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Command {
+                    id,
+                    command: Command::Desktop(cmd),
+                } if matches!(cmd.as_ref(), DesktopCommand::OpenWindow(_)) => Some(*id),
+                _ => None,
+            })
+            .expect("floater opened");
+
+        let bounds = Bounds::new(point(px(100.0), px(120.0)), size(px(300.0), px(200.0)));
+        let alt_mods = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+
+        // Route MoveDrag and DockDrag on own window.
+        c.component_event(
+            floater,
+            EventKind::Window,
+            &EventPayload::Window(Box::new(WindowEvent::MoveDrag {
+                phase: DragPhase::Move,
+                cursor: point(px(150.0), px(130.0)),
+                bounds,
+                modifiers: alt_mods,
+            })),
+        );
+        c.component_event(
+            floater,
+            EventKind::Window,
+            &EventPayload::Window(Box::new(WindowEvent::DockDrag {
+                phase: DragPhase::End,
+                token: "dock:ws:1".into(),
+                local: Some(point(px(40.0), px(50.0))),
+                modifiers: Modifiers::default(),
+            })),
+        );
+        // Route MoveDrag and DockDrag on main window (ROOT_ID).
+        c.component_event(
+            ROOT_ID,
+            EventKind::Window,
+            &EventPayload::Window(Box::new(WindowEvent::MoveDrag {
+                phase: DragPhase::Start,
+                cursor: point(px(10.0), px(10.0)),
+                bounds,
+                modifiers: Modifiers::default(),
+            })),
+        );
+        c.component_event(
+            ROOT_ID,
+            EventKind::Window,
+            &EventPayload::Window(Box::new(WindowEvent::DockDrag {
+                phase: DragPhase::Cancel,
+                token: "dock:ws:2".into(),
+                local: None,
+                modifiers: Modifiers::default(),
+            })),
+        );
+        let _ = c.commit();
+
+        assert_eq!(
+            DRAG_LOG.with(|log| log.borrow().clone()),
+            vec![
+                "builder:move:Move:150,130:alt=true",
+                "ref:move:Move",
+                "builder:dock:End:dock:ws:1",
+                "ref:dock:End:dock:ws:1",
+                "main:move:Start:alt=false",
+                "main:dock:Cancel:dock:ws:2",
+            ]
+        );
+
+        // Query WindowAtScreenPoint and settle with WindowEvent::WindowAtScreenPoint.
+        let answer = {
+            let _entered = c.components.runtime.enter();
+            main_window().start_dock_drag("dock:ws:3", Some(size(px(200.0), px(120.0))));
+            assert_eq!(main_window().node_id(), Some(ROOT_ID));
+            window_at_screen_point(point(px(180.0), px(160.0)), vec![floater])
+        };
+        c.run_component_tasks();
+        let query_batch = c.commit().unwrap();
+        let mut call_id = None;
+        let mut saw_start_dock_drag = false;
+        for item in &query_batch.items {
+            if let MountItem::Command {
+                id,
+                command: Command::Desktop(cmd),
+            } = item
+            {
+                match cmd.as_ref() {
+                    DesktopCommand::WindowAtScreenPoint {
+                        call,
+                        point: pt,
+                        exclude,
+                    } => {
+                        assert_eq!(*id, ROOT_ID);
+                        assert_eq!(*pt, point(px(180.0), px(160.0)));
+                        assert_eq!(exclude, &[floater]);
+                        call_id = Some(*call);
+                    }
+                    DesktopCommand::StartDockDrag {
+                        token,
+                        preview_size,
+                    } => {
+                        assert_eq!(token, "dock:ws:3");
+                        assert_eq!(*preview_size, Some(size(px(200.0), px(120.0))));
+                        saw_start_dock_drag = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_start_dock_drag);
+        let call = call_id.expect("WindowAtScreenPoint command emitted");
+        assert!(c.component_event(
+            ROOT_ID,
+            EventKind::Window,
+            &EventPayload::Window(Box::new(WindowEvent::WindowAtScreenPoint {
+                call,
+                window: Some(ROOT_ID),
+            })),
+        ));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        match std::pin::pin!(answer).poll(&mut cx) {
+            std::task::Poll::Ready(found) => assert_eq!(found, Some(ROOT_ID)),
+            std::task::Poll::Pending => panic!("WindowAtScreenPoint answer should be ready"),
+        }
+    }
+
+    #[test]
+    fn can_open_windows_respects_platform_and_access_policy() {
+        // Desktop unrestricted -> true.
+        let mut c = core();
+        c.set_environment(Environment {
+            os: Os::Windows,
+            ..Default::default()
+        });
+        {
+            let _entered = c.components.runtime.enter();
+            assert!(can_open_windows());
+        }
+
+        // Desktop with restricted access (no `windows` capability) -> false.
+        let denied = std::sync::Arc::new(crate::access::Access {
+            declared: crate::access::Capabilities::from_json(&serde_json::json!({})).unwrap(),
+            granted: None,
+        });
+        c.set_access(denied);
+        {
+            let _entered = c.components.runtime.enter();
+            assert!(!can_open_windows());
+        }
+
+        // Desktop with `windows: true` capability -> true.
+        let granted = std::sync::Arc::new(crate::access::Access {
+            declared: crate::access::Capabilities::from_json(&serde_json::json!({
+                "windows": true
+            }))
+            .unwrap(),
+            granted: None,
+        });
+        c.set_access(granted);
+        {
+            let _entered = c.components.runtime.enter();
+            assert!(can_open_windows());
+        }
+
+        // Terminal idiom on desktop -> false.
+        c.set_environment(Environment {
+            os: Os::Linux,
+            idiom: Idiom::Terminal,
+            ..Default::default()
+        });
+        {
+            let _entered = c.components.runtime.enter();
+            assert!(!can_open_windows());
+        }
+
+        // Mobile OS -> false.
+        c.set_environment(Environment {
+            os: Os::Ios,
+            ..Default::default()
+        });
+        {
+            let _entered = c.components.runtime.enter();
+            assert!(!can_open_windows());
+        }
+    }
+
+    #[component]
+    fn ScreenTouchTarget() -> impl IntoElement {
+        view()
+            .claim_touches(TouchClaim::on_start())
+            .on_responder_grant(|e: &ResponderEvent| {
+                RESPONDER_SCREEN.with(|slot| *slot.borrow_mut() = Some(e.screen));
+            })
+    }
+
+    #[test]
+    fn touch_point_screen_propagates_to_responder_event() {
+        RESPONDER_SCREEN.with(|s| *s.borrow_mut() = None);
+        let mut c = core();
+        c.mount_root(&Root::of::<ScreenTouchTarget>());
+        let batch = c.commit().unwrap();
+        let target = batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Events { id, events } if events.contains(EventKind::Touch) => Some(*id),
+                _ => None,
+            })
+            .expect("touch listener mounted");
+
+        let screen_pt = point(px(320.0), px(240.0));
+        let touch = EventPayload::Touch(Box::new(TouchEvent {
+            phase: TouchPhase::Start,
+            timestamp: 1.0,
+            modifiers: Modifiers::default(),
+            activated: None,
+            points: vec![TouchPoint {
+                id: 1,
+                target,
+                path: vec![target],
+                page: point(px(20.0), px(40.0)),
+                location: point(px(20.0), px(40.0)),
+                changed: true,
+                pointer_type: crate::PointerType::Mouse,
+                pressure: 0.5,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                coalesced: Vec::new(),
+                eraser: false,
+                barrel: false,
+                screen: Some(screen_pt),
+            }],
+        }));
+        c.component_event(ROOT_ID, EventKind::Touch, &touch);
+        assert_eq!(RESPONDER_SCREEN.with(|s| *s.borrow()), Some(Some(screen_pt)));
+    }
 }

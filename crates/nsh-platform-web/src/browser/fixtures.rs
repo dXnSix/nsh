@@ -240,6 +240,7 @@ pub(crate) extern "C" fn nsh_browser_test_touch_events() -> u32 {
                         coalesced: Vec::new(),
                         eraser: false,
                         barrel: false,
+                        screen: None,
                     }],
                     activated: None,
                     modifiers: Modifiers::default(),

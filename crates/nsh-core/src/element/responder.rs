@@ -101,6 +101,8 @@ pub struct ResponderEvent {
     pub location: Point<Points>,
     /// Where it is in the surface (TS: `pageX`, `pageY`).
     pub page: Point<Points>,
+    /// Global screen position of the pointer, if available on this platform.
+    pub screen: Option<Point<Points>>,
     /// Milliseconds since an arbitrary origin.
     pub timestamp: f64,
     /// The gesture since it began: since the grant for the responder's
@@ -116,6 +118,7 @@ impl ResponderEvent {
         Self {
             location: about.location,
             page: about.page,
+            screen: about.screen,
             timestamp: touch.timestamp,
             gesture,
             modifiers: touch.modifiers,

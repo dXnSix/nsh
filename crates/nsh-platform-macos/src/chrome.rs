@@ -1018,6 +1018,8 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::UnregisterGlobalShortcut(id) => {
             crate::global_shortcut::unregister(surface, *id)
         }
+        // Wave 2 stub (`nsh-desktop-win-mac` replaces with native implementation).
+        DesktopCommand::StartDockDrag { .. } | DesktopCommand::WindowAtScreenPoint { .. } => {}
     }
 }
 

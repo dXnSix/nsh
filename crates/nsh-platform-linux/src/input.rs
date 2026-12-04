@@ -2203,6 +2203,7 @@ fn report(surface: &Surface, phase: TouchPhase, changed: &Pointer, activated: Op
                     barrel: pen
                         .filter(|_| p.key == Key::Mouse)
                         .is_some_and(|pen| pen.barrel),
+                    screen: None,
                 }
             })
             .collect()

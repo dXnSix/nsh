@@ -189,6 +189,7 @@ impl Headless {
                     coalesced: Vec::new(),
                     eraser: false,
                     barrel: false,
+                    screen: self.screen_point(touch.target, touch.at),
                 }
             })
             .collect();

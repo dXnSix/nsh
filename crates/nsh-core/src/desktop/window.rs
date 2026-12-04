@@ -1075,6 +1075,50 @@ pub enum WindowRequest {
     },
 }
 
+/// A request id for async desktop queries (e.g. [`super::DesktopCommand::WindowAtScreenPoint`]).
+pub type CallId = u32;
+
+/// The lifecycle phase of a native window move drag or cross-window dock drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragPhase {
+    /// Drag interaction started.
+    Start,
+    /// Pointer or window moved during the drag.
+    Move,
+    /// Drag interaction completed normally (drop / release).
+    End,
+    /// Drag interaction was cancelled (Escape, lost capture, or no drop target).
+    Cancel,
+}
+
+/// Live native window drag event (titlebar move) for cross-window re-docking
+/// ([`WindowEvent::MoveDrag`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowMoveDragEvent {
+    /// Lifecycle phase of the drag.
+    pub phase: DragPhase,
+    /// Cursor in screen coordinates (points).
+    pub cursor: Point<Points>,
+    /// Current outer window bounds in screen coordinates (points).
+    pub bounds: Bounds<Points>,
+    /// Active keyboard modifiers (Alt/Ctrl suppresses snap-to-dock).
+    pub modifiers: crate::keymap::Modifiers,
+}
+
+/// In-process cross-window dock drag event ([`WindowEvent::DockDrag`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowDockDragEvent {
+    /// Lifecycle phase of the drag.
+    pub phase: DragPhase,
+    /// Opaque drag token minted by DockDragCoordinator (e.g. "dock:<group>:<token>").
+    pub token: String,
+    /// Pointer position in the receiving window's local coordinates (`page`),
+    /// or `None` when cancelled outside every app window (`NoTarget`).
+    pub local: Option<Point<Points>>,
+    /// Active keyboard modifiers.
+    pub modifiers: crate::keymap::Modifiers,
+}
+
 /// What a platform reports about a window of the app's own, on its root
 /// node ([`crate::EventKind::Window`]). The main window reports its state
 /// in the environment ([`crate::platform::Environment::window_state`]).
@@ -1120,6 +1164,40 @@ pub enum WindowEvent {
         id: u32,
         /// The captured image, or why capture failed.
         result: Result<WindowCaptureImage, WindowCaptureFailure>,
+    },
+    /// Un-debounced live native window drag (titlebar move) for cross-window re-docking.
+    MoveDrag {
+        /// Lifecycle phase of the drag.
+        phase: DragPhase,
+        /// Cursor in screen coordinates (points).
+        cursor: Point<Points>,
+        /// Current outer window bounds in screen coordinates (points).
+        bounds: Bounds<Points>,
+        /// Active keyboard modifiers (Alt/Ctrl suppresses snap-to-dock).
+        modifiers: crate::keymap::Modifiers,
+    },
+    /// In-process cross-window drag & drop (used primarily by Linux Wayland via
+    /// GtkDragSource / GtkDropTarget where global screen coordinates do not exist).
+    DockDrag {
+        /// Lifecycle phase of the drag.
+        phase: DragPhase,
+        /// Opaque drag token minted by DockDragCoordinator (e.g. "dock:<group>:<token>").
+        token: String,
+        /// Pointer position in the receiving window's local coordinates (`page`),
+        /// or `None` when cancelled outside every app window (`NoTarget`).
+        local: Option<Point<Points>>,
+        /// Active keyboard modifiers.
+        modifiers: crate::keymap::Modifiers,
+    },
+    /// The platform's answer to [`super::DesktopCommand::WindowAtScreenPoint`]:
+    /// the topmost app window root at the queried global screen point, or `None`
+    /// if another OS application covers that point or no app window is there.
+    /// Consumed by the core.
+    WindowAtScreenPoint {
+        /// The request id echoed from [`super::DesktopCommand::WindowAtScreenPoint`].
+        call: CallId,
+        /// The topmost matching app window root node, or `None`.
+        window: Option<NodeId>,
     },
 }
 

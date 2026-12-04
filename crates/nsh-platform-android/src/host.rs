@@ -1714,6 +1714,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
                 coalesced: Vec::new(),
                 eraser: c[8] != 0.0,
                 barrel: c[9] != 0.0,
+                screen: None,
             }
         })
         .collect();

@@ -348,6 +348,43 @@ impl<M: TextEngine> Core<M> {
         self.block_native(Side::Rust, None);
     }
 
+    /// Releases any active touch responder, held press, or touch path entries
+    /// pointing inside the subtree rooted at `subtree` (called when a subtree
+    /// moves from one OS window to another).
+    pub(super) fn clear_touch_in_subtree(&mut self, subtree: super::Key) {
+        if let Some((resp_id, _)) = self.components.touch.responder
+            && self
+                .key(resp_id)
+                .is_ok_and(|k| self.is_within(k, subtree))
+        {
+            self.release_responder();
+        }
+        if let Some(pressed_id) = self.components.touch.pressed
+            && self
+                .key(pressed_id)
+                .is_ok_and(|k| self.is_within(k, subtree))
+        {
+            self.hold_pressed(None);
+        }
+        let within_nodes: Vec<NodeId> = self
+            .components
+            .touch
+            .paths
+            .iter()
+            .flat_map(|(_, path)| path.iter().map(|&(id, _)| id))
+            .filter(|&id| self.key(id).is_ok_and(|k| self.is_within(k, subtree)))
+            .collect();
+        if !within_nodes.is_empty() {
+            for (_, path) in &mut self.components.touch.paths {
+                path.retain(|(id, _)| !within_nodes.contains(id));
+            }
+            self.components
+                .touch
+                .paths
+                .retain(|(_, path)| !path.is_empty());
+        }
+    }
+
     /// Runs the listener `pick` chooses of node `id`'s responder part.
     fn responder_event(&mut self, (id, host): (NodeId, NodeId), pick: Pick, event: ResponderEvent) {
         let Some(el) = self.responder_el(host, id) else {

@@ -2859,6 +2859,8 @@ fn report(surface: &Surface, phase: TouchPhase, p: &Pointer, activated: Option<N
         coalesced: Vec::new(),
         eraser: pen.is_some_and(|pen| pen.eraser),
         barrel: pen.is_some_and(|pen| pen.barrel),
+        // Wave 2 stub (`nsh-desktop-win-mac` populates global screen coordinates).
+        screen: None,
     };
     let event = TouchEvent {
         phase,

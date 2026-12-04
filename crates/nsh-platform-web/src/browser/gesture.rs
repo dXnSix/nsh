@@ -62,6 +62,7 @@ impl Gestures {
                 coalesced: Vec::new(),
                 eraser: false,
                 barrel: false,
+                screen: None,
             });
         }
         let touch = TouchEvent {

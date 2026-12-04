@@ -1451,6 +1451,131 @@ impl Headless {
         self.done()
     }
 
+    /// Global desktop screen position for `page` inside the window containing `target`,
+    /// or `None` when running without desktop windows (mobile, web, terminal).
+    pub(super) fn screen_point(
+        &self,
+        target: NodeId,
+        page: Point<Points>,
+    ) -> Option<Point<Points>> {
+        let windows = self.windows.as_ref()?;
+        let window = self.screen.window_of(target);
+        windows.state(window).map(|s| s.content_bounds.origin + page)
+    }
+
+    /// Simulates a single native window move drag event (`WindowEvent::MoveDrag`)
+    /// on window `id`, with explicit `cursor`, outer `bounds`, and keyboard `modifiers`
+    /// (e.g. `Alt`/`Ctrl` to suppress snap-to-dock).
+    pub fn window_move_drag(
+        &mut self,
+        id: &str,
+        phase: nsh_core::desktop::DragPhase,
+        cursor: Point<Points>,
+        bounds: nsh_core::geometry::Bounds<Points>,
+        modifiers: nsh_core::keymap::Modifiers,
+    ) -> Result<(), String> {
+        self.step(format!("window({id}).moveDrag({phase:?})"));
+        self.catch_up();
+        let root = self
+            .screen
+            .window_root(id)
+            .ok_or_else(|| format!("no window {id:?} is open"))?;
+        let windows = self.windows.as_mut().ok_or_else(no_windows)?;
+        windows.move_drag(root, phase, cursor, bounds, modifiers)?;
+        self.report_windows();
+        self.done()
+    }
+
+    /// Simulates dragging window `id` by its titlebar by `by` points (emitting
+    /// `Start`, intermediate `Move` steps, and `End` `WindowEvent::MoveDrag`
+    /// events with `modifiers`), then waits until the app is quiet.
+    pub fn drag_window(
+        &mut self,
+        id: &str,
+        by: Point<Points>,
+        modifiers: nsh_core::keymap::Modifiers,
+    ) -> Result<(), String> {
+        use nsh_core::desktop::DragPhase;
+        self.step(format!("window({id}).drag({}, {})", by.x.0, by.y.0));
+        self.catch_up();
+        let root = self
+            .screen
+            .window_root(id)
+            .ok_or_else(|| format!("no window {id:?} is open"))?;
+        let start_bounds = self
+            .windows
+            .as_ref()
+            .ok_or_else(no_windows)?
+            .state(root)
+            .ok_or_else(|| format!("no window {id:?} is open"))?
+            .bounds;
+        // Cursor starts near the top center of the window (titlebar strip).
+        let start_cursor = point(
+            start_bounds.origin.x + start_bounds.size.width * 0.5,
+            start_bounds.origin.y + Points(16.0).min(start_bounds.size.height * 0.5),
+        );
+        self.windows
+            .as_mut()
+            .ok_or_else(no_windows)?
+            .move_drag(root, DragPhase::Start, start_cursor, start_bounds, modifiers)?;
+        self.report_windows();
+        self.drain();
+
+        let steps = ((by.x.0.hypot(by.y.0) / 20.0).ceil() as usize).clamp(1, 20);
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            let delta = point(Points(by.x.0 * t), Points(by.y.0 * t));
+            let bounds =
+                nsh_core::geometry::Bounds::new(start_bounds.origin + delta, start_bounds.size);
+            let cursor = start_cursor + delta;
+            self.windows
+                .as_mut()
+                .ok_or_else(no_windows)?
+                .move_drag(root, DragPhase::Move, cursor, bounds, modifiers)?;
+            self.report_windows();
+            self.display_frame();
+        }
+        let end_bounds =
+            nsh_core::geometry::Bounds::new(start_bounds.origin + by, start_bounds.size);
+        let end_cursor = start_cursor + by;
+        self.windows
+            .as_mut()
+            .ok_or_else(no_windows)?
+            .move_drag(root, DragPhase::End, end_cursor, end_bounds, modifiers)?;
+        self.report_windows();
+        self.done()
+    }
+
+    /// Simulates an in-process cross-window dock drag event (`WindowEvent::DockDrag`)
+    /// delivered to window `id` (Wayland `GtkDragSource` / `GtkDropTarget` path).
+    pub fn window_dock_drag(
+        &mut self,
+        id: &str,
+        phase: nsh_core::desktop::DragPhase,
+        token: impl Into<String>,
+        local: Option<Point<Points>>,
+        modifiers: nsh_core::keymap::Modifiers,
+    ) -> Result<(), String> {
+        let token = token.into();
+        self.step(format!("window({id}).dockDrag({phase:?}, {token})"));
+        self.catch_up();
+        let root = self
+            .screen
+            .window_root(id)
+            .ok_or_else(|| format!("no window {id:?} is open"))?;
+        self.engine.control().dispatch_event(
+            root,
+            EventKind::Window,
+            EventPayload::Window(Box::new(nsh_core::desktop::WindowEvent::DockDrag {
+                phase,
+                token,
+                local,
+                modifiers,
+            })),
+        );
+        self.done()
+    }
+
     fn report_finished(&mut self) {
         let finished = self.animator.take_finished();
         if !finished.is_empty() {
@@ -2661,6 +2786,8 @@ impl Headless {
     ) {
         let location = at.and_then(|p| self.screen.bounds_in_root(target).map(|b| p - b.origin));
         let since = self.clock.now().saturating_duration_since(down);
+        let page = at.unwrap_or_default();
+        let screen = at.and_then(|p| self.screen_point(target, p));
         let touch = nsh_core::TouchEvent {
             phase,
             timestamp: since.as_secs_f64() * 1000.0,
@@ -2668,7 +2795,7 @@ impl Headless {
                 id: 0,
                 target,
                 path,
-                page: at.unwrap_or_default(),
+                page,
                 location: location.unwrap_or_default(),
                 changed: true,
                 pointer_type: nsh_core::PointerType::Touch,
@@ -2678,6 +2805,7 @@ impl Headless {
                 coalesced: Vec::new(),
                 eraser: false,
                 barrel: false,
+                screen,
             }],
             modifiers: self.held,
             activated: None,
@@ -7162,5 +7290,103 @@ mod tests {
         )
         .unwrap();
         app.wait_for("Ends 3@6 4@6").unwrap();
+    }
+
+    #[component]
+    fn CrossWindowDragTestApp() -> impl IntoElement {
+        use nsh_core::{
+            desktop::{DragPhase, WindowPosition},
+            element::{
+                ResponderEvent, TouchClaim,
+                desktop::{window, window_at_screen_point},
+                spawn,
+            },
+            geometry::size,
+        };
+
+        let screen_log = signal(String::from("screen none"));
+        let move_log = signal(String::from("move none"));
+        let hit_log = signal(String::from("hit none"));
+
+        view()
+            .flex_1()
+            .child(text(move || screen_log.get()))
+            .child(text(move || move_log.get()))
+            .child(text(move || hit_log.get()))
+            .child(
+                view()
+                    .test_id("query-hit")
+                    .h(px(30.0))
+                    .on_press(move || {
+                        spawn(async move {
+                            let hit =
+                                window_at_screen_point(point(px(150.0), px(120.0)), vec![]).await;
+                            hit_log.set(format!("hit {}", hit.is_some()));
+                        });
+                    }),
+            )
+            .child(
+                window()
+                    .id("floating")
+                    .default_position(WindowPosition::At(point(px(100.0), px(80.0))))
+                    .default_size(size(px(200.0), px(120.0)))
+                    .on_move_drag(move |e| {
+                        if e.phase == DragPhase::End {
+                            move_log.set(format!(
+                                "move {:.0},{:.0} alt={}",
+                                e.bounds.origin.x.0, e.bounds.origin.y.0, e.modifiers.alt
+                            ));
+                        }
+                    })
+                    .content(move || {
+                        view()
+                            .test_id("float-handle")
+                            .w(px(100.0))
+                            .h(px(40.0))
+                            .claim_touches(TouchClaim::on_start())
+                            .on_responder_grant(move |e: &ResponderEvent| {
+                                if let Some(s) = e.screen {
+                                    screen_log.set(format!("screen {:.0},{:.0}", s.x.0, s.y.0));
+                                }
+                            })
+                    }),
+            )
+    }
+
+    #[test]
+    fn headless_desktop_computes_touch_screen_answers_window_at_point_and_simulates_move_drag() {
+        let mut config = EngineConfig::new(crate::windowed_root::<CrossWindowDragTestApp>());
+        config.environment.os = Os::Windows;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+
+        // 1. Touch inside floating window positioned at (100, 80) on a 100x40 handle
+        //    (center page = (50, 20)) reports synthetic screen = (150, 100).
+        app.drag(
+            "id:float-handle",
+            point(px(20.0), px(0.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("screen 150,100").unwrap();
+
+        // 2. DesktopCommand::WindowAtScreenPoint resolves against headless stacking order.
+        app.press("id:query-hit").unwrap();
+        app.wait_for("hit true").unwrap();
+
+        // 3. Headless::drag_window simulates MoveDrag with modifiers and updates bounds.
+        app.drag_window(
+            "floating",
+            point(px(40.0), px(30.0)),
+            nsh_core::keymap::Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        app.wait_for("move 140,110 alt=true").unwrap();
+        let state = app.window_state("floating").unwrap().unwrap();
+        assert_eq!(state.bounds.origin, point(px(140.0), px(110.0)));
     }
 }

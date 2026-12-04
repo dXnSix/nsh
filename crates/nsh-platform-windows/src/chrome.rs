@@ -498,6 +498,8 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::CaptureWindow { id, rect } => {
             crate::capture::capture_command(surface, ROOT_ID, hwnd, None, *id, *rect);
         }
+        // Wave 2 stub (`nsh-desktop-win-mac` replaces with native implementation).
+        DesktopCommand::StartDockDrag { .. } | DesktopCommand::WindowAtScreenPoint { .. } => {}
     }
 }
 

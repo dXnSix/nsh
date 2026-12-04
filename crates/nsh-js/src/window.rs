@@ -965,8 +965,14 @@ pub(crate) fn platform_event(cx: *mut JsContext, id: NodeId, event: &WindowEvent
             }
         }
         // The root's: `Application`'s listeners hear them from the core.
-        // Capture answers are consumed by the core.
-        WindowEvent::QuitRequest | WindowEvent::Reopen | WindowEvent::Capture { .. } => {}
+        // Capture and WindowAtScreenPoint answers are consumed by the core;
+        // MoveDrag and DockDrag are consumed by Rust dock coordinators.
+        WindowEvent::QuitRequest
+        | WindowEvent::Reopen
+        | WindowEvent::Capture { .. }
+        | WindowEvent::MoveDrag { .. }
+        | WindowEvent::DockDrag { .. }
+        | WindowEvent::WindowAtScreenPoint { .. } => {}
     }
     let r = reactive::finish_value(cx, UNDEFINED);
     if is_exception(r) {

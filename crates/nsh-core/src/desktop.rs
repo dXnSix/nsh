@@ -11,10 +11,10 @@
 use std::sync::Arc;
 
 use crate::{
-    ImageSource,
+    ImageSource, NodeId,
     color::Hsla,
     element::{JsHost, JsIn, JsKind, JsObject, JsOwned, JsValue, PropEnum, PropError, TsTypes},
-    geometry::{Bounds, Point, Points},
+    geometry::{Bounds, Point, Points, Size},
     keymap::{self, Keystroke, Modifiers, When},
     platform::Os,
 };
@@ -28,11 +28,11 @@ mod window_state;
 pub(crate) use login_item::LoginItems;
 pub use login_item::{LaunchAtLoginError, LoginItemBackend, LoginItemStatus};
 pub use window::{
-    Backdrop, CloseReason, MainWindowOptions, OpenWindow, ProgressState, ResizeEdge, SizeToContent,
-    TitleBarOptions, WindowAttributes, WindowBackend, WindowCaptureFailure, WindowCaptureImage,
-    WindowCloseCause, WindowControl, WindowEvent, WindowKind, WindowMode, WindowOptions,
-    WindowPointerEvents, WindowPosition, WindowProgress, WindowRequest, Workspaces,
-    capture_crop_rect,
+    Backdrop, CallId, CloseReason, DragPhase, MainWindowOptions, OpenWindow, ProgressState,
+    ResizeEdge, SizeToContent, TitleBarOptions, WindowAttributes, WindowBackend,
+    WindowCaptureFailure, WindowCaptureImage, WindowCloseCause, WindowControl, WindowDockDragEvent,
+    WindowEvent, WindowKind, WindowMode, WindowMoveDragEvent, WindowOptions, WindowPointerEvents,
+    WindowPosition, WindowProgress, WindowRequest, Workspaces, capture_crop_rect,
 };
 pub use window_state::{Display, DisplayId, WindowPlacement, WindowState, notch};
 
@@ -1467,13 +1467,31 @@ pub enum DesktopCommand {
         /// Optional crop region in window content logical points.
         rect: Option<Bounds<Points>>,
     },
+    /// Begins an OS-managed in-process cross-window dock drag (Wayland GtkDragSource).
+    StartDockDrag {
+        /// Opaque drag token minted by the dock coordinator.
+        token: String,
+        /// Optional drag icon/preview size hint in points.
+        preview_size: Option<Size<Points>>,
+    },
+    /// Queries which app window root (`NodeId`) is topmost at global screen `point`,
+    /// ignoring `exclude` (e.g. a floating window currently being dragged or a ghost window).
+    /// Returns `None` if another OS application covers that point or no app window is there.
+    WindowAtScreenPoint {
+        /// Request id echoed in [`WindowEvent::WindowAtScreenPoint`].
+        call: CallId,
+        /// Global screen point to hit-test (points, primary top-left origin).
+        point: Point<Points>,
+        /// Window root nodes to ignore during hit-testing (e.g. dragged or ghost windows).
+        exclude: Vec<NodeId>,
+    },
 }
 
 impl DesktopCommand {
     /// A command about a window that the core keeps a record of or adjusts
     /// (opening one, its attributes, a placement to fit).
     /// It is addressed to one window: opening it, its attributes, a
-    /// request, or a capture.
+    /// request, a capture, or starting a dock drag.
     pub(crate) fn is_window_command(&self) -> bool {
         matches!(
             self,
@@ -1481,6 +1499,7 @@ impl DesktopCommand {
                 | DesktopCommand::SetAttributes(_)
                 | DesktopCommand::Request(_)
                 | DesktopCommand::CaptureWindow { .. }
+                | DesktopCommand::StartDockDrag { .. }
         )
     }
 

@@ -97,7 +97,7 @@ impl ViewKeys {
     /// Those of typed characters ([`ViewKey::typed`]) come second.
     pub(crate) fn bindings(
         &mut self,
-        mut window_of: impl FnMut(super::Owner) -> crate::NodeId,
+        mut window_of: impl FnMut(super::Owner, Option<crate::NodeId>) -> crate::NodeId,
     ) -> (Vec<KeyBinding>, Vec<KeyBinding>) {
         let mut unplaced = false;
         let bindings: Vec<(bool, KeyBinding)> = self
@@ -108,16 +108,17 @@ impl ViewKeys {
                 if k.app {
                     return Some((typed, k.binding));
                 }
-                let window = match k.window {
-                    None => window_of(k.owner),
+                let ctx_window = match k.window {
+                    None => None,
                     Some(element) => match element.node() {
-                        Some(node) => node,
+                        Some(node) => Some(node),
                         None => {
                             unplaced = true;
                             return None;
                         }
                     },
                 };
+                let window = window_of(k.owner, ctx_window);
                 if window == crate::ROOT_ID {
                     return Some((typed, k.binding));
                 }

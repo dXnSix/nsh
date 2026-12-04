@@ -3490,6 +3490,9 @@ impl<M: TextEngine> Core<M> {
                 self.window_ids
                     .insert(options.id.clone(), (id, options.restore_bounds));
                 self.key_ancestry_dirty = true;
+                if !self.components.executor.keys.borrow().list.is_empty() {
+                    self.components.executor.keys.borrow_mut().changed = true;
+                }
                 self.commands.push((
                     id,
                     Command::Desktop(Box::new(DesktopCommand::OpenWindow(open))),
@@ -4325,6 +4328,8 @@ impl<M: TextEngine> Core<M> {
                             **desktop,
                             crate::desktop::DesktopCommand::PopupMenu { .. }
                                 | crate::desktop::DesktopCommand::CaptureWindow { .. }
+                                | crate::desktop::DesktopCommand::StartDockDrag { .. }
+                                | crate::desktop::DesktopCommand::WindowAtScreenPoint { .. }
                                 | crate::desktop::DesktopCommand::Request(
                                     crate::desktop::WindowRequest::SetContentSize { .. }
                                 )
@@ -7881,6 +7886,9 @@ impl<M: TextEngine> Core<M> {
         }
         let child = self.key(child_id)?;
         let from = self.nodes[child as usize].parent;
+        let cross_window = (from != NO_KEY)
+            .then(|| (self.key_window(from), self.key_window(parent)))
+            .filter(|(old_win, new_win)| old_win != new_win);
         if from != NO_KEY {
             self.input_bar_moves(child);
             self.note_move(from, parent);
@@ -8094,7 +8102,95 @@ impl<M: TextEngine> Core<M> {
                 });
             }
         }
+        if let Some((old_window, new_window)) = cross_window {
+            self.note_restructured(from);
+            self.on_cross_window_move(child, old_window, new_window);
+        }
         Ok(())
+    }
+
+    /// Cleans up window-scoped state and dirties both old and new window roots
+    /// when subtree `child` moves from `old_window` into `new_window`.
+    pub(super) fn on_cross_window_move(
+        &mut self,
+        child: Key,
+        old_window: NodeId,
+        new_window: NodeId,
+    ) {
+        use crate::tailwind::state;
+
+        // Dirty both old and new window layout roots plus the moved subtree.
+        for win_id in [old_window, new_window] {
+            if let Ok(win_key) = self.key(win_id)
+                && let Some(layout) = self.nodes[win_key as usize].layout
+            {
+                self.layout.mark_dirty(layout);
+            }
+        }
+        if let Some(layout) = self.nodes[child as usize].layout {
+            self.layout.mark_dirty(layout);
+        }
+        self.needs_layout = true;
+        self.key_ancestry_dirty = true;
+        // Force keymap rebuild so window-scoped `KeyBinding`s inside the moved
+        // subtree re-resolve to `new_window`.
+        self.components.executor.keys.borrow_mut().changed = true;
+
+        // Clear stale keyboard focus if the moved subtree held focus in the old window.
+        if let Some((fk, fid)) = self.focus
+            && self.is_within(fk, child)
+        {
+            let node = &mut self.nodes[fk as usize];
+            if node.states & (state::FOCUSED | state::FOCUS_VISIBLE) != 0 {
+                node.states &= !(state::FOCUSED | state::FOCUS_VISIBLE);
+                self.states_changed(fk);
+            }
+            self.focus = None;
+            self.blur_held = false;
+            self.focus_moved = true;
+            self.commands.push((fid, Command::Blur));
+        }
+
+        // Clear active hover and pressed states across the moved subtree so the
+        // old window never leaves dangling interaction state on moved nodes.
+        let mut stack = vec![child];
+        while let Some(k) = stack.pop() {
+            let children = self.nodes[k as usize].children.clone();
+            stack.extend(children);
+            let node = &mut self.nodes[k as usize];
+            let had_hover_or_press =
+                (node.states & (state::HOVERED | state::PRESSED)) != 0 || node.passed_hover;
+            if had_hover_or_press {
+                node.states &= !(state::HOVERED | state::PRESSED);
+                node.passed_hover = false;
+                self.states_changed(k);
+            }
+        }
+        let stale_impulses: Vec<Key> = self
+            .pressed_impulses
+            .iter()
+            .map(|&(k, _, _)| k)
+            .filter(|&k| self.is_within(k, child))
+            .collect();
+        if !stale_impulses.is_empty() {
+            self.pressed_impulses
+                .retain(|&(k, _, _)| !stale_impulses.contains(&k));
+        }
+        if !self.passed_hovers.is_empty() {
+            let stale_ids: Vec<NodeId> = self
+                .passed_hovers
+                .values()
+                .flat_map(|ids| ids.iter().copied())
+                .filter(|&id| self.key(id).is_ok_and(|k| self.is_within(k, child)))
+                .collect();
+            if !stale_ids.is_empty() {
+                for ids in self.passed_hovers.values_mut() {
+                    ids.retain(|id| !stale_ids.contains(id));
+                }
+                self.passed_hovers.retain(|_, ids| !ids.is_empty());
+            }
+        }
+        self.clear_touch_in_subtree(child);
     }
 
     /// Detaches `key` from its parent (Remove op).

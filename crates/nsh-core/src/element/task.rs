@@ -163,6 +163,13 @@ pub(crate) enum Action {
         rect: Option<crate::geometry::Bounds<crate::geometry::Points>>,
         answer: AnswerSlot<Result<crate::desktop::WindowCaptureImage, super::JsError>>,
     },
+    /// Queries which app window root is topmost at global screen `point`,
+    /// ignoring `exclude`; the matching window root node (or `None`) resolves the slot.
+    WindowAtScreenPoint {
+        point: crate::geometry::Point<crate::geometry::Points>,
+        exclude: Vec<NodeId>,
+        answer: AnswerSlot<Option<NodeId>>,
+    },
     /// A notification's request ([`crate::notifications`]).
     Notification(NotificationAction),
     /// Reads whether the app launches at login (`None`) or turns it on
@@ -302,6 +309,8 @@ pub(crate) enum Action {
     CanvasRenderTimeout(u32),
     /// A window capture's deadline passed.
     WindowCaptureTimeout(u32),
+    /// A `WindowAtScreenPoint` query's deadline passed.
+    WindowAtScreenPointTimeout(crate::desktop::CallId),
     /// How long the node's transitions run with the styles of the commit
     /// the action goes out with; the time resolves the slot.
     TransitionTime(NodeId, AnswerSlot<std::time::Duration>),

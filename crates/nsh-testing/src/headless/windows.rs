@@ -17,11 +17,12 @@
 use nsh_core::{
     NodeId, ROOT_ID,
     desktop::{
-        CloseReason, Display, DisplayId, OpenWindow, WindowAttributes, WindowCaptureFailure,
-        WindowCloseCause, WindowEvent, WindowMode, WindowPlacement, WindowPosition, WindowRequest,
-        WindowState,
+        CloseReason, Display, DisplayId, DragPhase, OpenWindow, WindowAttributes,
+        WindowCaptureFailure, WindowCloseCause, WindowEvent, WindowLevel, WindowMode,
+        WindowPlacement, WindowPointerEvents, WindowPosition, WindowRequest, WindowState,
     },
     geometry::{Bounds, Point, Points, Size, point, size},
+    keymap::Modifiers,
 };
 
 /// The size of the display headless desktops have (larger when the main
@@ -71,6 +72,8 @@ pub(crate) struct Windows {
     main_attributes: WindowAttributes,
     /// The windows of the app's own, in the order they opened.
     own: Vec<Own>,
+    /// Stacking order of open windows (including `ROOT_ID`), bottom to top.
+    z_order: Vec<NodeId>,
     /// The window with the keyboard focus (`ROOT_ID`: the main window).
     focused: Option<NodeId>,
     reports: Vec<Report>,
@@ -102,6 +105,7 @@ impl Windows {
             main,
             main_attributes: WindowAttributes::default(),
             own: Vec::new(),
+            z_order: vec![ROOT_ID],
             focused: Some(ROOT_ID),
             reports: Vec::new(),
             main_resize: None,
@@ -217,6 +221,20 @@ impl Windows {
                     },
                 ));
             }
+            DesktopCommand::WindowAtScreenPoint {
+                call,
+                point,
+                exclude,
+            } => {
+                let window = self.window_at_screen_point(*point, exclude);
+                self.reports.push(Report::Window(
+                    root,
+                    WindowEvent::WindowAtScreenPoint {
+                        call: *call,
+                        window,
+                    },
+                ));
+            }
             _ => {}
         }
     }
@@ -234,6 +252,7 @@ impl Windows {
             return;
         };
         self.own.remove(at);
+        self.z_order.retain(|&w| w != id);
         if self.focused == Some(id) {
             self.focused = None;
             self.focus_next();
@@ -291,10 +310,110 @@ impl Windows {
             state,
             closed: false,
         });
+        self.raise(root);
         self.report(root);
         if self.takes_focus(root) {
             self.focus(Some(root));
         }
+    }
+
+    fn raise(&mut self, root: NodeId) {
+        self.z_order.retain(|&w| w != root);
+        self.z_order.push(root);
+    }
+
+    /// Topmost visible, non-minimized, hit-testable app window covering global
+    /// screen `at`, ignoring any window root in `exclude`.
+    pub(crate) fn window_at_screen_point(
+        &self,
+        at: Point<Points>,
+        exclude: &[NodeId],
+    ) -> Option<NodeId> {
+        let level_rank = |level: Option<WindowLevel>| -> u8 {
+            match level.unwrap_or_default() {
+                WindowLevel::DesktopIcon => 0,
+                WindowLevel::Normal => 1,
+                WindowLevel::Floating => 2,
+                WindowLevel::AboveDock => 3,
+            }
+        };
+        let mut best: Option<(u8, usize, NodeId)> = None;
+        for (order, &root) in self.z_order.iter().enumerate() {
+            if exclude.contains(&root) {
+                continue;
+            }
+            let (state, attrs) = if root == ROOT_ID {
+                (&self.main, &self.main_attributes)
+            } else {
+                let Some(w) = self.own.iter().find(|w| w.root == root && !w.closed) else {
+                    continue;
+                };
+                (&w.state, &w.attributes)
+            };
+            if !state.visible || state.minimized {
+                continue;
+            }
+            if attrs.pointer_events == Some(WindowPointerEvents::None) {
+                continue;
+            }
+            let b = state.bounds;
+            let inside = at.x >= b.origin.x
+                && at.y >= b.origin.y
+                && at.x < b.origin.x + b.size.width
+                && at.y < b.origin.y + b.size.height;
+            if !inside {
+                continue;
+            }
+            let rank = level_rank(attrs.level);
+            if best.is_none_or(|(best_rank, best_order, _)| (rank, order) > (best_rank, best_order))
+            {
+                best = Some((rank, order, root));
+            }
+        }
+        best.map(|(_, _, root)| root)
+    }
+
+    /// Simulates a native titlebar move drag step (`WindowEvent::MoveDrag`) on
+    /// window `root`, updating its bounds on `Move`/`End` and settling state on `End`.
+    pub(crate) fn move_drag(
+        &mut self,
+        root: NodeId,
+        phase: DragPhase,
+        cursor: Point<Points>,
+        bounds: Bounds<Points>,
+        modifiers: Modifiers,
+    ) -> Result<(), String> {
+        if root != ROOT_ID && !self.own.iter().any(|w| w.root == root && !w.closed) {
+            return Err("the window is not open".into());
+        }
+        if matches!(phase, DragPhase::Move | DragPhase::End) {
+            if root == ROOT_ID {
+                self.main.bounds = bounds;
+                self.main.content_bounds = bounds;
+                if phase == DragPhase::End && self.main.mode == WindowMode::Normal {
+                    self.main.placement.bounds = bounds;
+                }
+            } else if let Some(w) = self.own.iter_mut().find(|w| w.root == root) {
+                w.state.bounds = bounds;
+                w.state.content_bounds = bounds;
+                if phase == DragPhase::End && w.state.mode == WindowMode::Normal {
+                    w.state.placement.bounds = bounds;
+                }
+            }
+        }
+        self.reports.push(Report::Window(
+            root,
+            WindowEvent::MoveDrag {
+                phase,
+                cursor,
+                bounds,
+                modifiers,
+            },
+        ));
+        if phase == DragPhase::End {
+            self.report(root);
+        }
+        Ok(())
     }
 
     /// Whether window `root` takes the focus as it opens: it activates and
@@ -569,6 +688,7 @@ impl Windows {
             self.change(from, |s| s.focused = false);
         }
         if let Some(to) = to {
+            self.raise(to);
             self.change(to, |s| s.focused = true);
         }
         if let Some(from) = from
@@ -893,5 +1013,79 @@ mod tests {
             closed(&w.take_reports()),
             [(POPUP, WindowCloseCause::ParentClose)]
         );
+    }
+
+    #[test]
+    fn window_at_screen_point_respects_z_order_exclude_levels_and_click_through() {
+        let mut w = windows();
+        open(&mut w, NOTES, "notes", WindowKind::Normal);
+        // NOTES is at (24, 500, 220x140) on top of main (0, 0, 900x700).
+        let overlap = point(px(50.0), px(550.0));
+        assert_eq!(w.window_at_screen_point(overlap, &[]), Some(NOTES));
+        // Excluding NOTES finds main underneath.
+        assert_eq!(w.window_at_screen_point(overlap, &[NOTES]), Some(ROOT_ID));
+        // Focusing main raises main above NOTES.
+        w.pressed_in(ROOT_ID);
+        assert_eq!(w.window_at_screen_point(overlap, &[]), Some(ROOT_ID));
+
+        // A floating-level window sits above normal windows even if main is focused.
+        let mut attrs = WindowAttributes::default();
+        attrs.level = Some(WindowLevel::Floating);
+        w.command(NOTES, &DesktopCommand::SetAttributes(Box::new(attrs)));
+        assert_eq!(w.window_at_screen_point(overlap, &[]), Some(NOTES));
+
+        // Click-through overlay (`pointer_events: None`) is ignored.
+        let mut click_through = WindowAttributes::default();
+        click_through.pointer_events = Some(WindowPointerEvents::None);
+        w.command(
+            NOTES,
+            &DesktopCommand::SetAttributes(Box::new(click_through)),
+        );
+        assert_eq!(w.window_at_screen_point(overlap, &[]), Some(ROOT_ID));
+
+        // Command round-trip produces WindowEvent::WindowAtScreenPoint.
+        w.take_reports();
+        w.command(
+            ROOT_ID,
+            &DesktopCommand::WindowAtScreenPoint {
+                call: 77,
+                point: overlap,
+                exclude: vec![NOTES],
+            },
+        );
+        assert!(w.take_reports().contains(&Report::Window(
+            ROOT_ID,
+            WindowEvent::WindowAtScreenPoint {
+                call: 77,
+                window: Some(ROOT_ID),
+            }
+        )));
+    }
+
+    #[test]
+    fn move_drag_reports_events_with_modifiers_and_settles_bounds() {
+        let mut w = windows();
+        open(&mut w, NOTES, "notes", WindowKind::Normal);
+        w.take_reports();
+        let next = Bounds::new(point(px(120.0), px(200.0)), size(px(220.0), px(140.0)));
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        w.move_drag(NOTES, DragPhase::Move, point(px(180.0), px(210.0)), next, alt)
+            .unwrap();
+        let reports = w.take_reports();
+        assert!(reports.contains(&Report::Window(
+            NOTES,
+            WindowEvent::MoveDrag {
+                phase: DragPhase::Move,
+                cursor: point(px(180.0), px(210.0)),
+                bounds: next,
+                modifiers: alt,
+            }
+        )));
+        w.move_drag(NOTES, DragPhase::End, point(px(180.0), px(210.0)), next, alt)
+            .unwrap();
+        assert_eq!(w.state(NOTES).unwrap().bounds, next);
     }
 }

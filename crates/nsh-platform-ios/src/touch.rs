@@ -263,6 +263,7 @@ impl TouchTracker {
                     coalesced: Vec::new(),
                     eraser: false,
                     barrel: false,
+                    screen: None,
                 };
                 // The merged samples end with the touch itself (`finger`).
                 if is_changed

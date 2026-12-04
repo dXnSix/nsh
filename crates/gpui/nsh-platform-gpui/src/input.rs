@@ -2489,6 +2489,7 @@ fn report(surface: &Surface, phase: TouchPhase, changed: &Pointer, activated: Op
                     coalesced: Vec::new(),
                     eraser: false,
                     barrel: false,
+                    screen: None,
                 }
             })
             .collect()

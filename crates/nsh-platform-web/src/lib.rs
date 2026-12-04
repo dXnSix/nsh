@@ -1688,6 +1688,7 @@ pub unsafe extern "C" fn nsh_touch(ptr: *const u8, len: usize) -> f64 {
                         coalesced: Vec::new(),
                         eraser: p.get("eraser").and_then(|v| v.as_bool()).unwrap_or(false),
                         barrel: p.get("barrel").and_then(|v| v.as_bool()).unwrap_or(false),
+                        screen: None,
                     };
                     for c in p
                         .get("coalesced")

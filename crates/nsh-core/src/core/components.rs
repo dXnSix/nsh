@@ -1048,6 +1048,8 @@ pub(super) struct Components {
     pub(super) web_evaluations: super::web_evaluation::Evaluations,
     pub(super) canvas_renders: super::canvas_render::Renders,
     pub(super) window_captures: super::window_capture::Captures,
+    pub(super) window_at_point:
+        FxHashMap<crate::desktop::CallId, (AnswerSlot<Option<NodeId>>, Task<()>)>,
     registry: Registry,
     /// The specs of the components made by type (not by name from the
     /// registry), one per type.
@@ -1380,6 +1382,7 @@ impl Default for Components {
             web_evaluations: Default::default(),
             canvas_renders: Default::default(),
             window_captures: Default::default(),
+            window_at_point: FxHashMap::default(),
             fetches: FxHashMap::default(),
             fetch_requests: Vec::new(),
             next_fetch: 1,
@@ -3666,14 +3669,29 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The window the component that runs once under `owner` shows in (its
-    /// root node), the main window's when there is none.
-    fn window_of_owner(&self, owner: crate::element::Owner) -> NodeId {
+    /// root node), dynamically following moved subtrees while preserving
+    /// child windows declared inside a parent component's view.
+    fn resolve_binding_window(
+        &self,
+        owner: crate::element::Owner,
+        ctx_window: Option<NodeId>,
+    ) -> NodeId {
         if self.window_ids.is_empty() {
             return crate::ROOT_ID;
         }
-        self.host_of_owner(owner)
-            .and_then(|host| self.key(host).ok())
-            .map_or(crate::ROOT_ID, |key| self.key_window(key))
+        if let Some(host) = self.host_of_owner(owner)
+            && let Ok(host_key) = self.key(host)
+        {
+            if let Some(ctx_win) = ctx_window
+                && self
+                    .key(ctx_win)
+                    .is_ok_and(|win_key| self.is_ancestor(host_key, win_key))
+            {
+                return ctx_win;
+            }
+            return self.key_window(host_key);
+        }
+        ctx_window.unwrap_or(crate::ROOT_ID)
     }
 
     /// Makes `inst`'s view on `host` (once: a view made already takes its
@@ -7576,6 +7594,7 @@ impl<M: TextEngine> Core<M> {
             Action::WebEvaluationTimeout(request) => self.timeout_web_evaluation(request),
             Action::CanvasRenderTimeout(id) => self.timeout_canvas_render(id),
             Action::WindowCaptureTimeout(id) => self.timeout_window_capture(id),
+            Action::WindowAtScreenPointTimeout(call) => self.timeout_window_at_screen_point(call),
             Action::TransitionTime(id, answer) => {
                 self.components.transition_times.push((id, answer))
             }
@@ -7922,6 +7941,11 @@ impl<M: TextEngine> Core<M> {
                 rect,
                 answer,
             } => self.start_window_capture(window, rect, answer),
+            Action::WindowAtScreenPoint {
+                point,
+                exclude,
+                answer,
+            } => self.start_window_at_screen_point(point, exclude, answer),
             Action::FileRequest(request, answer) => {
                 use crate::file_dialog::FileRequest;
                 if !self.components.environment.file_requests {
@@ -8449,6 +8473,7 @@ impl<M: TextEngine> Core<M> {
             WindowEvent::TitleBar(area) => {
                 self.components.window_reports.entry(id).or_default().1 = *area;
             }
+            WindowEvent::MoveDrag { .. } | WindowEvent::DockDrag { .. } => {}
             WindowEvent::Closed { .. } => {
                 self.components.window_reports.remove(&id);
                 if let Some((owner, _)) = self.components.js_windows.remove(&id) {
@@ -8462,6 +8487,67 @@ impl<M: TextEngine> Core<M> {
         if let Some((_, this)) = self.components.js_windows.get(&id) {
             let _entered = self.components.runtime.enter();
             this.report(event);
+        }
+    }
+
+    /// Queries the platform for the topmost app window at global screen `point`,
+    /// ignoring `exclude`, resolving `answer` with `Option<NodeId>`.
+    fn start_window_at_screen_point(
+        &mut self,
+        point: crate::geometry::Point<Points>,
+        exclude: Vec<NodeId>,
+        answer: AnswerSlot<Option<NodeId>>,
+    ) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT_CALL: AtomicU32 = AtomicU32::new(1);
+
+        let env = &self.components.environment;
+        if !env.os.is_desktop()
+            || env.idiom == crate::platform::Idiom::Terminal
+            || !point.x.is_finite()
+            || !point.y.is_finite()
+        {
+            answer.borrow_mut().deliver(None);
+            return;
+        }
+        let call = loop {
+            let id = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                break id;
+            }
+        };
+        let deadline = crate::element::task::act_after(
+            &self.components.executor,
+            crate::ROOT_ID,
+            std::time::Duration::from_secs(5),
+            Action::WindowAtScreenPointTimeout(call),
+        );
+        self.components
+            .window_at_point
+            .insert(call, (answer, deadline));
+        self.commands.push((
+            crate::ROOT_ID,
+            Command::Desktop(Box::new(crate::desktop::DesktopCommand::WindowAtScreenPoint {
+                call,
+                point,
+                exclude,
+            })),
+        ));
+    }
+
+    fn answer_window_at_screen_point(
+        &mut self,
+        call: crate::desktop::CallId,
+        window: Option<NodeId>,
+    ) {
+        if let Some((answer, _deadline)) = self.components.window_at_point.remove(&call) {
+            answer.borrow_mut().deliver(window);
+        }
+    }
+
+    fn timeout_window_at_screen_point(&mut self, call: crate::desktop::CallId) {
+        if let Some((answer, _deadline)) = self.components.window_at_point.remove(&call) {
+            answer.borrow_mut().deliver(None);
         }
     }
 
@@ -8507,6 +8593,42 @@ impl<M: TextEngine> Core<M> {
                         crate::desktop::WindowEvent::Capture { id: req_id, result } => {
                             self.answer_window_capture(*req_id, result);
                             return true;
+                        }
+                        crate::desktop::WindowEvent::WindowAtScreenPoint { call, window } => {
+                            self.answer_window_at_screen_point(*call, *window);
+                            return true;
+                        }
+                        crate::desktop::WindowEvent::MoveDrag {
+                            phase,
+                            cursor,
+                            bounds,
+                            modifiers,
+                        } if id == crate::ROOT_ID => {
+                            let _entered = self.components.runtime.enter();
+                            crate::element::desktop::dispatch_main_move_drag(
+                                &crate::desktop::WindowMoveDragEvent {
+                                    phase: *phase,
+                                    cursor: *cursor,
+                                    bounds: *bounds,
+                                    modifiers: *modifiers,
+                                },
+                            );
+                        }
+                        crate::desktop::WindowEvent::DockDrag {
+                            phase,
+                            token,
+                            local,
+                            modifiers,
+                        } if id == crate::ROOT_ID => {
+                            let _entered = self.components.runtime.enter();
+                            crate::element::desktop::dispatch_main_dock_drag(
+                                &crate::desktop::WindowDockDragEvent {
+                                    phase: *phase,
+                                    token: token.clone(),
+                                    local: *local,
+                                    modifiers: *modifiers,
+                                },
+                            );
                         }
                         _ => {}
                     }
@@ -9059,13 +9181,16 @@ impl<M: TextEngine> Core<M> {
             let _entered = self.components.runtime.enter();
             // Bindings share a few owners (a component's effect binds many):
             // each is looked up once.
-            let mut known: Vec<(crate::element::Owner, NodeId)> = Vec::new();
-            keys.bindings(|owner| {
-                if let Some(&(_, window)) = known.iter().find(|(o, _)| *o == owner) {
+            let mut known: Vec<(crate::element::Owner, Option<NodeId>, NodeId)> = Vec::new();
+            keys.bindings(|owner, ctx_window| {
+                if let Some(&(_, _, window)) = known
+                    .iter()
+                    .find(|(o, c, _)| *o == owner && *c == ctx_window)
+                {
                     return window;
                 }
-                let window = self.window_of_owner(owner);
-                known.push((owner, window));
+                let window = self.resolve_binding_window(owner, ctx_window);
+                known.push((owner, ctx_window, window));
                 window
             })
         };

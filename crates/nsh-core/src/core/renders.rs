@@ -64,6 +64,9 @@ struct RenderSlot {
     sent: Option<Rc<dyn RenderValue>>,
     /// JS's holder of what it rendered.
     holder: Option<NodeId>,
+    /// The window root the holder was last mounted under (so a cross-window
+    /// move via detach + re-insert still runs cross-window reparenting hygiene).
+    last_window: Option<NodeId>,
 }
 
 impl<M: TextEngine> Core<M> {
@@ -103,6 +106,7 @@ impl<M: TextEngine> Core<M> {
                 places: Vec::new(),
                 sent: None,
                 holder: None,
+                last_window: None,
             });
         entry.places.retain(|&p| p != id);
         entry.places.push(id);
@@ -116,6 +120,7 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         let key = (place.host, place.slot());
+        let old_window = self.key(id).ok().map(|k| self.key_window(k));
         let mut leaves = None;
         if let Some(slot) = self.components.renders.slots.get(&key)
             && slot.places.last() == Some(&id)
@@ -125,6 +130,9 @@ impl<M: TextEngine> Core<M> {
         let renders = &mut self.components.renders;
         if let Some(slot) = renders.slots.get_mut(&key) {
             slot.places.retain(|&p| p != id);
+            if leaves.is_some() && old_window.is_some() {
+                slot.last_window = old_window;
+            }
         }
         renders.dirty.push(key);
         if let Some(holder) = leaves {
@@ -169,6 +177,10 @@ impl<M: TextEngine> Core<M> {
         }
         match place {
             Some(place) => {
+                let win = self.key(place).ok().map(|k| self.key_window(k));
+                if let Some(slot) = self.components.renders.slots.get_mut(&key) {
+                    slot.last_window = win;
+                }
                 let _ = self.apply_op(Op::Insert {
                     parent: place,
                     child: holder,
@@ -273,17 +285,36 @@ impl<M: TextEngine> Core<M> {
                 });
             }
             // Its placeholder may be another one now.
-            if let Some(holder) = slot.holder {
+            let prev_window = slot.last_window;
+            let holder = slot.holder;
+            if let Some(holder) = holder {
+                let new_window = self.key(place).ok().map(|k| self.key_window(k));
+                let was_detached = self
+                    .key(holder)
+                    .is_ok_and(|k| self.nodes[k as usize].parent == NO_KEY);
                 let placed = self.key(holder).is_ok_and(|k| {
                     let parent = self.nodes[k as usize].parent;
                     parent != NO_KEY && self.nodes[parent as usize].id == place
                 });
+                if let Some(slot) = self.components.renders.slots.get_mut(&key) {
+                    slot.last_window = new_window;
+                }
                 if !placed {
                     let _ = self.apply_op(Op::Insert {
                         parent: place,
                         child: holder,
                         before: None,
                     });
+                    // When the holder was previously detached by `forget_render_place`
+                    // from another window, `Core::insert` saw `from == NO_KEY`; run
+                    // cross-window reparenting hygiene explicitly now.
+                    if was_detached
+                        && let (Some(old_win), Some(new_win)) = (prev_window, new_window)
+                        && old_win != new_win
+                        && let Ok(holder_key) = self.key(holder)
+                    {
+                        self.on_cross_window_move(holder_key, old_win, new_win);
+                    }
                 }
             }
         }

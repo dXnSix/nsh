@@ -393,6 +393,7 @@ impl Headless {
     /// Sends the finger's touch of `phase` to the views listening to
     /// touches (the root hands it to the JS responder system).
     fn finger_touch(&mut self, phase: TouchPhase, finger: &Finger, activated: Option<NodeId>) {
+        let screen = self.screen_point(finger.target, finger.at);
         let event = TouchEvent {
             phase,
             timestamp: finger.time,
@@ -415,6 +416,7 @@ impl Headless {
                 coalesced: Vec::new(),
                 eraser: false,
                 barrel: false,
+                screen,
             }],
             modifiers: self.held,
             activated,

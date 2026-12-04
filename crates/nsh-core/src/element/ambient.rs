@@ -1198,6 +1198,16 @@ pub(crate) fn capture_window(
     answer
 }
 
+/// Queries which app window root is topmost at global screen `point`, ignoring `exclude`.
+pub(crate) fn window_at_screen_point(
+    point: crate::geometry::Point<crate::geometry::Points>,
+    exclude: Vec<crate::NodeId>,
+) -> Answer<Option<crate::NodeId>> {
+    let (answer, action) = super::services::window_at_screen_point(point, exclude);
+    act(action);
+    answer
+}
+
 /// Whether the platform lets the user pick a color on the screen
 /// ([`pick_screen_color`]): macOS and browsers with an `EyeDropper`.
 pub fn can_pick_screen_color() -> bool {
