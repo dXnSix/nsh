@@ -23,6 +23,7 @@ mod resize_anchor;
 mod scrollbars;
 mod selection_ends;
 mod services;
+mod shared;
 mod slots;
 mod sticky;
 mod terminal_layout;
@@ -162,6 +163,9 @@ struct RootState {
     laid_out: Option<(Size<Points>, f32)>,
     /// Screen options (screens).
     screen: ScreenConfig,
+    /// `ios={{ zoomTransition }}` (screens): the shared element key the
+    /// page zooms from; [`ScreenConfig::zoom_source`] is resolved from it.
+    zoom_transition: Option<std::sync::Arc<str>>,
     /// Modal options (modals).
     modal: ModalConfig,
     /// `autoFocus={false}` (modals): opening it focuses no control in it
@@ -543,6 +547,8 @@ struct ShaderNode {
     fallback: crate::TransitionFallback,
     /// What the platform shows (`None`: nothing, as a view).
     layer: Option<Arc<crate::shader::ShaderLayer>>,
+    /// The fill source revision whose pipeline refusal was already reported.
+    refused_revision: u64,
 }
 
 /// How long a shader transition runs by default.
@@ -1381,6 +1387,26 @@ fn take_queued_binds(binds: &mut Vec<ListBind>, list: NodeId) -> Vec<u32> {
 /// nests them on three quarters of it).
 pub const MAX_TREE_DEPTH: usize = 160;
 
+/// The work a [`Core`] did since it was created ([`Core::work_counts`]):
+/// counts that depend on the app and its input alone, not on the machine's
+/// speed, so a test can hold them to a number (`nsh/test`'s
+/// `App.workCounts()`). Each only grows; a test compares two readings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WorkCounts {
+    /// Ops applied ([`Core::apply`]).
+    pub ops: u64,
+    /// Commits that changed something ([`Core::commit`] returning a batch).
+    pub commits: u64,
+    /// Mount items in those commits' batches.
+    pub mount_items: u64,
+    /// Layouts of a node computed rather than taken from its cache.
+    pub layouts: u64,
+    /// Texts the text engine measured: a measurement neither the node nor
+    /// the measure cache held.
+    pub text_measures: u64,
+}
+
 /// An op referenced a node in an impossible way. This is a renderer bug;
 /// the op is skipped and the tree stays consistent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1462,6 +1488,8 @@ pub struct Core<M: TextEngine> {
     /// waited through a burst of resizes: scroll views keep their place
     /// through it (`resize_anchor`).
     resize_settling: bool,
+    /// Ops applied, commits and their mount items ([`Core::work_counts`]).
+    work: WorkCounts,
     /// Text blocks whose final layout must be (re)made after layout.
     pending_text: Vec<Key>,
     /// Text blocks with attachments (checked for attachments laid out
@@ -1492,6 +1520,20 @@ pub struct Core<M: TextEngine> {
     /// with where it is in the scroll view's content and how far the
     /// transforms around it may move it (`cull.rs`).
     cull_scratch: Vec<(Key, f32, f32, f32, f32)>,
+    /// The walk of `queue_overlays_in`, kept for its buffer.
+    overlay_scratch: Vec<Key>,
+    /// Raised by whatever may move a scroll view's content or change which
+    /// of its views are made other than [`Core::sync_culled`] itself: an
+    /// op, a layout, a frame set, a view made elsewhere. The columns
+    /// culling found are kept while it stays (`cull.rs`).
+    cull_epoch: u64,
+    /// [`Core::sync_culled`] is making views: those it makes it notes in
+    /// its columns itself.
+    cull_walking: bool,
+    /// The long columns culling found in the scroll views' content, by
+    /// parent, as of [`Core::cull_epoch`] `columns_epoch` (`cull.rs`).
+    columns: rustc_hash::FxHashMap<Key, cull::Column>,
+    columns_epoch: u64,
     /// How far the animation graph's values may go: how far an animated
     /// transform may move a view culling looks at
     /// (`animation/reach.rs`).
@@ -1537,6 +1579,8 @@ pub struct Core<M: TextEngine> {
     sticky_changed: bool,
     /// Views whose frame follows an element's ([`Core::place_followers`]).
     followers: Vec<Key>,
+    /// The shared elements released and keyed in this commit (`shared.rs`).
+    shared: shared::SharedElements,
     /// Views naming other elements for assistive technologies
     /// ([`Core::sync_relations`]).
     relators: Vec<relations::Relator>,
@@ -1564,6 +1608,9 @@ pub struct Core<M: TextEngine> {
     /// Compiled shaders by the hash of their source, with their errors
     /// (an app setting the same source again compiles it once).
     shaders: rustc_hash::FxHashMap<u64, Result<crate::shader::Shader, crate::shader::ShaderError>>,
+    /// Confirmed refusals whose fills (or ancestors) are detached. Renderers
+    /// report a revision once, so reinsertion must not rely on another report.
+    detached_shader_refusals: Vec<(NodeId, u64)>,
     /// Web views whose URL `webview.hosts` does not grant, set while the
     /// app may add an origin at run time (`webview.runtimeOrigin`): their
     /// `allowOrigin` may come later in the same render, so they are
@@ -1936,6 +1983,7 @@ impl<M: TextEngine> Core<M> {
             measure_cache: MeasureCache::default(),
             resizing_commit: 0,
             resize_settling: false,
+            work: WorkCounts::default(),
             pending_text: Vec::new(),
             attachment_blocks: Vec::new(),
             max_nodes: usize::MAX,
@@ -1977,6 +2025,11 @@ impl<M: TextEngine> Core<M> {
             cull_made: false,
             cells_framed: false,
             cull_scratch: Vec::new(),
+            overlay_scratch: Vec::new(),
+            cull_epoch: 0,
+            cull_walking: false,
+            columns: rustc_hash::FxHashMap::default(),
+            columns_epoch: 0,
             pace: pace::Pace::default(),
             list_motion: list_motion::ListMotion::default(),
             placeholders: Vec::new(),
@@ -1993,6 +2046,7 @@ impl<M: TextEngine> Core<M> {
             decorated: Vec::new(),
             sticky_changed: false,
             followers: Vec::new(),
+            shared: shared::SharedElements::default(),
             relators: Vec::new(),
             follow_changed: false,
             focus_refs: Vec::new(),
@@ -2001,6 +2055,7 @@ impl<M: TextEngine> Core<M> {
             inset_warned: false,
             text_outside_warned: Default::default(),
             shaders: Default::default(),
+            detached_shader_refusals: Vec::new(),
             web_unchecked: Default::default(),
             transition_starts: Vec::new(),
             pictured: Default::default(),
@@ -2683,10 +2738,13 @@ impl<M: TextEngine> Core<M> {
             .filter(|&(key, id)| self.nodes.get(key as usize).is_some_and(|n| n.id == id))
             .map(|(key, _)| key);
         holders.extend(focus);
-        holders.extend(self.overlays.iter().copied().filter(|&key| {
+        // A shown overlay is in the view: not every hint of a document.
+        let at = holders.len();
+        holders.extend(self.overlay_state.near.iter().copied().filter(|&key| {
             self.overlay(key)
                 .is_some_and(|o| o.host.is_some() && o.config.hint.is_none())
         }));
+        holders[at..].sort_unstable();
         let mut kept: Vec<(Key, u32)> = Vec::new();
         for &holder in &holders {
             let mut key = holder;
@@ -3040,6 +3098,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Applies one op from JS.
     pub fn apply(&mut self, op: Op) -> Result<(), ApplyError> {
+        self.work.ops += 1;
         let _entered = self.components.runtime.enter();
         // Ops on a component's host go to its component, calls of a UI
         // set's modules to the module; the components learn whether JS
@@ -3071,6 +3130,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Applies one op as is (also for the nodes components expand).
     fn apply_op(&mut self, op: Op) -> Result<(), ApplyError> {
+        self.cull_epoch += 1;
         if !self.runs.is_empty()
             && let Op::Evaluate { id, .. }
             | Op::Draw { id, .. }
@@ -3819,6 +3879,25 @@ impl<M: TextEngine> Core<M> {
     /// Finishes a turn: rebuilds text, runs layout, updates lists and
     /// returns the mount items, or `None` when nothing changed.
     pub fn commit(&mut self) -> Option<MountBatch> {
+        let batch = self.commit_items();
+        if let Some(batch) = &batch {
+            self.work.commits += 1;
+            self.work.mount_items += batch.items.len() as u64;
+        }
+        batch
+    }
+
+    /// The work done since the core was created ([`WorkCounts`]).
+    pub fn work_counts(&self) -> WorkCounts {
+        WorkCounts {
+            layouts: self.layout.computed,
+            text_measures: self.measure_cache.measures,
+            ..self.work
+        }
+    }
+
+    /// [`Core::commit`] without counting it.
+    fn commit_items(&mut self) -> Option<MountBatch> {
         // The theme actions of the ops applied since the last commit resolve
         // once, before anything renders with the tokens.
         self.install_theme();
@@ -3864,6 +3943,10 @@ impl<M: TextEngine> Core<M> {
         // What mounted in the rounds listens already.
         if self.sync_quit_requests() {
             self.commit_round();
+        }
+        self.pair_shared_elements();
+        if !self.shared.zoom_changed.is_empty() {
+            self.send_zoom_sources();
         }
         self.split_scoped_frames();
         self.mark_shader_inputs();
@@ -4009,6 +4092,7 @@ impl<M: TextEngine> Core<M> {
         let relayout = self.needs_layout;
         if relayout {
             self.needs_layout = false;
+            self.cull_epoch += 1;
             let settling = std::mem::take(&mut self.resize_settling);
             let anchors = if settling || self.measure_cache.resizing.is_some() {
                 self.resize_anchors()
@@ -4390,7 +4474,8 @@ impl<M: TextEngine> Core<M> {
                 // placement, opening one) are checked where they are applied,
                 // so that nsh.json's launch attributes reach the main window
                 // while the app's own sets need `application`. Fitting a
-                // window's content is the core's own follow-up.
+                // window's content and the standard menus' labels in the
+                // app's language are the core's own follow-ups.
                 Command::Desktop(desktop)
                     if !self.access.allows_application()
                         && !desktop.is_core_handled()
@@ -4400,6 +4485,7 @@ impl<M: TextEngine> Core<M> {
                                 | crate::desktop::DesktopCommand::CaptureWindow { .. }
                                 | crate::desktop::DesktopCommand::StartDockDrag { .. }
                                 | crate::desktop::DesktopCommand::WindowAtScreenPoint { .. }
+                                | crate::desktop::DesktopCommand::SetMenuLabels(_)
                                 | crate::desktop::DesktopCommand::Request(
                                     crate::desktop::WindowRequest::SetContentSize { .. }
                                 )
@@ -5022,6 +5108,7 @@ impl<M: TextEngine> Core<M> {
         let multiline = node.input.as_ref().is_some_and(|i| i.config.multiline);
         let mut text = AttributedText {
             max_lines: if multiline { 0 } else { 1 },
+            locale: Some(self.components.shaping_locale),
             ..AttributedText::default()
         };
         let style = scaled(
@@ -6381,6 +6468,55 @@ impl<M: TextEngine> Core<M> {
         rank(a) < rank(b)
     }
 
+    /// Takes the error of the mounted fill that the device refused. The
+    /// revision belongs to one assignment, even when a view goes A → B → A.
+    #[doc(hidden)]
+    pub fn shader_pipeline_refused(&mut self, id: NodeId, revision: u64) -> Option<EventPayload> {
+        let key = self.key(id).ok()?;
+        let node = &self.nodes[key as usize];
+        let state = node.shader.as_ref()?;
+        if state.refused_revision == revision || state.layer.as_ref()?.source_revision != revision {
+            return None;
+        }
+        if !node.created || !self.in_tree(key) {
+            if !self.detached_shader_refusals.contains(&(id, revision)) {
+                self.detached_shader_refusals.push((id, revision));
+            }
+            return None;
+        }
+        if !node.mounted_events().contains(EventKind::Error) {
+            return None;
+        }
+        self.nodes[key as usize].shader.as_mut()?.refused_revision = revision;
+        Some(EventPayload::Error {
+            message: "Shader pipeline refused".into(),
+        })
+    }
+
+    /// Resubmits retained fills' results after a commit reattaches them.
+    /// Delivery rechecks the revision and tree after earlier queued input.
+    #[doc(hidden)]
+    pub fn reattach_shader_refusals(&mut self, mut report: impl FnMut(NodeId, u64)) {
+        if self.detached_shader_refusals.is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.detached_shader_refusals);
+        pending.retain(|&(id, revision)| {
+            let Ok(key) = self.key(id) else { return false };
+            let node = &self.nodes[key as usize];
+            let layer = node.shader.as_ref().and_then(|state| state.layer.as_ref());
+            if layer.is_none_or(|layer| layer.source_revision != revision) {
+                return false;
+            }
+            if node.created && self.in_tree(key) {
+                report(id, revision);
+                return false;
+            }
+            true
+        });
+        self.detached_shader_refusals = pending;
+    }
+
     /// A shader's `source`, program, `uniforms` or `paused`, or an effect's
     /// or transition's props: the layer is made again, and sent when it
     /// changed; a transition whose `value` changed starts.
@@ -6441,11 +6577,23 @@ impl<M: TextEngine> Core<M> {
                 crate::shader::ShaderProgress::Number(n) => (n, None),
                 crate::shader::ShaderProgress::Animated(node) => (Percentage(0.0), Some(node)),
             };
-            let layer = crate::shader::ShaderLayer::new(shader, &state.uniforms.0, &mut warnings)
-                .with_paused(state.paused)
-                .with_role(state.role)
-                .with_overflow(state.overflow)
-                .with_progress(progress, animated);
+            let mut layer =
+                crate::shader::ShaderLayer::new(shader, &state.uniforms.0, &mut warnings)
+                    .with_paused(state.paused)
+                    .with_role(state.role)
+                    .with_overflow(state.overflow)
+                    .with_progress(progress, animated);
+            if state.role == R::Fill {
+                layer.source_revision = match &state.layer {
+                    Some(old) if old.shader == layer.shader => old.source_revision,
+                    _ => {
+                        use std::sync::atomic::{AtomicU64, Ordering};
+                        // A host can replace its entire engine while a refusal is in flight.
+                        static NEXT: AtomicU64 = AtomicU64::new(1);
+                        NEXT.fetch_add(1, Ordering::Relaxed)
+                    }
+                };
+            }
             // Effects and transitions picture their children at full
             // resolution: only a fill renders at a lower one.
             let layer = match state.render_scale {
@@ -6480,8 +6628,14 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.pictured.remove(&id);
         }
-        if layer == state.layer {
-            return;
+        match (&layer, &state.layer) {
+            (None, None) => return,
+            (Some(next), Some(old))
+                if next.source_revision == old.source_revision && next == old =>
+            {
+                return;
+            }
+            _ => {}
         }
         let nodes_of = |l: &Option<Arc<crate::shader::ShaderLayer>>| {
             l.as_ref().map_or(&[][..], |l| &l.nodes[..]).to_vec()
@@ -6566,6 +6720,18 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::FocusGroup(group) => {
                 self.set_focus_group(key, group);
+                return Ok(());
+            }
+            Prop::SharedElement(shared) => {
+                self.set_shared_element(key, shared, false);
+                return Ok(());
+            }
+            Prop::SharedBounds(shared) => {
+                self.set_shared_element(key, shared, true);
+                return Ok(());
+            }
+            Prop::SharedTransition(transition) => {
+                self.set_shared_transition(key, transition);
                 return Ok(());
             }
             Prop::Accessibility(AccessibilityProp::ActiveDescendant(target)) => {
@@ -7498,6 +7664,15 @@ impl<M: TextEngine> Core<M> {
                         ScreenProp::PopOnSwipe(v) => c.gesture_enabled = v,
                         ScreenProp::PopOnBack(v) => c.prevent_back = !v,
                         ScreenProp::Animation(v) => c.animation = v,
+                        ScreenProp::ZoomTransition(v) => {
+                            let on = v.is_some();
+                            root.zoom_transition = v;
+                            let zooming = &mut self.shared.zooming;
+                            zooming.retain(|&k| k != key);
+                            if on {
+                                zooming.push(key);
+                            }
+                        }
                         // Taken by `set_prop`.
                         ScreenProp::StatusBar(_) | ScreenProp::Orientations(_) => {}
                     }
@@ -8119,6 +8294,7 @@ impl<M: TextEngine> Core<M> {
             // Its logical parent changed: find its keyboard override again.
             self.key_ancestry_dirty = true;
         }
+        self.shifting(self.nodes[parent as usize].children.len() - pos);
         self.nodes[parent as usize].children.insert(pos, child);
         self.dirty_overlays();
         self.raise_heights(child);
@@ -8354,6 +8530,10 @@ impl<M: TextEngine> Core<M> {
     /// Unlinks `key` from its parent's children, layout and (optionally)
     /// native hierarchy.
     fn unlink(&mut self, key: Key, emit_remove: bool) {
+        // Where the shared elements it takes away show, while it does.
+        if !self.shared.views.is_empty() {
+            self.shared_leaving(key);
+        }
         if self.nodes[key as usize].kind == Kind::Modal && self.nodes[key as usize].created {
             self.restoring_modal_focus = true;
         }
@@ -8522,6 +8702,14 @@ impl<M: TextEngine> Core<M> {
         if self.nodes[key as usize].parent != NO_KEY {
             // Deleting the view also detaches it natively.
             self.unlink(key, false);
+        }
+        // A view a shared element's move lifts can be released without a
+        // key of its own (the row the moving view is in).
+        if !self.shared.views.is_empty()
+            || !self.shared.zooming.is_empty()
+            || !self.shared.lifted.is_empty()
+        {
+            self.shared_released(key);
         }
         // Out of the view it was virtualized against, before its key is
         // free for another node.
@@ -9188,6 +9376,9 @@ impl<M: TextEngine> Core<M> {
         }
         node.created = true;
         self.pace.made += 1;
+        if !self.cull_walking {
+            self.cull_epoch += 1;
+        }
         // The frame it was given while culled, its view's first.
         let culled_frame = std::mem::take(&mut node.culled)
             .then_some(node.frame)
@@ -9300,7 +9491,11 @@ impl<M: TextEngine> Core<M> {
             });
         }
         self.mark(key, flags);
-        self.dirty_overlays();
+        // What the listeners are built from may be in it (a link a hint's
+        // anchor is in); they are built from the overlays in the view.
+        self.dirty_overlay_listeners();
+        // The overlays its view hosts now (in it, or in its spans).
+        self.queue_overlays_in(key, false);
         if !kind.is_container() {
             return;
         }
@@ -9808,6 +10003,7 @@ impl<M: TextEngine> Core<M> {
                         node.rtl && !node.text_style.text_align_physical,
                     );
                     config.rtl = node.text_style.writing_direction.unwrap_or(node.rtl);
+                    config.locale = Some(self.components.shaping_locale);
                     // A built-in bar takes the indicator's place.
                     config.scrollbar_visible =
                         input.scrollbar != crate::ScrollbarSetting::Hidden && input.bar.is_none();
@@ -10121,6 +10317,7 @@ impl<M: TextEngine> Core<M> {
             align: directed_align(align, node.rtl && !physical),
             writing_direction: node.text_style.writing_direction,
             rtl: node.rtl,
+            locale: Some(self.components.shaping_locale),
             max_lines,
             ellipsize,
             // A line clamp already keeps lines from wrapping past it, and
@@ -10940,6 +11137,45 @@ impl<M: TextEngine> Core<M> {
             })
     }
 
+    /// Whether `key` is in a drawn `header` slot (without a native header)
+    /// whose screen is out of the layout: `display: none` on it, its stack
+    /// or a view above them, across the pages of stacks it nests in. The
+    /// item and each screen are layout roots of their own, where
+    /// [`Core::displays_none`] stops, so `display: none` around a stack
+    /// (top-level tabs that keep their stacks mounted) would not reach it
+    /// (#4348).
+    fn drawn_header_hidden(&self, key: Key) -> bool {
+        if self.native_header() {
+            return false;
+        }
+        // The layout root `key` is in.
+        let mut k = key;
+        while !self.nodes[k as usize].is_layout_root() {
+            k = self.nodes[k as usize].parent;
+            if k == NO_KEY {
+                return false;
+            }
+        }
+        let n = &self.nodes[k as usize];
+        if n.kind != Kind::HeaderItem
+            || n.root.as_ref().is_none_or(|r| r.slot != HeaderSlot::Header)
+        {
+            return false;
+        }
+        let mut k = n.parent;
+        while k != NO_KEY {
+            let n = &self.nodes[k as usize];
+            if n.layout.is_some_and(|l| self.layout.displays_none(l)) {
+                return true;
+            }
+            if n.is_layout_root() && n.kind != Kind::Screen {
+                return false;
+            }
+            k = n.parent;
+        }
+        false
+    }
+
     /// Without a native header: the height of screen `key`'s `header` slot,
     /// laid out first (as wide as the screen), 0 without one.
     fn drawn_header(&mut self, key: Key) -> f32 {
@@ -11008,9 +11244,15 @@ impl<M: TextEngine> Core<M> {
             // A screen's `header` without a native header: as wide as the
             // screen, as tall as its content.
             Kind::HeaderItem if !native_header && root.slot == HeaderSlot::Header => {
-                let Some(screen) = self.screen_size(parent) else {
+                let Some(mut screen) = self.screen_size(parent) else {
                     return;
                 };
+                // Out of sight with its screen: of no width, so showing it
+                // again changes what it was laid out for (even where Taffy
+                // kept the hidden stack's former size) and emits its frames.
+                if self.drawn_header_hidden(key) {
+                    screen = Size::default();
+                }
                 (
                     size_pt(screen.width.0, 0.0),
                     0.0,
@@ -11238,6 +11480,10 @@ impl<M: TextEngine> Core<M> {
         let root = node.root.as_ref().filter(|_| node.kind == Kind::Screen)?;
         let mut config = root.screen.clone();
         config.header_height = Points(root.laid_out.map_or(0.0, |(_, h)| h));
+        config.zoom_source = root
+            .zoom_transition
+            .as_deref()
+            .and_then(|name| self.shared_source(name, key));
         for &c in &node.children {
             let child = &self.nodes[c as usize];
             if child.kind != Kind::HeaderItem || !child.created {
@@ -11731,7 +11977,8 @@ impl<M: TextEngine> Core<M> {
     /// Emits the frame of `key` and its subtree (if changed).
     fn emit_frames(&mut self, key: Key) {
         let parent = self.nodes[key as usize].parent;
-        let hidden = parent != NO_KEY && self.displays_none(parent);
+        let hidden =
+            parent != NO_KEY && (self.displays_none(parent) || self.drawn_header_hidden(key));
         let origin = self.nodes[key as usize]
             .layout
             .and_then(|l| self.layout.parent(l))
@@ -11995,6 +12242,7 @@ impl<M: TextEngine> Core<M> {
         if node.frame != frame {
             let resized = node.frame.size != frame.size;
             node.frame = frame;
+            self.cull_epoch += 1;
             self.note_resized(key, resized);
             // What views follow may have moved.
             self.follow_changed |= !self.followers.is_empty();
@@ -13355,8 +13603,12 @@ fn fitted<M: TextEngine>(
 /// measured (`cull.rs`): its characters at an average advance of its
 /// largest font, broken into lines at `max_width`, each line as high as
 /// its line height.
-fn estimate_text(text: &AttributedText, max_width: Option<f32>) -> Size<Points> {
-    let (_, line) = text_metrics(text);
+fn estimate_text(
+    text: &AttributedText,
+    max_width: Option<f32>,
+    line: Option<Points>,
+) -> Size<Points> {
+    let (_, approx) = text_metrics(text);
     let mut width = 0.0f32;
     let mut lines = 0u32;
     for paragraph in text.text.split('\n') {
@@ -13373,7 +13625,54 @@ fn estimate_text(text: &AttributedText, max_width: Option<f32>) -> Size<Points> 
     if text.max_lines > 0 {
         lines = lines.min(text.max_lines);
     }
-    Size::new(Points(width.ceil()), Points((lines as f32 * line).ceil()))
+    let height = match line {
+        // As the engine rounds a measurement (`measure_text`): a line of
+        // the height it set measures that height.
+        Some(line) => line * lines as f32,
+        None => Points((lines as f32 * approx).ceil()),
+    };
+    Size::new(Points(width.ceil()), height)
+}
+
+/// The height the engine sets a line of `text` at, when all of it is in
+/// one style: measured once a style on one character and kept
+/// ([`MeasureCache::line`]). A text estimated far from the screen
+/// (`cull.rs`) then has its real height when its lines are as many as
+/// estimated, and making it as it comes near lays nothing out again
+/// (`Core::measure_for_real`): a column of many rows is not laid out again
+/// for each row a scroll makes.
+fn line_height<M: TextEngine>(
+    engine: &M,
+    cache: &mut MeasureCache,
+    text: &AttributedText,
+) -> Option<Points> {
+    let [span] = text.spans.as_slice() else {
+        return None;
+    };
+    if !text.attachments.is_empty() {
+        return None;
+    }
+    if let Some(line) = cache.line(&span.style, &text.paragraph_strut) {
+        return Some(line);
+    }
+    let one = AttributedText {
+        text: "x".to_owned(),
+        spans: vec![crate::text::TextSpan {
+            start: 0,
+            end: 1,
+            style: span.style,
+        }],
+        paragraph_strut: text.paragraph_strut,
+        ..Default::default()
+    };
+    let height = engine.measure(&engine.prepare(&one), None).height;
+    cache.measures += 1;
+    let size = Size::new(Points::ZERO, height);
+    let line = cache
+        .on_cells(size)
+        .map_or_else(|| ceil_to_pixel(height, cache.pixel_ratio()), |s| s.height);
+    cache.learn_line(span.style, text.paragraph_strut, line);
+    Some(line)
 }
 
 /// The estimated advance of `run`, in `text`'s largest font: wide
@@ -13444,6 +13743,7 @@ fn min_content_width<M: TextEngine>(
             let mut part = AttributedText {
                 no_wrap: true,
                 rtl: text.rtl,
+                locale: text.locale,
                 writing_direction: text.writing_direction,
                 ..Default::default()
             };
@@ -13757,10 +14057,14 @@ fn measure_text<M: TextEngine>(
     // Far from the screen with no view: estimated, unless the size is
     // known (`cull.rs`).
     if cx.deferred {
-        let size = cache.get(cx.layout_hash, typed).unwrap_or_else(|| {
-            cx.estimated = true;
-            estimate_text(&cx.text, max_width)
-        });
+        let size = match cache.get(cx.layout_hash, typed) {
+            Some(size) => size,
+            None => {
+                cx.estimated = true;
+                let line = line_height(engine, cache, &cx.text);
+                estimate_text(&cx.text, max_width, line)
+            }
+        };
         cx.cache = Some((max_width, size));
         return size;
     }
@@ -13803,19 +14107,25 @@ fn measure_text<M: TextEngine>(
             let ahead = max_width.filter(|width| {
                 greedy && !cx.no_ahead && cx.same_lines.is_some_and(|same| *width > same.widest)
             });
+            let mut measures = 0;
             let ahead = ahead.and_then(|width| {
                 let wider = Points(width + SAME_LINES_AHEAD);
+                measures += 1;
                 let size = on_pixels(engine.measure(prepared, Some(wider)));
                 cx.no_ahead = size.width.0 > width;
                 (size.width.0 <= width).then_some((wider.0, size))
             });
             let (measured, size) = match ahead {
                 Some(found) => found,
-                None => (
-                    max_width.unwrap_or(f32::INFINITY),
-                    on_pixels(engine.measure(prepared, typed)),
-                ),
+                None => {
+                    measures += 1;
+                    (
+                        max_width.unwrap_or(f32::INFINITY),
+                        on_pixels(engine.measure(prepared, typed)),
+                    )
+                }
             };
+            cache.measures += measures;
             cache.insert(cx.layout_hash, typed, size);
             if greedy && size.width.0 <= measured {
                 cx.same_lines = Some(SameLines {

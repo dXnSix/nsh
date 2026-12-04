@@ -1941,7 +1941,7 @@
 //#endregion
 //#region ../nsh-platform-web/web/browser/standard.js
 	const { Buffer: Buffer$1 } = buffer_exports;
-	const bytes = (value, encoding) => typeof value === "string" ? Buffer$1.from(value, encoding) : Buffer$1.from(value);
+	const bytes = (value, encoding) => typeof value === "string" ? Buffer$1.from(value, encoding) : Buffer$1.from(new Uint8Array(value.buffer ?? value, value.byteOffset ?? 0, value.byteLength));
 	function createStandard(invoke, live) {
 		const nativeCrypto = globalThis.crypto;
 		const finalizers = new FinalizationRegistry((id) => {
@@ -1974,7 +1974,7 @@
 			size(offset);
 			size(count);
 			if (offset + count > target.byteLength) throw new RangeError("random fill exceeds buffer");
-			const view = new Uint8Array(target.buffer, target.byteOffset + offset, count);
+			const view = new Uint8Array(target.buffer ?? target, (target.byteOffset ?? 0) + offset, count);
 			for (let at = 0; at < view.length; at += 65536) nativeCrypto.getRandomValues(view.subarray(at, at + 65536));
 			return target;
 		};
@@ -2175,10 +2175,12 @@
 			const read = () => value();
 			finalizers.register(read, id);
 			let refetching = false;
+			let controller;
 			const settle = (run, ok, result) => {
 				if (!live()) return;
 				const next = invoke(ok ? 804 : 805, [id, run]);
 				if (next === void 0) return;
+				controller = void 0;
 				reactive.batch(() => {
 					if (ok) value.set(result);
 					error.set(ok ? void 0 : result);
@@ -2207,7 +2209,6 @@
 			reactive.renderEffect(() => {
 				trigger();
 				const key = sourced ? typeof source === "function" ? source() : source : void 0;
-				let controller;
 				reactive.cleanup(() => {
 					invoke(803, [id]);
 					controller?.abort();
@@ -3551,7 +3552,7 @@
 		const prop = (node, name, value) => {
 			if (name === "children") return;
 			if (touches?.isProp(name)) {
-				touches.set(node, name, value);
+				touches.set(node, name, value, owners.get(node));
 				return;
 			}
 			if (name === "panActivation") touches?.gate(node, value);
@@ -4014,7 +4015,7 @@
 			...questions.map((n) => n + "Capture"),
 			...responderNames
 		]);
-		const handlers = /* @__PURE__ */ new WeakMap(), gated = /* @__PURE__ */ new WeakSet(), paths = /* @__PURE__ */ new Map();
+		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), gated = /* @__PURE__ */ new WeakSet(), paths = /* @__PURE__ */ new Map();
 		let responder = null, blocks = false, nextState = 0;
 		const call = (op, args) => {
 			if (!live()) throw new Error("the app was disposed");
@@ -4040,7 +4041,8 @@
 		const node = (id) => values.nodes.get(id)?.deref();
 		const handler = (id, name) => handlers.get(node(id))?.get(name);
 		const run = (id, name, ...args) => {
-			return handler(id, name)?.(...args);
+			const fn = handler(id, name);
+			if (fn) return reactive.runWithOwner(owners.get(node(id)), () => reactive.protect(() => fn(...args)));
 		};
 		const command = (id, name, value) => call(314, [
 			id,
@@ -4226,11 +4228,13 @@
 				if (value == null) gated.delete(node);
 				else gated.add(node);
 			},
-			set(node, name, value) {
+			set(node, name, value, owner) {
 				let map = handlers.get(node);
 				if (!map) handlers.set(node, map = /* @__PURE__ */ new Map());
-				if (typeof value === "function") map.set(name, value);
-				else map.delete(name);
+				if (typeof value === "function") {
+					map.set(name, value);
+					owners.set(node, owner);
+				} else map.delete(name);
 				dom.listen(node, "onTouch", map.size ? () => {} : void 0);
 			},
 			dispatch
@@ -4489,7 +4493,8 @@
 				record(this, 30, [dash]);
 			},
 			getLineDash() {
-				return [...data(this).state.lineDash ?? []];
+				const dash = [...data(this).state.lineDash ?? []];
+				return dash.length % 2 ? [...dash, ...dash] : dash;
 			},
 			fill(first, rule) {
 				fillLike(this, 18, first, rule);
@@ -4520,7 +4525,7 @@
 				return { width: call(603, [
 					this.font,
 					this.fontVariantNumeric,
-					typeof text === "string" ? text : ""
+					String(text)
 				]) };
 			},
 			isPointInPath(...args) {
@@ -4923,7 +4928,7 @@
 				ms
 			}, []),
 			stagger(ms, list, options) {
-				return group("parallel", (Array.isArray(list) ? list : []).map((item, index) => group("sequence", [this.delay(Number(ms) * call(506, [
+				return group("parallel", (Array.isArray(list) ? list : []).map((item, index) => group("sequence", [Animated.delay(Number(ms) * call(506, [
 					options,
 					index,
 					list.length
@@ -5046,7 +5051,7 @@
 					}, channels.map((channel) => motion[channel]));
 				},
 				play(value, config) {
-					return rejecting(() => this.animation(value, config).start());
+					return rejecting(() => motion.animation(value, config).start());
 				},
 				stop() {
 					for (const channel of channels) send(5, idOf(motion[channel]));
@@ -5547,10 +5552,10 @@
 			catalyst: false,
 			select(spec) {
 				if (!spec || typeof spec !== "object") return void 0;
-				const keys = this.name !== this.os ? [this.name, this.os] : [this.os];
-				if (this.tv) keys.push("tv");
-				keys.push(this.desktop ? "desktop" : "mobile");
-				if (this.os !== "web") keys.push("native");
+				const keys = platform.name !== platform.os ? [platform.name, platform.os] : [platform.os];
+				if (platform.tv) keys.push("tv");
+				keys.push(platform.desktop ? "desktop" : "mobile");
+				if (platform.os !== "web") keys.push("native");
 				keys.push("default");
 				for (const key of keys) {
 					const value = spec[key];
@@ -5808,7 +5813,7 @@
 					const { locale = shown(), ...args } = options && typeof options === "object" ? options : {};
 					const text = lookup(String(locale), key);
 					if (text === void 0) return `${locale}.${key}`;
-					return text.replace(/%\{(\w+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
+					return text.replace(/%\{([^{}]+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
 				},
 				setLocale(locale) {
 					if (locale == null) {

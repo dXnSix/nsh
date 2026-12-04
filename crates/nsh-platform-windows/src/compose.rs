@@ -111,18 +111,34 @@ impl Placement {
     }
 }
 
+/// Unique monotonic identifier for each shared DirectComposition device instance.
+static NEXT_DEVICE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct SharedDevice {
+    id: u64,
+    device: IDCompositionDesktopDevice,
+}
+
+impl std::ops::Deref for SharedDevice {
+    type Target = IDCompositionDesktopDevice;
+
+    fn deref(&self) -> &Self::Target {
+        &self.device
+    }
+}
+
 thread_local! {
     /// One UI-thread DirectComposition device shared across every window's
     /// [`Composition`] so caller-provided visuals and shared surfaces (e.g.
     /// `NativeComponent` visuals) can move between windows on the same device
     /// without recreation. Automatically released when the last `Composition`
     /// on this thread drops.
-    static SHARED_DEVICE: RefCell<Weak<IDCompositionDesktopDevice>> = const { RefCell::new(Weak::new()) };
+    static SHARED_DEVICE: RefCell<Weak<SharedDevice>> = const { RefCell::new(Weak::new()) };
 }
 
 /// Returns the UI thread's shared DirectComposition device, creating it when
 /// no live [`Composition`] currently holds one.
-fn shared_device() -> Result<Rc<IDCompositionDesktopDevice>> {
+fn shared_device() -> Result<Rc<SharedDevice>> {
     SHARED_DEVICE.with(|cell| {
         if let Some(device) = cell.borrow().upgrade() {
             return Ok(device);
@@ -130,9 +146,12 @@ fn shared_device() -> Result<Rc<IDCompositionDesktopDevice>> {
         // SAFETY: plain DirectComposition call on this thread; no rendering
         // device (only swap chains and caller visuals are composed).
         let device: IDCompositionDesktopDevice = unsafe { DCompositionCreateDevice2(None)? };
-        let device = Rc::new(device);
-        *cell.borrow_mut() = Rc::downgrade(&device);
-        Ok(device)
+        let shared = Rc::new(SharedDevice {
+            id: NEXT_DEVICE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            device,
+        });
+        *cell.borrow_mut() = Rc::downgrade(&shared);
+        Ok(shared)
     })
 }
 
@@ -140,7 +159,7 @@ fn shared_device() -> Result<Rc<IDCompositionDesktopDevice>> {
 /// web view or composed component, gone with the last (each [`Portal`],
 /// and each composed component's item, holds it).
 pub(crate) struct Composition {
-    device: Rc<IDCompositionDesktopDevice>,
+    device: Rc<SharedDevice>,
     /// The window, and the target on it: in its lower slot, or in its
     /// upper one while it shows backdrops ([`Composition::backdrops_placed`]).
     hwnd: HWND,
@@ -383,17 +402,26 @@ impl Composition {
         Ok(())
     }
 
+    /// Monotonic identifier unique to this DirectComposition device instance.
+    pub(crate) fn id(&self) -> u64 {
+        self.device.id
+    }
+
     /// Stacks the web views' visuals (bottom to top) with the layers drawn
     /// this frame (`layers[i]` is how many web views are below layer `i`),
     /// without presenting or committing yet so the caller can present all
-    /// swap chains and call [`Composition::commit`] atomically.
-    pub(crate) fn arrange(&self, portals: &[IDCompositionVisual2], layers: &[usize]) {
+    /// swap chains and call [`Composition::commit`] atomically. Entries that
+    /// are `None` (an item not yet bound to this window) keep their index for
+    /// layer ordering without inserting a foreign visual.
+    pub(crate) fn arrange(&self, portals: &[Option<IDCompositionVisual2>], layers: &[usize]) {
         let order: Vec<IDCompositionVisual2> = {
             let made = self.layers.borrow();
             let mut out = Vec::with_capacity(portals.len() + layers.len());
             let mut next = 0;
             for (i, portal) in portals.iter().enumerate() {
-                out.push(portal.clone());
+                if let Some(portal) = portal {
+                    out.push(portal.clone());
+                }
                 while next < layers.len() && layers[next] <= i + 1 {
                     if let Some(l) = made.get(next) {
                         out.push(l.visual.clone());

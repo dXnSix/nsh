@@ -1947,7 +1947,8 @@ define_keywords! {
             TransitionProps::COLORS
                 | TransitionProps::OPACITY
                 | TransitionProps::SHADOW
-                | TransitionProps::TRANSFORM,
+                | TransitionProps::TRANSFORM
+                | TransitionProps::FILTER,
         )),
         "transition-all" => Decl::Part(Part::TransitionProps(TransitionProps::ALL)),
         "transition-colors" => Decl::Part(Part::TransitionProps(TransitionProps::COLORS)),
