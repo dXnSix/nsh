@@ -1358,7 +1358,10 @@ mod tests {
         };
         for bad in [other as fn() -> Option<Split>, fails, setup] {
             let json = describe(&[whole], &[bad]);
-            assert_eq!(parts_from_json(&json).unwrap(), [changes.clone()]);
+            assert_eq!(
+                parts_from_json(&json).unwrap(),
+                std::slice::from_ref(&changes)
+            );
         }
         // A set not split, and a description without parts, have none.
         let plain = Description::of(&[whole()]).to_json();
