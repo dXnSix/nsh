@@ -7611,10 +7611,22 @@ fn the_tab_bar_takes_the_themes_primary_color() {
 /// gets no such prop.
 #[test]
 fn the_android_tab_bar_takes_the_themes_background_color() {
-    use nsh_core::platform::{ColorScheme, Os};
+    use nsh_core::platform::Os;
 
-    let theme = r##"{ "theme": { "cssVars": {
-        "light": { "background": "#F2F2F2" }, "dark": { "background": "#141414" } } } }"##;
+    let theme = r##"{ "theme": {
+        "tokens": { "background": { "kind": "color", "value": "#F2F2F2" } },
+        "modifiers": { "colorMode": { "default": "light", "contexts": {
+            "light": {}, "dark": { "background": "#141414" } } } },
+        "resolutionOrder": ["colorMode"] } }"##;
+    let app = TAB_BAR
+        .replace(
+            "mount(App);",
+            "setTimeout(() => setModifier(\"colorMode\", \"dark\"), 100);\nmount(App);",
+        )
+        .replace(
+            "import { mount, signal }",
+            "import { mount, setModifier, signal }",
+        );
     let background = |batches: &[MountBatch]| {
         batches
             .iter()
@@ -7631,16 +7643,12 @@ fn the_android_tab_bar_takes_the_themes_background_color() {
         os: Os::Android,
         ..Environment::default()
     };
-    let (engine, rx) = start_with(TAB_BAR, environment, None, Some(theme));
+    let (_engine, rx) = start_with(&app, environment, None, Some(theme));
     let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
     assert_eq!(
         background(&batches),
         Some(Some(serde_json::json!("#F2F2F2")))
     );
-    engine.control().set_environment(Environment {
-        color_scheme: ColorScheme::Dark,
-        ..environment
-    });
     let dark = until(&rx, |batch| {
         background(std::slice::from_ref(batch)) == Some(Some(serde_json::json!("#141414")))
     });
