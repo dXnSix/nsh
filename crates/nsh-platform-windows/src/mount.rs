@@ -172,7 +172,8 @@ impl Mounter {
                 let before = before
                     .and_then(|b| self.views.get(b))
                     .filter(|b| b.parent_view().as_ref() == Some(parent));
-                let was_detached_queued = child.parent_view().is_none() && child.is_queued();
+                let was_detached_queued =
+                    child.parent_view().is_none() && child.queued_in().is_some();
                 let old_window = child
                     .parent_view()
                     .map(|_| crate::app_window::window_of(surface, child));

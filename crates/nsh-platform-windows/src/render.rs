@@ -1926,7 +1926,7 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
         Some(c) => c.can_partial(chain.size, scale),
         None => Some(Vec::new()),
     };
-    let mut changed = damage
+    let changed = damage
         .filter(|_| !backdrops && expected_layers.is_some())
         .map(|rects| merged(pixel_rects(&rects, scale, chain.size)));
     // All of it outside the window (an animation scrolled away): the window

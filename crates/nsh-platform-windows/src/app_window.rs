@@ -197,12 +197,6 @@ pub(crate) fn hwnd_of(surface: &Surface, id: NodeId) -> Option<HWND> {
     get(surface, id).map(|w| w.hwnd)
 }
 
-/// Client pixel size and backing scale of the window showing dialog root `id`.
-pub(crate) fn pixel_size_and_scale(surface: &Surface, id: NodeId) -> Option<(f32, (u32, u32))> {
-    let w = get(surface, id)?;
-    Some((w.scale.get(), w.pixels.get()))
-}
-
 /// Invalidates window `id` whole (`ROOT_ID` for the main window, else the
 /// corresponding `AppWindow`).
 pub(crate) fn invalidate_window(surface: &Surface, id: NodeId) {
@@ -211,17 +205,6 @@ pub(crate) fn invalidate_window(surface: &Surface, id: NodeId) {
     } else if let Some(window) = get(surface, id) {
         invalidate(&window);
     }
-}
-
-/// The window currently mid-frame (`Some(id)` for an `AppWindow`,
-/// `Some(ROOT_ID)` for the main window, or `None` outside painting).
-pub(crate) fn painting_window(surface: &Surface) -> Option<NodeId> {
-    if let Ok(windows) = surface.windows.try_borrow()
-        && let Some(w) = windows.iter().find(|w| w.painting.get())
-    {
-        return Some(w.id);
-    }
-    surface.is_painting().then_some(ROOT_ID)
 }
 
 /// The size in pixels of what native window `hwnd` of the app's own
@@ -3565,6 +3548,7 @@ mod tests {
     #[test]
     fn window_frame_releases_swap_borrow_before_items_placed() {
         use std::rc::Weak;
+
         use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
 
         struct ProbeHosted {

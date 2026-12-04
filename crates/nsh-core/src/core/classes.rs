@@ -14,10 +14,9 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 
 use super::{Core, Key, Kind, NO_KEY, Positional, dirty, disabling_changes};
-use crate::geometry::Corners;
 use crate::{
     element::JsEvent,
-    geometry::{Points, Size},
+    geometry::{Corners, Points, Size},
     mount::MountItem,
     ops::{EventKind, EventPayload, NodeId, ResizeMode},
     platform::{Appearance, ColorScheme, InputModality},

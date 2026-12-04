@@ -52,6 +52,7 @@ use super::{
     AnyElement, Element, ElementRef, ImageSrc, IntoElement, IntoElements, IntoReactive, Owner,
     ParentElement, Signal, cleanup, menus::MenuHandler, task::Answer,
 };
+pub use crate::desktop::{DragPhase, WindowDockDragEvent, WindowMoveDragEvent};
 use crate::{
     Command, EventKind, EventPayload,
     desktop::{
@@ -64,8 +65,6 @@ use crate::{
     keymap::When,
     platform::Os,
 };
-
-pub use crate::desktop::{DragPhase, WindowDockDragEvent, WindowMoveDragEvent};
 
 /// The current window's ([`current_window`]) custom title bar: its height
 /// (`top`) and the widths its native window controls occupy (`left` and
@@ -138,7 +137,9 @@ pub fn can_open_windows() -> bool {
         return true;
     };
     let defaults = WindowAttributes::default();
-    access.check_window(WindowKind::Normal, &defaults, 0).is_ok()
+    access
+        .check_window(WindowKind::Normal, &defaults, 0)
+        .is_ok()
         || access.check_window(WindowKind::Panel, &defaults, 0).is_ok()
 }
 

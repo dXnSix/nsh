@@ -153,6 +153,7 @@ fn touch(
             coalesced: Vec::new(),
             eraser: false,
             barrel: false,
+            screen: None,
         }],
     }))
 }

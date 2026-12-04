@@ -901,39 +901,6 @@ impl ComponentItem {
             return false;
         }
         let window = crate::app_window::window_of(surface, &view);
-        let hwnd = if window == nsh_core::ROOT_ID {
-            surface.hwnd()
-        } else {
-            crate::app_window::hwnd_of(surface, window).unwrap_or_default()
-        };
-        if hwnd.is_invalid() {
-            return false;
-        }
-        let target = (window, hwnd);
-        if self.composed.borrow().is_some()
-            && !should_rebind_window(self.composed_window.get(), target)
-        {
-            return true;
-        }
-        let previous = self.composed_window.take();
-        let had_old = if let Some((old_comp, old_visual)) = self.composed.borrow_mut().take() {
-            old_comp.detach_visual(&old_visual);
-            true
-        } else {
-            false
-        };
-        if had_old {
-            if let Ok(mut component) = self.component.try_borrow_mut()
-                && let Some(component) = component.as_mut()
-            {
-                component.placed(None);
-            }
-            if let Some((old_window, _)) = previous
-                && old_window != window
-            {
-                crate::app_window::invalidate_window(surface, old_window);
-            }
-        }
         let made = if window == nsh_core::ROOT_ID {
             surface.compose()
         } else {

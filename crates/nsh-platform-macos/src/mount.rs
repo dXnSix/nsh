@@ -441,7 +441,6 @@ impl Mounter {
                     if scale_changed {
                         child.rescale_subtree();
                     }
-                    self.cross_window_moved = true;
                 }
                 crate::transition::inserted(surface, child, self.layout_animation.as_ref());
                 if parent.kind() == ViewKind::Stack {
@@ -449,6 +448,9 @@ impl Mounter {
                 }
                 if parent.kind() == ViewKind::Scroll {
                     crate::scroll::child_inserted(parent);
+                }
+                if cross_window {
+                    self.cross_window_moved = true;
                 }
             }
             MountItem::Remove { id } => {

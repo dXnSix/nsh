@@ -5086,7 +5086,9 @@ mod tests {
             "ring-2 ring-sky-500 ring-offset-2",
         );
         same(
-            s().ring(px(1.0)).ring_color(black().opacity(0.05)).ring_inset(),
+            s().ring(px(1.0))
+                .ring_color(black().opacity(0.05))
+                .ring_inset(),
             "ring-1 ring-black/5 ring-inset",
         );
         same(s().text_shadow_md(), "text-shadow-md");

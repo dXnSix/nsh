@@ -104,7 +104,7 @@ mount(() => <Shader source={step() % 2 === 0 ? a : b}
   <Text>{step() + ":" + errors()}</Text>
 </Shader>);"#;
     let (tx, rx) = crossbeam_channel::unbounded();
-    let config = crate::components::app_config(app, Default::default(), None, None);
+    let config = crate::components::app_config(app, Default::default(), None, None, &[]);
     let mut engine = LocalEngine::start(config, ApproxTextEngine, crate::ChannelSink(tx)).unwrap();
     let control = engine.control();
     let pump = |engine: &mut LocalEngine<ApproxTextEngine>| {
@@ -178,7 +178,7 @@ mount(() => {
   </View>;
 });"#;
     let (tx, rx) = crossbeam_channel::unbounded();
-    let config = crate::components::app_config(app, Default::default(), None, None);
+    let config = crate::components::app_config(app, Default::default(), None, None, &[]);
     let mut engine = LocalEngine::start(config, ApproxTextEngine, crate::ChannelSink(tx)).unwrap();
     let control = engine.control();
     engine.pump();

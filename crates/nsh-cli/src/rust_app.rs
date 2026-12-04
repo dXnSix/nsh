@@ -5016,7 +5016,7 @@ opt-level = \"s\"
         let what = match profile {
             Profile::Design => format!("{what} (design build)"),
             _ if asked && !runner => format!("{what} (release build)"),
-            Profile::Release | Profile::Dev | Profile::Runner => what,
+            Profile::Release | Profile::Dev | Profile::Runner | Profile::Describe => what,
         };
         let what = format!("{what}{}", crate::runtime::other_triple(platform, triple));
         // With the describing program, as it was built ([`Self::describe`]):
