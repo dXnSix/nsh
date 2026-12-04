@@ -320,6 +320,7 @@ fn tab(surface: &Surface, window: &gtk::Window, back: bool) -> bool {
         match target.downcast_ref::<NshView>() {
             Some(view) => focus(view),
             None => {
+                crate::text_input::choose_focus(target);
                 target.grab_focus();
             }
         }
