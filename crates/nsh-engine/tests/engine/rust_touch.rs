@@ -84,6 +84,7 @@ fn touch(phase: TouchPhase, path: &[u32], x: f32, y: f32, t: f64) -> EventPayloa
             coalesced: Vec::new(),
             eraser: false,
             barrel: false,
+            screen: None,
         }],
     }))
 }

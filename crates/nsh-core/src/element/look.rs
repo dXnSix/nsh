@@ -200,8 +200,14 @@ impl CoreLook {
                 .unwrap_or(defaults.muted_foreground),
             border: tokens.color("border").unwrap_or(defaults.border),
             destructive: tokens.color("destructive").unwrap_or(defaults.destructive),
-            font_sans: tokens.font(super::FONT_SANS).cloned().or(defaults.font_sans),
-            font_mono: tokens.font(super::FONT_MONO).cloned().or(defaults.font_mono),
+            font_sans: tokens
+                .font(super::FONT_SANS)
+                .cloned()
+                .or(defaults.font_sans),
+            font_mono: tokens
+                .font(super::FONT_MONO)
+                .cloned()
+                .or(defaults.font_mono),
         }
     }
 }

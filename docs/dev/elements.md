@@ -743,16 +743,16 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `UIImage` PNGs, file URLs, and the data of items that are no text, link or image, as a document copied in Files,
   named as its item provider suggests) and `canPerformAction:withSender:`; with a `maxLength` they insert the clipped text
   themselves (`paste_text`, the test agent's paste too) instead of UIKit's `paste:`; Android: `setOnReceiveContentListener` (API 31;
-  the clipboard and keyboards' rich content; images read from their content URIs, through `Native.paste`; the text
+  the clipboard and keyboards' rich content; images opened from their content URIs and read by Rust into native memory, through `Native.paste`; the text
   goes back to the EditText while it inserts) and `onTextContextMenuItem` before; on every version a paste from the
   EditText's text toolbar ends that toolbar, one that inserted nothing included; macOS: `TextArea` and a field
   editor of NSH's (`FieldEditor`, from `FieldCell`'s `fieldEditorForView:`, one per window; masked fields keep
   AppKit's) override `paste:` / `pasteAsPlainText:` and `validateUserInterfaceItem:`; Windows and GPUI: their own
   editors' paste (the clipboard's PNG or bitmap, `CF_HDROP`; GPUI's `ClipboardEntry::Image` / `ExternalPaths`);
   Linux: the `paste-clipboard` signal (stopped for `"report"`); web: the field's `paste` event (`preventDefault` for
-  `"report"`; `clipboardData.files`' bytes handed to `nsh_paste` with a JSON header). `nsh test`'s
-  `app.paste(selector, { text, html, files, uris })` pastes as the user does (files are paths whose bytes are read):
-  headless, and on macOS and iOS through a pasteboard of the test's own (`TestStep::Paste`), the machine's
+  `"report"`; `clipboardData.files`' bytes handed to `nsh_paste` with a JSON header, each file in WebAssembly memory
+  of its own that the engine takes over). `nsh test`'s `app.paste(selector, { text, html, files, uris })` pastes as
+  the user does (files are paths whose bytes are read): headless, and on macOS and iOS through a pasteboard of the test's own (`TestStep::Paste`), the machine's
   clipboard untouched. `onPaste` is kind 64: `EventMask` has two words.
 - **Edit menu** (internal, for components that draw their own selection: `RichEditor` on touch screens):
   `ElementRef::open_edit_menu(bounds, actions)` on a focused input (`Command::OpenEditMenu`, `bounds` in the root
@@ -823,7 +823,8 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   anchor and the overlays inside it: while an overlay listens, the shown overlays, its anchor and root view listen to
   touches, and the core reads each touch's path, `overlay_touches`); `onCancel` (Escape, the Android back button or
   VoiceOver's escape gesture on iOS (`RootView`'s `accessibilityPerformEscape`, as the back button), to the top
-  overlay listening only: the core binds Escape in the root's table, `overlay::ESCAPE_BINDING`, and takes
+  overlay listening only, and only while no dialog is shown above its root view, whose own close takes the key first
+  (`Core::under_dialog`): the core binds Escape in the root's table, `overlay::ESCAPE_BINDING`, and takes
   the back button before the views' and JS's listeners). Whether to close is the app's or `nsh/base`'s.
 - **Shown beyond the root view**: a platform that shows a root view's anchored overlays outside it gives the core
   the area they may take, in that root view's coordinates (`Core::set_overlay_area` for the surface's root view,

@@ -148,6 +148,9 @@ pub(crate) struct DrawCx<'a> {
     /// True when drawing offscreen (a snapshot): child windows are not
     /// moved.
     pub(crate) offscreen: bool,
+    /// Native window currently being drawn (main window or app window, or null
+    /// when drawing without a host window in tests).
+    pub(crate) owner: windows::Win32::Foundation::HWND,
     /// True when the context's target holds what lies behind the view
     /// being drawn (the window's pass, a snapshot), so blend modes and
     /// backdrop filters can read it ([`crate::decor`]); false in passes
@@ -192,8 +195,8 @@ pub(crate) struct DrawCx<'a> {
     pub(crate) records: bool,
     /// The views whose `backdropFilter` this pass drew: they read what is
     /// behind them, so a partial frame that meets one draws all of it
-    /// ([`crate::shader::backdrop_areas`]).
-    pub(crate) filter_readers: Vec<nsh_core::NodeId>,
+    /// ([`crate::shader::backdrop_areas_in`]).
+    pub(crate) filter_readers: Vec<NshView>,
     /// True when the active target uses `D2D1_ALPHA_MODE_IGNORE` (an opaque
     /// window back buffer), so opaque geometric clip layers can initialize
     /// from the background and draw text as on the window itself.
@@ -269,6 +272,7 @@ impl<'a> DrawCx<'a> {
             pushed: Vec::new(),
             drawn: Vec::new(),
             offscreen: false,
+            owner: windows::Win32::Foundation::HWND::default(),
             backdrop: true,
             alpha: 1.0,
             fade: 1.0,
@@ -301,6 +305,7 @@ impl<'a> DrawCx<'a> {
     {
         let mut cx = DrawCx::with_dc(self.gfx, dc, scale, self.dark, self.now)?;
         cx.offscreen = self.offscreen;
+        cx.owner = self.owner;
         cx.backdrop = false;
         cx.alpha = self.alpha;
         cx.clip_base = Some(self.clip_bounds());
@@ -1416,7 +1421,7 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, pai
                 backdrops.push(at);
             }
         }
-        crate::decor::draw_backdrop(cx, &state);
+        crate::decor::draw_backdrop(cx, view, &state);
         crate::decor::draw_background(cx, &state);
         crate::shader::draw(cx, &state);
     }
@@ -1460,7 +1465,7 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, pai
         let m = Mat4::new()
             .translate(r.origin.x.0, r.origin.y.0)
             .then(&world);
-        if native.item.composed() {
+        if native.item.composed_in(cx.owner) {
             view.mark_composed_below();
             let (radii, clips) = {
                 let s = view.state();
@@ -1643,18 +1648,24 @@ fn draw_projected(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, opacity: f32
 /// failed.
 pub(crate) fn draw_offscreen(
     surface: &Rc<Surface>,
+    owner: windows::Win32::Foundation::HWND,
     target: &ID2D1Image,
     scale: f32,
     f: impl FnOnce(&mut DrawCx<'_>),
 ) -> bool {
     let Ok(gfx) = gfx::get() else { return false };
+    let params_hwnd = if owner.is_invalid() {
+        surface.hwnd()
+    } else {
+        owner
+    };
     crate::decor::layer::with_context(&gfx, |dc| {
         // SAFETY: COM calls on a context nobody else draws with; `EndDraw`
         // follows `BeginDraw`.
         unsafe {
             dc.SetTarget(target);
             dc.SetDpi(96.0 * scale, 96.0 * scale);
-            dc.SetTextRenderingParams(crate::text::rendering_params(surface.hwnd()).as_ref());
+            dc.SetTextRenderingParams(crate::text::rendering_params(params_hwnd).as_ref());
             dc.BeginDraw();
             dc.SetTransform(&Matrix3x2::identity());
             dc.Clear(Some(&color_f(Color::TRANSPARENT)));
@@ -1663,6 +1674,7 @@ pub(crate) fn draw_offscreen(
             Ok(mut cx) => {
                 // Nothing behind it to read, no window to place items in.
                 cx.offscreen = true;
+                cx.owner = owner;
                 cx.backdrop = false;
                 f(&mut cx);
             }
@@ -1914,7 +1926,7 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
         Some(c) => c.can_partial(chain.size, scale),
         None => Some(Vec::new()),
     };
-    let mut changed = damage
+    let changed = damage
         .filter(|_| !backdrops && expected_layers.is_some())
         .map(|rects| merged(pixel_rects(&rects, scale, chain.size)));
     // All of it outside the window (an animation scrolled away): the window
@@ -1922,13 +1934,22 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
     if changed.as_ref().is_some_and(Vec::is_empty) && chain.shows_a_frame() {
         return false;
     }
-    changed = changed.filter(|rects| !rects.is_empty());
-    // What the back buffer, two presents old, needs drawn again, with
-    // the whole area of each shader reading what is behind it that this
-    // meets: what it reads is then all this frame's.
+    let changed = changed.filter(|rects| !rects.is_empty());
+    // Expand `changed` with any backdrop readers in the main root intersecting
+    // it so `Present1` presents changed blur/backdrop pixels outside the raw
+    // damage rects too, then expand `redraw` so backdrop readers never sample
+    // their own earlier output.
+    let readers = changed.is_some().then(|| {
+        let areas = crate::shader::backdrop_areas_in(surface, &surface.root);
+        pixel_rects(&areas, scale, chain.size)
+    });
+    let mut changed = changed.map(|rects| {
+        let readers = readers.as_deref().unwrap_or(&[]);
+        with_backdrops(rects, readers)
+    });
     let mut redraw = chain.to_draw(changed.as_deref()).map(|rects| {
-        let readers = crate::shader::backdrop_areas(surface);
-        with_backdrops(merged(rects), &pixel_rects(&readers, scale, chain.size))
+        let readers = readers.as_deref().unwrap_or(&[]);
+        with_backdrops(merged(rects), readers)
     });
     let areas = redraw.as_deref().map(|rects| dip_rects(rects, scale));
     let expected_slice = expected_layers.as_deref().unwrap_or(&[]);
@@ -2316,8 +2337,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Win
     // a swap chain that large cannot be made. What lies beyond is not
     // shown; a design tool's pictures are drawn apart ([`picture`]).
     let size = gfx::presentable(&gfx, size);
-    let swap_slot = swap;
-    let Ok(mut swap) = swap_slot.try_borrow_mut() else {
+    let Ok(mut swap) = swap.try_borrow_mut() else {
         // Reentrant paint (for example COM STA pumping while releasing a
         // hosted control): schedule another paint once the outer frame ends.
         return WindowFrameOutcome::Deferred;
@@ -2400,8 +2420,8 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Win
         Some(c) => c.can_partial(presented_size, scale),
         None => Some(Vec::new()),
     };
-    let mut changed = damage
-        .take()
+    let changed = damage
+        .take_for(root)
         .filter(|_| {
             !created
                 && !resized
@@ -2414,10 +2434,18 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Win
     if changed.as_ref().is_some_and(Vec::is_empty) && chain.shows_a_frame() {
         return WindowFrameOutcome::Presented(presented_size);
     }
-    changed = changed.filter(|rects| !rects.is_empty());
+    let changed = changed.filter(|rects| !rects.is_empty());
+    let readers = changed.is_some().then(|| {
+        let areas = crate::shader::backdrop_areas_in(surface, root);
+        pixel_rects(&areas, scale, presented_size)
+    });
+    let mut changed = changed.map(|rects| {
+        let readers = readers.as_deref().unwrap_or(&[]);
+        with_backdrops(rects, readers)
+    });
     let mut redraw = chain.to_draw(changed.as_deref()).map(|rects| {
-        let readers = crate::shader::backdrop_areas(surface);
-        with_backdrops(merged(rects), &pixel_rects(&readers, scale, presented_size))
+        let readers = readers.as_deref().unwrap_or(&[]);
+        with_backdrops(merged(rects), readers)
     });
     let areas = redraw.as_deref().map(|rects| dip_rects(rects, scale));
     let expected_slice = expected_layers.as_deref().unwrap_or(&[]);
@@ -2469,6 +2497,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Win
             // they are, but their visuals are not stacked in the hidden design
             // window's composition.
             let needs_commit = crate::surface::prepare_composed_placed(
+                hwnd,
                 composed,
                 composition.filter(|_| !design),
                 drawn.composed,
@@ -2513,7 +2542,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Win
                 );
             }
             drop(swap);
-            crate::surface::items_placed(placed, drawn.items, redraw.as_deref());
+            crate::surface::items_placed(hwnd, placed, drawn.items, redraw.as_deref());
             if let Some(base) = base {
                 base.backdrops_placed(&drawn.backdrops);
             }
@@ -2534,8 +2563,77 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Win
         Err(err) => {
             log::error!("drawing a window failed: {err}");
             // The back buffer holds what is not known: drawn whole next.
+            drop(swap);
             damage.whole();
             WindowFrameOutcome::Failed
+        }
+    }
+}
+
+/// RAII guard for a Direct2D `SetTarget` + `BeginDraw` session: ensures
+/// `EndDraw` and `SetTarget(None)` always run on early error returns so the
+/// swap chain's back buffer is never left pinned to `gfx.dc`.
+struct DrawSession<'a> {
+    dc: &'a ID2D1DeviceContext,
+    gfx: &'a Gfx,
+    active: bool,
+}
+
+impl<'a> DrawSession<'a> {
+    fn begin(
+        gfx: &'a Gfx,
+        target: &ID2D1Bitmap1,
+        scale: f32,
+        hwnd: windows::Win32::Foundation::HWND,
+        clear: Option<&D2D1_COLOR_F>,
+    ) -> (Self, bool) {
+        let dc = &gfx.dc;
+        // SAFETY: COM calls on the live context and target; `finish` or `Drop`
+        // always pairs `BeginDraw` with `EndDraw` and unsets the target.
+        let opaque = unsafe {
+            dc.SetTarget(target);
+            dc.SetDpi(96.0 * scale, 96.0 * scale);
+            dc.SetTextRenderingParams(crate::text::rendering_params(hwnd).as_ref());
+            dc.BeginDraw();
+            dc.SetTransform(&Matrix3x2::identity());
+            if let Some(bg) = clear {
+                dc.Clear(Some(bg));
+            }
+            target.GetPixelFormat().alphaMode == D2D1_ALPHA_MODE_IGNORE
+        };
+        (
+            Self {
+                dc,
+                gfx,
+                active: true,
+            },
+            opaque,
+        )
+    }
+
+    fn finish(mut self) -> windows::core::Result<()> {
+        self.active = false;
+        // SAFETY: closes the `BeginDraw` from `begin` and unsets the target so
+        // swap chains can be resized later.
+        let result = unsafe { self.dc.EndDraw(None, None) };
+        crate::shader::signal_drawn(self.gfx);
+        // SAFETY: as above.
+        unsafe { self.dc.SetTarget(None) };
+        result
+    }
+}
+
+impl Drop for DrawSession<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            // SAFETY: closes the open `BeginDraw` and unsets the target on
+            // early returns so `gfx.dc` is not left mid-draw or pinning a back
+            // buffer.
+            unsafe {
+                let _ = self.dc.EndDraw(None, None);
+                self.dc.SetTarget(None);
+            }
         }
     }
 }
@@ -2659,17 +2757,8 @@ fn draw_popup(
     inset: (f32, f32),
 ) -> windows::core::Result<()> {
     let _frame = crate::decor::begin_frame();
-    let dc = &gfx.dc;
-    // SAFETY: COM calls on the live context and target; `EndDraw` always
-    // follows `BeginDraw`.
-    unsafe {
-        dc.SetTarget(target);
-        dc.SetDpi(96.0 * scale, 96.0 * scale);
-        dc.SetTextRenderingParams(crate::text::rendering_params(hwnd).as_ref());
-        dc.BeginDraw();
-        dc.SetTransform(&Matrix3x2::identity());
-        dc.Clear(Some(&color_f(Color::TRANSPARENT)));
-    }
+    let (session, _) =
+        DrawSession::begin(gfx, target, scale, hwnd, Some(&color_f(Color::TRANSPARENT)));
     let drawn =
         DrawCx::new(gfx, scale, crate::system::dark(surface), surface.now()).map(|mut cx| {
             // Views outside the window are left out, as in a window's pass.
@@ -2686,12 +2775,7 @@ fn draw_popup(
                 Mat4::new().translate(inset.0, inset.1),
             );
         });
-    // SAFETY: closes the `BeginDraw` above; the target is unset so that the
-    // swap chain can be resized later.
-    let ended = unsafe { dc.EndDraw(None, None) };
-    crate::shader::signal_drawn(gfx);
-    // SAFETY: as above.
-    unsafe { dc.SetTarget(None) };
+    let ended = session.finish();
     drawn.and(ended)
 }
 
@@ -2756,28 +2840,16 @@ fn draw_into_at(
         Some(root) => crate::app_window::hwnd_of(surface, root.id()).unwrap_or_default(),
         None => surface.hwnd(),
     };
-    // SAFETY: COM calls on the live context and target; `EndDraw` always
-    // follows `BeginDraw`.
-    let opaque_target = unsafe {
-        dc.SetTarget(target);
-        dc.SetDpi(96.0 * scale, 96.0 * scale);
-        dc.SetTextRenderingParams(crate::text::rendering_params(hwnd).as_ref());
-        dc.BeginDraw();
-        dc.SetTransform(&Matrix3x2::identity());
-        if areas.is_none() {
-            dc.Clear(Some(&background));
-        }
-        target.GetPixelFormat().alphaMode == D2D1_ALPHA_MODE_IGNORE
-    };
-    let mut cx = match DrawCx::new(gfx, scale, crate::system::dark(surface), surface.now()) {
-        Ok(cx) => cx,
-        Err(err) => {
-            // SAFETY: closes the `BeginDraw` above.
-            let _ = unsafe { dc.EndDraw(None, None) };
-            return Err(err);
-        }
-    };
+    let (session, opaque_target) = DrawSession::begin(
+        gfx,
+        target,
+        scale,
+        hwnd,
+        areas.is_none().then_some(&background),
+    );
+    let mut cx = DrawCx::new(gfx, scale, crate::system::dark(surface), surface.now())?;
     cx.offscreen = offscreen;
+    cx.owner = hwnd;
     cx.opaque_target = opaque_target;
     // Views record where the window's frame painted them (a window of the
     // app's own draws its root alone, whose views are its own; offscreen
@@ -2838,14 +2910,10 @@ fn draw_into_at(
             clear_areas(dc, areas, &background);
             match areas {
                 [a] => cx.push_clip_rect(a.left, a.top, a.right - a.left, a.bottom - a.top),
-                _ => match rects_geometry(gfx, areas) {
-                    Ok(group) => cx.push_clip_geometry(&group, union_rect(areas)),
-                    Err(err) => {
-                        // SAFETY: closes the `BeginDraw` above.
-                        let _ = unsafe { dc.EndDraw(None, None) };
-                        return Err(err);
-                    }
-                },
+                _ => {
+                    let group = rects_geometry(gfx, areas)?;
+                    cx.push_clip_geometry(&group, union_rect(areas));
+                }
             }
             cx.clip_skip = 1;
             // SAFETY: a COM call between BeginDraw and EndDraw: clears what
@@ -2871,23 +2939,24 @@ fn draw_into_at(
     let backdrops = cx.backdrops.take().unwrap_or_default();
     if !cx.filter_readers.is_empty() {
         let mut readers = surface.backdrop_readers.borrow_mut();
-        for id in cx.filter_readers.drain(..) {
-            if !readers.contains(&id) {
-                readers.push(id);
+        readers.retain(crate::view::WeakView::is_alive);
+        for view in cx.filter_readers.drain(..) {
+            if !readers.iter().any(|r| r.ptr_eq(&view)) {
+                readers.push(view.downgrade());
             }
         }
+    } else if !offscreen && !surface.backdrop_readers.borrow().is_empty() {
+        surface
+            .backdrop_readers
+            .borrow_mut()
+            .retain(crate::view::WeakView::is_alive);
     }
     let (layers, error) = match cx.split.take() {
         Some(s) => (s.layers, s.error),
         None => (Vec::new(), None),
     };
     drop(cx);
-    // SAFETY: closes the last `BeginDraw` (above, or a layer's); the target
-    // is unset so that the swap chains can be resized later.
-    let result = unsafe { dc.EndDraw(None, None) };
-    crate::shader::signal_drawn(gfx);
-    // SAFETY: as above.
-    unsafe { dc.SetTarget(None) };
+    let result = session.finish();
     if let Some(err) = error {
         return Err(err);
     }
@@ -4096,7 +4165,7 @@ mod tests {
         let size = (280, 150);
         let surface = Surface::new(Default::default());
         // Without a GPU the shader reads nothing; the fixture cannot run.
-        if surface.shader_renderer().is_none() {
+        if !surface.wait_for_shader_renderer() {
             return;
         }
         surface.resized(size, 1.0);
@@ -4142,7 +4211,7 @@ mod tests {
 
         // A deeper reader below an off-damage parent: both must be read.
         let surface = Surface::new(Default::default());
-        if surface.shader_renderer().is_none() {
+        if !surface.wait_for_shader_renderer() {
             return;
         }
         surface.resized(size, 1.0);
@@ -5632,5 +5701,150 @@ mod tests {
         offscreen.state_mut().frame.origin.y = Points(20.0);
         draw_into(&surface, &gfx, &target, 1.0, false, None, None, None).unwrap();
         assert_eq!(draws.get(), 1);
+    }
+
+    #[test]
+    fn two_window_move_clears_source_pixels_when_destination_paints_first() {
+        use nsh_core::{
+            Command, MountItem, ROOT_ID,
+            desktop::{DesktopCommand, OpenWindow, WindowAttributes, WindowKind, WindowOptions},
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        surface.root.state_mut().style.background_color = Color(0xffff_ffff);
+
+        let mut opts = OpenWindow::default();
+        opts.options = WindowOptions::new("win-b".to_string());
+        opts.options.kind = WindowKind::Normal;
+        opts.options.attributes = WindowAttributes::for_kind(WindowKind::Normal);
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Create {
+                    id: 800,
+                    kind: ViewKind::Modal,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 800,
+                    before: None,
+                },
+                MountItem::Command {
+                    id: 800,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(opts)))),
+                },
+            ] {
+                m.apply(&surface, &item);
+            }
+            m.end_batch(&surface);
+        }
+        let root_b = surface.view(800).unwrap();
+        root_b.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        root_b.state_mut().style.background_color = Color(0xffff_ffff);
+
+        let box_view = view(
+            Some(&surface.root),
+            801,
+            ViewKind::View,
+            rect(10.0, 10.0, 60.0, 60.0),
+        );
+        box_view.state_mut().style.background_color = Color(0xff00_00ff);
+
+        let gfx = gfx::get().unwrap();
+        let back_a = target(&gfx, (200, 200));
+        let back_b = target(&gfx, (200, 200));
+
+        // Initial full paint of both Window A and Window B.
+        let _ = surface.take_damage();
+        draw_into(&surface, &gfx, &back_a, 1.0, false, None, None, None).unwrap();
+        draw_into(
+            &surface,
+            &gfx,
+            &back_b,
+            1.0,
+            false,
+            None,
+            None,
+            Some((&root_b, (200, 200))),
+        )
+        .unwrap();
+        let pixel_at = |bmp: &ID2D1Bitmap1, x: usize, y: usize| -> [u8; 4] {
+            let data = read(&gfx, bmp, (200, 200));
+            let off = (y * 200 + x) * 4;
+            [data[off], data[off + 1], data[off + 2], data[off + 3]]
+        };
+        assert_eq!(pixel_at(&back_a, 30, 30), [0, 0, 255, 255]);
+
+        // Move view from Window A to Window B at a disjoint position and paint
+        // Window B FIRST (updating `box_view.painted` to Window B's coords).
+        box_view.unparent();
+        box_view.state_mut().frame = rect(110.0, 110.0, 60.0, 60.0);
+        box_view.insert_before(&root_b, None);
+        draw_into(
+            &surface,
+            &gfx,
+            &back_b,
+            1.0,
+            false,
+            None,
+            None,
+            Some((&root_b, (200, 200))),
+        )
+        .unwrap();
+        assert_eq!(pixel_at(&back_b, 130, 130), [0, 0, 255, 255]);
+
+        // Window A drains its per-root damage and performs a partial redraw:
+        // its old (10..70, 10..70) rect must be cleared to white (no red ghost).
+        let dmg_a = surface
+            .take_damage()
+            .expect("source window retains detached old painted area");
+        draw_into(
+            &surface,
+            &gfx,
+            &back_a,
+            1.0,
+            false,
+            None,
+            Some(&dmg_a),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            pixel_at(&back_a, 30, 30),
+            [255, 255, 255, 255],
+            "source window must clear old pixels after cross-window move even when destination paints first"
+        );
+    }
+
+    #[test]
+    fn draw_session_unsets_target_and_ends_draw_on_early_drop() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let target = target_bitmap(&gfx.dc, (32, 32), 1.0).unwrap();
+        {
+            let (_session, _) = DrawSession::begin(
+                &gfx,
+                &target,
+                1.0,
+                windows::Win32::Foundation::HWND::default(),
+                None,
+            );
+            // Dropped early without `finish()`, simulating an error return.
+        }
+        // SAFETY: querying the target and opening a fresh draw pair on `gfx.dc`.
+        unsafe {
+            assert!(
+                gfx.dc.GetTarget().is_err(),
+                "early DrawSession drop must unset gfx.dc target"
+            );
+            gfx.dc.SetTarget(&target);
+            gfx.dc.BeginDraw();
+            let res = gfx.dc.EndDraw(None, None);
+            gfx.dc.SetTarget(None);
+            assert!(res.is_ok(), "gfx.dc must not remain in BeginDraw: {res:?}");
+        }
     }
 }

@@ -3425,7 +3425,7 @@ pub trait Styled: Sized {
         self.cursor(Cursor::Pointer)
     }
 
-    /// Changes of colors, opacity, shadows and transforms animate
+    /// Changes of colors, opacity, shadows, transforms and filters animate
     /// (Tailwind's `transition`: 150ms, ease-in-out by default).
     fn transition(self) -> Self {
         transition(
@@ -3433,7 +3433,8 @@ pub trait Styled: Sized {
             TransitionProps::COLORS
                 | TransitionProps::OPACITY
                 | TransitionProps::SHADOW
-                | TransitionProps::TRANSFORM,
+                | TransitionProps::TRANSFORM
+                | TransitionProps::FILTER,
         )
     }
 
@@ -3473,6 +3474,12 @@ pub trait Styled: Sized {
     /// by stop; any other change applies at once.
     fn transition_mask(self) -> Self {
         transition(self, TransitionProps::MASK)
+    }
+
+    /// Changes of a lone `blur()` filter animate (CSS's `transition-property:
+    /// filter`), including to or from `none`; other filter lists apply at once.
+    fn transition_filter(self) -> Self {
+        transition(self, TransitionProps::FILTER)
     }
 
     /// Changes jump.
@@ -5079,7 +5086,9 @@ mod tests {
             "ring-2 ring-sky-500 ring-offset-2",
         );
         same(
-            s().ring(px(1.0)).ring_color(black().opacity(0.05)).ring_inset(),
+            s().ring(px(1.0))
+                .ring_color(black().opacity(0.05))
+                .ring_inset(),
             "ring-1 ring-black/5 ring-inset",
         );
         same(s().text_shadow_md(), "text-shadow-md");

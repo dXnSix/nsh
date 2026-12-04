@@ -750,8 +750,14 @@ mod layered_tests {
             Some(("theme", "light", "dark")),
         );
         assert!(diags.is_empty(), "{diags:#?}");
-        assert_eq!(tokens.color("kit.bg"), Some(crate::color::rgb(0x09090b).into()));
-        assert_eq!(tokens.color("kit.fg"), Some(crate::color::rgb(0xfafafa).into()));
+        assert_eq!(
+            tokens.color("kit.bg"),
+            Some(crate::color::rgb(0x09090b).into())
+        );
+        assert_eq!(
+            tokens.color("kit.fg"),
+            Some(crate::color::rgb(0xfafafa).into())
+        );
         assert_eq!(tokens.kind_of("kit.fg"), Some(ValueType::Color));
         assert_eq!(tokens.modifier("theme"), Some("dark"));
     }

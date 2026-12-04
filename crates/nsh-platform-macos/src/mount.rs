@@ -352,7 +352,7 @@ impl Mounter {
         crate::navigation::end_batch(surface);
         crate::input::release_hidden_focus(surface);
         crate::system::end_batch(surface);
-        crate::input::content_moved(surface, false);
+        crate::input::content_moved(surface, None);
         crate::selectable_view::end_batch(surface);
         release_later(surface, &self.released);
     }
@@ -441,7 +441,6 @@ impl Mounter {
                     if scale_changed {
                         child.rescale_subtree();
                     }
-                    self.cross_window_moved = true;
                 }
                 crate::transition::inserted(surface, child, self.layout_animation.as_ref());
                 if parent.kind() == ViewKind::Stack {
@@ -449,6 +448,9 @@ impl Mounter {
                 }
                 if parent.kind() == ViewKind::Scroll {
                     crate::scroll::child_inserted(parent);
+                }
+                if cross_window {
+                    self.cross_window_moved = true;
                 }
             }
             MountItem::Remove { id } => {

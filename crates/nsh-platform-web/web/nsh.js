@@ -177,6 +177,11 @@ const BAR_HOLD = 700;
  * starts over every time a command retargets it, which a list does as it
  * measures the rows the scroll passes. */
 const SCROLL_MS = 300;
+/** The browser's momentum or a snap moves (the test agent's `animating`)
+ * while its scroll events come at most this far apart, for this long at
+ * most: browsers without `scrollend` never end it. */
+const MOMENTUM_QUIET_MS = 250;
+const MOMENTUM_MOST_MS = 5000;
 
 /* Keyframe animations (animate-spin, -ping, -pulse, -bounce) run with
    animation-composition: add: their transforms follow the view's own (as the
@@ -1861,8 +1866,9 @@ class Player {
     const answer = JSON.parse(this.str(this.wasm.nsh_test_answer_ptr(), len));
     if (step.query?.query === "animating" && "done" in answer) {
       // The native graph's, or the page's own (a screen sliding in, a
-      // dialog fading): a finite animation still running.
-      return { outcome: "done", value: answer.done === true || this.pageAnimating() };
+      // dialog fading, a scroll animated here): a finite animation still
+      // running.
+      return { outcome: "done", value: answer.done === true || this.pageMoving() };
     }
     if ("done" in answer) return { outcome: "done", value: answer.done ?? null };
     if ("failed" in answer) return { outcome: "failed", message: answer.failed };
@@ -1871,6 +1877,26 @@ class Player {
     } catch (e) {
       return { outcome: "failed", message: String(e?.message ?? e) };
     }
+  }
+
+  /** Whether the page moves something of the app's itself now, with an
+   * end: an animated scroll (`_smooth`), a glide's frames (`_glide`), a
+   * pan's momentum (`_panGlide`), the browser's momentum or a snap
+   * (`_momentum`, while its scroll events come), a zoom or a pull
+   * (`_zoomAnimation`, `_pullAnimation`), a field's smooth scroll, a
+   * dialog's frames before it comes in (`_entering`), a shader transition,
+   * or a finite CSS or Web Animations animation (`pageAnimating`). Never
+   * what a person holds (a wheel, a key, a drag) nor the app's own frame
+   * loops. */
+  pageMoving() {
+    const now = performance.now();
+    for (const el of this.views.values()) {
+      if (el._smooth || el._glide?.frame || el._panGlide || el._zoomAnimation || el._pullAnimation || el._entering) return true;
+      if (el._momentum && now - el._scrolledAt < MOMENTUM_QUIET_MS && now - el._momentumAt < MOMENTUM_MOST_MS) return true;
+      if (el._field && now < (el._field._smoothUntil ?? 0)) return true;
+    }
+    for (const el of this.shaderViews) if (el._shader?.running && el.isConnected) return true;
+    return this.root ? this.pageAnimating() : false;
   }
 
   /** Whether a finite CSS or Web Animations animation of the app runs. */
@@ -2018,6 +2044,39 @@ class Player {
       return f(...passed.flat());
     } finally {
       for (const [ptr, len] of passed) this.wasm.nsh_dealloc(ptr, len);
+    }
+  }
+
+  /** Copies `bytes` into memory of its own that the call it is passed to
+   * takes over (the engine frees it): its pointer. A file's bytes cross
+   * this way, as the one copy in WebAssembly. */
+  give(bytes) {
+    const ptr = this.wasm.nsh_alloc(bytes.length);
+    new Uint8Array(this.wasm.memory.buffer, ptr, bytes.length).set(bytes);
+    return ptr;
+  }
+
+  /** Calls `f(table, count)` with each of `files` (byte arrays) given to
+   * the engine in memory of its own (`give`), never joined into one:
+   * `table` lists their pointers and lengths as little-endian u32 pairs
+   * and is freed afterwards. Each entry of `files` is let go once it is
+   * copied, so the page holds no more than the files still to copy. */
+  withFiles(files, f) {
+    const size = files.length * 8;
+    const table = this.wasm.nsh_alloc(size);
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const bytes = files[i];
+        files[i] = null;
+        const ptr = this.give(bytes);
+        // After `give`: growing the memory detaches the views made before.
+        const view = new DataView(this.wasm.memory.buffer, table, size);
+        view.setUint32(i * 8, ptr, true);
+        view.setUint32(i * 8 + 4, bytes.length, true);
+      }
+      return f(table, files.length);
+    } finally {
+      this.wasm.nsh_dealloc(table, size);
     }
   }
 
@@ -4309,7 +4368,7 @@ class Player {
     el._shader.reads = layer.pictures.reduce((bits, [, input]) => bits | (1 << input), 0);
     const role = layer.role;
     const host = role >= 3 ? this.root : el;
-    const draws = this.shaderDraws(layer);
+    const draws = this.shaderDraws(layer, el);
     if (role === 3 && draws) this.screenShader = el;
     else if (this.screenShader === el) this.screenShader = null;
     if (!el._shaderCanvas) {
@@ -4872,7 +4931,7 @@ class Player {
       if (!el._shaderVisible || !(s.dirty || runs || s.stale)) continue;
       s.dirty = false;
       // One that cannot draw paints no pictures and takes no frames.
-      if (s.failed || !this.shaderDraws(s.layer)) continue;
+      if (s.failed || !this.shaderDraws(s.layer, el)) continue;
       if (s.stale) this.paintInputs(el);
       if (!this.renderShader(el, now)) {
         this.shaderFailed(el);
@@ -5018,9 +5077,21 @@ class Player {
    * lost, and the driver takes its program. Effects and transitions hide
    * their children under their canvas only then.
    */
-  shaderDraws(layer) {
+  shaderDraws(layer, el) {
     const gl = this.shaderGl();
-    return Boolean(gl && !gl.isContextLost() && this.shaderProgram(gl, layer));
+    if (!gl || gl.isContextLost()) return false;
+    const program = this.shaderProgram(gl, layer);
+    const revision = layer.sourceRevision;
+    if (program === false && revision && el && el._refusedRevision !== revision) {
+      el._refusedRevision = revision;
+      // The core handles attachment and listeners; only a replaced view or source is stale.
+      queueMicrotask(() => {
+        if (this.view(el._id) === el && el._shader?.layer.sourceRevision === revision) {
+          this.call((w) => w.nsh_shader_pipeline_refused(el._id, BigInt(revision)));
+        }
+      });
+    }
+    return Boolean(program);
   }
 
   /**
@@ -5069,33 +5140,36 @@ class Player {
     }
   }
 
+  /** The cached program, false for a driver refusal, or null when no program could be obtained. */
   shaderProgram(gl, layer) {
     const cached = this._shaderPrograms.get(layer.key);
     if (cached !== undefined) return cached;
     const compile = (type, source) => {
       const shader = gl.createShader(type);
+      if (!shader) return null;
       gl.shaderSource(shader, source);
       gl.compileShader(shader);
-      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      const compiled = gl.getShaderParameter(shader, gl.COMPILE_STATUS);
+      if (!compiled) {
         console.warn("[nsh] shader:", gl.getShaderInfoLog(shader));
-        return null;
+        return compiled;
       }
       return shader;
     };
-    let program = null;
     const vs = compile(gl.VERTEX_SHADER, layer.vs);
     const fs = vs && compile(gl.FRAGMENT_SHADER, layer.fs);
-    if (fs) {
-      program = gl.createProgram();
+    let program = fs && gl.createProgram();
+    if (program) {
       gl.attachShader(program, vs);
       gl.attachShader(program, fs);
       gl.linkProgram(program);
-      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      const linked = gl.getProgramParameter(program, gl.LINK_STATUS);
+      if (!linked) {
         console.warn("[nsh] shader:", gl.getProgramInfoLog(program));
-        program = null;
+        program = linked;
       }
     }
-    let entry = null;
+    let entry = program;
     if (program) {
       const block = (name, binding) => {
         if (!name) return null;
@@ -5107,6 +5181,8 @@ class Player {
       const samplers = (layer.pictures ?? []).map(([name, input]) => [gl.getUniformLocation(program, name), input]);
       entry = { program, builtins: block(layer.nsh, 0), uniforms: block(layer.u, 1), samplers, vao: gl.createVertexArray() };
     }
+    // GL can return false for a status query as the context is lost.
+    if (entry === false && gl.isContextLost()) return null;
     this._shaderPrograms.set(layer.key, entry);
     return entry;
   }
@@ -5659,12 +5735,14 @@ class Player {
   }
 
   scrolled(el) {
+    el._scrolledAt = performance.now();
     if (el._commandEnd) this.waitCommandEnd(el);
     if (this.desktopUI) this.showBar(el);
     // Still moving after the finger left (touch scrolling is the
     // browser's): a glide.
     if (el._released && !el._momentum && performance.now() - el._released < 150) {
       el._momentum = true;
+      el._momentumAt = el._scrolledAt;
       this.scrollEvent(el, "onMomentumStart");
     }
     // No `scrollend` here: the scroll ends once it is still (a held
@@ -5791,11 +5869,14 @@ class Player {
 
   /** Animates the zoom to `scale` with content point (cx, cy) moving to (fx, fy). */
   animateZoom(el, scale, cx, cy, fx, fy, done) {
-    cancelAnimationFrame(el._zoomAnimation);
+    this.stopZoom(el);
     const z0 = el._zoom;
     const [x0, y0] = this.contentPoint(el, fx, fy);
     const t0 = performance.now();
     const step = (now) => {
+      // Running while a frame is asked for: not after the last, nor after
+      // one that throws.
+      el._zoomAnimation = 0;
       const t = Math.min(1, (now - t0) / 250);
       const k = 1 - Math.pow(1 - t, 3);
       this.zoomContent(el, z0 + (scale - z0) * k, x0 + (cx - x0) * k, y0 + (cy - y0) * k, fx, fy);
@@ -5803,6 +5884,12 @@ class Player {
       else done?.();
     };
     el._zoomAnimation = requestAnimationFrame(step);
+  }
+
+  /** Stops `el`'s zoom animation (`animateZoom`) where it is. */
+  stopZoom(el) {
+    cancelAnimationFrame(el._zoomAnimation);
+    el._zoomAnimation = 0;
   }
 
   /** A zoom ended: back within the limits, and canvases drawn again at the new resolution. */
@@ -5848,7 +5935,7 @@ class Player {
     const dy = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
     const factor = Math.abs(dy) >= 50 ? Math.pow(1.25, -Math.sign(dy)) : Math.exp(-dy * 0.01);
     const [cx, cy] = this.contentPoint(el, fx, fy);
-    cancelAnimationFrame(el._zoomAnimation);
+    this.stopZoom(el);
     this.zoomContent(el, this.limitZoom(el, el._zoom * factor, false), cx, cy, fx, fy);
     clearTimeout(el._wheelZoomTimer);
     el._wheelZoomTimer = setTimeout(() => this.zoomEnded(el, fx, fy), 200);
@@ -5993,7 +6080,7 @@ class Player {
         start.pulling = true;
         el._pulling = true;
         if (!el._refreshing) el._refreshDismissing = false;
-        cancelAnimationFrame(el._pullAnimation);
+        this.stopPull(el);
       }
       this.dragPull(el, v);
     }, { passive: false });
@@ -6043,16 +6130,25 @@ class Player {
   }
 
   animatePull(el, target) {
-    cancelAnimationFrame(el._pullAnimation);
+    this.stopPull(el);
     const from = el._pull ?? 0;
     if (from === target) return;
     const t0 = performance.now();
     const step = (now) => {
+      // Running while a frame is asked for: not after the last, nor after
+      // one that throws.
+      el._pullAnimation = 0;
       const t = Math.min(1, (now - t0) / 250);
       this.setPull(el, from + (target - from) * (1 - Math.pow(1 - t, 3)));
       if (t < 1) el._pullAnimation = requestAnimationFrame(step);
     };
     el._pullAnimation = requestAnimationFrame(step);
+  }
+
+  /** Stops `el`'s pull animation (`animatePull`) where it is. */
+  stopPull(el) {
+    cancelAnimationFrame(el._pullAnimation);
+    el._pullAnimation = 0;
   }
 
   /** The spinner above the content: its spokes appear as it is pulled, turn while refreshing, and keep turning while fading out on dismiss. */
@@ -6639,10 +6735,10 @@ class Player {
     this.event(el._id, "onSelectionChange", { start: sel[0], end: sel[1] });
   }
 
-  /** A paste into a field: what the clipboard holds (`onPaste`, the files'
-   * bytes handed to WebAssembly as they are), and the field's own paste
-   * of the text unless `pasteBehavior` is `"report"`. The browser gives the
-   * clipboard only to this event, the user's paste. */
+  /** A paste into a field: what the clipboard holds (`onPaste`, each file's
+   * bytes handed to WebAssembly as they are, `withFiles`), and the field's
+   * own paste of the text unless `pasteBehavior` is `"report"`. The browser
+   * gives the clipboard only to this event, the user's paste. */
   pasted(el, e) {
     if (el._config?.pasteInserts === false) e.preventDefault();
     if (!el._events.has("onPaste")) return;
@@ -6657,13 +6753,6 @@ class Player {
     // `file:` URLs, when the browser lists them.
     const uris = (data?.getData("text/uri-list") ?? "").split(/\r?\n/).filter((u) => u.startsWith("file:"));
     Promise.all(read.map((f) => f.arrayBuffer())).then((buffers) => {
-      const size = buffers.reduce((n, b) => n + b.byteLength, 0);
-      const bytes = new Uint8Array(size);
-      let at = 0;
-      for (const b of buffers) {
-        bytes.set(new Uint8Array(b), at);
-        at += b.byteLength;
-      }
       const json = JSON.stringify({
         text,
         html,
@@ -6676,7 +6765,9 @@ class Player {
         }),
         uris,
       });
-      this.call(() => this.withStrings([json, bytes], (jp, jl, bp, bl) => this.wasm.nsh_paste(el._id, jp, jl, bp, bl)));
+      const bytes = buffers.map((b) => new Uint8Array(b));
+      buffers.length = 0;
+      this.call(() => this.withStrings([json], (jp, jl) => this.withFiles(bytes, (fp, fl) => this.wasm.nsh_paste(el._id, jp, jl, fp, fl))));
     });
   }
 
@@ -8195,7 +8286,15 @@ class Player {
         if (!el) break;
         // A textarea's text (a built-in bar's drags).
         if (el._field) {
-          el._field.scrollTo({ top: args[1], behavior: args[2] ? "smooth" : "instant" });
+          const field = el._field;
+          field.scrollTo({ top: args[1], behavior: args[2] ? "smooth" : "instant" });
+          // Moving until its `scrollend`, or its time without one (a
+          // browser without the event): a later scroll takes the time on.
+          field._smoothUntil = args[2] ? performance.now() + SCROLL_MS + 200 : 0;
+          if (args[2] && !field._smoothEnds) {
+            field._smoothEnds = true;
+            field.addEventListener("scrollend", () => { field._smoothUntil = 0; });
+          }
           break;
         }
         this.scrollCommand(el, args[0], args[1], args[2]);
@@ -8739,6 +8838,8 @@ class Player {
     const el = player.el;
     if (!el) return;
     el.volume = Math.min(1, Math.max(0, player.settings.volume));
+    // Loading a source resets the rate to the default one.
+    el.defaultPlaybackRate = player.settings.rate;
     el.playbackRate = player.settings.rate;
     el.loop = Boolean(player.settings.loop);
   }
@@ -8974,8 +9075,8 @@ class Player {
       if (app !== this.app) return;
       this.call((w) => {
         for (const p of picked) {
-          this.withStrings([p.name, p.type, p.bytes], (np, nl, tp, tl, bp, bl) =>
-            w.nsh_picked_file(np, nl, tp, tl, bp, bl, p.width, p.height, p.lastModified));
+          this.withStrings([p.name, p.type], (np, nl, tp, tl) =>
+            w.nsh_picked_file(np, nl, tp, tl, ...this.giveFile(p), p.width, p.height, p.lastModified));
         }
         return w.nsh_picked(request);
       });
@@ -9030,8 +9131,8 @@ class Player {
               w.nsh_picked_too_large(np, nl, tp, tl, p.size, p.lastModified));
             continue;
           }
-          this.withStrings([p.name, p.type, p.bytes], (np, nl, tp, tl, bp, bl) =>
-            w.nsh_picked_file(np, nl, tp, tl, bp, bl, 0, 0, p.lastModified));
+          this.withStrings([p.name, p.type], (np, nl, tp, tl) =>
+            w.nsh_picked_file(np, nl, tp, tl, ...this.giveFile(p), 0, 0, p.lastModified));
         }
         return w.nsh_picked(request);
       });
@@ -9040,6 +9141,14 @@ class Player {
     input.addEventListener("cancel", () => answer([]));
     this.root.append(input);
     input.click();
+  }
+
+  /** Gives picked file `p`'s bytes to the engine (`give`) and lets them go
+   * here: `[pointer, length]` for `nsh_picked_file`. */
+  giveFile(p) {
+    const bytes = p.bytes;
+    p.bytes = null;
+    return [this.give(bytes), bytes.length];
   }
 
   async preparePicked(file, maxDimension, quality) {
@@ -9883,6 +9992,10 @@ class Player {
         p.scrolls = null;
         this.pointerUp({ pointerId, buttons: 0 }, true);
       }
+      if (this._selectionDrag != null) {
+        this._selectionDrag = null;
+        this.areaSelectionChanged();
+      }
     });
     // A drag never drags images or text out of the app.
     root.addEventListener("dragstart", (e) => e.preventDefault());
@@ -10009,8 +10122,18 @@ class Player {
    * another is part of it. */
   areaOf(el) {
     let area = null;
-    for (let a = el?.closest?.(".nsh-area"); a; a = a.parentElement?.closest(".nsh-area")) area = a;
+    const start = el?.closest ? el : el?.parentElement;
+    for (let a = start?.closest?.(".nsh-area"); a; a = a.parentElement?.closest(".nsh-area")) area = a;
     return area;
+  }
+
+  /** Whether a primary press on `target` can start a browser text selection
+   * inside a selectable view (`.nsh-area`). */
+  areaSelects(target) {
+    const el = target?.closest ? target : target?.parentElement;
+    if (!el || !this.areaOf(el)) return false;
+    if (el.closest(".nsh-field, [contenteditable], iframe, video, img, .nsh-noselect")) return false;
+    return this.editable(el);
   }
 
   /** This player takes the keys: the focus is in it, or it was the last
@@ -10618,10 +10741,11 @@ class Player {
     if (last && last !== area) {
       this._selectedArea = null;
       if (last._selectedText && last._events?.has("onSelectionChange") && last.isConnected) {
-        this.event(last._id, "onSelectionChange", { text: "", start: 0 });
+        this.event(last._id, "onSelectionChange", { text: "", start: 0, dragging: false });
       }
       last._selectedText = "";
       last._selectedBox = "";
+      last._selectedDragging = false;
     }
     if (!area) return;
     this._selectedArea = area;
@@ -10629,10 +10753,16 @@ class Player {
     const text = this.selectedText(area) ?? "";
     const box = text ? this.selectionBounds(area) : null;
     const key = box ? box.join() : "";
-    if (text === (area._selectedText ?? "") && key === (area._selectedBox ?? "")) return;
+    const dragging = Boolean(text && this._selectionDrag?.area === area);
+    if (
+      text === (area._selectedText ?? "")
+      && key === (area._selectedBox ?? "")
+      && dragging === (area._selectedDragging ?? false)
+    ) return;
     area._selectedText = text;
     area._selectedBox = key;
-    const payload = { text, start: text ? this.selectionStart(area) : 0 };
+    area._selectedDragging = dragging;
+    const payload = { text, start: text ? this.selectionStart(area) : 0, dragging };
     if (box) {
       const [x, y, width, height] = box;
       payload.bounds = { origin: { x, y }, size: { width, height } };
@@ -11306,6 +11436,7 @@ class Player {
     const h = !!el._horizontal;
     if (target == null || Math.abs(target - (h ? el.scrollLeft : el.scrollTop)) < 1) return false;
     el._momentum = true;
+    el._momentumAt = el._scrolledAt = performance.now();
     this.scrollEvent(el, "onMomentumStart");
     el.scrollTo({ [h ? "left" : "top"]: target, behavior: "smooth" });
     return true;
@@ -11455,22 +11586,17 @@ class Player {
           meta.push({ name: f.name, type: f.type, size: b ? b.byteLength : f.size, read: !!b, lastModified: f.lastModified });
           if (b) parts.push(b);
         });
+        buffers.length = 0;
         this.fileDrop(el, 1, { mimeTypes, x, y, files: meta }, parts);
       });
     });
   }
 
-  /** Sends a file drag (`kind` 0: enter, 1: drop) of `el` to the engine, with the read files' bytes. */
+  /** Sends a file drag (`kind` 0: enter, 1: drop) of `el` to the engine,
+   * with the read files' bytes, each file on its own (`withFiles`). */
   fileDrop(el, kind, info, parts) {
-    const size = parts.reduce((n, b) => n + b.byteLength, 0);
-    const bytes = new Uint8Array(size);
-    let at = 0;
-    for (const b of parts) {
-      bytes.set(b, at);
-      at += b.byteLength;
-    }
     const json = JSON.stringify(info);
-    this.call(() => this.withStrings([json, bytes], (jp, jl, bp, bl) => this.wasm.nsh_file_drop(el._id, kind, jp, jl, bp, bl)));
+    this.call(() => this.withStrings([json], (jp, jl) => this.withFiles(parts, (fp, fl) => this.wasm.nsh_file_drop(el._id, kind, jp, jl, fp, fl))));
   }
 
   /** Effective CSS zoom factor on `el` (accumulated through ancestors). */
@@ -11674,6 +11800,9 @@ class Player {
     // A drag selects in selectable text and fields instead of panning a
     // zoomable view.
     const selects = this.editable(e.target);
+    if (this._selectionDrag == null && e.isPrimary !== false && this.areaSelects(e.target)) {
+      this._selectionDrag = { id: e.pointerId, area: this.areaOf(e.target) };
+    }
     // A press elsewhere clears a selection in text, as on a web page (the
     // browser does not, as presses here select nothing).
     const sel = getSelection();
@@ -11903,7 +12032,7 @@ class Player {
         p.at = [p.scroll.scrollLeft, p.scroll.scrollTop];
         p.dragged = [0, 0];
         p.handoff = [null, null];
-        cancelAnimationFrame(p.scroll._zoomAnimation);
+        this.stopZoom(p.scroll);
         this.drive(p.scroll, 1);
         this.scrollEvent(p.scroll, "onScrollDragStart");
       }
@@ -12060,6 +12189,10 @@ class Player {
   }
 
   pointerUp(e, cancelled) {
+    if (this._selectionDrag != null && e.pointerId === this._selectionDrag.id) {
+      this._selectionDrag = null;
+      this.areaSelectionChanged();
+    }
     if (e.pointerType === "mouse") {
       this.hoverButtons = e.buttons;
       // Before the press's end, as the desktops report it, and for every
@@ -12163,10 +12296,11 @@ class Player {
       s.scrollLeft += w * dt;
       v *= Math.pow(0.995, dt);
       w *= Math.pow(0.995, dt);
-      if (Math.abs(v) > 0.02 || Math.abs(w) > 0.02) requestAnimationFrame(step);
+      s._panGlide = 0;
+      if (Math.abs(v) > 0.02 || Math.abs(w) > 0.02) s._panGlide = requestAnimationFrame(step);
       else end();
     };
-    requestAnimationFrame(step);
+    s._panGlide = requestAnimationFrame(step);
   }
 
   startTwoFinger() {
@@ -12203,7 +12337,7 @@ class Player {
   /** Two fingers on a zoomable scroll view: the content point between them stays between them as they spread and move. */
   startPinchZoom(el, a, b) {
     for (const p of [a, b]) this.pressOut(p, false);
-    cancelAnimationFrame(el._zoomAnimation);
+    this.stopZoom(el);
     const [left, top] = this.corner(el, a.layer);
     const fx = (a.x + b.x) / 2 - left;
     const fy = (a.y + b.y) / 2 - top;
