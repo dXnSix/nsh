@@ -153,7 +153,8 @@ pub(crate) fn expand(specifier: LitStr, item: ItemFn) -> syn::Result<TokenStream
 /// function does; `registry()` runs the function as written.
 fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
     let span = Span::call_site();
-    let ui = quote!(::nsh_core::element);
+    let nsh_core = crate::root::nsh_core();
+    let ui = quote!(#nsh_core::element);
     let split_entry = syn::Ident::new(SPLIT, span);
     let listed = quote!(::core::option::Option<#ui::description::Split>);
     let Some(split) = split_body(item) else {
