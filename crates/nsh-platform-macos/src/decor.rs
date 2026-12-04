@@ -583,8 +583,6 @@ impl Decor {
         }
 
         let covered = covers_shadows && kind != Kind::Text;
-        let text = kind == Kind::Text;
-        let image = kind == Kind::Image;
         // The corner mask sits on the view's own layer when there is no
         // container: the visual masks that layer too, and chains its masks
         // under this one.
@@ -612,12 +610,12 @@ impl Decor {
             .map(|to| CGSize::new(to.size.width.0 as CGFloat, to.size.height.0 as CGFloat));
         match &mut self.visual {
             Some(visual) => visual.apply(
-                view, layer, style, local, radii, text, image, covered, corner, heading,
+                view, layer, style, local, radii, kind, covered, corner, heading,
             ),
             None => {
                 let mut visual = crate::visual::Visual::default();
                 visual.apply(
-                    view, layer, style, local, radii, text, image, covered, corner, heading,
+                    view, layer, style, local, radii, kind, covered, corner, heading,
                 );
                 if !visual.is_empty() {
                     self.visual = Some(Box::new(visual));
@@ -922,8 +920,10 @@ fn shape_of(s: &ViewState, kind: Kind) -> Shape {
 /// Pure `Filter::DropShadow` edits are handled by `CALayer` and do not need an
 /// image re-decode.
 fn image_pixel_filters_changed(old: &ViewStyle, new: &ViewStyle) -> bool {
-    let slice = |s: &ViewStyle| s.effects.as_ref().map(|e| &e.filters[..]).unwrap_or(&[]);
-    let (a, b) = (slice(old), slice(new));
+    fn filters(s: &ViewStyle) -> &[nsh_core::Filter] {
+        s.effects.as_ref().map_or(&[], |e| &e.filters[..])
+    }
+    let (a, b) = (filters(old), filters(new));
     nsh_core::blur_radius(a) != nsh_core::blur_radius(b)
         || nsh_core::compose_color_matrices(a) != nsh_core::compose_color_matrices(b)
 }

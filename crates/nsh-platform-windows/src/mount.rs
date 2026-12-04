@@ -93,6 +93,8 @@ impl Mounter {
         crate::selectable_view::end_batch(surface);
         crate::navigation::end_batch(surface);
         crate::system::end_batch(surface);
+        // Overlays shown, moved or gone: their popup windows follow.
+        crate::popup::sync(surface);
     }
 
     fn get(&self, id: NodeId) -> Option<NshView> {
@@ -255,6 +257,7 @@ impl Mounter {
                 if let Some(view) = &self.get(*id) {
                     let old = view.state().text.as_ref().map(|t| t.text.clone());
                     crate::text::set(view, text, layout, *content);
+                    crate::input::text_changed(surface, view);
                     if let Some(old) = old {
                         crate::transition::text_changed(surface, view, &old, text);
                     }

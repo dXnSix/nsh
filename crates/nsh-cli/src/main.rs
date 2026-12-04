@@ -74,6 +74,19 @@ pub(crate) fn own_sets() -> &'static [Registry] {
 /// The UI sets of the command's app, as data ([`set_app_sets`]).
 static UI_SETS: RwLock<Option<Arc<[SetDescription]>>> = RwLock::new(None);
 
+/// How the app's own UI sets are split ([`set_app_sets`]).
+static APP_SPLITS: RwLock<Option<Arc<[web::SetSplit]>>> = RwLock::new(None);
+
+/// How the app's own UI sets are split, as their describe program found
+/// ([`set_app_sets`]); none before.
+pub(crate) fn app_splits() -> Arc<[web::SetSplit]> {
+    APP_SPLITS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| Arc::new([]))
+}
+
 /// The UI sets the hosts serve, as data: what bundles import natively,
 /// what bytecode links against, what `.nsh/types` declares. `nsh/base`,
 /// then an app's own sets ([`set_app_sets`]).
@@ -91,8 +104,10 @@ pub(crate) fn ui_sets() -> Arc<[SetDescription]> {
 }
 
 /// Makes [`ui_sets`] `nsh/base` and `app`, the sets of the app's crates
-/// (described again after a change to its Rust code).
-pub(crate) fn set_app_sets(app: Vec<SetDescription>) {
+/// (described again after a change to its Rust code), split as `splits`
+/// say ([`app_splits`]).
+pub(crate) fn set_app_sets(app: Vec<SetDescription>, splits: Vec<web::SetSplit>) {
+    *APP_SPLITS.write().unwrap_or_else(|e| e.into_inner()) = Some(splits.into());
     let sets: Arc<[SetDescription]> = own_sets()
         .iter()
         .flat_map(nsh_core::element::Registry::sets)
@@ -718,7 +733,7 @@ struct PackageArgs {
     /// Display name.
     #[arg(long)]
     name: Option<String>,
-    /// Bundle identifier, e.g. `com.example.app`.
+    /// Bundle identifier or Android application ID, e.g. `com.example.app`.
     #[arg(long)]
     id: Option<String>,
     /// Version, e.g. `1.2.0`.
@@ -1194,7 +1209,7 @@ fn run(mut command: Command) -> anyhow::Result<()> {
         // anew, `ios.linkerArgs` and the `Info.plist` keys with it.
         module_meta::clear_cache();
         match app.describe() {
-            Ok(sets) => set_app_sets(sets),
+            Ok((sets, splits)) => set_app_sets(sets, splits),
             // Its build failed and waited for the next change already.
             Err(e) if e.downcast_ref::<rust_app::Restart>().is_some() => continue,
             // The code just saved does not describe: wait for the fix.
@@ -1285,7 +1300,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             no_limits_for_rust(&entry, limits)?;
             let listen = dev_listen(port, target, server_only, host);
             if server_only {
-                let session = dev::DevSession::start(&entry, listen, release, limits)?;
+                let session = dev::DevSession::start(&entry, listen, release, limits, None)?;
                 session.print_urls();
                 session.watch(|| Ok(false))
             } else {
@@ -1332,7 +1347,6 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             } = *args;
             let mut config = package::read_config(&entry)?;
             config.name = name.or(config.name);
-            config.id = id.or(config.id);
             config.version = version.or(config.version);
             config.build = build.or(config.build);
             config.icon = icon.map(package::AppIcon::All).or(config.icon);
@@ -1341,6 +1355,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 target,
                 out: &out,
                 config,
+                id: id.as_deref(),
                 sign: sign.as_deref(),
                 profiles: &profile,
                 installer_sign: installer_sign.as_deref(),

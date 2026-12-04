@@ -323,10 +323,11 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (`ElementRef::focus_past`: the window's or the dialog's stops, wrapping around at the ends). The core
   sets `ViewProps::tab_after` on each shown overlay (the view it follows), and the platforms that order Tab
   themselves walk with `nsh_core::input::tab_order`: the headless driver, Windows and GPUI; the TUI orders Tab by
-  `MountItem::TreeOrder`, which has overlays there already. On macOS, Linux and the web the toolkit orders Tab
-  (AppKit's key view loop and GTK's focus chain by position on screen, the browser by the DOM, where an overlay's
-  view is the last of its root view). Dialogs keep the focus inside them (the newest modal is the focus scope)
-  whatever this order.
+  `MountItem::TreeOrder`, which has overlays there already. The web gets it as `tabAfter` and places the overlay
+  in the same walk over the DOM, where an overlay's view is the last of its root view; the browser moves the focus
+  where that order and the DOM's agree, the runtime elsewhere (`overlayTab`). On macOS and Linux the toolkit orders
+  Tab (AppKit's key view loop and GTK's focus chain by position on screen). Dialogs keep the focus inside them (the
+  newest modal is the focus scope) whatever this order.
   A link in text (a nested `<Text>` that takes presses, `AttributedText::links`) is a stop of its own: the core marks
   each `TextLink` with `focus_stop` (the span's `ViewProps::focus_stop(true)`: unless `focusable={false}` or
   disabled), Tab reaches it after its text view, in text order (nested links inside the one around them), the
@@ -757,7 +758,8 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   `"center"` (default), `"end"`; start and end follow the direction above and below); `offset` from the anchor; then
   moved along the side to stay inside the root view's safe area less `margin` (for the main root view's overlays, less
   what the software keyboard covers of its bottom too, placed again as the keyboard moves; or the area the platform
-  shows them in, `Core::set_overlay_area`: the web's `overlays: "viewport"`, the window). An anchored overlay is laid out in
+  shows them in, `Core::set_overlay_area`: the web's `overlays: "viewport"`, the window; for any root view,
+  `Core::set_root_overlay_area`: Windows' work area of the window's display, below). An anchored overlay is laid out in
   that area rather than the whole root view, so content wider than it (a paragraph) wraps within it; in a terminal,
   within that area less the frame drawn a Cell outside its box. A side placement (`"left"`, `"right"`) is laid out in
   the whole area too: the side's room is the `available` of `onPosition`, which an overlay follows to fit it. Rust's
@@ -789,6 +791,23 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   VoiceOver's escape gesture on iOS (`RootView`'s `accessibilityPerformEscape`, as the back button), to the top
   overlay listening only: the core binds Escape in the root's table, `overlay::ESCAPE_BINDING`, and takes
   the back button before the views' and JS's listeners). Whether to close is the app's or `nsh/base`'s.
+- **Shown beyond the root view**: a platform that shows a root view's anchored overlays outside it gives the core
+  the area they may take, in that root view's coordinates (`Core::set_overlay_area` for the surface's root view,
+  `Core::set_root_overlay_area` for any; `None` takes it back, and a window root forgets its area as it goes). The
+  core places them in it and marks each so placed `ViewProps::beyond_root` (with `overlay_anchor`; never in a
+  terminal grid, which projects every overlay itself): the one thing a platform goes by. Such an overlay stays where it
+  is in the tree, its frame in the root view's coordinates, so focus, keys, hit testing and accessibility are its
+  window's; only where it is drawn moves (the web's top layer, the desktops' popup windows: `windows.md`, `macos.md`,
+  `linux.md`). A platform that cannot know where its window is (Wayland) gives a room instead
+  (`Core::set_root_overlay_room(root, size)`): the core lays the overlays out in it, places each on its side of its
+  anchor as if nothing were in the way (no flip, no slide), and the platform has the compositor place the popup against
+  that anchor and says where it went (`Core::set_overlay_placed(id, origin, placement, size)`); the core takes that origin and
+  side while the anchor and the overlay's size are those it was placed for, and reports them to `onPosition`. A `size`
+  less than the overlay's (the compositor shrank a popup the screen had no room for) is its room beside that anchor: it
+  is laid out in it and told it as `available`, so a list scrolls within what is on screen. A press beyond
+  the root view reaches the core as `Core::presses_beyond_root` (every overlay watching presses) or
+  `Core::presses_beyond_root_of(root, page)` (those shown in that root view only: a press on one desktop window's
+  frame leaves the other windows' menus open).
 - **Hints (tooltips)**: an overlay with `OverlayConfig::hint` (Rust `overlay().hint(delay)`, `OverlayProp::Hint`; no
   JS prop) is shown by the core, as GPUI's tooltips are. While it is in the view on a desktop (the environment's idiom),
   its anchor (its parent, the nearest node with a layout, when it has none) listens to `onMouseEnter` / `onMouseLeave` and
@@ -817,11 +836,10 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   including after Escape; the restored focus keeps its ring. The next user action resumes normal
   hint handling, so fresh hover or keyboard navigation can show one again. The hint shows once the keyboard moves the focus to the anchor (a move inside the
   anchor decides nothing again). Before any input the focus counts as the keyboard's (an `autoFocus`), as it
-  does for `focus-visible:`. While a hint is shown the core binds Escape (`Overlays::hint_escape`, the same
-  `ESCAPE_BINDING`): Escape hides the top shown hint, or goes to `onCancel` when the top overlay is no hint
-  (`overlay_escape`); a hint Escape or a press hid shows for the focus again only once the keyboard brings the focus
-  back. The overlay hears what the pointer and the focus ask for (`Show`, `Dismiss`: `on_hint_show` /
-  `on_hint_hide`, with a `HintReason`: `Pointer`, `Focus`, `Escape`, `View`), and `OverlayConfig::open`
+  does for `focus-visible:`. A hint binds no key, as the desktops' tooltips take none: Escape does with
+  one shown what it does without it. A hint a press hid shows for the focus again only once the keyboard brings the
+  focus back. The overlay hears what the pointer and the focus ask for (`Show`, `Dismiss`: `on_hint_show` /
+  `on_hint_hide`, with a `HintReason`: `Pointer`, `Focus`, `View`), and `OverlayConfig::open`
   (`hint_open`) decides instead when its owner does (`nsh/base`'s `Tooltip`, whose own state is controlled or not).
   Touch screens never watch the pointer: a hint shows there for the keyboard's focus (a hardware keyboard) or when
   `open` says so. The overlay should not take the pointer (`pointerEvents: "none"`).

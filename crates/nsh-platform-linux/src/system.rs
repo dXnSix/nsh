@@ -404,11 +404,30 @@ fn woke() {
 /// whether the app is the active one depends on all of its windows.
 pub(crate) fn lifecycle_changed() {
     crate::session::focus_changed(app_focused());
+    let mut background = true;
     for surface in surfaces() {
         let mut env: Environment = surface.environment.get();
         env.lifecycle = lifecycle(&surface);
+        background &= env.lifecycle == Lifecycle::Background;
         surface.set_environment(env);
     }
+    trim(background);
+}
+
+thread_local! {
+    /// Whether the caches were let go since the app last showed.
+    static TRIMMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lets go of what is only kept to draw faster (baked shadows, decoded
+/// images no view holds) once the app is in the background, once per
+/// stay there.
+fn trim(background: bool) {
+    if TRIMMED.with(|t| t.replace(background)) || !background {
+        return;
+    }
+    crate::decor::clear_caches();
+    nsh_core::image::budget().clear();
 }
 
 /// The app's state as `surface` sees it: shown while its root shows or,
@@ -538,6 +557,10 @@ pub(crate) fn environment_applied(surface: &Surface) {
 /// Attaches [`UNCOMPOSITED_CSS`] only while `display` lacks a compositor, and
 /// removes it if compositing starts later.
 fn sync_composited(display: &gdk::Display) {
+    // Overlays show beyond their windows only with a compositor.
+    for surface in Surface::all() {
+        crate::popup::sync(&surface);
+    }
     let want = !display.is_composited();
     let toggle = SYSTEM.with(|s| {
         let mut s = s.borrow_mut();

@@ -22,9 +22,9 @@ use crate::{
     element::{
         Action, AnswerSlot, AnyInstance, AnyValue, Attrs, Child, ClipboardRead, ComponentError,
         ComponentSpec, ElKind, ElNode, Environment, Executor, FileAnswer, ImageSize, IntoElement,
-        JsEvent, JsResult, JsText, ListConfig, Listener, ModuleCx, ParentElement, PlaceFn, Position, Posts,
-        Reactive, Registry, Root, RustCall, RustOp, SharedString, StyleRefinement, Task, Tokens,
-        caught,
+        JsEvent, JsResult, JsText, ListConfig, Listener, ModuleCx, ParentElement, PlaceFn,
+        Position, Posts, Reactive, Registry, Root, RustCall, RustOp, SharedString, StyleRefinement,
+        Task, Tokens, caught,
         responder::ResponderEl,
         services::FetchFailure,
         view,
@@ -54,6 +54,10 @@ thread_local! {
     /// What asks the platform for the part that registers a component
     /// made by name ([`set_part_requester`]).
     static PART_REQUESTER: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };
+    /// The names of the components made by name that no set registers,
+    /// warned of once each.
+    static UNREGISTERED: std::cell::RefCell<std::collections::BTreeSet<String>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
 }
 
 /// Sets what asks the platform for the code of a component made by name
@@ -1532,7 +1536,17 @@ impl<M: TextEngine> Core<M> {
                 let name = crate::element::component::export_name(c.name);
                 match PART_REQUESTER.with(|r| r.get()) {
                     Some(request) => request(name),
-                    None => log::debug!("`{name}` waits for the part that registers it"),
+                    // No part to ask for (a TSX app's runtime links only
+                    // the components the app imports): it shows nothing
+                    // until a part loaded later registers it, if one does.
+                    // Said once per name.
+                    None => {
+                        if UNREGISTERED.with(|u| u.borrow_mut().insert(name.to_owned())) {
+                            log::warn!(
+                                "no UI set the app links registers `{name}`, which Rust code makes by name: it shows nothing until one does"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -3158,9 +3172,11 @@ impl<M: TextEngine> Core<M> {
             .is_some_and(|i| matches!(&i.inner, Inner::Component(inner) if inner.owner().is_none()))
     }
 
-    /// The owner of the nearest component above `host` in the tree (its
-    /// view's, or a list cell's row), else none.
-    fn owner_above(&self, host: NodeId) -> crate::element::Owner {
+    /// The owner of the nearest component above `host` in the tree (where
+    /// its view places its children, its view's, or a list cell's row),
+    /// else none; with that component's view's owner, which what JS made
+    /// there goes with (none for a row).
+    fn owner_above(&self, host: NodeId) -> (crate::element::Owner, crate::element::Owner) {
         let mut key = self.key(host).ok();
         while let Some(k) = key {
             let parent = self.nodes[k as usize].parent;
@@ -3173,22 +3189,30 @@ impl<M: TextEngine> Core<M> {
             let id = self.base_of(self.nodes[parent as usize].id);
             // What JS made is under a component through its JS children:
             // under where it places them.
-            let owner = self
+            let owners = self
                 .components
                 .instances
                 .get(&id)
                 .and_then(|inst| match &inst.inner {
-                    Inner::Component(inner) => inst
-                        .children_owner
-                        .filter(|o| o.is_live())
-                        .or_else(|| inner.owner().filter(|o| o.is_live())),
-                    _ => inst.cell_owner,
+                    Inner::Component(inner) => {
+                        let view = inner.owner().filter(|o| o.is_live());
+                        inst.children_owner
+                            .filter(|o| o.is_live())
+                            .or(view)
+                            .map(|owner| (owner, view.unwrap_or(owner)))
+                    }
+                    // A cell's row is made again in place (a recycled
+                    // cell) while JS keeps what it shows: no keeper.
+                    _ => inst
+                        .cell_owner
+                        .map(|owner| (owner, crate::element::Owner::detached())),
                 });
-            if let Some(owner) = owner {
-                return owner;
+            if let Some(owners) = owners {
+                return owners;
             }
         }
-        crate::element::Owner::detached()
+        let detached = crate::element::Owner::detached();
+        (detached, detached)
     }
 
     /// The owner a component JS made in a window JS opened renders under
@@ -3283,13 +3307,14 @@ impl<M: TextEngine> Core<M> {
                     self.restyle_view(host, inst);
                     return None;
                 }
-                let owner = self.owner_above(host);
-                let owner = if owner.is_live() {
-                    owner
+                let (owner, keeper) = self.owner_above(host);
+                let (owner, keeper) = if owner.is_live() {
+                    (owner, keeper)
                 } else {
-                    self.js_window_owner(host).unwrap_or(owner)
+                    let window = self.js_window_owner(host).unwrap_or(owner);
+                    (window, window)
                 };
-                inner.adopt(owner);
+                inner.adopt(owner, keeper);
                 // A view that fails shows nothing.
                 caught(|| inner.view()).unwrap_or_else(|message| {
                     failure = Some(message);
@@ -4518,7 +4543,11 @@ impl<M: TextEngine> Core<M> {
                     old[j] = None;
                 }
                 if inst.js_children.contains(&id) {
-                    out.push(Expanded::js(id, Part::JsChild));
+                    let mut e = Expanded::js(id, Part::JsChild);
+                    // An `Each` row returning its JS child unwrapped keeps the
+                    // row's key so a later update finds it (`NewChild::Kept`).
+                    e.key = el.key;
+                    out.push(e);
                 }
             }
             // Expanded above.
@@ -6405,7 +6434,10 @@ impl<M: TextEngine> Core<M> {
             return false;
         }
         // Hints follow the pointer on their anchors, whoever else listens.
-        if matches!(kind, EventKind::MouseEnter | EventKind::MouseLeave) {
+        if matches!(
+            kind,
+            EventKind::MouseEnter | EventKind::MouseLeave | EventKind::MouseMove
+        ) {
             let at = match payload {
                 EventPayload::Mouse(mouse) => Some(mouse.page_position),
                 _ => None,
@@ -8048,7 +8080,7 @@ impl<M: TextEngine> Core<M> {
                     return false;
                 }
                 if binding == super::overlay::ESCAPE_BINDING {
-                    self.overlay_escape();
+                    self.overlay_cancel();
                     return true;
                 }
                 let found = self.components.executor.keys.borrow().handler(binding);
@@ -8532,10 +8564,7 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Listen {
             id: crate::ROOT_ID,
             event: EventKind::KeyCommand,
-            enabled: rust
-                || self.components.js_keys
-                || self.overlay_state.cancel
-                || self.overlay_state.hint_escape,
+            enabled: rust || self.components.js_keys || self.overlay_state.cancel,
         });
     }
 

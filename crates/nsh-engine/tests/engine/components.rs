@@ -7348,7 +7348,7 @@ fn a_base_otp_input_types_into_one_field_over_its_cells() {
 }
 
 const TAB_BAR: &str = r##"import { mount, signal } from "nsh";
-import { TabBar } from "nsh/mobile";
+import { Icon, TabBar } from "nsh/mobile";
 
 const selected = signal(0);
 
@@ -7357,7 +7357,8 @@ function App() {
     <TabBar
       items={[
         { title: "Records", icon: "list.bullet" },
-        { title: "Stats", icon: "chart.bar", badge: "3" },
+        { title: "Stats", icon: <Icon symbol="chart.bar" svg="<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>" />, badge: "3" },
+        { title: "Search", icon: <Icon symbol="magnifyingglass" /> },
         { title: "Brain", badge: "" },
       ]}
       selectedIndex={selected()}
@@ -7375,7 +7376,7 @@ fn is_tab_bar(item: &MountItem) -> bool {
 }
 
 /// `nsh/mobile`'s `TabBar` is the system's component on iOS and Android,
-/// given the tabs as the app wrote them, badges included.
+/// given the tabs as the app wrote them, including SVG icons and badges.
 #[test]
 fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
     use nsh_core::platform::Os;
@@ -7406,7 +7407,8 @@ fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
             value("items"),
             Some(serde_json::json!([
                 { "title": "Records", "icon": "list.bullet" },
-                { "title": "Stats", "icon": "chart.bar", "badge": "3" },
+                { "title": "Stats", "icon": "chart.bar", "svg": "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>", "badge": "3" },
+                { "title": "Search", "icon": "magnifyingglass" },
                 { "title": "Brain", "badge": "" },
             ])),
             "{os:?}"
@@ -7506,8 +7508,8 @@ fn the_tab_bar_renders_nothing_on_the_desktops_and_the_web() {
     let app = TAB_BAR
         .replace("mount, signal", "mount, signal, Text")
         .replace(
-            "import { TabBar }",
-            "import { Window } from \"nsh/desktop\";\nimport { TabBar, isAvailable }",
+            "import { Icon, TabBar }",
+            "import { Window } from \"nsh/desktop\";\nimport { Icon, TabBar, isAvailable }",
         )
         .replace(
             "mount(App);",
@@ -12848,4 +12850,85 @@ fn a_context_menu_draws_its_children_on_the_desktops() {
             .any(|i| is_component(i, CONTEXT_MENU_COMPONENT))),
         "{os:?}"
     );
+}
+
+const ORDERED: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Button } from "nsh/base";
+
+function App() {
+  const log = signal<string[]>([]);
+  const note = (s: string) => log.update((l) => [...l, s]);
+  return (
+    <View>
+      <View
+        testID="hold"
+        style={{ height: 20 }}
+        onPress={() => {
+          // Busy, so the next inputs reach the engine in one batch.
+          const until = Date.now() + 300;
+          while (Date.now() < until) {}
+          note("hold");
+        }}
+      />
+      <Button title="Press" onPress={() => note("button")} />
+      <View testID="after" style={{ height: 20 }} onPress={() => note("after")} />
+      <Text>{"log " + log().join("|")}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// A Rust component's event and a plain view's that come after it in the
+/// same batch of input reach JS in the order they happened (#4256).
+#[test]
+fn a_components_event_reaches_js_before_a_later_plain_event_in_one_batch() {
+    let (engine, rx) = start(ORDERED);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let test_id = |wanted: &str| {
+        first
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(wanted) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{wanted} is mounted"))
+    };
+    let (hold, after) = (test_id("hold"), test_id("after"));
+    let button = first
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Events { id, events }
+                if events.contains(EventKind::Press) && *id != hold && *id != after =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .expect("the button");
+    let control = engine.control();
+    control.dispatch_event(hold, EventKind::Press, EventPayload::None);
+    // JS is busy in the hold's handler: both presses wait in one batch.
+    std::thread::sleep(Duration::from_millis(100));
+    control.dispatch_event(button, EventKind::Press, EventPayload::None);
+    control.dispatch_event(after, EventKind::Press, EventPayload::None);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut last = String::new();
+    while last.matches('|').count() < 2 {
+        let batch = rx.recv_deadline(deadline).expect("the three presses' log");
+        if let Some(text) = batch.items.iter().find_map(|i| match i {
+            MountItem::Text { text, .. } if text.text.starts_with("log ") => Some(&text.text),
+            _ => None,
+        }) {
+            last = text.clone();
+        }
+    }
+    assert_eq!(last, "log hold|button|after");
 }

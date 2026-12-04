@@ -1048,6 +1048,35 @@ impl From<&nsh_core::picker::Pick> for PickRequest {
     }
 }
 
+/// The work the app's core did since it started (`app.workCounts()`):
+/// counts the app and the test's steps alone decide, the same on every
+/// machine and run. Each only grows; a test compares two readings.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct WorkCounts {
+    /// Ops the app's code sent the core.
+    pub ops: f64,
+    /// Commits that changed what the platform shows.
+    pub commits: f64,
+    /// Mount items those commits sent the platform.
+    pub mount_items: f64,
+    /// Views laid out anew: layouts not taken from a cache.
+    pub layouts: f64,
+    /// Texts measured anew: measurements not taken from a cache.
+    pub text_measures: f64,
+}
+
+impl From<nsh_core::WorkCounts> for WorkCounts {
+    fn from(counts: nsh_core::WorkCounts) -> Self {
+        WorkCounts {
+            ops: counts.ops as f64,
+            commits: counts.commits as f64,
+            mount_items: counts.mount_items as f64,
+            layouts: counts.layouts as f64,
+            text_measures: counts.text_measures as f64,
+        }
+    }
+}
+
 /// What the app asked of the speaker (`Sound`, `AudioPlayer`), as a test
 /// reads it.
 #[derive(Debug, Clone, PartialEq, JsObject)]
@@ -2307,7 +2336,10 @@ impl App {
         step(&this, move |app| app.drop_files(&selector, uris)).await
     }
 
-    /// Lifts the finger `dragAndHold` left down, where it is.
+    /// Lifts the finger `dragAndHold` left down, where it is, at rest as a
+    /// finger held still: the time the steps between let pass (a `wait`)
+    /// passed for it, so its touch's `timestamp` comes that much after its
+    /// last move, and the gesture ends with no speed.
     pub async fn drop(this: Instance<Self>) -> Result<(), JsError> {
         step(&this, move |app| app.drop_held()).await
     }
@@ -2319,8 +2351,10 @@ impl App {
     /// them (`onTouch*`, the responder's `onResponder*`, `PanResponder`),
     /// `pointerType` `"touch"`, with each finger's `id` as its
     /// `identifier`. Fingers stay down across steps until they lift or are
-    /// cancelled. Native presses, pans and scroll views do not take these
-    /// touches (`press` and `drag` drive those). Headless only for now.
+    /// cancelled, and the time between steps (a `wait`) passes for them:
+    /// their touches' `timestamp` counts it. Native presses, pans and
+    /// scroll views do not take these touches (`press` and `drag` drive
+    /// those). Headless only for now.
     pub async fn touch(this: Instance<Self>, pointers: Vec<TouchPointer>) -> Result<(), JsError> {
         let pointers = pointers
             .into_iter()
@@ -2488,7 +2522,9 @@ impl App {
 
     /// Holds a finger on what `selector` names (or the nearest view around
     /// it that hears long presses or presses) for its `delayLongPress`
-    /// (500 ms): `onPressDown`, `onLongPress`, `onPressUp`.
+    /// (500 ms): `onPressDown`, `onLongPress`, `onPressUp`. The finger's
+    /// touches' `timestamp` count the hold: it lifts that long after it
+    /// went down.
     pub async fn long_press(this: Instance<Self>, selector: String) -> Result<(), JsError> {
         step(&this, move |app| app.long_press(&selector)).await
     }
@@ -2643,6 +2679,18 @@ impl App {
         Ok(std::mem::take(
             &mut *answer.lock().unwrap_or_else(|e| e.into_inner()),
         ))
+    }
+
+    /// The work the app's core did since the app opened, every step
+    /// taken so far included: ops applied, commits and their mount items,
+    /// views laid out and texts measured anew. They depend on the app and
+    /// the steps alone, so a test holds a change to them, where a timing
+    /// would vary with the machine:
+    /// `const before = app.workCounts(); await app.press("id:more");`
+    /// `expect(app.workCounts().textMeasures - before.textMeasures).toBe(1)`.
+    /// Headless runs only.
+    pub fn work_counts(&self) -> Result<WorkCounts, JsError> {
+        self.with(|app| Ok(app.work_counts()?.into()))
     }
 
     /// What the app asked of the speaker (`Sound`, `AudioPlayer`), in

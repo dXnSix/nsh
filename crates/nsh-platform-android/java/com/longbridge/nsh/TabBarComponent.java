@@ -5,6 +5,7 @@ import android.animation.AnimatorListenerAdapter;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
 import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
@@ -23,8 +24,10 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Future;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -40,32 +43,69 @@ final class TabBarComponent implements NshComponent {
     /** Its name ({@code nsh_core::platform::TAB_BAR_COMPONENT}). */
     static final String NAME = "nsh/tab-bar";
 
-    /** Material 3: the bar's height, the indicator's size, the icon's and the label's. */
+    /**
+     * Material 3: the bar's height (its least: a label scaled up by the font size makes it taller), the indicator's
+     * size, the icon's and the label's.
+     */
     private static final float BAR_DP = 80, INDICATOR_W_DP = 64, INDICATOR_H_DP = 32, ICON_DP = 24, LABEL_SP = 12;
     /** Material 3's badges: the small one's size, the large one's height and label size. */
     private static final float DOT_DP = 6, BADGE_DP = 16, BADGE_SP = 11;
+    /** A tab's space above its indicator, between the indicator and the label, and below the label. */
+    private static final float TOP_DP = 12, LABEL_GAP_DP = 4, BOTTOM_DP = 16;
 
     private final Context context;
     private final NshComponentContext events;
     private final BooleanSupplier night;
+    private final Images images;
     private final float density;
     private final Bar bar;
     private final List<Item> items = new ArrayList<>();
+    private Future<?> iconLoad;
+    private int iconGeneration;
+    /**
+     * The drawn SVG icons of the current tabs by markup (null: it could not be drawn), all at the
+     * icon slot's pixel size: a new list reuses them at once, so a change of a badge or a title
+     * does not blank the icons while they are drawn again.
+     */
+    private Map<String, Bitmap> svgIcons = new HashMap<>();
     private int selected;
     /** The theme's {@code primary} (null: none): the selected tab's icon, label and indicator. */
     private Integer tint;
     /** The bottom inset the bar reaches under, in px. */
     private int inset;
+    /** The tabs' height, in px: {@link #BAR_DP}, or more for the labels at the font size. */
+    private int content;
     private final BottomBarVisibility visibility = new BottomBarVisibility();
     private boolean appliedHidden;
 
-    TabBarComponent(Context context, NshComponentContext events, BooleanSupplier night) {
+    TabBarComponent(Context context, NshComponentContext events, BooleanSupplier night, Images images) {
         this.context = context;
         this.events = events;
         this.night = night;
+        this.images = images;
         this.density = context.getResources().getDisplayMetrics().density;
         this.bar = new Bar(context);
+        this.content = px(BAR_DP);
         events.setSize(0, BAR_DP);
+    }
+
+    /**
+     * Sizes the bar for its labels: with a larger font size (the system's font scale), a label is taller than
+     * Material's 80 dp bar leaves it, and the bar grows to keep it whole (80 dp is Material's least height).
+     */
+    private void fit() {
+        // A label down to its text's descent: the font's padding below that is empty, and may reach into the space
+        // under the label (at the default size the label then fits Material's 80 dp).
+        int labels = 0;
+        for (Item item : items) {
+            item.label.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
+            android.graphics.Paint.FontMetricsInt font = item.label.getPaint().getFontMetricsInt();
+            labels = Math.max(labels, item.label.getMeasuredHeight() - (font.bottom - font.descent));
+        }
+        int next = Math.max(px(BAR_DP), px(TOP_DP) + px(INDICATOR_H_DP) + px(LABEL_GAP_DP) + labels + px(BOTTOM_DP));
+        if (next == content) return;
+        content = next;
+        events.setSize(0, (content + inset) / density);
     }
 
     @Override
@@ -178,20 +218,65 @@ final class TabBarComponent implements NshComponent {
     }
 
     private void setItems(List<?> tabs) {
+        cancelIconLoad();
         bar.removeAllViews();
         items.clear();
+        Map<String, Bitmap> drawn = new HashMap<>();
+        List<Item> vectorItems = new ArrayList<>();
+        List<String> documents = new ArrayList<>();
         if (tabs != null) {
             for (int i = 0; i < tabs.size(); i++) {
                 Object tab = tabs.get(i);
                 Map<?, ?> fields = tab instanceof Map ? (Map<?, ?>) tab : java.util.Collections.emptyMap();
                 Item item = new Item(context, i, string(fields.get("title")), string(fields.get("icon")),
                         fields.get("badge") instanceof String ? (String) fields.get("badge") : null);
+                String svg = string(fields.get("svg"));
+                if (svg.isEmpty()) {
+                    item.setIcon(null);
+                } else if (svgIcons.containsKey(svg)) {
+                    Bitmap icon = svgIcons.get(svg);
+                    drawn.put(svg, icon);
+                    item.setIcon(icon);
+                } else {
+                    // Keep the named fallback visible while the SVG is being drawn.
+                    item.setIcon(null);
+                    vectorItems.add(item);
+                    documents.add(svg);
+                }
                 items.add(item);
                 bar.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
             }
         }
+        // Only the current tabs' icons are kept.
+        svgIcons = drawn;
         paint();
         select();
+        fit();
+        if (!documents.isEmpty()) {
+            int generation = iconGeneration;
+            iconLoad = images.loadSvgIcons(documents.toArray(new String[0]), px(ICON_DP), icons -> {
+                if (generation != iconGeneration) return;
+                iconLoad = null;
+                for (int i = 0; i < icons.length; i++) {
+                    svgIcons.put(documents.get(i), icons[i]);
+                    if (icons[i] != null) vectorItems.get(i).setIcon(icons[i]);
+                }
+            });
+        }
+    }
+
+    @Override
+    public void destroy() {
+        cancelIconLoad();
+    }
+
+    private void cancelIconLoad() {
+        // A worker may already have posted its result for the previous items.
+        iconGeneration++;
+        if (iconLoad != null) {
+            iconLoad.cancel(false);
+            iconLoad = null;
+        }
     }
 
     private static String string(Object value) {
@@ -268,7 +353,7 @@ final class TabBarComponent implements NshComponent {
             }
             if (bottom != inset) {
                 inset = bottom;
-                events.setSize(0, BAR_DP + inset / density);
+                events.setSize(0, (content + inset) / density);
             }
             if (left != getPaddingLeft() || right != getPaddingRight() || inset != getPaddingBottom()) {
                 setPadding(left, 0, right, inset);
@@ -282,6 +367,7 @@ final class TabBarComponent implements NshComponent {
             super.onConfigurationChanged(config);
             appearanceChanged();
             for (Item item : items) item.textSize();
+            fit();
         }
 
         @Override
@@ -346,13 +432,15 @@ final class TabBarComponent implements NshComponent {
         final TextView badge;
         final GradientDrawable pill = new GradientDrawable();
         final GradientDrawable badgePill = new GradientDrawable();
+        final String iconName;
 
         Item(Context context, int index, String title, String iconName, String badgeText) {
             super(context);
             this.index = index;
+            this.iconName = iconName;
             setOrientation(VERTICAL);
             setGravity(Gravity.CENTER_HORIZONTAL);
-            setPadding(0, px(12), 0, px(16));
+            setPadding(0, px(TOP_DP), 0, px(BOTTOM_DP));
             setClickable(true);
             setFocusable(true);
             // TalkBack says the badge with the title, as VoiceOver reads iOS's
@@ -371,8 +459,6 @@ final class TabBarComponent implements NshComponent {
             indicator = new FrameLayout(context);
             icon = new ImageView(context);
             icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            Drawable drawable = drawable(context, iconName);
-            if (drawable != null) icon.setImageDrawable(drawable);
             indicator.addView(icon, new FrameLayout.LayoutParams(px(ICON_DP), px(ICON_DP), Gravity.CENTER));
             addView(indicator, new LayoutParams(px(INDICATOR_W_DP), px(INDICATOR_H_DP)));
 
@@ -423,8 +509,16 @@ final class TabBarComponent implements NshComponent {
             label.setTextSize(TypedValue.COMPLEX_UNIT_SP, LABEL_SP);
             label.setTypeface(TextLayouts.weighted(Typeface.DEFAULT, 400, false, 500, false));
             LayoutParams lp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.topMargin = px(4);
+            lp.topMargin = px(LABEL_GAP_DP);
             addView(label, lp);
+        }
+
+        void setIcon(Bitmap svg) {
+            if (svg != null) {
+                icon.setImageBitmap(svg);
+            } else {
+                icon.setImageDrawable(drawable(getContext(), iconName));
+            }
         }
 
         /**
