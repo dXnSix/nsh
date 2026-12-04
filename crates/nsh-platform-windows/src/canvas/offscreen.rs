@@ -925,7 +925,7 @@ mod tests {
 
             let make_pending = || {
                 let ops = vec![
-                    CanvasOp::FillStyle(Paint::Color(Color(0xff00_00ff))),
+                    CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff00_00ff))),
                     CanvasOp::FillRect([
                         Num::Const(0.0),
                         Num::Const(0.0),
