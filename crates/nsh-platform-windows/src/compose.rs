@@ -1181,7 +1181,7 @@ mod tests {
         let visual = unsafe { comp_a.device().CreateVisual() }.unwrap();
 
         // Attach to Window A's composition.
-        comp_a.arrange(std::slice::from_ref(&visual), &[]);
+        comp_a.arrange(&[Some(visual.clone())], &[]);
         comp_a.commit();
 
         // DirectComposition rejects attaching an already-parented visual to Window B.
@@ -1195,7 +1195,7 @@ mod tests {
         // so Window B can adopt the exact same visual cleanly.
         assert!(comp_a.detach_visual(&visual));
         assert!(!comp_a.detach_visual(&visual));
-        comp_b.arrange(std::slice::from_ref(&visual), &[]);
+        comp_b.arrange(&[Some(visual.clone())], &[]);
         comp_b.commit();
 
         // Confirm `visual` is genuinely parented under `comp_b.root`, then
@@ -1207,11 +1207,11 @@ mod tests {
         );
         // Re-add into Window B via arrange, then detach cleanly and return to Window A.
         comp_b.order.borrow_mut().clear();
-        comp_b.arrange(std::slice::from_ref(&visual), &[]);
+        comp_b.arrange(&[Some(visual.clone())], &[]);
         comp_b.commit();
         assert!(comp_b.detach_visual(&visual));
 
-        comp_a.arrange(std::slice::from_ref(&visual), &[]);
+        comp_a.arrange(&[Some(visual.clone())], &[]);
         comp_a.commit();
         // SAFETY: plain call on the live root visual.
         assert!(

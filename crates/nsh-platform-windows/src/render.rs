@@ -5344,13 +5344,17 @@ mod tests {
 
         let root = NshView::new(50, ViewKind::Modal);
         root.state_mut().frame = rect(0.0, 0.0, 100.0, 80.0);
-        let damage = Rc::new(crate::surface::Damage::default());
+        let damage = Rc::new(crate::surface::Damage::new_full(root.id()));
         let weak_damage = Rc::downgrade(&damage);
-        root.set_invalidate(Rc::new(move |v, r| {
+        root.set_invalidate(Rc::new(move |target| {
             if let Some(d) = weak_damage.upgrade() {
-                match r {
-                    Some(r) => d.view_rect(v, r),
-                    None => d.view(v),
+                match target {
+                    crate::view::InvalidateTarget::All => d.whole(),
+                    crate::view::InvalidateTarget::View(v) => d.view(v),
+                    crate::view::InvalidateTarget::ViewRect(v, r) => d.view_rect(v, r),
+                    crate::view::InvalidateTarget::DetachedRect(r) => {
+                        d.invalidate_detached_rect(r);
+                    }
                 }
             }
         }));
@@ -5713,7 +5717,7 @@ mod tests {
         let app = crate::app::AppView::new(None, Default::default()).unwrap();
         let surface = app.surface().clone();
         surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
-        surface.root.state_mut().style.background_color = Color(0xffff_ffff);
+        surface.root.state_mut().style.background_color = Color::from_srgb_u32(0xffff_ffff);
 
         let mut opts = OpenWindow::default();
         opts.options = WindowOptions::new("win-b".to_string());
@@ -5742,7 +5746,7 @@ mod tests {
         }
         let root_b = surface.view(800).unwrap();
         root_b.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
-        root_b.state_mut().style.background_color = Color(0xffff_ffff);
+        root_b.state_mut().style.background_color = Color::from_srgb_u32(0xffff_ffff);
 
         let box_view = view(
             Some(&surface.root),
@@ -5750,7 +5754,7 @@ mod tests {
             ViewKind::View,
             rect(10.0, 10.0, 60.0, 60.0),
         );
-        box_view.state_mut().style.background_color = Color(0xff00_00ff);
+        box_view.state_mut().style.background_color = Color::from_srgb_u32(0xff00_00ff);
 
         let gfx = gfx::get().unwrap();
         let back_a = target(&gfx, (200, 200));
