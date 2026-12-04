@@ -5015,10 +5015,9 @@ impl<M: TextEngine> Core<M> {
                     old[j] = None;
                 }
                 if inst.js_children.contains(&id) {
-                    // A `children_each` row placing its child as it is
-                    // keeps its row's key: a run that keeps the row finds
-                    // it by that key (`NewChild::Kept`).
                     let mut e = Expanded::js(id, Part::JsChild);
+                    // An `Each` row returning its JS child unwrapped keeps the
+                    // row's key so a later update finds it (`NewChild::Kept`).
                     e.key = el.key;
                     out.push(e);
                 }
