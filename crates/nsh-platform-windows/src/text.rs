@@ -1723,7 +1723,7 @@ impl DWriteTextEngine {
             } else {
                 DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
             });
-            let _ = format.SetWordWrapping(if t.no_wrap {
+            let _ = format.SetWordWrapping(if t.no_wrap || t.max_lines == 1 {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             } else {
                 DWRITE_WORD_WRAPPING_EMERGENCY_BREAK
@@ -1979,24 +1979,27 @@ impl DWriteTextEngine {
     /// the last one `extra` wider.
     fn lines_width(p: &Prepared, layout: &IDWriteTextLayout, shown: usize, extra: f32) -> f32 {
         let lines = p.transient.lines.borrow();
-        let mut buf = [DWRITE_HIT_TEST_METRICS::default(); 16];
+        let mut buf = vec![DWRITE_HIT_TEST_METRICS::default(); 16];
         let mut width = 0.0f32;
         let mut start = 0;
         for (k, l) in lines[..shown].iter().enumerate() {
             let extra = if k + 1 == shown { extra } else { 0.0 };
-            let mut count = 0;
-            // SAFETY: a COM call with a local buffer of the length passed.
+            let len = l.length - l.newlineLength;
+            let mut count = 0u32;
+            // SAFETY: COM calls with a buffer of the length passed; resizes from
+            // `count` when DirectWrite returns `E_NOT_SUFFICIENT_BUFFER`.
             let ok = unsafe {
-                layout.HitTestTextRange(
-                    start,
-                    l.length - l.newlineLength,
-                    0.0,
-                    0.0,
-                    Some(&mut buf),
-                    &mut count,
-                )
-            }
-            .is_ok();
+                let first =
+                    layout.HitTestTextRange(start, len, 0.0, 0.0, Some(&mut buf), &mut count);
+                if first.is_err() && count as usize > buf.len() {
+                    buf.resize(count as usize, DWRITE_HIT_TEST_METRICS::default());
+                    layout
+                        .HitTestTextRange(start, len, 0.0, 0.0, Some(&mut buf), &mut count)
+                        .is_ok()
+                } else {
+                    first.is_ok()
+                }
+            };
             if ok {
                 let n = (count as usize).min(buf.len());
                 let left = buf[..n]
@@ -4870,6 +4873,81 @@ mod tests {
             assert_eq!(shown.starts_with("Start"), keeps_start, "{mode:?}: {shown}");
             assert_eq!(shown.ends_with(", end"), keeps_end, "{mode:?}: {shown}");
         }
+    }
+
+    #[test]
+    fn single_line_clamped_cuts_long_trailing_word_at_box_edge() {
+        let engine = engine();
+        let style = plain(14.0);
+        for (sample, box_width) in [
+            ("{() => day.set(d)}", 82.0f32),
+            ("Karl Anton Hohenzollern-Sigmaringen", 140.0f32),
+            ("Christopher Montgomery Wellington", 140.0f32),
+        ] {
+            let mut t = text(&[(sample, style)]);
+            t.max_lines = 1;
+            t.ellipsize = EllipsizeMode::Tail;
+            let (size, layout) = layout_of(&engine, &t, Some(box_width));
+            assert!(
+                size.width.0 <= box_width + 0.01 && size.width.0 >= box_width - 12.0,
+                "{sample}: measured width {} for box {box_width}",
+                size.width.0
+            );
+            let lines = engine.lines(&layout);
+            assert_eq!(lines.len(), 1, "{sample}");
+            let shown = drawn(&t, &layout);
+            // Must cut inside the long trailing word rather than dropping it onto
+            // a hidden line 2 and leaving a dead whitespace gap in the box.
+            assert!(
+                shown.len() < sample.len(),
+                "expected truncation for {sample}, got {shown}"
+            );
+            let next_char_end = sample[shown.len()..]
+                .chars()
+                .next()
+                .map(|c| shown.len() + c.len_utf8())
+                .unwrap_or(sample.len());
+            let probe = format!("{}…", &sample[..next_char_end]);
+            let (probe_size, _) = layout_of(&engine, &text(&[(&probe, style)]), None);
+            assert!(
+                probe_size.width.0 > box_width - 1.0,
+                "{sample}: kept only {shown:?} ({}pt wide vs {box_width}pt box)",
+                lines[0].width.0
+            );
+        }
+
+        // Explicit newline paragraph-end trimming still appends ellipsis on line 1.
+        let mut multi = text(&[("First\nSecond", style)]);
+        multi.max_lines = 1;
+        multi.ellipsize = EllipsizeMode::Tail;
+        let (_, layout) = layout_of(&engine, &multi, Some(200.0));
+        let lines = engine.lines(&layout);
+        assert_eq!(lines.len(), 1);
+        let l = layout.downcast::<WinLayout>().unwrap();
+        assert!(
+            l.runs[l.lines[0].runs.clone()]
+                .iter()
+                .any(|r| r.indices.contains(&5)),
+            "expected paragraph-cut ellipsis run on single-line newline clamp"
+        );
+
+        // Multi-run (>16 distinct styled runs) clamped line must measure > 0 via dynamic lines_width buffer.
+        let mut alt = style;
+        alt.font_weight = 700;
+        let spans: Vec<(&str, ResolvedTextStyle)> = (0..24)
+            .map(|i| ("ab", if i % 2 == 0 { style } else { alt }))
+            .chain(std::iter::once(("\nsecond line", style)))
+            .collect();
+        let mut many_runs = text(&spans);
+        many_runs.max_lines = 1;
+        many_runs.ellipsize = EllipsizeMode::Tail;
+        let prepared = engine.prepare(&many_runs);
+        let measured = engine.measure(&prepared, Some(px(500.0)));
+        assert!(
+            measured.width.0 > 50.0,
+            "expected >16-run clamped line width > 50pt, got {}",
+            measured.width.0
+        );
     }
 
     #[test]
