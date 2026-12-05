@@ -524,8 +524,8 @@ element::tokens::Token::Number.0                                      # a design
 element::tokens::CubicBezier.0                                   # easing curve coordinates (unit square)
 element::theme_values::Typography.font_weight                    # a font weight (1..1000)
 element::theme_values::Typography::with_font_weight(weight)      # a font weight (1..1000)
-element::virtual_list::VirtualList::load_more_at_start_threshold(viewports)  # in viewport lengths (a ratio)
-element::virtual_list::VirtualList::load_more_threshold(viewports)  # in viewport lengths (a ratio)
+element::virtual_list::List::load_more_at_start_threshold(viewports)  # in viewport lengths (a ratio)
+element::virtual_list::List::load_more_threshold(viewports)  # in viewport lengths (a ratio)
 animation::animator::Animator::value ->                          # a generic animated value (any prop: opacity, a color channel, a length)
 scroll::ScrollState::sticky_shifts_with(value)                  # a generic animated value read from the graph (a sticky cell's offset)
 element::rows::Rows::column ->                                        # the app's data: numbers of any unit, which a component scales

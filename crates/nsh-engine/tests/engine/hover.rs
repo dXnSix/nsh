@@ -250,6 +250,7 @@ fn a_move_with_a_button_down_reaches_on_mouse_move_with_the_button() {
                     coalesced: Vec::new(),
                     eraser: false,
                     barrel: false,
+                    screen: None,
                 }],
             })),
         );

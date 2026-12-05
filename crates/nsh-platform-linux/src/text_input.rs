@@ -229,6 +229,8 @@ pub(crate) struct InputState {
     pasting: Cell<bool>,
     /// Focus as last reported.
     focused: Cell<bool>,
+    /// The caret's blink while focused ([`blink`]), in place of GTK's.
+    blink: RefCell<Option<glib::SourceId>>,
     /// A button or finger is down on the editor: `Some(true)` when what
     /// it does keeps the selection (Shift held, not the primary button).
     press: Cell<Option<bool>>,
@@ -343,11 +345,16 @@ impl Ctx {
         if input.applying.get() {
             return;
         }
+        // The user's edits show the caret, as GTK's do; the app's do not.
+        blink::restart(&input);
         // Counted now, so JS values based on the text before it are stale.
         input.count.set(input.count.get() + 1);
         if !input.pending.replace(true) {
-            let c = self.clone();
-            glib::idle_add_local_once(move || c.flush_change());
+            // Reported before the frame the key starts paints
+            // ([`flush_pending`]), or after the key's handlers: the edits of
+            // one key are reported together.
+            PENDING.with(|p| p.borrow_mut().push(self.clone()));
+            glib::idle_add_local_once(flush_pending);
         }
     }
 
@@ -584,6 +591,7 @@ impl Ctx {
             self.composition_ended();
         }
         crate::input::set_state(&surface, &view, state::FOCUSED, focused);
+        blink::restart(&input);
         let kind = if focused {
             EventKind::Focus
         } else {
@@ -836,8 +844,24 @@ fn unfocus(widget: &gtk::Widget) {
     }
 }
 
+thread_local! {
+    /// The inputs with edits not reported yet ([`Ctx::changed`]).
+    static PENDING: RefCell<Vec<Ctx>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Reports the edits not reported yet, before a frame after input paints
+/// ([`Surface::answer_before_paint`]): GDK starts that frame as it delivers
+/// the key, ahead of any idle, so the frame waits for the engine's answer to
+/// the new text instead of showing it a frame later.
+pub(crate) fn flush_pending() {
+    for c in PENDING.with(|p| std::mem::take(&mut *p.borrow_mut())) {
+        c.flush_change();
+    }
+}
+
 /// Sets up an input view.
 pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
+    blink::take_over();
     let placeholder = gtk::Label::new(None);
     placeholder.set_can_target(false);
     placeholder.set_visible(false);
@@ -859,6 +883,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         pasting: Cell::new(false),
         pending: Cell::new(false),
         focused: Cell::new(false),
+        blink: RefCell::new(None),
         press: Cell::new(None),
         select_on_release: Cell::new(false),
         selection: Cell::new((0, 0)),
@@ -1056,6 +1081,8 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
         };
         // A paste that inserted nothing (an empty clipboard) ends here.
         input.pasting.set(false);
+        // A key that moves the caret shows it, as typing does.
+        blink::restart(&input);
         if input.key.replace(Some((key, modifiers))).is_none() {
             let weak = c.input.clone();
             glib::idle_add_local_once(move || {
@@ -1152,6 +1179,9 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
         gtk::TextDirection::Ltr
     };
     let xalign = xalign(config.align, config.rtl);
+    let pango_lang = config
+        .locale
+        .map(|locale| gtk::pango::Language::from_string(locale.as_str()));
     let (purpose, hints) = purpose(config);
     match &editor {
         Editor::Line(t) => {
@@ -1163,6 +1193,7 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
             t.set_input_purpose(purpose);
             t.set_input_hints(hints);
             t.set_direction(direction);
+            t.pango_context().set_language(pango_lang.as_ref());
         }
         Editor::Area { scroller, view } => {
             // A built-in bar of the app's takes the indicator's place.
@@ -1183,6 +1214,10 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
             view.set_input_purpose(purpose);
             view.set_input_hints(hints);
             view.set_direction(direction);
+            // GTK 4's GtkTextView builds private LTR/RTL Pango contexts and
+            // GtkTextLayout's add_text_attrs() does not forward GtkTextTag's
+            // language property to Pango for committed body runs, so only
+            // single-line GtkText and the placeholder GtkLabel shape by locale.
         }
     }
     if let Editor::Area { view, .. } = &editor {
@@ -1192,6 +1227,7 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
     label.set_label(&config.placeholder);
     label.set_xalign(xalign);
     label.set_direction(direction);
+    label.pango_context().set_language(pango_lang.as_ref());
     if config.multiline {
         label.set_yalign(0.0);
         label.set_wrap(true);
@@ -1405,8 +1441,9 @@ impl LineBoxes {
         if self.measured.as_ref() == Some(&measured) {
             return;
         }
+        let table = view.buffer().tag_table();
         for (_, tag) in self.tags.drain(..) {
-            view.buffer().tag_table().remove(&tag);
+            table.remove(&tag);
         }
         self.main = font_line(view, &measured.1, "Ag");
         let main = paragraph_box(height, self.main, self.main);
@@ -1637,7 +1674,8 @@ fn css(config: &InputConfig) -> String {
          margin: 0; min-height: 0; min-width: 0; color: {color}; caret-color: {caret}; \
          -gtk-secondary-caret-color: {caret}; {font} }}\n\
          label.nsh-placeholder {{ color: {placeholder}; opacity: 1; }}\n\
-         text.nsh-composing, textview.nsh-composing, textview.nsh-composing > text {{ \
+         text.nsh-composing, textview.nsh-composing, textview.nsh-composing > text, \
+         text.nsh-caret-off, textview.nsh-caret-off, textview.nsh-caret-off > text {{ \
          caret-color: transparent; \
          -gtk-secondary-caret-color: transparent; }}\n"
     );
@@ -2287,5 +2325,201 @@ mod tests {
                 window.destroy();
             }
         });
+    }
+
+    #[test]
+    fn single_line_input_and_placeholder_follow_pango_language() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        use crate::gtk_test::{apply, frame, run, surface, view};
+
+        run(|| {
+            let surface = surface();
+            let zh = nsh_core::platform::Locale::parse("zh-CN").unwrap();
+            let ja = nsh_core::platform::Locale::parse("ja").unwrap();
+            let mut cfg = InputConfig {
+                multiline: false,
+                placeholder: "直骨海".into(),
+                locale: Some(zh),
+                ..Default::default()
+            };
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(0.0, 0.0, 160.0, 32.0),
+                    },
+                    MountItem::Input {
+                        id: 2,
+                        config: Box::new(cfg.clone()),
+                    },
+                ],
+            );
+            let field = view(&surface, 2);
+            let input = field.state().input.clone().expect("input state");
+            let Editor::Line(text) = input.editor.borrow().clone() else {
+                panic!("expected single-line GtkText");
+            };
+            assert_eq!(
+                text.pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("zh-cn")
+            );
+            assert_eq!(
+                input
+                    .placeholder
+                    .pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("zh-cn")
+            );
+
+            cfg.locale = Some(ja);
+            config(&surface, &field, &cfg);
+            assert_eq!(
+                text.pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("ja")
+            );
+            assert_eq!(
+                input
+                    .placeholder
+                    .pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("ja")
+            );
+
+            cfg.locale = None;
+            config(&surface, &field, &cfg);
+            assert_ne!(
+                text.pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("ja")
+            );
+        });
+    }
+}
+
+/// The caret's blink. GTK fades the caret of a focused field in and out on
+/// the frame clock, which repaints the window every refresh for as long as
+/// it blinks (10 s after the last keystroke): a key then waits for the next
+/// of those frames, which the compositor paces to the refresh, and its
+/// answer reaches the screen a refresh late. Inputs blink their caret here
+/// instead, with GTK's settings, by switching it on and off
+/// (`nsh-caret-off`, the input's style sheet): two repaints a blink, and a
+/// key paints at once.
+mod blink {
+    use super::InputState;
+    use gtk4::prelude::*;
+    use gtk4::{self as gtk, glib};
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    /// The blink GTK's settings ask for: the period, and how long after the
+    /// last edit the caret blinks before it stays on.
+    #[derive(Clone, Copy)]
+    struct Blink {
+        time: Duration,
+        timeout: Duration,
+    }
+
+    thread_local! {
+        /// `None` until taken over, then `Some(None)` when the user turned
+        /// blinking off.
+        static BLINK: Cell<Option<Option<Blink>>> = const { Cell::new(None) };
+    }
+
+    /// Turns GTK's blink off once, keeping what its settings asked for.
+    pub(super) fn take_over() {
+        if BLINK.get().is_some() {
+            return;
+        }
+        let Some(settings) = gtk::Settings::default() else {
+            return;
+        };
+        let blink = settings.is_gtk_cursor_blink().then(|| Blink {
+            time: Duration::from_millis(settings.gtk_cursor_blink_time().max(100) as u64),
+            timeout: Duration::from_secs(settings.gtk_cursor_blink_timeout().max(1) as u64),
+        });
+        BLINK.set(Some(blink));
+        if blink.is_some() {
+            settings.set_gtk_cursor_blink(false);
+        }
+    }
+
+    /// Shows the caret of `input` and, while it is focused, blinks it anew:
+    /// on focus, on edits and on keys, as GTK does.
+    pub(super) fn restart(input: &std::rc::Rc<InputState>) {
+        if let Some(source) = input.blink.take() {
+            source.remove();
+        }
+        let widget = input.editor.borrow().widget();
+        widget.remove_css_class("nsh-caret-off");
+        let Some(Some(blink)) = BLINK.get() else {
+            return;
+        };
+        if !input.focused.get() {
+            return;
+        }
+        let started = Instant::now();
+        let weak = std::rc::Rc::downgrade(input);
+        // On for two thirds of the period, off for one, as GTK does.
+        let on = blink.time * 2 / 3;
+        let off = blink.time / 3;
+        schedule(weak, on, off, started, blink.timeout, true);
+    }
+
+    fn schedule(
+        weak: std::rc::Weak<InputState>,
+        on: Duration,
+        off: Duration,
+        started: Instant,
+        timeout: Duration,
+        visible: bool,
+    ) {
+        let Some(input) = weak.upgrade() else {
+            return;
+        };
+        let delay = if visible { on } else { off };
+        let next = weak.clone();
+        let source = glib::timeout_add_local_once(delay, move || {
+            let Some(input) = next.upgrade() else {
+                return;
+            };
+            input.blink.take();
+            let widget = input.editor.borrow().widget();
+            if !input.focused.get() {
+                widget.remove_css_class("nsh-caret-off");
+                return;
+            }
+            // Past the timeout the caret stays on.
+            if visible && started.elapsed() < timeout {
+                widget.add_css_class("nsh-caret-off");
+                schedule(next, on, off, started, timeout, false);
+            } else if !visible {
+                widget.remove_css_class("nsh-caret-off");
+                schedule(next, on, off, started, timeout, true);
+            }
+        });
+        *input.blink.borrow_mut() = Some(source);
     }
 }

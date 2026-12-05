@@ -637,8 +637,9 @@ impl Root {
     /// Registers a surface-level look provider `P` on the app's surface when
     /// this root mounts.
     pub fn look_provider<P: ?Sized + Send + Sync + 'static>(mut self, provider: Arc<P>) -> Self {
-        self.look_providers
-            .push(Arc::new(move || super::look::set_look_provider::<P>(Arc::clone(&provider))));
+        self.look_providers.push(Arc::new(move || {
+            super::look::set_look_provider::<P>(Arc::clone(&provider))
+        }));
         self
     }
 

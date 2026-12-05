@@ -147,6 +147,8 @@ pub use self::host::{Modal, Screen, Stack};
 pub use self::host::{modal, screen, stack};
 #[doc(hidden)]
 pub use self::theme_scope::is_theme_scope;
+#[allow(deprecated)]
+pub use self::virtual_list::{VirtualList, virtual_list};
 pub(crate) use self::{
     ambient::act,
     animated::LiveNode,
@@ -210,7 +212,8 @@ pub use self::{
     events::{
         CaretEvent, Composition, FileDragEvent, FileDropEvent, GestureEvent, HintReason,
         ImageProgress, NativeEvent, OverlayPosition, PanEvent, ScrollEvent, Selection,
-        TextSelectionEndpoint, TextSelectionEvent, VideoInfo, VideoProgress, WebNavigation,
+        ShaderErrorEvent, TextSelectionEndpoint, TextSelectionEvent, VideoInfo, VideoProgress,
+        WebNavigation,
     },
     flow::{Each, If, IntoElements, Reset, catch_error, dynamic, each, when},
     handle::JsHandle,
@@ -275,7 +278,7 @@ pub use self::{
         InContext, JsValue, NodeRef, PropEnum, PropError, SharedString, TsType, TsTypes,
         render_params_of, ts_of,
     },
-    virtual_list::{ListLayout, ViewableItems, VirtualList, virtual_list},
+    virtual_list::{List, ListLayout, ViewableItems, list},
     watch::OrderWatch,
 };
 #[doc(hidden)]

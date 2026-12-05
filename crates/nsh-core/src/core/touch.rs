@@ -353,9 +353,7 @@ impl<M: TextEngine> Core<M> {
     /// moves from one OS window to another).
     pub(super) fn clear_touch_in_subtree(&mut self, subtree: super::Key) {
         if let Some((resp_id, _)) = self.components.touch.responder
-            && self
-                .key(resp_id)
-                .is_ok_and(|k| self.is_within(k, subtree))
+            && self.key(resp_id).is_ok_and(|k| self.is_within(k, subtree))
         {
             self.release_responder();
         }

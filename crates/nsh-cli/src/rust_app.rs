@@ -244,6 +244,8 @@ enum Profile {
     Design,
     /// The generated workspace's [`RUNNER_PROFILE`].
     Runner,
+    /// The generated workspace's [`DESCRIBE_PROFILE`].
+    Describe,
 }
 
 impl Profile {
@@ -253,6 +255,7 @@ impl Profile {
         match self {
             Profile::Design => Some(DESIGN_PROFILE),
             Profile::Runner => Some(RUNNER_PROFILE),
+            Profile::Describe => Some(DESCRIBE_PROFILE),
             Profile::Dev | Profile::Release => None,
         }
     }
@@ -3258,7 +3261,15 @@ impl RustApp {
                 vec!["-p", host.as_str()],
                 format!("{what} with {host_what} (design build)"),
             ),
-            None => (Profile::Dev, Vec::new(), what.clone()),
+            None => (
+                if self.describe_profile().is_some() {
+                    Profile::Describe
+                } else {
+                    Profile::Dev
+                },
+                Vec::new(),
+                what.clone(),
+            ),
         };
         let program = self.build(
             &self.workspace,
@@ -3317,6 +3328,18 @@ impl RustApp {
             }
         }
         Ok((sets, splits))
+    }
+
+    /// The profile the describing program builds with. A command that
+    /// also builds a host, runner or headless runner of this machine with
+    /// `dev` keeps `dev` (`None`): they share one build
+    /// ([`Self::unify_features`]). Every other command (packages for phones
+    /// and the web, `nsh build`, `nsh check`, `nsh publish`, development
+    /// sessions for another target, `nsh dev --server-only`) gains nothing
+    /// from `dev`'s optimized dependencies and debug info: it builds with
+    /// [`DESCRIBE_PROFILE`], smaller, and as fast after an edit.
+    fn describe_profile(&self) -> Option<&'static str> {
+        (!self.unify).then_some(DESCRIBE_PROFILE)
     }
 
     /// The app's headless runner (`nsh test`), built for this machine.
@@ -3382,6 +3405,27 @@ inherits = \"release\"
 lto = \"fat\"
 codegen-units = 1
 strip = true
+# The program that describes the app's sets, when the command builds no
+# `dev` program for this machine to share its build with (packages for
+# phones and the web, `nsh build`, `nsh check`, `nsh publish`, development
+# sessions for another target, `nsh dev --server-only`): no optimization,
+# debug info or incremental cache. It is a fraction of `dev`'s size and
+# rebuilds after an edit as fast. It inherits `release`, for which nothing
+# here names a package: a profile inheriting `dev` would take `dev`'s
+# package tables (optimized dependencies, the app's crates with full debug
+# info). `lto` and `codegen-units` are pinned; other `release` settings in
+# the app's Cargo config (`panic`, `strip`, package tables) still apply,
+# and the program depends on none of them. Its assertions stay as in `dev`,
+# so it describes the same.
+[profile.{DESCRIBE_PROFILE}]
+inherits = \"release\"
+opt-level = 0
+debug = false
+debug-assertions = true
+overflow-checks = true
+lto = false
+codegen-units = 256
+incremental = false
 {web_dev}{DESIGN_PROFILE_TOML}"),
             false,
         )?;
@@ -4972,7 +5016,7 @@ opt-level = \"s\"
         let what = match profile {
             Profile::Design => format!("{what} (design build)"),
             _ if asked && !runner => format!("{what} (release build)"),
-            Profile::Release | Profile::Dev | Profile::Runner => what,
+            Profile::Release | Profile::Dev | Profile::Runner | Profile::Describe => what,
         };
         let what = format!("{what}{}", crate::runtime::other_triple(platform, triple));
         // With the describing program, as it was built ([`Self::describe`]):
@@ -5956,7 +6000,7 @@ impl BuiltOnce {
     /// The build of `package` in `workspace` that `cmd` runs, when it
     /// links nothing that can change.
     fn of(workspace: &Path, package: &str, cmd: &Command) -> Option<Self> {
-        let home = nsh_bundler::nshm::home().and_then(|d| dunce::canonicalize(d).ok());
+        let home = nsh_bundler::nshm::home();
         Self::of_in(workspace, package, cmd, home.as_deref())
     }
 
@@ -5965,14 +6009,29 @@ impl BuiltOnce {
         use sha2::Digest as _;
         let installed =
             nsh_bundler::nshm::installed_dir().and_then(|d| dunce::canonicalize(d).ok());
+        let given = (workspace, home);
         let workspace = dunce::canonicalize(workspace).ok()?;
         if workspace.join("app-crates").exists() {
             return None;
         }
+        let home = home.and_then(|h| dunce::canonicalize(h).ok());
         let mut roots = vec![(workspace.clone(), "$WORKSPACE")];
-        roots.extend(home.map(|h| (h.to_path_buf(), "$NSH_HOME")));
+        roots.extend(home.map(|h| (h, "$NSH_HOME")));
         roots.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
-        let portable = |text: &std::ffi::OsStr| relative_to(&roots, text);
+        // The command may name the roots as given rather than canonical
+        // (macOS's `/var` for `/private/var`, a Windows 8.3 short name):
+        // those are the same roots too.
+        let mut aliases = roots.clone();
+        let given = [(Some(given.0), "$WORKSPACE"), (given.1, "$NSH_HOME")];
+        for (path, name) in given {
+            if let Some(path) = path.filter(|p| p.is_absolute())
+                && !aliases.iter().any(|(p, _)| p == path)
+            {
+                aliases.push((path.to_path_buf(), name));
+            }
+        }
+        aliases.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
+        let portable = |text: &std::ffi::OsStr| relative_to(&aliases, text);
         let mut hash = sha2::Sha256::new();
         hash.update(concat!(env!("CARGO_PKG_VERSION"), "\n").as_bytes());
         // This nsh, by content: another build of it may generate other code.
@@ -6251,6 +6310,11 @@ fn web_runtime_file(kind: crate::runtime::WebKind, rust: bool) -> &'static str {
 /// The profile the generated workspace builds release runners with
 /// (`nsh package`): `release` with fat LTO over one codegen unit.
 const RUNNER_PROFILE: &str = "runner";
+
+/// The profile the describing program builds with when the command builds
+/// no `dev` program for this machine to share with
+/// ([`RustApp::describe_profile`]).
+const DESCRIBE_PROFILE: &str = "describe";
 
 /// The profile the app's web runtime of `kind` builds with: `web` for
 /// published apps, `web-dev` for development ([`RustApp::web_dev_profile`]).
@@ -6619,7 +6683,7 @@ mod tests {
             &workspace,
             "rust-host",
             &command(&first, &workspace),
-            Some(&canon(&first)),
+            Some(&first),
         )
         .unwrap();
         once.record(&binary);
@@ -6643,7 +6707,7 @@ mod tests {
             &workspace,
             "rust-host",
             &command(&second, &workspace),
-            Some(&canon(&second)),
+            Some(&second),
         )
         .unwrap();
         assert_eq!(once.built(), Some(canon(&binary)));
@@ -9064,6 +9128,52 @@ mod tests {
             assert!(!manifest.contains("[profile.release"), "{manifest}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn the_describing_program_built_alone_skips_optimization_and_debug_info() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-describe-{}", std::process::id()));
+        let mut app = app(&dir, &[("app-charts", dir.join("charts"))], None);
+        app.write_workspace().unwrap();
+        let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
+        let profile = |name: &str| -> Vec<String> {
+            let header = format!("[{name}]");
+            manifest
+                .lines()
+                .skip_while(|l| *l != header)
+                .skip(1)
+                .take_while(|l| !l.starts_with('[') && !l.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(
+            profile(&format!("profile.{}", super::DESCRIBE_PROFILE)),
+            [
+                "inherits = \"release\"",
+                "opt-level = 0",
+                "debug = false",
+                "debug-assertions = true",
+                "overflow-checks = true",
+                "lto = false",
+                "codegen-units = 256",
+                "incremental = false",
+            ],
+            "{manifest}"
+        );
+        // It inherits `release` because nothing here names a package for
+        // it: `dev`'s package tables (optimized dependencies, the app's
+        // crates with full debug info) would carry over to a profile
+        // inheriting `dev`.
+        assert!(!manifest.contains("[profile.release."), "{manifest}");
+        assert!(
+            !manifest.contains(&format!("[profile.{}.", super::DESCRIBE_PROFILE)),
+            "{manifest}"
+        );
+        // Only a command that builds nothing else for this machine uses it.
+        assert_eq!(app.describe_profile(), None);
+        app.unify = false;
+        assert_eq!(app.describe_profile(), Some(super::DESCRIBE_PROFILE));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

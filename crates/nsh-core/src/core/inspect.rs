@@ -1750,13 +1750,19 @@ mod override_tests {
         let (btn_view, btn_box) = shown(&c, 22);
         assert_eq!(btn_box.size.width, Points(100.0));
         assert_eq!(btn_box.padding.left, Points(16.0)); // px_4
-        assert_eq!(btn_view.background_color, crate::Color::from_srgb_u32(0x00e5_e7eb));
+        assert_eq!(
+            btn_view.background_color,
+            crate::Color::from_srgb_u32(0x00e5_e7eb)
+        );
         assert!(btn_view.border_radius.0 > 0.0);
 
         let (badge_view, badge_box) = shown(&c, 24);
         assert_eq!(badge_box.size.width, Points(80.0));
         assert_eq!(badge_box.padding.left, Points(12.0)); // p_3
-        assert_eq!(badge_view.background_color, crate::Color::from_srgb_u32(0x0011_2233));
+        assert_eq!(
+            badge_view.background_color,
+            crate::Color::from_srgb_u32(0x0011_2233)
+        );
 
         // `replace_class: true` on reactive host replaces ONLY user classes (`w-[100px] opacity-90`),
         // preserves `own` (`px_4`, `py_2`, `rounded_md`), and resolves scoped `bg-primary` via `classes_at`.
@@ -1809,7 +1815,10 @@ mod override_tests {
         c.commit();
         let (btn_view, btn_box) = shown(&c, 22);
         assert_eq!(btn_box.size.width, Points(100.0));
-        assert_eq!(btn_view.background_color, crate::Color::from_srgb_u32(0x00e5_e7eb));
+        assert_eq!(
+            btn_view.background_color,
+            crate::Color::from_srgb_u32(0x00e5_e7eb)
+        );
         assert!((btn_view.opacity - 0.9).abs() < 0.01);
         assert_eq!(shown(&c, 24).1.size.width, Points(80.0));
     }
@@ -1860,7 +1869,10 @@ mod override_tests {
         c.commit();
 
         assert_eq!(shown(&c, 30).0.opacity, 0.8);
-        assert_eq!(shown(&c, 30).0.background_color, crate::Color::from_srgb_u32(0x00e5_e7eb));
+        assert_eq!(
+            shown(&c, 30).0.background_color,
+            crate::Color::from_srgb_u32(0x00e5_e7eb)
+        );
         assert_eq!(c.text_content(30), "Submit");
         assert_eq!(c.text_content(32), "Original");
 
@@ -1939,7 +1951,10 @@ mod override_tests {
             })
         ));
         c.commit();
-        assert_eq!(shown(&c, 30).0.background_color, crate::Color::from_srgb_u32(0x00e5_e7eb));
+        assert_eq!(
+            shown(&c, 30).0.background_color,
+            crate::Color::from_srgb_u32(0x00e5_e7eb)
+        );
         assert_eq!(c.text_content(30), "Draft");
 
         // Clear restores authored `app_style` (0.75), authored props ("Submit", "secondary"), and updated base text.
@@ -1948,7 +1963,10 @@ mod override_tests {
         c.commit();
         let (btn_view, _) = shown(&c, 30);
         assert_eq!(btn_view.opacity, 0.75);
-        assert_eq!(btn_view.background_color, crate::Color::from_srgb_u32(0x00e5_e7eb));
+        assert_eq!(
+            btn_view.background_color,
+            crate::Color::from_srgb_u32(0x00e5_e7eb)
+        );
         assert_eq!(c.text_content(30), "Submit");
         assert_eq!(c.text_content(32), "Updated Base");
     }

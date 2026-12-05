@@ -61,10 +61,10 @@ export function createEnvironment(reactive, invoke, dom) {
   const platform = { name: "web", os: "web", version: "0.0", idiom: "desktop", desktop: true, tv: false, catalyst: false,
     select(spec) {
       if (!spec || typeof spec !== "object") return undefined;
-      const keys = this.name !== this.os ? [this.name, this.os] : [this.os];
-      if (this.tv) keys.push("tv");
-      keys.push(this.desktop ? "desktop" : "mobile");
-      if (this.os !== "web") keys.push("native");
+      const keys = platform.name !== platform.os ? [platform.name, platform.os] : [platform.os];
+      if (platform.tv) keys.push("tv");
+      keys.push(platform.desktop ? "desktop" : "mobile");
+      if (platform.os !== "web") keys.push("native");
       keys.push("default");
       for (const key of keys) {
         const value = spec[key];

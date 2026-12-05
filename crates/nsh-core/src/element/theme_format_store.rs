@@ -137,7 +137,10 @@ fn every_value_type_is_stored_in_its_rust_type() {
         (BlurKind::Background, Points(8.0))
     );
     let outline = t.border("outline").unwrap();
-    assert_eq!(Color::from(outline.color), Color::from_srgb_u32(0x1122_33ff));
+    assert_eq!(
+        Color::from(outline.color),
+        Color::from_srgb_u32(0x1122_33ff)
+    );
     assert_eq!(outline.width, Points(1.0));
     assert_eq!(outline.style, crate::style::BorderStyle::Dashed);
     let fade = t.transition("fade").unwrap();
@@ -220,7 +223,10 @@ fn token_keys_and_get_as_read_every_value_type() {
     const FROST: TokenKey<crate::element::Blur> = TokenKey::new("frost");
     const OUTLINE: TokenKey<crate::element::Border> = TokenKey::new("outline");
     const FADE: TokenKey<crate::element::TransitionToken> = TokenKey::new("fade");
-    assert_eq!(t.key(INK).map(Color::from), Some(Color::from_srgb_u32(0x1122_33ff)));
+    assert_eq!(
+        t.key(INK).map(Color::from),
+        Some(Color::from_srgb_u32(0x1122_33ff))
+    );
     assert_eq!(t.key(CARD), Some(12.0));
     assert_eq!(t.key(CARD_POINTS), Some(Points(12.0)));
     assert!(t.key(FONT).is_some());
@@ -252,7 +258,10 @@ fn a_name_decides_nothing_about_a_type() {
             "stack": { "kind": "font", "value": "system-ui, sans-serif" }
         } }"##,
     );
-    assert_eq!(color(&t, "radius-tint"), Some(Color::from_srgb_u32(0xff00_00ff)));
+    assert_eq!(
+        color(&t, "radius-tint"),
+        Some(Color::from_srgb_u32(0xff00_00ff))
+    );
     assert_eq!(t.number("font-scale"), Some(1.2));
     assert_eq!(t.number("shadow-strength"), Some(0.4));
     // A font is read whole.
@@ -520,7 +529,10 @@ fn a_rust_activation_adds_and_removes_tokens_at_run_time() {
     c.commit();
     let names: Vec<&str> = c.tokens().names().collect();
     assert_eq!(names, ["shared", "added"]);
-    assert_eq!(color(c.tokens(), "added"), Some(Color::from_srgb_u32(0x00ff_00ff)));
+    assert_eq!(
+        color(c.tokens(), "added"),
+        Some(Color::from_srgb_u32(0x00ff_00ff))
+    );
     assert_eq!(c.tokens().get("a-only"), None);
     // The change set names both.
     let changed = &c.theme_changes().tokens;

@@ -300,6 +300,11 @@ pub(crate) fn popup_event(
     }
     *surface.input.window_root.borrow_mut() = window.cloned();
     let propagation = handle(surface, event);
+    if gives_input(event.event_type())
+        && let Some(clock) = event.surface().map(|s| s.frame_clock())
+    {
+        surface.input_given(&clock);
+    }
     use gdk::EventType as T;
     let ty = event.event_type();
     if !matches!(
@@ -321,6 +326,24 @@ pub(crate) fn popup_event(
         focus_native(&native);
     }
     glib::Propagation::Stop
+}
+
+/// Whether an event of `ty` is the user's input, whose answer the frame
+/// after it waits for ([`Surface::input_given`]).
+fn gives_input(ty: gdk::EventType) -> bool {
+    use gdk::EventType as T;
+    matches!(
+        ty,
+        T::MotionNotify
+            | T::ButtonPress
+            | T::ButtonRelease
+            | T::KeyPress
+            | T::KeyRelease
+            | T::Scroll
+            | T::TouchBegin
+            | T::TouchUpdate
+            | T::TouchEnd
+    )
 }
 
 /// The pointer left a window (or a popup of one of its overlays): nothing
@@ -1309,7 +1332,10 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
     }
     match action {
         Simulated::Down(x, y) => {
-            // Simulated drags carry no state: the button held is recorded.
+            // Simulated drags carry no state: the button held is recorded,
+            // and any earlier real GDK pointer device is cleared so
+            // `dock_dnd::start` does not hand a synthetic drag to `gdk::Drag`.
+            surface.input.last_device.borrow_mut().take();
             surface.input.button.set(Some(MouseButton::Left));
             down(surface, Key::Mouse, x, y, time, held);
         }

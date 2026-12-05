@@ -170,7 +170,9 @@ export async function mountPlayground(root: HTMLElement) {
       keymap.of([{ key: 'Mod-Enter', run: () => (run(), true) }]),
       EditorView.updateListener.of((update) => {
         if (!update.docChanged) return;
-        storage()?.setItem(STORAGE_KEY, update.state.doc.toString());
+        try {
+          storage()?.setItem(STORAGE_KEY, update.state.doc.toString());
+        } catch {}
         clearTimeout(timer);
         timer = window.setTimeout(run, RUN_DELAY);
       }),
@@ -184,11 +186,14 @@ export async function mountPlayground(root: HTMLElement) {
 
   async function pick(value: string) {
     const code = await demoSource(value);
+    if (select.value !== value) return;
     if (code !== null) replace(code);
     history.replaceState(null, '', `#demo=${encodeURIComponent(value)}`);
   }
   root.querySelector('[data-reset]')?.addEventListener('click', async () => {
-    const code = await demoSource(select.value);
+    const value = select.value;
+    const code = await demoSource(value);
+    if (select.value !== value) return;
     if (code !== null) replace(code);
   });
   root.querySelector('[data-run]')?.addEventListener('click', run);
@@ -206,6 +211,10 @@ export async function mountPlayground(root: HTMLElement) {
   darkToggle.addEventListener('click', () => {
     dark.checked = !dark.checked;
     frame?.contentWindow?.postMessage({ theme: dark.checked ? 'dark' : 'light' }, '*');
+  });
+  // A link opened in this tab changes only the hash, and the page does not load again.
+  window.addEventListener('hashchange', () => {
+    if (/^#(code|demo)=/.test(location.hash)) location.reload();
   });
 
   if (!frame) return;
