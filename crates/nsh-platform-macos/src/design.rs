@@ -318,9 +318,10 @@ fn window(
 /// Mission Control. No title bar: its context, which the tool draws, is
 /// its content alone.
 fn unseen(window: &NSWindow) {
-    let size = window
+    let raw = window
         .contentView()
         .map_or(NSSize::new(1.0, 1.0), |c| c.frame().size);
+    let size = NSSize::new(raw.width.max(1.0), raw.height.max(1.0));
     window.setStyleMask(objc2_app_kit::NSWindowStyleMask::Borderless);
     window.setContentSize(size);
     let alpha = std::env::var("NSH_DESIGN_ALPHA")
@@ -538,8 +539,31 @@ extern "C" fn deliver(_: *mut c_void) {
     loop {
         let next = INBOX.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         let Some(message) = next else { return };
-        input(mtm, &message);
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| input(mtm, &message)))
+        {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            eprintln!("nsh::design input delivery panicked: {msg}");
+        }
     }
+}
+
+/// The root `NshView`(s) hosted inside `content`: either `content` itself or
+/// its direct `NshView` subviews (an app window wraps its root `NshView` inside
+/// a plain container `NSView` in `crate::window::open`).
+fn root_views(content: &NSView) -> Vec<crate::view::NshView> {
+    if let Some(view) = crate::view::NshView::from_ns(content) {
+        return vec![view];
+    }
+    content
+        .subviews()
+        .iter()
+        .filter_map(|sub| crate::view::NshView::from_ns(&sub))
+        .collect()
 }
 
 fn set_window_live(mtm: MainThreadMarker, id: &str, active: bool) {
@@ -558,10 +582,10 @@ fn set_window_live(mtm: MainThreadMarker, id: &str, active: bool) {
         });
         sync_activity_token();
         if let Some((window, content, _)) = window(mtm, id) {
+            unseen(&window);
             TREATED.with_borrow_mut(|t| {
                 t.insert(window.windowNumber());
             });
-            unseen(&window);
             content.layoutSubtreeIfNeeded();
             if let Some(surface) = crate::surface::Surface::showing(&content) {
                 crate::sight::moved();
@@ -583,9 +607,18 @@ fn set_window_live(mtm: MainThreadMarker, id: &str, active: bool) {
                 t.remove(&window.windowNumber());
             });
             viewport(&content, frame, &Value::Null);
+            if !TRACKING.get() {
+                PRESSED.set(None);
+            }
+            let surface = crate::surface::Surface::showing(&content);
+            if let Some(surface) = surface.as_ref() {
+                for view in root_views(&content) {
+                    crate::input::window_hidden(surface, view.id());
+                }
+            }
             window.orderOut(None);
             crate::sight::moved();
-            if let Some(surface) = crate::surface::Surface::showing(&content) {
+            if let Some(surface) = surface {
                 surface.follow_windows();
             }
         }
@@ -677,14 +710,8 @@ fn viewport(content: &NSView, frame: NSRect, body: &Value) {
         };
         Some((rect, scale.clamp(0.01, 16.0)))
     })();
-    if let Some(view) = crate::view::NshView::from_ns(content) {
+    for view in root_views(content) {
         view.apply_design_viewport(&root_layer, parsed);
-    } else {
-        for sub in content.subviews().iter() {
-            if let Some(view) = crate::view::NshView::from_ns(&sub) {
-                view.apply_design_viewport(&root_layer, parsed);
-            }
-        }
     }
 }
 
@@ -712,6 +739,27 @@ fn now() -> f64 {
     NSProcessInfo::processInfo().systemUptime()
 }
 
+/// Creates a synthetic `MouseExited` tracking event. AppKit's
+/// `NSEvent::mouseEventWithType:` rejects `MouseExited` with
+/// `NSInternalInconsistencyException`, so enter/exit events must be built via
+/// `enterExitEventWithType:`.
+fn leave_event(in_window: NSPoint, window_number: isize) -> Option<Retained<NSEvent>> {
+    // SAFETY: synthetic tracking event with no tracking user data.
+    unsafe {
+        NSEvent::enterExitEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_trackingNumber_userData(
+            NSEventType::MouseExited,
+            in_window,
+            objc2_app_kit::NSEventModifierFlags::empty(),
+            now(),
+            window_number,
+            None,
+            0,
+            0,
+            null_mut(),
+        )
+    }
+}
+
 /// A mouse event given straight to a view: AppKit drops the mouse events
 /// it is asked to route to a window that ignores the mouse. The view that
 /// took the press gets the drags and the release, as AppKit would give
@@ -726,11 +774,24 @@ fn pointer(
     y: f64,
 ) {
     let (in_window, hit) = locate(content, frame, x, y);
+    if kind == "leave" {
+        let Some(event) = leave_event(in_window, window.windowNumber()) else {
+            return;
+        };
+        let roots = root_views(content);
+        if roots.is_empty() {
+            content.mouseExited(&event);
+        } else {
+            for view in roots {
+                view.ns().mouseExited(&event);
+            }
+        }
+        return;
+    }
     let (event_type, pressure) = match kind {
         "down" => (NSEventType::LeftMouseDown, 1.0),
         "up" => (NSEventType::LeftMouseUp, 0.0),
         "drag" => (NSEventType::LeftMouseDragged, 1.0),
-        "leave" => (NSEventType::MouseExited, 0.0),
         _ => (NSEventType::MouseMoved, 0.0),
     };
     let Some(event) = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
@@ -776,9 +837,6 @@ fn pointer(
             if let Some(view) = PRESSED.take() {
                 view.mouseUp(&event);
             }
-        }
-        "leave" => {
-            content.mouseExited(&event);
         }
         _ => {
             if let Some(hit) = hit {
@@ -888,5 +946,12 @@ mod tests {
             assert!(!is_window_live("picture:0"));
         }
         LIVE_WINDOWS.with_borrow_mut(HashSet::clear);
+    }
+
+    #[test]
+    fn leave_event_builds_mouse_exited_without_exception() {
+        let event = leave_event(NSPoint::new(-10_000.0, -10_000.0), 0)
+            .expect("synthetic MouseExited tracking event");
+        assert_eq!(event.r#type(), NSEventType::MouseExited);
     }
 }
