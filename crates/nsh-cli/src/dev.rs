@@ -117,7 +117,9 @@ pub(crate) struct DevSession {
     /// Directories `nsh.json`'s `"watch"` skips: events inside them are
     /// not the app's.
     watch_ignored: Vec<PathBuf>,
-    release: bool,
+    /// Whether this session serves minified release JS bundles instead of hot
+    /// bundles (`--release` outside design mode).
+    release_bundle: bool,
     /// The platform ID shared with the host for this run.
     app_id: Option<String>,
     server: DevServer,
@@ -259,16 +261,20 @@ impl DevSession {
             )?;
             server.serve_web(page, files);
         }
+        let release_bundle = use_release_bundle(
+            release,
+            std::env::var_os(nsh_core::runtime::design::SOCKET).as_deref(),
+        );
         let session = DevSession {
             entry,
             src_dir,
             watch_ignored,
-            release,
+            release_bundle,
             app_id: app_id.map(str::to_owned),
             server,
             devices,
             hot: Default::default(),
-            hot_cache: std::cell::RefCell::new(if release {
+            hot_cache: std::cell::RefCell::new(if release_bundle {
                 None
             } else {
                 nsh_bundler::HotCache::new().ok()
@@ -672,7 +678,7 @@ impl DevSession {
                 .clone()
                 .or_else(|| crate::package::app_id(&self.entry).ok())
         };
-        if self.release {
+        if self.release_bundle {
             match build::compile_with_context(
                 &self.entry,
                 true,
@@ -817,6 +823,16 @@ impl Drop for DevSession {
         // The server stops next.
         self.devices.closing.store(true, Ordering::Relaxed);
     }
+}
+
+/// Returns true only when `--release` is requested outside design mode.
+///
+/// Design-mode hosts (`NSH_DESIGN_SOCKET` non-empty) compile Rust with
+/// `[profile.design]` for speed, but MUST keep hot JS bundles (JSX source
+/// stamps, `__nsh_hot.component` wrappers, `propOverride`/`dev_override`,
+/// and HMR) so design tools can inspect and synchronize live elements.
+fn use_release_bundle(release: bool, design_socket: Option<&std::ffi::OsStr>) -> bool {
+    release && !design_socket.is_some_and(|v| !v.is_empty())
 }
 
 /// Converts resolved packaged assets into `(logical_path, disk_file)` pairs
@@ -2314,6 +2330,40 @@ mod tests {
 
         drop(live_watcher);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn use_release_bundle_false_when_not_release() {
+        assert!(!super::use_release_bundle(false, None));
+    }
+
+    #[test]
+    fn use_release_bundle_true_when_release_without_design_socket() {
+        assert!(super::use_release_bundle(true, None));
+    }
+
+    #[test]
+    fn use_release_bundle_true_when_release_with_empty_design_socket() {
+        assert!(super::use_release_bundle(
+            true,
+            Some(std::ffi::OsStr::new(""))
+        ));
+    }
+
+    #[test]
+    fn use_release_bundle_false_when_release_with_unix_design_socket() {
+        assert!(!super::use_release_bundle(
+            true,
+            Some(std::ffi::OsStr::new("/tmp/design.sock"))
+        ));
+    }
+
+    #[test]
+    fn use_release_bundle_false_when_release_with_tcp_design_socket() {
+        assert!(!super::use_release_bundle(
+            true,
+            Some(std::ffi::OsStr::new("tcp:127.0.0.1:45678"))
+        ));
     }
 
     #[test]

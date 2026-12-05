@@ -26,6 +26,12 @@ the generated workspace's `design` profile (release without LTO, incremental) in
 instead of a debug `describe` and a `release` host built apart. What packages ship keeps `release`
 (`docs/dev/tooling.md`, the Rust apps' generated workspace).
 
+Even with `--release`, whenever `NSH_DESIGN_SOCKET` is non-empty, `nsh dev` / `nsh run` optimizes
+the Rust host while keeping hot JS bundles (JSX source stamps, `__nsh_hot.component` wrappers,
+`propOverride` / `dev_override`, and HMR) so design tools can inspect, override, and synchronize
+live elements. Plain `--release` runs without `NSH_DESIGN_SOCKET` (or with it empty) continue to
+produce minified release JS bundles.
+
 ## The connection
 
 `nsh_core::runtime::design` keeps it, the same on every platform. One JSON object a line both ways:
