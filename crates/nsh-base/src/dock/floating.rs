@@ -698,10 +698,10 @@ pub(crate) fn drag_preview_popup_host(a: AreaCx) -> AnyElement {
             win.content(move || {
                 let win_ref = desktop::current_window();
                 popup_win_ref.replace(Some(win_ref.clone()));
-                coordinator::set_preview_window_node(a.id, win_ref.node_id());
+                coordinator::set_preview_window(a.id, Some(win_ref.clone()));
                 cleanup(move || {
                     popup_win_ref.try_with(|slot| *slot = None);
-                    coordinator::set_preview_window_node(a.id, None);
+                    coordinator::set_preview_window(a.id, None);
                 });
                 view()
                     .flex_1()
@@ -1149,10 +1149,10 @@ fn native_tear_off_ghost(a: AreaCx) -> AnyElement {
             win.content(move || {
                 let win_ref = desktop::current_window();
                 ghost_win_ref.replace(Some(win_ref.clone()));
-                coordinator::set_ghost_window_node(a.id, win_ref.node_id());
+                coordinator::set_ghost_window(a.id, Some(win_ref.clone()));
                 cleanup(move || {
                     ghost_win_ref.try_with(|slot| *slot = None);
-                    coordinator::set_ghost_window_node(a.id, None);
+                    coordinator::set_ghost_window(a.id, None);
                 });
                 view()
                     .flex_1()

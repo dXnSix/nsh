@@ -8285,19 +8285,25 @@ impl<M: TextEngine> Core<M> {
         // subtree re-resolve to `new_window`.
         self.components.executor.keys.borrow_mut().changed = true;
 
-        // Clear stale keyboard focus if the moved subtree held focus in the old window.
-        if let Some((fk, fid)) = self.focus
-            && self.is_within(fk, child)
-        {
-            let node = &mut self.nodes[fk as usize];
-            if node.states & (state::FOCUSED | state::FOCUS_VISIBLE) != 0 {
-                node.states &= !(state::FOCUSED | state::FOCUS_VISIBLE);
-                self.states_changed(fk);
+        // Clear stale keyboard focus if the moved subtree held focus in the old
+        // window (or if the focused node in the closing window was already
+        // released earlier in the same commit before `update_focus_within` ran).
+        if let Some((fk, fid)) = self.focus {
+            if self.nodes.get(fk as usize).is_none_or(|n| n.id != fid) {
+                self.focus = None;
+                self.blur_held = false;
+                self.focus_moved = true;
+            } else if self.is_within(fk, child) {
+                let node = &mut self.nodes[fk as usize];
+                if node.states & (state::FOCUSED | state::FOCUS_VISIBLE) != 0 {
+                    node.states &= !(state::FOCUSED | state::FOCUS_VISIBLE);
+                    self.states_changed(fk);
+                }
+                self.focus = None;
+                self.blur_held = false;
+                self.focus_moved = true;
+                self.commands.push((fid, Command::Blur));
             }
-            self.focus = None;
-            self.blur_held = false;
-            self.focus_moved = true;
-            self.commands.push((fid, Command::Blur));
         }
 
         // Clear active hover and pressed states across the moved subtree so the
@@ -8315,15 +8321,17 @@ impl<M: TextEngine> Core<M> {
                 self.states_changed(k);
             }
         }
-        let stale_impulses: Vec<Key> = self
+        let stale_impulses: Vec<(Key, NodeId)> = self
             .pressed_impulses
             .iter()
-            .map(|&(k, _, _)| k)
-            .filter(|&k| self.is_within(k, child))
+            .map(|&(k, id, _)| (k, id))
+            .filter(|&(k, id)| {
+                self.nodes.get(k as usize).is_none_or(|n| n.id != id) || self.is_within(k, child)
+            })
             .collect();
         if !stale_impulses.is_empty() {
             self.pressed_impulses
-                .retain(|&(k, _, _)| !stale_impulses.contains(&k));
+                .retain(|&(k, id, _)| !stale_impulses.contains(&(k, id)));
         }
         if !self.passed_hovers.is_empty() {
             let stale_ids: Vec<NodeId> = self

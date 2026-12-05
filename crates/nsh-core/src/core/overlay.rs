@@ -1230,7 +1230,10 @@ impl<M: TextEngine> Core<M> {
             if key == outer {
                 return true;
             }
-            key = self.nodes[key as usize].parent;
+            let Some(node) = self.nodes.get(key as usize) else {
+                return false;
+            };
+            key = node.parent;
         }
         false
     }

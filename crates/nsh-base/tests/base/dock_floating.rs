@@ -1170,6 +1170,173 @@ fn dragging_tab_from_inline_floating_window_back_to_dock_auto_removes_window() {
     assert!(!has_test_id(&app, "floating-window-float-1"));
 }
 
+#[component]
+fn NativeCrossWindowTabDragApp() -> impl IntoElement {
+    let layout = signal(DockAreaLayout::new(
+        DockLayout::h_split().child(DockLayout::tabs().panel("a").panel("b"), None),
+    ));
+    let area = component_ref::<DockArea>();
+    let float_opts = DockFloating::Options(
+        DockFloatingOptions::enabled()
+            .with_default_size(size(px(820.0), px(560.0)))
+            .with_window_drag_redock(false),
+    );
+
+    nsh_core::element::desktop::window()
+        .id("main")
+        .default_size(size(px(1440.0), px(900.0)))
+        .default_position(nsh_core::desktop::WindowPosition::At(point(
+            px(8.0),
+            px(1.0),
+        )))
+        .content(move || {
+            view()
+                .w(px(1440.0))
+                .h(px(900.0))
+                .flex_col()
+                .child(
+                    dock_area()
+                        .layout(move || layout.get())
+                        .title_bar(Some(DockTitleBarOptions::new(px(34.0))))
+                        .floating(float_opts.clone())
+                        .tab_bar_class("flex-row h-6")
+                        .render_tab(|tab: &DockTab| {
+                            view()
+                                .test_id(&format!("tab-{}", tab.panel))
+                                .w(px(93.0))
+                                .h(px(33.0))
+                                .child(text(format!("Tab {}", tab.panel)))
+                        })
+                        .render_drag_preview(|tab: &DockTab| {
+                            view()
+                                .test_id(&format!("drag-preview-{}", tab.panel))
+                                .w(px(73.0))
+                                .h(px(30.0))
+                                .child(text(format!("Preview {}", tab.panel)))
+                        })
+                        .render_panel(|p: &DockPanel| {
+                            view().flex_1().child(text(format!("Panel {}", p.id)))
+                        })
+                        .on_layout_change(move |n: &DockAreaLayout| layout.set(n.clone()))
+                        .component_ref(&area)
+                        .flex_1(),
+                )
+                .child(text(move || {
+                    format!("State {}", layout_summary(&layout.get()))
+                }))
+                .child(
+                    view()
+                        .test_id("float-b")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || {
+                            if let Some(api) = area.api::<DockAreaApi>() {
+                                let mut opts = DockFloatOptions::default();
+                                opts.bounds = Some(Bounds::new(
+                                    point(px(339.0), px(436.0)),
+                                    size(px(820.0), px(560.0)),
+                                ));
+                                api.float_panel("b".into(), Some(opts));
+                            }
+                        }),
+                )
+        })
+}
+
+#[test]
+fn dragging_tab_from_native_floating_window_onto_main_titlebar_redocks_and_closes_preview() {
+    let mut app = start_desktop(
+        Root::new::<NativeCrossWindowTabDragApp>(|| ()),
+        1440.0,
+        900.0,
+    );
+    app.press("id:float-b").unwrap();
+    app.wait_for("text:State Center=h([*a]) Float=float-1:[*b]:Normal")
+        .unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+
+    let float_win_id = app
+        .window_ids()
+        .unwrap()
+        .into_iter()
+        .find(|id| id.ends_with("-float-1"))
+        .expect("native floating window opened");
+
+    let float_bounds = app
+        .window_state(&float_win_id)
+        .unwrap()
+        .unwrap()
+        .content_bounds;
+    let main_bounds = app.window_state("main").unwrap().unwrap().content_bounds;
+    let tab_b = bounds_of(&app, "tab-b").center();
+    let tab_a = bounds_of(&app, "tab-a");
+
+    let target_main_screen = point(
+        main_bounds.origin.x + tab_a.right() + px(24.0),
+        main_bounds.origin.y + tab_a.origin.y + tab_a.size.height * 0.5,
+    );
+    let tab_b_screen = point(
+        float_bounds.origin.x + tab_b.x,
+        float_bounds.origin.y + tab_b.y,
+    );
+    let delta = point(
+        target_main_screen.x - tab_b_screen.x,
+        target_main_screen.y - tab_b_screen.y,
+    );
+
+    // 7a: short drag inside floating window opens preview popup and drop closes it cleanly.
+    app.drag_and_hold("id:tab-b", point(px(48.0), px(6.0)), DragOptions::default())
+        .unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    assert!(
+        app.window_ids()
+            .unwrap()
+            .iter()
+            .any(|id| id.starts_with("__dock-drag-preview-")),
+        "expected drag preview popup during 7a, windows={:?}",
+        app.window_ids().unwrap()
+    );
+    app.drop_held().unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    assert!(
+        !app.window_ids()
+            .unwrap()
+            .iter()
+            .any(|id| id.starts_with("__dock-drag-preview-")),
+        "drag preview popup must close after 7a drop, windows={:?}",
+        app.window_ids().unwrap()
+    );
+
+    // 7b: cross-window drag from floating window onto main y=0 top tab bar.
+    app.drag_and_hold("id:tab-b", delta, DragOptions::default())
+        .unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    assert!(
+        app.window_ids()
+            .unwrap()
+            .iter()
+            .any(|id| id.starts_with("__dock-drag-preview-")),
+        "expected drag preview popup during 7b, windows={:?}",
+        app.window_ids().unwrap()
+    );
+    app.drop_held().unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+
+    let after_ids = app.window_ids().unwrap();
+    assert!(
+        !after_ids
+            .iter()
+            .any(|id| id.starts_with("__dock-drag-preview-")),
+        "drag preview popup must close after 7b drop, windows={after_ids:?}"
+    );
+    app.wait_for("text:State Center=h([a *b])").unwrap();
+    assert_eq!(
+        app.window_ids().unwrap(),
+        vec!["main".to_string()],
+        "emptied floating window must close after 7b redock"
+    );
+}
+
 // --- 6. Live Verification Regressions (#48 / #49) ---------------------------
 
 #[component]

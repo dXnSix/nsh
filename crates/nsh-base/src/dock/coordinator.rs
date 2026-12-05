@@ -180,10 +180,11 @@ struct CoordinatorInner {
     next_area_id: u64,
     next_drag_id: u64,
     surfaces: Vec<SurfaceRegistration>,
-    /// Drag-ghost window `NodeId`s to exclude from `window_at_screen_point`.
-    ghost_nodes: HashMap<u64, nsh_core::NodeId>,
-    /// Compact drag-preview popup `NodeId`s to exclude from `window_at_screen_point`.
-    preview_nodes: HashMap<u64, nsh_core::NodeId>,
+    /// Drag-ghost windows to exclude from `window_at_screen_point` (resolved lazily
+    /// via `WindowRef::node_id()` because `win.content(...)` runs before mount).
+    ghost_windows: HashMap<u64, WindowRef>,
+    /// Compact drag-preview popup windows to exclude from `window_at_screen_point`.
+    preview_windows: HashMap<u64, WindowRef>,
     active_drag: Option<ActiveDrag>,
 }
 
@@ -301,9 +302,8 @@ pub(crate) fn find_area_for_floating(win_id: &str) -> Option<AreaCx> {
     None
 }
 
-/// Records or clears the native ghost window's `NodeId` so
-/// `window_at_screen_point` excludes it.
-pub(crate) fn set_ghost_window_node(area_id: u64, node: Option<nsh_core::NodeId>) {
+/// Records or clears the native ghost window so `window_at_screen_point` excludes it.
+pub(crate) fn set_ghost_window(area_id: u64, win: Option<WindowRef>) {
     let Some(global) = nsh_core::element::try_global::<DockCoordinatorGlobal>() else {
         return;
     };
@@ -311,19 +311,19 @@ pub(crate) fn set_ghost_window_node(area_id: u64, node: Option<nsh_core::NodeId>
         return;
     };
     let mut inner = c.inner.borrow_mut();
-    match node {
-        Some(n) => {
-            inner.ghost_nodes.insert(area_id, n);
+    match win {
+        Some(w) => {
+            inner.ghost_windows.insert(area_id, w);
         }
         None => {
-            inner.ghost_nodes.remove(&area_id);
+            inner.ghost_windows.remove(&area_id);
         }
     }
 }
 
-/// Records or clears the compact drag-preview popup window's `NodeId` so
+/// Records or clears the compact drag-preview popup window so
 /// `window_at_screen_point` excludes it.
-pub(crate) fn set_preview_window_node(area_id: u64, node: Option<nsh_core::NodeId>) {
+pub(crate) fn set_preview_window(area_id: u64, win: Option<WindowRef>) {
     let Some(global) = nsh_core::element::try_global::<DockCoordinatorGlobal>() else {
         return;
     };
@@ -331,12 +331,12 @@ pub(crate) fn set_preview_window_node(area_id: u64, node: Option<nsh_core::NodeI
         return;
     };
     let mut inner = c.inner.borrow_mut();
-    match node {
-        Some(n) => {
-            inner.preview_nodes.insert(area_id, n);
+    match win {
+        Some(w) => {
+            inner.preview_windows.insert(area_id, w);
         }
         None => {
-            inner.preview_nodes.remove(&area_id);
+            inner.preview_windows.remove(&area_id);
         }
     }
 }
@@ -1581,10 +1581,10 @@ fn update_drag_resolution(
         let mut inner = c.inner.borrow_mut();
         let exclude: Vec<nsh_core::NodeId> = {
             let mut ex: Vec<nsh_core::NodeId> = inner
-                .ghost_nodes
+                .ghost_windows
                 .values()
-                .chain(inner.preview_nodes.values())
-                .copied()
+                .chain(inner.preview_windows.values())
+                .filter_map(WindowRef::node_id)
                 .collect();
             if let Some(drag) = &inner.active_drag
                 && let ActiveDragKind::WindowHeader {
@@ -1642,6 +1642,12 @@ fn apply_resolution_now(
 ) {
     let outcome = {
         let mut inner = c.inner.borrow_mut();
+        let aux_nodes: Vec<nsh_core::NodeId> = inner
+            .ghost_windows
+            .values()
+            .chain(inner.preview_windows.values())
+            .filter_map(WindowRef::node_id)
+            .collect();
         let Some(drag) = inner.active_drag.as_mut() else {
             return;
         };
@@ -1659,7 +1665,7 @@ fn apply_resolution_now(
             && is_desktop()
             && !crate::terminal::is_terminal()
         {
-            resolve_with_screen(drag, pointer, screen_pt, modifiers)
+            resolve_with_screen(drag, pointer, screen_pt, modifiers, &aux_nodes)
         } else {
             resolve_local(drag, pointer, modifiers)
         };
@@ -1699,6 +1705,7 @@ fn apply_resolution_now(
                     active_drop.as_ref().map(|d| &d.surface),
                     pointer,
                     screen,
+                    &aux_nodes,
                 );
                 Some(ActiveDragPreview {
                     area_id: source_area.id,
@@ -1756,6 +1763,7 @@ fn resolve_with_screen(
     pointer: Point<Points>,
     screen_pt: Point<Points>,
     modifiers: Modifiers,
+    aux_nodes: &[nsh_core::NodeId],
 ) -> Option<(SurfaceId, AreaCx, DropAt)> {
     // If no participating surface has reported desktop window bounds, fall back
     // to window-local resolution (e.g. non-windowed or single-surface roots).
@@ -1776,7 +1784,7 @@ fn resolve_with_screen(
 
     // 1. Prefer exact OS z-order hit window when `window_at_screen_point` has answered.
     let target_window_node: Option<nsh_core::NodeId> = match drag.last_hit_window {
-        Some(Some(hit)) if Some(hit) != excluded_node => {
+        Some(Some(hit)) if Some(hit) != excluded_node && !aux_nodes.contains(&hit) => {
             // Confirm `screen_pt` is still inside that hit window's bounds if known
             // (or accept if bounds weren't reported yet).
             let still_inside = drag
@@ -2024,6 +2032,7 @@ fn resolve_preview_surface_and_local(
     resolved_surface: Option<&SurfaceId>,
     pointer: Point<Points>,
     screen: Option<Point<Points>>,
+    aux_nodes: &[nsh_core::NodeId],
 ) -> (Option<SurfaceId>, Point<Points>) {
     if let Some(target_sid) = resolved_surface {
         let local = if let Some(screen_pt) = screen
@@ -2049,7 +2058,7 @@ fn resolve_preview_surface_and_local(
             .all(|m| m.window_content_bounds.is_none())
     {
         let hit_node = match drag.last_hit_window {
-            Some(Some(hit)) => {
+            Some(Some(hit)) if !aux_nodes.contains(&hit) => {
                 let still_inside = drag
                     .measured
                     .iter()

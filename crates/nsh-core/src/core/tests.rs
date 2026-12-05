@@ -65836,6 +65836,129 @@ mod cross_window_drag_and_reparenting {
         );
     }
 
+    #[test]
+    fn render_slot_dock_back_with_released_focus_in_closing_window_does_not_panic() {
+        PANEL_KEY_HITS.with(|h| *h.borrow_mut() = 0);
+        FLOAT_SIGNAL.with(|s| *s.borrow_mut() = None);
+
+        let mut c = core();
+        c.set_environment(Environment {
+            os: Os::Windows,
+            ..Default::default()
+        });
+        let mut registry = Registry::new();
+        registry.register::<CrossWindowHost>();
+        registry.register::<PanelShortcut>();
+        c.set_components(registry);
+
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Component(std::any::type_name::<CrossWindowHost>().into()),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::RustProp(
+                        "renderPanel",
+                        Some(AnyValue::new(Some(Renderer::<String>::__js_of(
+                            "renderPanel",
+                            2,
+                        )))),
+                    ),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let _ = c.commit().unwrap();
+        let holder: NodeId = 100;
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: holder,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: holder,
+                    prop: Prop::ComponentRender("renderPanel\u{1f}panel-a".into()),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: holder,
+                    before: None,
+                },
+            ],
+        );
+        let _ = c.commit().unwrap();
+
+        // Tear off into floating window "float-1".
+        {
+            let _entered = c.components.runtime.enter();
+            FLOAT_SIGNAL.with(|s| s.borrow().unwrap().set(true));
+        }
+        let move_batch = c.commit().unwrap();
+        let float_win_id = move_batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Command {
+                    id,
+                    command: Command::Desktop(cmd),
+                } if matches!(cmd.as_ref(), DesktopCommand::OpenWindow(_)) => Some(*id),
+                _ => None,
+            })
+            .expect("float-1 window opened");
+        assert_eq!(c.key_window(c.key(holder).unwrap()), float_win_id);
+
+        // Focus a node belonging to the floating window itself (not inside `holder`)
+        // so closing the floating window releases the focused node before `flush_renders`
+        // runs `on_cross_window_move` for `holder`.
+        let float_content_id = c.nodes[c.key(float_win_id).unwrap() as usize]
+            .children
+            .first()
+            .map(|&k| c.nodes[k as usize].id)
+            .expect("floating window content node");
+        c.set_states(float_content_id, state::FOCUSED | state::PRESSED);
+        let _ = c.commit();
+        assert!(c.focus.is_some());
+
+        // Dock back into main window: must not panic on the released focus key,
+        // must detach & move `holder` cleanly back to ROOT_ID, and emit zero Unrender.
+        {
+            let _entered = c.components.runtime.enter();
+            FLOAT_SIGNAL.with(|s| s.borrow().unwrap().set(false));
+        }
+        let back_batch = c.commit().unwrap();
+        let mut events = Vec::new();
+        c.take_events(&mut events);
+        assert!(
+            !events.iter().any(|e| matches!(e, JsEvent::Unrender { .. })),
+            "docking back must never emit Unrender: {events:?}"
+        );
+        assert!(
+            c.focus.is_none(),
+            "stale focus from closed floating window must be cleared"
+        );
+        assert_eq!(c.key_window(c.key(holder).unwrap()), ROOT_ID);
+        assert!(
+            back_batch
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::Delete { id } if *id == float_win_id)),
+            "closing floating window must emit MountItem::Delete for float_win_id"
+        );
+    }
+
     #[component]
     fn DragEventsHost() -> impl IntoElement {
         main_window().on_move_drag(|e: &WindowMoveDragEvent| {
