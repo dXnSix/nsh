@@ -363,13 +363,11 @@ mod linux {
         let Some(gdk_surface) = window.surface() else {
             return;
         };
-        let device = crate::input::last_pointer_device(surface).or_else(|| {
-            gdk_surface
-                .display()
-                .default_seat()
-                .and_then(|seat| seat.pointer())
-        });
-        let Some(device) = device else {
+        // Require a real GDK pointer device from the active press: synthetic
+        // `nsh test` drags (`input::simulate`) have no OS pointer grab, so
+        // starting `gdk::Drag::begin` would park the synthetic pointer and
+        // swallow its subsequent synthetic Move/Up events.
+        let Some(device) = crate::input::last_pointer_device(surface) else {
             return;
         };
 

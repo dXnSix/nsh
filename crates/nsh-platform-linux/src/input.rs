@@ -1332,7 +1332,10 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
     }
     match action {
         Simulated::Down(x, y) => {
-            // Simulated drags carry no state: the button held is recorded.
+            // Simulated drags carry no state: the button held is recorded,
+            // and any earlier real GDK pointer device is cleared so
+            // `dock_dnd::start` does not hand a synthetic drag to `gdk::Drag`.
+            surface.input.last_device.borrow_mut().take();
             surface.input.button.set(Some(MouseButton::Left));
             down(surface, Key::Mouse, x, y, time, held);
         }
