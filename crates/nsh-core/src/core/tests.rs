@@ -6537,7 +6537,10 @@ fn an_input_takes_its_caret_and_selection_colors_apart() {
             _ => None,
         })
     };
-    let (red, blue) = (Color::from_srgb_u32(0xff00_00ff), Color::from_srgb_u32(0x0000_ffff));
+    let (red, blue) = (
+        Color::from_srgb_u32(0xff00_00ff),
+        Color::from_srgb_u32(0x0000_ffff),
+    );
     assert_eq!(
         colors(
             "",
@@ -9227,10 +9230,22 @@ fn shadow_layers_without_a_color_are_the_text_color() {
             .collect::<Vec<_>>()
     };
     let batch = c.commit().unwrap();
-    assert_eq!(colors(&batch), [Color::from_srgb_u32(0xff00_00ff), Color::from_srgb_u32(0x0000_ffff)]);
+    assert_eq!(
+        colors(&batch),
+        [
+            Color::from_srgb_u32(0xff00_00ff),
+            Color::from_srgb_u32(0x0000_ffff)
+        ]
+    );
     c.apply(class_op(2, "text-[#00ff00]")).unwrap();
     let batch = c.commit().unwrap();
-    assert_eq!(colors(&batch), [Color::from_srgb_u32(0x00ff_00ff), Color::from_srgb_u32(0x0000_ffff)]);
+    assert_eq!(
+        colors(&batch),
+        [
+            Color::from_srgb_u32(0x00ff_00ff),
+            Color::from_srgb_u32(0x0000_ffff)
+        ]
+    );
 }
 
 #[test]
@@ -10018,7 +10033,10 @@ fn glass_tint_updates_and_removal_keeps_effects() {
     };
     c.apply(style(Some("#ff0000"))).unwrap();
     let mounted = view_style_of(&c.commit().unwrap(), 2).unwrap();
-    assert_eq!(mounted.glass_tint_color, Some(Color::from_srgb_u32(0xff00_00ff)));
+    assert_eq!(
+        mounted.glass_tint_color,
+        Some(Color::from_srgb_u32(0xff00_00ff))
+    );
     assert_eq!(mounted.glass_effect, crate::GlassEffect::Regular);
     // A new color updates the native tint.
     c.apply(style(Some("#00ff00"))).unwrap();
@@ -10231,7 +10249,10 @@ fn the_apps_appearance_wins_over_the_systems() {
     let mut c = core();
     view_with_classes(&mut c, 2, "bg-white dark:bg-black");
     let background = |batch: &MountBatch| view_style_of(batch, 2).map(|s| s.background_color);
-    assert_eq!(background(&c.commit().unwrap()), Some(Color::from_srgb_u32(0xffff_ffff)));
+    assert_eq!(
+        background(&c.commit().unwrap()),
+        Some(Color::from_srgb_u32(0xffff_ffff))
+    );
     let appearance = |c: &mut Core<FakeEngine>, a| {
         apply(
             c,
@@ -10258,9 +10279,15 @@ fn the_apps_appearance_wins_over_the_systems() {
         ..Default::default()
     });
     appearance(&mut c, Appearance::Light);
-    assert_eq!(background(&c.commit().unwrap()), Some(Color::from_srgb_u32(0xffff_ffff)));
+    assert_eq!(
+        background(&c.commit().unwrap()),
+        Some(Color::from_srgb_u32(0xffff_ffff))
+    );
     appearance(&mut c, Appearance::System);
-    assert_eq!(background(&c.commit().unwrap()), Some(Color::from_srgb_u32(0x0000_00ff)));
+    assert_eq!(
+        background(&c.commit().unwrap()),
+        Some(Color::from_srgb_u32(0x0000_00ff))
+    );
 }
 
 #[test]
@@ -10272,12 +10299,18 @@ fn pointer_and_terminal_restyle_natively() {
         "bg-white pointer-fine:bg-black terminal:bg-red-500",
     );
     let background = |batch: &MountBatch| view_style_of(batch, 2).map(|s| s.background_color);
-    assert_eq!(background(&c.commit().unwrap()), Some(Color::from_srgb_u32(0xffff_ffff)));
+    assert_eq!(
+        background(&c.commit().unwrap()),
+        Some(Color::from_srgb_u32(0xffff_ffff))
+    );
     c.set_class_environment(crate::tailwind::ClassEnvironment {
         pointer: crate::tailwind::Pointer::Fine,
         ..Default::default()
     });
-    assert_eq!(background(&c.commit().unwrap()), Some(Color::from_srgb_u32(0x0000_00ff)));
+    assert_eq!(
+        background(&c.commit().unwrap()),
+        Some(Color::from_srgb_u32(0x0000_00ff))
+    );
     c.set_class_environment(crate::tailwind::ClassEnvironment {
         pointer: crate::tailwind::Pointer::Fine,
         terminal: true,
@@ -10818,7 +10851,10 @@ fn host_foreground_is_inherited_without_resizing_the_viewport() {
                 colors[index] = Some(text.spans[0].style.color);
             }
         }
-        assert_eq!(colors, [Some(inherited), Some(Color::from_srgb_u32(0x0000_ffff))]);
+        assert_eq!(
+            colors,
+            [Some(inherited), Some(Color::from_srgb_u32(0x0000_ffff))]
+        );
         assert_eq!(c.measure(2).unwrap().frame, rect(0.0, 0.0, 320.0, 480.0));
     }
 }
@@ -11277,8 +11313,14 @@ fn selection_classes_reach_the_texts_inside() {
     };
     // Tailwind's `& *::selection`: the view's reaches the texts in it; a
     // text's own wins.
-    assert_eq!(highlight(&batch, 3), Some(Some(Color::from_srgb_u32(0xfb2c_36ff))));
-    assert_eq!(highlight(&batch, 5), Some(Some(Color::from_srgb_u32(0x2b7f_ffff))));
+    assert_eq!(
+        highlight(&batch, 3),
+        Some(Some(Color::from_srgb_u32(0xfb2c_36ff)))
+    );
+    assert_eq!(
+        highlight(&batch, 5),
+        Some(Some(Color::from_srgb_u32(0x2b7f_ffff)))
+    );
     c.apply(class_op(2, "")).unwrap();
     let batch = c.commit().unwrap();
     assert_eq!(highlight(&batch, 3), Some(None));
@@ -11324,15 +11366,28 @@ fn a_view_selection_color_reaches_the_texts_inside() {
             _ => None,
         })
     };
-    assert_eq!(highlight(&batch, 3), Some(Some(Color::from_srgb_u32(0x00ff_00ff))));
-    assert_eq!(highlight(&batch, 5), Some(Some(Color::from_srgb_u32(0x2b7f_ffff))));
+    assert_eq!(
+        highlight(&batch, 3),
+        Some(Some(Color::from_srgb_u32(0x00ff_00ff)))
+    );
+    assert_eq!(
+        highlight(&batch, 5),
+        Some(Some(Color::from_srgb_u32(0x2b7f_ffff)))
+    );
     // Changing the view's reaches them; without it the class's is left.
-    c.apply(view_color(Some(Color::from_srgb_u32(0x0000_ffff)))).unwrap();
+    c.apply(view_color(Some(Color::from_srgb_u32(0x0000_ffff))))
+        .unwrap();
     let batch = c.commit().unwrap();
-    assert_eq!(highlight(&batch, 3), Some(Some(Color::from_srgb_u32(0x0000_ffff))));
+    assert_eq!(
+        highlight(&batch, 3),
+        Some(Some(Color::from_srgb_u32(0x0000_ffff)))
+    );
     c.apply(view_color(None)).unwrap();
     let batch = c.commit().unwrap();
-    assert_eq!(highlight(&batch, 3), Some(Some(Color::from_srgb_u32(0xfb2c_36ff))));
+    assert_eq!(
+        highlight(&batch, 3),
+        Some(Some(Color::from_srgb_u32(0xfb2c_36ff)))
+    );
 }
 
 #[test]
@@ -12255,7 +12310,11 @@ fn pressed_style_and_aria_variants_follow_the_accessibility_state() {
         apply(&mut c, vec![state(pressed(off))]);
         let batch = c.commit().unwrap();
         let toggle = view_style_of(&batch, 2).unwrap();
-        assert_eq!(toggle.background_color, Color::from_srgb_u32(0xe4e4_e7ff), "{off:?}");
+        assert_eq!(
+            toggle.background_color,
+            Color::from_srgb_u32(0xe4e4_e7ff),
+            "{off:?}"
+        );
         assert_eq!(toggle.opacity, 1.0, "{off:?}");
         apply(&mut c, vec![state(pressed(Some(Checked::True)))]);
         c.commit().unwrap();
@@ -14101,7 +14160,11 @@ fn texts_inside_attachments_take_the_color_of_the_text_around() {
             _ => None,
         })
     };
-    let (red, green, blue) = (Color::from_srgb_u32(0xff00_00ff), Color::from_srgb_u32(0x00ff_00ff), Color::from_srgb_u32(0x0000_ffff));
+    let (red, green, blue) = (
+        Color::from_srgb_u32(0xff00_00ff),
+        Color::from_srgb_u32(0x00ff_00ff),
+        Color::from_srgb_u32(0x0000_ffff),
+    );
     let batch = c.commit().unwrap();
     let chip = style_of(&batch, 7).expect("the chip's text");
     assert_eq!(chip.color, red);
@@ -24982,7 +25045,9 @@ mod painter {
         assert_eq!(styled.ops[0], CanvasOp::FillStyle(Paint::Color(green)));
         assert_eq!(
             styled.ops[1],
-            CanvasOp::StrokeStyle(Paint::Color(crate::style::Color::from_srgb_u32(0xff00_00ff)))
+            CanvasOp::StrokeStyle(Paint::Color(crate::style::Color::from_srgb_u32(
+                0xff00_00ff
+            )))
         );
         assert_eq!(styled.ops[2], CanvasOp::LineWidth(Num::Const(3.0)));
         assert_eq!(styled.ops[3], CanvasOp::LineDash([px(2.0), px(1.0)].into()));
@@ -25042,7 +25107,10 @@ mod painter {
                 _ => None,
             })
             .collect();
-        assert_eq!(fills[0], Paint::Color(crate::style::Color::from_srgb_u32(0x00ff_00ff)));
+        assert_eq!(
+            fills[0],
+            Paint::Color(crate::style::Color::from_srgb_u32(0x00ff_00ff))
+        );
         let Paint::Gradient(g) = &fills[1] else {
             panic!("{fills:?}")
         };
@@ -28231,12 +28299,18 @@ mod views {
         let batch = c.commit().unwrap();
         let host = root_host(&batch);
         let style = view_style_of(&batch, host).unwrap();
-        assert_eq!(style.background_color, crate::style::Color::from_srgb_u32(0x0000_ffff));
+        assert_eq!(
+            style.background_color,
+            crate::style::Color::from_srgb_u32(0x0000_ffff)
+        );
         assert_eq!(style.opacity, 1.0);
         c.component_event(host, EventKind::Press, &EventPayload::None);
         let batch = c.commit().unwrap();
         let style = view_style_of(&batch, host).unwrap();
-        assert_eq!(style.background_color, crate::style::Color::from_srgb_u32(0xff00_00ff));
+        assert_eq!(
+            style.background_color,
+            crate::style::Color::from_srgb_u32(0xff00_00ff)
+        );
         assert_eq!(style.opacity, 0.5);
         let _ = Rc::new(());
     }
@@ -29361,7 +29435,10 @@ mod views {
         };
         let background =
             |batch: &MountBatch, id| view_style_of(batch, id).map(|s| s.background_color);
-        assert_eq!(background(&batch, plain), Some(crate::Color::from_srgb_u32(0x0000ffff)));
+        assert_eq!(
+            background(&batch, plain),
+            Some(crate::Color::from_srgb_u32(0x0000ffff))
+        );
         assert_eq!(
             background(&batch, selected),
             Some(crate::Color::from_srgb_u32(0x00ff00ff)),
@@ -29370,11 +29447,18 @@ mod views {
         c.set_states(plain, PRESSED | HOVERED);
         let batch = c.commit().unwrap();
         let style = view_style_of(&batch, plain).expect("restyled");
-        assert_eq!(style.background_color, crate::Color::from_srgb_u32(0xff0000ff), "active:");
+        assert_eq!(
+            style.background_color,
+            crate::Color::from_srgb_u32(0xff0000ff),
+            "active:"
+        );
         assert_eq!(style.opacity, 0.5, "hover:");
         c.set_states(plain, 0);
         let batch = c.commit().unwrap();
-        assert_eq!(background(&batch, plain), Some(crate::Color::from_srgb_u32(0x0000ffff)));
+        assert_eq!(
+            background(&batch, plain),
+            Some(crate::Color::from_srgb_u32(0x0000ffff))
+        );
     }
 
     /// A key a test names: the id goes on the key's root, as TSX's
@@ -29579,16 +29663,28 @@ mod views {
             })
         };
         let first = config(&c.commit().unwrap()).expect("a screen");
-        assert_eq!(first.background_color, Some(crate::Color::from_srgb_u32(0xffffffff)));
-        assert_eq!(first.title_color, Some(crate::Color::from_srgb_u32(0x00ff00ff)));
-        assert_eq!(first.tint_color, Some(crate::Color::from_srgb_u32(0x0000ffff)));
+        assert_eq!(
+            first.background_color,
+            Some(crate::Color::from_srgb_u32(0xffffffff))
+        );
+        assert_eq!(
+            first.title_color,
+            Some(crate::Color::from_srgb_u32(0x00ff00ff))
+        );
+        assert_eq!(
+            first.tint_color,
+            Some(crate::Color::from_srgb_u32(0x0000ffff))
+        );
         // Dark appearance: the theme color switches natively.
         c.set_class_environment(crate::tailwind::ClassEnvironment {
             dark: true,
             ..Default::default()
         });
         let dark = config(&c.commit().unwrap()).expect("restyled");
-        assert_eq!(dark.background_color, Some(crate::Color::from_srgb_u32(0x000000ff)));
+        assert_eq!(
+            dark.background_color,
+            Some(crate::Color::from_srgb_u32(0x000000ff))
+        );
     }
 
     /// A screen whose header hairline follows `SHADOW`.
@@ -40024,6 +40120,98 @@ fn an_overlay_a_press_outside_leaves_open_does_not_take_secondary_clicks() {
         i,
         MountItem::Events { id: ROOT_ID, events } if events.contains(EventKind::PressOutside)
     )));
+}
+
+#[test]
+fn a_passive_overlay_dismisses_on_secondary_click_without_blocking_context_menus() {
+    use StyleValue::Number;
+    let mut c = core();
+    // 2: trigger/anchor, 14: child inside trigger, 4: passive hover overlay,
+    // 12: child inside passive overlay, 8: unrelated outside view.
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    add(&mut c, 14, Tag::View, 2, &[]);
+    add(&mut c, 4, Tag::Overlay, 2, &[]);
+    add(&mut c, 12, Tag::View, 4, &[]);
+    add(&mut c, 8, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(
+                4,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Content(2)),
+            ),
+            overlay_prop(4, crate::OverlayProp::Passive(true)),
+            Op::Listen {
+                id: 4,
+                event: EventKind::PressOutside,
+                enabled: true,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    // Passive overlays do not add `PressOutside` to the host root and do not
+    // consume secondary clicks as dismiss-only.
+    assert!(!c.closes_on_press_outside(4));
+    assert!(!batch.items.iter().any(|i| matches!(
+        i,
+        MountItem::Events { id: ROOT_ID, events } if events.contains(EventKind::PressOutside)
+    )));
+
+    let menu = crate::ContextMenuEvent::new(
+        point(px(1.0), px(2.0)),
+        point(px(5.0), px(10.0)),
+        Default::default(),
+        Some(crate::PointerType::Mouse),
+    );
+    // Right-clicking outside (8) OR on the trigger (2) / trigger child (14)
+    // still notifies the passive overlay to dismiss, while right-clicking
+    // inside the passive overlay itself (4, 12) leaves it open.
+    for (id, expects_press_outside) in [(8, true), (2, true), (14, true), (4, false), (12, false)] {
+        let events = c.context_menu_presses_outside(id, &menu);
+        let dismissed = events.iter().any(|(at, _)| *at == 4);
+        assert_eq!(dismissed, expects_press_outside, "node {id}");
+        // None of the passive overlay events mark the secondary click as
+        // dismiss-only, so the underlying view still receives `onContextMenu`.
+        assert!(
+            !events
+                .iter()
+                .any(|&(overlay, _)| c.closes_on_press_outside(overlay)),
+            "passive overlay must not block context menu on node {id}"
+        );
+    }
+
+    // Adding a normal non-passive overlay marks the root and blocks context
+    // menus again (dismiss-only), while still notifying both overlays.
+    add(&mut c, 20, Tag::Overlay, 8, &[]);
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(
+                20,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(8)),
+            ),
+            Op::Listen {
+                id: 20,
+                event: EventKind::PressOutside,
+                enabled: true,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert!(c.closes_on_press_outside(20));
+    assert!(!c.closes_on_press_outside(4));
+    assert!(batch.items.iter().any(|i| matches!(
+        i,
+        MountItem::Events { id: ROOT_ID, events } if events.contains(EventKind::PressOutside)
+    )));
+    let events = c.context_menu_presses_outside(ROOT_ID, &menu);
+    assert!(events.iter().any(|(at, _)| *at == 4));
+    assert!(events.iter().any(|(at, _)| *at == 20));
+    assert!(
+        events
+            .iter()
+            .any(|&(overlay, _)| c.closes_on_press_outside(overlay))
+    );
 }
 
 #[test]
@@ -57488,7 +57676,9 @@ mod theme_scope {
             .items
             .iter()
             .filter_map(|i| match i {
-                MountItem::ViewStyle { style, .. } if style.background_color != Color::from_srgb_u32(0) => {
+                MountItem::ViewStyle { style, .. }
+                    if style.background_color != Color::from_srgb_u32(0) =>
+                {
                     Some(style.background_color)
                 }
                 _ => None,
@@ -57700,8 +57890,14 @@ mod scope_tokens {
         let violet = with_primary(&c, VIOLET);
         scope(&mut c, 2, violet);
         let batch = c.commit().unwrap();
-        assert_eq!(background(&batch, 5), Some(Color::from_srgb_u32(0x0000_ffff)));
-        assert_eq!(background(&batch, 4), Some(Color::from_srgb_u32(0x00ff_00ff)));
+        assert_eq!(
+            background(&batch, 5),
+            Some(Color::from_srgb_u32(0x0000_ffff))
+        );
+        assert_eq!(
+            background(&batch, 4),
+            Some(Color::from_srgb_u32(0x00ff_00ff))
+        );
         assert!(background(&batch, 3).is_none_or(|color| color == VIOLET));
         // `border` is the surface's again in the scope: its list is shared.
         let (shared, _) = c.tailwind.get("bg-border");
@@ -57817,7 +58013,9 @@ mod theme_scope_tokens {
             .items
             .iter()
             .filter_map(|i| match i {
-                MountItem::ViewStyle { style, .. } if style.background_color != Color::from_srgb_u32(0) => {
+                MountItem::ViewStyle { style, .. }
+                    if style.background_color != Color::from_srgb_u32(0) =>
+                {
                     Some(style.background_color)
                 }
                 _ => None,
@@ -59509,7 +59707,10 @@ fn svg_drawn_as_an_image_carries_its_text_color() {
         })
     };
     let batch = c.commit().unwrap();
-    assert_eq!(color_of(&batch, 3), Some(Some(Color::from_srgb_u32(0xfb2c_36ff))));
+    assert_eq!(
+        color_of(&batch, 3),
+        Some(Some(Color::from_srgb_u32(0xfb2c_36ff)))
+    );
     assert_eq!(color_of(&batch, 4), Some(None));
     // The ancestor's color changes: the svg's is sent again.
     c.apply(class_op(2, "text-blue-500")).unwrap();
@@ -62357,12 +62558,12 @@ mod download_decisions {
 #[path = "reconciliation_tests.rs"]
 mod reconciliation_cleanup;
 
+#[path = "component_host_tests.rs"]
+mod component_host;
 #[path = "replaced_component_tests.rs"]
 mod replaced_component;
 #[path = "slot_place_tests.rs"]
 mod slot_place_in_nested_content;
-#[path = "component_host_tests.rs"]
-mod component_host;
 
 // Structural variants share positions without changing immediate restyling.
 mod positional_regressions {
@@ -62701,8 +62902,14 @@ mod positional_regressions {
 
         // The sole element in the second parent is still both first and last.
         let only = &c.nodes[c.key(6).unwrap() as usize];
-        assert_eq!(only.view_style.background_color, Color::from_srgb_u32(0x2b7f_ffff));
-        assert_eq!(only.text_style.color, Some(Color::from_srgb_u32(0xffff_ffff)));
+        assert_eq!(
+            only.view_style.background_color,
+            Color::from_srgb_u32(0x2b7f_ffff)
+        );
+        assert_eq!(
+            only.text_style.color,
+            Some(Color::from_srgb_u32(0xffff_ffff))
+        );
     }
 
     #[test]
@@ -65427,9 +65634,9 @@ mod cross_window_drag_and_reparenting {
         let mut events = Vec::new();
         c.take_events(&mut events);
         assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, JsEvent::Render { host: 2, key, .. } if key.as_ref() == "panel-a")),
+            events.iter().any(
+                |e| matches!(e, JsEvent::Render { host: 2, key, .. } if key.as_ref() == "panel-a")
+            ),
             "expected initial Render event for panel-a, got {events:?}"
         );
 
@@ -65502,7 +65709,10 @@ mod cross_window_drag_and_reparenting {
         );
 
         // Put focus, hover, and pressed state on `inner_input` while docked in Window A.
-        c.set_states(inner_input, state::FOCUSED | state::HOVERED | state::PRESSED);
+        c.set_states(
+            inner_input,
+            state::FOCUSED | state::HOVERED | state::PRESSED,
+        );
         let _ = c.commit();
         assert!(c.focus.is_some());
         let inner_key = c.key(inner_input).unwrap();
@@ -65541,7 +65751,10 @@ mod cross_window_drag_and_reparenting {
         assert_eq!(c.key_window(holder_key), float_win_id);
 
         // 3. Stale focus, hover, and press were cleared on the moved subtree, and Blur sent!
-        assert!(c.focus.is_none(), "stale focus must be cleared on cross-window move");
+        assert!(
+            c.focus.is_none(),
+            "stale focus must be cleared on cross-window move"
+        );
         assert_eq!(c.nodes[inner_key as usize].states & state::FOCUSED, 0);
         assert_eq!(c.nodes[inner_key as usize].states & state::HOVERED, 0);
         assert_eq!(c.nodes[inner_key as usize].states & state::PRESSED, 0);
@@ -65623,14 +65836,135 @@ mod cross_window_drag_and_reparenting {
         );
     }
 
+    #[test]
+    fn render_slot_dock_back_with_released_focus_in_closing_window_does_not_panic() {
+        PANEL_KEY_HITS.with(|h| *h.borrow_mut() = 0);
+        FLOAT_SIGNAL.with(|s| *s.borrow_mut() = None);
+
+        let mut c = core();
+        c.set_environment(Environment {
+            os: Os::Windows,
+            ..Default::default()
+        });
+        let mut registry = Registry::new();
+        registry.register::<CrossWindowHost>();
+        registry.register::<PanelShortcut>();
+        c.set_components(registry);
+
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Component(std::any::type_name::<CrossWindowHost>().into()),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::RustProp(
+                        "renderPanel",
+                        Some(AnyValue::new(Some(Renderer::<String>::__js_of(
+                            "renderPanel",
+                            2,
+                        )))),
+                    ),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let _ = c.commit().unwrap();
+        let holder: NodeId = 100;
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: holder,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: holder,
+                    prop: Prop::ComponentRender("renderPanel\u{1f}panel-a".into()),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: holder,
+                    before: None,
+                },
+            ],
+        );
+        let _ = c.commit().unwrap();
+
+        // Tear off into floating window "float-1".
+        {
+            let _entered = c.components.runtime.enter();
+            FLOAT_SIGNAL.with(|s| s.borrow().unwrap().set(true));
+        }
+        let move_batch = c.commit().unwrap();
+        let float_win_id = move_batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Command {
+                    id,
+                    command: Command::Desktop(cmd),
+                } if matches!(cmd.as_ref(), DesktopCommand::OpenWindow(_)) => Some(*id),
+                _ => None,
+            })
+            .expect("float-1 window opened");
+        assert_eq!(c.key_window(c.key(holder).unwrap()), float_win_id);
+
+        // Focus a node belonging to the floating window itself (not inside `holder`)
+        // so closing the floating window releases the focused node before `flush_renders`
+        // runs `on_cross_window_move` for `holder`.
+        let float_content_id = c.nodes[c.key(float_win_id).unwrap() as usize]
+            .children
+            .first()
+            .map(|&k| c.nodes[k as usize].id)
+            .expect("floating window content node");
+        c.set_states(float_content_id, state::FOCUSED | state::PRESSED);
+        let _ = c.commit();
+        assert!(c.focus.is_some());
+
+        // Dock back into main window: must not panic on the released focus key,
+        // must detach & move `holder` cleanly back to ROOT_ID, and emit zero Unrender.
+        {
+            let _entered = c.components.runtime.enter();
+            FLOAT_SIGNAL.with(|s| s.borrow().unwrap().set(false));
+        }
+        let back_batch = c.commit().unwrap();
+        let mut events = Vec::new();
+        c.take_events(&mut events);
+        assert!(
+            !events.iter().any(|e| matches!(e, JsEvent::Unrender { .. })),
+            "docking back must never emit Unrender: {events:?}"
+        );
+        assert!(
+            c.focus.is_none(),
+            "stale focus from closed floating window must be cleared"
+        );
+        assert_eq!(c.key_window(c.key(holder).unwrap()), ROOT_ID);
+        assert!(
+            back_batch
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::Delete { id } if *id == float_win_id)),
+            "closing floating window must emit MountItem::Delete for float_win_id"
+        );
+    }
+
     #[component]
     fn DragEventsHost() -> impl IntoElement {
         main_window().on_move_drag(|e: &WindowMoveDragEvent| {
             DRAG_LOG.with(|log| {
-                log.borrow_mut().push(format!(
-                    "main:move:{:?}:alt={}",
-                    e.phase, e.modifiers.alt
-                ))
+                log.borrow_mut()
+                    .push(format!("main:move:{:?}:alt={}", e.phase, e.modifiers.alt))
             });
         });
         main_window().on_dock_drag(|e: &WindowDockDragEvent| {
@@ -65659,9 +65993,8 @@ mod cross_window_drag_and_reparenting {
                 .content(|| {
                     let this = current_window();
                     this.on_move_drag(|e| {
-                        DRAG_LOG.with(|log| {
-                            log.borrow_mut().push(format!("ref:move:{:?}", e.phase))
-                        });
+                        DRAG_LOG
+                            .with(|log| log.borrow_mut().push(format!("ref:move:{:?}", e.phase)));
                     });
                     this.on_dock_drag(|e| {
                         DRAG_LOG.with(|log| {
@@ -65925,7 +66258,10 @@ mod cross_window_drag_and_reparenting {
             }],
         }));
         c.component_event(ROOT_ID, EventKind::Touch, &touch);
-        assert_eq!(RESPONDER_SCREEN.with(|s| *s.borrow()), Some(Some(screen_pt)));
+        assert_eq!(
+            RESPONDER_SCREEN.with(|s| *s.borrow()),
+            Some(Some(screen_pt))
+        );
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]

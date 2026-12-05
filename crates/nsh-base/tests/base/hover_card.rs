@@ -552,3 +552,101 @@ fn a_disabled_toolbar_leaves_its_hover_cards_buttons_enabled() {
     app.press("text:Apply").unwrap();
     app.wait_for("text:reached:Apply").unwrap();
 }
+
+/// A hover card whose trigger, card content, and an outside view all listen to
+/// `onContextMenu`.
+#[component]
+fn HoverContextMenuScreen() -> impl IntoElement {
+    let menus = signal(Vec::<&'static str>::new());
+    let changes = signal(Vec::<String>::new());
+    let note = move |who: &'static str| {
+        move |_: &ContextMenuEvent| {
+            menus.update(|m| m.push(who));
+        }
+    };
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            hover_card()
+                .open_delay(0.0)
+                .close_delay(300.0)
+                .offset(px(4.0))
+                .on_open_change(move |e: &HoverCardEvent| {
+                    if let HoverCardEvent::OpenChange(open, reason) = e {
+                        changes.update(|c| c.push(format!("{open}:{reason:?}")));
+                    }
+                })
+                .trigger(
+                    view()
+                        .test_id("trigger")
+                        .w(px(100.0))
+                        .h(px(30.0))
+                        .on_context_menu(note("trigger"))
+                        .child(text("@ada")),
+                )
+                .child(
+                    view()
+                        .test_id("card")
+                        .w(px(200.0))
+                        .h(px(80.0))
+                        .on_context_menu(note("card"))
+                        .child(text("Ada Lovelace")),
+                ),
+        )
+        .child(
+            view()
+                .test_id("away")
+                .w(px(100.0))
+                .h(px(40.0))
+                .on_context_menu(note("away"))
+                .child(text("Away")),
+        )
+        .child(text(move || format!("Menus: {}", menus.get().join(","))))
+        .child(text(move || {
+            format!("Changes: {}", changes.get().join(" "))
+        }))
+}
+
+#[test]
+fn right_clicking_a_hover_card_trigger_fires_context_menu_and_closes_the_card() {
+    let (mut app, _) = start_root(nsh_testing::windowed_root::<HoverContextMenuScreen>(), true);
+    app.hover("id:trigger").unwrap();
+    app.wait_for("Ada Lovelace").unwrap();
+    app.right_click("id:trigger").unwrap();
+    app.wait_for("text:Menus: trigger").unwrap();
+    assert!(
+        !app.shows("Ada Lovelace"),
+        "hover card closes on first right-click of its trigger"
+    );
+    app.wait_for("Changes: true:Hover false:PressOutside")
+        .unwrap();
+}
+
+#[test]
+fn right_clicking_outside_an_open_hover_card_fires_context_menu_and_closes_the_card() {
+    let (mut app, _) = start_root(nsh_testing::windowed_root::<HoverContextMenuScreen>(), true);
+    app.hover("id:trigger").unwrap();
+    app.wait_for("Ada Lovelace").unwrap();
+    app.right_click("id:away").unwrap();
+    app.wait_for("text:Menus: away").unwrap();
+    assert!(
+        !app.shows("Ada Lovelace"),
+        "hover card closes on first right-click outside"
+    );
+    app.wait_for("Changes: true:Hover false:PressOutside")
+        .unwrap();
+}
+
+#[test]
+fn right_clicking_inside_a_hover_card_fires_its_context_menu_without_closing_it() {
+    let (mut app, _) = start_root(nsh_testing::windowed_root::<HoverContextMenuScreen>(), true);
+    app.hover("id:trigger").unwrap();
+    app.wait_for("Ada Lovelace").unwrap();
+    app.right_click("id:card").unwrap();
+    app.wait_for("text:Menus: card").unwrap();
+    assert!(
+        app.shows("Ada Lovelace"),
+        "right-clicking inside the hover card keeps it open"
+    );
+}

@@ -2719,6 +2719,14 @@ pub enum OverlayProp {
     #[doc(hidden)]
     #[prop(reset = OverlayProp::StaysOpen(false))]
     StaysOpen(bool),
+    /// Internal (components): a passive hover overlay (`nsh-base`'s
+    /// `HoverCard`) whose `onPressOutside` dismisses it without blocking
+    /// secondary clicks underneath: a secondary click outside the overlay
+    /// (including on its anchor/trigger) fires `onPressOutside` on it and
+    /// still dispatches `onContextMenu` to the clicked view.
+    #[doc(hidden)]
+    #[prop(reset = OverlayProp::Passive(false))]
+    Passive(bool),
 }
 
 /// Input for a web view's page, delivered as the user's hands give it: the

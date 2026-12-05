@@ -329,6 +329,56 @@ impl DockTarget {
     }
 }
 
+/// Configuration for integrated Obsidian-style `y = 0` top-edge tab bars on
+/// [`DockArea`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct DockTitleBarOptions {
+    /// Height in points for top-edge tab bars (typically `win.titleBar().height`).
+    pub height: Points,
+    /// Reserved top-left inset in points relative to the `DockArea`'s own left edge
+    /// (e.g. macOS traffic lights minus any leading sidebar/rail width).
+    #[prop(skip_none)]
+    pub left_inset: Option<Points>,
+    /// Reserved top-right inset in points relative to the `DockArea`'s own right edge
+    /// (e.g. Windows/Linux caption buttons).
+    #[prop(skip_none)]
+    pub right_inset: Option<Points>,
+}
+
+impl DockTitleBarOptions {
+    /// Creates title-bar options with `height` and no corner insets.
+    pub fn new(height: Points) -> Self {
+        Self {
+            height,
+            left_inset: None,
+            right_inset: None,
+        }
+    }
+
+    /// Sets the reserved top-left inset in points.
+    pub fn with_left_inset(mut self, inset: Points) -> Self {
+        self.left_inset = Some(inset);
+        self
+    }
+
+    /// Sets the reserved top-right inset in points.
+    pub fn with_right_inset(mut self, inset: Points) -> Self {
+        self.right_inset = Some(inset);
+        self
+    }
+}
+
+/// Surface-scoped title-bar geometry context provided by `area_view` (main
+/// surface) and `native_floating_window` (each floating OS window) so top-edge
+/// tab bars compute exact corner-inset avoidance relative to their own surface.
+#[derive(Clone, Copy)]
+pub(crate) struct SurfaceTitleBarContext {
+    pub(crate) root: ElementRef,
+    pub(crate) surface_size: Signal<Size<Points>>,
+    pub(crate) options: Memo<Option<DockTitleBarOptions>>,
+}
+
 // --- The component ----------------------------------------------------------
 
 /// The props of [`DockArea`].
@@ -477,6 +527,10 @@ pub struct DockAreaProps {
     /// Inline style applied to the Option A tear-off drag-ghost preview.
     #[prop(default)]
     pub floating_drag_preview_style: Prop<Style>,
+    /// Integrated top-edge titlebar configuration: top-row tab bars sit at
+    /// `y = 0` with height `titleBar.height`, window-drag on empty bar space,
+    /// and dynamic corner-inset avoidance (`leftInset`, `rightInset`).
+    pub title_bar: Prop<Option<DockTitleBarOptions>>,
 }
 
 /// The events of a [`DockArea`].
@@ -740,14 +794,20 @@ impl DockAreaApi {
 
     /// Closes floating window `windowId` and removes its panels.
     pub fn close_floating_window(&self, window_id: SharedString) {
-        if self.a.has_floating("closeFloatingWindow", window_id.as_str()) {
+        if self
+            .a
+            .has_floating("closeFloatingWindow", window_id.as_str())
+        {
             self.a.close_floating_window(window_id.as_str());
         }
     }
 
     /// Brings floating window `windowId` to the front and focuses it.
     pub fn focus_floating_window(&self, window_id: SharedString) {
-        if self.a.has_floating("focusFloatingWindow", window_id.as_str()) {
+        if self
+            .a
+            .has_floating("focusFloatingWindow", window_id.as_str())
+        {
             self.a.focus_floating_window(window_id.as_str());
         }
     }
@@ -811,6 +871,17 @@ pub(crate) fn area_view(a: AreaCx) -> View {
     owner_window.on_dock_drag(move |event| {
         coordinator::handle_window_dock_drag(main_surface.clone(), event);
     });
+    let main_title_bar = computed(move || {
+        a.props
+            .title_bar
+            .get()
+            .filter(|tb| tb.height.0.is_finite() && tb.height > Points::ZERO)
+    });
+    provide_context(SurfaceTitleBarContext {
+        root: a.root,
+        surface_size: a.size,
+        options: main_title_bar,
+    });
     // Its size is its parent's: what it holds never makes it bigger (no
     // minimum from its content), and what does not fit is clipped.
     view()
@@ -834,7 +905,8 @@ pub(crate) fn area_view(a: AreaCx) -> View {
         .child(super::floating::floating_host(a))
         .child(super::tab_group::drop_indicator(a))
         .child(super::tab_group::drop_line(a))
-        .child(drag_preview(a))
+        .child(drag_preview_for_surface(a, SurfaceId::Main(a.id)))
+        .child(super::floating::drag_preview_popup_host(a))
         .child(super::floating::tear_off_ghost_host(a))
 }
 
@@ -940,7 +1012,7 @@ pub(crate) struct AreaCx {
     pub(crate) presented: Signal<Option<DockPlacement>>,
     /// The area's size.
     pub(crate) size: Signal<Size<Points>>,
-    dock_drag: Signal<Option<DockDrag>>,
+    pub(crate) dock_drag: Signal<Option<DockDrag>>,
     /// Bumped each time the drop indicator's or the insertion line's
     /// overlay is first laid out (a commit after it opened): the key of the
     /// drag preview's row, which mounts the preview again, above them.
@@ -1350,10 +1422,7 @@ impl AreaCx {
     }
 
     pub(crate) fn toggle_floating_maximize(self, window_id: &str) {
-        let current = self.latest(|area| {
-            area.floating(window_id)
-                .map(|w| (w.mode, w.bounds))
-        });
+        let current = self.latest(|area| area.floating(window_id).map(|w| (w.mode, w.bounds)));
         let Some((mode, bounds)) = current else {
             return;
         };
@@ -1369,9 +1438,7 @@ impl AreaCx {
                 });
             }
         } else {
-            let restored = self
-                .inline_restore_bounds
-                .with(|map| map.remove(window_id));
+            let restored = self.inline_restore_bounds.with(|map| map.remove(window_id));
             if let Some(b) = restored {
                 self.edit(|area| area.set_floating_bounds(window_id, b));
             }
@@ -1632,7 +1699,13 @@ fn regular_view(a: AreaCx) -> impl IntoElement {
                                         .element_ref(&a.center_el)
                                         .flex_1()
                                         .min_h(px(0.0))
-                                        .child(region(a, DockPlacement::Center)),
+                                        .child(region_with_top_edge(
+                                            a,
+                                            DockPlacement::Center,
+                                            computed(|| {
+                                                placement_is_top_edge(DockPlacement::Center)
+                                            }),
+                                        )),
                                 ),
                         ),
                 ),
@@ -1643,14 +1716,44 @@ fn regular_view(a: AreaCx) -> impl IntoElement {
                     .flex_1()
                     .min_w(px(0.0))
                     .min_h(px(0.0))
-                    .child(super::tab_group::tab_group(a, node))
+                    .child(super::tab_group::tab_group(a, node, computed(|| true)))
             })
         }))
 }
 
-/// The layout of region `placement`: its root container, made again when
-/// the root is another one.
+/// Whether `placement` starts along the top (`y = 0`) edge of a [`DockArea`].
+pub(crate) fn placement_is_top_edge(placement: DockPlacement) -> bool {
+    matches!(
+        placement,
+        DockPlacement::Center | DockPlacement::Left | DockPlacement::Right
+    )
+}
+
+/// Whether a child inside a split along `axis` sits along the top (`y = 0`)
+/// edge given its parent's `parent_top_edge` and whether it is the first
+/// visible child (`is_first_visible`).
+pub(crate) fn child_top_edge(parent_top_edge: bool, axis: Axis, is_first_visible: bool) -> bool {
+    if !parent_top_edge {
+        return false;
+    }
+    match axis {
+        Axis::Horizontal => true,
+        Axis::Vertical => is_first_visible,
+    }
+}
+
+/// The layout of region `placement` (non-top-edge default, e.g. compact drawers).
 pub(crate) fn region(a: AreaCx, placement: DockPlacement) -> AnyElement {
+    region_with_top_edge(a, placement, computed(|| false))
+}
+
+/// The layout of region `placement`: its root container, made again when
+/// the root is another one, propagating `is_top_edge` down to top-row tab bars.
+pub(crate) fn region_with_top_edge(
+    a: AreaCx,
+    placement: DockPlacement,
+    is_top_edge: Memo<bool>,
+) -> AnyElement {
     let root = computed(move || {
         a.area
             .with(|area| area.tree(placement).map(|tree| tree.root().id()))
@@ -1676,17 +1779,19 @@ pub(crate) fn region(a: AreaCx, placement: DockPlacement) -> AnyElement {
                     })
                 },
             )
-            .otherwise(move || dynamic(move || root.get().map(|root| node_view(a, root)))),
+            .otherwise(move || {
+                dynamic(move || root.get().map(|root| node_view(a, root, is_top_edge)))
+            }),
         )
         .into_element()
 }
 
 /// Container `node`: a split of its children, or a tab group. A container
 /// is one or the other for as long as its id lives.
-pub(crate) fn node_view(a: AreaCx, node: NodeId) -> AnyElement {
+pub(crate) fn node_view(a: AreaCx, node: NodeId, is_top_edge: Memo<bool>) -> AnyElement {
     match untracked(|| a.area.with(|area| area.shape(node))) {
-        Some(Shape::Split(_)) => split_view(a, node),
-        Some(Shape::Tabs) => super::tab_group::tab_group(a, node),
+        Some(Shape::Split(_)) => split_view(a, node, is_top_edge),
+        Some(Shape::Tabs) => super::tab_group::tab_group(a, node, is_top_edge),
         None => view().into_element(),
     }
 }
@@ -1700,9 +1805,11 @@ struct Slot {
     /// It takes the room the others leave.
     grows: bool,
     visible: bool,
+    /// Whether this child sits along the top (`y = 0`) edge of its surface.
+    top_edge: bool,
 }
 
-fn split_view(a: AreaCx, node: NodeId) -> AnyElement {
+fn split_view(a: AreaCx, node: NodeId, is_top_edge: Memo<bool>) -> AnyElement {
     let axis = computed(move || match a.area.with(|area| area.shape(node)) {
         Some(Shape::Split(split)) => split.axis,
         _ => Axis::Horizontal,
@@ -1712,19 +1819,31 @@ fn split_view(a: AreaCx, node: NodeId) -> AnyElement {
         let Some(Shape::Split(split)) = shape else {
             return Vec::new();
         };
+        let parent_top_edge = is_top_edge.get();
+        let mut first_visible_seen = false;
         let mut slots: Vec<Slot> = split
             .children
             .iter()
             .zip(&split.sizes)
-            .map(|(&child, &size)| Slot {
-                node: child,
-                size,
-                grows: false,
-                visible: a.area.with(|area| {
+            .map(|(&child, &size)| {
+                let visible = a.area.with(|area| {
                     area.panels_under(child)
                         .iter()
                         .any(|panel| a.visible(panel))
-                }),
+                });
+                let is_first_visible = if visible && !first_visible_seen {
+                    first_visible_seen = true;
+                    true
+                } else {
+                    false
+                };
+                Slot {
+                    node: child,
+                    size,
+                    grows: false,
+                    visible,
+                    top_edge: child_top_edge(parent_top_edge, split.axis, is_first_visible),
+                }
             })
             .collect();
         // The last shown slot takes what the others leave, whatever its
@@ -1770,10 +1889,11 @@ fn split_view(a: AreaCx, node: NodeId) -> AnyElement {
             |slot: &Slot| slot.node,
             move |slot, _| {
                 let child = slot.get_untracked().node;
+                let child_top = computed(move || slot.with(|s| s.top_edge));
                 resizable_panel()
                     .size(move || slot.with(|s| s.size.filter(|_| !s.grows)))
                     .visible(move || slot.get().visible)
-                    .child(node_view(a, child))
+                    .child(node_view(a, child, child_top))
             },
         ));
     group.into_element()
@@ -1856,7 +1976,11 @@ fn dock_frame(a: AreaCx, placement: DockPlacement) -> AnyElement {
                         .flex_1()
                         .min_h(px(0.0))
                         .min_w(px(0.0))
-                        .child(region(a, placement)),
+                        .child(region_with_top_edge(
+                            a,
+                            placement,
+                            computed(move || placement_is_top_edge(placement)),
+                        )),
                 )
                 // An area whose sizes its owner keeps has no handle here.
                 .when(a.resizable, |v| {
@@ -2073,17 +2197,32 @@ fn end_dock_drag(a: AreaCx, placement: DockPlacement, raw: Points) {
 /// [`AreaCx::indicator_shown`] (a region run again would keep its node and
 /// its place), so it stays on top (the indicator's outline would cross the
 /// dragged tab's label in a terminal).
-fn drag_preview(a: AreaCx) -> AnyElement {
+/// In-surface drag preview fallback for `surface` (main `DockArea` or a
+/// floating window): visible only when no native desktop popup is hosting the
+/// compact tab chip AND `surface` is the currently active preview surface
+/// (`hovered_surface.unwrap_or(source_surface)`), rendered at that surface's
+/// local pointer coordinates.
+pub(crate) fn drag_preview_for_surface(a: AreaCx, surface: SurfaceId) -> AnyElement {
+    let preview_state = computed(move || coordinator::active_drag_preview_for(a.id));
     let shown = computed(move || {
-        a.drag.with(|drag| drag.is_some())
-            && a.props.render_drag_preview.with(Option::is_some)
-            && coordinator::tear_off_ghost_for(a.id).is_none()
+        if a.props.render_drag_preview.with(Option::is_none) {
+            return false;
+        }
+        preview_state.with(|p| {
+            let Some(p) = p.as_ref() else {
+                return false;
+            };
+            if p.tear_off || super::floating::should_use_native_preview_popup(a, p) {
+                return false;
+            }
+            coordinator::preview_target_surface(p) == &surface
+        })
     });
-    let dragged = computed(move || a.drag.with(|drag| drag.as_ref().map(|d| d.panel.clone())));
+    let dragged = computed(move || preview_state.with(|p| p.as_ref().map(|p| p.panel.clone())));
     let x = animated_value(0.0);
     let y = animated_value(0.0);
     effect(move || {
-        if let Some(at) = a.drag.with(|drag| drag.as_ref().map(|d| d.pointer)) {
+        if let Some(at) = preview_state.with(|p| p.as_ref().map(|p| p.local_pointer)) {
             x.set(at.x.0);
             y.set(at.y.0);
         }
@@ -2123,4 +2262,51 @@ fn preview(
                 .get()
                 .map(|r| r.render("preview", tab))
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placement_top_edge_marks_center_left_right_but_not_bottom() {
+        assert!(placement_is_top_edge(DockPlacement::Center));
+        assert!(placement_is_top_edge(DockPlacement::Left));
+        assert!(placement_is_top_edge(DockPlacement::Right));
+        assert!(!placement_is_top_edge(DockPlacement::Bottom));
+    }
+
+    #[test]
+    fn split_top_edge_propagation_handles_horizontal_vertical_and_mixed_nesting() {
+        // Horizontal split at top edge: every child inherits top-edge.
+        assert!(child_top_edge(true, Axis::Horizontal, true));
+        assert!(child_top_edge(true, Axis::Horizontal, false));
+        // Horizontal split NOT at top edge: no child is top-edge.
+        assert!(!child_top_edge(false, Axis::Horizontal, true));
+        assert!(!child_top_edge(false, Axis::Horizontal, false));
+
+        // Vertical split at top edge: ONLY the first visible child inherits top-edge.
+        assert!(child_top_edge(true, Axis::Vertical, true));
+        assert!(!child_top_edge(true, Axis::Vertical, false));
+
+        // Nested Horizontal containing Vertical:
+        // Left column (top_edge = true) -> Vertical child 0 is true, child 1 is false.
+        let left_col = child_top_edge(true, Axis::Horizontal, true);
+        assert!(child_top_edge(left_col, Axis::Vertical, true));
+        assert!(!child_top_edge(left_col, Axis::Vertical, false));
+        // Right column (top_edge = true) -> Vertical child 0 is true, child 1 is false.
+        let right_col = child_top_edge(true, Axis::Horizontal, false);
+        assert!(child_top_edge(right_col, Axis::Vertical, true));
+        assert!(!child_top_edge(right_col, Axis::Vertical, false));
+
+        // Nested Vertical containing Horizontal:
+        // Top row (top_edge = true) -> all horizontal children are top-edge.
+        let top_row = child_top_edge(true, Axis::Vertical, true);
+        assert!(child_top_edge(top_row, Axis::Horizontal, true));
+        assert!(child_top_edge(top_row, Axis::Horizontal, false));
+        // Bottom row (top_edge = false) -> no horizontal child is top-edge.
+        let bottom_row = child_top_edge(true, Axis::Vertical, false);
+        assert!(!child_top_edge(bottom_row, Axis::Horizontal, true));
+        assert!(!child_top_edge(bottom_row, Axis::Horizontal, false));
+    }
 }

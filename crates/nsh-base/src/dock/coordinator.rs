@@ -22,9 +22,7 @@ use std::{
 };
 
 use nsh_core::{
-    desktop::{
-        Display, DisplayId, DragPhase, WindowDockDragEvent, WindowMoveDragEvent,
-    },
+    desktop::{Display, DisplayId, DragPhase, WindowDockDragEvent, WindowMoveDragEvent},
     element::desktop::{self, WindowRef},
     geometry::{Bounds, Point, Points, Size, point, px},
     keymap::Modifiers,
@@ -81,6 +79,34 @@ pub(crate) struct TearOffGhost {
     pub(crate) local: Point<Points>,
     /// Preview dimensions.
     pub(crate) size: Size<Points>,
+}
+
+/// Active tab drag preview state tracked by [`DockDragCoordinator`] so desktop
+/// popups and per-surface fallback overlays always render on the correct window
+/// at the pointer's exact coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ActiveDragPreview {
+    pub(crate) area_id: u64,
+    pub(crate) panel: PanelId,
+    pub(crate) source_surface: SurfaceId,
+    /// Surface currently under the pointer, if any.
+    pub(crate) hovered_surface: Option<SurfaceId>,
+    /// Pointer in the active surface's local (`page`) coordinates.
+    pub(crate) local_pointer: Point<Points>,
+    /// Global screen pointer when available (desktop native popup window).
+    pub(crate) screen_point: Option<Point<Points>>,
+    /// Whether the drag is currently in Option A tear-off state.
+    pub(crate) tear_off: bool,
+}
+
+/// Returns the surface that should host the in-surface fallback drag preview:
+/// the currently hovered surface when known, otherwise the surface where the
+/// drag began (never blindly routing a floating window drag to `Main`).
+pub(crate) fn preview_target_surface(preview: &ActiveDragPreview) -> &SurfaceId {
+    preview
+        .hovered_surface
+        .as_ref()
+        .unwrap_or(&preview.source_surface)
 }
 
 /// Registered surface in the coordinator.
@@ -154,8 +180,11 @@ struct CoordinatorInner {
     next_area_id: u64,
     next_drag_id: u64,
     surfaces: Vec<SurfaceRegistration>,
-    /// Drag-ghost window `NodeId`s to exclude from `window_at_screen_point`.
-    ghost_nodes: HashMap<u64, nsh_core::NodeId>,
+    /// Drag-ghost windows to exclude from `window_at_screen_point` (resolved lazily
+    /// via `WindowRef::node_id()` because `win.content(...)` runs before mount).
+    ghost_windows: HashMap<u64, WindowRef>,
+    /// Compact drag-preview popup windows to exclude from `window_at_screen_point`.
+    preview_windows: HashMap<u64, WindowRef>,
     active_drag: Option<ActiveDrag>,
 }
 
@@ -165,6 +194,7 @@ struct CoordinatorSignals {
     inner: Rc<RefCell<CoordinatorInner>>,
     active_drop: Signal<Option<ActiveSurfaceDrop>>,
     tear_off_ghost: Signal<Option<TearOffGhost>>,
+    active_preview: Signal<Option<ActiveDragPreview>>,
     surfaces_version: Signal<u64>,
 }
 
@@ -174,6 +204,7 @@ impl Default for CoordinatorSignals {
             inner: Rc::default(),
             active_drop: signal(None),
             tear_off_ghost: signal(None),
+            active_preview: signal(None),
             surfaces_version: signal(0),
         }
     }
@@ -183,7 +214,9 @@ impl Default for CoordinatorSignals {
 struct DockCoordinatorGlobal(CoordinatorSignals);
 
 fn coordinator() -> CoordinatorSignals {
-    nsh_core::element::global::<DockCoordinatorGlobal>().get_untracked().0
+    nsh_core::element::global::<DockCoordinatorGlobal>()
+        .get_untracked()
+        .0
 }
 
 /// Allocates a unique area id within the current engine.
@@ -258,16 +291,19 @@ pub(crate) fn find_area_for_floating(win_id: &str) -> Option<AreaCx> {
         if !seen.insert(area.id) {
             continue;
         }
-        if area.area.try_get().is_some_and(|a| a.floating(win_id).is_some()) {
+        if area
+            .area
+            .try_get()
+            .is_some_and(|a| a.floating(win_id).is_some())
+        {
             return Some(area);
         }
     }
     None
 }
 
-/// Records or clears the native ghost window's `NodeId` so
-/// `window_at_screen_point` excludes it.
-pub(crate) fn set_ghost_window_node(area_id: u64, node: Option<nsh_core::NodeId>) {
+/// Records or clears the native ghost window so `window_at_screen_point` excludes it.
+pub(crate) fn set_ghost_window(area_id: u64, win: Option<WindowRef>) {
     let Some(global) = nsh_core::element::try_global::<DockCoordinatorGlobal>() else {
         return;
     };
@@ -275,12 +311,32 @@ pub(crate) fn set_ghost_window_node(area_id: u64, node: Option<nsh_core::NodeId>
         return;
     };
     let mut inner = c.inner.borrow_mut();
-    match node {
-        Some(n) => {
-            inner.ghost_nodes.insert(area_id, n);
+    match win {
+        Some(w) => {
+            inner.ghost_windows.insert(area_id, w);
         }
         None => {
-            inner.ghost_nodes.remove(&area_id);
+            inner.ghost_windows.remove(&area_id);
+        }
+    }
+}
+
+/// Records or clears the compact drag-preview popup window so
+/// `window_at_screen_point` excludes it.
+pub(crate) fn set_preview_window(area_id: u64, win: Option<WindowRef>) {
+    let Some(global) = nsh_core::element::try_global::<DockCoordinatorGlobal>() else {
+        return;
+    };
+    let Some(c) = untracked(|| global.try_get()).map(|g| g.0) else {
+        return;
+    };
+    let mut inner = c.inner.borrow_mut();
+    match win {
+        Some(w) => {
+            inner.preview_windows.insert(area_id, w);
+        }
+        None => {
+            inner.preview_windows.remove(&area_id);
         }
     }
 }
@@ -303,7 +359,17 @@ pub(crate) fn tear_off_ghost_for(area_id: u64) -> Option<TearOffGhost> {
     })
 }
 
-type PendingTabMeasure = (PanelId, nsh_core::element::Answer<Option<nsh_core::Measurement>>);
+/// Reactive active tab drag preview originating from `area_id` (tracked).
+pub(crate) fn active_drag_preview_for(area_id: u64) -> Option<ActiveDragPreview> {
+    let c = coordinator();
+    c.active_preview
+        .with(|preview| preview.as_ref().filter(|p| p.area_id == area_id).cloned())
+}
+
+type PendingTabMeasure = (
+    PanelId,
+    nsh_core::element::Answer<Option<nsh_core::Measurement>>,
+);
 type PendingZoneMeasure = (
     Option<NodeId>,
     Option<nsh_core::element::Answer<Option<nsh_core::Measurement>>>,
@@ -325,9 +391,7 @@ fn start_measure_surface(reg: SurfaceRegistration) -> PendingSurfaceMeasure {
     let is_main = matches!(reg.surface_id, SurfaceId::Main(_));
     let refs: Vec<GroupRefs> = reg.area.refs.with(|all| {
         all.iter()
-            .filter(|r| {
-                r.surface == reg.surface_id && (!is_main || r.group.is_none() == compact)
-            })
+            .filter(|r| r.surface == reg.surface_id && (!is_main || r.group.is_none() == compact))
             .cloned()
             .collect()
     });
@@ -437,10 +501,8 @@ fn measure_group_surfaces(c: CoordinatorSignals, drag_id: u64, group_key: Shared
     };
 
     spawn(async move {
-        let pending_all: Vec<PendingSurfaceMeasure> = regs
-            .into_iter()
-            .map(start_measure_surface)
-            .collect();
+        let pending_all: Vec<PendingSurfaceMeasure> =
+            regs.into_iter().map(start_measure_surface).collect();
         let mut measured = Vec::with_capacity(pending_all.len());
         for pending in pending_all {
             let m = finish_measure_surface(pending).await;
@@ -493,6 +555,16 @@ pub(crate) fn start_tab_drag(
     area.frame.replace(None);
     area.center_frame.replace(None);
 
+    let initial_preview = ActiveDragPreview {
+        area_id: area.id,
+        panel: panel.clone(),
+        source_surface: source_surface.clone(),
+        hovered_surface: Some(source_surface.clone()),
+        local_pointer: pointer,
+        screen_point: screen,
+        tear_off: false,
+    };
+
     let drag_id = {
         let mut inner = c.inner.borrow_mut();
         inner.next_drag_id += 1;
@@ -524,6 +596,7 @@ pub(crate) fn start_tab_drag(
     };
     c.active_drop.set(None);
     c.tear_off_ghost.set(None);
+    c.active_preview.set(Some(initial_preview));
 
     measure_group_surfaces(c, drag_id, group_key);
 }
@@ -536,7 +609,7 @@ pub(crate) fn move_tab_drag(
     modifiers: Modifiers,
 ) {
     let c = coordinator();
-    let drag_id = {
+    let (drag_id, measured_ready) = {
         let mut inner = c.inner.borrow_mut();
         let Some(drag) = inner.active_drag.as_mut() else {
             return;
@@ -548,7 +621,7 @@ pub(crate) fn move_tab_drag(
         drag.last_pointer = pointer;
         drag.last_screen = screen;
         drag.last_modifiers = modifiers;
-        drag.id
+        (drag.id, drag.measured_ready)
     };
     // Update the source area's pointer for its inline drag preview immediately.
     area.drag.update(|d| {
@@ -556,6 +629,16 @@ pub(crate) fn move_tab_drag(
             d.pointer = pointer;
         }
     });
+    if !measured_ready {
+        c.active_preview.update(|p| {
+            if let Some(p) = p
+                && p.area_id == area.id
+            {
+                p.local_pointer = pointer;
+                p.screen_point = screen;
+            }
+        });
+    }
     update_drag_resolution(&c, drag_id, pointer, screen, modifiers, true);
 }
 
@@ -628,6 +711,7 @@ pub(crate) fn cancel_tab_drag(area: AreaCx) {
 fn clear_drag_ui(c: &CoordinatorSignals, source_area: Option<AreaCx>) {
     c.active_drop.set(None);
     c.tear_off_ghost.set(None);
+    c.active_preview.set(None);
     if let Some(area) = source_area {
         area.drag.set(None);
         area.zones.replace(Vec::new());
@@ -856,6 +940,9 @@ pub(crate) fn handle_native_move_drag(
     floating_window_id: &str,
     event: &WindowMoveDragEvent,
 ) {
+    if !untracked(|| area.floating_options().allows_window_drag_redock()) {
+        return;
+    }
     let c = coordinator();
     match event.phase {
         DragPhase::Start => {
@@ -1004,6 +1091,9 @@ pub(crate) fn start_inline_window_drag(
     floating_window_id: &str,
     pointer: Point<Points>,
 ) {
+    if !untracked(|| area.floating_options().allows_window_drag_redock()) {
+        return;
+    }
     let c = coordinator();
     let panels = area.latest(|a| {
         a.floating(floating_window_id)
@@ -1251,7 +1341,7 @@ pub(crate) fn handle_window_dock_drag(surface: SurfaceId, event: &WindowDockDrag
             let Some(local) = event.local else {
                 return;
             };
-            let resolved = {
+            let (resolved, preview_update) = {
                 let mut inner = c.inner.borrow_mut();
                 let Some(drag) = inner.active_drag.as_mut() else {
                     return;
@@ -1270,14 +1360,35 @@ pub(crate) fn handle_window_dock_drag(surface: SurfaceId, event: &WindowDockDrag
                 drag.active_target = hit.clone();
                 drag.tear_off = false;
                 let panel = drag_representative_panel(&drag.kind);
-                hit.map(|(s, _area, at)| ActiveSurfaceDrop {
+                let preview = match &drag.kind {
+                    ActiveDragKind::Tab {
+                        source_area,
+                        source_surface,
+                        panel,
+                        ..
+                    } => Some(ActiveDragPreview {
+                        area_id: source_area.id,
+                        panel: panel.clone(),
+                        source_surface: source_surface.clone(),
+                        hovered_surface: Some(surface.clone()),
+                        local_pointer: local,
+                        screen_point: None,
+                        tear_off: false,
+                    }),
+                    ActiveDragKind::WindowHeader { .. } => None,
+                };
+                let drop = hit.map(|(s, _area, at)| ActiveSurfaceDrop {
                     surface: s,
                     panel,
                     target: at,
-                })
+                });
+                (drop, preview)
             };
             c.active_drop.set(resolved);
             c.tear_off_ghost.set(None);
+            if preview_update.is_some() {
+                c.active_preview.set(preview_update);
+            }
         }
         DragPhase::End => {
             let finished = {
@@ -1384,10 +1495,9 @@ pub(crate) fn handle_window_dock_drag(surface: SurfaceId, event: &WindowDockDrag
 fn drag_representative_panel(kind: &ActiveDragKind) -> PanelId {
     match kind {
         ActiveDragKind::Tab { panel, .. } => panel.clone(),
-        ActiveDragKind::WindowHeader { panels, .. } => panels
-            .first()
-            .cloned()
-            .unwrap_or_else(|| PanelId::from("")),
+        ActiveDragKind::WindowHeader { panels, .. } => {
+            panels.first().cloned().unwrap_or_else(|| PanelId::from(""))
+        }
     }
 }
 
@@ -1444,9 +1554,7 @@ fn update_drag_resolution(
                     .and_then(|z| z.bar)
                     .is_some_and(|bar| !bar.contains(&pointer));
                 if left_bar
-                    && let Some(reg) = surfaces
-                        .iter()
-                        .find(|s| s.surface_id == *source_surface)
+                    && let Some(reg) = surfaces.iter().find(|s| s.surface_id == *source_surface)
                 {
                     drag.wayland_started = true;
                     trigger = Some((
@@ -1472,7 +1580,12 @@ fn update_drag_resolution(
     {
         let mut inner = c.inner.borrow_mut();
         let exclude: Vec<nsh_core::NodeId> = {
-            let mut ex: Vec<nsh_core::NodeId> = inner.ghost_nodes.values().copied().collect();
+            let mut ex: Vec<nsh_core::NodeId> = inner
+                .ghost_windows
+                .values()
+                .chain(inner.preview_windows.values())
+                .filter_map(WindowRef::node_id)
+                .collect();
             if let Some(drag) = &inner.active_drag
                 && let ActiveDragKind::WindowHeader {
                     native_window_node: Some(node),
@@ -1529,6 +1642,12 @@ fn apply_resolution_now(
 ) {
     let outcome = {
         let mut inner = c.inner.borrow_mut();
+        let aux_nodes: Vec<nsh_core::NodeId> = inner
+            .ghost_windows
+            .values()
+            .chain(inner.preview_windows.values())
+            .filter_map(WindowRef::node_id)
+            .collect();
         let Some(drag) = inner.active_drag.as_mut() else {
             return;
         };
@@ -1546,7 +1665,7 @@ fn apply_resolution_now(
             && is_desktop()
             && !crate::terminal::is_terminal()
         {
-            resolve_with_screen(drag, pointer, screen_pt, modifiers)
+            resolve_with_screen(drag, pointer, screen_pt, modifiers, &aux_nodes)
         } else {
             resolve_local(drag, pointer, modifiers)
         };
@@ -1574,6 +1693,32 @@ fn apply_resolution_now(
             } => Some((*source_area, source_surface.clone())),
             ActiveDragKind::WindowHeader { .. } => None,
         };
+        let preview = match &drag.kind {
+            ActiveDragKind::Tab {
+                source_area,
+                source_surface,
+                panel,
+                ..
+            } => {
+                let (hovered_surface, local_pointer) = resolve_preview_surface_and_local(
+                    drag,
+                    active_drop.as_ref().map(|d| &d.surface),
+                    pointer,
+                    screen,
+                    &aux_nodes,
+                );
+                Some(ActiveDragPreview {
+                    area_id: source_area.id,
+                    panel: panel.clone(),
+                    source_surface: source_surface.clone(),
+                    hovered_surface,
+                    local_pointer,
+                    screen_point: screen,
+                    tear_off,
+                })
+            }
+            ActiveDragKind::WindowHeader { .. } => None,
+        };
         let ghost = if tear_off
             && let ActiveDragKind::Tab {
                 source_area, panel, ..
@@ -1590,12 +1735,13 @@ fn apply_resolution_now(
         } else {
             None
         };
-        (active_drop, ghost, source_area_for_tab)
+        (active_drop, ghost, preview, source_area_for_tab)
     };
 
-    let (active_drop, ghost, source_area_for_tab) = outcome;
+    let (active_drop, ghost, preview, source_area_for_tab) = outcome;
     c.active_drop.set(active_drop.clone());
     c.tear_off_ghost.set(ghost);
+    c.active_preview.set(preview);
 
     // Mirror the target on `source_area.drag` when the target is on the source's
     // main surface so existing `DockArea` consumers/tests stay 100% in sync.
@@ -1617,10 +1763,15 @@ fn resolve_with_screen(
     pointer: Point<Points>,
     screen_pt: Point<Points>,
     modifiers: Modifiers,
+    aux_nodes: &[nsh_core::NodeId],
 ) -> Option<(SurfaceId, AreaCx, DropAt)> {
     // If no participating surface has reported desktop window bounds, fall back
     // to window-local resolution (e.g. non-windowed or single-surface roots).
-    if drag.measured.iter().all(|m| m.window_content_bounds.is_none()) {
+    if drag
+        .measured
+        .iter()
+        .all(|m| m.window_content_bounds.is_none())
+    {
         return resolve_local(drag, pointer, modifiers);
     }
     // Exclude dragged native window if this is a WindowHeader drag.
@@ -1633,7 +1784,7 @@ fn resolve_with_screen(
 
     // 1. Prefer exact OS z-order hit window when `window_at_screen_point` has answered.
     let target_window_node: Option<nsh_core::NodeId> = match drag.last_hit_window {
-        Some(Some(hit)) if Some(hit) != excluded_node => {
+        Some(Some(hit)) if Some(hit) != excluded_node && !aux_nodes.contains(&hit) => {
             // Confirm `screen_pt` is still inside that hit window's bounds if known
             // (or accept if bounds weren't reported yet).
             let still_inside = drag
@@ -1755,7 +1906,11 @@ fn resolve_among_surfaces(
         .filter(|s| {
             !s.is_native_window
                 && matches!(s.surface_id, SurfaceId::Floating(_, _))
-                && excluded_floating != Some((s.surface_id.area_id(), s.surface_id.floating_id().unwrap_or("")))
+                && excluded_floating
+                    != Some((
+                        s.surface_id.area_id(),
+                        s.surface_id.floating_id().unwrap_or(""),
+                    ))
         })
         .collect();
     inline_floating.sort_by_key(|a| std::cmp::Reverse(a.inline_z));
@@ -1869,6 +2024,130 @@ fn resolve_on_surface(
     }
 }
 
+/// Computes the hovered surface and surface-local pointer for the active tab
+/// drag preview so fallback overlays always render on the surface under the
+/// pointer in that surface's coordinate space.
+fn resolve_preview_surface_and_local(
+    drag: &ActiveDrag,
+    resolved_surface: Option<&SurfaceId>,
+    pointer: Point<Points>,
+    screen: Option<Point<Points>>,
+    aux_nodes: &[nsh_core::NodeId],
+) -> (Option<SurfaceId>, Point<Points>) {
+    if let Some(target_sid) = resolved_surface {
+        let local = if let Some(screen_pt) = screen
+            && let Some(origin) = drag
+                .measured
+                .iter()
+                .find(|m| &m.surface_id == target_sid)
+                .and_then(|m| m.window_content_origin)
+        {
+            point(screen_pt.x - origin.x, screen_pt.y - origin.y)
+        } else {
+            pointer
+        };
+        return (Some(target_sid.clone()), local);
+    }
+
+    if let Some(screen_pt) = screen
+        && is_desktop()
+        && !crate::terminal::is_terminal()
+        && !drag
+            .measured
+            .iter()
+            .all(|m| m.window_content_bounds.is_none())
+    {
+        let hit_node = match drag.last_hit_window {
+            Some(Some(hit)) if !aux_nodes.contains(&hit) => {
+                let still_inside = drag
+                    .measured
+                    .iter()
+                    .find(|m| m.window_node_id == Some(hit))
+                    .and_then(|m| m.window_content_bounds)
+                    .is_none_or(|b| b.contains(&screen_pt));
+                if still_inside {
+                    Some(hit)
+                } else {
+                    find_window_containing_screen(drag, screen_pt, None)
+                }
+            }
+            _ => find_window_containing_screen(drag, screen_pt, None),
+        };
+        if let Some(win_node) = hit_node
+            && let Some(surface) = drag
+                .measured
+                .iter()
+                .find(|m| m.window_node_id == Some(win_node))
+        {
+            let local = surface
+                .window_content_origin
+                .map(|origin| point(screen_pt.x - origin.x, screen_pt.y - origin.y))
+                .unwrap_or(pointer);
+            return (Some(surface.surface_id.clone()), local);
+        }
+        return (None, pointer);
+    }
+
+    // Inline / no global screen coords: prefer topmost inline floating window
+    // covering `pointer`, then any other covering surface in the same window.
+    let mut inline_floating: Vec<&MeasuredSurface> = drag
+        .measured
+        .iter()
+        .filter(|s| !s.is_native_window && matches!(s.surface_id, SurfaceId::Floating(_, _)))
+        .collect();
+    inline_floating.sort_by_key(|a| std::cmp::Reverse(a.inline_z));
+    for surface in inline_floating {
+        if surface_covers_point(surface, pointer) {
+            return (Some(surface.surface_id.clone()), pointer);
+        }
+    }
+    if let Some(surface) = drag
+        .measured
+        .iter()
+        .find(|s| surface_covers_point(s, pointer))
+    {
+        return (Some(surface.surface_id.clone()), pointer);
+    }
+    (None, pointer)
+}
+
+/// Pure geometric decision for Option A tear-off when no docking drop target is
+/// active (`resolved.is_none()`).
+///
+/// Enters tear-off when `floatable` is enabled, the dragged tab is not the sole
+/// panel of an already-floating window, and `pt` is EITHER at least `threshold`
+/// outside `dock_rect` OR at least `threshold` away from `source_bar_rect`.
+pub(crate) fn should_tear_off(
+    floatable: bool,
+    sole_floating_panel: bool,
+    dock_rect: Option<Bounds<Points>>,
+    source_bar_rect: Option<Bounds<Points>>,
+    pt: Point<Points>,
+    threshold: Points,
+) -> bool {
+    if !floatable || sole_floating_panel {
+        return false;
+    }
+    if let Some(rect) = dock_rect
+        && distance_outside(rect, pt) >= threshold
+    {
+        return true;
+    }
+    if let Some(bar) = source_bar_rect
+        && distance_outside(bar, pt) >= threshold
+    {
+        return true;
+    }
+    false
+}
+
+fn shift_bounds(b: Bounds<Points>, origin: Point<Points>) -> Bounds<Points> {
+    Bounds {
+        origin: point(origin.x + b.origin.x, origin.y + b.origin.y),
+        size: b.size,
+    }
+}
+
 fn compute_tear_off(
     drag: &ActiveDrag,
     pointer: Point<Points>,
@@ -1885,79 +2164,65 @@ fn compute_tear_off(
     else {
         return false;
     };
-    if !*floatable || untracked(|| source_area.props.locked.get() || source_area.zoomed.get().is_some())
+    if !*floatable
+        || untracked(|| source_area.props.locked.get() || source_area.zoomed.get().is_some())
     {
         return false;
     }
-    let Some(source) = drag.measured.iter().find(|m| m.surface_id == *source_surface) else {
+    let Some(source) = drag
+        .measured
+        .iter()
+        .find(|m| m.surface_id == *source_surface)
+    else {
         return false;
     };
-    let is_native = untracked(|| {
-        source_area.effective_floating_mode() == Some(EffectiveFloatingMode::Native)
-    });
+    let is_native =
+        untracked(|| source_area.effective_floating_mode() == Some(EffectiveFloatingMode::Native));
 
     // If the tab came from a floating window that only has 1 panel, tearing it
     // off into open space is a no-op (it's already in its own floating window!).
-    if let SurfaceId::Floating(_, win_id) = source_surface {
-        let count = source_area.latest(|a| {
+    let sole_floating_panel = match source_surface {
+        SurfaceId::Floating(_, win_id) => source_area.latest(|a| {
             a.floating(win_id.as_str())
                 .map_or(0, |w| w.tree.panels().count())
-        });
-        if count <= 1 {
-            return false;
-        }
-    }
-
-    if is_native {
-        // On desktop with global screen coordinates, require leaving the source
-        // window/dock frame by at least `tear_off_threshold` into open space.
-        if let (Some(screen_pt), Some(win_bounds)) = (screen, source.window_content_bounds) {
-            // Also check distance outside the dock's own frame in screen coordinates.
-            let dock_rect = source
-                .frame
-                .map(|f| Bounds {
-                    origin: point(
-                        win_bounds.origin.x + f.origin.x,
-                        win_bounds.origin.y + f.origin.y,
-                    ),
-                    size: f.size,
-                })
-                .unwrap_or(win_bounds);
-            return distance_outside(dock_rect, screen_pt) >= *tear_off_threshold;
-        }
-        // Fallback if window_content_bounds isn't available: compare local pointer
-        // against dock frame.
-        if let Some(frame) = source.frame {
-            return distance_outside(frame, pointer) >= *tear_off_threshold;
-        }
-        return false;
-    }
-
-    // Inline fake window mode (Web / Mobile / explicit `mode: "inline"`):
-    let Some(frame) = source.frame else {
-        return false;
+                <= 1
+        }),
+        SurfaceId::Main(_) => false,
     };
-    if distance_outside(frame, pointer) >= *tear_off_threshold {
-        return true;
-    }
-    // When the DockArea fills the viewport (cannot drag outside `frame`), allow
-    // tearing off once dragged past `tear_off_threshold` away from the source
-    // tab bar into an area with no drop target.
-    let win_size = window();
-    let fills_viewport = frame.left() <= *tear_off_threshold
-        && frame.top() <= *tear_off_threshold
-        && (win_size.width - frame.right()) <= *tear_off_threshold
-        && (win_size.height - frame.bottom()) <= *tear_off_threshold;
-    if fills_viewport
-        && let Some(bar) = source
-            .zones
-            .iter()
-            .find(|z| z.group == *source_group)
-            .and_then(|z| z.bar)
+
+    let source_bar_local = source
+        .zones
+        .iter()
+        .find(|z| z.group == *source_group)
+        .and_then(|z| z.bar);
+
+    if is_native && let (Some(screen_pt), Some(win_bounds)) = (screen, source.window_content_bounds)
     {
-        return distance_outside(bar, pointer) >= *tear_off_threshold;
+        let dock_rect = Some(
+            source
+                .frame
+                .map(|f| shift_bounds(f, win_bounds.origin))
+                .unwrap_or(win_bounds),
+        );
+        let bar_rect = source_bar_local.map(|bar| shift_bounds(bar, win_bounds.origin));
+        return should_tear_off(
+            *floatable,
+            sole_floating_panel,
+            dock_rect,
+            bar_rect,
+            screen_pt,
+            *tear_off_threshold,
+        );
     }
-    false
+
+    should_tear_off(
+        *floatable,
+        sole_floating_panel,
+        source.frame,
+        source_bar_local,
+        pointer,
+        *tear_off_threshold,
+    )
 }
 
 /// Euclidean distance from `pt` to the nearest point of `rect` (`0` if inside).
@@ -1977,4 +2242,130 @@ pub(crate) fn distance_outside(rect: Bounds<Points>, pt: Point<Points>) -> Point
         0.0
     };
     px(dx.hypot(dy))
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::geometry::size;
+
+    use super::*;
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Points> {
+        Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(w), px(h)),
+        }
+    }
+
+    #[test]
+    fn should_tear_off_triggers_in_inner_non_dock_zone_past_threshold() {
+        let dock = Some(rect(0.0, 0.0, 800.0, 600.0));
+        let bar = Some(rect(0.0, 0.0, 800.0, 34.0));
+        let threshold = px(28.0);
+
+        // Inside the source tab bar or within 28pt below it: do NOT tear off.
+        assert!(!should_tear_off(
+            true,
+            false,
+            dock,
+            bar,
+            point(px(120.0), px(16.0)),
+            threshold
+        ));
+        assert!(!should_tear_off(
+            true,
+            false,
+            dock,
+            bar,
+            point(px(120.0), px(61.0)),
+            threshold
+        ));
+
+        // 28pt+ away from the source tab bar inside an inner non-dock zone: DO tear off!
+        assert!(should_tear_off(
+            true,
+            false,
+            dock,
+            bar,
+            point(px(400.0), px(62.0)),
+            threshold
+        ));
+        assert!(should_tear_off(
+            true,
+            false,
+            dock,
+            bar,
+            point(px(400.0), px(300.0)),
+            threshold
+        ));
+
+        // Outside the dock rect by >= 28pt: DO tear off even without bar rect.
+        assert!(should_tear_off(
+            true,
+            false,
+            dock,
+            None,
+            point(px(830.0), px(10.0)),
+            threshold
+        ));
+
+        // Guardrails: non-floatable panel or sole panel of an already-floating window never tears off.
+        assert!(!should_tear_off(
+            false,
+            false,
+            dock,
+            bar,
+            point(px(400.0), px(300.0)),
+            threshold
+        ));
+        assert!(!should_tear_off(
+            true,
+            true,
+            dock,
+            bar,
+            point(px(400.0), px(300.0)),
+            threshold
+        ));
+        assert!(!should_tear_off(
+            true,
+            true,
+            dock,
+            bar,
+            point(px(900.0), px(300.0)),
+            threshold
+        ));
+    }
+
+    #[test]
+    fn preview_target_surface_prefers_hovered_and_never_routes_floating_to_main() {
+        let main = SurfaceId::Main(1);
+        let float_1 = SurfaceId::Floating(1, SharedString::from("float-1"));
+
+        // Dragging a tab inside a floating window with hovered = float_1 -> renders on float_1.
+        let p_in_float = ActiveDragPreview {
+            area_id: 1,
+            panel: PanelId::from("a"),
+            source_surface: float_1.clone(),
+            hovered_surface: Some(float_1.clone()),
+            local_pointer: point(px(40.0), px(40.0)),
+            screen_point: None,
+            tear_off: false,
+        };
+        assert_eq!(preview_target_surface(&p_in_float), &float_1);
+        assert_ne!(preview_target_surface(&p_in_float), &main);
+
+        // When hovered_surface is None, falls back to source_surface (float_1), NOT main.
+        let p_open = ActiveDragPreview {
+            hovered_surface: None,
+            ..p_in_float.clone()
+        };
+        assert_eq!(preview_target_surface(&p_open), &float_1);
+
+        // Once pointer moves over main window, hovered_surface switches cleanly to main.
+        let p_over_main = ActiveDragPreview {
+            hovered_surface: Some(main.clone()),
+            ..p_in_float
+        };
+        assert_eq!(preview_target_surface(&p_over_main), &main);
+    }
 }

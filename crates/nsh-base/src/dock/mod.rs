@@ -150,7 +150,7 @@ mod value;
 pub(crate) use dock_area::{AreaCx, area_view};
 pub use dock_area::{
     DockArea, DockAreaApi, DockAreaElement, DockAreaEvent, DockAreaProps, DockDropIndicator,
-    DockInfo, DockPanel, DockPanelOptions, DockTab, DockTarget, dock_area,
+    DockInfo, DockPanel, DockPanelOptions, DockTab, DockTarget, DockTitleBarOptions, dock_area,
 };
 pub use dock_placement::{Dock, DockSizing};
 pub use drag::DropPlaceholderBounds;
@@ -162,8 +162,7 @@ pub use layout::{
     DockLayout, EditResult, InsertTarget, NodeId, PaneNode, PaneRef, PaneTree, PanelId, RootKind,
 };
 pub use state::{
-    DockAnchor, DockAreaState, DockPlacement, DockState, FloatingWindowState, PanelInfo,
-    PanelState,
+    DockAnchor, DockAreaState, DockPlacement, DockState, FloatingWindowState, PanelInfo, PanelState,
 };
 pub use state_convert::{PanelBuilder, PanelKeys, PanelSource};
 pub use tab_bar::{

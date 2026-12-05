@@ -178,6 +178,10 @@ pub(super) struct OverlayState {
     /// Internal (`OverlayProp::StaysOpen`): a press outside leaves it
     /// open, so a secondary click outside it is not only its.
     pub(super) stays_open: bool,
+    /// Internal (`OverlayProp::Passive`): a passive hover overlay whose
+    /// `onPressOutside` dismisses it without blocking secondary clicks
+    /// underneath (including on its anchor/trigger).
+    pub(super) passive: bool,
     /// Its `margin` was set: it keeps that from the edges, else the app's
     /// overlay margin ([`Core::set_snap_to_window_margin`]).
     pub(super) margin_set: bool,
@@ -287,6 +291,7 @@ impl<M: TextEngine> Core<M> {
                 tab_after: None,
                 trigger: None,
                 stays_open: false,
+                passive: false,
                 margin_set: false,
                 hinted: false,
                 waiting: None,
@@ -823,6 +828,7 @@ impl<M: TextEngine> Core<M> {
             watched.push((key, node.id));
             if node.events.contains(EventKind::PressOutside) {
                 if !state.stays_open
+                    && !state.passive
                     && let Ok(k) = self.key(host)
                 {
                     hosts.push((k, host));
@@ -1224,7 +1230,10 @@ impl<M: TextEngine> Core<M> {
             if key == outer {
                 return true;
             }
-            key = self.nodes[key as usize].parent;
+            let Some(node) = self.nodes.get(key as usize) else {
+                return false;
+            };
+            key = node.parent;
         }
         false
     }
@@ -1627,20 +1636,24 @@ impl<M: TextEngine> Core<M> {
         if event.pointer_type != Some(PointerType::Mouse) || self.overlay_state.watched.is_empty() {
             return Vec::new();
         }
-        self.presses_on(id, event.page_position)
+        self.presses_on(id, event.page_position, true)
     }
 
-    /// A press outside shown overlay `id` closes it: it hears
-    /// `onPressOutside` and is no `Popover` a press outside leaves open
-    /// (`OverlayProp::StaysOpen`). A secondary click that only reached
-    /// such overlays still opens its menu.
+    /// A press outside shown overlay `id` dismisses it exclusively (blocking a
+    /// secondary click from also opening a menu underneath): it hears
+    /// `onPressOutside` and is neither a `Popover` a press outside leaves open
+    /// (`OverlayProp::StaysOpen`) nor a passive hover overlay
+    /// (`OverlayProp::Passive`). A secondary click that only reached such
+    /// overlays still opens its menu.
     #[doc(hidden)]
     pub fn closes_on_press_outside(&self, id: NodeId) -> bool {
         self.key(id).is_ok_and(|key| {
             self.nodes[key as usize]
                 .events
                 .contains(EventKind::PressOutside)
-                && self.overlay(key).is_some_and(|s| !s.stays_open)
+                && self
+                    .overlay(key)
+                    .is_some_and(|s| !s.stays_open && !s.passive)
         })
     }
 
@@ -1660,12 +1673,19 @@ impl<M: TextEngine> Core<M> {
         if self.overlay_state.watched.is_empty() {
             return Vec::new();
         }
-        self.presses_on(id, page)
+        self.presses_on(id, page, false)
     }
 
     /// The `onPressOutside` events of a press at `page` on `id` and its
-    /// ancestors.
-    fn presses_on(&mut self, id: NodeId, page: Point<Points>) -> Vec<(NodeId, EventPayload)> {
+    /// ancestors. When `secondary` is true (a right-click context menu),
+    /// passive overlays treat clicks on their own anchor/trigger as outside
+    /// so they dismiss instead of lingering behind the menu.
+    fn presses_on(
+        &mut self,
+        id: NodeId,
+        page: Point<Points>,
+        secondary: bool,
+    ) -> Vec<(NodeId, EventPayload)> {
         let Ok(mut key) = self.key(id) else {
             return Vec::new();
         };
@@ -1674,7 +1694,7 @@ impl<M: TextEngine> Core<M> {
             path.push(self.nodes[key as usize].id);
             key = self.nodes[key as usize].parent;
         }
-        self.presses_outside(page, &path, None)
+        self.presses_outside(page, &path, None, secondary)
     }
 
     /// A press beyond the root view, at `page` in its coordinates: on what
@@ -1690,7 +1710,7 @@ impl<M: TextEngine> Core<M> {
         if self.overlay_state.watched.is_empty() {
             return Vec::new();
         }
-        self.presses_outside(page, &[], None)
+        self.presses_outside(page, &[], None, false)
     }
 
     /// A press beyond root view `root`, at `page` in its coordinates, as
@@ -1707,7 +1727,7 @@ impl<M: TextEngine> Core<M> {
         if self.overlay_state.watched.is_empty() {
             return Vec::new();
         }
-        self.presses_outside(page, &[], Some(root))
+        self.presses_outside(page, &[], Some(root), false)
     }
 
     /// The `onPressOutside` events of a press at `page` on the views of
@@ -1718,9 +1738,10 @@ impl<M: TextEngine> Core<M> {
         page: Point<Points>,
         path: &[NodeId],
         root: Option<NodeId>,
+        secondary: bool,
     ) -> Vec<(NodeId, EventPayload)> {
         let from = self.events.len();
-        self.press_outside_in(page, path, root);
+        self.press_outside_in(page, path, root, secondary);
         self.events
             .drain(from..)
             .filter_map(|event| match event {
@@ -1734,12 +1755,18 @@ impl<M: TextEngine> Core<M> {
     /// `onPressOutside` of the shown overlays watching presses that it is
     /// outside of, their anchors and the overlays inside them.
     fn press_outside(&mut self, page: Point<Points>, path: &[NodeId]) {
-        self.press_outside_in(page, path, None);
+        self.press_outside_in(page, path, None, false);
     }
 
     /// [`Self::press_outside`], with `root` only for the overlays shown in
     /// that root view.
-    fn press_outside_in(&mut self, page: Point<Points>, path: &[NodeId], root: Option<NodeId>) {
+    fn press_outside_in(
+        &mut self,
+        page: Point<Points>,
+        path: &[NodeId],
+        root: Option<NodeId>,
+        secondary: bool,
+    ) {
         for i in 0..self.overlays.len() {
             let key = self.overlays[i];
             let node = &self.nodes[key as usize];
@@ -1753,7 +1780,11 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             let id = node.id;
-            let anchor = outside_node(state);
+            let anchor = if secondary && state.passive {
+                None
+            } else {
+                outside_node(state)
+            };
             let inside = path.iter().any(|&p| {
                 p == id
                     || Some(p) == anchor

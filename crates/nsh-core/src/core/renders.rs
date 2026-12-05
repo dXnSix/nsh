@@ -123,9 +123,15 @@ impl<M: TextEngine> Core<M> {
         let old_window = self.key(id).ok().map(|k| self.key_window(k));
         let mut leaves = None;
         if let Some(slot) = self.components.renders.slots.get(&key)
-            && slot.places.last() == Some(&id)
+            && let Some(holder) = slot.holder
         {
-            leaves = slot.holder;
+            let held_here = self.key(holder).is_ok_and(|k| {
+                let p = self.nodes[k as usize].parent;
+                p != NO_KEY && self.nodes.get(p as usize).is_some_and(|n| n.id == id)
+            });
+            if held_here || slot.places.last() == Some(&id) {
+                leaves = Some(holder);
+            }
         }
         let renders = &mut self.components.renders;
         if let Some(slot) = renders.slots.get_mut(&key) {

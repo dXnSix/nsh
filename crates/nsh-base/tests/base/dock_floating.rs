@@ -9,8 +9,8 @@ use nsh_base::{
     dock::{
         DockArea, DockAreaApi, DockAreaLayout, DockDropIndicator, DockFloatOptions, DockFloating,
         DockFloatingMode, DockFloatingOptions, DockFloatingWindowInfo, DockLayout, DockNode,
-        DockPanel, DockPanelOptions, DockTab, DockTabBarSplitBehavior, PanelId,
-        dock_area, dock_scope, dock_tab_bar,
+        DockPanel, DockPanelOptions, DockTab, DockTabBarSplitBehavior, DockTitleBarOptions,
+        PanelId, dock_area, dock_scope, dock_tab_bar,
     },
     title_bar,
 };
@@ -28,9 +28,7 @@ use nsh_testing::{DragOptions, Headless};
 
 fn node_text(node: &DockNode) -> String {
     match node {
-        DockNode::Split {
-            axis, children, ..
-        } => {
+        DockNode::Split { axis, children, .. } => {
             let axis = if *axis == Axis::Horizontal { "h" } else { "v" };
             let kids: Vec<String> = children.iter().map(node_text).collect();
             format!("{axis}({})", kids.join(" "))
@@ -175,6 +173,7 @@ struct InlineFloatingProps {
     area_w: f32,
     area_h: f32,
     panels: Vec<DockPanelOptions>,
+    window_drag_redock: bool,
 }
 
 #[component]
@@ -192,7 +191,8 @@ fn InlineFloatingApp(props: InlineFloatingProps) -> impl IntoElement {
         DockFloatingOptions::enabled()
             .with_mode(DockFloatingMode::Inline)
             .with_default_size(size(px(320.0), px(220.0)))
-            .with_min_size(size(px(200.0), px(140.0))),
+            .with_min_size(size(px(200.0), px(140.0)))
+            .with_window_drag_redock(props.window_drag_redock),
     );
 
     let btn = move |id: &str, f: Box<dyn Fn(&DockAreaApi)>| {
@@ -242,7 +242,8 @@ fn InlineFloatingApp(props: InlineFloatingProps) -> impl IntoElement {
                                         });
                                     })
                                     .child(text(move || {
-                                        let v = counts.with(|m| m.get(&read_id).copied().unwrap_or(0));
+                                        let v =
+                                            counts.with(|m| m.get(&read_id).copied().unwrap_or(0));
                                         format!("Count {read_id}={v}")
                                     })),
                             )
@@ -264,7 +265,9 @@ fn InlineFloatingApp(props: InlineFloatingProps) -> impl IntoElement {
                     .size_full(),
             ),
         )
-        .child(text(move || format!("State {}", layout_summary(&layout.get()))))
+        .child(text(move || {
+            format!("State {}", layout_summary(&layout.get()))
+        }))
         .child(text(move || {
             let r = removed.get();
             if r.is_empty() {
@@ -329,6 +332,7 @@ fn inline_tear_off_drag_materializes_floating_window_without_panel_remove() {
             area_w: 600.0,
             area_h: 400.0,
             panels: Vec::new(),
+            window_drag_redock: false,
         }),
         900.0,
         600.0,
@@ -360,6 +364,7 @@ fn inline_fake_window_resize_maximize_z_order_and_header_redock_with_alt_suppres
             area_w: 800.0,
             area_h: 500.0,
             panels: Vec::new(),
+            window_drag_redock: true,
         }),
         900.0,
         700.0,
@@ -379,8 +384,7 @@ fn inline_fake_window_resize_maximize_z_order_and_header_redock_with_alt_suppres
     .unwrap();
     let resized = bounds_of(&app, "floating-window-float-1");
     assert!(
-        (resized.size.width.0 - 380.0).abs() <= 4.0
-            && (resized.size.height.0 - 260.0).abs() <= 4.0,
+        (resized.size.width.0 - 380.0).abs() <= 4.0 && (resized.size.height.0 - 260.0).abs() <= 4.0,
         "expected ~380x260 after SE resize, got {:?}",
         resized.size
     );
@@ -460,6 +464,7 @@ fn inline_panel_state_survives_dock_float_dock_round_trip() {
             area_w: 800.0,
             area_h: 500.0,
             panels: Vec::new(),
+            window_drag_redock: false,
         }),
         900.0,
         700.0,
@@ -609,15 +614,12 @@ fn TitleBarTabsApp(props: TitleBarTabsProps) -> impl IntoElement {
     view().w(px(800.0)).h(px(600.0)).flex_col().child(
         dock_scope()
             .child(
-                title_bar()
-                    .test_id("titlebar")
-                    .h(px(32.0))
-                    .child(
-                        dock_tab_bar()
-                            .test_id("external-tabbar")
-                            .when_split(when_split)
-                            .h(px(32.0)),
-                    ),
+                title_bar().test_id("titlebar").h(px(32.0)).child(
+                    dock_tab_bar()
+                        .test_id("external-tabbar")
+                        .when_split(when_split)
+                        .h(px(32.0)),
+                ),
             )
             .child(
                 dock_area()
@@ -637,7 +639,9 @@ fn TitleBarTabsApp(props: TitleBarTabsProps) -> impl IntoElement {
                     .component_ref(&area)
                     .flex_1(),
             )
-            .child(text(move || format!("Layout {}", node_text(&layout.get().center))))
+            .child(text(move || {
+                format!("Layout {}", node_text(&layout.get().center))
+            }))
             .child(
                 view()
                     .flex_row()
@@ -748,21 +752,16 @@ fn DynamicDockScopeApp() -> impl IntoElement {
     view().w(px(800.0)).h(px(600.0)).flex_col().child(
         dock_scope()
             .dock_id(move || Some(dock_id.get()))
-            .child(
-                title_bar()
-                    .test_id("titlebar")
-                    .h(px(32.0))
-                    .child(when(
-                        move || show_bar.get(),
-                        move || {
-                            dock_tab_bar()
-                                .test_id("external-tabbar")
-                                .dock_id(move || Some(dock_id.get()))
-                                .when_split(move || when_split.get())
-                                .h(px(32.0))
-                        },
-                    )),
-            )
+            .child(title_bar().test_id("titlebar").h(px(32.0)).child(when(
+                move || show_bar.get(),
+                move || {
+                    dock_tab_bar()
+                        .test_id("external-tabbar")
+                        .dock_id(move || Some(dock_id.get()))
+                        .when_split(move || when_split.get())
+                        .h(px(32.0))
+                },
+            )))
             .child(
                 dock_area()
                     .dock_id(move || Some(dock_id.get()))
@@ -782,7 +781,12 @@ fn DynamicDockScopeApp() -> impl IntoElement {
                     .flex_1(),
             )
             .child(text(move || {
-                format!("Mode {}:{:?}:{}", dock_id.get(), when_split.get(), show_bar.get())
+                format!(
+                    "Mode {}:{:?}:{}",
+                    dock_id.get(),
+                    when_split.get(),
+                    show_bar.get()
+                )
             }))
             .child(
                 view()
@@ -968,17 +972,30 @@ fn unmounting_dock_scope_with_tab_bar_and_area_does_not_panic() {
 
 // --- 4. Native Desktop Floating Window + MoveDrag (with/without Alt) --------
 
+#[derive(Clone, PartialEq, Props)]
+struct NativeDesktopFloatingProps {
+    window_drag_redock: bool,
+}
+
 #[component]
-fn NativeDesktopFloatingApp() -> impl IntoElement {
+fn NativeDesktopFloatingApp(props: NativeDesktopFloatingProps) -> impl IntoElement {
     let layout = signal(DockAreaLayout::new(
         DockLayout::h_split().child(DockLayout::tabs().panel("a").panel("b"), None),
     ));
     let area = component_ref::<DockArea>();
+    let float_opts = if props.window_drag_redock {
+        DockFloating::Options(DockFloatingOptions::enabled().with_window_drag_redock(true))
+    } else {
+        DockFloating::Bool(true)
+    };
 
     nsh_core::element::desktop::window()
         .id("main")
         .default_size(size(px(800.0), px(600.0)))
-        .default_position(nsh_core::desktop::WindowPosition::At(point(px(0.0), px(0.0))))
+        .default_position(nsh_core::desktop::WindowPosition::At(point(
+            px(0.0),
+            px(0.0),
+        )))
         .content(move || {
             view()
                 .w(px(800.0))
@@ -987,7 +1004,7 @@ fn NativeDesktopFloatingApp() -> impl IntoElement {
                 .child(
                     dock_area()
                         .layout(move || layout.get())
-                        .floating(DockFloating::Bool(true))
+                        .floating(float_opts.clone())
                         .tab_bar_class("flex-row h-6")
                         .render_floating_header(|win: &DockFloatingWindowInfo| {
                             view()
@@ -1009,7 +1026,9 @@ fn NativeDesktopFloatingApp() -> impl IntoElement {
                         .component_ref(&area)
                         .flex_1(),
                 )
-                .child(text(move || format!("State {}", layout_summary(&layout.get()))))
+                .child(text(move || {
+                    format!("State {}", layout_summary(&layout.get()))
+                }))
                 .child(
                     view()
                         .test_id("float-b")
@@ -1031,7 +1050,13 @@ fn NativeDesktopFloatingApp() -> impl IntoElement {
 
 #[test]
 fn native_desktop_floating_window_redocks_on_move_drag_and_alt_suppresses() {
-    let mut app = start_desktop(Root::of::<NativeDesktopFloatingApp>(), 800.0, 600.0);
+    let mut app = start_desktop(
+        Root::new::<NativeDesktopFloatingApp>(|| NativeDesktopFloatingProps {
+            window_drag_redock: true,
+        }),
+        800.0,
+        600.0,
+    );
     app.press("id:float-b").unwrap();
     app.wait_for("text:State Center=h([*a]) Float=float-1:[*b]:Normal")
         .unwrap();
@@ -1053,23 +1078,59 @@ fn native_desktop_floating_window_redocks_on_move_drag_and_alt_suppresses() {
         alt: true,
         ..Modifiers::default()
     };
-    app.window_move_drag(&float_win_id, DragPhase::Start, point(px(950.0), px(116.0)), start_bounds, alt)
-        .unwrap();
-    app.window_move_drag(&float_win_id, DragPhase::Move, over_center, moved_bounds, alt)
-        .unwrap();
-    app.window_move_drag(&float_win_id, DragPhase::End, over_center, moved_bounds, alt)
-        .unwrap();
+    app.window_move_drag(
+        &float_win_id,
+        DragPhase::Start,
+        point(px(950.0), px(116.0)),
+        start_bounds,
+        alt,
+    )
+    .unwrap();
+    app.window_move_drag(
+        &float_win_id,
+        DragPhase::Move,
+        over_center,
+        moved_bounds,
+        alt,
+    )
+    .unwrap();
+    app.window_move_drag(
+        &float_win_id,
+        DragPhase::End,
+        over_center,
+        moved_bounds,
+        alt,
+    )
+    .unwrap();
     app.wait_for("text:State Center=h([*a]) Float=float-1:[*b]:Normal")
         .unwrap();
 
     // 2. MoveDrag over main center WITHOUT Alt -> re-docks into main center!
     let none = Modifiers::default();
-    app.window_move_drag(&float_win_id, DragPhase::Start, point(px(950.0), px(116.0)), start_bounds, none)
-        .unwrap();
-    app.window_move_drag(&float_win_id, DragPhase::Move, over_center, moved_bounds, none)
-        .unwrap();
-    app.window_move_drag(&float_win_id, DragPhase::End, over_center, moved_bounds, none)
-        .unwrap();
+    app.window_move_drag(
+        &float_win_id,
+        DragPhase::Start,
+        point(px(950.0), px(116.0)),
+        start_bounds,
+        none,
+    )
+    .unwrap();
+    app.window_move_drag(
+        &float_win_id,
+        DragPhase::Move,
+        over_center,
+        moved_bounds,
+        none,
+    )
+    .unwrap();
+    app.window_move_drag(
+        &float_win_id,
+        DragPhase::End,
+        over_center,
+        moved_bounds,
+        none,
+    )
+    .unwrap();
     app.wait_for("text:State Center=h([a *b])").unwrap();
 }
 
@@ -1086,6 +1147,7 @@ fn dragging_tab_from_inline_floating_window_back_to_dock_auto_removes_window() {
             area_w: 800.0,
             area_h: 500.0,
             panels: Vec::new(),
+            window_drag_redock: false,
         }),
         900.0,
         700.0,
@@ -1108,6 +1170,173 @@ fn dragging_tab_from_inline_floating_window_back_to_dock_auto_removes_window() {
     assert!(!has_test_id(&app, "floating-window-float-1"));
 }
 
+#[component]
+fn NativeCrossWindowTabDragApp() -> impl IntoElement {
+    let layout = signal(DockAreaLayout::new(
+        DockLayout::h_split().child(DockLayout::tabs().panel("a").panel("b"), None),
+    ));
+    let area = component_ref::<DockArea>();
+    let float_opts = DockFloating::Options(
+        DockFloatingOptions::enabled()
+            .with_default_size(size(px(820.0), px(560.0)))
+            .with_window_drag_redock(false),
+    );
+
+    nsh_core::element::desktop::window()
+        .id("main")
+        .default_size(size(px(1440.0), px(900.0)))
+        .default_position(nsh_core::desktop::WindowPosition::At(point(
+            px(8.0),
+            px(1.0),
+        )))
+        .content(move || {
+            view()
+                .w(px(1440.0))
+                .h(px(900.0))
+                .flex_col()
+                .child(
+                    dock_area()
+                        .layout(move || layout.get())
+                        .title_bar(Some(DockTitleBarOptions::new(px(34.0))))
+                        .floating(float_opts.clone())
+                        .tab_bar_class("flex-row h-6")
+                        .render_tab(|tab: &DockTab| {
+                            view()
+                                .test_id(&format!("tab-{}", tab.panel))
+                                .w(px(93.0))
+                                .h(px(33.0))
+                                .child(text(format!("Tab {}", tab.panel)))
+                        })
+                        .render_drag_preview(|tab: &DockTab| {
+                            view()
+                                .test_id(&format!("drag-preview-{}", tab.panel))
+                                .w(px(73.0))
+                                .h(px(30.0))
+                                .child(text(format!("Preview {}", tab.panel)))
+                        })
+                        .render_panel(|p: &DockPanel| {
+                            view().flex_1().child(text(format!("Panel {}", p.id)))
+                        })
+                        .on_layout_change(move |n: &DockAreaLayout| layout.set(n.clone()))
+                        .component_ref(&area)
+                        .flex_1(),
+                )
+                .child(text(move || {
+                    format!("State {}", layout_summary(&layout.get()))
+                }))
+                .child(
+                    view()
+                        .test_id("float-b")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || {
+                            if let Some(api) = area.api::<DockAreaApi>() {
+                                let mut opts = DockFloatOptions::default();
+                                opts.bounds = Some(Bounds::new(
+                                    point(px(339.0), px(436.0)),
+                                    size(px(820.0), px(560.0)),
+                                ));
+                                api.float_panel("b".into(), Some(opts));
+                            }
+                        }),
+                )
+        })
+}
+
+#[test]
+fn dragging_tab_from_native_floating_window_onto_main_titlebar_redocks_and_closes_preview() {
+    let mut app = start_desktop(
+        Root::new::<NativeCrossWindowTabDragApp>(|| ()),
+        1440.0,
+        900.0,
+    );
+    app.press("id:float-b").unwrap();
+    app.wait_for("text:State Center=h([*a]) Float=float-1:[*b]:Normal")
+        .unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+
+    let float_win_id = app
+        .window_ids()
+        .unwrap()
+        .into_iter()
+        .find(|id| id.ends_with("-float-1"))
+        .expect("native floating window opened");
+
+    let float_bounds = app
+        .window_state(&float_win_id)
+        .unwrap()
+        .unwrap()
+        .content_bounds;
+    let main_bounds = app.window_state("main").unwrap().unwrap().content_bounds;
+    let tab_b = bounds_of(&app, "tab-b").center();
+    let tab_a = bounds_of(&app, "tab-a");
+
+    let target_main_screen = point(
+        main_bounds.origin.x + tab_a.right() + px(24.0),
+        main_bounds.origin.y + tab_a.origin.y + tab_a.size.height * 0.5,
+    );
+    let tab_b_screen = point(
+        float_bounds.origin.x + tab_b.x,
+        float_bounds.origin.y + tab_b.y,
+    );
+    let delta = point(
+        target_main_screen.x - tab_b_screen.x,
+        target_main_screen.y - tab_b_screen.y,
+    );
+
+    // 7a: short drag inside floating window opens preview popup and drop closes it cleanly.
+    app.drag_and_hold("id:tab-b", point(px(48.0), px(6.0)), DragOptions::default())
+        .unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    assert!(
+        app.window_ids()
+            .unwrap()
+            .iter()
+            .any(|id| id.starts_with("__dock-drag-preview-")),
+        "expected drag preview popup during 7a, windows={:?}",
+        app.window_ids().unwrap()
+    );
+    app.drop_held().unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    assert!(
+        !app.window_ids()
+            .unwrap()
+            .iter()
+            .any(|id| id.starts_with("__dock-drag-preview-")),
+        "drag preview popup must close after 7a drop, windows={:?}",
+        app.window_ids().unwrap()
+    );
+
+    // 7b: cross-window drag from floating window onto main y=0 top tab bar.
+    app.drag_and_hold("id:tab-b", delta, DragOptions::default())
+        .unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    assert!(
+        app.window_ids()
+            .unwrap()
+            .iter()
+            .any(|id| id.starts_with("__dock-drag-preview-")),
+        "expected drag preview popup during 7b, windows={:?}",
+        app.window_ids().unwrap()
+    );
+    app.drop_held().unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+
+    let after_ids = app.window_ids().unwrap();
+    assert!(
+        !after_ids
+            .iter()
+            .any(|id| id.starts_with("__dock-drag-preview-")),
+        "drag preview popup must close after 7b drop, windows={after_ids:?}"
+    );
+    app.wait_for("text:State Center=h([a *b])").unwrap();
+    assert_eq!(
+        app.window_ids().unwrap(),
+        vec!["main".to_string()],
+        "emptied floating window must close after 7b redock"
+    );
+}
+
 // --- 6. Live Verification Regressions (#48 / #49) ---------------------------
 
 #[component]
@@ -1116,49 +1345,45 @@ fn TitleBarMergedTabStyleApp() -> impl IntoElement {
         DockLayout::h_split().child(DockLayout::tabs().panel("a").panel("b"), None),
     ));
 
-    view()
-        .w(px(800.0))
-        .h(px(600.0))
-        .flex_col()
-        .child(
-            dock_scope()
-                .child(
-                    // Mimics `<TitleBar class="h-8">` whose cross-axis is `items_center`.
-                    view()
-                        .test_id("fake-titlebar")
-                        .flex_row()
-                        .items_center()
-                        .h(px(32.0))
-                        .child(
-                            dock_tab_bar()
-                                .dock_id("studio-main")
-                                .tab_class("h-[31px]")
-                                .tab_style(|s| s.pt(px(2.0))),
-                        ),
-                )
-                .child(
-                    dock_area()
-                        .dock_id("studio-main")
-                        .layout(move || layout.get())
-                        .compact(Some(false))
-                        .tab_bar_class("flex-row h-8")
-                        // `w-[120px]` must survive `DockTabBar.tab_class="h-[31px]"`.
-                        .tab_class("flex-row items-stretch w-[120px]")
-                        .tab_style(|s| s.pl(px(14.0)))
-                        .render_tab(|tab: &DockTab| {
-                            view()
-                                .test_id(&format!("tab-{}", tab.panel))
-                                .flex_1()
-                                .h_full()
-                                .child(text(format!("Tab {}", tab.panel)))
-                        })
-                        .render_panel(|p: &DockPanel| {
-                            view().flex_1().child(text(format!("Panel {}", p.id)))
-                        })
-                        .on_layout_change(move |n: &DockAreaLayout| layout.set(n.clone()))
-                        .flex_1(),
-                ),
-        )
+    view().w(px(800.0)).h(px(600.0)).flex_col().child(
+        dock_scope()
+            .child(
+                // Mimics `<TitleBar class="h-8">` whose cross-axis is `items_center`.
+                view()
+                    .test_id("fake-titlebar")
+                    .flex_row()
+                    .items_center()
+                    .h(px(32.0))
+                    .child(
+                        dock_tab_bar()
+                            .dock_id("studio-main")
+                            .tab_class("h-[31px]")
+                            .tab_style(|s| s.pt(px(2.0))),
+                    ),
+            )
+            .child(
+                dock_area()
+                    .dock_id("studio-main")
+                    .layout(move || layout.get())
+                    .compact(Some(false))
+                    .tab_bar_class("flex-row h-8")
+                    // `w-[120px]` must survive `DockTabBar.tab_class="h-[31px]"`.
+                    .tab_class("flex-row items-stretch w-[120px]")
+                    .tab_style(|s| s.pl(px(14.0)))
+                    .render_tab(|tab: &DockTab| {
+                        view()
+                            .test_id(&format!("tab-{}", tab.panel))
+                            .flex_1()
+                            .h_full()
+                            .child(text(format!("Tab {}", tab.panel)))
+                    })
+                    .render_panel(|p: &DockPanel| {
+                        view().flex_1().child(text(format!("Panel {}", p.id)))
+                    })
+                    .on_layout_change(move |n: &DockAreaLayout| layout.set(n.clone()))
+                    .flex_1(),
+            ),
+    )
 }
 
 #[test]
@@ -1357,16 +1582,10 @@ fn StandaloneFloatingFallbackApp() -> impl IntoElement {
         .w(px(800.0))
         .h(px(600.0))
         .flex_col()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .h(px(32.0))
-                .child(when(
-                    move || floated.get(),
-                    move || dock_tab_bar().window("float-1"),
-                )),
-        )
+        .child(view().flex_row().items_center().h(px(32.0)).child(when(
+            move || floated.get(),
+            move || dock_tab_bar().window("float-1"),
+        )))
         .child(
             dock_area()
                 .layout(move || layout.get())
@@ -1439,7 +1658,336 @@ fn dock_tab_bar_window_resolves_via_coordinator_without_dock_scope() {
     );
 }
 
-// --- 7. Generated TypeScript Declarations Sanity Check ----------------------
+// --- 7. Obsidian y = 0 TitleBar, Rider windowDragRedock=false, Inner Tear-Off ---
+
+#[test]
+fn native_desktop_floating_window_ignores_move_drag_by_default() {
+    let mut app = start_desktop(
+        Root::new::<NativeDesktopFloatingApp>(|| NativeDesktopFloatingProps {
+            window_drag_redock: false,
+        }),
+        800.0,
+        600.0,
+    );
+    app.press("id:float-b").unwrap();
+    app.wait_for("text:State Center=h([*a]) Float=float-1:[*b]:Normal")
+        .unwrap();
+
+    let float_win_id = app
+        .window_ids()
+        .unwrap()
+        .into_iter()
+        .find(|id| id.ends_with("-float-1"))
+        .expect("native floating window opened");
+
+    let start_bounds = Bounds::new(point(px(900.0), px(100.0)), size(px(320.0), px(240.0)));
+    let over_center = point(px(400.0), px(300.0));
+    let moved_bounds = Bounds::new(point(px(240.0), px(284.0)), size(px(320.0), px(240.0)));
+    let none = Modifiers::default();
+
+    // With default `windowDragRedock: false`, dragging the OS floating window
+    // directly over the main center does NOT auto-dock it!
+    app.window_move_drag(
+        &float_win_id,
+        DragPhase::Start,
+        point(px(950.0), px(116.0)),
+        start_bounds,
+        none,
+    )
+    .unwrap();
+    app.window_move_drag(
+        &float_win_id,
+        DragPhase::Move,
+        over_center,
+        moved_bounds,
+        none,
+    )
+    .unwrap();
+    app.window_move_drag(
+        &float_win_id,
+        DragPhase::End,
+        over_center,
+        moved_bounds,
+        none,
+    )
+    .unwrap();
+    app.wait_for("text:State Center=h([*a]) Float=float-1:[*b]:Normal")
+        .unwrap();
+}
+
+#[test]
+fn inline_floating_window_moves_freely_by_default_without_redocking() {
+    let layout = DockAreaLayout::new(
+        DockLayout::h_split().child(DockLayout::tabs().panel("a").panel("b"), None),
+    );
+    let mut app = start_web(
+        nsh_testing::windowed_root_with::<InlineFloatingApp>(move || InlineFloatingProps {
+            layout: layout.clone(),
+            area_w: 800.0,
+            area_h: 500.0,
+            panels: Vec::new(),
+            window_drag_redock: false,
+        }),
+        900.0,
+        700.0,
+    );
+    app.press("id:float-b").unwrap();
+    app.wait_for("text:State Center=h([*a]) Float=float-1:[*b]:Normal")
+        .unwrap();
+
+    // Drag header right over center -> moves freely, does NOT redock.
+    let before = bounds_of(&app, "floating-window-float-1").origin;
+    let header_center = bounds_of(&app, "floating-header-float-1").center();
+    app.drag(
+        "id:floating-header-float-1",
+        point(px(400.0) - header_center.x, px(250.0) - header_center.y),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("text:State Center=h([*a]) Float=float-1:[*b]:Normal")
+        .unwrap();
+    let after = bounds_of(&app, "floating-window-float-1").origin;
+    assert_ne!(
+        after, before,
+        "inline floating window should still move freely"
+    );
+    assert!(!has_test_id(&app, "drop-indicator"));
+
+    // Dragging the tab itself STILL docks cleanly back into main center!
+    // Drop onto main center's tab bar to the right of `tab-a` (x=120, y=12)
+    // so it merges directly into `h([a *b])`.
+    let tab_b = bounds_of(&app, "tab-b").center();
+    app.drag(
+        "id:tab-b",
+        point(px(120.0) - tab_b.x, px(12.0) - tab_b.y),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("text:State Center=h([a *b])").unwrap();
+    assert!(!has_test_id(&app, "floating-window-float-1"));
+}
+
+#[test]
+fn inner_non_dock_zone_tear_off_detaches_without_modifier_and_guards_sole_floating() {
+    let layout = DockAreaLayout::new(
+        DockLayout::h_split().child(DockLayout::tabs().panel("a").panel("b"), None),
+    );
+    let mut app = start_web(
+        nsh_testing::windowed_root_with::<InlineFloatingApp>(move || InlineFloatingProps {
+            layout: layout.clone(),
+            area_w: 800.0,
+            area_h: 500.0,
+            panels: Vec::new(),
+            window_drag_redock: false,
+        }),
+        900.0,
+        700.0,
+    );
+
+    // 1. Small wobble inside / near the source tab bar (own slot) selects `b`
+    //    without detaching a floating window!
+    app.drag("id:tab-b", point(px(8.0), px(4.0)), DragOptions::default())
+        .unwrap();
+    app.wait_for("text:State Center=h([a *b])").unwrap();
+    assert!(!has_test_id(&app, "floating-window-float-1"));
+
+    // 2. Drag tab `b` into the central non-docking area of its own group (400, 250)
+    //    which is inside the 800x500 DockArea but >= 28pt below the tab bar -> tears off!
+    let tab_b = bounds_of(&app, "tab-b").center();
+    app.drag(
+        "id:tab-b",
+        point(px(400.0) - tab_b.x, px(250.0) - tab_b.y),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("text:State Center=h([*a]) Float=float-1:[*b]:Normal")
+        .unwrap();
+    assert!(has_test_id(&app, "floating-window-float-1"));
+
+    // 3. Dragging the sole tab `b` of `float-1` into its own inner center must NOT
+    //    spawn a second floating window!
+    let float_b = bounds_of(&app, "floating-window-float-1");
+    let tab_b = bounds_of(&app, "tab-b").center();
+    app.drag(
+        "id:tab-b",
+        point(float_b.center().x - tab_b.x, float_b.center().y - tab_b.y),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("text:State Center=h([*a]) Float=float-1:[*b]:Normal")
+        .unwrap();
+    assert!(!has_test_id(&app, "floating-window-float-2"));
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct TitleBarDockProps {
+    layout: DockAreaLayout,
+    rail_w: f32,
+    dock_w: f32,
+    left_inset: f32,
+    right_inset: f32,
+}
+
+#[component]
+fn TitleBarDockApp(props: TitleBarDockProps) -> impl IntoElement {
+    let layout = signal(props.layout.clone());
+    let tb = DockTitleBarOptions::new(px(34.0))
+        .with_left_inset(px(props.left_inset))
+        .with_right_inset(px(props.right_inset));
+    view()
+        .w(px(props.rail_w + props.dock_w))
+        .h(px(500.0))
+        .flex_row()
+        .child(view().w(px(props.rail_w)).h_full())
+        .child(
+            dock_area()
+                .w(px(props.dock_w))
+                .h_full()
+                .layout(move || layout.get())
+                .compact(Some(false))
+                .title_bar(Some(tb))
+                .tab_bar_class("flex-row h-6")
+                .tab_class("flex-row items-stretch")
+                .render_tab(|tab: &DockTab| {
+                    view()
+                        .test_id(&format!("tab-{}", tab.panel))
+                        .w(px(60.0))
+                        .h_full()
+                        .child(text(format!("Tab {}", tab.panel)))
+                })
+                .render_toolbar(|tab: &DockTab| {
+                    view().flex_1().flex_row().justify_end().child(
+                        view()
+                            .test_id(&format!("tb-end-{}", tab.panel))
+                            .w(px(10.0))
+                            .h_full(),
+                    )
+                })
+                .render_panel(|p: &DockPanel| view().flex_1().child(text(format!("P {}", p.id))))
+                .on_layout_change(move |n: &DockAreaLayout| layout.set(n.clone())),
+        )
+}
+
+#[test]
+fn title_bar_aligns_top_row_tabs_at_y0_keeps_vertical_split_inline_and_cascades_insets() {
+    // 1. Horizontal split: left col = [a], right col = Vertical([b], [c])
+    //    with a 40pt left rail, 800pt DockArea, leftInset = 30, rightInset = 138.
+    let layout = DockAreaLayout::new(
+        DockLayout::h_split()
+            .child(DockLayout::tabs().panel("a"), Some(px(400.0)))
+            .child(
+                DockLayout::v_split()
+                    .child(DockLayout::tabs().panel("b"), Some(px(250.0)))
+                    .child(DockLayout::tabs().panel("c"), None),
+                None,
+            ),
+    );
+    let mut app = start_web(
+        nsh_testing::windowed_root_with::<TitleBarDockApp>(move || TitleBarDockProps {
+            layout: layout.clone(),
+            rail_w: 40.0,
+            dock_w: 800.0,
+            left_inset: 30.0,
+            right_inset: 138.0,
+        }),
+        840.0,
+        500.0,
+    );
+    app.wait_for("id:tab-a").unwrap();
+    app.wait_for("id:tab-b").unwrap();
+    app.wait_for("id:tab-c").unwrap();
+    // Allow async `measure()` tasks for top-edge bars to settle.
+    app.wait(std::time::Duration::from_millis(32)).unwrap();
+
+    let tab_a = bounds_of(&app, "tab-a");
+    let tab_b = bounds_of(&app, "tab-b");
+    let tab_c = bounds_of(&app, "tab-c");
+    let end_b = bounds_of(&app, "tb-end-b");
+    let end_c = bounds_of(&app, "tb-end-c");
+
+    // Top-row tabs (`a` and `b`) sit at y = 0 with height = 34.
+    assert!(
+        tab_a.origin.y.0.abs() <= 0.5,
+        "tab-a y={:?}",
+        tab_a.origin.y
+    );
+    assert!(
+        (tab_a.size.height.0 - 34.0).abs() <= 0.5,
+        "tab-a h={:?}",
+        tab_a.size.height
+    );
+    assert!(
+        tab_b.origin.y.0.abs() <= 0.5,
+        "tab-b y={:?}",
+        tab_b.origin.y
+    );
+    assert!(
+        (tab_b.size.height.0 - 34.0).abs() <= 0.5,
+        "tab-b h={:?}",
+        tab_b.size.height
+    );
+
+    // `tab-a` starts after rail (40) + leftInset (30) = 70.
+    assert!(
+        (tab_a.origin.x.0 - 70.0).abs() <= 1.0,
+        "tab-a should respect leftInset=30 past 40pt rail (x=70), got {:?}",
+        tab_a.origin.x
+    );
+    // Top-right toolbar end stops 138pt before the right edge (840 - 138 = 702).
+    assert!(
+        (end_b.right().0 - 702.0).abs() <= 2.0,
+        "top-right bar should reserve rightInset=138 (right=702), got {:?}",
+        end_b.right()
+    );
+    // Lower vertical-split tab `c` stays inline (y >= 240, height = 24, full width right = 840).
+    assert!(
+        tab_c.origin.y.0 >= 240.0,
+        "tab-c should sit below vertical split, got y={:?}",
+        tab_c.origin.y
+    );
+    assert!(
+        (tab_c.size.height.0 - 24.0).abs() <= 0.5,
+        "lower vertical-split tab bar should keep h-6 (24pt), got {:?}",
+        tab_c.size.height
+    );
+    assert!(
+        (end_c.right().0 - 840.0).abs() <= 2.0,
+        "lower vertical-split tab bar should NOT apply rightInset, got right={:?}",
+        end_c.right()
+    );
+
+    // 2. Cascading corner inset: rightmost column is 100pt wide (< rightInset = 138pt),
+    //    so the column immediately to its left picks up the remaining 38pt!
+    let narrow_right = DockAreaLayout::new(
+        DockLayout::h_split()
+            .child(DockLayout::tabs().panel("a"), Some(px(700.0)))
+            .child(DockLayout::tabs().panel("b"), None),
+    );
+    let mut app2 = start_web(
+        nsh_testing::windowed_root_with::<TitleBarDockApp>(move || TitleBarDockProps {
+            layout: narrow_right.clone(),
+            rail_w: 0.0,
+            dock_w: 800.0,
+            left_inset: 0.0,
+            right_inset: 138.0,
+        }),
+        800.0,
+        500.0,
+    );
+    app2.wait_for("id:tb-end-a").unwrap();
+    app2.wait(std::time::Duration::from_millis(32)).unwrap();
+
+    let end_a = bounds_of(&app2, "tb-end-a");
+    // Left column spans [0, ~700] while right corner occupies [662, 800], so left
+    // column must reserve ~38pt on its right and end at x <= 662!
+    assert!(
+        end_a.right().0 <= 664.0,
+        "adjacent left column must cascade remaining rightInset (right <= 662), got {:?}",
+        end_a.right()
+    );
+}
+
+// --- 8. Generated TypeScript Declarations Sanity Check ----------------------
 
 #[test]
 fn generated_ts_declarations_export_dock_scope_tab_bar_and_floating_apis() {
@@ -1448,10 +1996,15 @@ fn generated_ts_declarations_export_dock_scope_tab_bar_and_floating_apis() {
         "export interface DockScopeProps",
         "export interface DockTabBarProps",
         "export type DockTabBarSplitBehavior = \"inline\" | \"keepPrimary\";",
+        "export interface DockTitleBarOptions",
         "export interface DockFloatingOptions",
         "export interface DockFloatingWindow",
         "export interface DockFloatingWindowInfo",
         "export interface DockAnchor",
+        "titleBar?: DockTitleBarOptions | null;",
+        "leftInset?: number | null;",
+        "rightInset?: number | null;",
+        "windowDragRedock?: boolean | null;",
         "floatPanel(",
         "floatGroup(",
         "dockPanel(",
@@ -1466,5 +2019,9 @@ fn generated_ts_declarations_export_dock_scope_tab_bar_and_floating_apis() {
             "expected `{expected}` in nsh/base declarations"
         );
     }
+    assert!(
+        !dts.contains("Tinto") && !dts.contains("TintoStudio"),
+        "nsh/base declarations must contain zero Tinto/Studio-specific symbols"
+    );
     let _ = TitleBar;
 }
