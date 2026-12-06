@@ -199,6 +199,7 @@ impl Drag {
                 timestamp: self.started.elapsed().as_secs_f64() * 1000.0,
                 modifiers: self.modifiers,
                 activated: self.activated,
+                window_id: None,
                 points: vec![nsh_core::TouchPoint {
                     id: 0,
                     target: self.target,

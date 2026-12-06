@@ -127,6 +127,7 @@ fn drag_with_modifiers(
         let payload = EventPayload::Touch(Box::new(TouchEvent {
             phase,
             timestamp: ts,
+            window_id: None,
             points: vec![TouchPoint {
                 id: 1,
                 target,

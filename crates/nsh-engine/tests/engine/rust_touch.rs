@@ -66,6 +66,7 @@ fn touch(phase: TouchPhase, path: &[u32], x: f32, y: f32, t: f64) -> EventPayloa
         timestamp: t,
         modifiers: Default::default(),
         activated: None,
+        window_id: None,
         points: vec![TouchPoint {
             id: 1,
             target: path[0],

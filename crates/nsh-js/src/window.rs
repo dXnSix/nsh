@@ -1832,6 +1832,107 @@ pub(crate) unsafe extern "C" fn title_bar(
     }
 }
 
+/// `windowAtScreenPoint(point, excludeWindowIds?)`: resolves to the id of the
+/// topmost app window at global screen `point` (in points), ignoring any ids in
+/// `excludeWindowIds`, or `null`.
+pub(crate) unsafe extern "C" fn window_at_screen_point(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let a0 = arg(argc, argv, 0);
+    // SAFETY: inline tag check.
+    if !unsafe { qjs::JS_IsObject(a0) } {
+        return type_error(cx, "windowAtScreenPoint: point must be { x, y }");
+    }
+    let vx = get(cx, a0, c"x");
+    if is_exception(vx) {
+        return vx;
+    }
+    let nx = as_number(cx, vx);
+    free(cx, vx);
+    let vy = get(cx, a0, c"y");
+    if is_exception(vy) {
+        return vy;
+    }
+    let ny = as_number(cx, vy);
+    free(cx, vy);
+    let (Some(x), Some(y)) = (nx, ny) else {
+        return type_error(
+            cx,
+            "windowAtScreenPoint: point.x and point.y must be numbers",
+        );
+    };
+    if !x.is_finite() || !y.is_finite() {
+        return type_error(
+            cx,
+            "windowAtScreenPoint: point coordinates must be finite numbers",
+        );
+    }
+
+    let mut exclude = Vec::new();
+    let a1 = arg(argc, argv, 1);
+    if !nullish(a1) {
+        // SAFETY: inline tag check.
+        if !unsafe { qjs::JS_IsArray(a1) } {
+            return type_error(
+                cx,
+                "windowAtScreenPoint: excludeWindowIds must be an array of strings",
+            );
+        }
+        let mut budget = dom::MAX_ARRAY_ITEMS;
+        let Some(len) = dom::take_len(cx, a1, &mut budget) else {
+            return qjs::JS_EXCEPTION;
+        };
+        exclude.reserve(len.min(64) as usize);
+        for i in 0..len {
+            // SAFETY: element read of a live array (owned).
+            let elem = unsafe { qjs::JS_GetPropertyUint32(cx, a1, i) };
+            if is_exception(elem) {
+                return elem;
+            }
+            // SAFETY: inline tag check.
+            let id = if unsafe { qjs::JS_IsString(elem) } {
+                dom::string_arg(cx, elem)
+            } else {
+                None
+            };
+            free(cx, elem);
+            let Some(id) = id else {
+                return type_error(
+                    cx,
+                    "windowAtScreenPoint: excludeWindowIds elements must be strings",
+                );
+            };
+            exclude.push(id);
+        }
+    }
+
+    let call = crate::components::next_call(cx);
+    let promise = crate::components::promise(cx, call);
+    if is_exception(promise) {
+        return promise;
+    }
+    match dom::push_op(
+        cx,
+        Op::Command {
+            id: ROOT_ID,
+            command: Command::WindowAtScreenPoint {
+                call,
+                point: Point::new(Points(x as f32), Points(y as f32)),
+                exclude,
+            },
+        },
+    ) {
+        Ok(()) => promise,
+        Err(e) => {
+            free(cx, promise);
+            e
+        }
+    }
+}
+
 /// The node of the window code renders in, if any (`keymap.bind`'s
 /// default scope).
 pub(crate) fn current_node(cx: *mut JsContext) -> Option<NodeId> {
@@ -2443,6 +2544,113 @@ mod tests {
             r#"
             if (!globalThis.__emptyErr || !globalThis.__emptyErr.includes("positive width and height")) {
                 throw new Error(`expected empty-rect rejection, got ${globalThis.__emptyErr}`);
+            }
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn desktop_window_at_screen_point_queues_command_validates_args_and_settles() {
+        let defs = crate::type_definitions(&[]);
+        let desktop_dts = defs
+            .iter()
+            .find(|(path, _)| path == "nsh/desktop.d.ts")
+            .map(|(_, content)| content.as_str())
+            .expect("nsh/desktop.d.ts generated");
+        assert!(desktop_dts.contains(
+            "windowAtScreenPoint(point: Point, excludeWindowIds?: readonly string[]): Promise<string | null>;"
+        ));
+        let core_dts = defs
+            .iter()
+            .find(|(path, _)| path == "nsh/types.d.ts")
+            .map(|(_, content)| content.as_str())
+            .expect("nsh/types.d.ts generated");
+        assert!(core_dts.contains(
+            "measure(): Promise<{ bounds: Bounds; pagePosition: Point; windowId?: string; screenPosition?: Point } | null>;"
+        ));
+        assert!(core_dts.contains("screenX?: number;"));
+        assert!(core_dts.contains("screenY?: number;"));
+        assert!(core_dts.contains("windowId?: string;"));
+
+        let host = desktop_host();
+        host.eval_source(
+            r#"
+            import { windowAtScreenPoint } from "nsh/desktop";
+
+            globalThis.__results = [];
+            windowAtScreenPoint({ x: 150, y: 250 }).then((id) => globalThis.__results.push(["a", id]));
+            windowAtScreenPoint({ x: 300, y: 400 }, ["popup-1", "main"]).then((id) =>
+                globalThis.__results.push(["b", id])
+            );
+
+            globalThis.__errors = [];
+            for (const run of [
+                () => windowAtScreenPoint(null),
+                () => windowAtScreenPoint({ x: NaN, y: 10 }),
+                () => windowAtScreenPoint({ x: 10, y: 20 }, "popup-1"),
+                () => windowAtScreenPoint({ x: 10, y: 20 }, [42]),
+            ]) {
+                try {
+                    run();
+                    globalThis.__errors.push("none");
+                } catch (e) {
+                    globalThis.__errors.push(e instanceof TypeError ? "TypeError" : String(e));
+                }
+            }
+            "#,
+        )
+        .unwrap();
+
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let queries: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Command {
+                    id: ROOT_ID,
+                    command:
+                        Command::WindowAtScreenPoint {
+                            call,
+                            point,
+                            exclude,
+                        },
+                } => Some((*call, *point, exclude.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            queries.len(),
+            2,
+            "expected 2 WindowAtScreenPoint commands: {queries:?}"
+        );
+        assert_eq!(
+            queries[0].1,
+            nsh_core::geometry::Point::new(Points(150.0), Points(250.0))
+        );
+        assert!(queries[0].2.is_empty());
+        assert_eq!(
+            queries[1].1,
+            nsh_core::geometry::Point::new(Points(300.0), Points(400.0))
+        );
+        assert_eq!(queries[1].2, vec!["popup-1".to_owned(), "main".to_owned()]);
+
+        host.deliver(nsh_core::element::JsEvent::Reply {
+            call: queries[0].0,
+            result: Ok(Box::new(nsh_core::JsonValue::String("float-1".into()))),
+        });
+        host.deliver(nsh_core::element::JsEvent::Reply {
+            call: queries[1].0,
+            result: Ok(Box::new(nsh_core::JsonValue::Null)),
+        });
+
+        host.eval_source(
+            r#"
+            if (JSON.stringify(globalThis.__errors) !== JSON.stringify(["TypeError", "TypeError", "TypeError", "TypeError"])) {
+                throw new Error(`unexpected validation errors: ${JSON.stringify(globalThis.__errors)}`);
+            }
+            if (JSON.stringify(globalThis.__results) !== JSON.stringify([["a", "float-1"], ["b", null]])) {
+                throw new Error(`unexpected query results: ${JSON.stringify(globalThis.__results)}`);
             }
             "#,
         )

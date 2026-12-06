@@ -188,6 +188,7 @@ fn a_held_finger_opens_an_ipads_context_menu_at_the_finger() {
     let touch = TouchEvent {
         phase: TouchPhase::Start,
         timestamp: 0.0,
+        window_id: None,
         points: vec![TouchPoint {
             id: 1,
             target: photo,

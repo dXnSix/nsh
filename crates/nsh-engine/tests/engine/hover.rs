@@ -236,6 +236,7 @@ fn a_move_with_a_button_down_reaches_on_mouse_move_with_the_button() {
                 timestamp: x as f64,
                 modifiers: Default::default(),
                 activated: None,
+                window_id: None,
                 points: vec![TouchPoint {
                     id: 1,
                     target: inner,

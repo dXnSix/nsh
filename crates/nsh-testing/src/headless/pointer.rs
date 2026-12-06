@@ -439,6 +439,7 @@ impl Headless {
         let event = TouchEvent {
             phase,
             timestamp: finger.time,
+            window_id: None,
             points: vec![TouchPoint {
                 id: 1,
                 target: finger.target,

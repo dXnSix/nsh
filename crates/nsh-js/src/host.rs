@@ -1829,6 +1829,9 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
                 },
             )?;
             obj.set("timestamp", touch.timestamp)?;
+            if let Some(ref win_id) = touch.window_id {
+                obj.set("windowId", win_id.as_str())?;
+            }
             let points = rquickjs::Array::new(cx.clone())?;
             for (i, p) in touch.points.iter().enumerate() {
                 let o = rquickjs::Object::new(cx.clone())?;
@@ -1843,6 +1846,13 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
                 o.set("pageY", p.page.y.0)?;
                 o.set("locationX", p.location.x.0)?;
                 o.set("locationY", p.location.y.0)?;
+                if let Some(screen) = p.screen {
+                    o.set("screenX", screen.x.0)?;
+                    o.set("screenY", screen.y.0)?;
+                }
+                if let Some(ref win_id) = touch.window_id {
+                    o.set("windowId", win_id.as_str())?;
+                }
                 o.set("changed", p.changed)?;
                 o.set("pointerType", p.pointer_type.name())?;
                 o.set("pressure", p.pressure)?;

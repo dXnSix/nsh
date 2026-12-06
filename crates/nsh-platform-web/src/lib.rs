@@ -1803,6 +1803,7 @@ pub unsafe extern "C" fn nsh_touch(ptr: *const u8, len: usize) -> f64 {
         phase,
         timestamp: f(&value, "time"),
         points,
+        window_id: None,
         modifiers: {
             let m = value.get("modifiers");
             let on = |k: &str| {

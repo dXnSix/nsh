@@ -135,6 +135,7 @@ fn touch(
         timestamp: t,
         modifiers: Default::default(),
         activated,
+        window_id: None,
         points: vec![TouchPoint {
             id: 1,
             target,
@@ -310,4 +311,95 @@ fn a_pan_handler_set_to_undefined_turns_the_pan_off() {
         .dispatch_event(zoom, EventKind::Press, EventPayload::None);
     let events = next_events(&rx, viewer);
     assert!(events.contains(EventKind::PanEnd) && pans(events));
+}
+
+const SCREEN_WINDOW_APP: &str = r#"import { mount, signal, Text, View } from "nsh";
+
+function App() {
+  const log = signal<string[]>([]);
+  const note = (s: string) => log.update((l) => [...l, s]);
+  const fmt = (e: { screenX?: number; screenY?: number; windowId?: string }) =>
+    `${e.screenX ?? "none"},${e.screenY ?? "none"},${e.windowId ?? "none"}`;
+  return (
+    <View>
+      <View
+        testID="drag"
+        style={{ height: 100 }}
+        onStartShouldSetResponder={() => true}
+        onResponderGrant={(e) => {
+          note(`grant ${fmt(e)}`);
+          return true;
+        }}
+        onResponderMove={(e) => note(`move ${fmt(e)}`)}
+        onResponderRelease={(e) => note(`release ${fmt(e)}`)}
+      />
+      <Text>{"log " + log().join("|")}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+#[test]
+fn js_touch_events_expose_screen_coords_and_stamped_window_id() {
+    let (engine, rx) = start_app("touch-window", SCREEN_WINDOW_APP);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let drag = first
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some("drag") => {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .expect("drag view mounted");
+
+    let send = |phase: TouchPhase, x: f32, y: f32, screen: Option<(f32, f32)>, t: f64| {
+        engine.control().dispatch_event(
+            ROOT_ID,
+            EventKind::Touch,
+            EventPayload::Touch(Box::new(TouchEvent {
+                phase,
+                timestamp: t,
+                modifiers: Default::default(),
+                activated: None,
+                window_id: None,
+                points: vec![TouchPoint {
+                    id: 1,
+                    target: drag,
+                    path: if phase == TouchPhase::Start {
+                        vec![drag]
+                    } else {
+                        Vec::new()
+                    },
+                    page: nsh_core::geometry::point(px(x), px(y)),
+                    location: nsh_core::geometry::point(px(x), px(y)),
+                    changed: true,
+                    pointer_type: nsh_core::PointerType::Mouse,
+                    pressure: 0.5,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    coalesced: Vec::new(),
+                    eraser: false,
+                    barrel: false,
+                    screen: screen.map(|(sx, sy)| nsh_core::geometry::point(px(sx), px(sy))),
+                }],
+            })),
+        );
+    };
+
+    send(TouchPhase::Start, 10.0, 20.0, Some((410.0, 220.0)), 0.0);
+    until_log(&rx, "grant 410,220,main");
+
+    // Move without global screen coordinates still receives stamped windowId
+    // while screenX/screenY remain undefined.
+    send(TouchPhase::Move, 30.0, 40.0, None, 16.0);
+    until_log(&rx, "|move none,none,main");
+
+    send(TouchPhase::End, 30.0, 40.0, Some((430.0, 240.0)), 32.0);
+    until_log(&rx, "|release 430,240,main");
 }

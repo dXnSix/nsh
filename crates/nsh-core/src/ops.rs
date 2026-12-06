@@ -1025,6 +1025,9 @@ pub struct TouchEvent {
     /// press's [`PressEvent::modifiers`] (none for a finger on a touch
     /// screen).
     pub modifiers: crate::keymap::Modifiers,
+    /// Live window id where this touch originated (`"main"` or a secondary
+    /// window's registered id), stamped by the core before dispatch when known.
+    pub window_id: Option<String>,
 }
 
 /// What the user pasted into an input ([`EventKind::Paste`]): what the
@@ -1500,6 +1503,7 @@ impl TouchEvent {
             }
         }
         later.activated = later.activated.or(self.activated);
+        later.window_id = later.window_id.or_else(|| self.window_id.take());
         *self = later;
     }
 }
@@ -3109,6 +3113,19 @@ pub enum Command {
         /// The call to answer.
         call: u32,
     },
+    /// Query the topmost app window at global screen `point`, ignoring any
+    /// window ids in `exclude` (`windowAtScreenPoint` in `nsh/desktop`):
+    /// answered by the core in its events for promise `call`
+    /// ([`crate::element::JsEvent::Reply`]: a window id string, or null);
+    /// never mounted.
+    WindowAtScreenPoint {
+        /// The call to answer.
+        call: u32,
+        /// Point in global desktop screen coordinates (points).
+        point: Point<Points>,
+        /// Window ids to ignore during hit-testing.
+        exclude: Vec<String>,
+    },
     /// Put `text` on the system clipboard (on the root; `Clipboard.writeText`).
     SetClipboard(String),
     /// Put one item on the system clipboard, each of its formats in one
@@ -4626,6 +4643,7 @@ mod tests {
             points: vec![point],
             activated: None,
             modifiers: Default::default(),
+            window_id: None,
         }
     }
 

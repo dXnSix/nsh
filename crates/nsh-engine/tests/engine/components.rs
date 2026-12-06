@@ -6284,6 +6284,7 @@ fn a_base_slider_moves_the_nearer_thumb_and_tells_screen_readers_each_value() {
             timestamp: 0.0,
             modifiers: Default::default(),
             activated: None,
+            window_id: None,
             points: vec![TouchPoint {
                 id: 1,
                 target: track,
@@ -6530,6 +6531,7 @@ fn a_base_sliders_drag_ends_on_the_apps_answer_to_its_last_move() {
             timestamp,
             modifiers: Default::default(),
             activated: None,
+            window_id: None,
             points: vec![TouchPoint {
                 id: 1,
                 target: track,

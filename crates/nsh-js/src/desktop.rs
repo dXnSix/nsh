@@ -1394,6 +1394,14 @@ pub(crate) const EXPORTS: &[Item] = &[
         ),
     ),
     (
+        "windowAtScreenPoint",
+        Export::Function(crate::window::window_at_screen_point, 1),
+        Ts::function(
+            "Resolves to the id of the topmost app window at global screen `point`\n(in points), ignoring any window ids in `excludeWindowIds`, or `null`\nwhen no app window is hit or global screen coordinates are unavailable.",
+            &["(point: Point, excludeWindowIds?: readonly string[]): Promise<string | null>"],
+        ),
+    ),
+    (
         "Menu",
         Export::Value(menu),
         Ts::value(

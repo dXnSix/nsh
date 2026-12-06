@@ -24747,6 +24747,7 @@ mod touch {
             timestamp: t,
             modifiers: Default::default(),
             activated: None,
+            window_id: None,
             points: vec![TouchPoint {
                 id: 7,
                 target: path[0],
@@ -40289,6 +40290,7 @@ fn touch_down(path: Vec<NodeId>) -> EventPayload {
     EventPayload::Touch(Box::new(crate::TouchEvent {
         phase: crate::TouchPhase::Start,
         timestamp: 0.0,
+        window_id: None,
         points: vec![crate::TouchPoint {
             id: 1,
             target: path[0],
@@ -67001,6 +67003,7 @@ mod cross_window_drag_and_reparenting {
             timestamp: 1.0,
             modifiers: Modifiers::default(),
             activated: None,
+            window_id: None,
             points: vec![TouchPoint {
                 id: 1,
                 target,
@@ -68785,4 +68788,340 @@ fn a_shared_bounds_old_view_shows_until_the_move_settles() {
     let items = play_fading(&mut tree, &batch);
     assert_eq!(deletes(&items), vec![20, 21], "{:?}", batch.items);
     assert_eq!(c.next_task_timer(), None);
+}
+
+#[test]
+fn measure_reports_window_id_and_screen_position_including_after_reparent() {
+    use crate::desktop::{
+        DesktopCommand, OpenWindow, WindowEvent, WindowMode, WindowOptions, WindowPlacement,
+        WindowState,
+    };
+
+    let mut c = core();
+    let main_bounds = rect(100.0, 50.0, 800.0, 600.0);
+    let main_state = WindowState::new(
+        main_bounds,
+        WindowPlacement::new(WindowMode::Normal, main_bounds),
+    );
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Windows,
+        window_state: Some(main_state),
+        ..Default::default()
+    });
+
+    // Main window child at (10, 20) inside ROOT_ID.
+    let box_id: NodeId = 10;
+    add(
+        &mut c,
+        box_id,
+        Tag::View,
+        ROOT_ID,
+        &[
+            ("marginLeft", StyleValue::Number(10.0)),
+            ("marginTop", StyleValue::Number(20.0)),
+            ("width", StyleValue::Number(120.0)),
+            ("height", StyleValue::Number(40.0)),
+        ],
+    );
+
+    // Secondary floating window opened on a Modal root.
+    let float_win: NodeId = 20;
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: float_win,
+                tag: Tag::Modal,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: float_win,
+                before: None,
+            },
+            Op::Command {
+                id: float_win,
+                command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(
+                    OpenWindow {
+                        options: WindowOptions::new("dock-floating-1-float-1"),
+                        ..OpenWindow::default()
+                    },
+                )))),
+            },
+        ],
+    );
+    c.set_root_size(float_win, size_pt(400.0, 300.0), Default::default());
+    let float_bounds = rect(500.0, 200.0, 400.0, 300.0);
+    let float_state = WindowState::new(
+        float_bounds,
+        WindowPlacement::new(WindowMode::Normal, float_bounds),
+    );
+    c.component_event(
+        float_win,
+        EventKind::Window,
+        &EventPayload::Window(Box::new(WindowEvent::State(Box::new(float_state)))),
+    );
+    c.commit().unwrap();
+
+    // Measure while inside main window.
+    let m_main = c.measure(box_id).expect("measured in main");
+    assert_eq!(m_main.window_id.as_deref(), Some("main"));
+    assert_eq!(m_main.page, point(px(10.0), px(20.0)));
+    assert_eq!(m_main.screen, Some(point(px(110.0), px(70.0))));
+
+    // Command::Measure serializes windowId and screenPosition.
+    c.apply(Op::Command {
+        id: box_id,
+        command: Command::Measure { call: 11 },
+    })
+    .unwrap();
+    let _ = c.commit();
+    let json_main = js_events(&mut c)
+        .into_iter()
+        .find_map(|(_, _, payload)| match payload {
+            EventPayload::Native { name, data } if &*name == "$return" && data["c"] == 11 => {
+                Some(data["v"].clone())
+            }
+            _ => None,
+        })
+        .expect("measure answer");
+    assert_eq!(json_main["windowId"], serde_json::json!("main"));
+    assert_eq!(
+        json_main["screenPosition"],
+        serde_json::json!({ "x": 110.0, "y": 70.0 })
+    );
+
+    // stamp_touch_window stamps "main" before reparenting.
+    let mut touch = crate::TouchEvent {
+        phase: crate::TouchPhase::Start,
+        timestamp: 0.0,
+        points: vec![crate::TouchPoint {
+            id: 1,
+            target: box_id,
+            path: vec![box_id],
+            page: point(px(15.0), px(25.0)),
+            location: point(px(5.0), px(5.0)),
+            changed: true,
+            pointer_type: crate::PointerType::Mouse,
+            pressure: 0.5,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            coalesced: Vec::new(),
+            eraser: false,
+            barrel: false,
+            screen: Some(point(px(115.0), px(75.0))),
+        }],
+        activated: None,
+        modifiers: Default::default(),
+        window_id: None,
+    };
+    c.stamp_touch_window(&mut touch);
+    assert_eq!(touch.window_id.as_deref(), Some("main"));
+
+    // Reparent box_id into float_win without unmounting/recreating it.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: ROOT_ID,
+                child: box_id,
+            },
+            Op::Insert {
+                parent: float_win,
+                child: box_id,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+
+    // Measure immediately reflects the floating window's id and screen origin.
+    let m_float = c.measure(box_id).expect("measured in floating window");
+    assert_eq!(
+        m_float.window_id.as_deref(),
+        Some("dock-floating-1-float-1")
+    );
+    assert_eq!(m_float.page, point(px(10.0), px(20.0)));
+    assert_eq!(m_float.screen, Some(point(px(510.0), px(220.0))));
+
+    // stamp_touch_window immediately reflects the floating window id too.
+    touch.window_id = None;
+    c.stamp_touch_window(&mut touch);
+    assert_eq!(touch.window_id.as_deref(), Some("dock-floating-1-float-1"));
+}
+
+#[test]
+fn window_at_screen_point_js_command_resolves_exclusions_and_answers_string_id() {
+    use crate::desktop::{DesktopCommand, OpenWindow, WindowEvent, WindowOptions};
+
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Windows,
+        ..Default::default()
+    });
+
+    let float_win: NodeId = 30;
+    let popup_win: NodeId = 31;
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: float_win,
+                tag: Tag::Modal,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: float_win,
+                before: None,
+            },
+            Op::Command {
+                id: float_win,
+                command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(
+                    OpenWindow {
+                        options: WindowOptions::new("dock-floating-1-float-1"),
+                        ..OpenWindow::default()
+                    },
+                )))),
+            },
+            Op::Create {
+                id: popup_win,
+                tag: Tag::Modal,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: popup_win,
+                before: None,
+            },
+            Op::Command {
+                id: popup_win,
+                command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(
+                    OpenWindow {
+                        options: WindowOptions::new("preview-popup"),
+                        ..OpenWindow::default()
+                    },
+                )))),
+            },
+        ],
+    );
+    c.commit().unwrap();
+
+    // Ask for the window at (300, 250), excluding popup and main.
+    c.apply(Op::Command {
+        id: ROOT_ID,
+        command: Command::WindowAtScreenPoint {
+            call: 42,
+            point: point(px(300.0), px(250.0)),
+            exclude: vec!["preview-popup".into(), "main".into()],
+        },
+    })
+    .unwrap();
+    let batch = c.commit().unwrap();
+    let (req_call, req_pt, req_exclude) = batch
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Command {
+                id: ROOT_ID,
+                command: Command::Desktop(cmd),
+            } => match cmd.as_ref() {
+                DesktopCommand::WindowAtScreenPoint {
+                    call,
+                    point,
+                    exclude,
+                } => Some((*call, *point, exclude.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("DesktopCommand::WindowAtScreenPoint emitted");
+    assert_eq!(req_pt, point(px(300.0), px(250.0)));
+    assert_eq!(req_exclude, vec![popup_win, ROOT_ID]);
+
+    // Platform answers with float_win -> settles JS promise with its string id.
+    assert!(c.component_event(
+        ROOT_ID,
+        EventKind::Window,
+        &EventPayload::Window(Box::new(WindowEvent::WindowAtScreenPoint {
+            call: req_call,
+            window: Some(float_win),
+        })),
+    ));
+    let answer = js_events(&mut c)
+        .into_iter()
+        .find_map(|(_, _, payload)| match payload {
+            EventPayload::Native { name, data } if &*name == "$return" && data["c"] == 42 => {
+                Some(data["v"].clone())
+            }
+            _ => None,
+        })
+        .expect("JS reply settled");
+    assert_eq!(answer, serde_json::json!("dock-floating-1-float-1"));
+
+    // Platform answers with None -> settles JS promise with null.
+    c.apply(Op::Command {
+        id: ROOT_ID,
+        command: Command::WindowAtScreenPoint {
+            call: 43,
+            point: point(px(10.0), px(10.0)),
+            exclude: Vec::new(),
+        },
+    })
+    .unwrap();
+    let batch = c.commit().unwrap();
+    let req_call = batch
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Command {
+                command: Command::Desktop(cmd),
+                ..
+            } => match cmd.as_ref() {
+                DesktopCommand::WindowAtScreenPoint { call, .. } => Some(*call),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("second WindowAtScreenPoint emitted");
+    assert!(c.component_event(
+        ROOT_ID,
+        EventKind::Window,
+        &EventPayload::Window(Box::new(WindowEvent::WindowAtScreenPoint {
+            call: req_call,
+            window: None,
+        })),
+    ));
+    let answer = js_events(&mut c)
+        .into_iter()
+        .find_map(|(_, _, payload)| match payload {
+            EventPayload::Native { name, data } if &*name == "$return" && data["c"] == 43 => {
+                Some(data["v"].clone())
+            }
+            _ => None,
+        })
+        .expect("null JS reply settled");
+    assert_eq!(answer, serde_json::Value::Null);
+
+    // Non-desktop OS resolves immediately to null without emitting a command.
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Ios,
+        ..Default::default()
+    });
+    c.apply(Op::Command {
+        id: ROOT_ID,
+        command: Command::WindowAtScreenPoint {
+            call: 44,
+            point: point(px(50.0), px(50.0)),
+            exclude: Vec::new(),
+        },
+    })
+    .unwrap();
+    let answer = js_events(&mut c)
+        .into_iter()
+        .find_map(|(_, _, payload)| match payload {
+            EventPayload::Native { name, data } if &*name == "$return" && data["c"] == 44 => {
+                Some(data["v"].clone())
+            }
+            _ => None,
+        })
+        .expect("non-desktop immediate null reply");
+    assert_eq!(answer, serde_json::Value::Null);
 }

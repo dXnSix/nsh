@@ -3065,6 +3065,7 @@ impl Headless {
         let touch = nsh_core::TouchEvent {
             phase,
             timestamp: since.as_secs_f64() * 1000.0,
+            window_id: None,
             points: vec![nsh_core::TouchPoint {
                 id: 0,
                 target,

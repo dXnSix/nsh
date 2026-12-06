@@ -645,6 +645,7 @@ fn touch_track(app: &mut Headless, phase: TouchPhase, x: f32) {
         timestamp: 0.0,
         modifiers: Default::default(),
         activated: None,
+        window_id: None,
         points: vec![TouchPoint {
             id: 1,
             target: track,

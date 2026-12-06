@@ -71,6 +71,7 @@ impl Gestures {
             points: list,
             modifiers: Default::default(),
             activated: None,
+            window_id: None,
         };
         let reset = args.index(2)?.truthy();
         let gesture = {
