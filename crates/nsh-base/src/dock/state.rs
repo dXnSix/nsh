@@ -159,6 +159,10 @@ pub struct FloatingWindowState {
     /// Optional display id for multi-monitor desktop restoration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<String>,
+    /// Bounds of `display` in screen coordinates when saved, used to translate
+    /// monitor-relative offsets if monitors are rearranged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_bounds: Option<Bounds<Points>>,
     /// Window mode (`"normal"`, `"maximized"`, `"fullScreen"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<WindowMode>,
@@ -178,6 +182,7 @@ impl FloatingWindowState {
             panel,
             bounds: None,
             display: None,
+            display_bounds: None,
             mode: None,
             always_on_top: false,
             last_docked: None,
@@ -469,5 +474,27 @@ mod tests {
         assert!(state.floating.is_empty());
         let reserialized = serde_json::to_value(&state).unwrap();
         assert!(reserialized.get("floating").is_none());
+    }
+
+    #[test]
+    fn floating_window_state_display_bounds_is_optional_and_round_trips() {
+        let mut fw = FloatingWindowState::new("float-1", PanelState::new("TabPanel"));
+        let without = serde_json::to_value(&fw).unwrap();
+        assert!(
+            without.get("display_bounds").is_none(),
+            "display_bounds must be omitted when None"
+        );
+        let from_legacy: FloatingWindowState = serde_json::from_value(without).unwrap();
+        assert_eq!(from_legacy.display_bounds, None);
+
+        let monitor = Bounds::new(
+            nsh_core::geometry::point(px(1440.0), px(0.0)),
+            nsh_core::geometry::size(px(1920.0), px(1080.0)),
+        );
+        fw.display = Some("0000000000000002".into());
+        fw.display_bounds = Some(monitor);
+        let serialized = serde_json::to_string(&fw).unwrap();
+        let decoded: FloatingWindowState = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(decoded.display_bounds, Some(monitor));
     }
 }

@@ -16,8 +16,8 @@ use std::{fmt, rc::Rc};
 use nsh_core::{
     Cursor,
     desktop::{
-        DisplayId, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowFrame, WindowFrameStyle,
-        WindowKind, WindowLevel, WindowMode, WindowPosition,
+        Display, DisplayId, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowFrame,
+        WindowFrameStyle, WindowKind, WindowLevel, WindowMode, WindowPlacement, WindowPosition,
     },
     element::{
         Callback, JsHost, JsIn, JsKind, JsObject, JsOwned, JsValue, PropEnum, PropError, TsTypes,
@@ -782,6 +782,167 @@ fn native_floating_host(a: AreaCx) -> AnyElement {
     .into_element()
 }
 
+/// Minimum intersection of a floating window's top strip with a display's
+/// visible bounds required to treat the window as grabbable (mirrors
+/// `nsh_core::desktop::WindowPlacement::fit_on_displays`).
+const FLOATING_GRAB: Size<Points> = size(px(100.0), px(20.0));
+/// Height of the top title-bar strip checked for grabbability.
+const FLOATING_TITLE_STRIP: Points = px(40.0);
+
+fn is_valid_length(v: Points) -> bool {
+    v.0.is_finite() && v.0 > 0.0
+}
+
+fn is_finite_point(p: Point<Points>) -> bool {
+    p.x.0.is_finite() && p.y.0.is_finite()
+}
+
+fn is_finite_positive_bounds(b: Bounds<Points>) -> bool {
+    is_finite_point(b.origin) && is_valid_length(b.size.width) && is_valid_length(b.size.height)
+}
+
+fn floating_grabbable(bounds: Bounds<Points>, area: Bounds<Points>) -> bool {
+    let strip = Bounds::new(
+        bounds.origin,
+        Size {
+            width: bounds.size.width,
+            height: bounds.size.height.min(FLOATING_TITLE_STRIP),
+        },
+    );
+    if !strip.intersects(&area) {
+        return false;
+    }
+    let on = strip.intersect(&area);
+    on.size.width >= FLOATING_GRAB.width.min(strip.size.width)
+        && on.size.height >= FLOATING_GRAB.height.min(strip.size.height)
+}
+
+fn fit_size_to_area(
+    saved: Size<Points>,
+    default_size: Size<Points>,
+    area: Bounds<Points>,
+) -> Size<Points> {
+    let pick = |v: Points, fallback: Points, max: Points| {
+        let base = if is_valid_length(v) {
+            v
+        } else if is_valid_length(fallback) {
+            fallback
+        } else {
+            max
+        };
+        if is_valid_length(max) {
+            base.min(max)
+        } else {
+            base
+        }
+    };
+    size(
+        pick(saved.width, default_size.width, area.size.width),
+        pick(saved.height, default_size.height, area.size.height),
+    )
+}
+
+/// Resolves a floating window's saved bounds and display against the currently
+/// connected `displays` so monitor rearrangement translates relative to the
+/// original monitor and disconnected monitors never strand windows off-screen.
+pub(crate) fn fit_floating_bounds(
+    bounds: Option<Bounds<Points>>,
+    display: Option<DisplayId>,
+    display_bounds: Option<Bounds<Points>>,
+    default_size: Size<Points>,
+    displays: &[Display],
+) -> (Option<Bounds<Points>>, Option<DisplayId>) {
+    let Some(saved) = bounds else {
+        if displays.is_empty() {
+            return (None, display);
+        }
+        let resolved_display = display.and_then(|id| {
+            if displays.iter().any(|d| d.id == id) {
+                Some(id)
+            } else {
+                displays
+                    .iter()
+                    .find(|d| d.primary)
+                    .or_else(|| displays.first())
+                    .map(|d| d.id)
+            }
+        });
+        return (None, resolved_display);
+    };
+
+    if displays.is_empty() {
+        return (is_finite_positive_bounds(saved).then_some(saved), display);
+    }
+
+    // 1. Matching connected display: translate monitor-relative offset when
+    //    `display_bounds` was saved, fit size to `visible_bounds`, and clamp
+    //    into `visible_bounds` if not grabbable.
+    if let Some(target_id) = display
+        && let Some(d) = displays.iter().find(|d| d.id == target_id)
+    {
+        let area = d.visible_bounds;
+        let fitted_size = fit_size_to_area(saved.size, default_size, area);
+        let cand_origin = if is_finite_point(saved.origin) {
+            if let Some(prev) = display_bounds
+                && is_finite_point(prev.origin)
+            {
+                let rel_x = saved.origin.x - prev.origin.x;
+                let rel_y = saved.origin.y - prev.origin.y;
+                point(d.bounds.origin.x + rel_x, d.bounds.origin.y + rel_y)
+            } else {
+                saved.origin
+            }
+        } else {
+            point(
+                area.origin.x + (area.size.width - fitted_size.width) / 2.0,
+                area.origin.y + (area.size.height - fitted_size.height) / 2.0,
+            )
+        };
+        let candidate = Bounds::new(cand_origin, fitted_size);
+        let resolved = if floating_grabbable(candidate, area) {
+            candidate
+        } else {
+            let max_x = (area.right() - fitted_size.width).max(area.left());
+            let max_y = (area.bottom() - fitted_size.height).max(area.top());
+            Bounds::new(
+                point(
+                    cand_origin.x.clamp(area.left(), max_x),
+                    cand_origin.y.clamp(area.top(), max_y),
+                ),
+                fitted_size,
+            )
+        };
+        return (Some(resolved), Some(d.id));
+    }
+
+    // 2. Missing or disconnected display: keep `saved` if grabbable on any
+    //    connected display's visible area; otherwise clamp size and center on
+    //    the primary display's visible area.
+    if is_finite_positive_bounds(saved)
+        && let Some(d) = displays
+            .iter()
+            .find(|d| floating_grabbable(saved, d.visible_bounds))
+    {
+        return (Some(saved), Some(d.id));
+    }
+
+    let primary = displays
+        .iter()
+        .find(|d| d.primary)
+        .or_else(|| displays.first())
+        .expect("displays is non-empty");
+    let area = primary.visible_bounds;
+    let fitted_size = fit_size_to_area(saved.size, default_size, area);
+    let centered = Bounds::new(
+        point(
+            area.origin.x + (area.size.width - fitted_size.width) / 2.0,
+            area.origin.y + (area.size.height - fitted_size.height) / 2.0,
+        ),
+        fitted_size,
+    );
+    (Some(centered), Some(primary.id))
+}
+
 fn native_floating_window(a: AreaCx, win_id: SharedString, owner_window_id: String) -> AnyElement {
     let surface_id = SurfaceId::Floating(a.id, win_id.clone());
     let initial_info = untracked(|| {
@@ -845,23 +1006,38 @@ fn native_floating_window(a: AreaCx, win_id: SharedString, owner_window_id: Stri
         WindowLevel::Normal
     });
 
+    let saved_pane = untracked(|| {
+        a.area.with(|area| {
+            area.floating(win_id.as_str()).map(|w| {
+                (
+                    w.bounds,
+                    w.display.as_deref().and_then(parse_display_id),
+                    w.display_bounds,
+                    w.mode,
+                )
+            })
+        })
+    });
+    let (saved_bounds, saved_display, saved_display_bounds, saved_mode) =
+        saved_pane.unwrap_or((initial_info.bounds, None, None, WindowMode::Normal));
+    let live_displays = untracked(desktop::displays);
+    let (resolved_bounds, resolved_display) = fit_floating_bounds(
+        saved_bounds,
+        saved_display,
+        saved_display_bounds,
+        default_size,
+        &live_displays,
+    );
+
     let mut kind = WindowKind::Normal;
     let mut parent: Option<String> = initial_info.always_on_top.then_some(owner_window_id);
     let mut modal = false;
-    let mut win_default_size = initial_info.bounds.map(|b| b.size).unwrap_or(default_size);
-    let mut win_default_pos = initial_info.bounds.map(|b| WindowPosition::At(b.origin));
-    let mut win_display = untracked(|| {
-        a.area.with(|area| {
-            area.floating(win_id.as_str())
-                .and_then(|w| w.display.as_deref())
-                .and_then(parse_display_id)
-        })
-    });
-    let mut win_default_mode = untracked(|| {
-        a.area
-            .with(|area| area.floating(win_id.as_str()).map(|w| w.mode))
-    });
+    let mut win_default_size = resolved_bounds.map(|b| b.size).unwrap_or(default_size);
+    let mut win_default_pos = resolved_bounds.map(|b| WindowPosition::At(b.origin));
+    let mut win_display = resolved_display;
+    let mut win_default_mode = Some(saved_mode);
     let mut restore_bounds = false;
+    let mut custom_overrode_geometry = false;
 
     if let Some(over) = custom {
         if let Some(k) = over.kind {
@@ -875,9 +1051,11 @@ fn native_floating_window(a: AreaCx, win_id: SharedString, owner_window_id: Stri
         }
         if let Some(s) = over.default_size {
             win_default_size = s;
+            custom_overrode_geometry = true;
         }
         if let Some(pos) = over.default_position {
             win_default_pos = Some(pos);
+            custom_overrode_geometry = true;
         }
         if let Some(d) = over.display {
             win_display = Some(d);
@@ -890,6 +1068,13 @@ fn native_floating_window(a: AreaCx, win_id: SharedString, owner_window_id: Stri
         }
         attrs.merge(&over.attributes);
     }
+
+    let initial_placement = if custom_overrode_geometry || restore_bounds {
+        None
+    } else {
+        resolved_bounds
+            .map(|b| WindowPlacement::new(win_default_mode.unwrap_or(WindowMode::Normal), b))
+    };
 
     let mut w = desktop::window()
         .id(format!("dock-floating-{}-{}", a.id, win_id.as_str()))
@@ -938,24 +1123,51 @@ fn native_floating_window(a: AreaCx, win_id: SharedString, owner_window_id: Stri
         let win_ref = desktop::current_window();
         a.register_native_window(content_id.clone(), win_ref.clone());
 
-        // Sync settled OS bounds / mode / display changes back into `Area`.
+        // Apply resolved outer-frame placement + mode once on mount so desktop
+        // platforms restore exact outer bounds without outer-vs-content drift.
+        let placement_applied = stored(false);
+        if !placement_applied.replace(true)
+            && let Some(placement) = initial_placement
         {
-            let id = content_id.clone();
-            win_ref.on_bounds_change(move |bounds| {
-                a.edit(|area| area.set_floating_bounds(id.as_str(), bounds));
-            });
+            win_ref.set_placement(placement);
         }
+
+        // Sync settled OS placement (normal bounds, mode, display, and display
+        // bounds) back into `Area` — including the initial settled report after
+        // opening — in a single atomic edit.
         {
             let id = content_id.clone();
-            win_ref.on_mode_change(move |mode, _minimized| {
-                a.edit(|area| area.set_floating_mode(id.as_str(), mode));
-            });
-        }
-        {
-            let id = content_id.clone();
-            win_ref.on_display_change(move |display_id| {
-                let d = Some(display_id_to_string(display_id));
-                a.edit(|area| area.set_floating_display(id.as_str(), d));
+            let sync_ref = win_ref.clone();
+            effect(move || {
+                let Some(state) = sync_ref.state() else {
+                    return;
+                };
+                let normal_bounds = if is_finite_positive_bounds(state.placement.bounds) {
+                    state.placement.bounds
+                } else if is_finite_positive_bounds(state.bounds) {
+                    state.bounds
+                } else {
+                    return;
+                };
+                let display_str = state.display.map(display_id_to_string);
+                let display_bounds = state.display.and_then(|display_id| {
+                    untracked(desktop::displays)
+                        .into_iter()
+                        .find(|d| d.id == display_id)
+                        .map(|d| d.bounds)
+                        .filter(|b| is_finite_positive_bounds(*b))
+                });
+                untracked(|| {
+                    a.edit(|area| {
+                        area.set_floating_window_state(
+                            id.as_str(),
+                            normal_bounds,
+                            state.mode,
+                            display_str.clone(),
+                            display_bounds,
+                        )
+                    });
+                });
             });
         }
 
@@ -1771,5 +1983,127 @@ mod tests {
         assert_eq!(clamped.size.height, px(480.0));
         assert!(clamped.right() >= px(32.0));
         assert!(clamped.top() >= px(0.0));
+    }
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Points> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    fn dual_displays() -> Vec<Display> {
+        vec![
+            Display::new(
+                DisplayId(1),
+                rect(0.0, 0.0, 1440.0, 900.0),
+                rect(0.0, 25.0, 1440.0, 875.0),
+                true,
+            ),
+            Display::new(
+                DisplayId(2),
+                rect(1440.0, 0.0, 1920.0, 1080.0),
+                rect(1440.0, 0.0, 1920.0, 1080.0),
+                false,
+            ),
+        ]
+    }
+
+    #[test]
+    fn fit_floating_bounds_preserves_exact_bounds_on_unchanged_connected_monitor() {
+        let displays = dual_displays();
+        let saved = rect(1600.0, 140.0, 640.0, 480.0);
+        let saved_display_bounds = rect(1440.0, 0.0, 1920.0, 1080.0);
+        let (bounds, display) = fit_floating_bounds(
+            Some(saved),
+            Some(DisplayId(2)),
+            Some(saved_display_bounds),
+            DEFAULT_FLOATING_SIZE,
+            &displays,
+        );
+        assert_eq!(bounds, Some(saved));
+        assert_eq!(display, Some(DisplayId(2)));
+    }
+
+    #[test]
+    fn fit_floating_bounds_translates_relative_offset_when_connected_monitor_moves() {
+        // Secondary display (id=2) was originally to the right at x=1440, now moved to the left at x=-1920.
+        let moved_displays = vec![
+            Display::new(
+                DisplayId(1),
+                rect(0.0, 0.0, 1440.0, 900.0),
+                rect(0.0, 25.0, 1440.0, 875.0),
+                true,
+            ),
+            Display::new(
+                DisplayId(2),
+                rect(-1920.0, 0.0, 1920.0, 1080.0),
+                rect(-1920.0, 0.0, 1920.0, 1080.0),
+                false,
+            ),
+        ];
+        // Window was at (+160, +140) relative to DisplayId(2)'s old origin (1440, 0).
+        let saved = rect(1600.0, 140.0, 640.0, 480.0);
+        let prev_monitor = rect(1440.0, 0.0, 1920.0, 1080.0);
+        let (bounds, display) = fit_floating_bounds(
+            Some(saved),
+            Some(DisplayId(2)),
+            Some(prev_monitor),
+            DEFAULT_FLOATING_SIZE,
+            &moved_displays,
+        );
+        assert_eq!(bounds, Some(rect(-1760.0, 140.0, 640.0, 480.0)));
+        assert_eq!(display, Some(DisplayId(2)));
+    }
+
+    #[test]
+    fn fit_floating_bounds_clamps_onto_connected_monitor_when_resolution_shrinks() {
+        let smaller = vec![Display::new(
+            DisplayId(2),
+            rect(0.0, 0.0, 1280.0, 720.0),
+            rect(0.0, 25.0, 1280.0, 695.0),
+            true,
+        )];
+        // Previously near bottom-right of a 2560x1440 monitor.
+        let saved = rect(2100.0, 900.0, 600.0, 500.0);
+        let prev_monitor = rect(0.0, 0.0, 2560.0, 1440.0);
+        let (bounds, display) = fit_floating_bounds(
+            Some(saved),
+            Some(DisplayId(2)),
+            Some(prev_monitor),
+            DEFAULT_FLOATING_SIZE,
+            &smaller,
+        );
+        // Clamped into visible_bounds [0..=680, 25..=220].
+        assert_eq!(bounds, Some(rect(680.0, 220.0, 600.0, 500.0)));
+        assert_eq!(display, Some(DisplayId(2)));
+    }
+
+    #[test]
+    fn fit_floating_bounds_centers_and_shrinks_on_primary_when_monitor_disconnected() {
+        let primary_only = vec![Display::new(
+            DisplayId(1),
+            rect(0.0, 0.0, 1440.0, 900.0),
+            rect(0.0, 25.0, 1440.0, 875.0),
+            true,
+        )];
+        // Window was on disconnected DisplayId(2) at (1800, 100), 800x600.
+        let (bounds, display) = fit_floating_bounds(
+            Some(rect(1800.0, 100.0, 800.0, 600.0)),
+            Some(DisplayId(2)),
+            Some(rect(1440.0, 0.0, 1920.0, 1080.0)),
+            DEFAULT_FLOATING_SIZE,
+            &primary_only,
+        );
+        assert_eq!(bounds, Some(rect(320.0, 162.5, 800.0, 600.0)));
+        assert_eq!(display, Some(DisplayId(1)));
+
+        // Larger than primary display's visible area: shrinks to fit primary visible_bounds.
+        let (shrunk, display) = fit_floating_bounds(
+            Some(rect(2000.0, 100.0, 2000.0, 1200.0)),
+            Some(DisplayId(2)),
+            Some(rect(1440.0, 0.0, 2560.0, 1440.0)),
+            DEFAULT_FLOATING_SIZE,
+            &primary_only,
+        );
+        assert_eq!(shrunk, Some(rect(0.0, 25.0, 1440.0, 875.0)));
+        assert_eq!(display, Some(DisplayId(1)));
     }
 }
