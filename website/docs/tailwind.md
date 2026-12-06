@@ -268,6 +268,7 @@ A class reads the theme's token of its name: `bg-primary` is the token `primary`
 | `shadow-<n>` | `shadow-<n>`, else `<n>` | `shadow` | `shadow-raised` |
 | `bg-<n>` | `background-image-<n>`, else `<n>` | `gradient` | `bg-hero` |
 | `(--name)`, Tailwind 4's variable shorthand, and `(color:--name)`, `(length:--name)`, `(number:--name)`, `(family-name:--name)`, `(image:--name)` | `name` | any, typed by the hint where a utility takes several; a number is a length in points, and a factor to `scale`, `scale-x` and `scale-y` | `bg-(--popover)`, `rounded-(--radius)`, `text-(length:--text-title)`, `ring-(length:--ring-width)`, `active:scale-(--press-scale)`, `font-(family-name:--font-mono)`, `bg-(image:--background-image-hero)` |
+| `var(--name)` inside an arbitrary value, also after a type hint, as Tailwind 4 writes the shorthand out | `name` | the same as `(--name)` | `rounded-[var(--radius)]`, `bg-[var(--primary)]`, `ring-[length:var(--ring-width)]` |
 
 - **With or without the prefix.** `rounded-card` reads the number `radius-card`, or the number `card` in a theme that
   names its tokens without Tailwind's prefixes; where both exist the prefixed one wins. Lengths are in points;

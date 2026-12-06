@@ -748,6 +748,7 @@ pub(crate) fn command(
         } => window_at_screen_point(surface, *call, *point, exclude),
         // Global screen coordinates handle cross-window dock drag natively on Windows.
         DesktopCommand::StartDockDrag { .. } => {}
+        DesktopCommand::ClosePopupMenu => crate::chrome::close_app_popup(surface),
         // The application menu, the tray and shortcuts are the host's.
         _ => {}
     }
@@ -793,7 +794,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         design_composed
     } else {
         resolved.transparent
-            || resolved.backdrop != Backdrop::None
+            || crate::shell::system_backdrop(resolved.backdrop) != Backdrop::None
             || resolved.click_through
             || resolved.box_none
     };
@@ -1236,7 +1237,9 @@ pub(crate) fn background(surface: &Surface, id: NodeId) -> Color {
     };
     let attrs = crate::window::shell(window.hwnd).map(|s| s.attrs());
     let clear = window.composition.borrow().is_some()
-        && attrs.is_some_and(|a| a.transparent || a.backdrop != Backdrop::None);
+        && attrs.is_some_and(|a| {
+            a.transparent || crate::shell::system_backdrop(a.backdrop) != Backdrop::None
+        });
     if clear {
         Color::TRANSPARENT
     } else if crate::shell::dark(surface, window.hwnd) {
@@ -3125,6 +3128,7 @@ mod tests {
                 extended: false,
                 sys: false,
                 translated: false,
+                time: None,
             };
             assert!(crate::chrome::shortcut(surface, &ctrl_w));
         }
@@ -3258,6 +3262,7 @@ mod tests {
             extended: false,
             sys: false,
             translated: false,
+            time: None,
         };
         let scrolled = {
             let _input = enter(surface, 7);

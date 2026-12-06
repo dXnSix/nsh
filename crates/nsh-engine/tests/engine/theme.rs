@@ -44,11 +44,17 @@ const SWATCH_THEME: &str =
 /// [`Swatch`] under [`SWATCH_THEME`] with the app's overrides `app_theme`,
 /// and the host's patch `host_theme` sent before the start.
 fn start(app_theme: Option<Patch>, host_theme: Option<Patch>) -> (Engine, Receiver<MountBatch>) {
-    let (tx, rx) = crossbeam_channel::unbounded();
     let mut root = Root::new::<Swatch>(|| ()).theme(SWATCH_THEME);
     if let Some(theme) = app_theme {
         root = root.theme_overrides(nsh_theme::write_patch(&theme));
     }
+    start_root(root, host_theme)
+}
+
+/// Starts the Rust app `root` with the embedding app's patch `host` sent
+/// before the start.
+fn start_root(root: Root, host: Option<Patch>) -> (Engine, Receiver<MountBatch>) {
+    let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         app: App::Rust(root),
         viewport: Size::new(px(390.0), px(844.0)),
@@ -83,8 +89,8 @@ fn start(app_theme: Option<Patch>, host_theme: Option<Patch>) -> (Engine, Receiv
         || ApproxTextEngine,
         ChannelSink(tx),
         |control| {
-            if let Some(theme) = host_theme {
-                control.set_tokens(Some(theme));
+            if host.is_some() {
+                control.set_tokens(host);
             }
         },
     )
@@ -296,6 +302,53 @@ fn a_hosts_theme_overrides_win_over_the_apps_tokens_they_set_and_keep_the_rest()
     engine.control().set_tokens(None);
     assert!(colors(backgrounds_by_id(&rx)).contains(&Color::from_srgb_u32(0x0000ffff)));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Squares of the theme's `ring` and `accent`, in that order.
+#[component]
+fn DerivedSwatches() -> impl IntoElement {
+    view()
+        .child(view().size_10().bg(move || theme().ring))
+        .child(view().size_10().bg(move || theme().accent))
+}
+
+/// The host's overrides go over the app's theme as written (#4234): the
+/// app's `ring: {primary}` follows the host's `primary`, and the
+/// host's `accent: {brand}` is the app's `brand`, in the first frame
+/// and as the overrides change.
+#[test]
+fn a_hosts_theme_overrides_reach_what_the_apps_theme_derives_from_them() {
+    let app = r##"{ "tokens": {
+        "primary": { "kind": "color", "value": "#0000ff" },
+        "ring": { "kind": "color", "value": "{primary}" },
+        "brand": { "kind": "color", "value": "#00ff00" },
+        "accent": { "kind": "color", "value": "#f5f5f5" }
+    } }"##;
+    let app_accent = Color::from(Theme::default().accent);
+    let overrides = patch(r##"{ "primary": "#ff0000", "accent": "{brand}" }"##);
+    let root = Root::new::<DerivedSwatches>(|| ()).theme(app);
+    let (engine, rx) = start_root(root, Some(overrides));
+    let colors = |seen: BTreeMap<u32, Color>| seen.into_values().collect::<Vec<_>>();
+    assert_eq!(
+        colors(backgrounds_by_id(&rx)),
+        vec![
+            Color::from_srgb_u32(0xff00_00ff),
+            Color::from_srgb_u32(0x00ff_00ff)
+        ]
+    );
+    // Changed live: `ring` follows the new primary, `accent` is the app's.
+    engine
+        .control()
+        .set_tokens(Some(patch(r##"{ "primary": "#00ffff" }"##)));
+    assert_eq!(
+        colors(backgrounds_by_id(&rx)),
+        vec![Color::from_srgb_u32(0x00ff_ffff), app_accent]
+    );
+    // Cleared: the app's own derivation again.
+    engine.control().set_tokens(None);
+    assert!(
+        colors(backgrounds_by_id(&rx)).contains(&Color::from_srgb_u32(0x0000_ffff))
+    );
 }
 
 /// The texts of a batch.

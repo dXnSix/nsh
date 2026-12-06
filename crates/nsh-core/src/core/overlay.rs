@@ -183,6 +183,9 @@ pub(super) struct OverlayState {
     /// `onPressOutside` dismisses it without blocking secondary clicks
     /// underneath (including on its anchor/trigger).
     pub(super) passive: bool,
+    /// Internal (`OverlayProp::Closing`): on its way out, it takes no
+    /// Escape or back.
+    pub(super) closing: bool,
     /// Its `margin` was set: it keeps that from the edges, else the app's
     /// overlay margin ([`Core::set_snap_to_window_margin`]).
     pub(super) margin_set: bool,
@@ -302,6 +305,7 @@ impl<M: TextEngine> Core<M> {
                 trigger: None,
                 stays_open: false,
                 passive: false,
+                closing: false,
                 margin_set: false,
                 hinted: false,
                 waiting: None,
@@ -826,10 +830,10 @@ impl<M: TextEngine> Core<M> {
             let desired = (logical != NO_KEY)
                 .then(|| self.nodes[logical as usize].id)
                 .filter(|parent| self.logical_key_interest(*parent));
-            if self.nodes[key as usize].key_parent == desired {
+            if self.nodes[key as usize].rare().key_parent == desired {
                 continue;
             }
-            self.nodes[key as usize].key_parent = desired;
+            self.nodes[key as usize].set_rare(desired, |r| &mut r.key_parent);
             self.mark(key, super::dirty::VIEW_PROPS);
         }
     }
@@ -909,7 +913,9 @@ impl<M: TextEngine> Core<M> {
             };
             let Some(host) = state.host else { continue };
             let node = &self.nodes[key as usize];
-            cancel |= node.events.contains(EventKind::Cancel) && !self.under_dialog(&dialogs, host);
+            cancel |= node.events.contains(EventKind::Cancel)
+                && !state.closing
+                && !self.under_dialog(&dialogs, host);
             if !watching {
                 continue;
             }
@@ -1693,16 +1699,18 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The top shown overlay listening to `onCancel` that no dialog is
-    /// shown above ([`Self::under_dialog`]).
+    /// The top shown overlay listening to `onCancel`, not on its way out
+    /// (`OverlayProp::Closing`), that no dialog is shown above
+    /// ([`Self::under_dialog`]).
     fn top_cancel_overlay(&self) -> Option<Key> {
         let dialogs = self.shown_dialogs();
         self.overlays.iter().rev().copied().find(|&k| {
             self.nodes[k as usize].events.contains(EventKind::Cancel)
-                && self
-                    .overlay(k)
-                    .and_then(|s| s.host)
-                    .is_some_and(|host| !self.under_dialog(&dialogs, host))
+                && self.overlay(k).is_some_and(|s| {
+                    !s.closing
+                        && s.host
+                            .is_some_and(|host| !self.under_dialog(&dialogs, host))
+                })
         })
     }
 

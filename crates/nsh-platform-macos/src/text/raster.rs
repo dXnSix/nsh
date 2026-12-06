@@ -241,6 +241,29 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
         {
             continue;
         }
+        // A pooled atlas can hold what it showed before. The shelf above
+        // clears their shared horizontal gap only across its own width;
+        // when the shelf below is wider, the rest would keep stale pixels
+        // next to its texts' top edges. Clear each shelf's top band now,
+        // before the paint threads start, so their writes stay disjoint.
+        // SAFETY: the atlas is locked above, its rows are `width` 'BGRA'
+        // pixels, and no paint thread has started yet.
+        unsafe {
+            let row = atlas.surface.bytes_per_row();
+            let base = atlas.surface.base_address().as_ptr().cast::<u8>();
+            let bytes = atlas.surface.width() * 4;
+            let mut shelf_top = 0;
+            for (_, place) in &atlas.jobs {
+                let y = place.1;
+                if y == shelf_top {
+                    continue;
+                }
+                for r in y.saturating_sub(ATLAS_GAP)..y {
+                    std::ptr::write_bytes(base.add(r * row), 0, bytes);
+                }
+                shelf_top = y;
+            }
+        }
         locked.push(atlas);
         for (job, place) in &atlas.jobs {
             targets.push(Target {
@@ -259,11 +282,7 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
         .max(1);
     let mut rasters = FxHashMap::default();
     if threads == 1 {
-        rasters.extend(
-            targets
-                .iter()
-                .filter_map(|t| Some((t.job.id, t.paint(scale)?))),
-        );
+        rasters.extend(paint_share(targets.iter(), scale));
     } else {
         // Long texts first, spread over the threads in turn, so no thread
         // gets all of the long ones.
@@ -272,34 +291,21 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
                 .total_cmp(&(a.job.size.width * a.job.size.height))
         });
         let targets = &targets;
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = (1..threads)
-                .map(|t| {
-                    scope.spawn(move || {
-                        targets
-                            .iter()
-                            .skip(t)
-                            .step_by(threads)
-                            .filter_map(|t| Some((t.job.id, t.paint(scale)?)))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            // This thread takes its share too.
-            rasters.extend(
-                targets
-                    .iter()
-                    .step_by(threads)
-                    .filter_map(|t| Some((t.job.id, t.paint(scale)?))),
-            );
-            for worker in workers {
-                // A thread that panicked painted nothing: the main thread
-                // draws its texts.
-                if let Ok(painted) = worker.join() {
-                    rasters.extend(painted);
-                }
+        // Each share's rasters; a share that panicked leaves its empty: the
+        // main thread draws its texts.
+        let shares: Vec<std::sync::Mutex<Vec<(NodeId, Raster)>>> =
+            (0..threads).map(|_| Default::default()).collect();
+        parallel(threads, &|t| {
+            let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                paint_share(targets.iter().skip(t).step_by(threads), scale)
+            }));
+            if let (Ok(painted), Ok(mut share)) = (painted, shares[t].lock()) {
+                *share = painted;
             }
         });
+        for share in shares {
+            rasters.extend(share.into_inner().unwrap_or_default());
+        }
     }
     for atlas in locked {
         // SAFETY: locked above, and every thread painting into it is done.
@@ -405,36 +411,145 @@ unsafe impl Sync for Target<'_> {}
 unsafe impl Send for Target<'_> {}
 unsafe impl Sync for Atlas<'_> {}
 
-impl Target<'_> {
-    fn paint(&self, scale: CGFloat) -> Option<Raster> {
-        let Some((atlas, place)) = self.atlas else {
-            return self.job.paint(scale);
+/// Paints `targets` on this thread: an atlas's texts through one bitmap
+/// context over the whole atlas, made when this thread first paints into
+/// it. Making and releasing a context costs more than painting a short
+/// text, and both take CoreGraphics locks the other paint threads wait on.
+fn paint_share<'a>(
+    targets: impl Iterator<Item = &'a Target<'a>>,
+    scale: CGFloat,
+) -> Vec<(NodeId, Raster)> {
+    let mut contexts: Vec<(*const Atlas<'_>, Option<CFRetained<CGContext>>)> = Vec::new();
+    let mut painted = Vec::new();
+    for target in targets {
+        let raster = match target.atlas {
+            None => target.job.paint(scale),
+            Some((atlas, place)) => {
+                let key: *const Atlas<'_> = atlas;
+                let at = match contexts.iter().position(|(a, _)| *a == key) {
+                    Some(at) => at,
+                    None => {
+                        // SAFETY: `paint_batch` keeps the atlas locked for
+                        // writing until every paint thread is done, and
+                        // this context, dropped here, only writes where
+                        // `Target::paint_in` clips it to.
+                        contexts.push((key, unsafe { atlas_context(&atlas.surface) }));
+                        contexts.len() - 1
+                    }
+                };
+                contexts[at]
+                    .1
+                    .as_deref()
+                    .and_then(|cx| target.paint_in(cx, atlas, place, scale))
+            }
         };
+        if let Some(raster) = raster {
+            painted.push((target.job.id, raster));
+        }
+    }
+    for (_, cx) in &contexts {
+        CGContext::flush(cx.as_deref());
+    }
+    painted
+}
+
+/// Runs `work` for each of `0..n` on GCD's threads (and this one), back
+/// once all are done: the threads stay up between batches, where spawning
+/// a thread per share cost a few new threads every frame of a page whose
+/// texts keep changing.
+fn parallel(n: usize, work: &(dyn Fn(usize) + Sync)) {
+    unsafe extern "C-unwind" fn run(context: *mut std::ffi::c_void, i: usize) {
+        // SAFETY: `context` is `work` below, alive until `apply_f` returns.
+        let work = unsafe { &*context.cast::<&(dyn Fn(usize) + Sync)>() };
+        // A panic must not unwind into libdispatch: `work` catches its own,
+        // this is the last guard.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(i))).is_err() {
+            log::error!("text raster share {i} panicked");
+        }
+    }
+    // SAFETY: `run` reads `work` only while `apply_f` runs, which returns
+    // once every iteration is done; `None` is `DISPATCH_APPLY_AUTO`, the
+    // queue for the calling thread's quality of service.
+    unsafe { DispatchQueue::apply_f(n, None, (&raw const work).cast_mut().cast(), run) };
+}
+
+/// A bitmap context over the whole of the locked `atlas`, font smoothing
+/// on as [`paint_at`]'s.
+///
+/// # Safety
+///
+/// `atlas` is locked for writing and outlives the context.
+unsafe fn atlas_context(atlas: &IOSurfaceRef) -> Option<CFRetained<CGContext>> {
+    // SAFETY: a constant of CoreGraphics.
+    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
+    // SAFETY: as the caller's: the locked surface's memory, `height` rows
+    // of `bytes_per_row` bytes.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            atlas.base_address().as_ptr(),
+            atlas.width(),
+            atlas.height(),
+            8,
+            atlas.bytes_per_row(),
+            Some(&space),
+            CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0,
+        )
+    }?;
+    let c = Some(&*context);
+    CGContext::set_allows_font_smoothing(c, true);
+    CGContext::set_should_smooth_fonts(c, true);
+    Some(context)
+}
+
+impl Target<'_> {
+    /// Paints its text into its `place` of `atlas` through `cx`, a
+    /// context over the whole atlas ([`atlas_context`]).
+    fn paint_in(
+        &self,
+        cx: &CGContext,
+        atlas: &Atlas<'_>,
+        (x, y, w, h): Place,
+        scale: CGFloat,
+    ) -> Option<Raster> {
         let laid = self.job.layout.downcast::<CoreTextLayout>()?;
-        let (x, y, w, h) = place;
         let surface = &atlas.surface;
         // SAFETY: the atlas is locked for writing by `paint_batch` until
         // every thread is done; this place (`w` × `h` pixels at `x`, `y`,
-        // and the gaps to its right and below) is this text's alone, and
-        // only it is written.
+        // and the gaps to its right and below) is disjoint from every other
+        // paint thread's, and the shelf's top band was cleared before they
+        // started.
         unsafe {
             let row = surface.bytes_per_row();
             let origin = surface.base_address().as_ptr().cast::<u8>();
-            // A pooled atlas holds what it showed before: the gaps to the
-            // right and below are cleared too, so that nothing stale is
-            // next to the text where Core Animation samples its edges.
+            // A pooled atlas holds what it showed before: the place and the
+            // gaps to the right and below are cleared, so that nothing
+            // stale is next to the text where Core Animation samples its
+            // edges.
             let right = (x + w + ATLAS_GAP).min(surface.width());
             for r in y..(y + h + ATLAS_GAP).min(surface.height()) {
                 std::ptr::write_bytes(origin.add(r * row + x * 4), 0, (right - x) * 4);
             }
-            let base = origin.add(y * row + x * 4);
-            paint_at(base.cast(), row, (w, h), scale, |cx| {
-                super::paint(cx, self.job.text, laid, self.job.content, None, None);
-            })?;
         }
+        let c = Some(cx);
+        // The context's y is up from the atlas's last row: the place's top
+        // is `height - y` up, and nothing draws outside it.
+        let top = (surface.height() - y) as CGFloat;
+        CGContext::save_g_state(c);
+        CGContext::clip_to_rect(
+            c,
+            CGRect::new(
+                CGPoint::new(x as CGFloat, top - h as CGFloat),
+                CGSize::new(w as CGFloat, h as CGFloat),
+            ),
+        );
+        // y down from the place's top, in points, as [`paint_at`]'s.
+        CGContext::translate_ctm(c, x as CGFloat, top);
+        CGContext::scale_ctm(c, scale, -scale);
+        super::paint(cx, self.job.text, laid, self.job.content, None, None);
+        CGContext::restore_g_state(c);
         Some(Raster {
             surface: surface.clone(),
-            place: Some(place),
+            place: Some((x, y, w, h)),
             size: self.job.size,
             scale,
             text: self.job.text.clone(),
@@ -922,7 +1037,10 @@ mod tests {
     use objc2_io_surface::{IOSurfaceLockOptions, IOSurfacePurgeabilityState, IOSurfaceRef};
     use objc2_quartz_core::CALayer;
 
-    use super::{super::CoreTextEngine, POOL, Place, Pool, QUIET, Rasters, State, prerender};
+    use super::{
+        super::CoreTextEngine, ATLAS_GAP, ATLAS_WIDTH, POOL, Place, Pool, QUIET, Rasters, State,
+        prerender,
+    };
 
     /// What the probe layer paints.
     type Paint = Box<dyn Fn(&CGContext)>;
@@ -1162,11 +1280,22 @@ mod tests {
     /// that no other overlaps, painted as Core Animation draws it there.
     #[test]
     fn a_batch_packs_its_texts_into_one_atlas() {
+        packs_into_one_atlas(20..26);
+    }
+
+    #[test]
+    fn a_batch_shared_by_threads_paints_each_text_as_core_animation_draws_it() {
+        // Past `PER_THREAD` texts a share each: painted on several threads,
+        // each through its own context over the one atlas.
+        packs_into_one_atlas(20..20 + 6 * super::PER_THREAD as u32);
+    }
+
+    fn packs_into_one_atlas(ids: std::ops::Range<u32>) {
         let engine = CoreTextEngine::default();
         let scale: CGFloat = 2.0;
         let mut items = Vec::new();
         let mut views = Vec::new();
-        for id in 20..26 {
+        for id in ids {
             let (item, size) = text_item(&engine, id);
             let view = Size::new(
                 size.width + Points(8.0 + id as f32),
@@ -1259,6 +1388,130 @@ mod tests {
         }
         assert!(inked, "the text is painted");
         assert!(worst <= 2, "colors differ by up to {worst}");
+    }
+
+    /// A batch whose first shelf is narrower than its second: at 1× the
+    /// views are A(1000×100), B(600×100), C(1000×99) and D(1024×99), so
+    /// the second shelf starts at y = 102 and reaches x = 2026. Six short
+    /// texts fill a third shelf, enough for the batch to paint on several
+    /// workers while still rounding the atlas to 256 pixels tall.
+    fn narrow_wide_shelves_batch(engine: &CoreTextEngine) -> MountBatch {
+        let specs = [
+            (1_000, 1_000.0, 100.0),
+            (1_001, 600.0, 100.0),
+            (1_002, 1_000.0, 99.0),
+            (1_003, 1_024.0, 99.0),
+            (1_004, 100.0, 20.0),
+            (1_005, 100.0, 20.0),
+            (1_006, 100.0, 20.0),
+            (1_007, 100.0, 20.0),
+            (1_008, 100.0, 20.0),
+            (1_009, 100.0, 20.0),
+        ];
+        let mut items = Vec::new();
+        for (id, width, height) in specs {
+            let (item, _) = text_item(engine, id);
+            items.push(MountItem::Frame {
+                id,
+                frame: Bounds::new(Point::default(), Size::new(Points(width), Points(height))),
+            });
+            items.push(item);
+        }
+        MountBatch { items }
+    }
+
+    /// Fills the visible pixels of `surface` with `byte`, as the stale
+    /// glyphs a pooled atlas can hold from the batch that showed it before.
+    fn fill_surface(surface: &IOSurfaceRef, byte: u8) {
+        // SAFETY: locked for writing while its visible rows are filled.
+        unsafe {
+            assert_eq!(
+                surface.lock(IOSurfaceLockOptions::empty(), std::ptr::null_mut()),
+                0
+            );
+            let base = surface.base_address().as_ptr().cast::<u8>();
+            let stride = surface.bytes_per_row();
+            for y in 0..surface.height() {
+                std::ptr::write_bytes(base.add(y * stride), byte, surface.width() * 4);
+            }
+            surface.unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
+        }
+    }
+
+    /// Every pixel in the `ATLAS_GAP` border around every `place` is
+    /// transparent, including the corners, clipped only by the surface.
+    fn assert_clear_gaps(surface: &IOSurfaceRef, places: &[Place]) {
+        // SAFETY: locked for reading while the pixels are checked.
+        unsafe {
+            assert_eq!(
+                surface.lock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut()),
+                0
+            );
+            let base = surface.base_address().as_ptr().cast::<u8>();
+            let stride = surface.bytes_per_row();
+            for &(x, y, w, h) in places {
+                let left = x.saturating_sub(ATLAS_GAP);
+                let top = y.saturating_sub(ATLAS_GAP);
+                let right = (x + w + ATLAS_GAP).min(surface.width());
+                let bottom = (y + h + ATLAS_GAP).min(surface.height());
+                for py in top..bottom {
+                    let row =
+                        std::slice::from_raw_parts(base.add(py * stride), surface.width() * 4);
+                    for px in left..right {
+                        let inside = px >= x && px < x + w && py >= y && py < y + h;
+                        if inside {
+                            continue;
+                        }
+                        let pixel = &row[px * 4..px * 4 + 4];
+                        assert_eq!(
+                            pixel,
+                            &[0, 0, 0, 0][..],
+                            "stale pixel at ({px}, {py}), beside place ({x}, {y}, {w}, {h})"
+                        );
+                    }
+                }
+            }
+            surface.unlock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut());
+        }
+    }
+
+    /// A reused pooled atlas clears every gap around its texts: the wide
+    /// second shelf's top gap reaches beyond the narrow first shelf's.
+    #[test]
+    fn a_reused_atlas_clears_the_gaps_on_every_side() {
+        let engine = CoreTextEngine::default();
+        let batch = narrow_wide_shelves_batch(&engine);
+        let scale: CGFloat = 1.0;
+
+        let first = prerender(&batch, scale, &mut State::default());
+        assert_eq!(first.0.len(), 10);
+        let mut atlas = None;
+        for raster in first.0.values() {
+            assert_eq!(raster.surface.width(), ATLAS_WIDTH);
+            assert_eq!(raster.surface.height(), 256);
+            let ptr = &*raster.surface as *const IOSurfaceRef;
+            if let Some(atlas) = atlas {
+                assert_eq!(atlas, ptr, "one atlas");
+            } else {
+                atlas = Some(ptr);
+            }
+        }
+        let atlas = atlas.expect("an atlas");
+        drop(first);
+
+        with_kept(&POOL, atlas, |surface| fill_surface(surface, 0xff));
+
+        let second = prerender(&batch, scale, &mut State::default());
+        assert_eq!(second.0.len(), 10);
+        let mut places = Vec::new();
+        let mut reused = None;
+        for raster in second.0.values() {
+            let ptr = &*raster.surface as *const IOSurfaceRef;
+            assert_eq!(ptr, atlas, "the pooled atlas is reused");
+            places.push(raster.place.expect("in an atlas"));
+            reused = Some(raster);
+        }
+        assert_clear_gaps(&reused.expect("a raster").surface, &places);
     }
 
     #[test]
