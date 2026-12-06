@@ -536,6 +536,7 @@ mod tests {
                 extended: false,
                 sys: false,
                 translated: false,
+                time: None,
             }
         }
 
