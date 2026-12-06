@@ -10534,12 +10534,12 @@ fn platform_variants_restyle_when_the_platform_changes() {
     let mut c = core();
     view_with_classes(&mut c, 2, "bg-white ios:bg-black");
     let background = |batch: &MountBatch| view_style_of(batch, 2).map(|s| s.background_color);
-    assert_eq!(background(&c.commit().unwrap()), Some(Color(0x0000_00ff)));
+    assert_eq!(background(&c.commit().unwrap()), Some(Color::from_srgb_u32(0x0000_00ff)));
     c.set_class_environment(crate::tailwind::ClassEnvironment {
         platform: crate::tailwind::Platform::Other,
         ..Default::default()
     });
-    assert_eq!(background(&c.commit().unwrap()), Some(Color(0xffff_ffff)));
+    assert_eq!(background(&c.commit().unwrap()), Some(Color::from_srgb_u32(0xffff_ffff)));
 }
 
 #[test]
@@ -14595,19 +14595,19 @@ fn a_text_built_apart_takes_what_it_inherits_where_it_joins() {
     c.apply(insert(2, 4)).unwrap();
     let batch = c.commit().unwrap();
     let text = mounted(&batch).expect("the text mounted");
-    assert_eq!(text.spans[0].style.color, Color(0xff00_00ff));
+    assert_eq!(text.spans[0].style.color, Color::from_srgb_u32(0xff00_00ff));
     assert_eq!(text.spans[0].style.font_size, Points(20.0));
     assert_eq!(text.align, TextAlign::Center);
     let style = input(&batch).expect("the input mounted");
-    assert_eq!(style.color, Color(0xff00_00ff));
+    assert_eq!(style.color, Color::from_srgb_u32(0xff00_00ff));
     assert_eq!(style.font_size, Points(20.0));
     c.apply(insert(3, 4)).unwrap();
     let batch = c.commit().unwrap();
     let text = mounted(&batch).expect("the text mounted again");
-    assert_eq!(text.spans[0].style.color, Color(0x0000_ffff));
+    assert_eq!(text.spans[0].style.color, Color::from_srgb_u32(0x0000_ffff));
     assert_eq!(text.align, TextAlign::Auto);
     let style = input(&batch).expect("the input mounted again");
-    assert_eq!(style.color, Color(0x0000_ffff));
+    assert_eq!(style.color, Color::from_srgb_u32(0x0000_ffff));
     // Out of the tree for a commit, as a closed `Collapsible`'s content.
     c.apply(Op::Remove {
         parent: 3,
@@ -14618,9 +14618,9 @@ fn a_text_built_apart_takes_what_it_inherits_where_it_joins() {
     c.apply(insert(ROOT_ID, 4)).unwrap();
     let batch = c.commit().unwrap();
     let text = mounted(&batch).expect("the text mounted once more");
-    assert_eq!(text.spans[0].style.color, Color(0x0000_00ff));
+    assert_eq!(text.spans[0].style.color, Color::from_srgb_u32(0x0000_00ff));
     let style = input(&batch).expect("the input mounted once more");
-    assert_eq!(style.color, Color(0x0000_00ff));
+    assert_eq!(style.color, Color::from_srgb_u32(0x0000_00ff));
     c.apply(Op::Remove {
         parent: ROOT_ID,
         child: 4,
@@ -14699,7 +14699,7 @@ fn a_view_made_where_a_released_one_was_passes_on_only_its_own() {
             _ => None,
         })
         .expect("the text mounted");
-    assert_eq!(text.spans[0].style.color, Color(0x0000_00ff));
+    assert_eq!(text.spans[0].style.color, Color::from_srgb_u32(0x0000_00ff));
 }
 
 #[test]
@@ -14781,7 +14781,7 @@ fn drawings_moved_under_another_view_paint_with_what_it_passes_on() {
             _ => None,
         })
     };
-    let (red, blue) = (Color(0xff00_00ff), Color(0x0000_ffff));
+    let (red, blue) = (Color::from_srgb_u32(0xff00_00ff), Color::from_srgb_u32(0x0000_ffff));
     let batch = c.commit().unwrap();
     assert_eq!(fill(&batch), Some(CanvasOp::FillStyle(Paint::Color(red))));
     assert_eq!(current(&batch), Some(red));

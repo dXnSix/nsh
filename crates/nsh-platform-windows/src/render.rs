@@ -3784,14 +3784,17 @@ mod tests {
         let masked = view(Some(&root), 2, ViewKind::View, rect(0.0, 0.0, 100.0, 40.0));
         {
             let mut s = masked.state_mut();
-            s.style.background_color = Color(0xff0000ff);
+            s.style.background_color = Color::from_srgb_u32(0xff0000ff);
             let stop = |color| ColorStop {
                 color,
                 position: None,
             };
             let g = Gradient {
                 kind: GradientKind::Linear { angle: deg(90.0) },
-                stops: vec![stop(Color(0x000000ff)), stop(Color(0x00000000))],
+                stops: vec![
+                    stop(Color::from_srgb_u32(0x000000ff)),
+                    stop(Color::from_srgb_u32(0x00000000)),
+                ],
                 repeating: false,
             };
             s.style.effects = Some(std::sync::Arc::new(Effects {
@@ -3805,7 +3808,7 @@ mod tests {
             ViewKind::View,
             rect(80.0, 0.0, 40.0, 40.0),
         );
-        child.state_mut().style.background_color = Color(0x0000ffff);
+        child.state_mut().style.background_color = Color::from_srgb_u32(0x0000ffff);
         let into = target(&gfx, size);
         draw_into(&surface, &gfx, &into, 1.0, false, None, None, None).unwrap();
         let pixels = read(&gfx, &into, size);

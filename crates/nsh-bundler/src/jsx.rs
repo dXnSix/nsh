@@ -2192,7 +2192,9 @@ mod stamp_tests {
             oxc::span::SourceType::tsx(),
             source,
             None,
-            hot.then_some("src/App.tsx"),
+            crate::compile::Instrumentation::Build {
+                hot_key: hot.then_some("src/App.tsx"),
+            },
             Some("App.tsx"),
             &crate::compile::NativeModules::new(&[nsh_base::registry().into()]),
         )

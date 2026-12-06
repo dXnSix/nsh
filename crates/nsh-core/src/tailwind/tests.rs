@@ -2408,7 +2408,7 @@ fn var_of_a_token_in_an_arbitrary_value() {
         px(radius)
     );
     // Two tokens in one value, inside a function that stays as written.
-    let hex = |name: &str| format!("#{:08x}", Color::from(tokens.color(name).unwrap().light).0);
+    let hex = |name: &str| format!("#{:08x}", Color::from(tokens.color(name).unwrap()).to_srgb_u32());
     same(
         "bg-[linear-gradient(90deg,var(--primary),var(--muted))]",
         &format!(

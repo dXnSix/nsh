@@ -4515,11 +4515,11 @@ mod tests {
         };
         assert!(!acetate_off(&input));
 
-        cfg.selection_color = Some(Color(0x4772_b3ff));
+        cfg.selection_color = Some(Color::from_srgb_u32(0x4772_b3ff));
         config(&surface, &view, &cfg);
         assert!(acetate_off(&input));
 
-        cfg.selection_color = Some(Color(0x0000_0000));
+        cfg.selection_color = Some(Color::from_srgb_u32(0x0000_0000));
         config(&surface, &view, &cfg);
         assert!(!acetate_off(&input));
 

@@ -1935,7 +1935,9 @@ impl HotCache {
             source_type,
             globbed.as_deref().unwrap_or(&source),
             prev_cached.prologue.as_deref(),
-            prev_cached.hot_key.as_deref(),
+            compile::Instrumentation::Build {
+                hot_key: prev_cached.hot_key.as_deref(),
+            },
             Some(&prev_cached.rel),
             modules,
         )

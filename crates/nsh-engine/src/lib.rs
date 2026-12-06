@@ -4826,7 +4826,7 @@ fn class_environment(env: &Environment) -> nsh_core::tailwind::ClassEnvironment 
             Os::Web => nsh_core::tailwind::Platform::Web,
             Os::Android => nsh_core::tailwind::Platform::Android,
             Os::Ios => nsh_core::tailwind::Platform::Ios,
-            Os::MacOs | Os::Windows | Os::Linux => nsh_core::tailwind::Platform::Other,
+            Os::MacOs | Os::Windows | Os::Linux | Os::Tizen => nsh_core::tailwind::Platform::Other,
         },
         reduce_motion: env.reduce_motion,
         pointer: if env.desktop() {

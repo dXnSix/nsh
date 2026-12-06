@@ -175,6 +175,7 @@ fn run_coverage_runner(root: &Path, messages: &str, exit: i32) -> Output {
         nsh: env!("CARGO_PKG_VERSION").to_owned(),
         sets: vec![SetDescription {
             specifier: "fixture/native".to_owned(),
+            entry: 0,
             exports: vec![],
             declarations: String::new(),
             reexported_values: vec![],
@@ -182,7 +183,13 @@ fn run_coverage_runner(root: &Path, messages: &str, exit: i32) -> Output {
             native_values: vec![],
             assets: vec![],
             undocumented: vec![],
+            theme_documents: vec![],
+            module_tokens: vec![],
+            class_extensions: vec![],
+            class_types: vec![],
+            component_types: vec![],
         }],
+        module_tokens: vec![],
     };
     executable(
         &root.join("nsh-app-fixture-describe"),

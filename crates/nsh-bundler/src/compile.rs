@@ -201,6 +201,11 @@ pub(crate) fn compile_native(
     if let Some(err) = ret.diagnostics.into_iter().next() {
         return Err(err.render_with_source_code(source.to_owned()));
     }
+    let hot_key = match &instrumentation {
+        Instrumentation::Build { hot_key } => *hot_key,
+        #[cfg(feature = "bundle")]
+        Instrumentation::Coverage { .. } => None,
+    };
     match instrumentation {
         Instrumentation::Build { hot_key: None } => {}
         Instrumentation::Build { hot_key: Some(key) } => {

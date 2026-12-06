@@ -1447,7 +1447,7 @@ impl<M: TextEngine> Core<M> {
         let keys: Vec<(Key, bool)> = self
             .nodes
             .iter()
-            .filter(|(_, n)| n.class_names.is_some() || n.inline_style.reads_rem())
+            .filter(|(_, n)| n.class_names.is_some() || n.rare().inline_style.reads_rem())
             .map(|(k, n)| (k as Key, n.class_names.is_some()))
             .collect();
         for (key, has_classes) in keys {
@@ -2444,7 +2444,7 @@ impl<M: TextEngine> Core<M> {
         {
             let current = inline_color(&dev.layer.style)
                 .or(style.text.color)
-                .or(self.nodes[key as usize].inherited_color)
+                .or(self.nodes[key as usize].inherits.color)
                 .unwrap_or(Color::BLACK);
             dev.layer.style.apply_defaults(&mut style, current);
             dev.layer

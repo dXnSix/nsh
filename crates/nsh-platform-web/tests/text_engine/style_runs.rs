@@ -12,7 +12,7 @@ use crate::text::WebTextEngine;
 /// Another color: the same font, so the same widths.
 fn marked() -> ResolvedTextStyle {
     ResolvedTextStyle {
-        color: Color(0xff00_00ff),
+        color: Color::from_srgb_u32(0xff00_00ff),
         ..ResolvedTextStyle::default()
     }
 }
