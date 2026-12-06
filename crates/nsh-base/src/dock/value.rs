@@ -294,6 +294,10 @@ pub struct DockFloatingWindow {
     /// Optional display id for multi-monitor desktop restoration.
     #[prop(skip_none)]
     pub display: Option<SharedString>,
+    /// Bounds of `display` in screen coordinates when saved, for
+    /// monitor-relative translation when monitors are rearranged.
+    #[prop(skip_none)]
+    pub display_bounds: Option<Bounds<Points>>,
     /// `"normal" | "maximized" | "fullScreen"` (`"normal" | "maximized"` on fake windows).
     #[prop(skip_none)]
     pub mode: Option<WindowMode>,
@@ -332,6 +336,12 @@ impl DockFloatingWindow {
         self
     }
 
+    /// Sets the saved bounds of the display holding this window.
+    pub fn with_display_bounds(mut self, display_bounds: Bounds<Points>) -> Self {
+        self.display_bounds = Some(display_bounds);
+        self
+    }
+
     /// Sets its window mode.
     pub fn with_mode(mut self, mode: WindowMode) -> Self {
         self.mode = Some(mode);
@@ -356,6 +366,7 @@ impl DockFloatingWindow {
             layout: pane.tree.to_node(),
             bounds: pane.bounds,
             display: pane.display.clone(),
+            display_bounds: pane.display_bounds,
             mode: Some(pane.mode),
             always_on_top: Some(pane.always_on_top),
             last_docked: pane.last_docked,
@@ -485,19 +496,22 @@ impl DockAreaLayout {
                 let tree = PaneTree::from_node_in(&win.layout, RootKind::Any, &mut seen);
                 tree.panels().next()?;
                 let id = alloc_float_id(win.id.as_ref());
-                let bounds = win.bounds.filter(|b| {
+                let finite_positive = |b: &Bounds<Points>| {
                     b.origin.x.is_finite()
                         && b.origin.y.is_finite()
                         && b.size.width.is_finite()
                         && b.size.height.is_finite()
                         && b.size.width > Points::ZERO
                         && b.size.height > Points::ZERO
-                });
+                };
+                let bounds = win.bounds.filter(finite_positive);
+                let display_bounds = win.display_bounds.filter(finite_positive);
                 Some(FloatingPane {
                     id,
                     tree,
                     bounds,
                     display: win.display.clone().filter(|d| !d.is_empty()),
+                    display_bounds,
                     mode: win.mode.unwrap_or(WindowMode::Normal),
                     always_on_top: win.always_on_top.unwrap_or(false),
                     last_docked: win.last_docked,
@@ -572,6 +586,7 @@ impl DockAreaLayout {
             let mut fw = FloatingWindowState::new(win.id.to_string(), win.tree.to_state(source));
             fw.bounds = win.bounds;
             fw.display = win.display.map(|d| d.to_string());
+            fw.display_bounds = win.display_bounds;
             fw.mode = (win.mode != WindowMode::Normal).then_some(win.mode);
             fw.always_on_top = win.always_on_top;
             fw.last_docked = win.last_docked;
@@ -603,6 +618,7 @@ impl DockAreaLayout {
             }
             fw.bounds = win.bounds;
             fw.display = win.display.clone().map(SharedString::from);
+            fw.display_bounds = win.display_bounds;
             fw.mode = win.mode;
             fw.always_on_top = Some(win.always_on_top);
             fw.last_docked = win.last_docked;

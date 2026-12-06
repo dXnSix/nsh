@@ -8,15 +8,15 @@ use nsh_base::{
     TitleBar,
     dock::{
         DockArea, DockAreaApi, DockAreaLayout, DockDropIndicator, DockFloatOptions, DockFloating,
-        DockFloatingMode, DockFloatingOptions, DockFloatingWindowInfo, DockLayout, DockNode,
-        DockPanel, DockPanelOptions, DockTab, DockTabBarSplitBehavior, DockTitleBarOptions,
-        PanelId, dock_area, dock_scope, dock_tab_bar,
+        DockFloatingMode, DockFloatingOptions, DockFloatingWindow, DockFloatingWindowInfo,
+        DockLayout, DockNode, DockPanel, DockPanelOptions, DockTab, DockTabBarSplitBehavior,
+        DockTitleBarOptions, PanelId, dock_area, dock_scope, dock_tab_bar,
     },
     title_bar,
 };
 use nsh_core::{
     EventKind, EventPayload, PointerType, ROOT_ID, Size, TouchEvent, TouchPhase, TouchPoint,
-    desktop::DragPhase,
+    desktop::{DragPhase, WindowMode},
     element::Root,
     geometry::{Axis, Bounds, Point, point, size},
     keymap::Modifiers,
@@ -1987,7 +1987,233 @@ fn title_bar_aligns_top_row_tabs_at_y0_keeps_vertical_split_inline_and_cascades_
     );
 }
 
-// --- 8. Generated TypeScript Declarations Sanity Check ----------------------
+// --- 8. Native Floating Geometry Capture & Monitor-Safe Restoration ---------
+
+fn fmt_bounds(b: Option<Bounds<Points>>) -> String {
+    match b {
+        Some(b) => format!(
+            "{},{},{},{}",
+            b.origin.x.0 as i32, b.origin.y.0 as i32, b.size.width.0 as i32, b.size.height.0 as i32,
+        ),
+        None => "none".to_owned(),
+    }
+}
+
+fn floating_geometry_summary(layout: &DockAreaLayout) -> String {
+    let Some(win) = layout.floating().first() else {
+        return "none".to_owned();
+    };
+    format!(
+        "{}:{:?}:b={}:d={}:db={}",
+        win.id.as_deref().unwrap_or("?"),
+        win.mode.unwrap_or(WindowMode::Normal),
+        fmt_bounds(win.bounds),
+        win.display.as_deref().unwrap_or("none"),
+        fmt_bounds(win.display_bounds),
+    )
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct NativeFloatingGeometryProps {
+    initial_layout: DockAreaLayout,
+}
+
+#[component]
+fn NativeFloatingGeometryApp(props: NativeFloatingGeometryProps) -> impl IntoElement {
+    let layout = signal(props.initial_layout.clone());
+    let area = component_ref::<DockArea>();
+
+    nsh_core::element::desktop::window()
+        .id("main")
+        .default_size(size(px(800.0), px(600.0)))
+        .default_position(nsh_core::desktop::WindowPosition::At(point(
+            px(0.0),
+            px(0.0),
+        )))
+        .content(move || {
+            view()
+                .w(px(800.0))
+                .h(px(600.0))
+                .flex_col()
+                .child(
+                    dock_area()
+                        .layout(move || layout.get())
+                        .panels(vec![
+                            DockPanelOptions::new("a"),
+                            DockPanelOptions::new("b").with_persist(false),
+                        ])
+                        .floating(DockFloating::Bool(true))
+                        .tab_bar_class("flex-row h-6")
+                        .render_tab(|tab: &DockTab| {
+                            view()
+                                .test_id(&format!("tab-{}", tab.panel))
+                                .w(px(80.0))
+                                .h(px(24.0))
+                                .child(text(format!("Tab {}", tab.panel)))
+                        })
+                        .render_panel(|p: &DockPanel| {
+                            view().flex_1().child(text(format!("Panel {}", p.id)))
+                        })
+                        .on_layout_change(move |n: &DockAreaLayout| layout.set(n.clone()))
+                        .component_ref(&area)
+                        .flex_1(),
+                )
+                .child(text(move || {
+                    format!("Geom {}", floating_geometry_summary(&layout.get()))
+                }))
+                .child(
+                    view()
+                        .flex_row()
+                        .child(view().test_id("float-b").w(px(20.0)).h(px(20.0)).on_press(
+                            move || {
+                                if let Some(api) = area.api::<DockAreaApi>() {
+                                    let mut opts = DockFloatOptions::default();
+                                    opts.bounds = Some(Bounds::new(
+                                        point(px(200.0), px(120.0)),
+                                        size(px(480.0), px(320.0)),
+                                    ));
+                                    api.float_panel("b".into(), Some(opts));
+                                }
+                            },
+                        ))
+                        .child(view().test_id("max-f1").w(px(20.0)).h(px(20.0)).on_press(
+                            move || {
+                                if let Some(api) = area.api::<DockAreaApi>() {
+                                    api.toggle_floating_maximize("float-1".into());
+                                }
+                            },
+                        )),
+                )
+        })
+}
+
+#[test]
+fn native_floating_initial_state_and_maximize_preserve_normal_bounds() {
+    let initial = DockAreaLayout::new(
+        DockLayout::h_split().child(DockLayout::tabs().panel("a").panel("b"), None),
+    );
+    let mut app = start_desktop(
+        Root::new::<NativeFloatingGeometryApp>(move || NativeFloatingGeometryProps {
+            initial_layout: initial.clone(),
+        }),
+        800.0,
+        600.0,
+    );
+
+    // Detach `b`: the FIRST settled WindowState report must populate bounds,
+    // display, and display_bounds in Area / onLayoutChange.
+    app.press("id:float-b").unwrap();
+    app.wait_for("text:Geom float-1:Normal:b=200,120,480,320:d=0000000000000001:db=0,0,1920,1080")
+        .unwrap();
+
+    let float_win_id = app
+        .window_ids()
+        .unwrap()
+        .into_iter()
+        .find(|id| id.ends_with("-float-1"))
+        .expect("native floating window opened");
+
+    // Maximize: OS bounds grow to 1920x1080, while Area / onLayoutChange MUST
+    // keep the normal placement bounds (200,120,480,320) alongside mode=Maximized.
+    app.press("id:max-f1").unwrap();
+    app.wait_for(
+        "text:Geom float-1:Maximized:b=200,120,480,320:d=0000000000000001:db=0,0,1920,1080",
+    )
+    .unwrap();
+    let maxed_state = app.window_state(&float_win_id).unwrap().unwrap();
+    assert_eq!(maxed_state.mode, WindowMode::Maximized);
+    assert_eq!(maxed_state.bounds.size, size(px(1920.0), px(1080.0)));
+    assert_eq!(
+        maxed_state.placement.bounds,
+        Bounds::new(point(px(200.0), px(120.0)), size(px(480.0), px(320.0)))
+    );
+
+    // Un-maximize: returns cleanly to Normal at (200,120,480,320).
+    app.press("id:max-f1").unwrap();
+    app.wait_for("text:Geom float-1:Normal:b=200,120,480,320:d=0000000000000001:db=0,0,1920,1080")
+        .unwrap();
+    let restored_state = app.window_state(&float_win_id).unwrap().unwrap();
+    assert_eq!(restored_state.mode, WindowMode::Normal);
+    assert_eq!(
+        restored_state.bounds,
+        Bounds::new(point(px(200.0), px(120.0)), size(px(480.0), px(320.0)))
+    );
+}
+
+#[test]
+fn native_floating_restore_fits_disconnected_monitor_and_restores_maximized_placement() {
+    // 1. Disconnected monitor at x=2560..4480: restoring centers on headless primary (1920x1080).
+    let offscreen_layout =
+        DockAreaLayout::new(DockLayout::h_split().child(DockLayout::tabs().panel("a"), None))
+            .with_floating(
+                DockFloatingWindow::new(DockLayout::tabs().panel("b"))
+                    .with_id("float-1")
+                    .with_bounds(Bounds::new(
+                        point(px(3200.0), px(200.0)),
+                        size(px(600.0), px(400.0)),
+                    ))
+                    .with_display("deadbeef00000002")
+                    .with_display_bounds(Bounds::new(
+                        point(px(2560.0), px(0.0)),
+                        size(px(1920.0), px(1080.0)),
+                    )),
+            );
+    let mut app = start_desktop(
+        Root::new::<NativeFloatingGeometryApp>(move || NativeFloatingGeometryProps {
+            initial_layout: offscreen_layout.clone(),
+        }),
+        800.0,
+        600.0,
+    );
+    // Centered on (0,0,1920,1080): x = (1920-600)/2 = 660, y = (1080-400)/2 = 340.
+    app.wait_for("text:Geom float-1:Normal:b=660,340,600,400:d=0000000000000001:db=0,0,1920,1080")
+        .unwrap();
+
+    // 2. Restoring a Maximized floating window applies outer placement + mode via set_placement
+    //    and preserves its saved normal bounds (220,140,500,360).
+    let maxed_layout =
+        DockAreaLayout::new(DockLayout::h_split().child(DockLayout::tabs().panel("a"), None))
+            .with_floating(
+                DockFloatingWindow::new(DockLayout::tabs().panel("b"))
+                    .with_id("float-1")
+                    .with_bounds(Bounds::new(
+                        point(px(220.0), px(140.0)),
+                        size(px(500.0), px(360.0)),
+                    ))
+                    .with_display("0000000000000001")
+                    .with_display_bounds(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(1920.0), px(1080.0)),
+                    ))
+                    .with_mode(WindowMode::Maximized),
+            );
+    let mut app2 = start_desktop(
+        Root::new::<NativeFloatingGeometryApp>(move || NativeFloatingGeometryProps {
+            initial_layout: maxed_layout.clone(),
+        }),
+        800.0,
+        600.0,
+    );
+    app2.wait_for(
+        "text:Geom float-1:Maximized:b=220,140,500,360:d=0000000000000001:db=0,0,1920,1080",
+    )
+    .unwrap();
+    let float_win_id = app2
+        .window_ids()
+        .unwrap()
+        .into_iter()
+        .find(|id| id.ends_with("-float-1"))
+        .expect("restored floating window opened");
+    let state = app2.window_state(&float_win_id).unwrap().unwrap();
+    assert_eq!(state.mode, WindowMode::Maximized);
+    assert_eq!(state.bounds.size, size(px(1920.0), px(1080.0)));
+    assert_eq!(
+        state.placement.bounds,
+        Bounds::new(point(px(220.0), px(140.0)), size(px(500.0), px(360.0)))
+    );
+}
+
+// --- 9. Generated TypeScript Declarations Sanity Check ----------------------
 
 #[test]
 fn generated_ts_declarations_export_dock_scope_tab_bar_and_floating_apis() {
@@ -2005,6 +2231,8 @@ fn generated_ts_declarations_export_dock_scope_tab_bar_and_floating_apis() {
         "leftInset?: number | null;",
         "rightInset?: number | null;",
         "windowDragRedock?: boolean | null;",
+        "persist?: boolean | null;",
+        "displayBounds?: Bounds | null;",
         "floatPanel(",
         "floatGroup(",
         "dockPanel(",

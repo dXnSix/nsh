@@ -252,6 +252,11 @@ pub struct DockPanelOptions {
     /// `true` when floating is enabled, orthogonal to `placements`).
     #[prop(skip_none)]
     pub floatable: Option<bool>,
+    /// Whether this panel should be persisted across sessions (default
+    /// `true`). Set to `false` for transient panels such as settings or
+    /// keymap editors.
+    #[prop(skip_none)]
+    pub persist: Option<bool>,
 }
 
 impl DockPanelOptions {
@@ -275,6 +280,12 @@ impl DockPanelOptions {
         self
     }
 
+    /// Sets whether this panel should be persisted across sessions.
+    pub fn with_persist(mut self, persist: bool) -> Self {
+        self.persist = Some(persist);
+        self
+    }
+
     /// Whether the panel may be dropped in or moved to region `placement`.
     pub fn allows(&self, placement: DockPlacement) -> bool {
         self.placements
@@ -285,6 +296,11 @@ impl DockPanelOptions {
     /// Whether the panel may be torn off into a floating window.
     pub fn is_floatable(&self) -> bool {
         self.floatable.unwrap_or(true)
+    }
+
+    /// Whether the panel should be persisted across sessions (default `true`).
+    pub fn is_persistent(&self) -> bool {
+        self.persist.unwrap_or(true)
     }
 }
 
@@ -2308,5 +2324,20 @@ mod tests {
         let bottom_row = child_top_edge(true, Axis::Vertical, false);
         assert!(!child_top_edge(bottom_row, Axis::Horizontal, true));
         assert!(!child_top_edge(bottom_row, Axis::Horizontal, false));
+    }
+
+    #[test]
+    fn panel_options_persist_defaults_to_true_and_round_trips_false() {
+        let default_opts = DockPanelOptions::new("editor");
+        assert_eq!(default_opts.persist, None);
+        assert!(default_opts.is_persistent());
+
+        let transient = DockPanelOptions::new("settings").with_persist(false);
+        assert_eq!(transient.persist, Some(false));
+        assert!(!transient.is_persistent());
+
+        let explicit_true = transient.clone().with_persist(true);
+        assert_eq!(explicit_true.persist, Some(true));
+        assert!(explicit_true.is_persistent());
     }
 }

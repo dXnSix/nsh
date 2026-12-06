@@ -61,6 +61,7 @@ pub(crate) struct FloatingPane {
     pub(crate) tree: PaneTree,
     pub(crate) bounds: Option<Bounds<Points>>,
     pub(crate) display: Option<SharedString>,
+    pub(crate) display_bounds: Option<Bounds<Points>>,
     pub(crate) mode: WindowMode,
     pub(crate) always_on_top: bool,
     pub(crate) last_docked: Option<DockAnchor>,
@@ -578,6 +579,7 @@ impl Area {
             tree,
             bounds,
             display,
+            display_bounds: None,
             mode: WindowMode::Normal,
             always_on_top,
             last_docked,
@@ -636,6 +638,7 @@ impl Area {
             tree,
             bounds,
             display,
+            display_bounds: None,
             mode: WindowMode::Normal,
             always_on_top,
             last_docked,
@@ -832,6 +835,7 @@ impl Area {
     }
 
     /// Updates a floating window's display id.
+    #[allow(dead_code)]
     pub(crate) fn set_floating_display(
         &mut self,
         window_id: &str,
@@ -844,6 +848,35 @@ impl Area {
             return false;
         }
         win.display = display;
+        true
+    }
+
+    /// Atomically updates a floating window's normal bounds, mode, display id,
+    /// and saved display bounds in one edit so `AreaCx::edit` emits a single
+    /// `onLayoutChange` event instead of separate per-field events.
+    pub(crate) fn set_floating_window_state(
+        &mut self,
+        window_id: &str,
+        bounds: Bounds<Points>,
+        mode: WindowMode,
+        display: Option<SharedString>,
+        display_bounds: Option<Bounds<Points>>,
+    ) -> bool {
+        let Some(win) = self.floating_mut(window_id) else {
+            return false;
+        };
+        let next_bounds = Some(bounds);
+        if win.bounds == next_bounds
+            && win.mode == mode
+            && win.display == display
+            && win.display_bounds == display_bounds
+        {
+            return false;
+        }
+        win.bounds = next_bounds;
+        win.mode = mode;
+        win.display = display;
+        win.display_bounds = display_bounds;
         true
     }
 
@@ -1413,5 +1446,95 @@ mod tests {
         assert!(area.floating.is_empty());
         assert_eq!(area.placement_of_panel("a"), Some(DockPlacement::Center));
         assert_eq!(area.placement_of_panel("b"), Some(DockPlacement::Center));
+    }
+
+    #[test]
+    fn floating_display_bounds_round_trips_through_layout_area_and_state_json() {
+        let win_bounds = Bounds::new(
+            nsh_core::geometry::point(px(1600.0), px(120.0)),
+            nsh_core::geometry::size(px(500.0), px(360.0)),
+        );
+        let mon_bounds = Bounds::new(
+            nsh_core::geometry::point(px(1440.0), px(0.0)),
+            nsh_core::geometry::size(px(1920.0), px(1080.0)),
+        );
+        let layout = DockAreaLayout::new(DockLayout::tabs().panel("a")).with_floating(
+            crate::dock::DockFloatingWindow::new(DockLayout::tabs().panel("b"))
+                .with_id("float-1")
+                .with_bounds(win_bounds)
+                .with_display("0000000000000002")
+                .with_display_bounds(mon_bounds)
+                .with_mode(WindowMode::Maximized),
+        );
+
+        let area = Area::from_layout(&layout);
+        let pane = area.floating("float-1").unwrap();
+        assert_eq!(pane.bounds, Some(win_bounds));
+        assert_eq!(pane.display.as_deref(), Some("0000000000000002"));
+        assert_eq!(pane.display_bounds, Some(mon_bounds));
+        assert_eq!(pane.mode, WindowMode::Maximized);
+
+        // Round-trip through DockAreaLayout and DockAreaState JSON.
+        let reported = area.to_layout();
+        assert_eq!(reported.floating()[0].display_bounds, Some(mon_bounds));
+        let state = reported.to_state(&PanelKeys);
+        let json = serde_json::to_string(&state).unwrap();
+        let decoded_state: crate::dock::DockAreaState = serde_json::from_str(&json).unwrap();
+        let restored = DockAreaLayout::from_state(&decoded_state, &mut PanelKeys);
+        assert_eq!(restored.floating()[0].bounds, Some(win_bounds));
+        assert_eq!(restored.floating()[0].display_bounds, Some(mon_bounds));
+        assert_eq!(restored.floating()[0].mode, Some(WindowMode::Maximized));
+
+        // Invalid (non-positive / non-finite) display_bounds are filtered out.
+        let invalid = DockAreaLayout::new(DockLayout::tabs().panel("a")).with_floating(
+            crate::dock::DockFloatingWindow::new(DockLayout::tabs().panel("b"))
+                .with_display_bounds(Bounds::new(
+                    nsh_core::geometry::point(px(0.0), px(0.0)),
+                    nsh_core::geometry::size(px(0.0), px(1080.0)),
+                )),
+        );
+        let invalid_area = Area::from_layout(&invalid);
+        assert_eq!(invalid_area.floating[0].display_bounds, None);
+    }
+
+    #[test]
+    fn set_floating_window_state_updates_atomically_and_deduplicates() {
+        let mut area = area();
+        let win_id = area.detach_panel("b".into(), None, None, false).unwrap();
+        let bounds = Bounds::new(
+            nsh_core::geometry::point(px(200.0), px(150.0)),
+            nsh_core::geometry::size(px(480.0), px(320.0)),
+        );
+        let monitor = Bounds::new(
+            nsh_core::geometry::point(px(0.0), px(0.0)),
+            nsh_core::geometry::size(px(1920.0), px(1080.0)),
+        );
+        assert!(area.set_floating_window_state(
+            win_id.as_str(),
+            bounds,
+            WindowMode::Normal,
+            Some("0000000000000001".into()),
+            Some(monitor),
+        ));
+        // Identical update returns false (no redundant onLayoutChange).
+        assert!(!area.set_floating_window_state(
+            win_id.as_str(),
+            bounds,
+            WindowMode::Normal,
+            Some("0000000000000001".into()),
+            Some(monitor),
+        ));
+        // Maximizing updates mode while keeping normal bounds intact.
+        assert!(area.set_floating_window_state(
+            win_id.as_str(),
+            bounds,
+            WindowMode::Maximized,
+            Some("0000000000000001".into()),
+            Some(monitor),
+        ));
+        let win = area.floating(win_id.as_str()).unwrap();
+        assert_eq!(win.bounds, Some(bounds));
+        assert_eq!(win.mode, WindowMode::Maximized);
+        assert_eq!(win.display_bounds, Some(monitor));
     }
 }
