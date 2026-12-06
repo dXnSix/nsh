@@ -695,7 +695,8 @@ impl DevSession {
             ) {
                 Ok(built) => {
                     self.note_web_view(built.native_use.as_ref().is_none_or(|u| u.web_view));
-                    self.watch_files.replace(built.watch_files.iter().cloned().collect());
+                    self.watch_files
+                        .replace(built.watch_files.iter().cloned().collect());
                     *lock(&self.glob_dirs) = built.glob_dirs.clone();
                     self.glob_patterns.replace(built.glob_patterns.clone());
                     self.serve_assets(&built);
@@ -738,7 +739,8 @@ impl DevSession {
                 // The compiled `<WebView>` passes the tag `webview` to
                 // `element` (`nsh_bundler::NativeUse::web_view`).
                 self.note_web_view(built.code.contains("webview"));
-                self.watch_files.replace(built.watch_files.iter().cloned().collect());
+                self.watch_files
+                    .replace(built.watch_files.iter().cloned().collect());
                 *lock(&self.glob_dirs) = built.glob_dirs.clone();
                 self.glob_patterns.replace(built.glob_patterns.clone());
                 self.serve_assets(&built);

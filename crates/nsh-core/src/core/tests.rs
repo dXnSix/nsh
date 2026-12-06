@@ -10534,12 +10534,18 @@ fn platform_variants_restyle_when_the_platform_changes() {
     let mut c = core();
     view_with_classes(&mut c, 2, "bg-white ios:bg-black");
     let background = |batch: &MountBatch| view_style_of(batch, 2).map(|s| s.background_color);
-    assert_eq!(background(&c.commit().unwrap()), Some(Color::from_srgb_u32(0x0000_00ff)));
+    assert_eq!(
+        background(&c.commit().unwrap()),
+        Some(Color::from_srgb_u32(0x0000_00ff))
+    );
     c.set_class_environment(crate::tailwind::ClassEnvironment {
         platform: crate::tailwind::Platform::Other,
         ..Default::default()
     });
-    assert_eq!(background(&c.commit().unwrap()), Some(Color::from_srgb_u32(0xffff_ffff)));
+    assert_eq!(
+        background(&c.commit().unwrap()),
+        Some(Color::from_srgb_u32(0xffff_ffff))
+    );
 }
 
 #[test]
@@ -14781,7 +14787,10 @@ fn drawings_moved_under_another_view_paint_with_what_it_passes_on() {
             _ => None,
         })
     };
-    let (red, blue) = (Color::from_srgb_u32(0xff00_00ff), Color::from_srgb_u32(0x0000_ffff));
+    let (red, blue) = (
+        Color::from_srgb_u32(0xff00_00ff),
+        Color::from_srgb_u32(0x0000_ffff),
+    );
     let batch = c.commit().unwrap();
     assert_eq!(fill(&batch), Some(CanvasOp::FillStyle(Paint::Color(red))));
     assert_eq!(current(&batch), Some(red));

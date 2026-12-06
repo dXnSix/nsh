@@ -464,7 +464,15 @@ pub(crate) fn compile_release(
     strip: nsh_js::Strip,
     config: &crate::package::AppConfig,
 ) -> Result<Built, BuildError> {
-    compile_with(entry, true, false, false, strip, app_info(entry, config), None)
+    compile_with(
+        entry,
+        true,
+        false,
+        false,
+        strip,
+        app_info(entry, config),
+        None,
+    )
 }
 
 /// The identity a package of `config`'s app carries (after `--id`,

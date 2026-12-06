@@ -645,8 +645,7 @@ impl ClassTokens {
             let close = open + rest[open..].find(')')?;
             let inner = &rest[open + 1..close];
             // `[hint:var(--name)]`: the hint written before it.
-            let written =
-                value.and_then(|at| value_hint(&out[at + 1..out.len() - "var".len()]));
+            let written = value.and_then(|at| value_hint(&out[at + 1..out.len() - "var".len()]));
             let (hint, var) = match (value, inner.split_once(':')) {
                 (Some(_), _) => (written.as_deref(), inner),
                 (None, Some((h, v))) => (Some(h), v),
@@ -826,7 +825,10 @@ impl Default for Theme {
         let mut colors: FxHashMap<Box<str>, Color> = FxHashMap::default();
         for (name, shades) in super::palette::PALETTE.iter() {
             for (shade, rgba) in super::palette::SHADES.iter().zip(shades) {
-                colors.insert(format!("{name}-{shade}").into(), Color::from_srgb_u32(*rgba));
+                colors.insert(
+                    format!("{name}-{shade}").into(),
+                    Color::from_srgb_u32(*rgba),
+                );
             }
         }
         colors.insert("black".into(), Color::from_srgb_u32(0x0000_00ff));
@@ -1329,7 +1331,10 @@ mod tests {
                  "breakpoints": { "tablet": 600 }, "spacing": 8 }"##,
         )
         .unwrap();
-        assert_eq!(t.color("brand-500"), Some(Color::from_srgb_u32(0x7c3a_edff)));
+        assert_eq!(
+            t.color("brand-500"),
+            Some(Color::from_srgb_u32(0x7c3a_edff))
+        );
         assert_eq!(t.color("brand"), Some(Color::from_srgb_u32(0x0000_00ff)));
         assert!(t.color("accent").is_some());
         assert_eq!(t.spacing, 8.0);
