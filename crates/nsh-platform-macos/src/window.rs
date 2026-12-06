@@ -55,14 +55,16 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAppearanceCustomization, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType,
-    NSColor, NSEvent, NSEventType, NSFloatingWindowLevel, NSNormalWindowLevel, NSPanel,
-    NSProgressIndicator, NSProgressIndicatorStyle, NSRequestUserAttentionType, NSResponder,
-    NSScreen, NSStatusWindowLevel, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton, NSWindowCollectionBehavior,
-    NSWindowDelegate, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask,
+    NSColor, NSEvent, NSEventType, NSFloatingWindowLevel, NSModalPanelWindowLevel,
+    NSNormalWindowLevel, NSPanel, NSProgressIndicator, NSProgressIndicatorStyle,
+    NSRequestUserAttentionType, NSResponder, NSScreen, NSStatusWindowLevel, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowButton, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowOcclusionState,
+    NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_core_graphics::kCGDesktopIconWindowLevel;
 use objc2_foundation::{NSInteger, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+use rustc_hash::FxHashMap;
 
 use crate::{
     chrome::TitleBar,
@@ -479,6 +481,13 @@ pub(crate) struct AppWindow {
     /// The app called `focus()` while it waited for its first frame
     /// (`Window.open(..).focus()`): it shows focused.
     focus_requested: Cell<bool>,
+    /// Hidden automatically because its parent window miniaturized; restored
+    /// when the parent deminiaturizes unless explicitly shown, hidden, or
+    /// dismissed in the meantime.
+    hidden_with_parent: Cell<bool>,
+    /// Back-to-front stacking rank recorded when hidden with a miniaturizing
+    /// parent so sibling order is preserved on restore.
+    hidden_order: Cell<u64>,
     /// When it opened (a count): the oldest normal window still open is
     /// the app's primary one ([`primary`]).
     opened: u64,
@@ -965,18 +974,21 @@ fn set_attributes(surface: &Rc<Surface>, id: NodeId, a: &WindowAttributes) {
     let Some(window) = window_of(surface, id) else {
         return log::debug!("window: no window for {id}");
     };
-    let kind = if id == ROOT_ID {
-        WindowKind::Normal
+    let (kind, parent) = if id == ROOT_ID {
+        (WindowKind::Normal, None)
     } else {
         surface
             .windows
             .borrow()
             .get(&id)
-            .map_or(WindowKind::Normal, |w| w.kind)
+            .map_or((WindowKind::Normal, None), |w| (w.kind, w.parent))
     };
     with_held(surface, id, |held| {
-        apply(surface, id, &window, kind, held, a)
+        apply(surface, id, &window, kind, parent, held, a)
     });
+    if a.level.is_some() {
+        sync_descendant_and_modal_levels(surface, id);
+    }
     report(surface, id);
 }
 
@@ -987,6 +999,7 @@ fn apply(
     id: NodeId,
     window: &NSWindow,
     kind: WindowKind,
+    parent: Option<NodeId>,
     held: &Held,
     a: &WindowAttributes,
 ) {
@@ -1053,9 +1066,18 @@ fn apply(
         held.close_on_blur.set(v);
     }
     let mut behavior = false;
+    let owned_non_dialog = owned_floating(kind, parent.is_some());
     if let Some(level) = a.level {
         held.level.set(level);
-        window.setLevel(ns_level(level));
+        let effective = resolved_effective_level_for(
+            surface,
+            id,
+            level,
+            kind,
+            parent,
+            foreground_active(surface.mtm),
+        );
+        window.setLevel(effective);
         behavior = true;
     }
     if let Some(taskbar) = a.taskbar {
@@ -1080,6 +1102,7 @@ fn apply(
             held.workspaces.get(),
             held.taskbar.get(),
             held.maximizable.get(),
+            owned_non_dialog,
         ));
     }
     if let Some(pointer) = a.pointer_events {
@@ -1172,6 +1195,714 @@ fn ns_level(level: WindowLevel) -> isize {
     }
 }
 
+/// Whether a window of `kind` with `has_parent` uses app-scoped above-parent
+/// ordering rather than an AppKit child-window attachment.
+fn owned_floating(kind: WindowKind, has_parent: bool) -> bool {
+    has_parent && kind != WindowKind::Dialog
+}
+
+/// Effective AppKit window level for a window with logical `logical` level,
+/// `kind`, and optional `parent_level` while the app is `foreground_active`.
+///
+/// Explicit non-normal levels always take precedence. Owned non-dialog windows
+/// with logical `WindowLevel::Normal` are elevated one level above their
+/// parent while the app is active in the foreground, and return to
+/// `NSNormalWindowLevel` when the app resigns active or runs in the
+/// background.
+fn effective_level(
+    logical: WindowLevel,
+    kind: WindowKind,
+    parent_level: Option<isize>,
+    foreground_active: bool,
+) -> isize {
+    if logical != WindowLevel::Normal {
+        return ns_level(logical);
+    }
+    if owned_floating(kind, parent_level.is_some()) && foreground_active {
+        return parent_level.unwrap_or(NSNormalWindowLevel) + 1;
+    }
+    NSNormalWindowLevel
+}
+
+/// Effective AppKit window level for a modal dialog on a parent that also has
+/// visible owned non-dialog children, keeping the modal dialog above them
+/// while active without elevating it above other apps when inactive.
+fn modal_dialog_level(
+    logical: WindowLevel,
+    max_owned_child_level: Option<isize>,
+    foreground_active: bool,
+) -> isize {
+    let base = ns_level(logical);
+    if logical != WindowLevel::Normal || !foreground_active {
+        return base;
+    }
+    match max_owned_child_level {
+        Some(level) => base.max(level + 1),
+        None => base,
+    }
+}
+
+/// Whether `behavior` allows entering native full screen via the green button.
+fn allows_full_screen(behavior: NSWindowCollectionBehavior) -> bool {
+    !behavior.contains(NSWindowCollectionBehavior::FullScreenNone)
+        && !behavior.contains(NSWindowCollectionBehavior::FullScreenAuxiliary)
+}
+
+/// Sorts `items` (each `(window_number, opened_seq, payload)`) into
+/// back-to-front stacking order using AppKit's front-to-back
+/// `ordered_front_to_back` window numbers, falling back to `opened_seq`
+/// ascending when a window is not present in `ordered_front_to_back`.
+fn sort_back_to_front<T>(items: &mut [(NSInteger, u64, T)], ordered_front_to_back: &[NSInteger]) {
+    let rank = |win_num: NSInteger, opened: u64| -> (u8, usize, u64) {
+        match ordered_front_to_back.iter().position(|&n| n == win_num) {
+            Some(front_idx) => (0, ordered_front_to_back.len() - front_idx, opened),
+            None => (1, 0, opened),
+        }
+    };
+    items.sort_by_key(|(win_num, opened, _)| rank(*win_num, *opened));
+}
+
+/// Whether this app is currently foreground-active (not running in background
+/// mode and active in AppKit).
+fn foreground_active(mtm: MainThreadMarker) -> bool {
+    !in_background(mtm) && NSApplication::sharedApplication(mtm).isActive()
+}
+
+/// Front-to-back AppKit window numbers for the app's ordered windows.
+fn ordered_window_numbers(mtm: MainThreadMarker) -> Vec<NSInteger> {
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: `orderedWindows` returns the app's windows, front to back.
+    let ordered: Retained<objc2_foundation::NSArray<NSWindow>> =
+        unsafe { msg_send![&*app, orderedWindows] };
+    ordered.iter().map(|w| w.windowNumber()).collect()
+}
+
+/// Resolves the effective AppKit level for window `id` given `windows`, the
+/// main window's logical level, and whether the app is foreground-active.
+fn resolved_effective_level(
+    windows: &FxHashMap<NodeId, AppWindow>,
+    main_level: WindowLevel,
+    id: NodeId,
+    fg_active: bool,
+    depth: u8,
+) -> isize {
+    if id == ROOT_ID || depth >= 16 {
+        return ns_level(main_level);
+    }
+    let Some(w) = windows.get(&id) else {
+        return NSNormalWindowLevel;
+    };
+    let logical = w.held.level.get();
+    if logical != WindowLevel::Normal {
+        return ns_level(logical);
+    }
+    if w.kind == WindowKind::Dialog && w.modal {
+        let max_owned = w.parent.and_then(|parent_id| {
+            windows
+                .iter()
+                .filter(|(cid, cw)| {
+                    **cid != id
+                        && cw.parent == Some(parent_id)
+                        && owned_floating(cw.kind, true)
+                        && cw.window.isVisible()
+                        && !cw.window.isMiniaturized()
+                })
+                .map(|(&cid, _)| {
+                    resolved_effective_level(windows, main_level, cid, fg_active, depth + 1)
+                })
+                .filter(|&lvl| lvl < NSModalPanelWindowLevel)
+                .max()
+        });
+        return modal_dialog_level(logical, max_owned, fg_active);
+    }
+    let parent_level = w.parent.and_then(|parent_id| {
+        if parent_id == ROOT_ID || windows.contains_key(&parent_id) {
+            Some(resolved_effective_level(
+                windows,
+                main_level,
+                parent_id,
+                fg_active,
+                depth + 1,
+            ))
+        } else {
+            None
+        }
+    });
+    effective_level(logical, w.kind, parent_level, fg_active)
+}
+
+/// Resolves the effective AppKit level for window `id` when `apply` already
+/// holds its logical level, kind, and parent.
+fn resolved_effective_level_for(
+    surface: &Surface,
+    id: NodeId,
+    logical: WindowLevel,
+    kind: WindowKind,
+    parent: Option<NodeId>,
+    fg_active: bool,
+) -> isize {
+    if logical != WindowLevel::Normal {
+        return ns_level(logical);
+    }
+    let main_level = surface.main_window.level.get();
+    let Ok(windows) = surface.windows.try_borrow() else {
+        return effective_level(
+            logical,
+            kind,
+            parent.map(|_| NSNormalWindowLevel),
+            fg_active,
+        );
+    };
+    if kind == WindowKind::Dialog
+        && windows.get(&id).is_some_and(|w| w.modal)
+        && let Some(parent_id) = parent
+    {
+        let max_owned = windows
+            .iter()
+            .filter(|(cid, cw)| {
+                **cid != id
+                    && cw.parent == Some(parent_id)
+                    && owned_floating(cw.kind, true)
+                    && cw.window.isVisible()
+                    && !cw.window.isMiniaturized()
+            })
+            .map(|(&cid, _)| resolved_effective_level(&windows, main_level, cid, fg_active, 1))
+            .filter(|&lvl| lvl < NSModalPanelWindowLevel)
+            .max();
+        return modal_dialog_level(logical, max_owned, fg_active);
+    }
+    let parent_level = parent.and_then(|parent_id| {
+        if parent_id == ROOT_ID || windows.contains_key(&parent_id) {
+            Some(resolved_effective_level(
+                &windows, main_level, parent_id, fg_active, 1,
+            ))
+        } else {
+            None
+        }
+    });
+    effective_level(logical, kind, parent_level, fg_active)
+}
+
+/// Applies window `id`'s resolved effective AppKit level.
+fn sync_window_level(surface: &Surface, id: NodeId, fg_active: bool) {
+    if id == ROOT_ID {
+        return;
+    }
+    let update = surface.windows.try_borrow().ok().and_then(|windows| {
+        let w = windows.get(&id)?;
+        let level =
+            resolved_effective_level(&windows, surface.main_window.level.get(), id, fg_active, 0);
+        Some((w.window.clone(), level))
+    });
+    if let Some((window, level)) = update
+        && window.level() != level
+    {
+        window.setLevel(level);
+    }
+}
+
+/// Re-syncs the effective levels of any owned descendants of `id` and any
+/// modal dialogs sharing `id`'s parent after `id`'s level changes or when `id`
+/// orders front while foreground-active. Preserves back-to-front stacking
+/// order within each target level without changing key focus.
+fn sync_descendant_and_modal_levels(surface: &Surface, id: NodeId) {
+    let fg_active = foreground_active(surface.mtm);
+    let main_level = surface.main_window.level.get();
+    let ordered = ordered_window_numbers(surface.mtm);
+    let mut updates: Vec<(NSInteger, u64, (isize, Retained<NSWindow>))> = {
+        let Ok(windows) = surface.windows.try_borrow() else {
+            return;
+        };
+        let parent_of_id = if id == ROOT_ID {
+            None
+        } else {
+            windows.get(&id).and_then(|w| w.parent)
+        };
+        let mut stack = vec![id];
+        let mut affected = Vec::new();
+        while let Some(curr) = stack.pop() {
+            for (&cid, cw) in windows.iter() {
+                if cw.parent == Some(curr) && !affected.contains(&cid) {
+                    affected.push(cid);
+                    stack.push(cid);
+                }
+            }
+        }
+        if let Some(parent_id) = parent_of_id {
+            for (&cid, cw) in windows.iter() {
+                if cw.parent == Some(parent_id)
+                    && cw.kind == WindowKind::Dialog
+                    && cw.modal
+                    && !affected.contains(&cid)
+                {
+                    affected.push(cid);
+                }
+            }
+        }
+        affected
+            .into_iter()
+            .filter_map(|cid| {
+                let cw = windows.get(&cid)?;
+                if cw.showing.get() != Showing::Done
+                    || !cw.window.isVisible()
+                    || cw.window.isMiniaturized()
+                {
+                    return None;
+                }
+                let level = resolved_effective_level(&windows, main_level, cid, fg_active, 0);
+                Some((
+                    cw.window.windowNumber(),
+                    cw.opened,
+                    (level, cw.window.clone()),
+                ))
+            })
+            .collect()
+    };
+    if !updates.iter().any(|(_, _, (lvl, w))| w.level() != *lvl) {
+        return;
+    }
+    sort_back_to_front(&mut updates, &ordered);
+    let mut levels: Vec<isize> = updates.iter().map(|(_, _, (lvl, _))| *lvl).collect();
+    levels.sort_unstable();
+    levels.dedup();
+    for target_level in levels {
+        let mut prev_same_level: Option<NSInteger> = None;
+        for (_, _, (lvl, window)) in &updates {
+            if *lvl != target_level {
+                continue;
+            }
+            if window.level() != target_level {
+                window.setLevel(target_level);
+            }
+            if let Some(prev) = prev_same_level {
+                window.orderWindow_relativeTo(NSWindowOrderingMode::Above, prev);
+            }
+            prev_same_level = Some(window.windowNumber());
+        }
+    }
+}
+
+/// Syncs the level of visible modal dialogs belonging to `parent_id` so they
+/// sit above owned non-dialog children while foreground-active and return to
+/// `NSNormalWindowLevel` when inactive.
+///
+/// Note: `WindowKind::Dialog` windows are attached to `parent_id` via
+/// `addChildWindow:ordered:`, which binds `(parent, dialog)` into an atomic
+/// ordering unit within the same window level. Never call
+/// `orderWindow:relativeTo:` on a dialog relative to a non-child sibling at
+/// `NSNormalWindowLevel`, or AppKit will pull `parent_id` above its owned
+/// non-dialog children.
+fn sync_parent_modal_dialogs(surface: &Surface, parent_id: NodeId, fg_active: bool) {
+    let main_level = surface.main_window.level.get();
+    let dialogs: Vec<(Retained<NSWindow>, isize)> = {
+        let Ok(windows) = surface.windows.try_borrow() else {
+            return;
+        };
+        windows
+            .iter()
+            .filter(|(_, w)| {
+                w.parent == Some(parent_id)
+                    && w.kind == WindowKind::Dialog
+                    && w.modal
+                    && w.window.isVisible()
+                    && !w.window.isMiniaturized()
+            })
+            .map(|(&cid, cw)| {
+                let level = resolved_effective_level(&windows, main_level, cid, fg_active, 0);
+                (cw.window.clone(), level)
+            })
+            .collect()
+    };
+    for (dialog, level) in dialogs {
+        if dialog.level() != level {
+            dialog.setLevel(level);
+        }
+    }
+}
+
+/// Orders owned non-dialog window `id` directly above its visible parent (or
+/// frontmost visible sibling) when the app is inactive or running in the
+/// background. Returns `true` when relative ordering was applied.
+fn order_owned_window_above_parent(surface: &Surface, id: NodeId, window: &NSWindow) -> bool {
+    if id == ROOT_ID {
+        return false;
+    }
+    let parent_id = {
+        let Ok(windows) = surface.windows.try_borrow() else {
+            return false;
+        };
+        let Some(w) = windows.get(&id) else {
+            return false;
+        };
+        if !owned_floating(w.kind, w.parent.is_some()) || w.held.level.get() != WindowLevel::Normal
+        {
+            return false;
+        }
+        let Some(parent_id) = w.parent else {
+            return false;
+        };
+        parent_id
+    };
+    let Some(parent_window) = window_of(surface, parent_id) else {
+        return false;
+    };
+    if !parent_window.isVisible() || parent_window.isMiniaturized() {
+        return false;
+    }
+    let anchor = {
+        let ordered = ordered_window_numbers(surface.mtm);
+        let mut siblings: Vec<(NSInteger, u64, NSInteger)> = surface
+            .windows
+            .try_borrow()
+            .map(|windows| {
+                windows
+                    .iter()
+                    .filter(|(cid, cw)| {
+                        **cid != id
+                            && cw.parent == Some(parent_id)
+                            && owned_floating(cw.kind, true)
+                            && cw.held.level.get() == WindowLevel::Normal
+                            && cw.window.isVisible()
+                            && !cw.window.isMiniaturized()
+                    })
+                    .map(|(_, cw)| {
+                        let num = cw.window.windowNumber();
+                        (num, cw.opened, num)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        sort_back_to_front(&mut siblings, &ordered);
+        siblings
+            .last()
+            .map(|(_, _, num)| *num)
+            .unwrap_or_else(|| parent_window.windowNumber())
+    };
+    window.orderWindow_relativeTo(NSWindowOrderingMode::Above, anchor);
+    sync_parent_modal_dialogs(surface, parent_id, foreground_active(surface.mtm));
+    true
+}
+
+/// Re-orders all visible owned non-dialog descendants (and modal dialogs) of
+/// `parent_id` back-to-front above `parent_window`.
+fn order_owned_children_above(surface: &Surface, parent_id: NodeId, parent_window: &NSWindow) {
+    if !parent_window.isVisible() || parent_window.isMiniaturized() {
+        return;
+    }
+    let ordered = ordered_window_numbers(surface.mtm);
+    order_owned_children_above_with_order(surface, parent_id, parent_window, &ordered, 0);
+}
+
+fn order_owned_children_above_with_order(
+    surface: &Surface,
+    parent_id: NodeId,
+    parent_window: &NSWindow,
+    ordered: &[NSInteger],
+    depth: u8,
+) -> NSInteger {
+    let mut prev = parent_window.windowNumber();
+    if depth >= 16 {
+        return prev;
+    }
+    let mut owned: Vec<_> = {
+        let Ok(windows) = surface.windows.try_borrow() else {
+            return prev;
+        };
+        windows
+            .iter()
+            .filter(|(_, w)| {
+                w.parent == Some(parent_id)
+                    && owned_floating(w.kind, true)
+                    && w.held.level.get() == WindowLevel::Normal
+                    && w.showing.get() == Showing::Done
+                    && w.window.isVisible()
+                    && !w.window.isMiniaturized()
+            })
+            .map(|(&cid, w)| (w.window.windowNumber(), w.opened, (cid, w.window.clone())))
+            .collect()
+    };
+    sort_back_to_front(&mut owned, ordered);
+    for (_, _, (cid, child_window)) in owned {
+        child_window.orderWindow_relativeTo(NSWindowOrderingMode::Above, prev);
+        prev =
+            order_owned_children_above_with_order(surface, cid, &child_window, ordered, depth + 1);
+    }
+    prev
+}
+
+/// Called on `NSApplicationDidBecomeActiveNotification` (`active == true`) and
+/// `NSApplicationDidResignActiveNotification` (`active == false`).
+///
+/// Elevates visible owned non-dialog windows one level above their parent
+/// while active (preserving relative stacking order without stealing key
+/// focus), and drops them back to `NSNormalWindowLevel` ordered directly above
+/// their parent when the app resigns active so they stay visible behind other
+/// apps without ever covering them.
+pub(crate) fn app_active_changed(surface: &Surface, active: bool) {
+    if in_background(surface.mtm) {
+        return;
+    }
+    // Snapshot OS stacking order before any level change mutates it.
+    let ordered = ordered_window_numbers(surface.mtm);
+    let main_level = surface.main_window.level.get();
+    if !active {
+        let (to_drop, root_parents): (Vec<Retained<NSWindow>>, Vec<NodeId>) = {
+            let Ok(windows) = surface.windows.try_borrow() else {
+                return;
+            };
+            let mut to_drop = Vec::new();
+            let mut parents = Vec::new();
+            for w in windows.values() {
+                if w.showing.get() != Showing::Done
+                    || !w.window.isVisible()
+                    || w.window.isMiniaturized()
+                    || w.held.level.get() != WindowLevel::Normal
+                {
+                    continue;
+                }
+                let is_owned = owned_floating(w.kind, w.parent.is_some());
+                let is_modal_dialog = w.kind == WindowKind::Dialog && w.modal && w.parent.is_some();
+                if is_owned || is_modal_dialog {
+                    to_drop.push(w.window.clone());
+                }
+                if is_owned && let Some(parent_id) = w.parent {
+                    // Find the topmost ancestor whose own parent is not in an
+                    // owned non-dialog chain so ordering walks top-down once.
+                    let mut root = parent_id;
+                    let mut steps = 0;
+                    while steps < 16 {
+                        let Some(pw) = windows.get(&root) else {
+                            break;
+                        };
+                        if owned_floating(pw.kind, pw.parent.is_some())
+                            && let Some(gp) = pw.parent
+                        {
+                            root = gp;
+                            steps += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if !parents.contains(&root) {
+                        parents.push(root);
+                    }
+                }
+            }
+            (to_drop, parents)
+        };
+        for window in to_drop {
+            if window.level() != NSNormalWindowLevel {
+                window.setLevel(NSNormalWindowLevel);
+            }
+        }
+        for parent_id in root_parents {
+            if let Some(parent_window) = window_of(surface, parent_id)
+                && parent_window.isVisible()
+                && !parent_window.isMiniaturized()
+            {
+                order_owned_children_above_with_order(
+                    surface,
+                    parent_id,
+                    &parent_window,
+                    &ordered,
+                    0,
+                );
+            }
+        }
+        return;
+    }
+
+    // App became active: elevate visible owned non-dialog windows back-to-front
+    // grouped by target level so relative stacking order is preserved without
+    // calling `makeKeyAndOrderFront:`.
+    let mut promote: Vec<(NSInteger, u64, (isize, Retained<NSWindow>))> = {
+        let Ok(windows) = surface.windows.try_borrow() else {
+            return;
+        };
+        windows
+            .iter()
+            .filter(|(_, w)| {
+                w.showing.get() == Showing::Done
+                    && w.window.isVisible()
+                    && !w.window.isMiniaturized()
+                    && w.held.level.get() == WindowLevel::Normal
+                    && (owned_floating(w.kind, w.parent.is_some())
+                        || (w.kind == WindowKind::Dialog && w.modal && w.parent.is_some()))
+            })
+            .map(|(&id, w)| {
+                let target = resolved_effective_level(&windows, main_level, id, true, 0);
+                (
+                    w.window.windowNumber(),
+                    w.opened,
+                    (target, w.window.clone()),
+                )
+            })
+            .collect()
+    };
+    sort_back_to_front(&mut promote, &ordered);
+    // Process ascending by target level (e.g., level 1 owned panels before
+    // level 2 nested owned panels / modal dialogs) while keeping back-to-front
+    // order within each level.
+    let mut levels: Vec<isize> = promote.iter().map(|(_, _, (lvl, _))| *lvl).collect();
+    levels.sort_unstable();
+    levels.dedup();
+    for target_level in levels {
+        let mut prev_same_level: Option<NSInteger> = None;
+        for (_, _, (lvl, window)) in &promote {
+            if *lvl != target_level {
+                continue;
+            }
+            if window.level() != target_level {
+                window.setLevel(target_level);
+            }
+            if let Some(prev) = prev_same_level {
+                window.orderWindow_relativeTo(NSWindowOrderingMode::Above, prev);
+            }
+            prev_same_level = Some(window.windowNumber());
+        }
+    }
+}
+
+/// Parent window `parent_id` miniaturized: hide its visible owned non-dialog
+/// descendants recursively so they do not linger stranded on screen.
+pub(crate) fn parent_miniaturized(surface: &Surface, parent_id: NodeId) {
+    let ordered = ordered_window_numbers(surface.mtm);
+    let mut hidden: Vec<(NodeId, Retained<NSWindow>)> = Vec::new();
+    let mut rank_counter: u64 = 0;
+
+    fn collect_descendants(
+        windows: &FxHashMap<NodeId, AppWindow>,
+        parent_id: NodeId,
+        ordered: &[NSInteger],
+        rank_counter: &mut u64,
+        out: &mut Vec<(NodeId, Retained<NSWindow>)>,
+        depth: u8,
+    ) {
+        if depth >= 16 {
+            return;
+        }
+        let mut direct: Vec<(NSInteger, u64, NodeId)> = windows
+            .iter()
+            .filter(|(_, w)| {
+                w.parent == Some(parent_id)
+                    && owned_floating(w.kind, true)
+                    && w.showing.get() == Showing::Done
+                    && w.window.isVisible()
+                    && !w.window.isMiniaturized()
+            })
+            .map(|(&cid, w)| (w.window.windowNumber(), w.opened, cid))
+            .collect();
+        sort_back_to_front(&mut direct, ordered);
+        for (_, _, cid) in direct {
+            if let Some(w) = windows.get(&cid) {
+                *rank_counter += 1;
+                w.hidden_with_parent.set(true);
+                w.hidden_order.set(*rank_counter);
+                out.push((cid, w.window.clone()));
+            }
+            collect_descendants(windows, cid, ordered, rank_counter, out, depth + 1);
+        }
+    }
+
+    if let Ok(windows) = surface.windows.try_borrow() {
+        collect_descendants(
+            &windows,
+            parent_id,
+            &ordered,
+            &mut rank_counter,
+            &mut hidden,
+            0,
+        );
+    }
+    if hidden.is_empty() {
+        return;
+    }
+    for (cid, child_window) in hidden {
+        crate::input::window_hidden(surface, cid);
+        child_window.orderOut(None);
+        lost_key(surface, &child_window);
+        state_changed(surface, cid);
+    }
+    surface.follow_windows();
+}
+
+/// Parent window `parent_id` deminiaturized: restore owned non-dialog
+/// descendants that were hidden with it, preserving their stacking order and
+/// never stealing key focus from the parent.
+pub(crate) fn parent_deminiaturized(surface: &Surface, parent_id: NodeId) {
+    let fg_active = foreground_active(surface.mtm);
+    let main_level = surface.main_window.level.get();
+    let mut restored: Vec<(NodeId, Retained<NSWindow>, isize)> = Vec::new();
+
+    fn collect_restored(
+        windows: &FxHashMap<NodeId, AppWindow>,
+        main_level: WindowLevel,
+        parent_id: NodeId,
+        fg_active: bool,
+        out: &mut Vec<(NodeId, Retained<NSWindow>, isize)>,
+        depth: u8,
+    ) {
+        if depth >= 16 {
+            return;
+        }
+        let mut direct: Vec<(u64, u64, NodeId)> = windows
+            .iter()
+            .filter(|(_, w)| {
+                w.parent == Some(parent_id)
+                    && owned_floating(w.kind, true)
+                    && w.hidden_with_parent.get()
+            })
+            .map(|(&cid, w)| (w.hidden_order.get(), w.opened, cid))
+            .collect();
+        direct.sort_by_key(|(order, opened, _)| (*order, *opened));
+        for (_, _, cid) in direct {
+            if let Some(w) = windows.get(&cid) {
+                w.hidden_with_parent.set(false);
+                let level = resolved_effective_level(windows, main_level, cid, fg_active, 0);
+                out.push((cid, w.window.clone(), level));
+            }
+            collect_restored(windows, main_level, cid, fg_active, out, depth + 1);
+        }
+    }
+
+    if let Ok(windows) = surface.windows.try_borrow() {
+        collect_restored(&windows, main_level, parent_id, fg_active, &mut restored, 0);
+    }
+    if restored.is_empty() {
+        return;
+    }
+    let parent_anchor = window_of(surface, parent_id)
+        .filter(|w| w.isVisible() && !w.isMiniaturized())
+        .map(|w| w.windowNumber());
+    let mut prev_inactive = parent_anchor;
+    let mut prev_active_level: Option<(isize, NSInteger)> = None;
+    for (cid, child_window, level) in restored {
+        if child_window.level() != level {
+            child_window.setLevel(level);
+        }
+        if fg_active {
+            child_window.orderFront(None);
+            if let Some((prev_lvl, prev_num)) = prev_active_level
+                && prev_lvl == level
+            {
+                child_window.orderWindow_relativeTo(NSWindowOrderingMode::Above, prev_num);
+            }
+            prev_active_level = Some((level, child_window.windowNumber()));
+        } else if let Some(anchor) = prev_inactive {
+            child_window.orderWindow_relativeTo(NSWindowOrderingMode::Above, anchor);
+            prev_inactive = Some(child_window.windowNumber());
+        } else {
+            child_window.orderFront(None);
+        }
+        crate::box_none::shown(&child_window);
+        state_changed(surface, cid);
+    }
+    sync_parent_modal_dialogs(surface, parent_id, fg_active);
+    crate::sight::moved();
+    surface.revisit();
+    surface.follow_windows();
+}
+
 /// A window's collection behavior: which spaces it is on, whether it
 /// takes part in Cmd+` and full screen.
 fn collection_behavior(
@@ -1179,6 +1910,7 @@ fn collection_behavior(
     workspaces: Workspaces,
     taskbar: bool,
     maximizable: bool,
+    owned_non_dialog: bool,
 ) -> NSWindowCollectionBehavior {
     // A desktop widget is a part of the desktop, not a window: it sits on
     // every space, Mission Control does not list it (it could never be
@@ -1202,7 +1934,9 @@ fn collection_behavior(
         behavior |= NSWindowCollectionBehavior::IgnoresCycle;
     }
     if workspaces != Workspaces::All {
-        behavior |= if maximizable {
+        behavior |= if owned_non_dialog {
+            NSWindowCollectionBehavior::FullScreenAuxiliary
+        } else if maximizable {
             NSWindowCollectionBehavior::FullScreenPrimary
         } else {
             NSWindowCollectionBehavior::FullScreenNone
@@ -1397,9 +2131,15 @@ fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
 /// `id` is ordered out, one in full screen once it has left full screen
 /// ([`crate::window_state::hide`]), so its space does not stay behind.
 pub(crate) fn hide(surface: &Surface, id: NodeId, window: &NSWindow) {
-    if let Some(w) = surface.windows.borrow().get(&id) {
+    let owned_parent = if let Some(w) = surface.windows.borrow().get(&id) {
         w.showing.set(Showing::Done);
-    }
+        w.hidden_with_parent.set(false);
+        owned_floating(w.kind, w.parent.is_some())
+            .then_some(w.parent)
+            .flatten()
+    } else {
+        None
+    };
     let now = if id == ROOT_ID {
         crate::window_state::hide(&surface.window, window)
     } else {
@@ -1412,6 +2152,9 @@ pub(crate) fn hide(surface: &Surface, id: NodeId, window: &NSWindow) {
         crate::input::window_hidden(surface, id);
         window.orderOut(None);
         lost_key(surface, window);
+        if let Some(parent_id) = owned_parent {
+            sync_parent_modal_dialogs(surface, parent_id, foreground_active(surface.mtm));
+        }
     }
 }
 
@@ -1443,15 +2186,21 @@ fn with_target_watch(surface: &Surface, id: NodeId, f: impl FnOnce(&Watch)) {
 /// Shows window `id` (`focus`: and makes it key); a new window waiting for
 /// its first frame shows with it.
 fn show(surface: &Surface, id: NodeId, window: &NSWindow, focus: bool) {
-    if let Some(w) = surface.windows.borrow().get(&id)
-        && let Showing::Waiting(_) = w.showing.get()
-    {
-        // It shows with its first frame, focused if the app asks.
-        if focus {
-            w.focus_requested.set(true);
+    let owned_parent = if let Some(w) = surface.windows.borrow().get(&id) {
+        w.hidden_with_parent.set(false);
+        if let Showing::Waiting(_) = w.showing.get() {
+            // It shows with its first frame, focused if the app asks.
+            if focus {
+                w.focus_requested.set(true);
+            }
+            return;
         }
-        return;
-    }
+        owned_floating(w.kind, w.parent.is_some())
+            .then_some(w.parent)
+            .flatten()
+    } else {
+        None
+    };
     let (activate, focusable) = with_held(surface, id, |h| h.activate.get())
         .map(|activate| (activate, window.canBecomeKeyWindow()))
         .unwrap_or((true, true));
@@ -1459,11 +2208,15 @@ fn show(surface: &Surface, id: NodeId, window: &NSWindow, focus: bool) {
     // keyboard, unless the app focuses it.
     order_front(
         surface,
+        id,
         window,
         activate,
         focus || (focusable && activate),
         focus,
     );
+    if let Some(parent_id) = owned_parent {
+        sync_parent_modal_dialogs(surface, parent_id, foreground_active(surface.mtm));
+    }
     // Shown again while it leaves full screen, it stays; hidden, it
     // enters the full screen asked for meanwhile.
     with_target_watch(surface, id, |watch| {
@@ -1481,7 +2234,14 @@ fn direct_restore(minimized: bool, key: bool, can_become_key: bool) -> bool {
 /// Orders `window` front: the app activates first when it may (ordering a
 /// window front in an inactive app leaves it behind the front app's), the
 /// window becomes key when it may.
-fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, focus: bool) {
+fn order_front(
+    surface: &Surface,
+    id: NodeId,
+    window: &NSWindow,
+    activate: bool,
+    key: bool,
+    focus: bool,
+) {
     let app = NSApplication::sharedApplication(surface.mtm);
     let minimized = window.isMiniaturized();
     let can_become_key = window.canBecomeKeyWindow();
@@ -1490,6 +2250,8 @@ fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, 
         window.deminiaturize(None);
     }
     activation(app.isActive(), in_background(surface.mtm), activate, focus).apply(&app);
+    let fg_active = foreground_active(surface.mtm);
+    sync_window_level(surface, id, fg_active);
     if key && can_become_key {
         if direct {
             window.deminiaturize(None);
@@ -1501,10 +2263,20 @@ fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, 
     } else {
         window.orderFront(None);
     }
-    if !app.isActive() {
+    if !app.isActive() && !order_owned_window_above_parent(surface, id, window) {
         // A window the app opens while another app is in front still
         // shows (a test's app never activates).
         window.orderFrontRegardless();
+    }
+    if fg_active {
+        // Ensure owned descendants are already at their active elevated level
+        // even if `activate()` flipped `isActive()` before the queued
+        // `NSApplicationDidBecomeActiveNotification` observer ran.
+        sync_descendant_and_modal_levels(surface, id);
+    } else {
+        // Keep visible owned non-dialog children (and modal dialogs) above a
+        // parent ordered front while inactive or running in the background.
+        order_owned_children_above(surface, id, window);
     }
     crate::box_none::shown(window);
     // Window became visible: invalidate visibility cache and repaint any
@@ -1721,6 +2493,8 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
             title_bar_area: Cell::new(None),
             showing: Cell::new(Showing::Waiting(0)),
             focus_requested: Cell::new(false),
+            hidden_with_parent: Cell::new(false),
+            hidden_order: Cell::new(0),
             opened: OPENED.with(|n| {
                 n.set(n.get() + 1);
                 n.get()
@@ -1730,7 +2504,17 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     {
         let windows = surface.windows.borrow();
         let w = windows.get(&id).expect("just inserted");
-        apply(surface, id, &window, kind, &w.held, a);
+        apply(surface, id, &window, kind, parent, &w.held, a);
+        // Always apply collection behavior (even when `a` omits level/taskbar/
+        // workspaces/maximizable) so owned non-dialog windows get
+        // `FullScreenAuxiliary` instead of `FullScreenPrimary`.
+        window.setCollectionBehavior(collection_behavior(
+            w.held.level.get(),
+            w.held.workspaces.get(),
+            w.held.taskbar.get(),
+            w.held.maximizable.get(),
+            owned_floating(kind, parent.is_some()),
+        ));
         // It takes the app's appearance, as the main window's root does.
         window.setAppearance(surface.root.ns().appearance().as_deref());
         crate::window_state::observe(surface, Target::Own(id), &w.watch, Some(&window));
@@ -1743,13 +2527,17 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     }
     // Dialogs of its first render were presented before it was a window.
     crate::navigation::window_opened(surface, view);
-    // A dialog stays above its parent and moves with it.
+    // A dialog stays above its parent and moves with it. Non-dialog owned
+    // windows intentionally avoid `addChildWindow:ordered:` so they can live
+    // freely on secondary displays without moving with the parent or bleeding
+    // into parent window captures.
     if kind == WindowKind::Dialog
         && let Some(parent) = &parent_window
     {
         // SAFETY: both windows are AppKit's, alive while this runs.
         unsafe { parent.addChildWindow_ordered(&window, NSWindowOrderingMode::Above) };
     }
+    sync_window_level(surface, id, foreground_active(mtm));
     // The view's own place is the window's: the core only sizes it.
     let size = window.contentRectForFrameRect(window.frame()).size;
     view.state_mut().frame = Bounds::new(
@@ -1890,18 +2678,24 @@ pub(crate) fn laid_out(surface: &Surface, id: NodeId, size: Size<Points>) {
 /// Window `id` has its first frame (or waited long enough): it shows, in
 /// the mode it opens in.
 fn first_frame(surface: &Surface, id: NodeId) {
-    let Some((window, activate, focus)) = surface.windows.try_borrow().ok().and_then(|windows| {
-        let w = windows.get(&id)?;
-        if w.showing.get() == Showing::Done {
-            return None;
-        }
-        w.showing.set(Showing::Done);
-        Some((
-            w.window.clone(),
-            w.held.activate.get(),
-            w.focus_requested.take(),
-        ))
-    }) else {
+    let Some((window, activate, focus, owned_parent)) =
+        surface.windows.try_borrow().ok().and_then(|windows| {
+            let w = windows.get(&id)?;
+            if w.showing.get() == Showing::Done {
+                return None;
+            }
+            w.showing.set(Showing::Done);
+            w.hidden_with_parent.set(false);
+            Some((
+                w.window.clone(),
+                w.held.activate.get(),
+                w.focus_requested.take(),
+                owned_floating(w.kind, w.parent.is_some())
+                    .then_some(w.parent)
+                    .flatten(),
+            ))
+        })
+    else {
         return;
     };
     // A window that does not activate (a panel) shows without taking the
@@ -1909,7 +2703,10 @@ fn first_frame(surface: &Surface, id: NodeId) {
     let key = focus || (window.canBecomeKeyWindow() && activate);
     // The root has held the keyboard since the window was made (a field
     // the app focused meanwhile keeps it).
-    order_front(surface, &window, activate, key, focus);
+    order_front(surface, id, &window, activate, key, focus);
+    if let Some(parent_id) = owned_parent {
+        sync_parent_modal_dialogs(surface, parent_id, foreground_active(surface.mtm));
+    }
     with_watch(surface, id, |watch| {
         crate::window_state::shown(watch, &window)
     });
@@ -1944,6 +2741,7 @@ pub(crate) fn launch_main(
         ROOT_ID,
         window,
         WindowKind::Normal,
+        None,
         &surface.main_window,
         &launch.attributes,
     );
@@ -2207,6 +3005,12 @@ pub(crate) fn became_key(surface: &Surface, window: &NSWindow) {
     if !in_background(surface.mtm) || !window.canBecomeKeyWindow() {
         return;
     }
+    // Keep owned non-dialog windows above their parent (and keep a focused
+    // parent beneath its own visible owned children) in background mode.
+    if let Some(id) = id_of(surface, window) {
+        order_owned_window_above_parent(surface, id, window);
+        order_owned_children_above(surface, id, window);
+    }
     let old = background_key();
     if old.as_deref() == Some(window) {
         return;
@@ -2387,12 +3191,21 @@ fn dismiss(surface: &Surface, id: NodeId, cause: WindowCloseCause) {
     let Some(window) = window_of(surface, id) else {
         return;
     };
-    if let Some(w) = surface.windows.borrow().get(&id) {
+    let owned_parent = if let Some(w) = surface.windows.borrow().get(&id) {
         w.showing.set(Showing::Done);
-    }
+        w.hidden_with_parent.set(false);
+        owned_floating(w.kind, w.parent.is_some())
+            .then_some(w.parent)
+            .flatten()
+    } else {
+        None
+    };
     crate::input::window_hidden(surface, id);
     window.orderOut(None);
     lost_key(surface, &window);
+    if let Some(parent_id) = owned_parent {
+        sync_parent_modal_dialogs(surface, parent_id, foreground_active(surface.mtm));
+    }
     for child in children(surface, id) {
         dismiss(surface, child, WindowCloseCause::ParentClose);
     }
@@ -2459,6 +3272,9 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) -> bool {
     let Some(w) = surface.windows.borrow_mut().remove(&id) else {
         return false;
     };
+    let owned_parent = owned_floating(w.kind, w.parent.is_some())
+        .then_some(w.parent)
+        .flatten();
     for child in children(surface, id) {
         dismiss(surface, child, WindowCloseCause::ParentClose);
     }
@@ -2467,6 +3283,9 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) -> bool {
     let window = w.window.clone();
     close(w);
     lost_key(surface, &window);
+    if let Some(parent_id) = owned_parent {
+        sync_parent_modal_dialogs(surface, parent_id, foreground_active(surface.mtm));
+    }
     // A link made from its root would neither fire nor let the root go.
     surface.follow_windows();
     // Another window may be the primary one now.
@@ -2550,12 +3369,13 @@ pub(crate) fn blocked(surface: &Surface, root: Option<&NshView>) -> bool {
 fn bring_modal(surface: &Surface, id: NodeId) {
     let dialog = surface.windows.try_borrow().ok().and_then(|windows| {
         windows
-            .values()
-            .find(|w| w.modal && w.parent == Some(id) && w.window.isVisible())
-            .map(|w| w.window.clone())
+            .iter()
+            .find(|(_, w)| w.modal && w.parent == Some(id) && w.window.isVisible())
+            .map(|(&cid, w)| (cid, w.window.clone()))
     });
-    if let Some(dialog) = dialog {
+    if let Some((dialog_id, dialog)) = dialog {
         objc2_app_kit::NSBeep();
+        sync_window_level(surface, dialog_id, foreground_active(surface.mtm));
         dialog.makeKeyAndOrderFront(None);
         became_key(surface, &dialog);
     }
@@ -2683,10 +3503,8 @@ pub(crate) fn control_window(
         WindowControl::Minimize => window.miniaturize(None),
         WindowControl::Maximize => {
             // The green button: full screen, zoom with Option (or where
-            // full screen is not allowed).
-            let full_screen = !window
-                .collectionBehavior()
-                .contains(NSWindowCollectionBehavior::FullScreenNone);
+            // full screen is not allowed, including owned auxiliary windows).
+            let full_screen = allows_full_screen(window.collectionBehavior());
             if option || !full_screen {
                 window.zoom(None);
             } else {
@@ -3049,18 +3867,243 @@ mod tests {
 
     #[test]
     fn collection_behaviors_follow_the_level_and_the_workspaces() {
-        let normal = collection_behavior(WindowLevel::Normal, Workspaces::Current, true, true);
+        let normal =
+            collection_behavior(WindowLevel::Normal, Workspaces::Current, true, true, false);
         assert_eq!(normal, NSWindowCollectionBehavior::FullScreenPrimary);
-        let popup = collection_behavior(WindowLevel::Floating, Workspaces::All, false, false);
+        let popup =
+            collection_behavior(WindowLevel::Floating, Workspaces::All, false, false, false);
         assert!(popup.contains(NSWindowCollectionBehavior::CanJoinAllSpaces));
         assert!(popup.contains(NSWindowCollectionBehavior::FullScreenAuxiliary));
         assert!(popup.contains(NSWindowCollectionBehavior::IgnoresCycle));
         assert!(!popup.contains(NSWindowCollectionBehavior::FullScreenPrimary));
-        let panel = collection_behavior(WindowLevel::Floating, Workspaces::Current, false, false);
+        let panel = collection_behavior(
+            WindowLevel::Floating,
+            Workspaces::Current,
+            false,
+            false,
+            false,
+        );
         assert!(panel.contains(NSWindowCollectionBehavior::MoveToActiveSpace));
         assert!(panel.contains(NSWindowCollectionBehavior::FullScreenNone));
-        let widget = collection_behavior(WindowLevel::DesktopIcon, Workspaces::Current, true, true);
+        let widget = collection_behavior(
+            WindowLevel::DesktopIcon,
+            Workspaces::Current,
+            true,
+            true,
+            false,
+        );
         assert!(widget.contains(NSWindowCollectionBehavior::Stationary));
+    }
+
+    #[test]
+    fn owned_non_dialog_collection_behavior_uses_full_screen_auxiliary_without_move_to_space() {
+        // Owned Normal window (taskbar: false, maximizable: true):
+        // FullScreenAuxiliary (never FullScreenPrimary), no MoveToActiveSpace
+        // (stays on its assigned display/Space), and IgnoresCycle.
+        let owned =
+            collection_behavior(WindowLevel::Normal, Workspaces::Current, false, true, true);
+        assert!(owned.contains(NSWindowCollectionBehavior::FullScreenAuxiliary));
+        assert!(owned.contains(NSWindowCollectionBehavior::IgnoresCycle));
+        assert!(!owned.contains(NSWindowCollectionBehavior::FullScreenPrimary));
+        assert!(!owned.contains(NSWindowCollectionBehavior::FullScreenNone));
+        assert!(!owned.contains(NSWindowCollectionBehavior::MoveToActiveSpace));
+        assert!(!allows_full_screen(owned));
+
+        // Owned Normal window with taskbar: true still avoids FullScreenPrimary
+        // and MoveToActiveSpace, without IgnoresCycle.
+        let owned_taskbar =
+            collection_behavior(WindowLevel::Normal, Workspaces::Current, true, true, true);
+        assert!(owned_taskbar.contains(NSWindowCollectionBehavior::FullScreenAuxiliary));
+        assert!(!owned_taskbar.contains(NSWindowCollectionBehavior::IgnoresCycle));
+        assert!(!owned_taskbar.contains(NSWindowCollectionBehavior::FullScreenPrimary));
+        assert!(!owned_taskbar.contains(NSWindowCollectionBehavior::MoveToActiveSpace));
+
+        // Explicit Floating level on an owned window still opts into
+        // MoveToActiveSpace and FullScreenAuxiliary.
+        let owned_floating_lvl = collection_behavior(
+            WindowLevel::Floating,
+            Workspaces::Current,
+            false,
+            true,
+            true,
+        );
+        assert!(owned_floating_lvl.contains(NSWindowCollectionBehavior::MoveToActiveSpace));
+        assert!(owned_floating_lvl.contains(NSWindowCollectionBehavior::FullScreenAuxiliary));
+        assert!(!owned_floating_lvl.contains(NSWindowCollectionBehavior::FullScreenPrimary));
+
+        // Unowned normal maximizable window allows full screen; FullScreenNone
+        // and FullScreenAuxiliary zoom instead.
+        assert!(allows_full_screen(NSWindowCollectionBehavior::empty()));
+        assert!(allows_full_screen(
+            NSWindowCollectionBehavior::FullScreenPrimary
+        ));
+        assert!(!allows_full_screen(
+            NSWindowCollectionBehavior::FullScreenNone
+        ));
+        assert!(!allows_full_screen(
+            NSWindowCollectionBehavior::FullScreenAuxiliary
+        ));
+    }
+
+    #[test]
+    fn owned_floating_classifies_non_dialog_owned_windows() {
+        assert!(owned_floating(WindowKind::Normal, true));
+        assert!(owned_floating(WindowKind::Panel, true));
+        assert!(owned_floating(WindowKind::Popup, true));
+        assert!(owned_floating(WindowKind::Overlay, true));
+        assert!(!owned_floating(WindowKind::Dialog, true));
+        for kind in [
+            WindowKind::Normal,
+            WindowKind::Dialog,
+            WindowKind::Panel,
+            WindowKind::Popup,
+            WindowKind::Overlay,
+        ] {
+            assert!(!owned_floating(kind, false));
+        }
+    }
+
+    #[test]
+    fn effective_level_follows_ownership_activation_and_explicit_levels() {
+        // Owned non-dialog Normal window elevates one level above its parent
+        // while foreground-active, and drops back to NSNormalWindowLevel when
+        // inactive or running in background mode.
+        assert_eq!(
+            effective_level(
+                WindowLevel::Normal,
+                WindowKind::Normal,
+                Some(NSNormalWindowLevel),
+                true,
+            ),
+            NSNormalWindowLevel + 1
+        );
+        assert_eq!(
+            effective_level(
+                WindowLevel::Normal,
+                WindowKind::Panel,
+                Some(NSNormalWindowLevel),
+                true,
+            ),
+            NSNormalWindowLevel + 1
+        );
+        assert_eq!(
+            effective_level(
+                WindowLevel::Normal,
+                WindowKind::Normal,
+                Some(NSNormalWindowLevel),
+                false,
+            ),
+            NSNormalWindowLevel
+        );
+
+        // Nested owned window sits one level above its already-elevated parent
+        // while active, and still strictly below WindowLevel::Floating (3).
+        let child_lvl = effective_level(
+            WindowLevel::Normal,
+            WindowKind::Normal,
+            Some(NSNormalWindowLevel),
+            true,
+        );
+        let grandchild_lvl = effective_level(
+            WindowLevel::Normal,
+            WindowKind::Normal,
+            Some(child_lvl),
+            true,
+        );
+        assert_eq!(grandchild_lvl, NSNormalWindowLevel + 2);
+        assert!(grandchild_lvl < ns_level(WindowLevel::Floating));
+
+        // Unowned normal window stays at NSNormalWindowLevel.
+        assert_eq!(
+            effective_level(WindowLevel::Normal, WindowKind::Normal, None, true),
+            NSNormalWindowLevel
+        );
+
+        // Non-modal Dialog keeps NSNormalWindowLevel (handled via child window).
+        assert_eq!(
+            effective_level(
+                WindowLevel::Normal,
+                WindowKind::Dialog,
+                Some(NSNormalWindowLevel),
+                true,
+            ),
+            NSNormalWindowLevel
+        );
+
+        // Explicit non-normal levels always win regardless of active state or
+        // parent ownership.
+        for active in [true, false] {
+            for parent in [None, Some(NSNormalWindowLevel)] {
+                assert_eq!(
+                    effective_level(WindowLevel::Floating, WindowKind::Normal, parent, active),
+                    ns_level(WindowLevel::Floating)
+                );
+                assert_eq!(
+                    effective_level(WindowLevel::AboveDock, WindowKind::Overlay, parent, active),
+                    ns_level(WindowLevel::AboveDock)
+                );
+                assert_eq!(
+                    effective_level(WindowLevel::DesktopIcon, WindowKind::Normal, parent, active),
+                    ns_level(WindowLevel::DesktopIcon)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn modal_dialog_level_stays_above_owned_children_while_active() {
+        // Without owned children, modal dialog stays at NSNormalWindowLevel.
+        assert_eq!(
+            modal_dialog_level(WindowLevel::Normal, None, true),
+            NSNormalWindowLevel
+        );
+        // With an owned child at level 1 while active, modal dialog sits at 2
+        // (above owned floating windows, below WindowLevel::Floating = 3).
+        assert_eq!(
+            modal_dialog_level(WindowLevel::Normal, Some(NSNormalWindowLevel + 1), true),
+            NSNormalWindowLevel + 2
+        );
+        // Inactive/background: drops back to NSNormalWindowLevel.
+        assert_eq!(
+            modal_dialog_level(WindowLevel::Normal, Some(NSNormalWindowLevel + 1), false),
+            NSNormalWindowLevel
+        );
+        // Explicit level always wins.
+        assert_eq!(
+            modal_dialog_level(WindowLevel::Floating, Some(NSNormalWindowLevel + 1), false,),
+            ns_level(WindowLevel::Floating)
+        );
+    }
+
+    #[test]
+    fn sort_back_to_front_preserves_os_stacking_order_with_open_fallback() {
+        // AppKit orderedWindows is front-to-back: 300 (front), 100 (mid), 200 (back).
+        let ordered = [300, 100, 200];
+        let mut items = vec![(100, 1, "a"), (200, 2, "b"), (300, 3, "c")];
+        sort_back_to_front(&mut items, &ordered);
+        let names: Vec<&str> = items.iter().map(|(_, _, n)| *n).collect();
+        assert_eq!(names, vec!["b", "a", "c"]);
+
+        // Windows absent from orderedWindows sort after ordered ones by opened
+        // sequence ascending.
+        let mut mixed = vec![
+            (500, 5, "new-later"),
+            (100, 1, "ordered-front"),
+            (400, 4, "new-earlier"),
+            (200, 2, "ordered-back"),
+        ];
+        sort_back_to_front(&mut mixed, &[100, 200]);
+        let mixed_names: Vec<&str> = mixed.iter().map(|(_, _, n)| *n).collect();
+        assert_eq!(
+            mixed_names,
+            vec!["ordered-back", "ordered-front", "new-earlier", "new-later"]
+        );
+
+        // Empty orderedWindows falls back cleanly to opened sequence ascending.
+        let mut fallback = vec![(30, 3, "third"), (10, 1, "first"), (20, 2, "second")];
+        sort_back_to_front(&mut fallback, &[]);
+        let fb_names: Vec<&str> = fallback.iter().map(|(_, _, n)| *n).collect();
+        assert_eq!(fb_names, vec!["first", "second", "third"]);
     }
 
     #[test]

@@ -322,15 +322,33 @@ fn install(mtm: MainThreadMarker) {
     let screens = RcBlock::new(|_: NonNull<NSNotification>| screens_changed());
     // Another app came in front (or this one hid): the keys held are no
     // longer held, and their releases may never come. No release is made
-    // up for them.
+    // up for them. Owned non-dialog windows drop back to the normal level
+    // ordered above their parent so they never cover other apps.
     let resigned = RcBlock::new(|_: NonNull<NSNotification>| {
         for surface in surfaces() {
             crate::keyboard::deactivated(&surface);
+            crate::window::app_active_changed(&surface, false);
+        }
+    });
+    // The app became active again: restore app-scoped levels for visible
+    // owned non-dialog windows (and modal dialogs above them) without
+    // changing key focus.
+    let activated = RcBlock::new(|_: NonNull<NSNotification>| {
+        for surface in surfaces() {
+            crate::window::app_active_changed(&surface, true);
         }
     });
     // SAFETY: as above.
     let observers = observers
         .chain([
+            unsafe {
+                NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                    Some(NSApplicationDidBecomeActiveNotification),
+                    None,
+                    Some(&queue),
+                    &activated,
+                )
+            },
             unsafe {
                 NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
                     Some(NSApplicationDidResignActiveNotification),
