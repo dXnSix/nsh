@@ -36,7 +36,7 @@ fn aligned(start: f32, len: f32, viewport: f32, offset: f32, align: ScrollAlignm
 }
 
 /// Where a view is, from the last layout (`ref.measure()`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Measurement {
     /// The frame relative to the parent view, as `onLayout` reports it.
     pub frame: Bounds<Points>,
@@ -45,18 +45,39 @@ pub struct Measurement {
     /// `pageX` / `pageY` (`pagePosition`). Scroll offsets and zoom scales of the scroll
     /// views and lists around it are applied; transforms are not.
     pub page: Point<Points>,
+    /// The live window id hosting this view (`"main"` or a secondary window's
+    /// registered id).
+    pub window_id: Option<String>,
+    /// The top left corner in global desktop screen coordinates (points), when
+    /// the platform has reported finite content bounds for the hosting window.
+    pub screen: Option<Point<Points>>,
 }
 
 impl Measurement {
     /// The JS object `ref.measure()` resolves to.
-    pub(crate) fn to_json(self) -> JsonValue {
-        serde_json::json!({
-            "bounds": {
+    pub(crate) fn into_json(self) -> JsonValue {
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "bounds".into(),
+            serde_json::json!({
                 "origin": { "x": self.frame.origin.x.0, "y": self.frame.origin.y.0 },
                 "size": { "width": self.frame.size.width.0, "height": self.frame.size.height.0 },
-            },
-            "pagePosition": { "x": self.page.x.0, "y": self.page.y.0 },
-        })
+            }),
+        );
+        map.insert(
+            "pagePosition".into(),
+            serde_json::json!({ "x": self.page.x.0, "y": self.page.y.0 }),
+        );
+        if let Some(window_id) = self.window_id {
+            map.insert("windowId".into(), JsonValue::String(window_id));
+        }
+        if let Some(screen) = self.screen {
+            map.insert(
+                "screenPosition".into(),
+                serde_json::json!({ "x": screen.x.0, "y": screen.y.0 }),
+            );
+        }
+        JsonValue::Object(map)
     }
 }
 
@@ -468,9 +489,17 @@ impl<M: TextEngine> Core<M> {
             }
             k = parent;
         }
+        let page = point(Points(x), Points(y));
+        let win_node = self.key_window(key);
+        let window_id = Some(self.window_id_of_key(key));
+        let screen = self
+            .window_screen_origin(win_node)
+            .map(|o| point(o.x + page.x, o.y + page.y));
         Some(Measurement {
             frame: node.frame,
-            page: point(Points(x), Points(y)),
+            page,
+            window_id,
+            screen,
         })
     }
 
@@ -696,7 +725,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn answer_measure(&mut self, id: NodeId, call: u32) {
         let value = self
             .measure(id)
-            .map_or(JsonValue::Null, Measurement::to_json);
+            .map_or(JsonValue::Null, Measurement::into_json);
         self.settle(call, Ok(Box::new(value)));
     }
 

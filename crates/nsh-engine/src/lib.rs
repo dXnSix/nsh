@@ -4235,9 +4235,10 @@ impl<M: TextEngine> State<M> {
 
     /// Sends the pending touch move.
     fn dispatch_touch_move(&mut self, script: Option<&Script>) {
-        if let Some((id, touch)) = self.touch_move.take()
+        if let Some((id, mut touch)) = self.touch_move.take()
             && let Some(script) = script
         {
+            self.core.stamp_touch_window(&mut touch);
             script.dispatch_event(id, EventKind::Touch, &EventPayload::Touch(touch));
         }
     }
@@ -4937,7 +4938,8 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             if state.core.component_event(id, event, &payload) {
                 return true;
             }
-            if let EventPayload::Touch(touch) = payload {
+            if let EventPayload::Touch(mut touch) = payload {
+                state.core.stamp_touch_window(&mut touch);
                 if touch.phase == nsh_core::TouchPhase::Move {
                     match &mut state.touch_move {
                         Some((_, pending)) => pending.merge_move(*touch),

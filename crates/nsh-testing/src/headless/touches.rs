@@ -211,6 +211,7 @@ impl Headless {
             points,
             modifiers: self.held,
             activated: None,
+            window_id: None,
         };
         self.engine.control().dispatch_event(
             ROOT_ID,

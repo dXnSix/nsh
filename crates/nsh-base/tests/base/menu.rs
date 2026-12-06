@@ -1346,6 +1346,7 @@ fn hold_row(app: &mut App, pointer_type: nsh_core::PointerType) {
         EventPayload::Touch(Box::new(nsh_core::TouchEvent {
             phase,
             timestamp: 0.0,
+            window_id: None,
             points: vec![nsh_core::TouchPoint {
                 id: 1,
                 target: row,
@@ -2115,6 +2116,7 @@ fn touch_row(app: &mut App, phase: nsh_core::TouchPhase) {
     let event = EventPayload::Touch(Box::new(nsh_core::TouchEvent {
         phase,
         timestamp: 0.0,
+        window_id: None,
         points: vec![nsh_core::TouchPoint {
             id: 1,
             target: row,
@@ -2285,6 +2287,7 @@ fn hold_on(app: &mut App, path: Vec<nsh_core::NodeId>) {
     let event = nsh_core::TouchEvent {
         phase: nsh_core::TouchPhase::Start,
         timestamp: 0.0,
+        window_id: None,
         points: vec![nsh_core::TouchPoint {
             id: 1,
             target: path[0],

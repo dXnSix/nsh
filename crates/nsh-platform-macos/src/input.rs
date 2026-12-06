@@ -3093,6 +3093,7 @@ fn report(surface: &Surface, phase: TouchPhase, p: &Pointer, activated: Option<N
         points: vec![point],
         modifiers: p.modifiers,
         activated,
+        window_id: None,
     };
     surface.event(
         ROOT_ID,

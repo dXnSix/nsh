@@ -1748,6 +1748,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
                 points,
                 modifiers: Default::default(),
                 activated: (activated >= 0).then_some(activated as NodeId),
+                window_id: None,
             })),
         );
     }

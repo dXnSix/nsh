@@ -2500,6 +2500,7 @@ fn report(surface: &Surface, phase: TouchPhase, changed: &Pointer, activated: Op
         points,
         modifiers: changed.modifiers.core(),
         activated,
+        window_id: None,
     };
     surface.event(
         ROOT_ID,

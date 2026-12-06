@@ -226,6 +226,7 @@ pub(crate) extern "C" fn nsh_browser_test_touch_events() -> u32 {
                 &EventPayload::Touch(Box::new(TouchEvent {
                     phase: TouchPhase::Move,
                     timestamp: 10.0,
+                    window_id: None,
                     points: vec![TouchPoint {
                         id: 1,
                         target: 2,

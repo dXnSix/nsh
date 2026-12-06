@@ -3435,6 +3435,18 @@ impl<M: TextEngine> Core<M> {
                 self.answer_scroll_position(id, call);
                 Ok(())
             }
+            Op::Command {
+                command:
+                    Command::WindowAtScreenPoint {
+                        call,
+                        point,
+                        exclude,
+                    },
+                ..
+            } => {
+                self.start_js_window_at_screen_point(call, point, exclude);
+                Ok(())
+            }
             // A window's attributes go into its record, sent once per
             // commit; opening one is checked and resolved here.
             Op::Command {
@@ -3794,6 +3806,72 @@ impl<M: TextEngine> Core<M> {
             k = n.parent;
         }
         crate::ROOT_ID
+    }
+
+    /// The string id registered for window root `root` (`"main"` for `ROOT_ID`
+    /// or unregistered roots).
+    fn window_root_id(&self, root: NodeId) -> String {
+        if root == crate::ROOT_ID {
+            return "main".to_owned();
+        }
+        self.window_ids
+            .iter()
+            .find_map(|(id, (node, _))| (*node == root).then(|| id.clone()))
+            .unwrap_or_else(|| "main".to_owned())
+    }
+
+    /// The live window string id hosting node `key`: `"main"` for the main
+    /// window, or the registered id in `window_ids` for any secondary window.
+    pub(crate) fn window_id_of_key(&self, key: Key) -> String {
+        let root = self.key_window(key);
+        self.window_root_id(root)
+    }
+
+    /// The live window string id hosting node `id`, or `None` when `id` is
+    /// neither the root nor a known node or registered window.
+    pub(crate) fn window_id_of_node(&self, id: NodeId) -> Option<String> {
+        if id == crate::ROOT_ID {
+            return Some("main".to_owned());
+        }
+        if let Ok(key) = self.key(id) {
+            return Some(self.window_id_of_key(key));
+        }
+        self.window_ids
+            .iter()
+            .find_map(|(win_id, (node, _))| (*node == id).then(|| win_id.clone()))
+    }
+
+    /// The top-left screen origin (in points) of window `window_node`'s content
+    /// area, when the platform has reported finite bounds for it.
+    pub(crate) fn window_screen_origin(&self, window_node: NodeId) -> Option<Point<Points>> {
+        let state = self
+            .components
+            .window_reports
+            .get(&window_node)
+            .and_then(|(state, _)| *state)
+            .or_else(|| {
+                (window_node == crate::ROOT_ID)
+                    .then_some(self.components.environment.window_state)
+                    .flatten()
+            })?;
+        let origin = state.content_bounds.origin;
+        if origin.x.is_finite() && origin.y.is_finite() {
+            Some(origin)
+        } else {
+            None
+        }
+    }
+
+    /// Stamps `touch.window_id` from the live window hosting the touch's
+    /// target (or path) when not already set.
+    pub fn stamp_touch_window(&self, touch: &mut crate::TouchEvent) {
+        if touch.window_id.is_some() {
+            return;
+        }
+        touch.window_id = touch.points.iter().find_map(|p| {
+            self.window_id_of_node(p.target)
+                .or_else(|| p.path.iter().find_map(|&id| self.window_id_of_node(id)))
+        });
     }
 
     /// The surface is in a window whose attributes its platform applies: a

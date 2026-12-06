@@ -294,6 +294,7 @@ impl TouchTracker {
             points,
             modifiers: Default::default(),
             activated: self.ivars().activated.take(),
+            window_id: None,
         }));
     }
 }

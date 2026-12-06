@@ -242,8 +242,13 @@ fn set_pointer(cx: *mut JsContext, o: JsValue, p: &TouchPoint) {
     set(cx, o, c"coalesced", array(cx, samples));
 }
 
+fn string(cx: *mut JsContext, s: &str) -> JsValue {
+    // SAFETY: a new string.
+    unsafe { qjs::JS_NewStringLen(cx, s.as_ptr().cast(), s.len() as _) }
+}
+
 /// A touch point as JS sees it.
-fn point(cx: *mut JsContext, p: &TouchPoint, timestamp: f64) -> JsValue {
+fn point(cx: *mut JsContext, p: &TouchPoint, timestamp: f64, window_id: Option<&str>) -> JsValue {
     // SAFETY: a new object.
     let o = unsafe { qjs::JS_NewObject(cx) };
     set(cx, o, c"identifier", number(p.id as f64));
@@ -252,6 +257,13 @@ fn point(cx: *mut JsContext, p: &TouchPoint, timestamp: f64) -> JsValue {
     set(cx, o, c"pageY", number(p.page.y.0 as f64));
     set(cx, o, c"locationX", number(p.location.x.0 as f64));
     set(cx, o, c"locationY", number(p.location.y.0 as f64));
+    if let Some(screen) = p.screen {
+        set(cx, o, c"screenX", number(screen.x.0 as f64));
+        set(cx, o, c"screenY", number(screen.y.0 as f64));
+    }
+    if let Some(win_id) = window_id {
+        set(cx, o, c"windowId", string(cx, win_id));
+    }
     set(cx, o, c"timestamp", number(timestamp));
     set_pointer(cx, o, p);
     o
@@ -295,6 +307,7 @@ fn event(
     changed: &[&TouchPoint],
     timestamp: f64,
     modifiers: &Modifiers,
+    window_id: Option<&str>,
 ) -> JsValue {
     // SAFETY: a new object taking its fields.
     let e = unsafe { qjs::JS_NewObject(cx) };
@@ -303,11 +316,25 @@ fn event(
     set(cx, e, c"locationY", number(about.location.y.0 as f64));
     set(cx, e, c"pageX", number(about.page.x.0 as f64));
     set(cx, e, c"pageY", number(about.page.y.0 as f64));
+    if let Some(screen) = about.screen {
+        set(cx, e, c"screenX", number(screen.x.0 as f64));
+        set(cx, e, c"screenY", number(screen.y.0 as f64));
+    }
+    if let Some(win_id) = window_id {
+        set(cx, e, c"windowId", string(cx, win_id));
+    }
     set(cx, e, c"target", number(about.target as f64));
     set(cx, e, c"timestamp", number(timestamp));
     set_pointer(cx, e, about);
     set(cx, e, c"modifiers", modifiers_object(cx, modifiers));
-    let list = |ps: &[&TouchPoint]| array(cx, ps.iter().map(|p| point(cx, p, timestamp)).collect());
+    let list = |ps: &[&TouchPoint]| {
+        array(
+            cx,
+            ps.iter()
+                .map(|p| point(cx, p, timestamp, window_id))
+                .collect(),
+        )
+    };
     set(cx, e, c"touches", list(touches));
     set(cx, e, c"changedTouches", list(changed));
     set(cx, e, c"stopped", qjs::JS_FALSE);
@@ -577,6 +604,7 @@ pub(crate) fn dispatch(cx: *mut JsContext, touch: &TouchEvent) -> Result<(), JsV
         &changed,
         touch.timestamp,
         &touch.modifiers,
+        touch.window_id.as_deref(),
     );
     let result = (|| -> Result<(), JsValue> {
         let raw = match phase {
@@ -969,6 +997,15 @@ export interface TouchPoint {
   /** Position in the surface. */
   pageX: number;
   pageY: number;
+  /** Global desktop screen X in points when available (Windows, macOS, X11);
+   * undefined on Wayland, mobile, web, and headless without screen coordinates. */
+  screenX?: number;
+  /** Global desktop screen Y in points when available (Windows, macOS, X11);
+   * undefined on Wayland, mobile, web, and headless without screen coordinates. */
+  screenY?: number;
+  /** Live window id where this touch originated ("main" or secondary window id);
+   * undefined if unavailable. */
+  windowId?: string;
   /** Id of the view the finger went down on. */
   target: number;
   /** Milliseconds. */
@@ -1092,6 +1129,7 @@ mod tests {
             timestamp: t,
             modifiers: Default::default(),
             activated: None,
+            window_id: None,
             points: vec![TouchPoint {
                 id: 1,
                 target: 4,
@@ -1251,5 +1289,67 @@ mod tests {
             })
             .unwrap();
         assert_eq!(log, "grant 0110|release 0110");
+    }
+
+    #[test]
+    fn touch_events_expose_screen_coordinates_and_window_id_when_present() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, append, spread } from "nsh:rt";
+            const log = [];
+            globalThis.log = log;
+            const outer = element("view");
+            const inner = element("view");
+            append(outer, inner);
+            spread(inner, {
+                onTouchStart: (e) => {
+                    const t = e.touches[0];
+                    const c = e.changedTouches[0];
+                    log.push([
+                        e.screenX ?? "none",
+                        e.screenY ?? "none",
+                        e.windowId ?? "none",
+                        t?.screenX ?? "none",
+                        t?.windowId ?? "none",
+                        c?.windowId ?? "none",
+                        "screenX" in e,
+                        "windowId" in e,
+                    ].join(","));
+                },
+            });
+            globalThis.keep = outer;
+            "#,
+        )
+        .unwrap();
+
+        // With screen coordinates and window_id populated.
+        let mut populated = touch(TouchPhase::Start, 10.0, 20.0, 0.0);
+        if let EventPayload::Touch(t) = &mut populated {
+            t.window_id = Some("dock-floating-1-float-1".into());
+            t.points[0].screen = Some(point(px(640.0), px(320.0)));
+        }
+        host.dispatch_event(4, EventKind::Touch, &populated);
+
+        // Without screen coordinates or window_id (Wayland / headless).
+        let absent = touch(TouchPhase::Start, 10.0, 20.0, 16.0);
+        host.dispatch_event(4, EventKind::Touch, &absent);
+
+        host.eval_source(r#"import { text } from "nsh:rt"; text(globalThis.log.join("|"));"#)
+            .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let log = ops
+            .iter()
+            .rev()
+            .find_map(|o| match o {
+                Op::CreateText { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            log,
+            "640,320,dock-floating-1-float-1,640,dock-floating-1-float-1,dock-floating-1-float-1,true,true|none,none,none,none,none,none,false,false"
+        );
     }
 }

@@ -545,9 +545,11 @@ pub(crate) const NODE_METHODS: &[(&str, c_int, &str, &str)] = &[
     (
         "measure",
         0,
-        decl!("(): Promise<{ bounds: Bounds; pagePosition: Point } | null>"),
         decl!(
-            "Where the view is once this turn's changes are laid out: `bounds` its frame in its parent (as `onLayout`), `pagePosition` its top left corner in the root view it is in (the surface, or its modal), the coordinates of touches' `pageX` / `pageY`: `event.pageX - m.pagePosition.x` is a touch's position in the view. Scroll offsets and zoom scales of the scroll views and lists around it are applied, transforms (animations included) are not. `null` when the view is not in the tree."
+            "(): Promise<{ bounds: Bounds; pagePosition: Point; windowId?: string; screenPosition?: Point } | null>"
+        ),
+        decl!(
+            "Where the view is once this turn's changes are laid out: `bounds` its frame in its parent (as `onLayout`), `pagePosition` its top left corner in the root view it is in (the surface, or its modal), the coordinates of touches' `pageX` / `pageY`: `event.pageX - m.pagePosition.x` is a touch's position in the view, `windowId` the live window id hosting this view (`\"main\"` or a secondary window id), and `screenPosition` the top left corner in global desktop screen coordinates (points) when reported by the platform. Scroll offsets and zoom scales of the scroll views and lists around it are applied, transforms (animations included) are not. `null` when the view is not in the tree."
         ),
     ),
     (

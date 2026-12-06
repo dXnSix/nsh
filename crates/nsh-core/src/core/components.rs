@@ -1047,13 +1047,18 @@ impl ThemeState {
     }
 }
 
+/// Who waits for a [`DesktopCommand::WindowAtScreenPoint`] reply.
+pub(super) enum WindowAtPointWaiter {
+    Rust(AnswerSlot<Option<NodeId>>),
+    Js(u32),
+}
+
 /// The core's component state.
 pub(super) struct Components {
     pub(super) web_evaluations: super::web_evaluation::Evaluations,
     pub(super) canvas_renders: super::canvas_render::Renders,
     pub(super) window_captures: super::window_capture::Captures,
-    pub(super) window_at_point:
-        FxHashMap<crate::desktop::CallId, (AnswerSlot<Option<NodeId>>, Task<()>)>,
+    pub(super) window_at_point: FxHashMap<crate::desktop::CallId, (WindowAtPointWaiter, Task<()>)>,
     registry: Registry,
     /// The specs of the components made by type (not by name from the
     /// registry), one per type.
@@ -1149,7 +1154,7 @@ pub(super) struct Components {
     js_windows: FxHashMap<NodeId, (crate::element::Owner, crate::element::desktop::WindowRef)>,
     /// What the platform last reported of the windows of the app's own:
     /// their state and title bar area, for the refs made after it.
-    window_reports: FxHashMap<
+    pub(super) window_reports: FxHashMap<
         NodeId,
         (
             Option<crate::desktop::WindowState>,
@@ -8631,6 +8636,42 @@ impl<M: TextEngine> Core<M> {
         exclude: Vec<NodeId>,
         answer: AnswerSlot<Option<NodeId>>,
     ) {
+        self.begin_window_at_screen_point(point, exclude, WindowAtPointWaiter::Rust(answer));
+    }
+
+    /// Queries the platform for the topmost app window at global screen `point`
+    /// on behalf of JS promise `js_call`, resolving string window ids in
+    /// `exclude` (including `"main"` and all registered windows in
+    /// `window_ids`) and settling `js_call` with the winning window id string
+    /// or `null`.
+    pub(super) fn start_js_window_at_screen_point(
+        &mut self,
+        js_call: u32,
+        point: crate::geometry::Point<Points>,
+        exclude: Vec<String>,
+    ) {
+        let mut exclude_nodes = Vec::with_capacity(exclude.len());
+        for id in exclude {
+            if id == "main" {
+                exclude_nodes.push(crate::ROOT_ID);
+                if let Some(&(node, _)) = self.window_ids.get("main")
+                    && node != crate::ROOT_ID
+                {
+                    exclude_nodes.push(node);
+                }
+            } else if let Some(&(node, _)) = self.window_ids.get(&id) {
+                exclude_nodes.push(node);
+            }
+        }
+        self.begin_window_at_screen_point(point, exclude_nodes, WindowAtPointWaiter::Js(js_call));
+    }
+
+    fn begin_window_at_screen_point(
+        &mut self,
+        point: crate::geometry::Point<Points>,
+        exclude: Vec<NodeId>,
+        waiter: WindowAtPointWaiter,
+    ) {
         use std::sync::atomic::{AtomicU32, Ordering};
         static NEXT_CALL: AtomicU32 = AtomicU32::new(1);
 
@@ -8640,7 +8681,12 @@ impl<M: TextEngine> Core<M> {
             || !point.x.is_finite()
             || !point.y.is_finite()
         {
-            answer.borrow_mut().deliver(None);
+            match waiter {
+                WindowAtPointWaiter::Rust(answer) => answer.borrow_mut().deliver(None),
+                WindowAtPointWaiter::Js(js_call) => {
+                    self.settle(js_call, Ok(Box::new(crate::JsonValue::Null)));
+                }
+            }
             return;
         }
         let call = loop {
@@ -8657,7 +8703,7 @@ impl<M: TextEngine> Core<M> {
         );
         self.components
             .window_at_point
-            .insert(call, (answer, deadline));
+            .insert(call, (waiter, deadline));
         self.commands.push((
             crate::ROOT_ID,
             Command::Desktop(Box::new(
@@ -8675,14 +8721,27 @@ impl<M: TextEngine> Core<M> {
         call: crate::desktop::CallId,
         window: Option<NodeId>,
     ) {
-        if let Some((answer, _deadline)) = self.components.window_at_point.remove(&call) {
-            answer.borrow_mut().deliver(window);
+        if let Some((waiter, _deadline)) = self.components.window_at_point.remove(&call) {
+            match waiter {
+                WindowAtPointWaiter::Rust(answer) => answer.borrow_mut().deliver(window),
+                WindowAtPointWaiter::Js(js_call) => {
+                    let value = window
+                        .and_then(|node| self.window_id_of_node(node))
+                        .map_or(crate::JsonValue::Null, crate::JsonValue::String);
+                    self.settle(js_call, Ok(Box::new(value)));
+                }
+            }
         }
     }
 
     fn timeout_window_at_screen_point(&mut self, call: crate::desktop::CallId) {
-        if let Some((answer, _deadline)) = self.components.window_at_point.remove(&call) {
-            answer.borrow_mut().deliver(None);
+        if let Some((waiter, _deadline)) = self.components.window_at_point.remove(&call) {
+            match waiter {
+                WindowAtPointWaiter::Rust(answer) => answer.borrow_mut().deliver(None),
+                WindowAtPointWaiter::Js(js_call) => {
+                    self.settle(js_call, Ok(Box::new(crate::JsonValue::Null)));
+                }
+            }
         }
     }
 
