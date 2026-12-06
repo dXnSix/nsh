@@ -441,7 +441,12 @@ impl<M: TextEngine> Core<M> {
             component: self
                 .dev_hosted(node.id)
                 .map(|spec| Arc::from(spec.export.as_str()))
-                .or_else(|| node.component.as_deref().and_then(|c| c.name.clone())),
+                .or_else(|| {
+                    node.rare()
+                        .component
+                        .as_deref()
+                        .and_then(|c| c.name.clone())
+                }),
             given: None,
             place: None,
             class: self.dev_host_class(node.id).or_else(|| {
@@ -496,7 +501,7 @@ impl<M: TextEngine> Core<M> {
         };
         Some(DevDetail {
             id,
-            inline_style: node.inline_style.declarations().to_vec(),
+            inline_style: node.rare().inline_style.declarations().to_vec(),
             view_style: node.view_style.clone(),
             text_style: *node.text_style,
             layout,

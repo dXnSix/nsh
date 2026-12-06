@@ -438,7 +438,9 @@ impl Headless {
         let screen = self.screen_point(finger.target, finger.at);
         let event = TouchEvent {
             phase,
-            timestamp: finger.time,
+            // The app's clock now, as keys are timed: a drag's frames move
+            // it, and on the system's clock they take what they take.
+            timestamp: self.event_time(self.clock.now()),
             window_id: None,
             points: vec![TouchPoint {
                 id: 1,

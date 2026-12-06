@@ -29,6 +29,7 @@ mod components;
 mod console;
 #[cfg(test)]
 mod constructors;
+mod coverage;
 mod declarations;
 mod desktop;
 mod dev_source;
@@ -94,6 +95,7 @@ pub use crate::{
         BUNDLE_NAME, BYTECODE_VERSION, Strip, compile_bytecode, compile_bytecode_with,
         compile_chunk_bytecode,
     },
+    coverage::{COVERAGE_GLOBAL, CoveragePoint, CoverageSink, CoverageSnapshot, CoveredModule},
     declarations::type_definitions,
     dev_source::{InstanceRef, NodeSource, PropValue},
     env::Release,

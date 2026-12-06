@@ -114,6 +114,9 @@ impl RecentDirect {
 pub(crate) struct DevSession {
     entry: PathBuf,
     src_dir: PathBuf,
+    /// The app's directory (`nsh.json`, `locales/`, assets), which may
+    /// sit above `src_dir` when `nsh.json` names `"entry"`.
+    app_dir: PathBuf,
     /// Directories `nsh.json`'s `"watch"` skips: events inside them are
     /// not the app's.
     watch_ignored: Vec<PathBuf>,
@@ -131,19 +134,20 @@ pub(crate) struct DevSession {
     /// Incremental per-module HMR cache shared across hot rebuilds.
     hot_cache: std::cell::RefCell<Option<nsh_bundler::HotCache>>,
     /// Files read by the last good build (imports may be outside the app).
-    watch_files: std::cell::RefCell<Vec<PathBuf>>,
+    watch_files: std::cell::RefCell<HashSet<PathBuf>>,
     /// The directories outside the app the last good build's
     /// `import.meta.glob` patterns search, with their patterns: a watcher
     /// of their own reports the files they match ([`glob_watcher`]).
     glob_dirs: Arc<Mutex<Vec<nsh_bundler::GlobDir>>>,
     /// Every `import.meta.glob` pattern the last good build searched, in
-    /// the app or outside it: a JSON file one matches is one the app takes
-    /// ([`uses_json`]).
+    /// the app or outside it: a new or changed file one matches triggers a
+    /// rebuild even when it is not yet in `watch_files`.
     glob_patterns: std::cell::RefCell<Vec<nsh_bundler::GlobDir>>,
-    /// The last build failed: which files it would read is not known.
-    last_failed: Cell<bool>,
     /// Good builds so far: the first one is "built", the next "rebuilt".
     builds: Cell<u32>,
+    /// Whether the last build failed; when true, fall back to directory-level
+    /// source matching so creating a missing imported file recovers.
+    build_failed: Cell<bool>,
     /// A Rust app (`nsh.json` `"root"`): nothing to bundle, the hosts run
     /// its root; the session serves its assets, its web page and its logs.
     rust_root: bool,
@@ -221,6 +225,7 @@ impl DevSession {
         // The app's directory: its `nsh.json`'s, which may be above the
         // entry (`"entry"`); its assets are named from it.
         let app_dir = nsh_bundler::app_dir::app_dir_of(&entry);
+        let app_dir = dunce::canonicalize(&app_dir).unwrap_or(app_dir);
         let context_assets_dir = app_dir.join(".nsh").join("context-assets");
         // What its `"watch"` leaves out of the watcher.
         let watch_ignored = crate::package::read_config(&entry)
@@ -268,6 +273,7 @@ impl DevSession {
         let session = DevSession {
             entry,
             src_dir,
+            app_dir,
             watch_ignored,
             release_bundle,
             app_id: app_id.map(str::to_owned),
@@ -282,8 +288,8 @@ impl DevSession {
             watch_files: Default::default(),
             glob_dirs: Default::default(),
             glob_patterns: Default::default(),
-            last_failed: Cell::new(false),
             builds: Cell::new(0),
+            build_failed: Cell::new(false),
             rust_root,
             context,
             context_assets_dir,
@@ -440,6 +446,14 @@ impl DevSession {
             }
         }
         let mut imported_dirs = HashSet::new();
+        if self.app_dir != self.src_dir && imported_dirs.insert(self.app_dir.clone()) {
+            watch_filter
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .add_root(&self.app_dir);
+            watcher.watch(&self.app_dir, RecursiveMode::NonRecursive)?;
+            ui::debug(format!("watching {}", ui::path(&self.app_dir)));
+        }
         self.watch_imports(&mut watcher, &mut imported_dirs, &watch_filter)?;
         let mut glob_dirs = HashSet::new();
         watch_globs(&mut globbed, &self.glob_dirs, &mut glob_dirs);
@@ -487,14 +501,7 @@ impl DevSession {
                     }
                     let eligible: Vec<PathBuf> = paths
                         .into_iter()
-                        .filter(|p| {
-                            is_source_path(
-                                p,
-                                &self.src_dir,
-                                &|path| self.takes_json(path),
-                                &self.watch_ignored,
-                            )
-                        })
+                        .filter(|p| self.should_rebuild_path(p))
                         .collect();
                     if eligible.is_empty() {
                         continue;
@@ -526,14 +533,7 @@ impl DevSession {
                         .paths
                         .into_iter()
                         .chain(discovered)
-                        .filter(|p| {
-                            is_source_path(
-                                p,
-                                &self.src_dir,
-                                &|path| self.takes_json(path),
-                                &self.watch_ignored,
-                            )
-                        })
+                        .filter(|p| self.should_rebuild_path(p))
                         .collect();
                     if eligible.is_empty() {
                         continue;
@@ -562,12 +562,7 @@ impl DevSession {
                                 continue;
                             }
                             for p in extra_paths.into_iter().chain(more) {
-                                if is_source_path(
-                                    &p,
-                                    &self.src_dir,
-                                    &|path| self.takes_json(path),
-                                    &self.watch_ignored,
-                                ) {
+                                if self.should_rebuild_path(&p) {
                                     eligible.push(p);
                                 }
                             }
@@ -631,16 +626,28 @@ impl DevSession {
         Ok(())
     }
 
-    /// Whether the app takes the JSON file `path` ([`uses_json`]), as its
-    /// last good build says; every one, before a good build or after a
-    /// failed one.
-    fn takes_json(&self, path: &Path) -> bool {
-        uses_json(
+    fn should_rebuild_path(&self, path: &Path) -> bool {
+        should_rebuild_path(
             path,
             &self.src_dir,
+            &self.app_dir,
+            &self.watch_ignored,
             &self.watch_files.borrow(),
             &self.glob_patterns.borrow(),
-            self.builds.get() == 0 || self.last_failed.get(),
+            self.build_failed.get(),
+        )
+    }
+
+    #[cfg(test)]
+    fn should_rebuild(&self, event: &notify::Event) -> bool {
+        should_rebuild(
+            event,
+            &self.src_dir,
+            &self.app_dir,
+            &self.watch_ignored,
+            &self.watch_files.borrow(),
+            &self.glob_patterns.borrow(),
+            self.build_failed.get(),
         )
     }
 
@@ -688,7 +695,8 @@ impl DevSession {
             ) {
                 Ok(built) => {
                     self.note_web_view(built.native_use.as_ref().is_none_or(|u| u.web_view));
-                    self.watch_files.replace(built.watch_files.clone());
+                    self.watch_files
+                        .replace(built.watch_files.iter().cloned().collect());
                     *lock(&self.glob_dirs) = built.glob_dirs.clone();
                     self.glob_patterns.replace(built.glob_patterns.clone());
                     self.serve_assets(&built);
@@ -731,7 +739,8 @@ impl DevSession {
                 // The compiled `<WebView>` passes the tag `webview` to
                 // `element` (`nsh_bundler::NativeUse::web_view`).
                 self.note_web_view(built.code.contains("webview"));
-                self.watch_files.replace(built.watch_files.clone());
+                self.watch_files
+                    .replace(built.watch_files.iter().cloned().collect());
                 *lock(&self.glob_dirs) = built.glob_dirs.clone();
                 self.glob_patterns.replace(built.glob_patterns.clone());
                 self.serve_assets(&built);
@@ -795,7 +804,7 @@ impl DevSession {
 
     /// `✓ built App.tsx (...)`, then `✓ rebuilt App.tsx (18ms), 2 devices`.
     fn published(&self, summary: String) {
-        self.last_failed.set(false);
+        self.build_failed.set(false);
         let entry = ui::path(&self.entry);
         let builds = self.builds.get();
         self.builds.set(builds + 1);
@@ -811,7 +820,7 @@ impl DevSession {
     }
 
     fn failed(&self, err: build::BuildError) {
-        self.last_failed.set(true);
+        self.build_failed.set(true);
         let plain = err.plain.clone();
         ui::report(&err.into_error(&self.entry));
         self.server.publish_error(plain);
@@ -1423,75 +1432,122 @@ fn has_ignored_component_below(root: &Path, path: &Path) -> bool {
     false
 }
 
-/// Whether `path` is a source file that triggers a rebuild of the app in `root`.
-fn is_source_path(
-    p: &Path,
-    root: &Path,
-    takes_json: &dyn Fn(&Path) -> bool,
-    ignored: &[PathBuf],
-) -> bool {
-    !p.components()
-        .any(|c| c.as_os_str() == ".nsh" || c.as_os_str() == "node_modules")
-        && !has_ignored_component_below(root, p)
-        && !in_nested_checkout(root, p)
-        && !ignored.iter().any(|dir| p.starts_with(dir))
-        && match p.extension().and_then(|e| e.to_str()) {
-            Some("ts" | "tsx" | "js" | "jsx") => true,
-            Some("json") => takes_json(p),
-            _ => false,
+/// Normalizes an event path so deletions and renames match canonical entries in
+/// `watch_files` even when the leaf path no longer exists on disk.
+fn normalize_event_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = dunce::canonicalize(path) {
+        return canonical;
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        missing.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if !parent.as_os_str().is_empty()
+            && let Ok(mut canonical) = dunce::canonicalize(parent)
+        {
+            for part in missing.iter().rev() {
+                canonical.push(part);
+            }
+            return canonical;
         }
+        cur = parent;
+    }
+    path.to_path_buf()
 }
 
-/// Whether `event` changed what a build of the app in `root` takes: a module
-/// (`.ts`, `.tsx`, `.js`, `.jsx`), or a `.json` file the app takes
-/// (`takes_json`, [`uses_json`]), not in `.nsh/`, `node_modules/` or another
-/// checkout kept in the app, nor in a directory `nsh.json`'s
-/// `"watch.ignore"` names (`ignored`). A JSON file the app keeps beside its
-/// code without importing it (data a tool writes there) starts no build.
-#[cfg(test)]
-fn is_source(
-    event: &notify::Event,
-    root: &Path,
-    takes_json: &dyn Fn(&Path) -> bool,
+fn is_excluded_path(path: &Path, root: &Path, ignored: &[PathBuf]) -> bool {
+    path.components()
+        .any(|c| c.as_os_str() == ".nsh" || c.as_os_str() == "node_modules")
+        || has_ignored_component_below(root, path)
+        || in_nested_checkout(root, path)
+        || ignored.iter().any(|dir| path.starts_with(dir))
+}
+
+fn is_source_extension(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "json")
+    )
+}
+
+fn is_locale_path(path: &Path, app_dir: &Path) -> bool {
+    path.starts_with(app_dir.join(nsh_i18n::LOCALES_DIR))
+        && matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("yml" | "yaml" | "json" | "toml")
+        )
+}
+
+fn is_app_config(path: &Path, src_dir: &Path, app_dir: &Path) -> bool {
+    path == app_dir.join("nsh.json")
+        || path == src_dir.join("nsh.json")
+        || path == app_dir.join("nsh.lock")
+}
+
+/// Decides whether `raw` should trigger a JS/TSX rebuild.
+///
+/// After a successful build (`!build_failed && !watch_files.is_empty()`), only
+/// exact recorded bundler inputs, app configuration files, `locales/` files,
+/// and files matching the build's `import.meta.glob` patterns rebuild so
+/// unimported scripts, design data, or test fixtures in the same directory do
+/// not reload the app. After a build error, matching widens to any non-ignored
+/// source extension so creating a missing import recovers automatically.
+fn should_rebuild_path(
+    raw: &Path,
+    src_dir: &Path,
+    app_dir: &Path,
     ignored: &[PathBuf],
+    watch_files: &HashSet<PathBuf>,
+    glob_patterns: &[nsh_bundler::GlobDir],
+    build_failed: bool,
 ) -> bool {
-    event
-        .paths
-        .iter()
-        .any(|p| is_source_path(p, root, takes_json, ignored))
-}
-
-/// Whether the app in `app` takes the JSON file `path`: the last good build
-/// read it (`read`: an imported JSON module, the theme, its overrides, the
-/// translations), it is the app's `nsh.json`, it is in the app's translations
-/// folder (`locales/`, whose files the build reads all of: a new one too), or
-/// one of the build's `import.meta.glob` patterns matches it (`globs`), a
-/// file new too.
-/// `unknown`: there is no good build to tell (none yet, or the last
-/// failed), and every one is taken.
-fn uses_json(
-    path: &Path,
-    app: &Path,
-    read: &[PathBuf],
-    globs: &[nsh_bundler::GlobDir],
-    unknown: bool,
-) -> bool {
-    if unknown {
+    let path = normalize_event_path(raw);
+    if is_excluded_path(raw, src_dir, ignored) || is_excluded_path(&path, src_dir, ignored) {
+        return false;
+    }
+    if is_app_config(&path, src_dir, app_dir)
+        || is_app_config(raw, src_dir, app_dir)
+        || is_locale_path(&path, app_dir)
+        || is_locale_path(raw, app_dir)
+    {
         return true;
     }
-    // Events name a file as the system does; the build, as it resolved it.
-    let canonical = dunce::canonicalize(path).ok();
-    let named = |file: &Path| file == path || canonical.as_deref() == Some(file);
-    let locales = app.join(nsh_i18n::LOCALES_DIR);
-    named(&app.join("nsh.json"))
-        || path.starts_with(&locales)
-        || canonical
-            .as_deref()
-            .is_some_and(|c| c.starts_with(&locales))
-        || read.iter().any(|file| named(file))
-        || globs
-            .iter()
-            .any(|glob| glob.matches(path) || canonical.as_deref().is_some_and(|c| glob.matches(c)))
+    if !build_failed && !watch_files.is_empty() {
+        watch_files.contains(&path)
+            || watch_files.contains(raw)
+            || glob_patterns
+                .iter()
+                .any(|glob| glob.matches(&path) || glob.matches(raw))
+    } else {
+        is_source_extension(&path)
+    }
+}
+
+/// Decides whether `event` should trigger a JS/TSX rebuild.
+#[cfg(test)]
+fn should_rebuild(
+    event: &notify::Event,
+    src_dir: &Path,
+    app_dir: &Path,
+    ignored: &[PathBuf],
+    watch_files: &HashSet<PathBuf>,
+    glob_patterns: &[nsh_bundler::GlobDir],
+    build_failed: bool,
+) -> bool {
+    event.paths.iter().any(|raw| {
+        should_rebuild_path(
+            raw,
+            src_dir,
+            app_dir,
+            ignored,
+            watch_files,
+            glob_patterns,
+            build_failed,
+        )
+    })
 }
 
 /// The absolute directories `ignore` names (`nsh.json`'s `"watch.ignore"`):
@@ -1840,39 +1896,54 @@ mod tests {
         let saved = |path: std::path::PathBuf| {
             Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(path)
         };
-        let any_json = |_: &std::path::Path| true;
         let no_ignored: Vec<std::path::PathBuf> = Vec::new();
-        assert!(super::is_source(
+        let no_watch_files = std::collections::HashSet::new();
+        assert!(super::should_rebuild(
             &saved(dir.join("App.tsx")),
             &dir,
-            &any_json,
-            &no_ignored
+            &dir,
+            &no_ignored,
+            &no_watch_files,
+            &[],
+            false,
         ));
-        assert!(super::is_source(
+        assert!(super::should_rebuild(
             &saved(dir.join("src/view.tsx")),
             &dir,
-            &any_json,
-            &no_ignored
+            &dir,
+            &no_ignored,
+            &no_watch_files,
+            &[],
+            false,
         ));
-        assert!(!super::is_source(
+        assert!(!super::should_rebuild(
             &saved(nested.join("App.tsx")),
             &dir,
-            &any_json,
-            &no_ignored
+            &dir,
+            &no_ignored,
+            &no_watch_files,
+            &[],
+            false,
         ));
-        assert!(!super::is_source(
+        assert!(!super::should_rebuild(
             &saved(nested.join("src/view.tsx")),
             &dir,
-            &any_json,
-            &no_ignored
+            &dir,
+            &no_ignored,
+            &no_watch_files,
+            &[],
+            false,
         ));
         // The app's own `.git` is not a checkout below it.
         std::fs::create_dir_all(dir.join(".git")).unwrap();
-        assert!(super::is_source(
+        assert!(super::should_rebuild(
             &saved(dir.join("App.tsx")),
             &dir,
-            &any_json,
-            &no_ignored
+            &dir,
+            &no_ignored,
+            &no_watch_files,
+            &[],
+            false,
         ));
         // What `watch.ignore` names is skipped, however it is spelled.
         let ignored = super::ignored_dirs(
@@ -1891,38 +1962,302 @@ mod tests {
                 dir.join(".worktrees/feature")
             ]
         );
-        assert!(!super::is_source(
+        assert!(!super::should_rebuild(
             &saved(dir.join("vendor/lib.ts")),
             &dir,
-            &any_json,
-            &ignored
+            &dir,
+            &ignored,
+            &no_watch_files,
+            &[],
+            false,
         ));
-        assert!(!super::is_source(
+        assert!(!super::should_rebuild(
             &saved(dir.join("third/jpeg/turbo.ts")),
             &dir,
-            &any_json,
-            &ignored
+            &dir,
+            &ignored,
+            &no_watch_files,
+            &[],
+            false,
         ));
-        assert!(super::is_source(
+        assert!(super::should_rebuild(
             &saved(dir.join("third/png.ts")),
             &dir,
-            &any_json,
-            &ignored
+            &dir,
+            &ignored,
+            &no_watch_files,
+            &[],
+            false,
         ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn a_json_file_rebuilds_only_when_the_app_takes_it() {
+    fn watcher_filters_unimported_files_and_recovers_after_failed_builds() {
+        use std::collections::HashSet;
+
         use notify::{
             Event, EventKind,
-            event::{DataChange, ModifyKind},
+            event::{CreateKind, DataChange, ModifyKind, RemoveKind},
+        };
+
+        let raw_root =
+            std::env::temp_dir().join(format!("nsh-watch-filter-inputs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raw_root);
+        let raw_app = raw_root.join("app");
+        let raw_sub = raw_app.join("nested");
+        let raw_shared = raw_root.join("shared");
+        std::fs::create_dir_all(&raw_sub).unwrap();
+        std::fs::create_dir_all(&raw_shared).unwrap();
+        std::fs::create_dir_all(raw_app.join("locales")).unwrap();
+        std::fs::create_dir_all(raw_app.join("tests/fixture")).unwrap();
+        std::fs::write(raw_app.join("App.tsx"), "export {};\n").unwrap();
+        std::fs::write(raw_sub.join("dep.ts"), "export const dep = 1;\n").unwrap();
+        std::fs::write(raw_shared.join("used.ts"), "export const used = 1;\n").unwrap();
+        std::fs::write(raw_shared.join("unused.ts"), "export const unused = 1;\n").unwrap();
+        std::fs::write(raw_app.join("logo.png"), b"png").unwrap();
+
+        let app_dir = dunce::canonicalize(&raw_app).unwrap();
+        let src_dir = app_dir.clone();
+        let watch_files: HashSet<std::path::PathBuf> = [
+            dunce::canonicalize(raw_app.join("App.tsx")).unwrap(),
+            dunce::canonicalize(raw_sub.join("dep.ts")).unwrap(),
+            dunce::canonicalize(raw_shared.join("used.ts")).unwrap(),
+            dunce::canonicalize(raw_app.join("logo.png")).unwrap(),
+        ]
+        .into_iter()
+        .collect();
+
+        let modified = |path: std::path::PathBuf| {
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(path)
+        };
+        let created = |path: std::path::PathBuf| {
+            Event::new(EventKind::Create(CreateKind::File)).add_path(path)
+        };
+        let removed = |path: std::path::PathBuf| {
+            Event::new(EventKind::Remove(RemoveKind::File)).add_path(path)
+        };
+        let no_ignored: Vec<std::path::PathBuf> = Vec::new();
+
+        // Unimported scripts, fixtures, and sibling files do not trigger.
+        for path in [
+            raw_app.join("tests/unused.ts"),
+            raw_app.join("scripts/build.ts"),
+            raw_app.join("generated/probe.js"),
+            raw_app.join("target/info.json"),
+            raw_app.join("tests/fixture/nsh.json"),
+            raw_shared.join("unused.ts"),
+            raw_app.clone(),
+        ] {
+            assert!(
+                !super::should_rebuild(
+                    &modified(path.clone()),
+                    &src_dir,
+                    &app_dir,
+                    &no_ignored,
+                    &watch_files,
+                    &[],
+                    false
+                ),
+                "unexpected rebuild for {}",
+                path.display()
+            );
+        }
+
+        // Imported sources, assets, configs, and new locale files trigger.
+        for event in [
+            modified(raw_app.join("App.tsx")),
+            modified(raw_shared.join("used.ts")),
+            modified(raw_app.join("logo.png")),
+            created(raw_app.join("nsh.json")),
+            created(raw_app.join("locales/fr.yml")),
+        ] {
+            assert!(
+                super::should_rebuild(
+                    &event,
+                    &src_dir,
+                    &app_dir,
+                    &no_ignored,
+                    &watch_files,
+                    &[],
+                    false
+                ),
+                "expected rebuild for {event:?}"
+            );
+        }
+        assert!(!super::should_rebuild(
+            &created(raw_app.join("locales/README.md")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            &[],
+            false,
+        ));
+
+        // Deleting an imported file (or its parent directory) still matches
+        // its canonical entry in `watch_files` even via non-canonical paths.
+        std::fs::remove_dir_all(&raw_sub).unwrap();
+        assert!(super::should_rebuild(
+            &removed(raw_sub.join("dep.ts")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            &[],
+            false,
+        ));
+        assert!(!super::should_rebuild(
+            &removed(raw_app.join("tests/unused.ts")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            &[],
+            false,
+        ));
+
+        // After a build failure, newly created source files trigger recovery
+        // while ignored paths and non-source files stay skipped.
+        assert!(super::should_rebuild(
+            &created(raw_app.join("missing-import.ts")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            &[],
+            true,
+        ));
+        assert!(!super::should_rebuild(
+            &created(raw_app.join("README.md")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            &[],
+            true,
+        ));
+        assert!(!super::should_rebuild(
+            &created(raw_app.join(".nsh/types/nsh/index.d.ts")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            &[],
+            true,
+        ));
+
+        let _ = std::fs::remove_dir_all(&raw_root);
+    }
+
+    #[test]
+    fn dev_session_filters_by_watch_files_and_recovers_across_rebuilds() {
+        use notify::{
+            Event, EventKind,
+            event::{CreateKind, DataChange, ModifyKind, RemoveKind},
+        };
+
+        for release in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "nsh-dev-watch-lifecycle-{release}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("tests")).unwrap();
+            std::fs::create_dir_all(dir.join("locales")).unwrap();
+            std::fs::write(
+                dir.join("nsh.json"),
+                r#"{
+                    "name": "Watch lifecycle",
+                    "theme": "theme.json",
+                    "resolve": { "alias": { "./label": "./active-label.ts" } }
+                }"#,
+            )
+            .unwrap();
+            std::fs::write(dir.join("theme.json"), r#"{"tokens":{}}"#).unwrap();
+            std::fs::write(dir.join("locales/en.json"), r#"{"hello":"Hello"}"#).unwrap();
+            std::fs::write(dir.join("label.ts"), "export const label = 'shadowed';\n").unwrap();
+            std::fs::write(
+                dir.join("active-label.ts"),
+                "export const label = 'active';\n",
+            )
+            .unwrap();
+            std::fs::write(dir.join("tests/unused.ts"), "export const unused = true;\n").unwrap();
+            let entry = dir.join("App.tsx");
+            let initial_app = "import { mount, Text } from 'nsh';\n\
+                import { label } from './label';\n\
+                mount(() => <Text>{label}</Text>);\n";
+            std::fs::write(&entry, initial_app).unwrap();
+
+            let session =
+                super::DevSession::start(&entry, super::Listen::new(0, false), release, None, None)
+                    .unwrap();
+            assert!(!session.build_failed.get());
+
+            let modified = |path: std::path::PathBuf| {
+                Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(path)
+            };
+            let removed = |path: std::path::PathBuf| {
+                Event::new(EventKind::Remove(RemoveKind::File)).add_path(path)
+            };
+            let created = |path: std::path::PathBuf| {
+                Event::new(EventKind::Create(CreateKind::File)).add_path(path)
+            };
+
+            assert!(!session.should_rebuild(&modified(dir.join("tests/unused.ts"))));
+            assert!(!session.should_rebuild(&modified(dir.join("label.ts"))));
+            assert!(session.should_rebuild(&modified(dir.join("active-label.ts"))));
+            assert!(session.should_rebuild(&modified(dir.join("nsh.json"))));
+            assert!(session.should_rebuild(&modified(dir.join("theme.json"))));
+            assert!(session.should_rebuild(&modified(dir.join("locales/en.json"))));
+            assert!(session.should_rebuild(&created(dir.join("locales/ja.yml"))));
+
+            std::fs::remove_file(dir.join("active-label.ts")).unwrap();
+            assert!(session.should_rebuild(&removed(dir.join("active-label.ts"))));
+
+            // Point App.tsx at a missing module so the rebuild fails, then verify
+            // creating the missing file triggers recovery and restores strict filtering.
+            std::fs::write(&entry, initial_app.replace("./label", "./new-label")).unwrap();
+            session.rebuild();
+            assert!(session.build_failed.get());
+
+            std::fs::write(
+                dir.join("new-label.ts"),
+                "export const label = 'recovered';\n",
+            )
+            .unwrap();
+            assert!(session.should_rebuild(&created(dir.join("new-label.ts"))));
+
+            session.rebuild();
+            assert!(!session.build_failed.get());
+            assert!(session.should_rebuild(&modified(dir.join("new-label.ts"))));
+            assert!(!session.should_rebuild(&modified(dir.join("tests/unused.ts"))));
+            assert!(!session.should_rebuild(&modified(dir.join("active-label.ts"))));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn glob_patterns_rebuild_matching_new_files_under_watch_filter() {
+        use std::collections::HashSet;
+
+        use notify::{
+            Event, EventKind,
+            event::{CreateKind, DataChange, ModifyKind},
         };
         use nsh_bundler::GlobDir;
 
-        let made = std::env::temp_dir().join(format!("nsh-json-watch-{}", std::process::id()));
+        let made = std::env::temp_dir().join(format!("nsh-glob-filter-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&made);
-        for dir in ["data", "content/posts", "design/pages", "tools", "locales"] {
+        for dir in [
+            "data",
+            "content/posts",
+            "previews",
+            "design/pages",
+            "tools",
+            "locales",
+        ] {
             std::fs::create_dir_all(made.join(dir)).unwrap();
         }
         let dir = dunce::canonicalize(&made).unwrap();
@@ -1931,6 +2266,7 @@ mod tests {
             "App.tsx",
             "data/strings.json",
             "content/posts/one.json",
+            "previews/Button.preview.tsx",
             "design/pages/a.json",
             "tools/nsh.json",
         ] {
@@ -1939,57 +2275,46 @@ mod tests {
         let saved = |path: std::path::PathBuf| {
             Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(path)
         };
-        // The last good build read the app and its strings, and searched
-        // `content/` with a pattern.
-        let read = [dir.join("App.tsx"), dir.join("data/strings.json")];
-        let globs = [GlobDir::new(dir.join("content"), "**/*.json")];
-        let takes = |path: &std::path::Path| super::uses_json(path, &dir, &read, &globs, false);
-        let rebuilds = |file: &str| super::is_source(&saved(dir.join(file)), &dir, &takes, &[]);
-        // A module, as before; the app's nsh.json, a JSON module it imports,
-        // and one its pattern matches, a new file too.
-        assert!(rebuilds("App.tsx"));
-        assert!(rebuilds("src/New.tsx"));
-        assert!(rebuilds("nsh.json"));
-        assert!(rebuilds("data/strings.json"));
-        assert!(rebuilds("content/posts/one.json"));
-        assert!(rebuilds("content/posts/two.json"));
-        // A translation added: the build reads every file of `locales/`.
-        assert!(rebuilds("locales/new.json"));
-        assert!(rebuilds("locales/fr/app.json"));
-        // Data a tool keeps in the app, which nothing imports, and another
-        // folder's nsh.json: nothing to build.
-        assert!(!rebuilds("design/pages/a.json"));
-        assert!(!rebuilds("design/pages/b.json"));
-        assert!(!rebuilds("tools/nsh.json"));
-        // Named as the system names it (a link to the app), it is the same.
+        let created = |path: std::path::PathBuf| {
+            Event::new(EventKind::Create(CreateKind::File)).add_path(path)
+        };
+        let watch_files: HashSet<std::path::PathBuf> =
+            [dir.join("App.tsx"), dir.join("data/strings.json")]
+                .into_iter()
+                .collect();
+        let globs = [
+            GlobDir::new(dir.join("content"), "**/*.json"),
+            GlobDir::new(dir.join("previews"), "**/*.preview.tsx"),
+        ];
+        let rebuilds = |event: &Event| {
+            super::should_rebuild(event, &dir, &dir, &[], &watch_files, &globs, false)
+        };
+        // Watch-listed files, app config, locales, and in-app glob matches
+        // (including newly created JSON and TSX files) trigger rebuilds.
+        assert!(rebuilds(&saved(dir.join("App.tsx"))));
+        assert!(rebuilds(&saved(dir.join("nsh.json"))));
+        assert!(rebuilds(&saved(dir.join("data/strings.json"))));
+        assert!(rebuilds(&saved(dir.join("content/posts/one.json"))));
+        assert!(rebuilds(&created(dir.join("content/posts/two.json"))));
+        assert!(rebuilds(&created(dir.join("previews/Card.preview.tsx"))));
+        assert!(rebuilds(&created(dir.join("locales/new.json"))));
+        assert!(rebuilds(&created(dir.join("locales/fr/app.json"))));
+        // Unimported design data, unrelated scripts, and nested nsh.json do not.
+        assert!(!rebuilds(&saved(dir.join("design/pages/a.json"))));
+        assert!(!rebuilds(&created(dir.join("design/pages/b.json"))));
+        assert!(!rebuilds(&saved(dir.join("tools/nsh.json"))));
+        assert!(!rebuilds(&created(dir.join("previews/helper.tsx"))));
+        // Non-canonical paths (symlinks) still match watch_files and globs.
         #[cfg(unix)]
         {
-            let link = std::env::temp_dir().join(format!("nsh-json-link-{}", std::process::id()));
+            let link = std::env::temp_dir().join(format!("nsh-glob-link-{}", std::process::id()));
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(&dir, &link).unwrap();
-            assert!(super::is_source(
-                &saved(link.join("data/strings.json")),
-                &dir,
-                &takes,
-                &[]
-            ));
-            assert!(!super::is_source(
-                &saved(link.join("design/pages/a.json")),
-                &dir,
-                &takes,
-                &[]
-            ));
+            assert!(rebuilds(&saved(link.join("data/strings.json"))));
+            assert!(rebuilds(&created(link.join("content/posts/three.json"))));
+            assert!(!rebuilds(&saved(link.join("design/pages/a.json"))));
             std::fs::remove_file(&link).unwrap();
         }
-        // No good build to tell (none yet, or the last failed): every JSON
-        // file builds.
-        let unknown = |path: &std::path::Path| super::uses_json(path, &dir, &read, &globs, true);
-        assert!(super::is_source(
-            &saved(dir.join("design/pages/a.json")),
-            &dir,
-            &unknown,
-            &[]
-        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

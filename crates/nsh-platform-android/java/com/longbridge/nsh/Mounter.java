@@ -931,6 +931,7 @@ final class Mounter {
                         }
                     }
                 }, (image, error) -> placeholderDone(self[0], image));
+                self[0].mounter = this;
                 v = self[0];
                 break;
             }
@@ -1446,7 +1447,7 @@ final class Mounter {
         applyDynamic(v, d);
         if (from != null) transition(v, id, decor, from, d, fx);
         if (keyframesChanged) keyframes(v, id, fx);
-        v.invalidate();
+        Decor.owner(v).invalidate();
     }
 
     /** The effects last applied to each view. */
@@ -1565,7 +1566,7 @@ final class Mounter {
             // back).
             if (decor != null) System.arraycopy(decor.borderColors, 0, now.borderColors, 0, 4);
             applyDynamic(v, now);
-            v.invalidate();
+            Decor.owner(v).invalidate();
         });
         a.addListener(new AnimatorListenerAdapter() {
             @Override
@@ -1645,6 +1646,17 @@ final class Mounter {
         });
         keyframeAnimators.put(id, a);
         a.start();
+        if (v instanceof Node) keyframeVisibility(id, v.isShown() && v.getWindowVisibility() == View.VISIBLE);
+    }
+
+    void keyframeVisibility(int id, boolean visible) {
+        ValueAnimator animator = keyframeAnimators.get(id);
+        if (animator == null || animator.getRepeatCount() != ValueAnimator.INFINITE) return;
+        if (visible && animator.isPaused()) {
+            animator.resume();
+        } else if (!visible && !animator.isPaused()) {
+            animator.pause();
+        }
     }
 
     // --- Interaction states (`active:`, `hover:`, `focus:`) ---------------
@@ -1789,7 +1801,7 @@ final class Mounter {
         if (decor != null && (decor.fill != d.background || !java.util.Arrays.equals(decor.borderColors, d.borderColors))) {
             decor.fill = d.background;
             System.arraycopy(d.borderColors, 0, decor.borderColors, 0, 4);
-            v.invalidate();
+            Decor.owner(v).invalidate();
             filled(v);
         }
         if (v instanceof TextBox) ((TextBox) v).setColor(false, 0);
@@ -2001,6 +2013,7 @@ final class Mounter {
         if (keyParent >= 0) keyParents.put(id, keyParent);
         else keyParents.delete(id);
         int ownAppearance = b.getInt();
+        boolean sheetScrollHandoff = b.getInt() != 0;
         if (v == null) return;
         if (ownAppearance != viewAppearance.get(id)) {
             if (ownAppearance == 0) viewAppearance.delete(id);
@@ -2027,6 +2040,7 @@ final class Mounter {
         if (v instanceof Box) {
             Box box = (Box) v;
             box.pointerEvents = pointerEvents;
+            box.sheetScrollHandoff = sheetScrollHandoff;
         }
         if (v instanceof InputBox) ((InputBox) v).pointerEvents = pointerEvents;
         if (v instanceof TextBox) ((TextBox) v).a11y = a;
@@ -2271,7 +2285,7 @@ final class Mounter {
                 int color = Float.floatToRawIntBits(value);
                 if (decor != null && decor.fill != color) {
                     decor.fill = color;
-                    v.invalidate();
+                    Decor.owner(v).invalidate();
                     filled(v);
                 }
                 break;
@@ -2282,7 +2296,7 @@ final class Mounter {
                 if (decor != null && (decor.borderColors[0] != color || decor.borderColors[1] != color
                         || decor.borderColors[2] != color || decor.borderColors[3] != color)) {
                     java.util.Arrays.fill(decor.borderColors, color);
-                    v.invalidate();
+                    Decor.owner(v).invalidate();
                 }
                 break;
             }
@@ -3424,6 +3438,10 @@ final class Mounter {
                 (v != null ? v : host).announceForAccessibility(text);
                 break;
             }
+            case 70:
+                // ref.commitComposition(): the keyboard's composition ends, committed.
+                if (v instanceof InputBox) ((InputBox) v).commitComposition();
+                break;
             case 65: {
                 // ref.insertText(text): in place of the input's selection.
                 String text = (String) objects[b.getInt()];

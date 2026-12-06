@@ -871,6 +871,9 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                         e.int(65);
                         e.string(text);
                     }
+                    // `InputBox.commitComposition`: the composing text stays,
+                    // committed, and a value held for its end applies.
+                    Command::CommitComposition => e.int(70),
                     // `SystemUi.openPath`: the file at the path, a `content:`
                     // URI the app's FilesProvider serves, to the system's
                     // viewer (`ACTION_VIEW`); open dialogs use `Picker.java`
@@ -1008,10 +1011,11 @@ fn dialog_colors(tokens: &nsh_core::element::Tokens) -> [i32; 10] {
 }
 
 /// An audio command after its opcode (47), as `Audio.command` reads it:
-/// 0 load (id, bytes, hint, max duration in ms), 1 load from a URL (id),
-/// 2 play (id, volume, rate), 3 stop (id), 4 unload (id), 5 open (id, src,
-/// volume, rate, loop), 6 preload (id), 7 resume (id), 8 pause (id), 9 seek
-/// (id, ms), 10 set (id, volume, rate, loop), 11 close (id).
+/// 0 load (id, bytes, hint, max duration in ms), 1 load from a MediaStore
+/// item (id, URL, max bytes, max duration in ms), 2 play (id, volume,
+/// rate), 3 stop (id), 4 unload (id), 5 open (id, src, volume, rate, loop),
+/// 6 preload (id), 7 resume (id), 8 pause (id), 9 seek (id, ms), 10 set
+/// (id, volume, rate, loop), 11 close (id).
 fn audio_command(e: &mut Encoded, command: AudioCommand) {
     let ms = |d: std::time::Duration| d.as_millis().min(i32::MAX as u128) as i32;
     match command {
@@ -1029,9 +1033,17 @@ fn audio_command(e: &mut Encoded, command: AudioCommand) {
             e.string(hint);
             e.int(ms(max_duration));
         }
-        AudioCommand::LoadUrl { id, .. } => {
+        AudioCommand::LoadUrl {
+            id,
+            url,
+            max_bytes,
+            max_duration,
+        } => {
             e.int(1);
             e.int(id as i32);
+            e.string(url);
+            e.int(max_bytes.min(i32::MAX as usize) as i32);
+            e.int(ms(max_duration));
         }
         AudioCommand::Play { id, volume, rate } => {
             e.int(2);
@@ -1350,11 +1362,13 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
         Cursor::NotAllowed => 11,
         Cursor::ZoomIn => 12,
         Cursor::ZoomOut => 13,
-        Cursor::ColResize => 14,
-        Cursor::RowResize => 15,
+        // Android's pointer icons have no single-arrow or barred resize
+        // shapes: each resize cursor shows its axis's double arrow.
+        Cursor::ColResize | Cursor::EwResize | Cursor::EResize | Cursor::WResize => 14,
+        Cursor::RowResize | Cursor::NsResize | Cursor::NResize | Cursor::SResize => 15,
         Cursor::None => 16,
-        Cursor::NwseResize => 17,
-        Cursor::NeswResize => 18,
+        Cursor::NwseResize | Cursor::NwResize | Cursor::SeResize => 17,
+        Cursor::NeswResize | Cursor::NeResize | Cursor::SwResize => 18,
     });
     // The duration a spring takes to settle; then the curve: 0 a cubic
     // Bézier's control points, 1 a spring's stiffness, damping and mass.
@@ -1649,6 +1663,7 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
     // 1 light, 2 dark. The platform's controls in it follow
     // (`Mounter.java` `nightAt`).
     e.int(p.appearance as i32);
+    e.bool(p.sheet_scroll_handoff);
 }
 
 /// `Mounter.java` `viewProps`: the focused view's `captureKeys` policy, as
@@ -2513,9 +2528,9 @@ mod tests {
             .map(|chunk| i32::from_le_bytes(*chunk))
             .collect();
         // The tail `Mounter.java` reads: mode, count, (key, modifiers)*,
-        // `focusable` (-1 unset), then `key_parent` (-1 none).
+        // `focusable` (-1 unset), `key_parent` (-1 none), then `sheet_scroll_handoff`.
         assert_eq!(
-            &ints[ints.len() - 8..],
+            &ints[ints.len() - 9..],
             &[
                 2,
                 2,
@@ -2524,7 +2539,8 @@ mod tests {
                 crate::keymap::capture_key(Key::Left),
                 4,
                 -1,
-                -1
+                -1,
+                0,
             ]
         );
 
@@ -2549,8 +2565,8 @@ mod tests {
                 .iter()
                 .map(|chunk| i32::from_le_bytes(*chunk))
                 .collect();
-            assert_eq!(ints[ints.len() - 2], expected);
-            assert_eq!(ints[ints.len() - 1], -1);
+            assert_eq!(ints[ints.len() - 3], expected);
+            assert_eq!(ints[ints.len() - 2], -1);
         }
 
         let props = ViewProps {
@@ -2573,7 +2589,26 @@ mod tests {
             .iter()
             .map(|chunk| i32::from_le_bytes(*chunk))
             .collect();
-        assert_eq!(ints[ints.len() - 1], 7);
+        assert_eq!(ints[ints.len() - 2], 7);
+    }
+
+    #[test]
+    fn view_props_encode_only_the_sheet_opt_in_for_android_scroll_handoff() {
+        for (pan_scroll_handoff, sheet_scroll_handoff, expected) in
+            [(true, false, 0), (false, true, 1)]
+        {
+            let props = ViewProps {
+                pan_scroll_handoff,
+                sheet_scroll_handoff,
+                ..ViewProps::default()
+            };
+            let mut encoded = Encoded::default();
+            view_props(&mut encoded, &props);
+            assert_eq!(
+                encoded.bytes.as_chunks::<4>().0.last(),
+                Some(&i32::to_le_bytes(expected)),
+            );
+        }
     }
 
     #[test]

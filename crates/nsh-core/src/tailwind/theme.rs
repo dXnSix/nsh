@@ -618,10 +618,11 @@ impl ClassTokens {
     }
 
     /// `utility` with its variables (`(--name)` and `(hint:--name)`,
-    /// Tailwind 4's shorthand of `[var(--name)]`) replaced by the values of
-    /// the tokens they read, as arbitrary values: `bg-(--popover)/50` is
-    /// `bg-[color:#fafafaff]/50`, `rounded-(--radius)` `rounded-[12px]`. A
-    /// variable reads the token of its exact name. `None` when it names none,
+    /// Tailwind 4's shorthand of `[var(--name)]`, and `var(--name)` inside an
+    /// arbitrary value) replaced by the values of the tokens they read, as
+    /// arbitrary values: `bg-(--popover)/50` is `bg-[color:#fafafaff]/50`,
+    /// `rounded-(--radius)` and `rounded-[var(--radius)]` are `rounded-[12px]`.
+    /// A variable reads the token of its exact name. `None` when it names none,
     /// or one its hint takes no value of. The tokens read are added to `read`.
     pub(crate) fn variables(&self, utility: &str, read: &mut Vec<u64>) -> Option<String> {
         // A number is a length in pixels, except to the utilities that
@@ -629,17 +630,30 @@ impl ClassTokens {
         let factor = takes_factor(utility);
         let mut out = String::with_capacity(utility.len() + 8);
         let mut rest = utility;
+        let mut named = false;
         while let Some(open) = rest.find('(') {
             out.push_str(&rest[..open]);
+            let value = out.rfind('[').filter(|&at| !out[at..].contains(']'));
+            let is_var = out
+                .strip_suffix("var")
+                .is_some_and(|before| !before.ends_with(|c: char| c.is_ascii_alphanumeric()));
+            if value.is_some() && !is_var {
+                out.push('(');
+                rest = &rest[open + 1..];
+                continue;
+            }
             let close = open + rest[open..].find(')')?;
             let inner = &rest[open + 1..close];
-            let (hint, var) = match inner.split_once(':') {
-                Some((h, v)) => (Some(h), v),
-                None => (None, inner),
+            // `[hint:var(--name)]`: the hint written before it.
+            let written = value.and_then(|at| value_hint(&out[at + 1..out.len() - "var".len()]));
+            let (hint, var) = match (value, inner.split_once(':')) {
+                (Some(_), _) => (written.as_deref(), inner),
+                (None, Some((h, v))) => (Some(h), v),
+                (None, None) => (None, inner),
             };
+            let in_value = value.is_some();
             let name = var.strip_prefix("--")?;
             let token = self.values.get(name)?;
-            out.push('[');
             // A gradient by its variable, as Tailwind reads an image
             // (`bg-(image:--background-image-hero)`): the value alone,
             // which the utility reads as gradients.
@@ -647,9 +661,18 @@ impl ClassTokens {
                 Token::Gradient(g) if hint == Some("image") => Some(g),
                 _ => None,
             };
-            if let Some(h) = hint.filter(|_| gradient.is_none()) {
-                out.push_str(h);
-                out.push(':');
+            if let Some(at) = value {
+                if gradient.is_some() {
+                    out.truncate(at + 1);
+                } else {
+                    out.truncate(out.len() - "var".len());
+                }
+            } else {
+                out.push('[');
+                if let Some(h) = hint.filter(|_| gradient.is_none()) {
+                    out.push_str(h);
+                    out.push(':');
+                }
             }
             match token {
                 Token::Color(c) if hint.is_none_or(|h| h == "color") => {
@@ -681,11 +704,14 @@ impl ClassTokens {
                 }
             }
             read.push(token_key(name));
-            out.push(']');
+            if !in_value {
+                out.push(']');
+            }
+            named = true;
             rest = &rest[close + 1..];
         }
         out.push_str(rest);
-        Some(out)
+        named.then_some(out)
     }
 }
 
@@ -758,13 +784,22 @@ pub(crate) fn token_key(name: &str) -> u64 {
     hasher.finish()
 }
 
+/// The type hint an arbitrary value starts with before its `var()`
+/// (`[color:var(--up)]`), as `(hint:--name)` names it.
+fn value_hint(before: &str) -> Option<String> {
+    before
+        .strip_suffix(':')
+        .filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_lowercase() || c == '-'))
+        .map(str::to_owned)
+}
+
 /// Whether `utility`'s value is a unitless factor, as CSS's `scale`
 /// takes one: `scale-(--press)` with a token of 0.97 is `scale-[0.97]`.
 fn takes_factor(utility: &str) -> bool {
     let prefix = utility
         .strip_prefix('-')
         .unwrap_or(utility)
-        .split('(')
+        .split(['(', '['])
         .next()
         .unwrap_or("");
     matches!(prefix, "scale-" | "scale-x-" | "scale-y-")
@@ -790,7 +825,10 @@ impl Default for Theme {
         let mut colors: FxHashMap<Box<str>, Color> = FxHashMap::default();
         for (name, shades) in super::palette::PALETTE.iter() {
             for (shade, rgba) in super::palette::SHADES.iter().zip(shades) {
-                colors.insert(format!("{name}-{shade}").into(), Color::from_srgb_u32(*rgba));
+                colors.insert(
+                    format!("{name}-{shade}").into(),
+                    Color::from_srgb_u32(*rgba),
+                );
             }
         }
         colors.insert("black".into(), Color::from_srgb_u32(0x0000_00ff));
@@ -1293,7 +1331,10 @@ mod tests {
                  "breakpoints": { "tablet": 600 }, "spacing": 8 }"##,
         )
         .unwrap();
-        assert_eq!(t.color("brand-500"), Some(Color::from_srgb_u32(0x7c3a_edff)));
+        assert_eq!(
+            t.color("brand-500"),
+            Some(Color::from_srgb_u32(0x7c3a_edff))
+        );
         assert_eq!(t.color("brand"), Some(Color::from_srgb_u32(0x0000_00ff)));
         assert!(t.color("accent").is_some());
         assert_eq!(t.spacing, 8.0);
