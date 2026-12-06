@@ -16,8 +16,9 @@ use std::{fmt, rc::Rc};
 use nsh_core::{
     Cursor,
     desktop::{
-        Display, DisplayId, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowFrame,
-        WindowFrameStyle, WindowKind, WindowLevel, WindowMode, WindowPlacement, WindowPosition,
+        Display, DisplayId, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowCloseCause,
+        WindowFrame, WindowFrameStyle, WindowKind, WindowLevel, WindowMode, WindowPlacement,
+        WindowPosition,
     },
     element::{
         Callback, JsHost, JsIn, JsKind, JsObject, JsOwned, JsValue, PropEnum, PropError, TsTypes,
@@ -121,7 +122,8 @@ pub struct DockFloatingWindowInfo {
     pub bounds: Option<Bounds<Points>>,
     /// `true` when hosted in a real OS window; `false` for an inline fake window.
     pub is_native: bool,
-    /// Whether this window stays above its owner.
+    /// Whether this window floats globally above other windows (`WindowLevel::Floating`),
+    /// rather than only staying above its owner window via default parent ownership.
     pub always_on_top: bool,
     /// Whether this window is maximized.
     pub maximized: bool,
@@ -457,7 +459,9 @@ pub struct DockFloatOptions {
     /// Target display id for desktop restoration.
     #[prop(skip_none)]
     pub display: Option<SharedString>,
-    /// Whether the floating window stays above its owner.
+    /// Whether the floating window floats globally above other windows (`WindowLevel::Floating`).
+    /// When `false` (default), native floating windows still stay above their owner window via
+    /// default parent ownership while remaining at `WindowLevel::Normal`.
     #[prop(skip_none)]
     pub always_on_top: Option<bool>,
 }
@@ -986,7 +990,6 @@ fn native_floating_window(a: AreaCx, win_id: SharedString, owner_window_id: Stri
     attrs.taskbar = Some(false);
     attrs.resizable = Some(true);
     attrs.maximizable = Some(true);
-    attrs.minimizable = Some(true);
     attrs.closable = Some(true);
     let title_bar_height = untracked(|| a.props.title_bar.get())
         .map(|tb| tb.height)
@@ -1030,7 +1033,7 @@ fn native_floating_window(a: AreaCx, win_id: SharedString, owner_window_id: Stri
     );
 
     let mut kind = WindowKind::Normal;
-    let mut parent: Option<String> = initial_info.always_on_top.then_some(owner_window_id);
+    let mut parent: Option<String> = Some(owner_window_id);
     let mut modal = false;
     let mut win_default_size = resolved_bounds.map(|b| b.size).unwrap_or(default_size);
     let mut win_default_pos = resolved_bounds.map(|b| WindowPosition::At(b.origin));
@@ -1039,7 +1042,7 @@ fn native_floating_window(a: AreaCx, win_id: SharedString, owner_window_id: Stri
     let mut restore_bounds = false;
     let mut custom_overrode_geometry = false;
 
-    if let Some(over) = custom {
+    let custom_attrs = if let Some(over) = custom {
         if let Some(k) = over.kind {
             kind = k;
         }
@@ -1066,7 +1069,14 @@ fn native_floating_window(a: AreaCx, win_id: SharedString, owner_window_id: Stri
         if let Some(rb) = over.restore_bounds {
             restore_bounds = rb;
         }
-        attrs.merge(&over.attributes);
+        Some(over.attributes)
+    } else {
+        None
+    };
+
+    attrs.minimizable = Some(parent.is_none());
+    if let Some(over_attrs) = custom_attrs {
+        attrs.merge(&over_attrs);
     }
 
     let initial_placement = if custom_overrode_geometry || restore_bounds {
@@ -1104,7 +1114,7 @@ fn native_floating_window(a: AreaCx, win_id: SharedString, owner_window_id: Stri
     let content_surface = surface_id.clone();
 
     w.on_open_change(move |change: &OpenChange| {
-        if !change.open {
+        if !change.open && change.reason != WindowCloseCause::ParentClose {
             let exists = a.latest(|area| area.floating(close_id.as_str()).is_some());
             if exists {
                 a.close_floating_window(close_id.as_str());

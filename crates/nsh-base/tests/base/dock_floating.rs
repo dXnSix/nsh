@@ -9,14 +9,18 @@ use nsh_base::{
     dock::{
         DockArea, DockAreaApi, DockAreaLayout, DockDropIndicator, DockFloatOptions, DockFloating,
         DockFloatingMode, DockFloatingOptions, DockFloatingWindow, DockFloatingWindowInfo,
-        DockLayout, DockNode, DockPanel, DockPanelOptions, DockTab, DockTabBarSplitBehavior,
-        DockTitleBarOptions, PanelId, dock_area, dock_scope, dock_tab_bar,
+        DockFloatingWindowOptions, DockLayout, DockNode, DockPanel, DockPanelOptions, DockTab,
+        DockTabBarSplitBehavior, DockTitleBarOptions, PanelId, dock_area, dock_scope, dock_tab_bar,
     },
     title_bar,
 };
 use nsh_core::{
-    EventKind, EventPayload, PointerType, ROOT_ID, Size, TouchEvent, TouchPhase, TouchPoint,
-    desktop::{DragPhase, WindowMode},
+    Command, EventKind, EventPayload, NodeId, PointerType, ROOT_ID, Size, TouchEvent, TouchPhase,
+    TouchPoint,
+    desktop::{
+        DesktopCommand, DragPhase, OpenWindow, WindowAttributes, WindowCloseCause, WindowEvent,
+        WindowLevel, WindowMode,
+    },
     element::Root,
     geometry::{Axis, Bounds, Point, point, size},
     keymap::Modifiers,
@@ -2252,4 +2256,336 @@ fn generated_ts_declarations_export_dock_scope_tab_bar_and_floating_apis() {
         "nsh/base declarations must contain zero Tinto/Studio-specific symbols"
     );
     let _ = TitleBar;
+}
+
+// --- 10. Native Floating Ownership Defaults, Overrides & ParentClose --------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, nsh_core::element::PropEnum)]
+enum FloatingWindowOptionsMode {
+    #[default]
+    Default,
+    UnownedTaskbar,
+    OwnedMinimizable,
+    UnownedNotMinimizableAndFloatingLevel,
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct NativeFloatingOwnershipProps {
+    always_on_top: bool,
+    window_options: FloatingWindowOptionsMode,
+}
+
+#[component]
+fn NativeFloatingOwnershipApp(props: NativeFloatingOwnershipProps) -> impl IntoElement {
+    let layout = signal(DockAreaLayout::new(
+        DockLayout::h_split().child(DockLayout::tabs().panel("a").panel("b"), None),
+    ));
+    let removed = signal(Vec::<String>::new());
+    let area = component_ref::<DockArea>();
+    let always_on_top = props.always_on_top;
+
+    let mut float_opts = DockFloatingOptions::enabled();
+    match props.window_options {
+        FloatingWindowOptionsMode::Default => {}
+        FloatingWindowOptionsMode::UnownedTaskbar => {
+            float_opts = float_opts.with_window_options(|_| {
+                let mut opts = DockFloatingWindowOptions::default();
+                opts.parent = Some(None);
+                let mut attrs = WindowAttributes::default();
+                attrs.taskbar = Some(true);
+                opts.attributes = attrs;
+                opts
+            });
+        }
+        FloatingWindowOptionsMode::OwnedMinimizable => {
+            float_opts = float_opts.with_window_options(|_| {
+                let mut opts = DockFloatingWindowOptions::default();
+                let mut attrs = WindowAttributes::default();
+                attrs.minimizable = Some(true);
+                opts.attributes = attrs;
+                opts
+            });
+        }
+        FloatingWindowOptionsMode::UnownedNotMinimizableAndFloatingLevel => {
+            float_opts = float_opts.with_window_options(|_| {
+                let mut opts = DockFloatingWindowOptions::default();
+                opts.parent = Some(None);
+                let mut attrs = WindowAttributes::default();
+                attrs.minimizable = Some(false);
+                attrs.level = Some(WindowLevel::Floating);
+                opts.attributes = attrs;
+                opts
+            });
+        }
+    }
+
+    nsh_core::element::desktop::window()
+        .id("main")
+        .default_size(size(px(800.0), px(600.0)))
+        .default_position(nsh_core::desktop::WindowPosition::At(point(
+            px(0.0),
+            px(0.0),
+        )))
+        .content(move || {
+            view()
+                .w(px(800.0))
+                .h(px(600.0))
+                .flex_col()
+                .child(
+                    dock_area()
+                        .layout(move || layout.get())
+                        .floating(DockFloating::Options(float_opts.clone()))
+                        .tab_bar_class("flex-row h-6")
+                        .render_tab(|tab: &DockTab| {
+                            view()
+                                .test_id(&format!("tab-{}", tab.panel))
+                                .w(px(80.0))
+                                .h(px(24.0))
+                                .child(text(format!("Tab {}", tab.panel)))
+                        })
+                        .render_panel(|p: &DockPanel| {
+                            view().flex_1().child(text(format!("Panel {}", p.id)))
+                        })
+                        .on_layout_change(move |n: &DockAreaLayout| layout.set(n.clone()))
+                        .on_panel_remove(move |panel: &PanelId| {
+                            removed.update(|v| v.push(panel.to_string()));
+                        })
+                        .component_ref(&area)
+                        .flex_1(),
+                )
+                .child(text(move || {
+                    format!("State {}", layout_summary(&layout.get()))
+                }))
+                .child(text(move || {
+                    let r = removed.get();
+                    if r.is_empty() {
+                        "Removed none".to_owned()
+                    } else {
+                        format!("Removed {}", r.join(","))
+                    }
+                }))
+                .child(
+                    view()
+                        .test_id("float-b")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || {
+                            if let Some(api) = area.api::<DockAreaApi>() {
+                                let mut opts = DockFloatOptions::default();
+                                opts.bounds = Some(Bounds::new(
+                                    point(px(200.0), px(120.0)),
+                                    size(px(400.0), px(300.0)),
+                                ));
+                                opts.always_on_top = Some(always_on_top);
+                                api.float_panel("b".into(), Some(opts));
+                            }
+                        }),
+                )
+        })
+}
+
+fn find_opened_window(app: &Headless, id_suffix: &str) -> (NodeId, OpenWindow) {
+    app.screen()
+        .commands()
+        .iter()
+        .find_map(|(node_id, cmd)| match cmd {
+            Command::Desktop(desktop) => match desktop.as_ref() {
+                DesktopCommand::OpenWindow(open) if open.options.id.ends_with(id_suffix) => {
+                    Some((*node_id, (**open).clone()))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected OpenWindow command ending with `{id_suffix}`"))
+}
+
+#[test]
+fn native_floating_defaults_are_owned_normal_and_non_minimizable() {
+    let mut app = start_desktop(
+        Root::new::<NativeFloatingOwnershipApp>(|| NativeFloatingOwnershipProps {
+            always_on_top: false,
+            window_options: FloatingWindowOptionsMode::Default,
+        }),
+        800.0,
+        600.0,
+    );
+    app.press("id:float-b").unwrap();
+    app.wait_for("text:State Center=h([*a]) Float=float-1:[*b]:Normal")
+        .unwrap();
+
+    let (main_root, _) = find_opened_window(&app, "main");
+    let (_, open) = find_opened_window(&app, "-float-1");
+
+    assert_eq!(open.options.parent.as_deref(), Some("main"));
+    assert_eq!(open.parent, Some(main_root));
+    assert_eq!(open.options.attributes.level, Some(WindowLevel::Normal));
+    assert_eq!(open.options.attributes.minimizable, Some(false));
+    assert_eq!(open.options.attributes.maximizable, Some(true));
+    assert_eq!(open.options.attributes.closable, Some(true));
+    assert_eq!(open.options.attributes.resizable, Some(true));
+    assert_eq!(open.options.attributes.taskbar, Some(false));
+}
+
+#[test]
+fn native_floating_always_on_top_keeps_owner_and_sets_floating_level() {
+    let mut app = start_desktop(
+        Root::new::<NativeFloatingOwnershipApp>(|| NativeFloatingOwnershipProps {
+            always_on_top: true,
+            window_options: FloatingWindowOptionsMode::Default,
+        }),
+        800.0,
+        600.0,
+    );
+    app.press("id:float-b").unwrap();
+    app.wait_for("text:State Center=h([*a]) Float=float-1:[*b]:Normal")
+        .unwrap();
+
+    let (main_root, _) = find_opened_window(&app, "main");
+    let (_, open) = find_opened_window(&app, "-float-1");
+
+    assert_eq!(open.options.parent.as_deref(), Some("main"));
+    assert_eq!(open.parent, Some(main_root));
+    assert_eq!(open.options.attributes.level, Some(WindowLevel::Floating));
+    assert_eq!(open.options.attributes.minimizable, Some(false));
+    assert_eq!(open.options.attributes.maximizable, Some(true));
+    assert_eq!(open.options.attributes.closable, Some(true));
+    assert_eq!(open.options.attributes.taskbar, Some(false));
+}
+
+#[test]
+fn native_floating_window_options_overrides_parent_taskbar_minimizable_and_level() {
+    // 1. `{ parent: null, taskbar: true }` -> unowned, taskbar: true, minimizable defaults to true.
+    let mut unowned = start_desktop(
+        Root::new::<NativeFloatingOwnershipApp>(|| NativeFloatingOwnershipProps {
+            always_on_top: false,
+            window_options: FloatingWindowOptionsMode::UnownedTaskbar,
+        }),
+        800.0,
+        600.0,
+    );
+    unowned.press("id:float-b").unwrap();
+    unowned
+        .wait_for("text:State Center=h([*a]) Float=float-1:[*b]:Normal")
+        .unwrap();
+    let (_, open_unowned) = find_opened_window(&unowned, "-float-1");
+    assert_eq!(open_unowned.options.parent, None);
+    assert_eq!(open_unowned.parent, None);
+    assert_eq!(open_unowned.options.attributes.taskbar, Some(true));
+    assert_eq!(open_unowned.options.attributes.minimizable, Some(true));
+    assert_eq!(
+        open_unowned.options.attributes.level,
+        Some(WindowLevel::Normal)
+    );
+
+    // 2. `{ minimizable: true }` -> keeps default owner, overrides minimizable to true.
+    let mut owned_min = start_desktop(
+        Root::new::<NativeFloatingOwnershipApp>(|| NativeFloatingOwnershipProps {
+            always_on_top: false,
+            window_options: FloatingWindowOptionsMode::OwnedMinimizable,
+        }),
+        800.0,
+        600.0,
+    );
+    owned_min.press("id:float-b").unwrap();
+    owned_min
+        .wait_for("text:State Center=h([*a]) Float=float-1:[*b]:Normal")
+        .unwrap();
+    let (main_root, _) = find_opened_window(&owned_min, "main");
+    let (_, open_owned_min) = find_opened_window(&owned_min, "-float-1");
+    assert_eq!(open_owned_min.options.parent.as_deref(), Some("main"));
+    assert_eq!(open_owned_min.parent, Some(main_root));
+    assert_eq!(open_owned_min.options.attributes.minimizable, Some(true));
+    assert_eq!(open_owned_min.options.attributes.taskbar, Some(false));
+
+    // 3. `{ parent: null, minimizable: false, level: Floating }` -> explicit overrides win.
+    let mut custom = start_desktop(
+        Root::new::<NativeFloatingOwnershipApp>(|| NativeFloatingOwnershipProps {
+            always_on_top: false,
+            window_options: FloatingWindowOptionsMode::UnownedNotMinimizableAndFloatingLevel,
+        }),
+        800.0,
+        600.0,
+    );
+    custom.press("id:float-b").unwrap();
+    custom
+        .wait_for("text:State Center=h([*a]) Float=float-1:[*b]:Normal")
+        .unwrap();
+    let (_, open_custom) = find_opened_window(&custom, "-float-1");
+    assert_eq!(open_custom.options.parent, None);
+    assert_eq!(open_custom.parent, None);
+    assert_eq!(open_custom.options.attributes.minimizable, Some(false));
+    assert_eq!(
+        open_custom.options.attributes.level,
+        Some(WindowLevel::Floating)
+    );
+}
+
+#[test]
+fn native_floating_ignores_parent_close_and_removes_on_close_press() {
+    // 1. WindowCloseCause::ParentClose must NOT remove the floating window from DockAreaLayout.
+    let mut app_parent_close = start_desktop(
+        Root::new::<NativeFloatingOwnershipApp>(|| NativeFloatingOwnershipProps {
+            always_on_top: false,
+            window_options: FloatingWindowOptionsMode::Default,
+        }),
+        800.0,
+        600.0,
+    );
+    app_parent_close.press("id:float-b").unwrap();
+    app_parent_close
+        .wait_for("text:State Center=h([*a]) Float=float-1:[*b]:Normal")
+        .unwrap();
+    let (float_root, _) = find_opened_window(&app_parent_close, "-float-1");
+
+    app_parent_close.engine().control().dispatch_event(
+        float_root,
+        EventKind::Window,
+        EventPayload::Window(Box::new(WindowEvent::Closed {
+            cause: WindowCloseCause::ParentClose,
+        })),
+    );
+    app_parent_close
+        .wait(std::time::Duration::from_millis(50))
+        .unwrap();
+
+    assert!(
+        app_parent_close
+            .screen()
+            .shows("State Center=h([*a]) Float=float-1:[*b]:Normal"),
+        "ParentClose must preserve floating window in DockAreaLayout; texts={:?}",
+        app_parent_close.screen().texts()
+    );
+    assert!(
+        app_parent_close.screen().shows("Removed none"),
+        "ParentClose must not emit onPanelRemove; texts={:?}",
+        app_parent_close.screen().texts()
+    );
+
+    // 2. WindowCloseCause::ClosePress MUST close and remove the floating window from DockAreaLayout.
+    let mut app_close_press = start_desktop(
+        Root::new::<NativeFloatingOwnershipApp>(|| NativeFloatingOwnershipProps {
+            always_on_top: false,
+            window_options: FloatingWindowOptionsMode::Default,
+        }),
+        800.0,
+        600.0,
+    );
+    app_close_press.press("id:float-b").unwrap();
+    app_close_press
+        .wait_for("text:State Center=h([*a]) Float=float-1:[*b]:Normal")
+        .unwrap();
+    let (float_root2, _) = find_opened_window(&app_close_press, "-float-1");
+
+    app_close_press.engine().control().dispatch_event(
+        float_root2,
+        EventKind::Window,
+        EventPayload::Window(Box::new(WindowEvent::Closed {
+            cause: WindowCloseCause::ClosePress,
+        })),
+    );
+    app_close_press
+        .wait_for("text:State Center=h([*a])")
+        .unwrap();
+    app_close_press.wait_for("text:Removed b").unwrap();
 }
