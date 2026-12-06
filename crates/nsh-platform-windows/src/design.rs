@@ -743,6 +743,7 @@ fn key(surface: &Rc<Surface>, k: &Value) {
                 extended: false,
                 sys: modifiers.alt,
                 translated: false,
+                time: None,
             },
         );
     if down
