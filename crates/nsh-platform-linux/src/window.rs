@@ -3555,7 +3555,7 @@ mod tests {
 
                             assert!(x.stroke(
                                 &[],
-                                crate::xtest::key_keysym(nsh_core::keymap::Key::Escape),
+                                crate::xtest::key_keysym(nsh_core::keymap::Key::Escape).unwrap(),
                             ));
                             assert!(
                                 wait_until(|| {
@@ -3576,7 +3576,7 @@ mod tests {
 
                             assert!(x.stroke(
                                 &[],
-                                crate::xtest::key_keysym(nsh_core::keymap::Key::Escape),
+                                crate::xtest::key_keysym(nsh_core::keymap::Key::Escape).unwrap(),
                             ));
                             assert!(
                                 wait_until(|| !window.is_visible()),
