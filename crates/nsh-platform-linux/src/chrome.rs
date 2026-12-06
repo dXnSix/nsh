@@ -246,6 +246,9 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::WindowAtScreenPoint { call, .. } => {
             crate::window::answer_window_at_screen_point(surface, *call);
         }
+        DesktopCommand::OrderedWindows { call } => {
+            crate::window::answer_ordered_windows(surface, *call);
+        }
     }
 }
 

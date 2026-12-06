@@ -482,6 +482,14 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
         }
         JsEvent::Rows(ids) => dom::render_rows(cx, &ids),
         JsEvent::Reply { call, result } => settle(cx, call, result),
+        JsEvent::NativeWindowOpened { id, key, parent } => {
+            crate::window::register_native(cx, id, &key, parent);
+            Ok(())
+        }
+        JsEvent::NativeWindowClosed { id } => {
+            crate::window::unregister_native(cx, id);
+            Ok(())
+        }
     }
 }
 

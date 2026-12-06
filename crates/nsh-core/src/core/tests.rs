@@ -172,6 +172,9 @@ fn js_events<M: TextEngine>(c: &mut Core<M>) -> Vec<(NodeId, EventKind, EventPay
                         Err(e) => serde_json::json!({ "c": call, "e": e }),
                     },
                 ),
+                JsEvent::NativeWindowOpened { .. } | JsEvent::NativeWindowClosed { .. } => {
+                    return None;
+                }
             })
         })
         .collect()
@@ -67578,6 +67581,313 @@ mod cross_window_drag_and_reparenting {
             std::task::Poll::Ready(found) => assert_eq!(found, Some(ROOT_ID)),
             std::task::Poll::Pending => panic!("WindowAtScreenPoint answer should be ready"),
         }
+    }
+
+    #[test]
+    fn desktop_ordered_windows_emits_command_deduplicates_and_settles_js_and_rust() {
+        use std::future::Future as _;
+        use crate::desktop::{DesktopCommand, OpenWindow, WindowEvent, WindowOptions};
+        use crate::element::desktop::ordered_windows;
+
+        let mut c = core();
+        c.set_environment(Environment {
+            os: Os::Windows,
+            ..Default::default()
+        });
+        let win1: NodeId = 20;
+        let win2: NodeId = 22;
+        for (id, name) in [(win1, "main"), (win2, "panel")] {
+            let mut open = OpenWindow::default();
+            open.options = WindowOptions::new(name);
+            for op in [
+                Op::Create { id, tag: Tag::Modal },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                Op::Command {
+                    id,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+                },
+            ] {
+                c.apply(op).expect("open window");
+            }
+        }
+        let _ = c.commit();
+
+        // 1. Rust `ordered_windows()` emits DesktopCommand::OrderedWindows on ROOT_ID.
+        let answer = {
+            let _entered = c.components.runtime.enter();
+            ordered_windows()
+        };
+        c.run_component_tasks();
+        let batch = c.commit().expect("commit ordered_windows");
+        let rust_call = batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Command {
+                    id: ROOT_ID,
+                    command: Command::Desktop(cmd),
+                } => match cmd.as_ref() {
+                    DesktopCommand::OrderedWindows { call } => Some(*call),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("DesktopCommand::OrderedWindows emitted on ROOT_ID");
+        assert!(c.component_event(
+            ROOT_ID,
+            EventKind::Window,
+            &EventPayload::Window(Box::new(WindowEvent::OrderedWindows {
+                call: rust_call,
+                windows: vec![win2, win1, win2],
+            })),
+        ));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        match std::pin::pin!(answer).poll(&mut cx) {
+            std::task::Poll::Ready(ids) => assert_eq!(ids, vec![win2, win1]),
+            std::task::Poll::Pending => panic!("ordered_windows answer should be ready"),
+        }
+
+        // 2. JS `Op::OrderedWindows` emits DesktopCommand::OrderedWindows and settles JsEvent::Reply.
+        c.apply(Op::OrderedWindows { call: 99 }).expect("apply op");
+        let js_batch = c.commit().expect("commit js ordered_windows");
+        let js_call = js_batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Command {
+                    id: ROOT_ID,
+                    command: Command::Desktop(cmd),
+                } => match cmd.as_ref() {
+                    DesktopCommand::OrderedWindows { call } => Some(*call),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("JS DesktopCommand::OrderedWindows emitted");
+        assert!(c.component_event(
+            ROOT_ID,
+            EventKind::Window,
+            &EventPayload::Window(Box::new(WindowEvent::OrderedWindows {
+                call: js_call,
+                windows: vec![win1, win2],
+            })),
+        ));
+        c.run_component_tasks();
+        let _ = c.commit();
+        let mut events = Vec::new();
+        c.take_events(&mut events);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                crate::element::JsEvent::Reply {
+                    call: 99,
+                    result: Ok(_)
+                }
+            )),
+            "expected Reply Ok for call 99, got {events:?}"
+        );
+    }
+
+    #[test]
+    fn desktop_ordered_windows_non_desktop_and_timeout_fallback() {
+        use std::future::Future as _;
+        use crate::desktop::{DesktopCommand, OpenWindow, WindowOptions};
+        use crate::element::desktop::ordered_windows;
+
+        // 1. Non-desktop settles immediately with [ROOT_ID] and emits no DesktopCommand.
+        let mut mobile = core();
+        mobile.set_environment(Environment {
+            os: Os::Ios,
+            ..Default::default()
+        });
+        let mobile_answer = {
+            let _entered = mobile.components.runtime.enter();
+            ordered_windows()
+        };
+        mobile.run_component_tasks();
+        let batch = mobile.commit();
+        let emitted = batch.is_some_and(|b| {
+            b.items.iter().any(|item| {
+                matches!(
+                    item,
+                    MountItem::Command {
+                        command: Command::Desktop(cmd),
+                        ..
+                    } if matches!(cmd.as_ref(), DesktopCommand::OrderedWindows { .. })
+                )
+            })
+        });
+        assert!(!emitted, "non-desktop must not emit DesktopCommand::OrderedWindows");
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        match std::pin::pin!(mobile_answer).poll(&mut cx) {
+            std::task::Poll::Ready(ids) => assert_eq!(ids, vec![ROOT_ID]),
+            std::task::Poll::Pending => panic!("non-desktop ordered_windows must resolve immediately"),
+        }
+
+        // 2. Desktop timeout falls back to currently open windows in opening order.
+        let mut desktop = core();
+        desktop.set_environment(Environment {
+            os: Os::Windows,
+            ..Default::default()
+        });
+        let first: NodeId = 30;
+        let second: NodeId = 32;
+        for (id, name) in [(first, "main"), (second, "floater")] {
+            let mut open = OpenWindow::default();
+            open.options = WindowOptions::new(name);
+            for op in [
+                Op::Create { id, tag: Tag::Modal },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                Op::Command {
+                    id,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+                },
+            ] {
+                desktop.apply(op).expect("open window");
+            }
+        }
+        let _ = desktop.commit();
+
+        let timed_out_answer = {
+            let _entered = desktop.components.runtime.enter();
+            ordered_windows()
+        };
+        desktop.run_component_tasks();
+        let batch = desktop.commit().expect("commit ordered_windows");
+        let call = batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Command {
+                    id: ROOT_ID,
+                    command: Command::Desktop(cmd),
+                } => match cmd.as_ref() {
+                    DesktopCommand::OrderedWindows { call } => Some(*call),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("OrderedWindows command emitted");
+        desktop.timeout_ordered_windows(call);
+        match std::pin::pin!(timed_out_answer).poll(&mut cx) {
+            std::task::Poll::Ready(ids) => assert_eq!(ids, vec![first, second]),
+            std::task::Poll::Pending => panic!("timed out ordered_windows must settle"),
+        }
+    }
+
+    #[test]
+    fn desktop_native_window_emits_js_lifecycle_and_forwards_window_events() {
+        use std::cell::RefCell;
+
+        use crate::desktop::{
+            DesktopCommand, WindowEvent, WindowMode, WindowPlacement, WindowState,
+        };
+        use crate::element::desktop::window;
+
+        thread_local! {
+            static OPEN_SIG: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+            static RUST_SAW_STATE: Cell<bool> = const { Cell::new(false) };
+        }
+        RUST_SAW_STATE.with(|f| f.set(false));
+
+        #[component]
+        fn RustFloaterHost() -> impl IntoElement {
+            let open = signal(true);
+            OPEN_SIG.with(|slot| *slot.borrow_mut() = Some(open));
+            view().child(
+                window()
+                    .id("dock-floating-test-1")
+                    .open(move || open.get())
+                    .content(|| {
+                        let win = current_window();
+                        crate::element::effect(move || {
+                            if win.state().is_some() {
+                                RUST_SAW_STATE.with(|f| f.set(true));
+                            }
+                        });
+                        view()
+                    }),
+            )
+        }
+
+        let mut c = core();
+        c.set_environment(Environment {
+            os: Os::Windows,
+            ..Default::default()
+        });
+        c.mount_root(&Root::of::<RustFloaterHost>());
+        let batch = c.commit().unwrap();
+        let floater = batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Command {
+                    id,
+                    command: Command::Desktop(cmd),
+                } if matches!(cmd.as_ref(), DesktopCommand::OpenWindow(_)) => Some(*id),
+                _ => None,
+            })
+            .expect("Rust window opened");
+        assert_eq!(floater % 2, 1, "Rust window node id must be odd");
+
+        // Opening emits JsEvent::NativeWindowOpened with the window's id and string key.
+        let mut events = Vec::new();
+        c.take_events(&mut events);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                crate::element::JsEvent::NativeWindowOpened {
+                    id,
+                    key,
+                    parent: None,
+                } if *id == floater && key == "dock-floating-test-1"
+            )),
+            "expected NativeWindowOpened for {floater}, got {events:?}"
+        );
+
+        // Platform WindowEvent::State updates Rust listeners AND returns false so
+        // nsh-engine forwards the event to JS proxy handles too.
+        let bounds = Bounds::new(point(px(120.0), px(80.0)), size(px(400.0), px(300.0)));
+        let state = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+        let handled = c.component_event(
+            floater,
+            EventKind::Window,
+            &EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
+        );
+        assert!(
+            !handled,
+            "WindowEvent::State on a Rust-opened window must also forward to JS"
+        );
+        assert!(
+            RUST_SAW_STATE.with(|f| f.get()),
+            "Rust window listener must still receive WindowEvent::State"
+        );
+
+        // Closing the Rust window emits JsEvent::NativeWindowClosed.
+        {
+            let _entered = c.components.runtime.enter();
+            OPEN_SIG.with(|slot| slot.borrow().unwrap().set(false));
+        }
+        let _ = c.commit();
+        events.clear();
+        c.take_events(&mut events);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                crate::element::JsEvent::NativeWindowClosed { id } if *id == floater
+            )),
+            "expected NativeWindowClosed for {floater}, got {events:?}"
+        );
     }
 
     #[test]

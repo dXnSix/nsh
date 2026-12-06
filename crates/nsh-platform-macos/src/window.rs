@@ -907,6 +907,7 @@ pub(crate) fn command(
             point,
             exclude,
         } => window_at_screen_point(surface, *call, *point, exclude),
+        DesktopCommand::OrderedWindows { call } => ordered_windows(surface, *call),
         // Global screen coordinates handle cross-window dock drag natively on macOS;
         // other non-window commands are ignored here.
         _ => {}
@@ -974,6 +975,33 @@ fn window_at_screen_point(
             call,
             window: answer,
         })),
+    );
+}
+
+/// Answers `DesktopCommand::OrderedWindows` using AppKit's `NSApp.orderedWindows`
+/// (front-to-back) sorted into back-to-front stacking order via [`sort_back_to_front`].
+fn ordered_windows(surface: &Surface, call: CallId) {
+    let ordered = ordered_window_numbers(surface.mtm);
+    let mut items: Vec<(NSInteger, u64, NodeId)> = Vec::new();
+    if let Some(main) = surface.root.ns().window() {
+        items.push((main.windowNumber(), 0, ROOT_ID));
+    }
+    if let Ok(windows) = surface.windows.try_borrow() {
+        for (&id, w) in windows.iter() {
+            items.push((w.window.windowNumber(), w.opened, id));
+        }
+    }
+    sort_back_to_front(&mut items, &ordered);
+    let mut windows = Vec::with_capacity(items.len());
+    for (_, _, id) in items {
+        if !windows.contains(&id) {
+            windows.push(id);
+        }
+    }
+    surface.event(
+        ROOT_ID,
+        EventKind::Window,
+        EventPayload::Window(Box::new(WindowEvent::OrderedWindows { call, windows })),
     );
 }
 

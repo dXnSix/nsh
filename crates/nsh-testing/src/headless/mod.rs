@@ -8459,6 +8459,126 @@ mod tests {
         assert_eq!(state.bounds.origin, point(px(140.0), px(110.0)));
     }
 
+    #[cfg(feature = "bundle")]
+    #[derive(Clone, PartialEq, nsh_core::element::Props)]
+    struct RustFloatingBridgeProps {
+        #[prop(default)]
+        open: nsh_core::element::Prop<bool>,
+    }
+
+    #[cfg(feature = "bundle")]
+    #[component]
+    fn RustFloatingBridgeHost(props: RustFloatingBridgeProps) -> impl IntoElement {
+        use nsh_core::{
+            desktop::WindowPosition,
+            element::desktop::window,
+            geometry::size,
+        };
+        let open = props.open;
+        view().child(
+            window()
+                .id("dock-floating-bridge-1")
+                .open(move || open.get())
+                .default_position(WindowPosition::At(point(px(240.0), px(120.0))))
+                .default_size(size(px(360.0), px(220.0)))
+                .content(|| view().child(text("rust float"))),
+        )
+    }
+
+    #[cfg(feature = "bundle")]
+    #[test]
+    fn headless_windows_expose_rust_opened_desktop_window_to_js() {
+        let mut reg = nsh_core::element::Registry::ui_set("test/bridge");
+        reg.register::<RustFloatingBridgeHost>();
+        let described: Vec<nsh_core::element::description::SetDescription> =
+            nsh_core::element::Registry::served_sets(std::slice::from_ref(&reg))
+                .into_iter()
+                .map(Into::into)
+                .collect();
+
+        let source = r#"
+            import { mount, signal, View, Text } from "nsh";
+            import { Window, windows, orderedWindows, focusedWindow } from "nsh/desktop";
+            import { RustFloatingBridgeHost } from "test/bridge";
+
+            const openFloat = signal(true);
+            const status = signal("init");
+            const runCheck = async () => {
+                const winList = windows().map((w) => w.id).join(",");
+                const ref = Window.get("dock-floating-bridge-1");
+                const st = ref ? ref.state() : null;
+                const focusedBefore = focusedWindow();
+                const orderedBefore = (await orderedWindows()).map((w) => w.id).join(",");
+                let captureErr = "none";
+                if (ref) {
+                    ref.focus();
+                    try {
+                        await ref.capture({ rect: { origin: { x: 0, y: 0 }, size: { width: 50, height: 50 } } });
+                    } catch (e) {
+                        captureErr = String(e?.message ?? e);
+                    }
+                }
+                const orderedAfter = (await orderedWindows()).map((w) => w.id).join(",");
+                const focusedAfter = focusedWindow();
+                status.set(
+                    `wins=${winList}|before=${orderedBefore}:${focusedBefore?.id}|after=${orderedAfter}:${focusedAfter?.id}|pos=${st?.bounds.origin.x},${st?.bounds.origin.y}|cap=${captureErr.includes("headless")}`
+                );
+            };
+
+            mount(() =>
+                Window({
+                    id: "main",
+                    children: () =>
+                        View({
+                            children: [
+                                Text({ get children() { return status(); } }),
+                                View({
+                                    testID: "check-btn",
+                                    style: { width: 80, height: 30 },
+                                    onPress: () => { void runCheck(); },
+                                }),
+                                View({
+                                    testID: "close-btn",
+                                    style: { width: 80, height: 30 },
+                                    onPress: () => { openFloat.set(false); },
+                                }),
+                                View({
+                                    testID: "after-close-btn",
+                                    style: { width: 80, height: 30 },
+                                    onPress: () => {
+                                        const gone = Window.get("dock-floating-bridge-1") === null;
+                                        const ids = windows().map((w) => w.id).join(",");
+                                        status.set(`afterClose=${gone}|wins=${ids}`);
+                                    },
+                                }),
+                                RustFloatingBridgeHost({ get open() { return openFloat(); } }),
+                            ],
+                        }),
+                })
+            );
+        "#;
+        let bytecode = nsh_js::compile_bytecode_with(source, false, &described).unwrap();
+        let mut config = EngineConfig::new(nsh_engine::App::Js(
+            // SAFETY: compiled just now by this runtime.
+            unsafe { nsh_engine::Bundle::bytecode(bytecode) },
+        ));
+        config.environment.os = Os::Windows;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        config.ui_sets.push(reg);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+
+        app.press("id:check-btn").unwrap();
+        app.wait_for(
+            "wins=main,dock-floating-bridge-1|before=dock-floating-bridge-1,main:main|after=main,dock-floating-bridge-1:dock-floating-bridge-1|pos=240,120|cap=true",
+        )
+        .unwrap();
+
+        app.press("id:close-btn").unwrap();
+        app.press("id:after-close-btn").unwrap();
+        app.wait_for("afterClose=true|wins=main").unwrap();
+    }
+
     /// A gate a stalled engine waits at until the test opens it (30 s at
     /// most, so a failing test cannot hang the run).
     struct Gate {

@@ -94,6 +94,10 @@ enum How {
     /// tells the app (`onOpenChange`), and the reactive root its content
     /// rendered in (disposed when the window goes).
     Element { close: JsValue, owner: u32 },
+    /// A Rust-opened native window (`desktop::window()`, e.g. `<DockArea>`
+    /// floating windows) mirrored from `nsh-core` via `JsEvent::NativeWindowOpened`.
+    /// Owns no JS DOM node or reactive owner.
+    Native,
 }
 
 /// A window of the app's own while it is open.
@@ -172,6 +176,7 @@ impl Windows {
                 match w.how {
                     How::Opened { node, .. } => qjs::JS_FreeValue(raw, node),
                     How::Element { close, .. } => qjs::JS_FreeValue(raw, close),
+                    How::Native => {}
                 }
             }
             for l in self.listeners.get_mut().drain(..) {
@@ -972,7 +977,8 @@ pub(crate) fn platform_event(cx: *mut JsContext, id: NodeId, event: &WindowEvent
         | WindowEvent::Capture { .. }
         | WindowEvent::MoveDrag { .. }
         | WindowEvent::DockDrag { .. }
-        | WindowEvent::WindowAtScreenPoint { .. } => {}
+        | WindowEvent::WindowAtScreenPoint { .. }
+        | WindowEvent::OrderedWindows { .. } => {}
     }
     let r = reactive::finish_value(cx, UNDEFINED);
     if is_exception(r) {
@@ -986,6 +992,7 @@ fn close_own(cx: *mut JsContext, id: NodeId, cause: Option<WindowCloseCause>) ->
     enum Then {
         Opened(JsValue),
         Element(JsValue),
+        Native,
     }
     let then = {
         let list = windows(cx).list.borrow();
@@ -995,6 +1002,7 @@ fn close_own(cx: *mut JsContext, id: NodeId, cause: Option<WindowCloseCause>) ->
         match &w.how {
             How::Opened { node, .. } => Then::Opened(dup(cx, *node)),
             How::Element { close, .. } => Then::Element(dup(cx, *close)),
+            How::Native => Then::Native,
         }
     };
     match then {
@@ -1019,6 +1027,68 @@ fn close_own(cx: *mut JsContext, id: NodeId, cause: Option<WindowCloseCause>) ->
                 qjs::JS_EXCEPTION
             }
         }
+        Then::Native => {
+            if cause.is_none() {
+                // App JS called `win.close()` on a Rust-opened window: request
+                // close from the platform so Rust's `on_open_change` stays in sync.
+                match send(cx, id, DesktopCommand::Request(WindowRequest::Close)) {
+                    Ok(()) => UNDEFINED,
+                    Err(e) => e,
+                }
+            } else {
+                unregister(cx, id);
+                reactive::finish_value(cx, UNDEFINED)
+            }
+        }
+    }
+}
+
+/// Registers a proxy `WindowRef` for a Rust-opened `desktop::window()` node so
+/// JS `nsh/desktop` APIs (`windows()`, `orderedWindows()`, `Window.get()`,
+/// `focusedWindow()`, `state()`, `focus()`, `capture()`) see it natively.
+pub(crate) fn register_native(cx: *mut JsContext, id: NodeId, key: &str, parent: Option<NodeId>) {
+    if windows(cx).list.borrow().iter().any(|w| w.id == id) {
+        return;
+    }
+    let parent_handle = parent
+        .and_then(|p| handle_of(cx, p))
+        .unwrap_or(qjs::JS_NULL);
+    let handle = make_handle(cx, key, id, parent_handle);
+    free(cx, parent_handle);
+    let state = reactive::new_signal(cx, qjs::JS_NULL);
+    let zeros = title_bar_value(cx, &Edges::default());
+    let title_bar = reactive::new_signal(cx, zeros);
+    free(cx, zeros);
+    windows(cx).list.borrow_mut().push(Own {
+        key: key.to_owned(),
+        id,
+        handle,
+        state,
+        last: None,
+        title_bar,
+        how: How::Native,
+    });
+    bump(cx);
+    let r = reactive::finish_value(cx, UNDEFINED);
+    if is_exception(r) {
+        crate::web::js::report_exception(cx);
+    }
+}
+
+/// Unregisters a Rust-opened native window proxy when its root node closes.
+pub(crate) fn unregister_native(cx: *mut JsContext, id: NodeId) {
+    let is_native = windows(cx)
+        .list
+        .borrow()
+        .iter()
+        .any(|w| w.id == id && matches!(w.how, How::Native));
+    if !is_native {
+        return;
+    }
+    unregister(cx, id);
+    let r = reactive::finish_value(cx, UNDEFINED);
+    if is_exception(r) {
+        crate::web::js::report_exception(cx);
     }
 }
 
@@ -1060,6 +1130,7 @@ fn unregister(cx: *mut JsContext, id: NodeId) {
             // Its content's signals, effects and bindings go with it.
             reactive::dispose_owner(cx, owner);
         }
+        How::Native => {}
     }
 }
 
@@ -1763,6 +1834,100 @@ pub(crate) unsafe extern "C" fn all_windows(
     }
     handles.extend(windows(cx).list.borrow().iter().map(|w| dup(cx, w.handle)));
     // SAFETY: a new array taking the handles.
+    unsafe { qjs::JS_NewArrayFrom(cx, handles.len() as c_int, handles.as_mut_ptr()) }
+}
+
+/// `orderedWindows()`: the app's currently open windows in back-to-front OS
+/// stacking order (bottommost first, topmost last).
+pub(crate) unsafe extern "C" fn ordered_windows(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+) -> JsValue {
+    crate::web::js::rejecting(cx, ordered_windows_inner(cx))
+}
+
+fn ordered_windows_inner(cx: *mut JsContext) -> JsValue {
+    if !windows_supported(cx) {
+        let mut funcs = [UNDEFINED; 2];
+        // SAFETY: a new promise resolved immediately with the app's surface.
+        let promise = unsafe { qjs::JS_NewPromiseCapability(cx, funcs.as_mut_ptr()) };
+        if is_exception(promise) {
+            return promise;
+        }
+        free(cx, funcs[1]);
+        let mut handles: Vec<JsValue> = vec![main_ref(cx)];
+        handles.extend(windows(cx).list.borrow().iter().map(|w| dup(cx, w.handle)));
+        // SAFETY: a new array taking ownership of the handles.
+        let array =
+            unsafe { qjs::JS_NewArrayFrom(cx, handles.len() as c_int, handles.as_mut_ptr()) };
+        let _ = call(cx, funcs[0], &mut [array]);
+        free(cx, array);
+        free(cx, funcs[0]);
+        return promise;
+    }
+    let call_id = crate::components::next_call(cx);
+    let raw_promise = crate::components::promise(cx, call_id);
+    if is_exception(raw_promise) {
+        return raw_promise;
+    }
+    if let Err(e) = dom::push_op(cx, Op::OrderedWindows { call: call_id }) {
+        free(cx, raw_promise);
+        return e;
+    }
+    let then_fn = get(cx, raw_promise, c"then");
+    let mapper = reactive::new_function(cx, c"mapOrderedWindows", map_ordered_windows, 1);
+    let mut args = [mapper];
+    // SAFETY: `raw_promise` is a live Promise; `then` returns a new derived Promise.
+    let mapped = unsafe { qjs::JS_Call(cx, then_fn, raw_promise, 1, args.as_mut_ptr()) };
+    free(cx, mapper);
+    free(cx, then_fn);
+    free(cx, raw_promise);
+    mapped
+}
+
+/// Maps the `NodeId[]` settled by `Core` for `Op::OrderedWindows` into
+/// `WindowRef[]`, skipping closed windows, deduplicating, and appending any
+/// still-open window from `windows(cx).list` absent from the OS list.
+unsafe extern "C" fn map_ordered_windows(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let raw_ids = arg(argc, argv, 0);
+    let mut seen: Vec<NodeId> = Vec::new();
+    let mut handles: Vec<JsValue> = Vec::new();
+    // SAFETY: inline tag check on the resolved JS array.
+    if unsafe { qjs::JS_IsArray(raw_ids) } {
+        let mut len: i64 = 0;
+        // SAFETY: reads length of a live JS array.
+        unsafe { qjs::JS_GetLength(cx, raw_ids, &mut len) };
+        for i in 0..len.max(0) {
+            // SAFETY: reads owned element of a live JS array.
+            let elem = unsafe { qjs::JS_GetPropertyInt64(cx, raw_ids, i) };
+            let id = as_number(cx, elem)
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .map(|n| n as NodeId);
+            free(cx, elem);
+            let Some(id) = id else { continue };
+            if seen.contains(&id) {
+                continue;
+            }
+            if let Some(handle) = handle_of(cx, id) {
+                seen.push(id);
+                handles.push(handle);
+            }
+        }
+    }
+    for w in windows(cx).list.borrow().iter() {
+        if !seen.contains(&w.id) {
+            seen.push(w.id);
+            handles.push(dup(cx, w.handle));
+        }
+    }
+    // SAFETY: a new JS array taking ownership of every handle in `handles`.
     unsafe { qjs::JS_NewArrayFrom(cx, handles.len() as c_int, handles.as_mut_ptr()) }
 }
 
@@ -2651,6 +2816,275 @@ mod tests {
             }
             if (JSON.stringify(globalThis.__results) !== JSON.stringify([["a", "float-1"], ["b", null]])) {
                 throw new Error(`unexpected query results: ${JSON.stringify(globalThis.__results)}`);
+            }
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn desktop_ordered_windows_queues_op_maps_handles_skips_closed_and_appends_missing() {
+        let host = desktop_host();
+        host.eval_source(
+            r#"
+            import { mount, signal } from "nsh";
+            import { Window, orderedWindows } from "nsh/desktop";
+            import { element } from "nsh:rt";
+
+            globalThis.__openA = signal(true);
+            globalThis.__openC = signal(false);
+            mount(() => [
+                Window({ id: "main", children: () => element("view") }),
+                Window({
+                    id: "a",
+                    get open() { return globalThis.__openA(); },
+                    children: () => element("view"),
+                }),
+                Window({ id: "b", children: () => element("view") }),
+                Window({
+                    id: "c",
+                    get open() { return globalThis.__openC(); },
+                    children: () => element("view"),
+                }),
+            ]);
+            "#,
+        )
+        .unwrap();
+
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id_of = |wanted: &str| -> u32 {
+            ops.iter()
+                .find_map(|op| match op {
+                    Op::Command {
+                        id,
+                        command: Command::Desktop(cmd),
+                    } => match cmd.as_ref() {
+                        DesktopCommand::OpenWindow(open) if open.options.id == wanted => Some(*id),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("opened window id")
+        };
+        let main_id = id_of("main");
+        let a_id = id_of("a");
+        let b_id = id_of("b");
+
+        host.eval_source(
+            r#"
+            import { orderedWindows } from "nsh/desktop";
+            globalThis.__ordered = null;
+            orderedWindows().then((wins) => {
+                globalThis.__ordered = wins.map((w) => w.id);
+            });
+            "#,
+        )
+        .unwrap();
+
+        ops.clear();
+        host.take_ops(&mut ops);
+        let call = ops
+            .iter()
+            .find_map(|op| match op {
+                Op::OrderedWindows { call } => Some(*call),
+                _ => None,
+            })
+            .expect("Op::OrderedWindows queued");
+
+        // Close `a` and open `c` while the query is in flight.
+        host.eval_source(
+            r#"
+            globalThis.__openA.set(false);
+            globalThis.__openC.set(true);
+            "#,
+        )
+        .unwrap();
+
+        // Settle the core reply with duplicates, hidden ROOT_ID, and closed `a_id`.
+        host.deliver(nsh_core::element::JsEvent::Reply {
+            call,
+            result: Ok(Box::new(vec![b_id, a_id, b_id, ROOT_ID, main_id])),
+        });
+        host.run_jobs();
+
+        host.eval_source(
+            r#"
+            const got = JSON.stringify(globalThis.__ordered);
+            if (got !== '["b","main","c"]') {
+                throw new Error(`unexpected orderedWindows result: ${got}`);
+            }
+            "#,
+        )
+        .unwrap();
+
+        // Non-desktop resolves immediately with the app's single surface.
+        let mobile = Host::new().unwrap();
+        mobile.set_environment(&Environment {
+            os: Os::Ios,
+            idiom: Idiom::Phone,
+            ..Environment::default()
+        });
+        mobile
+            .eval_source(
+                r#"
+                import { orderedWindows } from "nsh/desktop";
+                globalThis.__mobileOrdered = null;
+                orderedWindows().then((wins) => {
+                    globalThis.__mobileOrdered = wins.map((w) => w.id);
+                });
+                "#,
+            )
+            .unwrap();
+        mobile.run_jobs();
+        mobile
+            .eval_source(
+                r#"
+                const got = JSON.stringify(globalThis.__mobileOrdered);
+                if (got !== '["main"]') {
+                    throw new Error(`unexpected mobile orderedWindows result: ${got}`);
+                }
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn desktop_native_windows_appear_in_ordered_windows_windows_get_focused_state_focus_capture_and_close()
+    {
+        let host = desktop_host();
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { Window } from "nsh/desktop";
+            import { element } from "nsh:rt";
+
+            mount(() => Window({ id: "main", children: () => element("view") }));
+            "#,
+        )
+        .unwrap();
+
+        let main_id = opened_window_id(&host, "main");
+        let rust_float_id: u32 = 101; // Odd node id allocated by Rust component expansion.
+
+        // Mirror a Rust-opened `<DockArea>` floating window into JS `nsh/desktop`.
+        host.deliver(nsh_core::element::JsEvent::NativeWindowOpened {
+            id: rust_float_id,
+            key: "dock-floating-studio-main-float-1".into(),
+            parent: Some(main_id),
+        });
+
+        let mut float_state = sample_state(420.0);
+        float_state.bounds = Bounds::new(
+            point(Points(300.0), Points(150.0)),
+            size(Points(420.0), Points(310.0)),
+        );
+        float_state.content_bounds = float_state.bounds;
+        float_state.focused = true;
+        host.dispatch_event(
+            rust_float_id,
+            EventKind::Window,
+            &EventPayload::Window(Box::new(WindowEvent::State(Box::new(float_state)))),
+        );
+
+        host.eval_source(
+            r#"
+            import { Window, windows, focusedWindow, orderedWindows } from "nsh/desktop";
+
+            const ids = windows().map((w) => w.id);
+            if (JSON.stringify(ids) !== '["main","dock-floating-studio-main-float-1"]') {
+                throw new Error(`unexpected windows(): ${JSON.stringify(ids)}`);
+            }
+            const ref = Window.get("dock-floating-studio-main-float-1");
+            if (!ref || ref.id !== "dock-floating-studio-main-float-1" || ref.main !== false) {
+                throw new Error("Window.get failed for Rust-opened window");
+            }
+            if (!ref.parent || ref.parent.id !== "main") {
+                throw new Error("expected Rust-opened window parent to resolve to main");
+            }
+            const st = ref.state();
+            if (!st || !st.visible || !st.focused || st.bounds.origin.x !== 300 || st.bounds.size.width !== 420 || st.scaleFactor !== 2) {
+                throw new Error(`unexpected Rust-opened window state: ${JSON.stringify(st)}`);
+            }
+            const focused = focusedWindow();
+            if (!focused || focused.id !== "dock-floating-studio-main-float-1") {
+                throw new Error(`unexpected focusedWindow(): ${focused?.id}`);
+            }
+
+            globalThis.__floatRef = ref;
+            globalThis.__ordered = null;
+            orderedWindows().then((list) => {
+                globalThis.__ordered = list.map((w) => w.id);
+            });
+            ref.focus();
+            globalThis.__capturePromise = ref.capture({
+                rect: { origin: { x: 5, y: 10 }, size: { width: 100, height: 80 } },
+            });
+            "#,
+        )
+        .unwrap();
+
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let ordered_call = ops
+            .iter()
+            .find_map(|op| match op {
+                Op::OrderedWindows { call } => Some(*call),
+                _ => None,
+            })
+            .expect("Op::OrderedWindows queued");
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                Op::Command {
+                    id,
+                    command: Command::Desktop(cmd),
+                } if *id == rust_float_id
+                    && matches!(cmd.as_ref(), DesktopCommand::Request(nsh_core::desktop::WindowRequest::Focus))
+            )),
+            "expected Focus request queued for Rust-opened window {rust_float_id}"
+        );
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                Op::CaptureWindow { id, rect: Some(_), .. } if *id == rust_float_id
+            )),
+            "expected Op::CaptureWindow queued for Rust-opened window {rust_float_id}"
+        );
+
+        // Resolve orderedWindows() with [main_id, rust_float_id].
+        host.deliver(nsh_core::element::JsEvent::Reply {
+            call: ordered_call,
+            result: Ok(Box::new(vec![main_id, rust_float_id])),
+        });
+        host.run_jobs();
+
+        host.eval_source(
+            r#"
+            const got = JSON.stringify(globalThis.__ordered);
+            if (got !== '["main","dock-floating-studio-main-float-1"]') {
+                throw new Error(`unexpected orderedWindows(): ${got}`);
+            }
+            "#,
+        )
+        .unwrap();
+
+        // Closing the Rust-opened window cleanly removes it without leaks or panics;
+        // duplicate NativeWindowClosed is a safe no-op.
+        host.deliver(nsh_core::element::JsEvent::NativeWindowClosed { id: rust_float_id });
+        host.deliver(nsh_core::element::JsEvent::NativeWindowClosed { id: rust_float_id });
+        host.eval_source(
+            r#"
+            import { Window, windows } from "nsh/desktop";
+            if (Window.get("dock-floating-studio-main-float-1") !== null) {
+                throw new Error("closed Rust window still present in Window.get");
+            }
+            if (globalThis.__floatRef.state() !== null) {
+                throw new Error("closed Rust window state must be null");
+            }
+            const ids = windows().map((w) => w.id);
+            if (JSON.stringify(ids) !== '["main"]') {
+                throw new Error(`unexpected windows() after close: ${JSON.stringify(ids)}`);
             }
             "#,
         )

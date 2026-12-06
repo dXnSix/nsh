@@ -170,6 +170,11 @@ pub(crate) enum Action {
         exclude: Vec<NodeId>,
         answer: AnswerSlot<Option<NodeId>>,
     },
+    /// Queries the app's currently open windows in back-to-front OS stacking
+    /// order; the ordered window root nodes resolve the slot.
+    OrderedWindows {
+        answer: AnswerSlot<Vec<NodeId>>,
+    },
     /// A notification's request ([`crate::notifications`]).
     Notification(NotificationAction),
     /// Reads whether the app launches at login (`None`) or turns it on
@@ -314,6 +319,8 @@ pub(crate) enum Action {
     WindowCaptureTimeout(u32),
     /// A `WindowAtScreenPoint` query's deadline passed.
     WindowAtScreenPointTimeout(crate::desktop::CallId),
+    /// An `OrderedWindows` query's deadline passed.
+    OrderedWindowsTimeout(crate::desktop::CallId),
     /// How long the node's transitions run with the styles of the commit
     /// the action goes out with; the time resolves the slot.
     TransitionTime(NodeId, AnswerSlot<std::time::Duration>),

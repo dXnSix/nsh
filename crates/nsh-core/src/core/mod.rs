@@ -2054,6 +2054,11 @@ pub struct Core<M: TextEngine> {
     /// The windows of the app's own, by the app's id: their root nodes,
     /// and whether their placement is kept.
     window_ids: rustc_hash::FxHashMap<String, (NodeId, bool)>,
+    /// Open window root nodes in opening order (fallback for `OrderedWindows`).
+    window_order: Vec<NodeId>,
+    /// Rust-opened window root nodes (`id % 2 == 1`, non-builtin) mirrored into
+    /// JS `nsh/desktop` via `JsEvent::NativeWindowOpened` / `NativeWindowClosed`.
+    native_windows: rustc_hash::FxHashSet<NodeId>,
     /// Explicit quit mode set by the app (`nsh.json` `application.quitMode`,
     /// `Application.setQuitMode`, [`Core::set_quit_mode`]); `None` until
     /// the app chooses one.
@@ -2162,6 +2167,8 @@ impl<M: TextEngine> Core<M> {
             denied: Default::default(),
             windows: Default::default(),
             window_ids: Default::default(),
+            window_order: Vec::new(),
+            native_windows: Default::default(),
             runs: Default::default(),
             folded: Default::default(),
             // Until the host or app sets one: a bare core keeps running
@@ -3429,6 +3436,10 @@ impl<M: TextEngine> Core<M> {
                 self.start_js_window_capture(id, call, rect);
                 Ok(())
             }
+            Op::OrderedWindows { call } => {
+                self.start_js_ordered_windows(call);
+                Ok(())
+            }
             Op::Rust(op) => {
                 self.run_rust(op);
                 Ok(())
@@ -3906,6 +3917,19 @@ impl<M: TextEngine> Core<M> {
                 );
                 self.window_ids
                     .insert(options.id.clone(), (id, options.restore_bounds));
+                self.window_order.retain(|&w| w != id);
+                self.window_order.push(id);
+                if id != ROOT_ID
+                    && id % 2 == 1
+                    && !options.builtin
+                    && self.native_windows.insert(id)
+                {
+                    self.events.push(crate::element::JsEvent::NativeWindowOpened {
+                        id,
+                        key: options.id.clone(),
+                        parent: open.parent,
+                    });
+                }
                 self.key_ancestry_dirty = true;
                 if !self.components.executor.keys.borrow().list.is_empty() {
                     self.components.executor.keys.borrow_mut().changed = true;
@@ -3956,6 +3980,11 @@ impl<M: TextEngine> Core<M> {
                 closed_implicit |= record.implicit;
             }
             self.window_ids.retain(|_, (node, _)| *node != id);
+            self.window_order.retain(|&w| w != id);
+            if self.native_windows.remove(&id) {
+                self.events
+                    .push(crate::element::JsEvent::NativeWindowClosed { id });
+            }
             // Its overlays' room goes with it: a node that takes its id
             // later is no window the platform told of.
             self.overlay_bounds.retain(|(root, _)| *root != id);
@@ -4847,6 +4876,7 @@ impl<M: TextEngine> Core<M> {
                                 | crate::desktop::DesktopCommand::StartDockDrag { .. }
                                 | crate::desktop::DesktopCommand::WindowAtScreenPoint { .. }
                                 | crate::desktop::DesktopCommand::ClosePopupMenu
+                                | crate::desktop::DesktopCommand::OrderedWindows { .. }
                                 | crate::desktop::DesktopCommand::SetMenuLabels(_)
                                 | crate::desktop::DesktopCommand::Request(
                                     crate::desktop::WindowRequest::SetContentSize { .. }

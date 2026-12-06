@@ -435,6 +435,10 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         crate::app_window::window_at_screen_point(surface, *call, *point, exclude);
         return;
     }
+    if let DesktopCommand::OrderedWindows { call } = command {
+        crate::app_window::ordered_windows(surface, *call);
+        return;
+    }
     if matches!(command, DesktopCommand::StartDockDrag { .. }) {
         // Global screen coordinates handle cross-window dock drag natively on Windows.
         return;
@@ -549,7 +553,9 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             crate::capture::capture_command(surface, ROOT_ID, hwnd, None, *id, *rect);
         }
         // Handled before the top-level guard above.
-        DesktopCommand::StartDockDrag { .. } | DesktopCommand::WindowAtScreenPoint { .. } => {}
+        DesktopCommand::StartDockDrag { .. }
+        | DesktopCommand::WindowAtScreenPoint { .. }
+        | DesktopCommand::OrderedWindows { .. } => {}
     }
 }
 

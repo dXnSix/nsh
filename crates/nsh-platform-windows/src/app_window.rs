@@ -675,6 +675,84 @@ fn window_at_screen_point_sync(
     cx.answer.flatten()
 }
 
+/// Orders `ours` (opening order: `(raw_hwnd, node_id)`) into back-to-front OS
+/// stacking order given `enum_front_to_back` (raw HWNDs visited front-to-back
+/// by `EnumWindows`). Deduplicates matches, reverses to back-to-front, and
+/// prepends any open window missed by `EnumWindows` in opening order at the back.
+fn resolve_ordered_windows_back_to_front(
+    enum_front_to_back: &[isize],
+    ours: &[(isize, NodeId)],
+) -> Vec<NodeId> {
+    let mut front_to_back: Vec<NodeId> = Vec::with_capacity(ours.len());
+    for &raw_hwnd in enum_front_to_back {
+        if let Some((_, id)) = ours.iter().find(|(h, _)| *h == raw_hwnd)
+            && !front_to_back.contains(id)
+        {
+            front_to_back.push(*id);
+        }
+    }
+    let mut back_to_front: Vec<NodeId> = Vec::with_capacity(ours.len());
+    for &(_, id) in ours {
+        if !front_to_back.contains(&id) && !back_to_front.contains(&id) {
+            back_to_front.push(id);
+        }
+    }
+    for id in front_to_back.into_iter().rev() {
+        if !back_to_front.contains(&id) {
+            back_to_front.push(id);
+        }
+    }
+    back_to_front
+}
+
+/// Answers `DesktopCommand::OrderedWindows` by walking top-level OS windows via
+/// `EnumWindows` (front-to-back) and reversing matched app windows into
+/// back-to-front stacking order.
+pub(crate) fn ordered_windows(surface: &Surface, call: CallId) {
+    let windows = ordered_windows_sync(surface);
+    report(
+        surface,
+        ROOT_ID,
+        WindowEvent::OrderedWindows { call, windows },
+    );
+}
+
+fn ordered_windows_sync(surface: &Surface) -> Vec<NodeId> {
+    let mut ours: Vec<(isize, NodeId)> = Vec::new();
+    let main_hwnd = surface.hwnd();
+    if crate::window_state::top_level(main_hwnd) {
+        ours.push((main_hwnd.0 as isize, ROOT_ID));
+    }
+    if let Ok(windows) = surface.windows.try_borrow() {
+        for w in windows.iter() {
+            ours.push((w.hwnd.0 as isize, w.id));
+        }
+    }
+    if ours.is_empty() {
+        return Vec::new();
+    }
+    struct EnumCx<'a> {
+        ours: &'a [(isize, NodeId)],
+        front_to_back: Vec<isize>,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        // SAFETY: `lparam` points to `EnumCx` on the stack for the duration of `EnumWindows`.
+        let cx = unsafe { &mut *(lparam.0 as *mut EnumCx<'_>) };
+        let raw = hwnd.0 as isize;
+        if cx.ours.iter().any(|(h, _)| *h == raw) {
+            cx.front_to_back.push(raw);
+        }
+        true.into()
+    }
+    let mut cx = EnumCx {
+        ours: &ours,
+        front_to_back: Vec::with_capacity(ours.len()),
+    };
+    // SAFETY: `visit` only dereferences `cx` during `EnumWindows`.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut cx as *mut _ as isize)) };
+    resolve_ordered_windows_back_to_front(&cx.front_to_back, &ours)
+}
+
 /// A desktop command addressed to dialog root `id`.
 pub(crate) fn command(
     surface: &Rc<Surface>,
@@ -687,6 +765,9 @@ pub(crate) fn command(
             return log::warn!("window: no view {id}");
         };
         return open(surface, view, open_window);
+    }
+    if let DesktopCommand::OrderedWindows { call } = command {
+        return ordered_windows(surface, *call);
     }
     let Some(window) = get(surface, id) else {
         if let DesktopCommand::CaptureWindow { id: req_id, .. } = command {
@@ -3620,5 +3701,23 @@ mod tests {
         close_all(surface);
         // SAFETY: destroying the test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn ordered_windows_reverses_front_to_back_deduplicates_and_prepends_unmatched() {
+        // Opening order: ROOT_ID (10), win_a (20), win_b (30), win_unmatched (40).
+        let ours = [(10, ROOT_ID), (20, 2), (30, 3), (40, 4)];
+        // EnumWindows visits front-to-back (topmost first): win_a (20) on top of
+        // win_b (30) on top of ROOT_ID (10), with foreign HWNDs and a duplicate 20.
+        let enum_front_to_back = [999, 20, 888, 30, 20, 10, 777];
+        assert_eq!(
+            resolve_ordered_windows_back_to_front(&enum_front_to_back, &ours),
+            vec![4, ROOT_ID, 3, 2]
+        );
+        // Empty EnumWindows falls back cleanly to opening order without dropping any window.
+        assert_eq!(
+            resolve_ordered_windows_back_to_front(&[], &ours),
+            vec![ROOT_ID, 2, 3, 4]
+        );
     }
 }

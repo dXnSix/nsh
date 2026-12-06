@@ -318,6 +318,12 @@ pub(crate) fn window_at_screen_point(
     )
 }
 
+/// Queries the app's currently open windows in back-to-front OS stacking order.
+pub(crate) fn ordered_windows() -> (Answer<Vec<crate::NodeId>>, Action) {
+    let (answer, slot) = Answer::new();
+    (answer, Action::OrderedWindows { answer: slot })
+}
+
 /// The color the user picks on the screen (none when cancelled).
 pub(crate) fn pick_screen_color() -> (Answer<Option<crate::Hsla>>, Action) {
     let (answer, slot) = Answer::new();

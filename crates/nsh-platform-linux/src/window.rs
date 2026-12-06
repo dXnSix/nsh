@@ -550,6 +550,9 @@ pub(crate) fn command(
         DesktopCommand::WindowAtScreenPoint { call, .. } => {
             answer_window_at_screen_point(surface, *call);
         }
+        DesktopCommand::OrderedWindows { call } => {
+            answer_ordered_windows(surface, *call);
+        }
         // Menus, the tray and shortcuts are the root's.
         _ => {}
     }
@@ -565,6 +568,37 @@ pub(crate) fn answer_window_at_screen_point(surface: &Surface, call: nsh_core::d
         surface,
         ROOT_ID,
         WindowEvent::WindowAtScreenPoint { call, window: None },
+    );
+}
+
+/// Answers [`DesktopCommand::OrderedWindows`] with deterministic back-to-front
+/// fallback order (main window first, secondary windows in opening order,
+/// currently focused window last). GTK 4 / Wayland does not expose global
+/// window stacking order.
+pub(crate) fn answer_ordered_windows(surface: &Surface, call: nsh_core::desktop::CallId) {
+    let mut entries: Vec<(NodeId, u64, bool)> = Vec::new();
+    if let Some(main) = main_window(surface) {
+        entries.push((ROOT_ID, 0, is_focused(&main)));
+    }
+    if let Ok(windows) = surface.windows.try_borrow() {
+        for (&id, w) in windows.iter() {
+            entries.push((id, w.opened, is_focused(&w.window)));
+        }
+    }
+    entries.sort_by_key(|&(id, opened, focused)| (focused, opened, id));
+    let mut ordered = Vec::with_capacity(entries.len());
+    for (id, _, _) in entries {
+        if !ordered.contains(&id) {
+            ordered.push(id);
+        }
+    }
+    report(
+        surface,
+        ROOT_ID,
+        WindowEvent::OrderedWindows {
+            call,
+            windows: ordered,
+        },
     );
 }
 

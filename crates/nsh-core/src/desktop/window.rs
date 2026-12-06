@@ -1203,6 +1203,15 @@ pub enum WindowEvent {
         /// The topmost matching app window root node, or `None`.
         window: Option<NodeId>,
     },
+    /// The platform's answer to [`super::DesktopCommand::OrderedWindows`]:
+    /// the app's currently open window root nodes in back-to-front OS stacking
+    /// order (bottommost first, topmost last). Consumed by the core.
+    OrderedWindows {
+        /// The request id echoed from [`super::DesktopCommand::OrderedWindows`].
+        call: CallId,
+        /// Currently open app window root nodes, bottommost first, topmost last.
+        windows: Vec<NodeId>,
+    },
 }
 
 /// A captured picture of a window's content area
