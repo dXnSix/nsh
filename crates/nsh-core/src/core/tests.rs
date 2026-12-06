@@ -67597,8 +67597,10 @@ mod cross_window_drag_and_reparenting {
         let win1: NodeId = 20;
         let win2: NodeId = 22;
         for (id, name) in [(win1, "main"), (win2, "panel")] {
-            let mut open = OpenWindow::default();
-            open.options = WindowOptions::new(name);
+            let open = OpenWindow {
+                options: WindowOptions::new(name),
+                ..Default::default()
+            };
             for op in [
                 Op::Create { id, tag: Tag::Modal },
                 Op::Insert {
@@ -67739,8 +67741,10 @@ mod cross_window_drag_and_reparenting {
         let first: NodeId = 30;
         let second: NodeId = 32;
         for (id, name) in [(first, "main"), (second, "floater")] {
-            let mut open = OpenWindow::default();
-            open.options = WindowOptions::new(name);
+            let open = OpenWindow {
+                options: WindowOptions::new(name),
+                ..Default::default()
+            };
             for op in [
                 Op::Create { id, tag: Tag::Modal },
                 Op::Insert {
