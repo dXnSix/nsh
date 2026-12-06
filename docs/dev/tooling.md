@@ -187,7 +187,12 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
 - Imported source directories and theme files (`nsh.json`'s `"theme"` and `"themeOverrides"`) outside the entry
   directory are watched too, using the last
   successful bundle's dependencies. The gallery and website demos share `examples/nsh-gallery-ui`; saving one of
-  its components or its theme rebuilds the app as saving a file inside the app does.
+  its components or its theme rebuilds the app as saving a file inside the app does. After a successful build,
+  `DevSession` filters file events against the bundle's recorded `watch_files` (plus app configuration `nsh.json` /
+  `nsh.lock`, `locales/` files, and the build's `import.meta.glob` patterns in `glob_patterns`, canonicalizing missing
+  paths from their nearest existing ancestor so deletions of imported files still rebuild) so unrelated scripts, design
+  data, or test fixtures in the same directory do not reload the app. After a build failure, filtering widens back to
+  directory-level source matching so creating a missing imported file recovers automatically.
 - The directories outside the app an `import.meta.glob` pattern searches (`nsh_bundler::Bundle::glob_dirs`: its
   leading part without a wildcard, with the pattern below it) are watched recursively by a watcher of their own
   (`dev::glob_watcher`), so a file the pattern matches added there, in a new directory too, rebuilds; it passes on
