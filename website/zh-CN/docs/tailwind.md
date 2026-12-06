@@ -268,6 +268,7 @@ view()
 | `shadow-<n>` | `shadow-<n>`，否则 `<n>` | `shadow` | `shadow-raised` |
 | `bg-<n>` | `background-image-<n>`，否则 `<n>` | `gradient` | `bg-hero` |
 | `(--name)`，Tailwind 4 的变量简写，以及 `(color:--name)`、`(length:--name)`、`(number:--name)`、`(family-name:--name)`、`(image:--name)` | `name` | 任意种类，在一个工具类可接受多种值时由提示标明；数值是以点为单位的长度，给 `scale`、`scale-x`、`scale-y` 时是倍数 | `bg-(--popover)`、`rounded-(--radius)`、`text-(length:--text-title)`、`ring-(length:--ring-width)`、`active:scale-(--press-scale)`、`font-(family-name:--font-mono)`、`bg-(image:--background-image-hero)` |
+| 任意值中的 `var(--name)`，也可跟在类型提示之后，即 Tailwind 4 简写的完整写法 | `name` | 与 `(--name)` 相同 | `rounded-[var(--radius)]`、`bg-[var(--primary)]`、`ring-[length:var(--ring-width)]` |
 
 - **带不带前缀都可以。** `rounded-card` 读取数值 `radius-card`；在不使用 Tailwind 前缀命名 token 的主题中，读取数值
   `card`；两者都有时带前缀的优先。长度的单位是点；`(number:--name)` 传入不带单位的数值。

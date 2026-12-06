@@ -125,6 +125,23 @@ computed as a row grows from growing with the rows (105 for 100 rows and 405 for
 `layouts_follow_the_parent_sizes_their_percentages_read` keeps percentage heights, minimums, maximums and padding
 following the parent's size.
 
+Table edits in a RichEditor walk only their table (`rich_editor/view/controller.rs`, 2026-12-03, Apple Silicon,
+release, against `496a76b0e`): a table inside the edit range no longer forces the whole document to be walked.
+The changed top-level span is walked as before; table entries are spliced in document order from the tables the
+walk records, replacing the entries whose positions lay in the pre-edit span; inconsistent positions still
+walk the whole document, as does any multi-block change touching a table; only single top-level blocks edited
+in place take the table incremental path. In `cargo test -p nsh-base --release bench_table_sync -- --ignored --nocapture
+--test-threads=1` the timings are the first edit's `sync_blocks` call alone, not a complete UI round trip. In an
+80-section document (20 rounds, typing one character in one table), the edit walked 1,920 blocks and took
+88.616 µs before; it now walks 19 blocks and takes 4.920–5.902 µs in warm runs. Typing in an ordinary paragraph
+between the tables is the control: 1 block, 2.231–2.354 µs. When the whole document is one 128×8 table there is
+no unchanged top-level block to keep, so synchronization falls back before collecting the old subtree; measured
+alternately with a direct full walk, both walk 2,049 blocks and overlap within noise (`sync_blocks`
+80.066–89.206 µs, direct full walk 79.297–88.549 µs). The regression tests compare the positions, block and
+table trees, table holders, text order, atoms and next ids with a full walk after typing, splitting, deleting,
+inserting, removing and spanning tables, including boxed and nested tables and enough size-changing edits to
+flush the lazy position shifts.
+
 A long RichEditor document's window (`rich_editor/view/render.rs`, `doc_blocks`, 2026-12-02, Apple Silicon,
 against `96838c858`): past 300 top-level blocks the view mounts the blocks near the viewport, a window computed from
 every top-level block's last frame. It was computed again on every `layout_rev`, which every frame and text line of
@@ -1529,6 +1546,16 @@ Headless Chromium over CDP, a published package (`nsh package --target web`), 20
   instead of resizing the canvas to each view and transferring it whole: ~0.1 ms a view (`drawShader`) instead of
   ~0.65 ms, and of ~1.6 ms with the screen effect, whose size the canvas took and gave back on every frame; the page
   without the screen effect ~0.3 ms of `shaderFrame` a frame instead of ~2 ms.
+- Switching to a dense screen with many new text styles (fonts and line heights) in one batch, 2026-12-06: the
+  reproduction app of issue #4661 (a sidebar and a list, then a schedule with ~34 new font and line height pairs),
+  headless Chromium at 1280×800 with the CPU slowed 4×, a trace of the switch and of the first mount, two interleaved
+  rounds of five runs (medians per round; layout counts are exact, times were taken on a loaded host). Text line
+  metrics are now measured once per batch, before the batch changes the page, instead of as each run is placed.
+  The switch: 261 → 171 `Layout`s, 9 → 2 of them over 50 dirty objects (a layout of much of the page),
+  `UpdateLayoutTree` 101 / 111 ms → 19 / 13 ms, longest task 512 / 574 ms → 316 / 246 ms. The first mount:
+  99 → 76 `Layout`s, 3 → 2 large ones, `UpdateLayoutTree` 26 / 41 ms → 19 / 19 ms, longest task 307 / 362 ms →
+  213 / 243 ms; its `Layout` total rose, 21 / 34 ms → 41 / 46 ms. Switching back measures nothing new (one layout
+  before and after).
 
 ## Linux startup memory budget
 

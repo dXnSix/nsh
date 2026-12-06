@@ -1992,10 +1992,17 @@
 				cb(null, result);
 			});
 		};
+		const randomUUID = () => {
+			const value = nativeCrypto.getRandomValues(/* @__PURE__ */ new Uint8Array(16));
+			value[6] = value[6] & 15 | 64;
+			value[8] = value[8] & 63 | 128;
+			const hex = Array.from(value, (byte) => byte.toString(16).padStart(2, "0")).join("");
+			return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+		};
 		const crypto = {
 			createHash: (name) => hash(name),
 			createHmac: (name, key) => hash(name, bytes(key)),
-			randomUUID: () => nativeCrypto.randomUUID(),
+			randomUUID: () => nativeCrypto.randomUUID ? nativeCrypto.randomUUID() : randomUUID(),
 			getRandomValues: (target) => nativeCrypto.getRandomValues(target),
 			randomBytes(n, cb) {
 				const result = () => randomFillSync(Buffer$1.alloc(size(n)));
@@ -2311,8 +2318,18 @@
 				const next = props.each ?? [], old = previous ?? [];
 				if (old.length && old !== next) {
 					let start = 0, end = old.length, nextEnd = next.length;
-					while (start < end && start < nextEnd && old[start] === next[start]) start++;
-					while (end > start && nextEnd > start && old[end - 1] === next[nextEnd - 1]) {
+					const keyed = typeof props.keyExtractor === "function";
+					const same = (i, j) => {
+						if (old[i] === next[j]) return true;
+						if (!keyed) return false;
+						try {
+							return props.keyExtractor(old[i], i) === props.keyExtractor(next[j], j);
+						} catch {
+							return false;
+						}
+					};
+					while (start < end && start < nextEnd && same(start, start)) start++;
+					while (end > start && nextEnd > start && same(end - 1, nextEnd - 1)) {
 						end--;
 						nextEnd--;
 					}
@@ -2457,6 +2474,7 @@
 								existing.index.set(first);
 								continue;
 							}
+							if (first >= reactive.untracked(() => state.items().length)) continue;
 							const entry = reactive.runWithOwner(state.owner, () => reactive.root((dispose) => {
 								const index = reactive.signal(first);
 								let previous;
@@ -2601,12 +2619,13 @@
 		}
 		slot(id) {
 			if (this.closed) throw new Error("the app was disposed");
+			id >>>= 0;
 			const slot = this.slots[id & INDEX_MASK];
 			if (!slot || slot.refs === 0 || slot.generation !== id >>> INDEX_BITS) throw new ReferenceError("a browser value was released");
 			return slot;
 		}
 		get(id) {
-			const slot = this.slot(id >>> 0);
+			const slot = this.slot(id);
 			const value = slot.weak ? slot.weak.deref() : slot.value;
 			if (slot.weak && value === void 0) throw new ReferenceError("a browser value was collected");
 			return value;
@@ -2699,6 +2718,7 @@
 			return Object.fromEntries(Object.entries(wasm).map(([name, value]) => [name, typeof value === "function" && name !== "nsh_browser_trace" ? (...args) => this.boundary(() => value(...args), () => wasm.nsh_browser_trace()) : value]));
 		}
 		retain(id) {
+			id >>>= 0;
 			this.slot(id).refs++;
 			return id;
 		}
@@ -2772,7 +2792,7 @@
 		imports(memory) {
 			const encoder = new TextEncoder();
 			const decoder = new TextDecoder();
-			const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr, length);
+			const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr >>> 0, length >>> 0);
 			const text = (ptr, length) => decoder.decode(bytes(ptr, length));
 			let scratch = /* @__PURE__ */ new Uint8Array(1024), view = new DataView(scratch.buffer);
 			let packed = -1, packedMode = 0, packedLength = 0, packing = false;
@@ -2824,6 +2844,9 @@
 				return at;
 			};
 			return { value: (op, a, b, c, number) => {
+				a >>>= 0;
+				b >>>= 0;
+				c >>>= 0;
 				try {
 					switch (op) {
 						case 0: {
@@ -3449,6 +3472,7 @@
 			"injectJavaScript",
 			"postMessage",
 			"insertText",
+			"commitComposition",
 			"sendInput",
 			"load",
 			"seek"
@@ -3606,11 +3630,13 @@
 			for (const key of Object.keys(next)) set(key, next[key]);
 		};
 		const dynamic = (value, depth = 0) => typeof value === "function" || depth < 64 && Array.isArray(value) && value.some((item) => dynamic(item, depth + 1));
-		const itemMemo = (fn) => reactive.computed(() => {
-			const value = fn();
-			return typeof value === "function" ? itemMemo(value) : value;
-		});
-		const memoize = (items) => items.length > 1 && items.some((item) => typeof item === "function") ? items.map((item) => typeof item === "function" ? itemMemo(item) : item) : items;
+		const itemEquals = (a, b) => !Array.isArray(a) && Object.is(a, b);
+		const memoize = (value, depth = 0) => {
+			if (typeof value === "function") return itemMemo(value);
+			if (depth < 64 && Array.isArray(value) && dynamic(value, depth)) return value.map((item) => memoize(item, depth + 1));
+			return value;
+		};
+		const itemMemo = (fn) => reactive.computed(() => memoize(fn()), { equals: itemEquals });
 		const insert = (parent, value, before = null) => {
 			let previous = [];
 			const show = (value) => {
@@ -4522,11 +4548,22 @@
 				]);
 			},
 			measureText(text) {
-				return { width: call(603, [
-					this.font,
+				const font = this.font, width = call(603, [
+					font,
 					this.fontVariantNumeric,
 					String(text)
-				]) };
+				]);
+				let extent = null;
+				const box = () => extent ??= call(606, [font]);
+				return {
+					width,
+					get fontBoundingBoxAscent() {
+						return box()[0];
+					},
+					get fontBoundingBoxDescent() {
+						return box()[1];
+					}
+				};
 			},
 			isPointInPath(...args) {
 				const path = isPath(args[0]) ? snapshot(args.shift()) : null;
@@ -5314,6 +5351,7 @@
 						"children",
 						"style",
 						"class",
+						"role",
 						"backdropStyle",
 						"backdropClass",
 						"backdropTestID",
@@ -5324,6 +5362,7 @@
 						"onCancel",
 						"onOpenChange"
 					]));
+					rt.bindProp(node, "role", () => props.role ?? "dialog");
 					const hasBackdrop = () => props.backdropClass != null || props.backdropStyle != null;
 					const slide = hasBackdrop() && (props.animation == null || props.animation === "slide") && props.style?.translate == null && !environment.api.reduceMotion();
 					if (slide) rt.prop(node, "animation", "fade");
@@ -5339,6 +5378,8 @@
 						rt.bindProp(view, "style", () => props.backdropStyle);
 						rt.bindProp(view, "testID", () => props.backdropTestID);
 						rt.prop(view, "onPress", () => close("backdropPress"));
+						rt.prop(view, "focusable", false);
+						rt.prop(view, "accessibilityElementsHidden", true);
 						return view;
 					});
 					const popup = rt.element("view");

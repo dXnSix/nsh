@@ -222,6 +222,7 @@ pub(crate) fn watch(surface: &Rc<Surface>, window: &gtk::Window) {
                 keycode,
                 modifiers,
                 crate::keyboard::layout(keys.current_event().as_ref()),
+                keys.current_event().as_ref(),
             );
         }
     });
@@ -490,6 +491,7 @@ pub(crate) fn observe_popovers(surface: &Rc<Surface>, widget: &gtk::Widget) {
                     keycode,
                     modifiers,
                     crate::keyboard::layout(keys.current_event().as_ref()),
+                    keys.current_event().as_ref(),
                 );
             }
         });
@@ -695,6 +697,7 @@ pub(crate) fn press(
         modifiers,
         crate::keyboard::KeyPhase::Down { repeat },
     );
+    key_event.timestamp = crate::input::event_time(surface, event);
     let captured = crate::keyboard::captures(surface, &view, &key_event, keycode, modifiers, group);
     // A typing key under a `captureKeys="text"` rule moves into its input
     // before any default: the input then receives this very key.
@@ -1564,6 +1567,7 @@ mod tests {
                 code,
                 gdk::ModifierType::empty(),
                 0,
+                None,
             );
             assert!(!crate::keyboard::held_key(&surface, code));
             down();
@@ -1920,6 +1924,7 @@ mod tests {
                 9,
                 gdk::ModifierType::empty(),
                 0,
+                None,
             );
             assert!(!crate::keyboard::held_key(&surface, 9));
             window.destroy();
