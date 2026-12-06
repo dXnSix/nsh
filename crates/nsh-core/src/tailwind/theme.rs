@@ -337,7 +337,6 @@ impl ClassTokens {
         let valid_suffix =
             |name: &str| !name.is_empty() && !name.ends_with('-') && !name.contains('/');
 
-<<<<<<< HEAD
         // First pass: serve every token under its full name into all rows
         // whose ValueType accepts it directly.
         for (tok, token) in &values {
@@ -345,88 +344,6 @@ impl ClassTokens {
             let mut serve_if_absent = |row: usize, name: &str| {
                 if valid_suffix(name) {
                     rows[row].entry(name.into()).or_insert_with(|| tok.clone());
-=======
-    /// The names of the colors, the numbers and the fonts.
-    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
-        self.colors
-            .keys()
-            .chain(self.numbers.keys())
-            .chain(self.fonts.keys())
-            .map(|n| &**n)
-    }
-
-    /// Whether `self` and `other` have the same names (only their values
-    /// may differ).
-    pub(crate) fn same_names(&self, other: &ClassTokens) -> bool {
-        self.colors.len() == other.colors.len()
-            && self.numbers.len() == other.numbers.len()
-            && self.fonts.len() == other.fonts.len()
-            && self.colors.keys().all(|k| other.colors.contains_key(k))
-            && self.numbers.keys().all(|k| other.numbers.contains_key(k))
-            && self.fonts.keys().all(|k| other.fonts.contains_key(k))
-    }
-
-    /// Whether `utility` is one of Tailwind's that a token replaces:
-    /// `font-sans` and `font-mono` when the theme has those fonts.
-    pub(crate) fn replaces(&self, utility: &str) -> bool {
-        self.fonts.contains_key(utility)
-    }
-
-    /// `utility` with its tokens replaced by their values in the light or
-    /// dark appearance, as arbitrary values: `bg-primary/50` is
-    /// `bg-[color:#171717ff]/50`, `rounded-(--radius)` and
-    /// `rounded-[var(--radius)]` are `rounded-[12px]`.
-    /// `None` when it names none, or one there is not.
-    pub(crate) fn substitute(&self, utility: &str, dark: bool) -> Option<String> {
-        let hex = |out: &mut String, c: &AdaptiveColor| {
-            let c = if dark { c.dark } else { c.light };
-            let _ = write!(out, "#{:08x}", Color::from(c).0);
-        };
-        if let Some(family) = self.fonts.get(utility) {
-            return Some(format!("font-[family-name:{}]", family.replace(' ', "_")));
-        }
-        if utility.contains('(') {
-            // `(--name)` and `(hint:--name)`, Tailwind 4's shorthand of
-            // `[var(--name)]`, and `var(--name)` inside an arbitrary value,
-            // whose other functions (`calc(`, `env(`) stay as written. A
-            // number is a length in pixels, except to the utilities that
-            // take a factor (`scale-(--press)`).
-            let factor = takes_factor(utility);
-            let mut out = String::with_capacity(utility.len() + 8);
-            let mut rest = utility;
-            let mut named = false;
-            while let Some(open) = rest.find('(') {
-                out.push_str(&rest[..open]);
-                let value = out.rfind('[').filter(|&at| !out[at..].contains(']'));
-                let is_var = out
-                    .strip_suffix("var")
-                    .is_some_and(|before| !before.ends_with(|c: char| c.is_ascii_alphanumeric()));
-                if value.is_some() && !is_var {
-                    out.push('(');
-                    rest = &rest[open + 1..];
-                    continue;
-                }
-                let close = open + rest[open..].find(')')?;
-                let inner = &rest[open + 1..close];
-                // `[hint:var(--name)]`: the hint written before it.
-                let written =
-                    value.and_then(|at| value_hint(&out[at + 1..out.len() - "var".len()]));
-                let (hint, var) = match (value, inner.split_once(':')) {
-                    (Some(_), _) => (written.as_deref(), inner),
-                    (None, Some((h, v))) => (Some(h), v),
-                    (None, None) => (None, inner),
-                };
-                let in_value = value.is_some();
-                let name = var.strip_prefix("--")?;
-                if in_value {
-                    out.truncate(out.len() - "var".len());
-                } else {
-                    out.push('[');
-                    if let Some(h) = hint {
-                        out.push_str(h);
-                        out.push(':');
-                    }
->>>>>>> upstream/main
                 }
             };
             match ty {
@@ -436,7 +353,6 @@ impl ClassTokens {
                         serve_if_absent(row, tok);
                     }
                 }
-<<<<<<< HEAD
                 ValueType::Typography => serve_if_absent(TEXT, tok),
                 ValueType::Font => serve_if_absent(FONT, tok),
                 ValueType::Shadow => serve_if_absent(SHADOW, tok),
@@ -446,16 +362,6 @@ impl ClassTokens {
                 ValueType::Gradient => serve_if_absent(BG_IMAGE, tok),
                 _ => {}
             }
-=======
-                if !in_value {
-                    out.push(']');
-                }
-                named = true;
-                rest = &rest[close + 1..];
-            }
-            out.push_str(rest);
-            return named.then_some(out);
->>>>>>> upstream/main
         }
 
         // Second pass: serve prefix-stripped aliases (e.g. `radius-default` ->

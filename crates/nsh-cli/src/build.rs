@@ -901,7 +901,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn assets_for_context_prunes_by_platform_and_brand_and_emits_pruned_manifest() {
         use std::collections::BTreeMap;
 
