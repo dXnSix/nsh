@@ -3930,7 +3930,7 @@ mod tests {
     #[test]
     fn resolve_popup_hwnd_prefers_owned_active_window_then_focused_then_main() {
         let null = HWND(std::ptr::null_mut());
-        let main = HWND(1 as *mut _);
+        let main = HWND(std::ptr::dangling_mut());
         let main_app = HWND(2 as *mut _);
         let floating = HWND(3 as *mut _);
         let foreign = HWND(99 as *mut _);
