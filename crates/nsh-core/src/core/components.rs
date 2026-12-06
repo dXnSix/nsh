@@ -1054,6 +1054,8 @@ pub(super) struct Components {
     pub(super) window_captures: super::window_capture::Captures,
     pub(super) window_at_point:
         FxHashMap<crate::desktop::CallId, (AnswerSlot<Option<NodeId>>, Task<()>)>,
+    pub(super) ordered_windows:
+        FxHashMap<crate::desktop::CallId, (AnswerSlot<Vec<NodeId>>, Task<()>)>,
     registry: Registry,
     /// The specs of the components made by type (not by name from the
     /// registry), one per type.
@@ -1403,6 +1405,7 @@ impl Default for Components {
             canvas_renders: Default::default(),
             window_captures: Default::default(),
             window_at_point: FxHashMap::default(),
+            ordered_windows: FxHashMap::default(),
             fetches: FxHashMap::default(),
             fetch_requests: Vec::new(),
             next_fetch: 1,
@@ -7728,6 +7731,7 @@ impl<M: TextEngine> Core<M> {
             Action::CanvasRenderTimeout(id) => self.timeout_canvas_render(id),
             Action::WindowCaptureTimeout(id) => self.timeout_window_capture(id),
             Action::WindowAtScreenPointTimeout(call) => self.timeout_window_at_screen_point(call),
+            Action::OrderedWindowsTimeout(call) => self.timeout_ordered_windows(call),
             Action::TransitionTime(id, answer) => {
                 self.components.transition_times.push((id, answer))
             }
@@ -8079,6 +8083,7 @@ impl<M: TextEngine> Core<M> {
                 exclude,
                 answer,
             } => self.start_window_at_screen_point(point, exclude, answer),
+            Action::OrderedWindows { answer } => self.start_ordered_windows(answer),
             Action::FileRequest(request, answer) => {
                 use crate::file_dialog::FileRequest;
                 if !self.components.environment.file_requests {
@@ -8686,6 +8691,100 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// `orderedWindows()` from JS: settles JS promise `call` with the back-to-front
+    /// open window root `NodeId`s.
+    pub(super) fn start_js_ordered_windows(&mut self, call: u32) {
+        use crate::element::{Answer, ToJs, task};
+        let (answer, slot) = Answer::new();
+        self.start_ordered_windows(slot);
+        let executor = Rc::downgrade(&self.components.executor);
+        task::spawn_raw(
+            &self.components.executor,
+            crate::ROOT_ID,
+            Box::pin(async move {
+                let ids = answer.await;
+                if let Some(executor) = executor.upgrade() {
+                    executor.act(Action::Return(call, Ok(Box::new(ids) as Box<dyn ToJs>)));
+                }
+            }),
+        );
+    }
+
+    /// Currently open window root `NodeId`s in opening order, used as fallback
+    /// when a platform does not answer [`DesktopCommand::OrderedWindows`] in time.
+    fn open_windows_fallback_order(&self) -> Vec<NodeId> {
+        let open: Vec<NodeId> = self
+            .window_order
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.windows.contains_key(&id)
+                    && self.key(id).is_ok_and(|k| {
+                        id == crate::ROOT_ID || self.nodes[k as usize].parent != NO_KEY
+                    })
+            })
+            .collect();
+        if open.is_empty() {
+            vec![crate::ROOT_ID]
+        } else {
+            open
+        }
+    }
+
+    /// Queries the platform for currently open windows in back-to-front OS
+    /// stacking order, resolving `answer` with `Vec<NodeId>`.
+    fn start_ordered_windows(&mut self, answer: AnswerSlot<Vec<NodeId>>) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT_CALL: AtomicU32 = AtomicU32::new(1);
+
+        let env = &self.components.environment;
+        if !env.os.is_desktop() || env.idiom == crate::platform::Idiom::Terminal {
+            answer.borrow_mut().deliver(vec![crate::ROOT_ID]);
+            return;
+        }
+        let call = loop {
+            let id = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                break id;
+            }
+        };
+        let deadline = crate::element::task::act_after(
+            &self.components.executor,
+            crate::ROOT_ID,
+            std::time::Duration::from_secs(5),
+            Action::OrderedWindowsTimeout(call),
+        );
+        self.components
+            .ordered_windows
+            .insert(call, (answer, deadline));
+        self.commands.push((
+            crate::ROOT_ID,
+            Command::Desktop(Box::new(crate::desktop::DesktopCommand::OrderedWindows {
+                call,
+            })),
+        ));
+    }
+
+    fn answer_ordered_windows(&mut self, call: crate::desktop::CallId, windows: &[NodeId]) {
+        if let Some((answer, _deadline)) = self.components.ordered_windows.remove(&call) {
+            let mut deduped = Vec::with_capacity(windows.len());
+            for &id in windows {
+                if !deduped.contains(&id) {
+                    deduped.push(id);
+                }
+            }
+            answer.borrow_mut().deliver(deduped);
+        }
+    }
+
+    pub(super) fn timeout_ordered_windows(&mut self, call: crate::desktop::CallId) {
+        if let Some((answer, _deadline)) = self.components.ordered_windows.remove(&call) {
+            answer
+                .borrow_mut()
+                .deliver(self.open_windows_fallback_order());
+        }
+    }
+
     /// Events the components handle before anything else: dialog answers
     /// (theirs never reach JS), insets of screens and modals.
     fn platform_event(&mut self, id: NodeId, kind: EventKind, payload: &EventPayload) -> bool {
@@ -8731,6 +8830,10 @@ impl<M: TextEngine> Core<M> {
                         }
                         crate::desktop::WindowEvent::WindowAtScreenPoint { call, window } => {
                             self.answer_window_at_screen_point(*call, *window);
+                            return true;
+                        }
+                        crate::desktop::WindowEvent::OrderedWindows { call, windows } => {
+                            self.answer_ordered_windows(*call, windows);
                             return true;
                         }
                         crate::desktop::WindowEvent::MoveDrag {

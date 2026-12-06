@@ -126,6 +126,15 @@ pub fn window_at_screen_point(
     super::ambient::window_at_screen_point(point, exclude)
 }
 
+/// Queries the app's currently open windows in back-to-front OS stacking order
+/// (bottommost first, topmost last). Falls back to opening order on platforms
+/// that do not expose global window stacking (e.g. Linux/Wayland) or off desktops.
+pub fn ordered_windows() -> Answer<Vec<crate::NodeId>> {
+    let (answer, action) = super::services::ordered_windows();
+    super::ambient::act(action);
+    answer
+}
+
 /// Whether the app can open native desktop windows of its own: requires a
 /// desktop OS, non-terminal idiom, and `capabilities.windows` granting at
 /// least normal or panel windows when an access policy is active.
@@ -1138,7 +1147,8 @@ impl IntoElement for Window {
                             WindowEvent::QuitRequest
                             | WindowEvent::Reopen
                             | WindowEvent::Capture { .. }
-                            | WindowEvent::WindowAtScreenPoint { .. } => {}
+                            | WindowEvent::WindowAtScreenPoint { .. }
+                            | WindowEvent::OrderedWindows { .. } => {}
                         }
                     }),
                 ));

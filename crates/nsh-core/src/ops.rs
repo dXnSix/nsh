@@ -4480,6 +4480,13 @@ pub enum Op {
         /// Optional crop region in window content logical points.
         rect: Option<Bounds<Points>>,
     },
+    /// `orderedWindows()`: query the app's currently open windows in
+    /// back-to-front OS stacking order; JS promise `call` settles with an
+    /// array of open window root `NodeId`s.
+    OrderedWindows {
+        /// The JS promise's call number.
+        call: u32,
+    },
     /// What a canvas draws (replaces the previous drawing).
     Draw {
         /// The canvas.

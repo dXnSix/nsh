@@ -235,6 +235,16 @@ impl Windows {
                     },
                 ));
             }
+            DesktopCommand::OrderedWindows { call } => {
+                let windows = self.ordered_windows();
+                self.reports.push(Report::Window(
+                    root,
+                    WindowEvent::OrderedWindows {
+                        call: *call,
+                        windows,
+                    },
+                ));
+            }
             _ => {}
         }
     }
@@ -320,6 +330,47 @@ impl Windows {
     fn raise(&mut self, root: NodeId) {
         self.z_order.retain(|&w| w != root);
         self.z_order.push(root);
+    }
+
+    /// Currently open app window roots in back-to-front stacking order
+    /// (bottommost first, topmost last), honoring window levels and
+    /// appending any open window absent from `self.z_order`.
+    pub(crate) fn ordered_windows(&self) -> Vec<NodeId> {
+        let level_rank = |root: NodeId| -> u8 {
+            let level = if root == ROOT_ID {
+                self.main_attributes.level
+            } else {
+                self.own
+                    .iter()
+                    .find(|w| w.root == root)
+                    .and_then(|w| w.attributes.level)
+            };
+            match level.unwrap_or_default() {
+                WindowLevel::DesktopIcon => 0,
+                WindowLevel::Normal => 1,
+                WindowLevel::Floating => 2,
+                WindowLevel::AboveDock => 3,
+            }
+        };
+        let is_open = |root: NodeId| -> bool {
+            root == ROOT_ID || self.own.iter().any(|w| w.root == root && !w.closed)
+        };
+        let mut out: Vec<NodeId> = Vec::with_capacity(self.own.len() + 1);
+        for &root in &self.z_order {
+            if is_open(root) && !out.contains(&root) {
+                out.push(root);
+            }
+        }
+        if !out.contains(&ROOT_ID) {
+            out.push(ROOT_ID);
+        }
+        for w in &self.own {
+            if !w.closed && !out.contains(&w.root) {
+                out.push(w.root);
+            }
+        }
+        out.sort_by_key(|&root| level_rank(root));
+        out
     }
 
     /// Topmost visible, non-minimized, hit-testable app window covering global
@@ -1087,5 +1138,36 @@ mod tests {
         w.move_drag(NOTES, DragPhase::End, point(px(180.0), px(210.0)), next, alt)
             .unwrap();
         assert_eq!(w.state(NOTES).unwrap().bounds, next);
+    }
+
+    #[test]
+    fn ordered_windows_returns_back_to_front_stacking_order_and_handles_focus_and_levels() {
+        let mut w = windows();
+        open(&mut w, NOTES, "notes", WindowKind::Normal);
+        open(&mut w, POPUP, "second", WindowKind::Normal);
+        assert_eq!(w.ordered_windows(), vec![ROOT_ID, NOTES, POPUP]);
+
+        // Focus the older secondary window (NOTES): it moves to the front (end).
+        w.command(NOTES, &DesktopCommand::Request(WindowRequest::Focus));
+        w.take_reports();
+        w.command(ROOT_ID, &DesktopCommand::OrderedWindows { call: 55 });
+        assert!(w.take_reports().contains(&Report::Window(
+            ROOT_ID,
+            WindowEvent::OrderedWindows {
+                call: 55,
+                windows: vec![ROOT_ID, POPUP, NOTES],
+            }
+        )));
+
+        // A floating-level window stays above normal windows even when main is focused.
+        let mut floating = WindowAttributes::default();
+        floating.level = Some(WindowLevel::Floating);
+        w.command(POPUP, &DesktopCommand::SetAttributes(Box::new(floating)));
+        w.command(ROOT_ID, &DesktopCommand::Request(WindowRequest::Focus));
+        assert_eq!(w.ordered_windows(), vec![NOTES, ROOT_ID, POPUP]);
+
+        // Closing a window excludes it from the result.
+        w.removed(NOTES);
+        assert_eq!(w.ordered_windows(), vec![ROOT_ID, POPUP]);
     }
 }

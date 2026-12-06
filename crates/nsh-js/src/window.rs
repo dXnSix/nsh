@@ -972,7 +972,8 @@ pub(crate) fn platform_event(cx: *mut JsContext, id: NodeId, event: &WindowEvent
         | WindowEvent::Capture { .. }
         | WindowEvent::MoveDrag { .. }
         | WindowEvent::DockDrag { .. }
-        | WindowEvent::WindowAtScreenPoint { .. } => {}
+        | WindowEvent::WindowAtScreenPoint { .. }
+        | WindowEvent::OrderedWindows { .. } => {}
     }
     let r = reactive::finish_value(cx, UNDEFINED);
     if is_exception(r) {
@@ -1766,6 +1767,100 @@ pub(crate) unsafe extern "C" fn all_windows(
     unsafe { qjs::JS_NewArrayFrom(cx, handles.len() as c_int, handles.as_mut_ptr()) }
 }
 
+/// `orderedWindows()`: the app's currently open windows in back-to-front OS
+/// stacking order (bottommost first, topmost last).
+pub(crate) unsafe extern "C" fn ordered_windows(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+) -> JsValue {
+    crate::web::js::rejecting(cx, ordered_windows_inner(cx))
+}
+
+fn ordered_windows_inner(cx: *mut JsContext) -> JsValue {
+    if !windows_supported(cx) {
+        let mut funcs = [UNDEFINED; 2];
+        // SAFETY: a new promise resolved immediately with the app's surface.
+        let promise = unsafe { qjs::JS_NewPromiseCapability(cx, funcs.as_mut_ptr()) };
+        if is_exception(promise) {
+            return promise;
+        }
+        free(cx, funcs[1]);
+        let mut handles: Vec<JsValue> = vec![main_ref(cx)];
+        handles.extend(windows(cx).list.borrow().iter().map(|w| dup(cx, w.handle)));
+        // SAFETY: a new array taking ownership of the handles.
+        let array =
+            unsafe { qjs::JS_NewArrayFrom(cx, handles.len() as c_int, handles.as_mut_ptr()) };
+        let _ = call(cx, funcs[0], &mut [array]);
+        free(cx, array);
+        free(cx, funcs[0]);
+        return promise;
+    }
+    let call_id = crate::components::next_call(cx);
+    let raw_promise = crate::components::promise(cx, call_id);
+    if is_exception(raw_promise) {
+        return raw_promise;
+    }
+    if let Err(e) = dom::push_op(cx, Op::OrderedWindows { call: call_id }) {
+        free(cx, raw_promise);
+        return e;
+    }
+    let then_fn = get(cx, raw_promise, c"then");
+    let mapper = reactive::new_function(cx, c"mapOrderedWindows", map_ordered_windows, 1);
+    let mut args = [mapper];
+    // SAFETY: `raw_promise` is a live Promise; `then` returns a new derived Promise.
+    let mapped = unsafe { qjs::JS_Call(cx, then_fn, raw_promise, 1, args.as_mut_ptr()) };
+    free(cx, mapper);
+    free(cx, then_fn);
+    free(cx, raw_promise);
+    mapped
+}
+
+/// Maps the `NodeId[]` settled by `Core` for `Op::OrderedWindows` into
+/// `WindowRef[]`, skipping closed windows, deduplicating, and appending any
+/// still-open window from `windows(cx).list` absent from the OS list.
+unsafe extern "C" fn map_ordered_windows(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let raw_ids = arg(argc, argv, 0);
+    let mut seen: Vec<NodeId> = Vec::new();
+    let mut handles: Vec<JsValue> = Vec::new();
+    // SAFETY: inline tag check on the resolved JS array.
+    if unsafe { qjs::JS_IsArray(raw_ids) } {
+        let mut len: i64 = 0;
+        // SAFETY: reads length of a live JS array.
+        unsafe { qjs::JS_GetLength(cx, raw_ids, &mut len) };
+        for i in 0..len.max(0) {
+            // SAFETY: reads owned element of a live JS array.
+            let elem = unsafe { qjs::JS_GetPropertyInt64(cx, raw_ids, i) };
+            let id = as_number(cx, elem)
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .map(|n| n as NodeId);
+            free(cx, elem);
+            let Some(id) = id else { continue };
+            if seen.contains(&id) {
+                continue;
+            }
+            if let Some(handle) = handle_of(cx, id) {
+                seen.push(id);
+                handles.push(handle);
+            }
+        }
+    }
+    for w in windows(cx).list.borrow().iter() {
+        if !seen.contains(&w.id) {
+            seen.push(w.id);
+            handles.push(dup(cx, w.handle));
+        }
+    }
+    // SAFETY: a new JS array taking ownership of every handle in `handles`.
+    unsafe { qjs::JS_NewArrayFrom(cx, handles.len() as c_int, handles.as_mut_ptr()) }
+}
+
 /// `focusedWindow()`: the window with the keyboard focus, or `null`
 /// (tracked).
 pub(crate) unsafe extern "C" fn focused_window(
@@ -2447,5 +2542,132 @@ mod tests {
             "#,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn desktop_ordered_windows_queues_op_maps_handles_skips_closed_and_appends_missing() {
+        let host = desktop_host();
+        host.eval_source(
+            r#"
+            import { mount, signal } from "nsh";
+            import { Window, orderedWindows } from "nsh/desktop";
+            import { element } from "nsh:rt";
+
+            globalThis.__openA = signal(true);
+            globalThis.__openC = signal(false);
+            mount(() => [
+                Window({ id: "main", children: () => element("view") }),
+                Window({
+                    id: "a",
+                    get open() { return globalThis.__openA(); },
+                    children: () => element("view"),
+                }),
+                Window({ id: "b", children: () => element("view") }),
+                Window({
+                    id: "c",
+                    get open() { return globalThis.__openC(); },
+                    children: () => element("view"),
+                }),
+            ]);
+            "#,
+        )
+        .unwrap();
+
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id_of = |wanted: &str| -> u32 {
+            ops.iter()
+                .find_map(|op| match op {
+                    Op::Command {
+                        id,
+                        command: Command::Desktop(cmd),
+                    } => match cmd.as_ref() {
+                        DesktopCommand::OpenWindow(open) if open.options.id == wanted => Some(*id),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("opened window id")
+        };
+        let main_id = id_of("main");
+        let a_id = id_of("a");
+        let b_id = id_of("b");
+
+        host.eval_source(
+            r#"
+            import { orderedWindows } from "nsh/desktop";
+            globalThis.__ordered = null;
+            orderedWindows().then((wins) => {
+                globalThis.__ordered = wins.map((w) => w.id);
+            });
+            "#,
+        )
+        .unwrap();
+
+        ops.clear();
+        host.take_ops(&mut ops);
+        let call = ops
+            .iter()
+            .find_map(|op| match op {
+                Op::OrderedWindows { call } => Some(*call),
+                _ => None,
+            })
+            .expect("Op::OrderedWindows queued");
+
+        // Close `a` and open `c` while the query is in flight.
+        host.eval_source(
+            r#"
+            globalThis.__openA.set(false);
+            globalThis.__openC.set(true);
+            "#,
+        )
+        .unwrap();
+
+        // Settle the core reply with duplicates, hidden ROOT_ID, and closed `a_id`.
+        host.deliver(nsh_core::element::JsEvent::Reply {
+            call,
+            result: Ok(Box::new(vec![b_id, a_id, b_id, ROOT_ID, main_id])),
+        });
+        host.run_jobs();
+
+        host.eval_source(
+            r#"
+            const got = JSON.stringify(globalThis.__ordered);
+            if (got !== '["b","main","c"]') {
+                throw new Error(`unexpected orderedWindows result: ${got}`);
+            }
+            "#,
+        )
+        .unwrap();
+
+        // Non-desktop resolves immediately with the app's single surface.
+        let mobile = Host::new().unwrap();
+        mobile.set_environment(&Environment {
+            os: Os::Ios,
+            idiom: Idiom::Phone,
+            ..Environment::default()
+        });
+        mobile
+            .eval_source(
+                r#"
+                import { orderedWindows } from "nsh/desktop";
+                globalThis.__mobileOrdered = null;
+                orderedWindows().then((wins) => {
+                    globalThis.__mobileOrdered = wins.map((w) => w.id);
+                });
+                "#,
+            )
+            .unwrap();
+        mobile.run_jobs();
+        mobile
+            .eval_source(
+                r#"
+                const got = JSON.stringify(globalThis.__mobileOrdered);
+                if (got !== '["main"]') {
+                    throw new Error(`unexpected mobile orderedWindows result: ${got}`);
+                }
+                "#,
+            )
+            .unwrap();
     }
 }

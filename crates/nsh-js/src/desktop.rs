@@ -1370,6 +1370,14 @@ pub(crate) const EXPORTS: &[Item] = &[
         ),
     ),
     (
+        "orderedWindows",
+        Export::Function(crate::window::ordered_windows, 0),
+        Ts::function(
+            "The app's currently open windows in back-to-front OS stacking order\n(bottommost first, topmost last). Falls back to opening order on platforms\nthat do not expose global window stacking (e.g. Linux/Wayland) or off desktops.",
+            &["(): Promise<WindowRef[]>"],
+        ),
+    ),
+    (
         "focusedWindow",
         Export::Function(crate::window::focused_window, 0),
         Ts::function(
@@ -1888,5 +1896,19 @@ mod tests {
         assert!(dts.contains("rect?: Bounds;"));
         assert!(dts.contains("export interface WindowCaptureImage"));
         assert!(dts.contains("scaleFactor: number;"));
+    }
+
+    #[test]
+    fn desktop_dts_declares_ordered_windows() {
+        let defs = crate::type_definitions(&[]);
+        let dts = defs
+            .iter()
+            .find(|(path, _)| path == "nsh/desktop.d.ts")
+            .map(|(_, content)| content.as_str())
+            .expect("nsh/desktop.d.ts generated");
+        assert!(
+            dts.contains("export declare function orderedWindows(): Promise<WindowRef[]>;"),
+            "missing orderedWindows declaration in nsh/desktop.d.ts"
+        );
     }
 }

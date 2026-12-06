@@ -956,7 +956,8 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         | DesktopCommand::SetAttributes(_)
         | DesktopCommand::Request(_)
         | DesktopCommand::CaptureWindow { .. }
-        | DesktopCommand::WindowAtScreenPoint { .. } => {
+        | DesktopCommand::WindowAtScreenPoint { .. }
+        | DesktopCommand::OrderedWindows { .. } => {
             crate::window::command(surface, ROOT_ID, None, command)
         }
         // As the Quit item: the standalone runner stops and returns, also

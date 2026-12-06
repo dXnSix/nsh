@@ -1521,6 +1521,13 @@ pub enum DesktopCommand {
         /// Window root nodes to ignore during hit-testing (e.g. dragged or ghost windows).
         exclude: Vec<NodeId>,
     },
+    /// Queries the app's currently open windows in back-to-front OS stacking
+    /// order (bottommost first, topmost last); the platform answers with
+    /// [`WindowEvent::OrderedWindows`] carrying `call`.
+    OrderedWindows {
+        /// Request id echoed in [`WindowEvent::OrderedWindows`].
+        call: CallId,
+    },
 }
 
 impl DesktopCommand {
