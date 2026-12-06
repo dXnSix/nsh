@@ -517,6 +517,20 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
             });
         }
     });
+    let parent_id = match target {
+        Target::Main => ROOT_ID,
+        Target::Own(id) => id,
+    };
+    let miniaturized = RcBlock::new(move |_: NonNull<NSNotification>| {
+        if let Some(surface) = Surface::with_key(key) {
+            crate::window::parent_miniaturized(&surface, parent_id);
+        }
+    });
+    let deminiaturized = RcBlock::new(move |_: NonNull<NSNotification>| {
+        if let Some(surface) = Surface::with_key(key) {
+            crate::window::parent_deminiaturized(&surface, parent_id);
+        }
+    });
     let center = NSNotificationCenter::defaultCenter();
     // SAFETY: immutable AppKit constants.
     let (changes, settling) = unsafe {
@@ -534,7 +548,7 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
             [NSWindowDidMoveNotification, NSWindowDidResizeNotification],
         )
     };
-    let mut observers = Vec::with_capacity(changes.len() + settling.len() + 6);
+    let mut observers = Vec::with_capacity(changes.len() + settling.len() + 8);
     let mut add = |name, block: &RcBlock<dyn Fn(NonNull<NSNotification>)>| {
         // SAFETY: AppKit posts these on the main thread, where the block
         // runs (no queue: at once, so the state is current after a
@@ -552,6 +566,8 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
     }
     // SAFETY: immutable AppKit constants.
     unsafe {
+        add(NSWindowDidMiniaturizeNotification, &miniaturized);
+        add(NSWindowDidDeminiaturizeNotification, &deminiaturized);
         add(NSWindowWillMoveNotification, &will_move_block);
         add(NSWindowDidMoveNotification, &did_move_live_block);
         add(NSWindowWillEnterFullScreenNotification, &will_enter);

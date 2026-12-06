@@ -103,6 +103,8 @@ mod nested_bounce;
 #[cfg(target_os = "macos")]
 mod nested_run_loop;
 #[cfg(target_os = "macos")]
+mod owned_window_ordering;
+#[cfg(target_os = "macos")]
 mod popover_input;
 #[cfg(target_os = "macos")]
 mod presenting;
@@ -341,6 +343,8 @@ fn main() {
                 nested_run_loop::run();
             } else if std::env::var_os("NSH_WINDOW_MODE_LAYOUT_CHECK_ONLY").is_some() {
                 window_mode_layout::run();
+            } else if std::env::var_os("NSH_OWNED_WINDOW_ORDERING_CHECK_ONLY").is_some() {
+                owned_window_ordering::run();
             } else if std::env::var_os("NSH_PRESENTING_CHECK_ONLY").is_some() {
                 presenting::run();
             } else if std::env::var_os("NSH_UNBOUND_ANIMATION_CHECK_ONLY").is_some() {
@@ -373,6 +377,7 @@ fn main() {
                 tray_owner::run();
                 tray_access::run();
                 window_blur::run();
+                owned_window_ordering::run();
                 window_frames::run();
                 window_layout::run();
                 window_mode_layout::run();
