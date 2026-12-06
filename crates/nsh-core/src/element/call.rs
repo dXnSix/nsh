@@ -212,6 +212,22 @@ pub enum JsEvent {
         /// The value or the rejection's message.
         result: JsResult,
     },
+    /// A Rust component opened a native window of its own (`desktop::window()`),
+    /// mirrored into JS `nsh/desktop` (`windows()`, `orderedWindows()`,
+    /// `Window.get()`, `focusedWindow()`, `state()`, `focus()`, `capture()`).
+    NativeWindowOpened {
+        /// The window's root node (odd id).
+        id: NodeId,
+        /// The app's string id for the window (e.g. `"dock-floating-..."`).
+        key: String,
+        /// Its parent window's root node, if owned by another window.
+        parent: Option<NodeId>,
+    },
+    /// A Rust-opened native window closed (its root node left the tree).
+    NativeWindowClosed {
+        /// The window's root node.
+        id: NodeId,
+    },
 }
 
 impl fmt::Debug for JsEvent {
@@ -231,6 +247,10 @@ impl fmt::Debug for JsEvent {
             JsEvent::Unrender { host, prop, key } => write!(f, "Unrender({host}, {prop}, {key})"),
             JsEvent::Rows(ids) => write!(f, "Rows({ids:?})"),
             JsEvent::Reply { call, result } => write!(f, "Reply({call}, ok: {})", result.is_ok()),
+            JsEvent::NativeWindowOpened { id, key, parent } => {
+                write!(f, "NativeWindowOpened({id}, {key:?}, parent: {parent:?})")
+            }
+            JsEvent::NativeWindowClosed { id } => write!(f, "NativeWindowClosed({id})"),
         }
     }
 }

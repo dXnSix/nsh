@@ -7108,7 +7108,11 @@ impl<M: TextEngine> Core<M> {
             self.handle(host, id, kind, payload);
         }
         // The core's nodes (odd ids) are the components': JS does not know
-        // them.
+        // them — except Rust-opened desktop windows, whose platform WindowEvents
+        // mirror into JS `nsh/desktop` proxy handles after Rust listeners run.
+        if kind == EventKind::Window && self.native_windows.contains(&id) {
+            return false;
+        }
         (slot_of.is_some() || owner.is_some()) && id % 2 == 1
     }
 

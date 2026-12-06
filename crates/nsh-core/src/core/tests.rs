@@ -172,6 +172,9 @@ fn js_events<M: TextEngine>(c: &mut Core<M>) -> Vec<(NodeId, EventKind, EventPay
                         Err(e) => serde_json::json!({ "c": call, "e": e }),
                     },
                 ),
+                JsEvent::NativeWindowOpened { .. } | JsEvent::NativeWindowClosed { .. } => {
+                    return None;
+                }
             })
         })
         .collect()
@@ -67111,6 +67114,111 @@ mod cross_window_drag_and_reparenting {
             std::task::Poll::Ready(ids) => assert_eq!(ids, vec![first, second]),
             std::task::Poll::Pending => panic!("timed out ordered_windows must settle"),
         }
+    }
+
+    #[test]
+    fn desktop_native_window_emits_js_lifecycle_and_forwards_window_events() {
+        use std::cell::RefCell;
+
+        use crate::desktop::{
+            DesktopCommand, WindowEvent, WindowMode, WindowPlacement, WindowState,
+        };
+        use crate::element::desktop::window;
+
+        thread_local! {
+            static OPEN_SIG: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+            static RUST_SAW_STATE: Cell<bool> = const { Cell::new(false) };
+        }
+        RUST_SAW_STATE.with(|f| f.set(false));
+
+        #[component]
+        fn RustFloaterHost() -> impl IntoElement {
+            let open = signal(true);
+            OPEN_SIG.with(|slot| *slot.borrow_mut() = Some(open));
+            view().child(
+                window()
+                    .id("dock-floating-test-1")
+                    .open(move || open.get())
+                    .content(|| {
+                        let win = current_window();
+                        crate::element::effect(move || {
+                            if win.state().is_some() {
+                                RUST_SAW_STATE.with(|f| f.set(true));
+                            }
+                        });
+                        view()
+                    }),
+            )
+        }
+
+        let mut c = core();
+        c.set_environment(Environment {
+            os: Os::Windows,
+            ..Default::default()
+        });
+        c.mount_root(&Root::of::<RustFloaterHost>());
+        let batch = c.commit().unwrap();
+        let floater = batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Command {
+                    id,
+                    command: Command::Desktop(cmd),
+                } if matches!(cmd.as_ref(), DesktopCommand::OpenWindow(_)) => Some(*id),
+                _ => None,
+            })
+            .expect("Rust window opened");
+        assert_eq!(floater % 2, 1, "Rust window node id must be odd");
+
+        // Opening emits JsEvent::NativeWindowOpened with the window's id and string key.
+        let mut events = Vec::new();
+        c.take_events(&mut events);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                crate::element::JsEvent::NativeWindowOpened {
+                    id,
+                    key,
+                    parent: None,
+                } if *id == floater && key == "dock-floating-test-1"
+            )),
+            "expected NativeWindowOpened for {floater}, got {events:?}"
+        );
+
+        // Platform WindowEvent::State updates Rust listeners AND returns false so
+        // nsh-engine forwards the event to JS proxy handles too.
+        let bounds = Bounds::new(point(px(120.0), px(80.0)), size(px(400.0), px(300.0)));
+        let state = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+        let handled = c.component_event(
+            floater,
+            EventKind::Window,
+            &EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
+        );
+        assert!(
+            !handled,
+            "WindowEvent::State on a Rust-opened window must also forward to JS"
+        );
+        assert!(
+            RUST_SAW_STATE.with(|f| f.get()),
+            "Rust window listener must still receive WindowEvent::State"
+        );
+
+        // Closing the Rust window emits JsEvent::NativeWindowClosed.
+        {
+            let _entered = c.components.runtime.enter();
+            OPEN_SIG.with(|slot| slot.borrow().unwrap().set(false));
+        }
+        let _ = c.commit();
+        events.clear();
+        c.take_events(&mut events);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                crate::element::JsEvent::NativeWindowClosed { id } if *id == floater
+            )),
+            "expected NativeWindowClosed for {floater}, got {events:?}"
+        );
     }
 
     #[test]
