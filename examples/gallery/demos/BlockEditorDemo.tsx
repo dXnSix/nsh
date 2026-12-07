@@ -164,10 +164,10 @@ const column = defineExtension({
 
 /** The colors text takes (the `textStyle` mark's `color`), each a class of the theme's or Tailwind's palette. */
 const TEXT_COLORS: { name: string; label: string; class: string }[] = [
-  { name: "gray", label: "Gray", class: "text-muted-foreground" },
-  { name: "red", label: "Red", class: "text-down" },
+  { name: "gray", label: "Gray", class: "text-zinc-500" },
+  { name: "red", label: "Red", class: "text-red-500" },
   { name: "orange", label: "Orange", class: "text-amber-500" },
-  { name: "green", label: "Green", class: "text-up" },
+  { name: "green", label: "Green", class: "text-emerald-500" },
   { name: "blue", label: "Blue", class: "text-sky-500" },
   { name: "purple", label: "Purple", class: "text-violet-500" },
 ];

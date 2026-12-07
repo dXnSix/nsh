@@ -1867,23 +1867,15 @@ fn asset_uris_resolve_in_the_first_directory_that_has_the_file(cx: &mut TestAppC
 }
 
 /// A box drawn in the token `primary` and a focused field showing `LABEL`
-/// and the tokens `primary` and `secondary` of the app's own theme
-/// document (`setTheme`) as the app reads them.
+/// and the tokens `primary` and `accent` installed on the surface.
 const THEMED_FIELD: &str = r##"
-import { mount, setTheme, token, View } from "nsh";
+import { mount, token, View } from "nsh";
 import { Input } from "nsh/base";
 
-setTheme({
-  tokens: {
-    background: { kind: "color", value: "#fafafa" },
-    primary: { kind: "color", value: "#111111" },
-    secondary: { kind: "color", value: "#222222" },
-  },
-});
 mount(() => (
   <View style={{ flex: 1 }}>
     <View class="h-10 w-10 bg-primary" />
-    <Input autoFocus value={`LABEL ${token("primary")} ${token("secondary")}`} style={{ height: 30 }} />
+    <Input autoFocus value={`LABEL ${token("primary")} ${token("accent")}`} style={{ height: 30 }} />
   </View>
 ));
 "##;

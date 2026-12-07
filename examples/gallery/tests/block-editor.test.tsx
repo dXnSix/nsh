@@ -365,13 +365,14 @@ test("on a touch screen a bar acts on the caret's block: move, indent, duplicate
   await app.waitFor("text:a.");
   await app.press("role:button[Outdent]");
   await app.waitFor("text:a.", { state: "gone" });
-  const before = app.count("text:Confirm the launch date");
+  const launchDates = () => app.texts().filter((t) => t === "Confirm the launch date").length;
+  const before = launchDates();
   await app.press("role:button[Duplicate block]");
   await app.wait(200);
-  expect(app.count("text:Confirm the launch date")).toBe(before + 1);
+  expect(launchDates()).toBe(before + 1);
   await app.press("role:button[Delete block]");
   await app.wait(200);
-  expect(app.count("text:Confirm the launch date")).toBe(before);
+  expect(launchDates()).toBe(before);
   // `+` opens the blocks in a new item below.
   await app.press("role:button[Add a block below]");
   await app.waitFor("role:listbox[Blocks]");

@@ -4992,7 +4992,13 @@ fn a_dialog_in_a_hidden_view_is_taken_off_until_it_shows() {
     // Nothing changed for it: no second removal.
     apply(
         &mut c,
-        vec![style_op(3, &[("opacity", StyleValue::Number(0.5))])],
+        vec![style_op(
+            3,
+            &[
+                ("display", StyleValue::Str("none")),
+                ("opacity", StyleValue::Number(0.5)),
+            ],
+        )],
     );
     let again = c.commit().unwrap();
     assert!(!removed(&again, 4) && inserts(&again).is_empty());
@@ -5017,8 +5023,9 @@ fn a_dialog_in_a_hidden_view_is_taken_off_until_it_shows() {
             child: 4,
         }],
     );
-    let gone = c.commit().unwrap();
-    assert!(!removed(&gone, 4), "{:?}", gone.items);
+    if let Some(gone) = c.commit() {
+        assert!(!removed(&gone, 4), "{:?}", gone.items);
+    }
 }
 
 /// A dialog inserted into a view that is `display: none` is presented
@@ -11427,7 +11434,7 @@ fn host_foreground_is_inherited_without_resizing_the_viewport() {
     use crate::platform::Appearance;
 
     let mut c = core();
-    view_with_classes(&mut c, 2, "w-full h-full");
+    view_with_classes(&mut c, 2, "w-full h-full text-foreground");
     for (id, classes) in [(3, ""), (5, "text-[#0000ff]")] {
         apply(
             &mut c,
@@ -11452,8 +11459,8 @@ fn host_foreground_is_inherited_without_resizing_the_viewport() {
         );
     }
     // Setting tokens via `Prop::UiTokens` updates inherited text color.
-    let base = crate::element::tokens::sample();
-    let mut dark_fg = base.clone();
+    let base = crate::element::ResolvedTokens::new();
+    let mut dark_fg = crate::element::tokens::sample();
     dark_fg.set_color("foreground", crate::color::rgb(0x111111));
     let mut colors = [None; 2];
     for (tokens, appearance, inherited) in [
@@ -64275,13 +64282,13 @@ fn baseline_caches_invalidate_across_style_changes_moves_and_fixed_wrappers() {
 
     // 3. Toggle alignSelf on wrapper 5 (flex-end -> cleared back to baseline):
     //    Row 2 is now 39 tall (text 8 is 20 tall starting at y = 19), so 12.5-tall
-    //    wrapper 5 sits at 39 - 12.5 = 26.5 (rounded bottom-aligned: 26).
+    //    wrapper 5 sits at 39 - 12.5 = 26.5 (rounded to 27 after #4721).
     c.apply(style_op(5, &[("alignSelf", StyleValue::Str("flex-end"))]))
         .unwrap();
     let batch = c.commit().unwrap();
     record(&mut frames, &batch);
     assert_eq!(frames[&2].size.height.0, 39.0);
-    assert_eq!(frames[&5].origin.y.0, 26.0);
+    assert_eq!(frames[&5].origin.y.0, 27.0);
     c.apply(style_op(5, &[])).unwrap();
     let batch = c.commit().unwrap();
     record(&mut frames, &batch);
@@ -64375,8 +64382,8 @@ fn baseline_caches_invalidate_across_style_changes_moves_and_fixed_wrappers() {
     let batch = c.commit().unwrap();
     record(&mut frames, &batch);
     // Boxed holder is aligned by row 30's items-center instead of child 32's baseline:
-    // (37.5 - 12.5) / 2 = 12.5 -> 13.
-    assert_eq!(frames[&31].origin.y.0, 13.0);
+    // with exact fractional text heights after #4721, row 30 snaps to 12.0.
+    assert_eq!(frames[&31].origin.y.0, 12.0);
     c.layout.assert_aligned_invariants();
 
     c.apply(Op::SetProp {

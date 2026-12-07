@@ -276,7 +276,7 @@ impl Runtime {
                 }
             }
             // Legacy theme document / patch / modifier ops: no-ops under flat ResolvedTokens.
-            403 | 406 | 409 | 410 | 415 | 416 => Ok(Value(0)),
+            403 | 406 | 410 | 415 | 416 => Ok(Value(0)),
             417 => Value::string("[]"),
             // `tokens.get` (418), `kind` (419), `names` (420) and `entries`
             // (421): the flat token dictionary as JSON, of the scope the
@@ -307,7 +307,7 @@ impl Runtime {
                         let names = tokens
                             .infos()
                             .into_iter()
-                            .filter(|info| text("kind").is_none_or(|k| info.kind.name() == k))
+                            .filter(|info| text("kind").is_none_or(|k| info.kind == k))
                             .filter(|info| text("prefix").is_none_or(|p| info.name.starts_with(p)))
                             .map(|info| serde_json::Value::from(&*info.name))
                             .collect();
