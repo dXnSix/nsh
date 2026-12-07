@@ -99,6 +99,51 @@ pub(crate) enum Start {
     Forwarded,
 }
 
+/// How [`start`] coordinates with an existing instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartAction {
+    /// Run independently without creating/checking the single-instance mutex.
+    RunIndependent,
+    /// Run as the primary (or an additional multi-instance) process.
+    Run,
+    /// Forward the whole launch to the running single instance.
+    ForwardInstance,
+    /// Forward launch URLs or files to the running instance.
+    ForwardLinks,
+}
+
+/// Whether `NSH_NEW_INSTANCE` asks for an independent secondary process.
+fn is_new_instance_env(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1" || v == "true")
+}
+
+/// Whether this launch should bypass single-instance mutex coordination and
+/// forwarding: `NSH_NEW_INSTANCE` is truthy and no matching scheme URL or file
+/// argument was passed on the command line.
+fn should_skip_single_instance(new_instance: bool, has_launch_urls: bool) -> bool {
+    new_instance && !has_launch_urls
+}
+
+/// Decides whether this launch runs independently, runs normally, or forwards
+/// to an existing instance.
+fn decide_start(
+    first: bool,
+    single_instance: bool,
+    has_launch_urls: bool,
+    new_instance: bool,
+) -> StartAction {
+    if should_skip_single_instance(new_instance, has_launch_urls) {
+        return StartAction::RunIndependent;
+    }
+    if !first && single_instance {
+        StartAction::ForwardInstance
+    } else if !first && has_launch_urls {
+        StartAction::ForwardLinks
+    } else {
+        StartAction::Run
+    }
+}
+
 /// Registers `schemes` and `file_types` for the app `id` named `name`,
 /// reads the launch's URLs and files and, when an instance of the app
 /// already runs, forwards them to it, or with `single_instance` the whole
@@ -131,6 +176,10 @@ pub(crate) fn start(
         .skip(1)
         .filter_map(|arg| launch_url(&arg, cwd.as_deref(), schemes, file_types))
         .collect();
+    let new_instance = is_new_instance_env(std::env::var_os("NSH_NEW_INSTANCE").as_deref());
+    if should_skip_single_instance(new_instance, !urls.is_empty()) {
+        return Start::Run;
+    }
     let property = property(id);
     PROPERTY.with(|p| *p.borrow_mut() = Some(property.clone()));
     let mutex = HSTRING::from(format!("Local\\nsh-app-{}", sanitize(id)));
@@ -141,22 +190,26 @@ pub(crate) fn start(
         let handle = CreateMutexW(std::ptr::null(), BOOL(0), PCWSTR(mutex.as_ptr()));
         handle.is_invalid() || GetLastError() != ERROR_ALREADY_EXISTS
     };
-    if !first && single_instance {
-        let launch = nsh_core::single_instance::SecondInstance::current();
-        let data = launch.to_json().to_string().into_bytes();
-        if forward(&property, COPY_INSTANCE, &data) {
-            return Start::Forwarded;
+    match decide_start(first, single_instance, !urls.is_empty(), new_instance) {
+        StartAction::ForwardInstance => {
+            let launch = nsh_core::single_instance::SecondInstance::current();
+            let data = launch.to_json().to_string().into_bytes();
+            if forward(&property, COPY_INSTANCE, &data) {
+                return Start::Forwarded;
+            }
+            log::warn!("single instance: the running instance did not answer; opening another");
         }
-        log::warn!("single instance: the running instance did not answer; opening another");
-    } else if !first && !urls.is_empty() {
-        let all = urls.iter().all(|url| {
-            let data: Vec<u8> = url.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            forward(&property, COPY_LINK, &data)
-        });
-        if all {
-            return Start::Forwarded;
+        StartAction::ForwardLinks => {
+            let all = urls.iter().all(|url| {
+                let data: Vec<u8> = url.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                forward(&property, COPY_LINK, &data)
+            });
+            if all {
+                return Start::Forwarded;
+            }
+            log::warn!("links: the running instance did not answer; opening another");
         }
-        log::warn!("links: the running instance did not answer; opening another");
+        StartAction::Run | StartAction::RunIndependent => {}
     }
     LAUNCH.with(|l| *l.borrow_mut() = urls);
     Start::Run
@@ -566,5 +619,49 @@ mod tests {
     fn names_are_sanitized() {
         assert_eq!(sanitize("com.example.app"), "com.example.app");
         assert_eq!(sanitize("a\\b c"), "a_b_c");
+    }
+
+    #[test]
+    fn new_instance_env_accepts_only_one_and_true() {
+        use std::ffi::OsStr;
+
+        assert!(is_new_instance_env(Some(OsStr::new("1"))));
+        assert!(is_new_instance_env(Some(OsStr::new("true"))));
+        assert!(!is_new_instance_env(None));
+        assert!(!is_new_instance_env(Some(OsStr::new(""))));
+        assert!(!is_new_instance_env(Some(OsStr::new("0"))));
+        assert!(!is_new_instance_env(Some(OsStr::new("false"))));
+        assert!(!is_new_instance_env(Some(OsStr::new("TRUE"))));
+    }
+
+    #[test]
+    fn new_instance_skips_forwarding_only_without_launch_urls() {
+        // Explicit secondary process launch without a URL or file arg runs independently.
+        assert_eq!(
+            decide_start(false, false, false, true),
+            StartAction::RunIndependent
+        );
+        assert_eq!(
+            decide_start(false, true, false, true),
+            StartAction::RunIndependent
+        );
+        // Normal OS deep-link launch still forwards to the running primary instance.
+        assert_eq!(
+            decide_start(false, false, true, false),
+            StartAction::ForwardLinks
+        );
+        // Even with NSH_NEW_INSTANCE set, an explicit scheme/file arg still forwards.
+        assert_eq!(
+            decide_start(false, false, true, true),
+            StartAction::ForwardLinks
+        );
+        // Single-instance launches without NSH_NEW_INSTANCE still forward.
+        assert_eq!(
+            decide_start(false, true, false, false),
+            StartAction::ForwardInstance
+        );
+        // First instance always runs normally when NSH_NEW_INSTANCE is unset.
+        assert_eq!(decide_start(true, false, true, false), StartAction::Run);
+        assert_eq!(decide_start(true, true, false, false), StartAction::Run);
     }
 }

@@ -129,7 +129,7 @@ pub(crate) fn package(
         ui::path(&dir),
         ui::path(&archive)
     ));
-    installer(options.out, name, id, version, &dir, &exe)?;
+    installer(options.out, name, id, version, &dir, &exe, &config.schemes)?;
     if options.format == crate::android::Format::Msix {
         let msix = options.out.join(format!("{name}.msix"));
         let step = ui::Step::start(format!("packaging {}", ui::path(&msix)));
@@ -185,6 +185,7 @@ fn installer(
     version: &str,
     dir: &Path,
     exe: &Path,
+    schemes: &[String],
 ) -> anyhow::Result<()> {
     let stem = file_stem(name);
     let script_path = out.join(format!("{stem}.iss"));
@@ -212,6 +213,7 @@ fn installer(
         icon: icon
             .is_file()
             .then(|| icon_rel.to_string_lossy().replace('/', "\\")),
+        schemes,
     });
     fs::write(&script_path, script).with_context(|| format!("write {}", script_path.display()))?;
     let Some(iscc) = find_iscc() else {
@@ -280,6 +282,8 @@ struct InnoApp<'a> {
     setup: &'a str,
     /// The app's `.ico`, the installer's icon too.
     icon: Option<String>,
+    /// URL schemes registered per user under `HKCU\Software\Classes\<scheme>`.
+    schemes: &'a [String],
 }
 
 /// The Inno Setup script of `app`.
@@ -334,6 +338,21 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     s.push_str(&format!(
         "Name: \"{{autodesktop}}\\{dir_name}\"; Filename: \"{{app}}\\{exe}\"; AppUserModelID: \"{id}\"; Tasks: desktopicon\n"
     ));
+    if !app.schemes.is_empty() {
+        s.push_str("\n[Registry]\n");
+        for scheme in app.schemes {
+            let scheme = esc(scheme);
+            s.push_str(&format!(
+                "Root: HKCU; Subkey: \"Software\\Classes\\{scheme}\"; ValueType: string; ValueName: \"\"; ValueData: \"URL:{name} Protocol\"; Flags: uninsdeletekey\n"
+            ));
+            s.push_str(&format!(
+                "Root: HKCU; Subkey: \"Software\\Classes\\{scheme}\"; ValueType: string; ValueName: \"URL Protocol\"; ValueData: \"\"\n"
+            ));
+            s.push_str(&format!(
+                "Root: HKCU; Subkey: \"Software\\Classes\\{scheme}\\shell\\open\\command\"; ValueType: string; ValueName: \"\"; ValueData: \"\"\"{{app}}\\{exe}\"\" \"\"%1\"\"\"\n"
+            ));
+        }
+    }
     s.push_str("\n[Run]\n");
     s.push_str(&format!(
         "Filename: \"{{app}}\\{exe}\"; Description: \"{{cm:LaunchProgram,{}}}\"; Flags: nowait postinstall skipifsilent\n",
@@ -716,6 +735,7 @@ mod tests {
             exe: "Hopper {Lab}.exe",
             setup: "Hopper {Lab}-setup",
             icon: None,
+            schemes: &[],
         });
         assert!(script.contains("AppId=com.example.hopper\n"));
         assert!(script.contains("AppName=Hopper {{Lab}\n"));
@@ -726,6 +746,39 @@ mod tests {
         assert!(script.contains(r#"Type: filesandordirs; Name: "{app}\nsh""#));
         assert!(script.contains("{cm:LaunchProgram,Hopper %7bLab%7d}"));
         assert!(!script.contains("SetupIconFile"));
+        assert!(!script.contains("[Registry]"));
+    }
+
+    #[test]
+    fn installer_scripts_register_url_schemes_per_user() {
+        let schemes = vec!["hopper".to_owned(), "hopper-dev".to_owned()];
+        let script = inno_script(&InnoApp {
+            name: "Hopper {Lab}",
+            id: "com.example.hopper",
+            version: "1.2.0",
+            source: "Hopper {Lab}",
+            exe: "Hopper {Lab}.exe",
+            setup: "Hopper {Lab}-setup",
+            icon: None,
+            schemes: &schemes,
+        });
+        assert!(script.contains("\n[Registry]\n"), "{script}");
+        assert!(!script.contains("Root: HKLM"), "{script}");
+        for scheme in &schemes {
+            for line in [
+                format!(
+                    "Root: HKCU; Subkey: \"Software\\Classes\\{scheme}\"; ValueType: string; ValueName: \"\"; ValueData: \"URL:Hopper {{{{Lab}} Protocol\"; Flags: uninsdeletekey"
+                ),
+                format!(
+                    "Root: HKCU; Subkey: \"Software\\Classes\\{scheme}\"; ValueType: string; ValueName: \"URL Protocol\"; ValueData: \"\""
+                ),
+                format!(
+                    "Root: HKCU; Subkey: \"Software\\Classes\\{scheme}\\shell\\open\\command\"; ValueType: string; ValueName: \"\"; ValueData: \"\"\"{{app}}\\Hopper {{{{Lab}}.exe\"\" \"\"%1\"\"\""
+                ),
+            ] {
+                assert!(script.contains(&line), "missing `{line}` in:\n{script}");
+            }
+        }
     }
 
     #[test]
@@ -738,6 +791,7 @@ mod tests {
             exe: "Hopper.exe",
             setup: "Hopper-setup",
             icon: None,
+            schemes: &[],
         });
         let code = &script[script.find("\n[Code]\n").expect("a [Code] section")..];
         let class = nsh_core::notifications::windows_registry::class_key("com.example.o'hare");
@@ -764,6 +818,7 @@ mod tests {
             exe: "O'Hare {Lab}.exe",
             setup: "O'Hare {Lab}-setup",
             icon: None,
+            schemes: &[],
         });
         let code = &script[script.find("\n[Code]\n").expect("a [Code] section")..];
         let run = r"Software\Microsoft\Windows\CurrentVersion\Run";
