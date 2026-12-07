@@ -35,6 +35,29 @@ pub(crate) fn start_with(
     start_with_sets(app, environment, capabilities, config, Vec::new())
 }
 
+/// [`start_with`] installing `tokens` on the surface before the first frame.
+pub(crate) fn start_with_tokens(
+    app: &str,
+    environment: Environment,
+    config: Option<&str>,
+    tokens: std::sync::Arc<nsh_core::element::ResolvedTokens>,
+) -> (Engine, Receiver<MountBatch>) {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let engine_config = app_config(app, environment, None, config, &[]);
+    (
+        Engine::start_with(
+            engine_config,
+            || ApproxTextEngine,
+            ChannelSink(tx),
+            move |c| {
+                c.set_tokens(tokens);
+            },
+        )
+        .unwrap(),
+        rx,
+    )
+}
+
 /// [`start_with`] with the UI sets `sets` beside `nsh/base` and `test/ui`
 /// (a design system's, with its theme document).
 pub(crate) fn start_with_sets(
@@ -2580,38 +2603,41 @@ fn the_apps_appearance_overrides_the_systems() {
     );
 }
 
-const TOKENS: &str = r#"import { mount, setModifier, Text, token } from "nsh";
+const TOKENS: &str = r#"import { mount, Text, token } from "nsh";
 
-setModifier("colorMode", "__MODE__");
 mount(() => (
   <Text>{`up ${token("up")} radius ${token("radius")} font ${token("font-sans")} primary ${token("primary") !== undefined}`}</Text>
 ));
 "#;
 
-/// `token()` reads the app's document (`nsh.json`'s `"theme"`), in the
-/// `colorMode` context the app picks; the appearance alone changes no
-/// token.
+/// `token()` reads the surface's resolved tokens and follows updates from
+/// `Control::set_tokens`; appearance alone changes no token.
 #[test]
 fn token_reads_the_apps_theme_in_the_context_picked() {
-    let config = r##"{ "appearance": "dark", "theme": {
-        "tokens": {
-            "font-sans": { "kind": "font", "value": "Inter, sans-serif" },
-            "radius": { "kind": "number", "value": 8 },
-            "up": { "kind": "color", "value": "#00ff00" },
-            "primary": { "kind": "color", "value": "#171717" } },
-        "modifiers": { "colorMode": { "default": "light", "contexts": {
-            "light": {}, "dark": { "up": "#004400" } } } },
-        "resolutionOrder": ["colorMode"] } }"##;
-    for (mode, up) in [("light", "#00ff00"), ("dark", "#004400")] {
-        let app = TOKENS.replace("__MODE__", mode);
-        let (_engine, rx) = start_with(&app, Environment::default(), None, Some(config));
-        let wanted = format!("up {up} radius 8 font Inter, sans-serif primary true");
-        let batches = until(&rx, |b| shows(b, &wanted));
-        assert!(
-            batches.iter().any(|b| shows(b, &wanted)),
-            "{mode}: {batches:?}"
+    use nsh_core::element::{ResolvedTokens, Token};
+
+    let make = |up: u32| {
+        let mut tokens = ResolvedTokens::new();
+        tokens.insert("font-sans", Token::Font("Inter, sans-serif".into()));
+        tokens.insert("radius", Token::Number(8.0));
+        tokens.insert("up", Token::Color(nsh_core::color::rgb(up).into()));
+        tokens.insert(
+            "primary",
+            Token::Color(nsh_core::color::rgb(0x171717).into()),
         );
-    }
+        std::sync::Arc::new(tokens)
+    };
+    let config = r#"{ "appearance": "dark" }"#;
+    let (engine, rx) =
+        start_with_tokens(TOKENS, Environment::default(), Some(config), make(0x00ff00));
+    let wanted = "up #00ff00 radius 8 font Inter, sans-serif primary true";
+    let batches = until(&rx, |b| shows(b, wanted));
+    assert!(batches.iter().any(|b| shows(b, wanted)), "{batches:?}");
+
+    engine.control().set_tokens(make(0x004400));
+    let wanted = "up #004400 radius 8 font Inter, sans-serif primary true";
+    let batches = until(&rx, |b| shows(b, wanted));
+    assert!(batches.iter().any(|b| shows(b, wanted)), "{batches:?}");
 }
 
 const MENU: &str = r#"import { mount, signal, Text } from "nsh";
@@ -7645,27 +7671,20 @@ fn the_tab_bars_container_takes_no_press_of_its_own() {
     }
 }
 
-/// The bar's selected tab takes the theme's `primary`, as the platforms
-/// read one color: the document's, then its dark context's once the app
-/// picks it.
+/// The bar's selected tab takes the surface's `primary` token and follows
+/// `Control::set_tokens` updates.
 #[test]
 fn the_tab_bar_takes_the_themes_primary_color() {
-    use nsh_core::platform::Os;
+    use nsh_core::{
+        element::{ResolvedTokens, Token},
+        platform::Os,
+    };
 
-    let theme = r##"{ "theme": {
-        "tokens": { "primary": { "kind": "color", "value": "#26251E" } },
-        "modifiers": { "colorMode": { "default": "light", "contexts": {
-            "light": {}, "dark": { "primary": "#EDECE6" } } } },
-        "resolutionOrder": ["colorMode"] } }"##;
-    let app = TAB_BAR
-        .replace(
-            "mount(App);",
-            "setTimeout(() => setModifier(\"colorMode\", \"dark\"), 100);\nmount(App);",
-        )
-        .replace(
-            "import { mount, signal }",
-            "import { mount, setModifier, signal }",
-        );
+    let make = |hex: u32| {
+        let mut tokens = ResolvedTokens::new();
+        tokens.insert("primary", Token::Color(nsh_core::color::rgb(hex).into()));
+        std::sync::Arc::new(tokens)
+    };
     let tint = |batches: &[MountBatch]| {
         batches
             .iter()
@@ -7683,9 +7702,10 @@ fn the_tab_bar_takes_the_themes_primary_color() {
             os,
             ..Environment::default()
         };
-        let (_engine, rx) = start_with(&app, environment, None, Some(theme));
+        let (engine, rx) = start_with_tokens(TAB_BAR, environment, None, make(0x26251e));
         let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
         assert_eq!(tint(&batches), Some(serde_json::json!("#26251E")), "{os:?}");
+        engine.control().set_tokens(make(0xedece6));
         let dark = until(&rx, |batch| {
             tint(std::slice::from_ref(batch)) == Some(serde_json::json!("#EDECE6"))
         });
@@ -7693,27 +7713,20 @@ fn the_tab_bar_takes_the_themes_primary_color() {
     }
 }
 
-/// On Android the bar takes the theme's `background`, the pages' color, as
-/// one color for the appearance shown; iOS keeps the system's material and
-/// gets no such prop.
+/// On Android the bar takes the surface's `background` token and follows
+/// updates; iOS keeps the system's material and gets no such prop.
 #[test]
 fn the_android_tab_bar_takes_the_themes_background_color() {
-    use nsh_core::platform::Os;
+    use nsh_core::{
+        element::{ResolvedTokens, Token},
+        platform::Os,
+    };
 
-    let theme = r##"{ "theme": {
-        "tokens": { "background": { "kind": "color", "value": "#F2F2F2" } },
-        "modifiers": { "colorMode": { "default": "light", "contexts": {
-            "light": {}, "dark": { "background": "#141414" } } } },
-        "resolutionOrder": ["colorMode"] } }"##;
-    let app = TAB_BAR
-        .replace(
-            "mount(App);",
-            "setTimeout(() => setModifier(\"colorMode\", \"dark\"), 100);\nmount(App);",
-        )
-        .replace(
-            "import { mount, signal }",
-            "import { mount, setModifier, signal }",
-        );
+    let make = |hex: u32| {
+        let mut tokens = ResolvedTokens::new();
+        tokens.insert("background", Token::Color(nsh_core::color::rgb(hex).into()));
+        std::sync::Arc::new(tokens)
+    };
     let background = |batches: &[MountBatch]| {
         batches
             .iter()
@@ -7730,12 +7743,13 @@ fn the_android_tab_bar_takes_the_themes_background_color() {
         os: Os::Android,
         ..Environment::default()
     };
-    let (_engine, rx) = start_with(&app, environment, None, Some(theme));
+    let (engine, rx) = start_with_tokens(TAB_BAR, environment, None, make(0xf2f2f2));
     let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
     assert_eq!(
         background(&batches),
         Some(Some(serde_json::json!("#F2F2F2")))
     );
+    engine.control().set_tokens(make(0x141414));
     let dark = until(&rx, |batch| {
         background(std::slice::from_ref(batch)) == Some(Some(serde_json::json!("#141414")))
     });
@@ -7745,7 +7759,7 @@ fn the_android_tab_bar_takes_the_themes_background_color() {
         os: Os::Ios,
         ..Environment::default()
     };
-    let (_engine, rx) = start_with(TAB_BAR, environment, None, Some(theme));
+    let (_engine, rx) = start_with_tokens(TAB_BAR, environment, None, make(0xf2f2f2));
     let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
     assert_eq!(background(&batches), None);
 }
@@ -8309,7 +8323,17 @@ fn base_plot_marks_draw_the_edges_of_their_data() {
         color_scheme: nsh_core::platform::ColorScheme::Dark,
         ..Environment::default()
     };
-    let (engine, rx) = start_in(BASE_PLOT_SHAPES, environment);
+    let mut tokens = nsh_core::element::ResolvedTokens::new();
+    tokens.insert(
+        "chart-1",
+        nsh_core::element::Token::Color(nsh_core::color::rgb(0x2563eb).into()),
+    );
+    let (engine, rx) = start_with_tokens(
+        BASE_PLOT_SHAPES,
+        environment,
+        None,
+        std::sync::Arc::new(tokens),
+    );
     // The function's values come a turn after the rows.
     let batches = until_drawn(&rx, |d| {
         path_points(&d.ops)

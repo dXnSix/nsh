@@ -486,9 +486,18 @@ mod tests {
     #[test]
     fn root_surface_and_text_edit_popovers_follow_tokens_and_parse() {
         let mut tokens = nsh_core::element::ResolvedTokens::new();
-        tokens.set_color("background", nsh_core::color::rgb(0xf8fafc));
-        tokens.set_color("popover", nsh_core::color::rgb(0xf1f5f9));
-        tokens.set_color("accent", nsh_core::color::rgb(0x263042));
+        tokens.insert(
+            "background",
+            nsh_core::element::Token::Color(nsh_core::color::rgb(0xf8fafc).into()),
+        );
+        tokens.insert(
+            "popover",
+            nsh_core::element::Token::Color(nsh_core::color::rgb(0xf1f5f9).into()),
+        );
+        tokens.insert(
+            "accent",
+            nsh_core::element::Token::Color(nsh_core::color::rgb(0x263042).into()),
+        );
         let sheet = css(&tokens);
         for root in [".nsh-light", ".nsh-dark"] {
             assert!(sheet.contains(&format!(
