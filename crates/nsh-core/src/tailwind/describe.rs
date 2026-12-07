@@ -114,7 +114,9 @@ pub fn describe_resolved(theme: &Theme, token: &str) -> Option<ClassResolution> 
                 let (px, color, num) = resolved_values(&rule.decls);
                 (targets(&rule.decls), true, px, color, num)
             }
-            Token::Group(_) | Token::Ignored => (Vec::new(), false, None, None, None),
+            Token::Group(_) | Token::Container(_) | Token::Ignored => {
+                (Vec::new(), false, None, None, None)
+            }
             Token::UnknownThemed => return None,
         };
     // The class keeps the tokens it reads by key; the theme has their names.

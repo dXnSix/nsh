@@ -1400,15 +1400,16 @@ impl<'a> Replay<'a> {
             let scale = (m.a * m.d - m.b * m.c).abs().sqrt();
             if let (Some((path, rule)), Some(cx), Some(shape)) = (fill, c, self.color(&s.fill))
                 && blur > 0.0
+                && !color.is_wide_gamut()
                 && matches!(s.composite, Composite::SourceOver | Composite::Lighter)
                 && nsh_platform_apple::canvas_shadow::fill_shadow(
                     cx,
                     path,
                     m,
                     rule == FillRule::EvenOdd,
-                    color.0,
+                    color.to_srgb_u32(),
                     &cg,
-                    (shape.0 & 0xff) as u8,
+                    (shape.to_srgb_u32() & 0xff) as u8,
                     blur * scale,
                     offset,
                 )
@@ -2205,12 +2206,12 @@ mod tests {
         let c = Num::Const;
         let colors = [0x4f8cffff_u32, 0xff5c8aff, 0x3ddc97ff, 0xffb84dff];
         let mut ops = vec![
-            CanvasOp::FillStyle(Paint::Color(Color(0x101018ff))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x101018ff))),
             CanvasOp::FillRect([c(0.0), c(0.0), c(800.0), c(500.0)]),
             CanvasOp::ShadowBlur(Points(16.0)),
         ];
         for i in 0..notes {
-            let color = Color(colors[i % colors.len()]);
+            let color = Color::from_srgb_u32(colors[i % colors.len()]);
             let x = 12.0 + (i % 30) as f32 * 26.0;
             let y = ((i * 97) % 420) as f32 + t * (1.0 + (i % 3) as f32 * 0.37);
             let h = 30.0 + ((i * 53) % 4) as f32 * 20.0;

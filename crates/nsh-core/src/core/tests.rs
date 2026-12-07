@@ -61355,9 +61355,9 @@ mod live_row_reorders {
         let middle = id_of(&names, "32");
         let last = id_of(&names, "0");
         let bg = |id| view_style_of(&batch, id).map(|style| style.background_color);
-        assert_eq!(bg(first), Some(Color(0x00c9_50ff)));
-        assert_eq!(bg(middle), Some(Color(0xfb2c_36ff)));
-        assert_eq!(bg(last), Some(Color(0x2b7f_ffff)));
+        assert_eq!(bg(first), Some(Color::from_srgb_u32(0x00c9_50ff)));
+        assert_eq!(bg(middle), Some(Color::from_srgb_u32(0xfb2c_36ff)));
+        assert_eq!(bg(last), Some(Color::from_srgb_u32(0x2b7f_ffff)));
         let opacity = |id| view_style_of(&batch, id).map(|style| style.opacity);
         assert_eq!(opacity(first), Some(1.0), "odd position");
         assert_eq!(opacity(id_of(&names, "2")), Some(0.5), "even position");

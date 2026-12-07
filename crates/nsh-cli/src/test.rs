@@ -1272,6 +1272,7 @@ mod tests {
         use nsh_core::element::description::{ExportDescription, ExportKind};
         let app = SetDescription {
             specifier: "app-native".into(),
+            entry: 0,
             exports: vec![
                 ExportDescription {
                     name: "Format".into(),
@@ -1288,6 +1289,10 @@ mod tests {
             native_values: vec!["VERSION".into()],
             assets: Vec::new(),
             undocumented: Vec::new(),
+            class_extensions: Vec::new(),
+            class_types: Vec::new(),
+            component_types: Vec::new(),
+            primitives: Vec::new(),
         };
         let mut sets: Vec<SetDescription> = crate::own_sets()
             .iter()

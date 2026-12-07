@@ -631,15 +631,16 @@ impl<'a> Replay<'a> {
             let scale = (m.a * m.d - m.b * m.c).abs().sqrt();
             if let (Some((path, rule)), Some(cx), Some(shape)) = (fill, c, self.color(&s.fill))
                 && blur > 0.0
+                && !color.is_wide_gamut()
                 && matches!(s.composite, Composite::SourceOver | Composite::Lighter)
                 && nsh_platform_apple::canvas_shadow::fill_shadow(
                     cx,
                     path,
                     m,
                     rule == FillRule::EvenOdd,
-                    color.0,
+                    color.to_srgb_u32(),
                     &cg,
-                    (shape.0 & 0xff) as u8,
+                    (shape.to_srgb_u32() & 0xff) as u8,
                     blur * scale,
                     offset,
                 )

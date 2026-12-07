@@ -19,9 +19,7 @@ fn main() -> impl std::process::Termination {
     let app_id = "com.longbridge.nsh.galleryrs";
     platform::run_app(
         platform::AppSource::Rust(
-            platform::Root::of::<gallery_native::Gallery>()
-                .theme(include_str!("../../theme.json"))
-                .app_id(app_id),
+            platform::Root::of::<gallery_native::Gallery>().app_id(app_id),
         ),
         platform::AppOptions {
             title: "Rust Gallery".to_owned(),

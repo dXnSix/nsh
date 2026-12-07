@@ -1296,7 +1296,6 @@ impl Node {
             ranked_children: false,
             #[cfg(feature = "inspect")]
             dev: None,
-            base_layout: None,
             rare: Rare::of(kind),
             dirty: 0,
             queued: false,

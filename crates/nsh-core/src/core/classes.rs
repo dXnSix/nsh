@@ -1675,6 +1675,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Test helper: inspect the surface's Tailwind cache entry for `classes`.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn test_classes(&mut self, classes: &str) -> (std::rc::Rc<ClassList>, bool) {
         self.tailwind.get(classes)
     }

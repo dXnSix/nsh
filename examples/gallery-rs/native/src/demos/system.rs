@@ -7,7 +7,7 @@ use std::time::Duration;
 use nsh_base::{AlertDialogAction, AlertDialogOptions, alert_dialog, dialog};
 use nsh_core::{
     animation::{Curve, EaseMode},
-    element::{AdaptiveColor, AdaptiveShadow, AnyElement, modifier, tokens},
+    element::{AdaptiveColor, AdaptiveShadow, AnyElement, tokens},
     keymap::When,
     prelude::*,
     time::Instant,
@@ -196,13 +196,12 @@ fn environment() -> AnyElement {
                     .outline(),
                 ),
         )
-        // The theme's light/dark modifier, which the gallery picks with the
-        // appearance (`Gallery`), in the theme's text color.
+        // The active appearance, in the theme's text color.
         .child(
             text(|| {
                 format!(
                     "Theme colorMode: {}",
-                    modifier("colorMode").as_deref().unwrap_or("none")
+                    if dark() { "dark" } else { "light" }
                 )
             })
             .text_size(px(12.0))

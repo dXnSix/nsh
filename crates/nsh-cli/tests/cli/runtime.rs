@@ -186,6 +186,7 @@ fn run_coverage_runner(root: &Path, messages: &str, exit: i32) -> Output {
             class_extensions: vec![],
             class_types: vec![],
             component_types: vec![],
+            primitives: vec![],
         }],
     };
     executable(

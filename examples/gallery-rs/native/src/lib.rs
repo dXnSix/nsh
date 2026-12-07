@@ -9,10 +9,7 @@ mod nav;
 mod shell;
 mod ui;
 
-use nsh_core::{
-    element::{desktop::window as app_window, set_modifier},
-    prelude::*,
-};
+use nsh_core::{element::desktop::window as app_window, prelude::*};
 
 use crate::ui::{colors, desktop};
 
@@ -32,7 +29,6 @@ fn native(registry: &mut Registry) {
 /// changes no token.
 #[component]
 pub fn Gallery() -> impl IntoElement {
-    effect(|| set_modifier("colorMode", if dark() { "dark" } else { "light" }));
     shell::restore();
     let content = || {
         view()
