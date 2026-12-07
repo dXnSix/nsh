@@ -341,7 +341,20 @@ impl FrameTarget {
             config.present_mode,
             config.alpha_mode
         );
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
         window.surface.configure(device, &config);
+        let internal_err = pollster::block_on(internal.pop());
+        let oom_err = pollster::block_on(oom.pop());
+        let validation_err = pollster::block_on(validation.pop());
+        if let Some(e) = internal_err.or(oom_err).or(validation_err) {
+            log::debug!(
+                "shaders: the view's window failed to configure ({e}); reading frames back"
+            );
+            self.window = None;
+            return;
+        }
         window.config = Some(config);
     }
 

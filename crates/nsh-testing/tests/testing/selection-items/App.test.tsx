@@ -112,8 +112,9 @@ test("an end in a Rust component's list names the item of the list around it", a
   // the end names the row of the app's list the tree is in, and counts in
   // the copy of that row's item.
   await app.drag("text:Tree leaf two.", { x: -45, y: 0 });
-  // "Tree leaf one.\n" before it in the row's copy.
-  await app.waitFor('Ends: t@25 t@19 " leaf "');
+  // Exact text heights (#4721) round 16.8 pt text in 24 pt rows to 4..20,
+  // leaving an 8 pt (BLOCK_BREAK) gap so "Tree leaf one.\n\n" precedes it.
+  await app.waitFor('Ends: t@26 t@20 " leaf "');
 });
 
 test("an end in a row whose keyExtractor throws is left out", async () => {
