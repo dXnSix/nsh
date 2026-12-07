@@ -2577,7 +2577,7 @@ mod tests {
         let sibling = mounted_view(&surface, SIBLING);
         let hidden_layer = hidden.shown_layer().expect("a text layer");
         let sibling_layer = sibling.shown_layer().expect("a text layer");
-        let old_contents = layer_contents(&hidden_layer).expect("the old raster is shown");
+        let _old_contents = layer_contents(&hidden_layer).expect("the old raster is shown");
         let old_pixels = layer_pixels(&hidden_layer);
         assert!(
             alpha_before(&old_pixels, 70),
@@ -2604,7 +2604,7 @@ mod tests {
         );
         assert!(hidden.is_stale(), "the hidden text waits to be drawn again");
         assert!(!has_pending_raster(&hidden));
-        assert_eq!(layer_contents(&hidden_layer), Some(old_contents));
+        assert_eq!(layer_contents(&hidden_layer), None);
 
         let batch = MountBatch {
             items: vec![
@@ -2624,8 +2624,8 @@ mod tests {
         assert!(hidden.is_stale(), "it still waits to be drawn again");
         assert_eq!(
             layer_contents(&hidden_layer),
-            Some(old_contents),
-            "the old contents stay until the text shows again"
+            None,
+            "the hidden text releases its retained IOSurface contents immediately"
         );
         assert_eq!(
             layer_contents(&sibling_layer),

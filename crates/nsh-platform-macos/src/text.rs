@@ -2138,13 +2138,21 @@ pub(crate) fn show_moved(
     show_raster(view, layer)
 }
 
+/// Drops only the pending picture of `view`'s text painted off the main thread,
+/// leaving any already-installed `CALayer.contents` intact (used right after a
+/// visible redraw, where an unshown partial redraw did not consume the pending
+/// raster).
+pub(crate) fn drop_pending_raster(view: &crate::view::NshView) {
+    if let Some(drawn) = &view.state().text {
+        drawn.raster.take();
+    }
+}
+
 /// Drops the picture of `view`'s text painted off the main thread and clears
 /// any retained `CALayer.contents` on its text layer: it is out of sight, so
 /// the kernel `IOSurfaceRef` is freed immediately and redrawn once it shows.
 pub(crate) fn drop_raster(view: &crate::view::NshView) {
-    if let Some(drawn) = &view.state().text {
-        drawn.raster.take();
-    }
+    drop_pending_raster(view);
     view.drop_text_raster_contents();
 }
 

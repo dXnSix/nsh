@@ -146,7 +146,7 @@ impl Mounter {
             // A picture the redraw did not show (a part redrawn in Core
             // Animation's backing store, no content layer yet) is of no use
             // to a later one: only a text's first drawing may show it.
-            crate::text::drop_raster(view);
+            crate::text::drop_pending_raster(view);
         } else {
             // Drawn when it shows, if ever: no picture waits for it.
             crate::text::drop_raster(view);

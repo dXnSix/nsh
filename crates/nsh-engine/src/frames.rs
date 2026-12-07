@@ -544,7 +544,7 @@ impl FrameTarget {
                 drop(view);
                 write(queue, writes);
                 queue.submit([encoder.finish()]);
-                texture.present();
+                queue.present(texture);
                 window.presented = true;
                 self.frame.serial = self.serial;
                 return;

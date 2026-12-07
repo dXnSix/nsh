@@ -485,19 +485,11 @@ mod tests {
     /// each its current value in both slots, and the sheet parses.
     #[test]
     fn root_surface_and_text_edit_popovers_follow_tokens_and_parse() {
-        let sheet = css(&tokens_of(
-            r##"{
-                "tokens": {
-                    "background": { "kind": "color", "value": "#f8fafc" },
-                    "popover": { "kind": "color", "value": "#f1f5f9" },
-                    "accent": { "kind": "color", "value": "#e2e8f0" }
-                },
-                "modifiers": { "colorMode": { "default": "light", "contexts": {
-                    "light": {}, "dark": { "accent": "#263042" } } } },
-                "resolutionOrder": ["colorMode"]
-            }"##,
-            &[("colorMode", "dark")],
-        ));
+        let mut tokens = nsh_core::element::ResolvedTokens::new();
+        tokens.set_color("background", nsh_core::color::rgb(0xf8fafc));
+        tokens.set_color("popover", nsh_core::color::rgb(0xf1f5f9));
+        tokens.set_color("accent", nsh_core::color::rgb(0x263042));
+        let sheet = css(&tokens);
         for root in [".nsh-light", ".nsh-dark"] {
             assert!(sheet.contains(&format!(
                 "{root} {{ background-color: rgba(248, 250, 252, 1); }}"
