@@ -396,7 +396,13 @@ mod describe_tests {
         }
         // Accepted, and nothing to set.
         assert!(describe(&theme, "group").unwrap().targets.is_empty());
-        assert!(describe(&theme, "antialiased").unwrap().targets.is_empty());
+        assert!(describe(&theme, "@container").unwrap().targets.is_empty());
+        assert!(
+            describe(&theme, "isolation-auto")
+                .unwrap()
+                .targets
+                .is_empty()
+        );
     }
 
     /// The utilities table (`utilities.rs`: its keywords and its prefixes)

@@ -198,19 +198,14 @@ fn environment() -> AnyElement {
         )
         // The active appearance, in the theme's text color.
         .child(
-            text(|| {
-                format!(
-                    "Theme colorMode: {}",
-                    if dark() { "dark" } else { "light" }
-                )
-            })
-            .text_size(px(12.0))
-            .text_color(|| {
-                tokens()
-                    .color("foreground")
-                    .map_or(colors::TEXT, AdaptiveColor::from)
-            })
-            .font_family(MONO),
+            text(|| format!("Theme colorMode: {}", if dark() { "dark" } else { "light" }))
+                .text_size(px(12.0))
+                .text_color(|| {
+                    tokens()
+                        .color("foreground")
+                        .map_or(colors::TEXT, AdaptiveColor::from)
+                })
+                .font_family(MONO),
         )
         .into_element()
 }

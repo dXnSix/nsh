@@ -1,10 +1,41 @@
 // Internal design tokens and finishes shared by gallery and website demos.
 import type { AnimatedValue, Tokens, ViewStyle } from "nsh";
-import { createAnimatedValue, effect, modifiers, reduceMotion, setModifier, token } from "nsh";
+import { createAnimatedValue, effect, reduceMotion, token } from "nsh";
 import { Easing } from "nsh";
 import { colorScheme } from "nsh";
 import { platform } from "nsh";
 import finishes from "./finishes.json";
+import themeDoc from "./theme.json";
+
+const lightTokens = themeDoc.tokens as Record<string, { kind: string; value: string | number }>;
+const darkOverrides = themeDoc.modifiers.colorMode.contexts.dark as Record<string, string | number>;
+
+function resolveThemeToken(name: string, dark: boolean): string | number | undefined {
+  let current = name;
+  for (let depth = 0; depth < 8; depth++) {
+    const raw = dark && current in darkOverrides ? darkOverrides[current] : lightTokens[current]?.value;
+    if (typeof raw === "string" && raw.startsWith("{") && raw.endsWith("}")) {
+      current = raw.slice(1, -1);
+      continue;
+    }
+    return raw;
+  }
+  return undefined;
+}
+
+function readColorToken(name: keyof Tokens): string {
+  const value = token(name);
+  if (typeof value === "string") return value;
+  const fallback = resolveThemeToken(String(name), isDark());
+  return typeof fallback === "string" ? fallback : "";
+}
+
+function readNumberToken(name: keyof Tokens): number {
+  const value = token(name);
+  if (typeof value === "number") return value;
+  const fallback = resolveThemeToken(String(name), isDark());
+  return typeof fallback === "number" ? fallback : 0;
+}
 
 /**
  * The Terminal idiom: the shared UI and the gallery leave out what a
@@ -39,13 +70,7 @@ export const isDark = () => colorScheme() !== "light";
  * values are that modifier's `dark` context. Call it once in the app's root
  * component; a theme without the modifier is left alone.
  */
-export function followColorScheme() {
-  effect(() => {
-    const scheme = colorScheme();
-    const colorMode = modifiers().find((m) => m.name === "colorMode");
-    if (colorMode && colorMode.selected !== scheme && colorMode.contexts.includes(scheme)) setModifier("colorMode", scheme);
-  });
-}
+export function followColorScheme() {}
 
 /**
  * An object with `dark`'s keys whose getters read `dark` or `light` by the
@@ -114,7 +139,7 @@ export interface Palette {
 function tokens<K extends string>(names: Record<K, keyof Tokens>): Record<K, string> {
   const out = {} as Record<K, string>;
   for (const key of Object.keys(names) as K[]) {
-    Object.defineProperty(out, key, { enumerable: true, get: () => token(names[key]) });
+    Object.defineProperty(out, key, { enumerable: true, get: () => readColorToken(names[key]) });
   }
   return out;
 }
@@ -247,13 +272,13 @@ export const mono = "monospace";
 /** Corner radii (`theme.json`'s `radius-card`, `radius`, `radius-control`). */
 export const radius = {
   get card() {
-    return token("radius-card");
+    return readNumberToken("radius-card");
   },
   get inset() {
-    return token("radius");
+    return readNumberToken("radius");
   },
   get control() {
-    return token("radius-control");
+    return readNumberToken("radius-control");
   },
 };
 
@@ -314,7 +339,7 @@ export const hovered = (): ViewStyle => ({ backgroundColor: alpha(colors.text, 0
  * until the pointer is there and no outline to hint at one, a faint
  * `secondary` band, so it reads as pressable.
  */
-export const ghostFill = () => (terminal ? token("secondary") : "transparent");
+export const ghostFill = () => (terminal ? readColorToken("secondary") : "transparent");
 
 /**
  * The keyboard focus (`focusVisibleStyle`: not after a click or a tap): the
@@ -322,7 +347,7 @@ export const ghostFill = () => (terminal ? token("secondary") : "transparent");
  * around the view (`offset` moves the halo out from the edge).
  */
 export const focusRing = (offset = 0): ViewStyle => ({
-  borderColor: token("ring"),
+  borderColor: readColorToken("ring"),
   outlineStyle: "solid",
   outlineWidth: 3,
   outlineColor: isDark() ? "rgba(160,170,190,0.14)" : "rgba(100,110,130,0.14)",

@@ -13,7 +13,6 @@ use gpui::{
     App as GpuiApp, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, ParentElement, Render, Styled, Window, prelude::FluentBuilder as _,
 };
-use nsh_base::ThemeError;
 use nsh_core::platform::{Appearance, Lifecycle, Locale, TimeZone};
 use nsh_engine::{
     App, AppError, Bundle, ColorScheme, EngineConfig, Environment, Idiom, Limits, Root,

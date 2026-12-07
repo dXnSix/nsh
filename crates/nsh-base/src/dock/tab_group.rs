@@ -376,29 +376,29 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId, is_top_edge: Memo<bool>) -> Any
                     .child(tab_strip(
                         strip,
                         each(
-                        move || tabs.get(),
-                        |panel: &PanelId| panel.clone(),
-                        move |panel, _| {
-                            let id = panel.get_untracked();
-                            let value = {
-                                let id = id.clone();
-                                computed(move || tab_value(a, &id))
-                            };
-                            tab_with_options(
-                                a,
-                                id,
-                                Some(node),
-                                tab_surface.clone(),
-                                value,
-                                Some(content),
-                                tab_refs.clone(),
-                                strip,
-                                None,
-                                None,
-                                disable_tab_window_drag,
-                            )
-                        },
-                    ),
+                            move || tabs.get(),
+                            |panel: &PanelId| panel.clone(),
+                            move |panel, _| {
+                                let id = panel.get_untracked();
+                                let value = {
+                                    let id = id.clone();
+                                    computed(move || tab_value(a, &id))
+                                };
+                                tab_with_options(
+                                    a,
+                                    id,
+                                    Some(node),
+                                    tab_surface.clone(),
+                                    value,
+                                    Some(content),
+                                    tab_refs.clone(),
+                                    strip,
+                                    None,
+                                    None,
+                                    disable_tab_window_drag,
+                                )
+                            },
+                        ),
                     ))
                     .child(toolbar(a, group))
             },

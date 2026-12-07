@@ -100,15 +100,7 @@ import BaseToolbar from "./base-toolbar";
 import BaseTree from "./base-tree";
 import BaseTreeSlots from "./base-tree-slots";
 import BaseToken from "./base-token";
-import BaseSetTheme from "./base-set-theme";
 import BaseThemeScope from "./base-theme-scope";
-import BaseUpdateTheme from "./base-update-theme";
-import BaseNamedClasses from "./base-named-classes";
-import BaseDarkNumbers from "./base-dark-numbers";
-import BaseShadowTokens from "./base-shadow-tokens";
-import BaseGradientTokens from "./base-gradient-tokens";
-import BaseStatusRoles from "./base-status-roles";
-import BaseDiffRoles from "./base-diff-roles";
 import BaseTransitionShader from "./base-transition-shader";
 import BaseFieldDescribedBy from "./base-field-described-by";
 
@@ -209,15 +201,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-time-field": BaseTimeField,
   "base-toast": BaseToast,
   "base-token": BaseToken,
-  "base-set-theme": BaseSetTheme,
   "base-theme-scope": BaseThemeScope,
-  "base-update-theme": BaseUpdateTheme,
-  "base-named-classes": BaseNamedClasses,
-  "base-dark-numbers": BaseDarkNumbers,
-  "base-shadow-tokens": BaseShadowTokens,
-  "base-gradient-tokens": BaseGradientTokens,
-  "base-status-roles": BaseStatusRoles,
-  "base-diff-roles": BaseDiffRoles,
   "base-transition-shader": BaseTransitionShader,
   "base-field-described-by": BaseFieldDescribedBy,
 };

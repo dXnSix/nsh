@@ -112,23 +112,23 @@ pub(crate) fn compact_view(a: AreaCx) -> AnyElement {
                             .child(super::tab_group::tab_strip(
                                 strip,
                                 each(
-                                move || tabs.get(),
-                                |panel: &PanelId| panel.clone(),
-                                move |panel, index| {
-                                    let id = panel.get_untracked();
-                                    let value = {
-                                        let id = id.clone();
-                                        computed(move || {
-                                            tab_value(a, &id).map(|tab| DockTab {
-                                                index: index.get(),
-                                                active: shown.with(|s| s.as_ref() == Some(&id)),
-                                                ..tab
+                                    move || tabs.get(),
+                                    |panel: &PanelId| panel.clone(),
+                                    move |panel, index| {
+                                        let id = panel.get_untracked();
+                                        let value = {
+                                            let id = id.clone();
+                                            computed(move || {
+                                                tab_value(a, &id).map(|tab| DockTab {
+                                                    index: index.get(),
+                                                    active: shown.with(|s| s.as_ref() == Some(&id)),
+                                                    ..tab
+                                                })
                                             })
-                                        })
-                                    };
-                                    tab(a, id, None, value, content, tab_refs.clone(), strip)
-                                },
-                            ),
+                                        };
+                                        tab(a, id, None, value, content, tab_refs.clone(), strip)
+                                    },
+                                ),
                             ))
                             // The group shown: the bar's tabs are every group's.
                             .child(super::tab_group::toolbar(a, current))

@@ -1017,7 +1017,7 @@ fn a_dock_s_last_tab_dragged_out_moves_and_the_dock_gives_back_its_room() {
         DragOptions::default(),
     )
     .unwrap();
-    app.wait_for("Layout h([*a b]:400 [c *terminal]) left [*files] open 200 bottom [] open 200")
+    app.wait_for("Layout h([*a b]:400 [c *terminal]) left [*files] open 200 bottom [] closed 200")
         .unwrap();
     assert!(app.shows("Removed none"));
     assert!(app.shows("Panel terminal"));

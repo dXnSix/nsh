@@ -1115,10 +1115,16 @@ mod tests {
             let code = bundle(&options).unwrap().code;
             // `virtual:nsh-app`'s `setup` (carrying `"dark"`) runs before the
             // imported module's body and is not called again after it.
-            let setup = code.find("\"\\\"dark\\\"\"").expect(&code);
+            let setup = code
+                .find("\"dark\"")
+                .or_else(|| code.find("`dark`"))
+                .expect(&code);
             let early = code.find("#ff0000").expect(&code);
             assert!(setup < early, "setup comes first: {code}");
-            assert!(!code[early..].contains("\"\\\"dark\\\"\""), "{code}");
+            assert!(
+                !code[early..].contains("\"dark\"") && !code[early..].contains("`dark`"),
+                "{code}"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
