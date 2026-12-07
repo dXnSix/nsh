@@ -1070,6 +1070,36 @@ impl std::fmt::Debug for ScrollbarThemeValue {
     }
 }
 
+/// How a JSX tag imported from a UI set compiles in the bundler and behaves as a runtime export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrimitiveKind {
+    /// A host element made in place (`_$element(tag)`), optionally prepending `default_class`
+    /// at default (lowest) priority before any user `class` / `classList` / `style`.
+    Host {
+        /// Core host tag name (e.g. `"view"`, `"text"`, `"scroll"`).
+        tag: String,
+        /// Space-separated default Tailwind classes prepended at lowest priority (empty for none).
+        default_class: String,
+    },
+    /// The renderer's virtualized list (`_$list`).
+    List,
+    /// A native component export wrapping a core host tag (e.g. `Canvas` -> `"canvas"`).
+    Component(String),
+    /// Conditional control-flow (`<If when={...} else={...}>` -> `_$cond`).
+    If,
+    /// List iteration control-flow (`<Each of={...} key={...}>` -> `_$each`).
+    Each,
+}
+
+/// One compiled JSX primitive declared by a UI set (`Registry::primitive_*`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrimitiveSpec {
+    /// Export name JS imports (`"View"`, `"Text"`, `"If"`, `"Each"`, ...).
+    pub export: String,
+    /// What its JSX tag compiles to.
+    pub kind: PrimitiveKind,
+}
+
 /// What a UI set exports to JS: its components and modules, and what it
 /// passes on from the runtime. Cheap to clone.
 #[derive(Clone, Default)]
@@ -1094,6 +1124,8 @@ pub struct Registry {
     /// Values `nsh-js` makes for the set (declared by hand, not generated
     /// from a spec).
     native_values: Arc<Vec<&'static str>>,
+    /// Compiled JSX primitives declared by this set (in registration order).
+    primitives: Arc<Vec<PrimitiveSpec>>,
     /// The runtime module the functions belong to (`nsh/android`): JS
     /// calls them as `nsh/android:BackHandler.exitApp`, apart from any UI set's.
     namespace: Option<&'static str>,
@@ -1549,6 +1581,64 @@ impl Registry {
         self
     }
 
+    /// Declares a compiled JSX primitive export for this UI set.
+    pub fn primitive(&mut self, export: impl Into<String>, kind: PrimitiveKind) -> &mut Self {
+        let export = export.into();
+        let primitives = Arc::make_mut(&mut self.primitives);
+        if let Some(existing) = primitives.iter_mut().find(|p| p.export == export) {
+            existing.kind = kind;
+        } else {
+            primitives.push(PrimitiveSpec { export, kind });
+        }
+        self
+    }
+
+    /// Declares a compiled host-element primitive (e.g. `View`, `Text`) with optional
+    /// lowest-priority default Tailwind classes.
+    pub fn primitive_host(
+        &mut self,
+        export: impl Into<String>,
+        tag: impl Into<String>,
+        default_class: impl Into<String>,
+    ) -> &mut Self {
+        self.primitive(
+            export,
+            PrimitiveKind::Host {
+                tag: tag.into(),
+                default_class: default_class.into(),
+            },
+        )
+    }
+
+    /// Declares a compiled virtualized list primitive (`List` -> `_$list`).
+    pub fn primitive_list(&mut self, export: impl Into<String>) -> &mut Self {
+        self.primitive(export, PrimitiveKind::List)
+    }
+
+    /// Declares a native component primitive wrapping a core host tag (e.g. `Canvas` -> `"canvas"`).
+    pub fn primitive_component(
+        &mut self,
+        export: impl Into<String>,
+        tag: impl Into<String>,
+    ) -> &mut Self {
+        self.primitive(export, PrimitiveKind::Component(tag.into()))
+    }
+
+    /// Declares a compiled conditional control-flow primitive (`If` -> `_$cond`).
+    pub fn primitive_if(&mut self, export: impl Into<String>) -> &mut Self {
+        self.primitive(export, PrimitiveKind::If)
+    }
+
+    /// Declares a compiled list-iteration control-flow primitive (`Each` -> `_$each`).
+    pub fn primitive_each(&mut self, export: impl Into<String>) -> &mut Self {
+        self.primitive(export, PrimitiveKind::Each)
+    }
+
+    /// The compiled JSX primitives declared by this set.
+    pub fn primitives(&self) -> &[PrimitiveSpec] {
+        &self.primitives
+    }
+
     /// The components of all of `sets` and the sets they serve
     /// ([`Registry::served_sets`]), for making them by name (the core's
     /// view of the sets a host serves). Not a module of its own.
@@ -1787,6 +1877,9 @@ impl Registry {
                     .iter()
                     .any(|o| extension(o) == extension(e))
             })
+            && *self.primitives == *other.primitives
+            && *self.reexports == *other.reexports
+            && *self.native_values == *other.native_values
     }
 
     /// What the set and its submodules register that their description

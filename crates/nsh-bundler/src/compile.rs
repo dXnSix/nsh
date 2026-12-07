@@ -28,6 +28,9 @@ pub(crate) struct NativeModules {
     /// The runtime's and the UI sets' components (export, module), for
     /// hints about tags.
     pub(crate) components: Vec<(String, String)>,
+    /// Compiled JSX primitives declared by UI sets: (specifier, export) -> compiled target.
+    pub(crate) primitives:
+        std::collections::HashMap<(String, String), crate::jsx::ResolvedPrimitive>,
 }
 
 impl NativeModules {
@@ -58,6 +61,24 @@ impl NativeModules {
                 set.exports_of(ExportKind::Component)
                     .map(|export| (export.to_owned(), set.specifier.clone())),
             );
+            for primitive in &set.primitives {
+                let resolved = match &primitive.kind {
+                    nsh_core::element::PrimitiveKind::Host { tag, default_class } => {
+                        crate::jsx::ResolvedPrimitive::Host {
+                            core: tag.clone(),
+                            default_class: default_class.clone(),
+                        }
+                    }
+                    nsh_core::element::PrimitiveKind::List => crate::jsx::ResolvedPrimitive::List,
+                    nsh_core::element::PrimitiveKind::Component(tag) => {
+                        crate::jsx::ResolvedPrimitive::Component(tag.clone())
+                    }
+                    nsh_core::element::PrimitiveKind::If => crate::jsx::ResolvedPrimitive::If,
+                    nsh_core::element::PrimitiveKind::Each => crate::jsx::ResolvedPrimitive::Each,
+                };
+                out.primitives
+                    .insert((set.specifier.clone(), primitive.export.clone()), resolved);
+            }
         }
         #[cfg(feature = "bundle")]
         for spec in &out.specifiers {

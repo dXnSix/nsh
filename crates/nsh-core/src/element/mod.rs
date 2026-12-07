@@ -188,8 +188,9 @@ pub use self::{
     class_extension::{ClassExtension, ClassExtensionDef},
     component::{
         Api, BuiltInScrollbar, Component, ComponentError, ComponentSpec, Event, EventSpec,
-        HOST_PROPS, Method, MethodSpec, Methods, NoEvent, Param, PropDecode, PropKind, PropSpec,
-        Props, Registry, Root, ScrollbarSource, ScrollbarThemeValue, declarations,
+        HOST_PROPS, Method, MethodSpec, Methods, NoEvent, Param, PrimitiveKind, PrimitiveSpec,
+        PropDecode, PropKind, PropSpec, Props, Registry, Root, ScrollbarSource,
+        ScrollbarThemeValue, declarations,
     },
     element_ref::{
         ComponentRef, ElementRef, ElementTarget, EvaluateOptions, Evaluation, FocusGroupTargets,

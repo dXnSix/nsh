@@ -73,6 +73,36 @@ pub(crate) enum Compiled {
     Component(&'static str),
 }
 
+/// Resolved compilation target for an imported primitive (from built-in [`PRIMITIVES`]
+/// or a UI set's [`nsh_core::element::PrimitiveSpec`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum ResolvedPrimitive {
+    /// Host element made in place (`_$element(core)`), with optional lowest-priority default
+    /// Tailwind classes prepended before user `class` and inline `style`.
+    Host { core: String, default_class: String },
+    /// The renderer's virtualized list (`_$list`).
+    List,
+    /// A native component export wrapping a core host tag.
+    Component(String),
+    /// Conditional control-flow (`_$cond`), identical to the global `<If>`.
+    If,
+    /// Iteration control-flow (`_$each`), identical to the global `<Each>`.
+    Each,
+}
+
+impl From<Compiled> for ResolvedPrimitive {
+    fn from(c: Compiled) -> Self {
+        match c {
+            Compiled::Host(core) => Self::Host {
+                core: core.to_owned(),
+                default_class: String::new(),
+            },
+            Compiled::List => Self::List,
+            Compiled::Component(core) => Self::Component(core.to_owned()),
+        }
+    }
+}
+
 /// nsh's primitives, by their home (module, export), and what their tags
 /// compile to: `nsh`'s, `nsh/base`'s `Input` and `Dialog` and
 /// `nsh/mobile`'s `InputAccessoryView`.
@@ -271,7 +301,10 @@ fn export_name(n: &ModuleExportName<'_>) -> String {
 }
 
 /// The primitives `program` imports: local name -> what its tag compiles to.
-fn imported_primitives(program: &Program<'_>) -> HashMap<String, Compiled> {
+fn imported_primitives(
+    program: &Program<'_>,
+    set_primitives: &HashMap<(String, String), ResolvedPrimitive>,
+) -> HashMap<String, ResolvedPrimitive> {
     let mut out = HashMap::new();
     for statement in &program.body {
         let Statement::ImportDeclaration(i) = statement else {
@@ -287,7 +320,11 @@ fn imported_primitives(program: &Program<'_>) -> HashMap<String, Compiled> {
                 .iter()
                 .find(|(m, e, _)| *m == module && *e == imported)
             {
-                out.insert(s.local.name.to_string(), compiled);
+                out.insert(s.local.name.to_string(), compiled.into());
+            } else if let Some(resolved) =
+                set_primitives.get(&(module.to_owned(), imported.clone()))
+            {
+                out.insert(s.local.name.to_string(), resolved.clone());
             }
         }
     }
@@ -318,7 +355,7 @@ pub(crate) fn transform<'a>(
         used: [false; HELPERS.len()],
         vars: Cell::new(0),
         components: &modules.components,
-        primitives: imported_primitives(program),
+        primitives: imported_primitives(program, &modules.primitives),
         stamps: stamp.map(|module| Stamps::new(module, source)),
     };
     if compiler.stamps.is_some() {
@@ -632,8 +669,8 @@ fn is_event(name: &str) -> bool {
 
 /// What a tag names.
 enum Tag {
-    /// A host element, made in place (the core's tag).
-    Host(&'static str),
+    /// A host element, made in place (the core's tag, optional default classes).
+    Host(String, String),
     /// A component: the JS expression naming it.
     Component(String),
     If,
@@ -672,7 +709,7 @@ struct Compiler<'a, 's> {
     /// The UI sets' components (export, module), for hints.
     components: &'s [(String, String)],
     /// The primitives the module imports, by local name.
-    primitives: HashMap<String, Compiled>,
+    primitives: HashMap<String, ResolvedPrimitive>,
     /// The module's path in the app: `import.meta.url` becomes its URL.
     meta_path: Option<&'s str>,
     /// Hot bundles: where elements were written.
@@ -798,10 +835,17 @@ impl<'a> Compiler<'a, '_> {
             JSXElementName::IdentifierReference(r) => {
                 let name = r.name.as_str();
                 match self.binding(name) {
-                    Some(true) => Some(match self.primitives.get(name) {
-                        Some(Compiled::Host(core)) => Tag::Host(core),
-                        Some(Compiled::List) => Tag::Component(self.use_helper("list")),
-                        Some(Compiled::Component(_)) | None => Tag::Component(name.to_owned()),
+                    Some(true) => Some(match self.primitives.get(name).cloned() {
+                        Some(ResolvedPrimitive::Host {
+                            core,
+                            default_class,
+                        }) => Tag::Host(core, default_class),
+                        Some(ResolvedPrimitive::List) => Tag::Component(self.use_helper("list")),
+                        Some(ResolvedPrimitive::If) => Tag::If,
+                        Some(ResolvedPrimitive::Each) => Tag::Each,
+                        Some(ResolvedPrimitive::Component(_)) | None => {
+                            Tag::Component(name.to_owned())
+                        }
                     }),
                     Some(false) => Some(Tag::Component(name.to_owned())),
                     None => match name {
@@ -927,9 +971,9 @@ impl<'a> Compiler<'a, '_> {
     /// An element as an expression.
     fn element(&mut self, el: JSXElement<'a>, g: &mut Gen<'a>) -> String {
         match self.tag(&el.opening_element.name) {
-            Some(Tag::Host(core)) => {
+            Some(Tag::Host(core, default_class)) => {
                 let mut body = String::new();
-                let v = self.host(el, core, g, &mut body);
+                let v = self.host(el, &core, &default_class, g, &mut body);
                 format!("(() => {{ {body}return {v}; }})()")
             }
             Some(Tag::Component(callee)) => self.component(el, &callee, g),
@@ -960,6 +1004,7 @@ impl<'a> Compiler<'a, '_> {
         &mut self,
         el: JSXElement<'a>,
         core: &str,
+        default_class: &str,
         g: &mut Gen<'a>,
         body: &mut String,
     ) -> String {
@@ -974,6 +1019,8 @@ impl<'a> Compiler<'a, '_> {
             }
             _ => true,
         });
+        let has_default_class = !default_class.is_empty();
+        let mut saw_class = false;
         let opening = el.opening_element.unbox();
         for attr in opening.attributes {
             match attr {
@@ -983,6 +1030,50 @@ impl<'a> Compiler<'a, '_> {
                         continue;
                     };
                     if name == "children" && has_children {
+                        continue;
+                    }
+                    if name == "class" && has_default_class {
+                        saw_class = true;
+                        match a.value {
+                            None => body.push_str(&self.prop(&v, "class", &quote(default_class))),
+                            Some(JSXAttributeValue::StringLiteral(s)) => {
+                                let combined = if s.value.trim().is_empty() {
+                                    default_class.to_owned()
+                                } else {
+                                    format!("{default_class} {}", s.value)
+                                };
+                                body.push_str(&self.prop(&v, "class", &quote(&combined)));
+                            }
+                            Some(JSXAttributeValue::ExpressionContainer(c)) => {
+                                if let Some(e) = self.expression(c.unbox().expression) {
+                                    let dynamic = is_dynamic(&e);
+                                    let hole = g.hole(e);
+                                    let expr = format!(
+                                        "(({HOLE}c) => {HOLE}c ? {} + {HOLE}c : {})({hole})",
+                                        quote(&format!("{default_class} ")),
+                                        quote(default_class),
+                                    );
+                                    if dynamic {
+                                        let bind = self.use_helper("bindProp");
+                                        body.push_str(&format!(
+                                            "{bind}({v}, \"class\", () => {expr});"
+                                        ));
+                                    } else {
+                                        body.push_str(&self.prop(&v, "class", &expr));
+                                    }
+                                } else {
+                                    body.push_str(&self.prop(&v, "class", &quote(default_class)));
+                                }
+                            }
+                            Some(JSXAttributeValue::Element(child)) => {
+                                let value = self.element(child.unbox(), g);
+                                body.push_str(&self.prop(&v, &name, &value));
+                            }
+                            Some(JSXAttributeValue::Fragment(f)) => {
+                                let value = self.fragment(f.unbox(), g);
+                                body.push_str(&self.prop(&v, &name, &value));
+                            }
+                        }
                         continue;
                     }
                     match a.value {
@@ -1009,9 +1100,27 @@ impl<'a> Compiler<'a, '_> {
                     let mut e = s.unbox().argument;
                     self.visit_expression(&mut e);
                     let spread = self.use_helper("spread");
-                    body.push_str(&format!("{spread}({v}, {});", g.hole(e)));
+                    if has_default_class {
+                        if !saw_class {
+                            body.push_str(&self.prop(&v, "class", &quote(default_class)));
+                            saw_class = true;
+                        }
+                        let sv = self.var();
+                        let merge = self.use_helper("merge");
+                        let hole = g.hole(e);
+                        body.push_str(&format!(
+                            "const {sv} = {hole};{spread}({v}, {sv} && \"class\" in {sv} ? {merge}({sv}, {{ get class() {{ const {HOLE}c = {sv}.class; return {HOLE}c ? {} + {HOLE}c : {}; }} }}) : {sv});",
+                            quote(&format!("{default_class} ")),
+                            quote(default_class),
+                        ));
+                    } else {
+                        body.push_str(&format!("{spread}({v}, {});", g.hole(e)));
+                    }
                 }
             }
+        }
+        if has_default_class && !saw_class {
+            body.push_str(&self.prop(&v, "class", &quote(default_class)));
         }
         let shows_text = core == "text";
         if !shows_text {
@@ -1185,8 +1294,8 @@ impl<'a> Compiler<'a, '_> {
                 JSXChild::Element(el) => {
                     let el = el.unbox();
                     match self.tag(&el.opening_element.name) {
-                        Some(Tag::Host(core)) => {
-                            let cv = self.host(el, core, g, body);
+                        Some(Tag::Host(core, default_class)) => {
+                            let cv = self.host(el, &core, &default_class, g, body);
                             items.push(Item::Static(cv));
                         }
                         Some(Tag::Component(callee)) => {
@@ -2390,5 +2499,175 @@ mod stamp_tests {
         let release = flat(&compile(source, false));
         assert!(!release.contains("__nsh_prop_override"), "{release}");
         assert!(!release.contains("propOverride"), "{release}");
+    }
+}
+
+#[cfg(test)]
+mod set_primitives_tests {
+    use oxc::span::SourceType;
+
+    fn ui_primitives_set() -> nsh_core::element::description::SetDescription {
+        let mut reg = nsh_core::element::Registry::ui_set("ui/primitives");
+        reg.primitive_host("View", "view", "items-start")
+            .primitive_host("Text", "text", "w-fit")
+            .primitive_host("Scroll", "scroll", "items-start")
+            .primitive_host("Image", "image", "")
+            .primitive_host("Overlay", "overlay", "")
+            .primitive_host("Shader", "shader", "")
+            .primitive_host("ShaderEffect", "shadereffect", "")
+            .primitive_host("ShaderTransition", "shadertransition", "")
+            .primitive_host("ScreenEffect", "screeneffect", "")
+            .primitive_host("ScreenTransition", "screentransition", "")
+            .primitive_host("WebView", "webview", "")
+            .primitive_host("Video", "video", "")
+            .primitive_list("List")
+            .primitive_component("Canvas", "canvas")
+            .primitive_if("If")
+            .primitive_each("Each");
+        (&reg).into()
+    }
+
+    fn compile(source: &str) -> Result<String, String> {
+        let sets = [nsh_base::registry().into(), ui_primitives_set()];
+        crate::compile::compile_native(
+            std::path::Path::new("App.tsx"),
+            SourceType::tsx(),
+            source,
+            None,
+            crate::compile::Instrumentation::Build { hot_key: None },
+            Some("App.tsx"),
+            &crate::compile::NativeModules::new(&sets),
+        )
+        .map(|c| c.code)
+    }
+
+    fn flat(code: &str) -> String {
+        code.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn ui_set_primitives_and_control_flow_compile_directly_with_zero_wrapper() {
+        let code = flat(
+            &compile(
+                r#"import {
+                    View, Text, Image, Scroll, List, Canvas, Shader,
+                    ShaderEffect, ShaderTransition, ScreenEffect, ScreenTransition,
+                    WebView, Video, Overlay, If, Each
+                } from "ui/primitives";
+                declare const show: () => boolean;
+                declare const items: () => string[];
+                export const a = (
+                    <View>
+                        <Text>hi</Text>
+                        <Image src="x" />
+                        <Scroll><Overlay /></Scroll>
+                        <Shader source="" />
+                        <ShaderEffect />
+                        <ShaderTransition value={1} />
+                        <ScreenEffect />
+                        <ScreenTransition value={1} />
+                        <WebView src="about:blank" />
+                        <Video src="v" />
+                        <List each={[1]}>{(i) => <Text>{i()}</Text>}</List>
+                        <Canvas draw={() => {}} />
+                        <If when={show()}><Text>yes</Text></If>
+                        <Each of={items()}>{(item) => <Text>{item()}</Text>}</Each>
+                    </View>
+                );"#,
+            )
+            .unwrap(),
+        );
+        for tag in [
+            "view",
+            "text",
+            "image",
+            "scroll",
+            "overlay",
+            "shader",
+            "shadereffect",
+            "shadertransition",
+            "screeneffect",
+            "screentransition",
+            "webview",
+            "video",
+        ] {
+            assert!(code.contains(&format!(r#"_$element("{tag}")"#)), "{code}");
+        }
+        assert!(code.contains("_$component(_$list, {"), "{code}");
+        assert!(code.contains("_$component(Canvas, {"), "{code}");
+        assert!(code.contains("_$cond(() => show(),"), "{code}");
+        assert!(code.contains("_$each(() => items(),"), "{code}");
+        // Control flow & host tags must NEVER be called as JS components.
+        assert!(!code.contains("_$component(If,"), "{code}");
+        assert!(!code.contains("_$component(Each,"), "{code}");
+        assert!(!code.contains("_$component(View,"), "{code}");
+        assert!(!code.contains("_$component(Text,"), "{code}");
+        // Only `Canvas` remains imported; all compiled primitives are elided.
+        assert!(
+            code.contains(r#"import { Canvas } from "ui/primitives";"#),
+            "{code}"
+        );
+    }
+
+    #[test]
+    fn default_classes_prepend_cleanly_for_omitted_static_dynamic_and_spread_props() {
+        let code = flat(
+            &compile(
+                r#"import { View, Text, Scroll } from "ui/primitives";
+                declare const dynamicCls: () => string | undefined;
+                declare const staticCls: string;
+                declare const rest: Record<string, unknown>;
+                export const omitted = <View><Text>a</Text><Scroll /></View>;
+                export const staticOverride = <View class="items-center p-2"><Text class="w-full">b</Text></View>;
+                export const inlineOverride = <View style={{ alignItems: "stretch" }}><Text style={{ width: 200 }}>c</Text></View>;
+                export const dynamicOverride = <View class={dynamicCls()}><Text class={staticCls}>d</Text></View>;
+                export const spreadView = <View {...rest} />;
+                export const classThenSpread = <View class="p-4" {...rest} />;"#,
+            )
+            .unwrap(),
+        );
+        // Omitted class prop gets the default base class.
+        assert!(
+            code.contains(r#"_$prop(__nsh_hv0, "class", "items-start");"#),
+            "{code}"
+        );
+        assert!(
+            code.contains(r#"_$prop(__nsh_hv1, "class", "w-fit");"#),
+            "{code}"
+        );
+        assert!(
+            code.contains(r#"_$prop(__nsh_hv3, "class", "items-start");"#),
+            "{code}"
+        );
+        // Static class prop has default prepended so user tokens override it cleanly.
+        assert!(code.contains(r#""items-start items-center p-2""#), "{code}");
+        assert!(code.contains(r#""w-fit w-full""#), "{code}");
+        // Dynamic expression uses bindProp and prepends default only when truthy.
+        assert!(
+            code.contains(r#"_$bindProp("#)
+                && code.contains(r#""items-start " + __nsh_hc : "items-start""#),
+            "{code}"
+        );
+        assert!(code.contains(r#""w-fit " + __nsh_hc : "w-fit""#), "{code}");
+        // Spread preserves default class and prepends when `class` is present in spread.
+        assert!(code.contains(r#""class" in "#), "{code}");
+        // All imports elided.
+        assert!(!code.contains(r#"from "ui/primitives""#), "{code}");
+    }
+
+    #[test]
+    fn aliased_control_flow_imports_still_compile_to_cond_and_each() {
+        let code = flat(
+            &compile(
+                r#"import { If as Show, Each as For, View as Box } from "ui/primitives";
+                export const a = <Box><Show when={true}><For of={[1]}>{(n) => n()}</For></Show></Box>;"#,
+            )
+            .unwrap(),
+        );
+        assert!(code.contains(r#"_$element("view")"#), "{code}");
+        assert!(code.contains(r#""items-start""#), "{code}");
+        assert!(code.contains("_$cond(() => true,"), "{code}");
+        assert!(code.contains("_$each(() => [1],"), "{code}");
+        assert!(!code.contains(r#"from "ui/primitives""#), "{code}");
     }
 }
