@@ -598,8 +598,8 @@ pub(crate) trait AnyInstance {
 #[derive(Clone)]
 pub struct Root {
     make: Arc<dyn Fn() -> super::AnyElement + Send + Sync>,
-    theme: Option<Arc<str>>,
-    theme_overrides: Option<Arc<str>>,
+    tokens: Option<Arc<super::ResolvedTokens>>,
+    scope_token_resolver: Option<Arc<dyn super::ScopeTokenResolver>>,
     fonts: Vec<Arc<[u8]>>,
     appearance: Option<crate::platform::Appearance>,
     app_id: Option<String>,
@@ -618,8 +618,8 @@ impl Root {
     pub fn new<C: Component>(props: impl Fn() -> C::Props + Send + Sync + 'static) -> Self {
         Self {
             make: Arc::new(move || super::IntoElement::into_element(C::element(props()))),
-            theme: None,
-            theme_overrides: None,
+            tokens: None,
+            scope_token_resolver: None,
             fonts: Vec::new(),
             appearance: None,
             app_id: None,
@@ -808,22 +808,15 @@ impl Root {
         self.capabilities.as_ref()
     }
 
-    /// The app's built-in theme document `json` (`nsh.json`'s `"theme"`):
-    /// the active document from the first frame on, over the UI sets'
-    /// ([`super::theme`](super::theme)). [`super::set_theme`] replaces it
-    /// while the app runs, and `set_theme(None)` comes back to it. A text
-    /// that is no document, or one of the old format (`legacy-format`), is logged
-    /// and not activated.
-    pub fn theme(mut self, json: impl Into<Arc<str>>) -> Self {
-        self.theme = Some(json.into());
+    /// The app's initial resolved design tokens.
+    pub fn tokens(mut self, tokens: Arc<super::ResolvedTokens>) -> Self {
+        self.tokens = Some(tokens);
         self
     }
 
-    /// The app's overrides `json` (`nsh.json`'s `"themeOverrides"`), a
-    /// theme patch: the first entries of the app's one patch, which
-    /// [`super::update_tokens`] merges into.
-    pub fn theme_overrides(mut self, json: impl Into<Arc<str>>) -> Self {
-        self.theme_overrides = Some(json.into());
+    /// Registers a [`super::ScopeTokenResolver`] when this root mounts.
+    pub fn scope_token_resolver(mut self, resolver: Arc<dyn super::ScopeTokenResolver>) -> Self {
+        self.scope_token_resolver = Some(resolver);
         self
     }
 
@@ -925,14 +918,14 @@ impl Root {
         self.appearance
     }
 
-    /// The app's theme document ([`Root::theme`]).
-    pub fn theme_ref(&self) -> Option<&str> {
-        self.theme.as_deref()
+    /// The app's initial resolved design tokens ([`Root::tokens`]).
+    pub fn tokens_ref(&self) -> Option<&Arc<super::ResolvedTokens>> {
+        self.tokens.as_ref()
     }
 
-    /// The app's overrides ([`Root::theme_overrides`]).
-    pub fn theme_overrides_ref(&self) -> Option<&str> {
-        self.theme_overrides.as_deref()
+    /// The app's scope token resolver ([`Root::scope_token_resolver`]).
+    pub fn scope_token_resolver_ref(&self) -> Option<&Arc<dyn super::ScopeTokenResolver>> {
+        self.scope_token_resolver.as_ref()
     }
 
     /// The font files to register.
@@ -1109,13 +1102,6 @@ pub struct Registry {
     /// The files its crates ship, with the targets they are for
     /// ([`Registry::assets_for`]; none: every target).
     assets: Arc<Vec<(&'static [crate::platform::Os], &'static [super::AssetFile])>>,
-    /// The theme documents its sets register ([`Registry::theme_document`]),
-    /// in set order; the ones refused whole are not kept.
-    theme_documents: Arc<Vec<RegisteredTheme>>,
-    /// The fallback documents ([`Registry::fallback_theme_document`]).
-    fallback_documents: Arc<Vec<RegisteredTheme>>,
-    /// The default module tokens its sets register ([`Registry::module_tokens`]).
-    module_tokens: Arc<Vec<super::ModuleTokens>>,
     /// Makes the views' built-in scroll bars ([`Registry::scrollbars_from`]).
     scrollbars: Option<ScrollbarSource>,
     /// The UI sets served under paths of this one's specifier
@@ -1588,21 +1574,6 @@ impl Registry {
         // second one.
         let mut owners: FxHashMap<&'static str, Option<&'static str>> = FxHashMap::default();
         for set in Self::served_sets(sets) {
-            // Each set's documents, in set order, never merged: the core
-            // activates the first ([`super::theme`](super::theme)).
-            for (all, theirs) in [
-                (&mut out.theme_documents, &set.theme_documents),
-                (&mut out.fallback_documents, &set.fallback_documents),
-            ] {
-                for document in theirs.iter() {
-                    if !all.iter().any(|d| d.text == document.text) {
-                        Arc::make_mut(all).push(document.clone());
-                    }
-                }
-            }
-            for mt in set.module_tokens.iter() {
-                out.module_tokens(mt.clone());
-            }
             out.scrollbars = out.scrollbars.or(set.scrollbars);
             Arc::make_mut(&mut out.setups).extend(set.setups.iter().cloned());
             let fakes = Arc::make_mut(&mut out.fakes);
@@ -1826,11 +1797,7 @@ impl Registry {
         let sets = self.sets().into_iter().map(|set| {
             let fakes: Vec<_> = set.fakes.iter().map(|(name, _)| *name).collect();
             let renderers: Vec<_> = set.gpu_renderers.iter().map(|(name, _)| *name).collect();
-            let sources = (
-                !set.theme_documents.is_empty(),
-                !set.fallback_documents.is_empty(),
-                set.scrollbars.is_some(),
-            );
+            let sources = set.scrollbars.is_some();
             (fakes, renderers, set.setups.len(), sources)
         });
         format!("{:?}", Vec::from_iter(sets))
@@ -1969,95 +1936,6 @@ impl Registry {
                 setup();
             }
         }
-    }
-
-    /// Registers the set's theme document `json` (`include_str!` of it), in
-    /// the theme format (`docs/dev/theme-format.md`): the app's tokens
-    /// and modifiers when the app has no theme of its own and this
-    /// set is the first, in the host's set order, to register one
-    /// ([`super::theme`](super::theme)). Documents are never merged.
-    ///
-    /// It never panics: its diagnostics are logged (target `nsh::theme`). A
-    /// text that is no document (`not-a-document`) or of the old format
-    /// (`legacy-format`) is skipped, so the next document by
-    /// precedence is active; a document with errors keeps its good entries.
-    pub fn theme_document(&mut self, json: &'static str) -> &mut Self {
-        let owner = self.ui_set.unwrap_or("the app's set");
-        register_theme(&mut self.theme_documents, owner, json);
-        self
-    }
-
-    /// Registers a fallback theme document `json`: the active document when
-    /// neither the app nor any set has one (`nsh-base`'s default theme). As
-    /// [`Registry::theme_document`], it never panics.
-    pub fn fallback_theme_document(&mut self, json: &'static str) -> &mut Self {
-        let owner = self.ui_set.unwrap_or("the app's set");
-        register_theme(&mut self.fallback_documents, owner, json);
-        self
-    }
-
-    /// The theme documents registered ([`Registry::theme_document`]), in
-    /// set order: each one's owner and text.
-    pub fn theme_documents(&self) -> Vec<(&'static str, &'static str)> {
-        self.theme_documents
-            .iter()
-            .map(|d| (d.owner, d.text))
-            .collect()
-    }
-
-    /// The fallback documents registered
-    /// ([`Registry::fallback_theme_document`]): each one's owner and text.
-    pub fn fallback_theme_documents(&self) -> Vec<(&'static str, &'static str)> {
-        self.fallback_documents
-            .iter()
-            .map(|d| (d.owner, d.text))
-            .collect()
-    }
-
-    /// The document the sets make active when the app has none of its own:
-    /// the first registered by a set, else the first fallback. With the
-    /// warnings `document-unused` of each other set's document.
-    pub fn theme_document_of_sets(
-        &self,
-    ) -> (
-        Option<Arc<nsh_theme::ThemeDocument>>,
-        Vec<nsh_theme::Diagnostic>,
-    ) {
-        let mut documents = self.theme_documents.iter();
-        let active = documents.next();
-        let unused = documents
-            .map(|d| {
-                nsh_theme::Diagnostic::warning(
-                    nsh_theme::code::DOCUMENT_UNUSED,
-                    "",
-                    format!(
-                        "The theme document of {} is unused: {} registers the active one.",
-                        d.owner,
-                        active.map_or("another set", |a| a.owner)
-                    ),
-                )
-            })
-            .collect();
-        let document = active
-            .or_else(|| self.fallback_documents.first())
-            .map(|d| d.document.clone());
-        (document, unused)
-    }
-
-    /// Registers a module's default design token document, recorded into
-    /// `.nsh/rust/description.json` under `"moduleTokens"`.
-    /// Duplicate `module` entries are deduplicated (keeping the first).
-    pub fn module_tokens(&mut self, tokens: super::ModuleTokens) -> &mut Self {
-        let list = Arc::make_mut(&mut self.module_tokens);
-        if !list.iter().any(|existing| existing.module == tokens.module) {
-            list.push(tokens);
-        }
-        self
-    }
-
-    /// The module default tokens registered ([`Registry::module_tokens`]).
-    pub fn registered_module_tokens(&self) -> &[super::ModuleTokens] {
-        &self.module_tokens
     }
 
     /// The files [`Registry::assets`] and [`Registry::assets_for`] ship, for
@@ -3384,34 +3262,5 @@ mod root_tests {
         // A declaration it cannot read grants nothing.
         let root = Root::of::<Empty>().capabilities_json("not json");
         assert_eq!(root.capabilities_ref(), Some(&Capabilities::default()));
-    }
-}
-
-/// A theme document a set registers: who, its text, and the document
-/// read from it.
-#[derive(Clone)]
-struct RegisteredTheme {
-    owner: &'static str,
-    text: &'static str,
-    document: Arc<nsh_theme::ThemeDocument>,
-}
-
-/// Reads `json`, logs its diagnostics, and adds it to `documents` unless it
-/// is refused whole or there already.
-fn register_theme(
-    documents: &mut Arc<Vec<RegisteredTheme>>,
-    owner: &'static str,
-    json: &'static str,
-) {
-    if documents.iter().any(|d| d.text == json) {
-        return;
-    }
-    let (document, _) = super::theme::read_document(json);
-    if let Some(document) = document {
-        Arc::make_mut(documents).push(RegisteredTheme {
-            owner,
-            text: json,
-            document: Arc::new(document),
-        });
     }
 }

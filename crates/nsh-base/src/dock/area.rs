@@ -289,7 +289,13 @@ impl Area {
     /// Tab groups in the docked center only.
     pub(crate) fn center_groups(&self) -> Vec<Group> {
         let mut out = Vec::new();
-        collect_groups(self.center.root(), DockPlacement::Center, None, true, &mut out);
+        collect_groups(
+            self.center.root(),
+            DockPlacement::Center,
+            None,
+            true,
+            &mut out,
+        );
         out
     }
 
@@ -343,10 +349,11 @@ impl Area {
         };
         let visible_panels: Vec<&PanelId> = group.panels.iter().filter(|p| visible(p)).collect();
         let shown = visible_panels.len();
-        let is_lone_center =
-            group.floating.is_none() && group.placement == DockPlacement::Center && group.alone && shown <= 1;
-        let can_float_lone =
-            floating && visible_panels.iter().any(|p| floatable(p));
+        let is_lone_center = group.floating.is_none()
+            && group.placement == DockPlacement::Center
+            && group.alone
+            && shown <= 1;
+        let can_float_lone = floating && visible_panels.iter().any(|p| floatable(p));
         GroupRules {
             alone: group.alone,
             draggable: !locked && (!is_lone_center || can_float_lone),
@@ -650,11 +657,7 @@ impl Area {
     /// (or into its remembered `last_docked` anchor when `target` is `None`,
     /// falling back to `DockPlacement::Center`), removing the floating window
     /// without removing any panel from the area.
-    pub(crate) fn dock_window(
-        &mut self,
-        window_id: &str,
-        target: Option<AreaDockTarget>,
-    ) -> bool {
+    pub(crate) fn dock_window(&mut self, window_id: &str, target: Option<AreaDockTarget>) -> bool {
         let Some(win) = self.floating(window_id) else {
             return false;
         };
@@ -757,11 +760,7 @@ impl Area {
 
     /// Docks a single `panel` back into `target` (or its floating window's
     /// `last_docked` anchor when `target` is `None`).
-    pub(crate) fn dock_panel_back(
-        &mut self,
-        panel: &str,
-        target: Option<AreaDockTarget>,
-    ) -> bool {
+    pub(crate) fn dock_panel_back(&mut self, panel: &str, target: Option<AreaDockTarget>) -> bool {
         let Some(region) = self.region_of_panel(panel) else {
             return false;
         };
@@ -794,9 +793,9 @@ impl Area {
         if let Some(anchor) = anchor {
             if let Some(group_raw) = anchor.group {
                 let node = NodeId::from_u64(group_raw);
-                let valid = self.group(node).is_some_and(|g| {
-                    g.floating.as_deref() != exclude_window
-                });
+                let valid = self
+                    .group(node)
+                    .is_some_and(|g| g.floating.as_deref() != exclude_window);
                 if valid {
                     return AreaDockTarget::Insert(InsertTarget::Tabs {
                         node,

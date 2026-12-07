@@ -24,8 +24,6 @@
 //!
 //! - `asset!("logo@2x.png")` / `assets!()`: the files a crate ships in its
 //!   `assets/` directory, read at compile time.
-//! - `theme_keys!("design/theme.json")`: a typed key of each design token a
-//!   theme document declares, read at compile time.
 //!
 //! - `#[native_module("gallery/native")]` on a function of an app's crate:
 //!   the UI set it registers, which nsh's generated workspace links.
@@ -51,7 +49,6 @@ mod js_ops;
 mod native_components;
 mod native_module;
 mod root;
-mod theme_keys;
 mod ts;
 
 use proc_macro::TokenStream;
@@ -1909,44 +1906,6 @@ fn methods_impl(mut item: ItemImpl) -> syn::Result<TokenStream2> {
             const METHODS: &'static [#ui::Method] = &[#(#entries),*];
         }
     })
-}
-
-/// `theme_keys!("design/theme.json")`: a typed key
-/// (`nsh_core::element::TokenKey`) for each token the theme document
-/// (`docs/dev/theme-format.md`) declares, the path relative to the crate's
-/// manifest, or under its `OUT_DIR` after `$OUT_DIR/` (a document its build
-/// script writes: `"$OUT_DIR/theme.json"`). Each key is a constant in
-/// modules by the token's path (`"path": "colors.backgrounds.primary"` is
-/// `colors::backgrounds::PRIMARY`; a token without a path is at the top,
-/// named after its name, `RADIUS_CARD`), documented with the token's doc,
-/// of its value type's Rust type: a color `Hsla`, a number `f32`, a font
-/// `Arc<str>`, a string `String`, a boolean `bool`, a duration `Duration`,
-/// an easing `CubicBezier`, a text style `Typography`, shadows
-/// `Arc<[BoxShadow]>`, a gradient `Gradient`, a blur `Blur`, a border
-/// `Border` and a transition `TransitionToken`. Path segments are snake case
-/// for modules (a keyword raw, `r#type`) and upper snake case for constants
-/// (`type-scale`, `fontSize` are `type_scale`, `FONT_SIZE`; a digit first
-/// takes `_`). Each of the document's modifiers is an enum of its contexts
-/// in `modifiers` (`"brand"` with `ocean` and `forest`:
-/// `modifiers::Brand::{Ocean, Forest}`, with `NAME`, `ALL`, `DEFAULT`,
-/// `name()`, `set()`, which gives the modifier that context, and
-/// `current()`).
-///
-/// The document is read as the runtime reads it (`nsh_theme::read`) at
-/// compile time, and a changed document builds the crate again. Its errors
-/// fail the build, each naming its JSON pointer; its warnings (an unknown
-/// member) don't. A missing document fails it too, and so do names that
-/// make no Rust item or two of one name: a modifier, context or group whose
-/// name would be `self`, `Self`, `super` or `crate`; a top-level group
-/// `modifiers`; two groups, two keys of one group, two modifiers or two
-/// contexts of one modifier that differ only in case or separators
-/// (`text-xl` and `textXl`); and a path with an empty segment.
-#[proc_macro]
-pub fn theme_keys(input: TokenStream) -> TokenStream {
-    let lit = parse_macro_input!(input as LitStr);
-    theme_keys::expand(lit)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
 }
 
 /// `#[derive(JsObject)]` on a struct with named fields: a plain object in

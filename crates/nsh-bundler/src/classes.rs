@@ -161,25 +161,31 @@ export function A(p: { on: boolean }) {
 
     #[test]
     fn theme_tokens_are_classes() {
-        let source = r#"<View class="bg-primary text-muted-foreground bg-chart-up rounded-(--radius-card)" />"#;
-        let themed = |tokens: &nsh_core::element::Tokens| {
+        let source = r#"<View class="bg-primary text-muted-foreground bg-chart-up rounded-(--theme.radius.card)" />"#;
+        let themed = |tokens: &nsh_core::element::ResolvedTokens| {
             let mut tailwind = Theme::default();
             tailwind.set_tokens(tokens);
             tailwind
         };
-        let default_tokens = crate::types::tests_support::tokens_of(nsh_base::DEFAULT_THEME);
-        let found = check(source, SourceType::tsx(), &themed(&default_tokens));
-        let names: Vec<&str> = found.iter().map(|u| u.class.as_str()).collect();
-        assert_eq!(names, ["bg-chart-up", "rounded-(--radius-card)"]);
-        // The app's own theme document (`nsh.json` `"theme"`) names its own.
-        let tokens = crate::types::tests_support::tokens_of(
-            r##"{ "tokens": {
-                "primary": { "kind": "color", "value": "#111111" },
-                "muted-foreground": { "kind": "color", "value": "#222222" },
-                "radius-card": { "kind": "number", "value": 10 },
-                "chart-up": { "kind": "color", "value": "#00ff00" }
-            } }"##,
+        let mut base_tokens = nsh_core::element::ResolvedTokens::new();
+        base_tokens.insert(
+            "primary",
+            nsh_core::element::Token::Color(nsh_core::color::rgb(0x111111).into()),
         );
-        assert!(check(source, SourceType::tsx(), &themed(&tokens)).is_empty());
+        base_tokens.insert(
+            "muted-foreground",
+            nsh_core::element::Token::Color(nsh_core::color::rgb(0x222222).into()),
+        );
+        let found = check(source, SourceType::tsx(), &themed(&base_tokens));
+        let names: Vec<&str> = found.iter().map(|u| u.class.as_str()).collect();
+        assert_eq!(names, ["bg-chart-up", "rounded-(--theme.radius.card)"]);
+
+        let mut full = base_tokens;
+        full.insert(
+            "chart-up",
+            nsh_core::element::Token::Color(nsh_core::color::rgb(0x00ff00).into()),
+        );
+        full.insert("theme.radius.card", nsh_core::element::Token::Number(10.0));
+        assert!(check(source, SourceType::tsx(), &themed(&full)).is_empty());
     }
 }

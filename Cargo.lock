@@ -3617,7 +3617,6 @@ dependencies = [
  "nsh-core",
  "nsh-engine",
  "nsh-testing",
- "nsh-theme",
  "ratex-font",
  "ratex-layout",
  "ratex-parser",
@@ -3649,7 +3648,6 @@ dependencies = [
  "nsh-core",
  "nsh-i18n",
  "nsh-js",
- "nsh-theme",
  "oxc",
  "oxc_resolver",
  "oxc_sourcemap",
@@ -3694,7 +3692,6 @@ dependencies = [
  "nsh-js",
  "nsh-package",
  "nsh-testing",
- "nsh-theme",
  "nsh-updater",
  "plist",
  "quick-xml 0.42.0",
@@ -3732,7 +3729,6 @@ dependencies = [
  "naga",
  "nsh-core",
  "nsh-macros",
- "nsh-theme",
  "nsh-updater",
  "ordered-float",
  "percent-encoding",
@@ -3791,7 +3787,6 @@ dependencies = [
  "nsh-i18n",
  "nsh-js",
  "nsh-package",
- "nsh-theme",
  "nsh-updater",
  "objc2",
  "objc2-core-foundation",
@@ -3893,7 +3888,6 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-i18n",
- "nsh-theme",
  "percent-encoding",
  "quickjs-jit",
  "quickjs-jit-stdlib",
@@ -3964,7 +3958,6 @@ dependencies = [
  "imagesize",
  "log",
  "nsh-core",
- "nsh-theme",
  "proc-macro-crate",
  "proc-macro2",
  "quote",
@@ -4046,7 +4039,6 @@ dependencies = [
  "nsh-gpu",
  "nsh-platform-apple",
  "nsh-testing",
- "nsh-theme",
  "objc2",
  "objc2-authentication-services",
  "objc2-core-foundation",
@@ -4078,7 +4070,6 @@ dependencies = [
  "nsh-engine",
  "nsh-gpu",
  "nsh-testing",
- "nsh-theme",
  "pango",
  "pangocairo",
  "rustc-hash 2.1.3",
@@ -4159,7 +4150,6 @@ dependencies = [
  "nsh-dev",
  "nsh-engine",
  "nsh-testing",
- "nsh-theme",
  "rustc-hash 2.1.3",
  "serde_json",
  "sha1 0.11.0",
@@ -4214,14 +4204,6 @@ dependencies = [
  "tokio",
  "ureq",
  "url",
-]
-
-[[package]]
-name = "nsh-theme"
-version = "0.8.0"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]

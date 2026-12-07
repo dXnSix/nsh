@@ -3974,17 +3974,6 @@ unsafe extern "C" fn setup(
     {
         return e;
     }
-    // The app's theme document and overrides: the core takes them with
-    // this turn's ops, and the first render, in this turn, reads them
-    // already.
-    let theme = arg(argc, argv, 1);
-    // SAFETY: an inline tag check.
-    if unsafe { qjs::JS_IsString(theme) }
-        && let Some(json) = string_arg(cx, theme)
-        && let Err(e) = crate::env::take_app_theme(cx, &json)
-    {
-        return e;
-    }
     // What this runtime cannot read (a newer NSH's) is left out.
     let status_bar = arg(argc, argv, 3);
     // SAFETY: an inline tag check.

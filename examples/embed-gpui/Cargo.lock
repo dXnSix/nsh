@@ -6017,7 +6017,6 @@ dependencies = [
  "markdown",
  "markup5ever_rcdom",
  "nsh-core",
- "nsh-theme",
  "ratex-font",
  "ratex-layout",
  "ratex-parser",
@@ -6048,7 +6047,6 @@ dependencies = [
  "nsh-core",
  "nsh-i18n",
  "nsh-js",
- "nsh-theme",
  "oxc",
  "oxc_resolver",
  "oxc_sourcemap",
@@ -6083,7 +6081,6 @@ dependencies = [
  "log",
  "naga",
  "nsh-macros",
- "nsh-theme",
  "nsh-updater",
  "ordered-float",
  "percent-encoding",
@@ -6165,7 +6162,6 @@ dependencies = [
  "log",
  "nsh-core",
  "nsh-i18n",
- "nsh-theme",
  "percent-encoding",
  "quickjs-jit",
  "quickjs-jit-stdlib",
@@ -6185,7 +6181,6 @@ name = "nsh-macros"
 version = "0.8.0"
 dependencies = [
  "imagesize 0.15.0",
- "nsh-theme",
  "proc-macro-crate 3.5.0",
  "proc-macro2",
  "quote",
@@ -6242,14 +6237,6 @@ dependencies = [
  "windows-sys 0.61.2",
  "x11rb",
  "zbus",
-]
-
-[[package]]
-name = "nsh-theme"
-version = "0.8.0"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]

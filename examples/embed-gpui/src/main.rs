@@ -170,12 +170,10 @@ impl Shell {
 
     fn apply_theme(&mut self, cx: &mut Context<Self>) {
         let theme = cx.theme();
-        let (patch, appearance) = (theme::host_patch(theme), theme::appearance(theme.mode));
+        let (tokens, appearance) = (theme::host_tokens(theme), theme::appearance(theme.mode));
         for view in self.panes.iter().filter_map(|p| p.view.clone()) {
             view.update(cx, |view, cx| {
-                if let Err(err) = view.set_theme_overrides(Some(&patch), cx) {
-                    log::error!("the host's theme: {err}");
-                }
+                view.set_tokens(tokens.clone(), cx);
                 view.set_appearance(appearance, cx);
             });
         }
@@ -610,12 +608,10 @@ fn open_app(path: &Path, window: &mut Window, cx: &mut App) -> Option<Entity<App
         std::rc::Rc::new(watchlist::Watchlist::make),
     );
     let theme = cx.theme();
-    let (patch, appearance) = (theme::host_patch(theme), theme::appearance(theme.mode));
+    let (tokens, appearance) = (theme::host_tokens(theme), theme::appearance(theme.mode));
     view.update(cx, |view, cx| {
         // Before the app starts: its first frame is in the host's theme.
-        if let Err(err) = view.set_theme_overrides(Some(&patch), cx) {
-            log::error!("the host's theme: {err}");
-        }
+        view.set_tokens(tokens, cx);
         view.set_appearance(appearance, cx);
         view.on_error(|message| log::error!("embedded app: {message}"));
         view.load(NshApp::Js(bundle));

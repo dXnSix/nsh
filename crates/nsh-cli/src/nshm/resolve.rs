@@ -1323,7 +1323,15 @@ mod tests {
             targets: Vec::new(),
         };
         let never = || -> anyhow::Result<Nsh> { panic!("asked for the nsh") };
-        let resolved = resolve(&app, &[dep_kit], &Lock::default(), &|_| false, &never, &mut f).unwrap();
+        let resolved = resolve(
+            &app,
+            &[dep_kit],
+            &Lock::default(),
+            &|_| false,
+            &never,
+            &mut f,
+        )
+        .unwrap();
         assert_eq!(resolved.len(), 1);
         assert_eq!(
             resolved[0].locked.tokens.as_deref(),

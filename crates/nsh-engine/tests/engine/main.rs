@@ -93,16 +93,7 @@ mod storage;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod system;
 mod test_ui;
-mod theme;
-mod theme_document;
-mod theme_format_host;
-mod theme_format_ts;
-mod theme_in_calls;
-mod theme_modifiers;
-mod theme_overrides;
-mod theme_root;
 mod theme_scope;
-mod theme_update;
 mod token_by_name;
 mod token_dictionary;
 mod url_scheme;

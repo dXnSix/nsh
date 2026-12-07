@@ -187,10 +187,9 @@ pub(crate) struct Surface {
     /// The embedding app's locale and text size, standing in for the
     /// system's ([`crate::AppView::set_locale`], `set_font_scale`).
     pub(crate) host_environment: Cell<nsh_core::platform::HostEnvironment>,
-    /// The embedding app's theme overrides
-    /// ([`crate::AppView::set_theme_overrides`]): sent to every engine the
-    /// surface starts, before its first frame.
-    pub(crate) host_theme: RefCell<Option<String>>,
+    /// Resolved design tokens ([`crate::AppView::set_tokens`]): sent to every
+    /// engine the surface starts, before its first frame.
+    pub(crate) host_tokens: RefCell<Option<std::sync::Arc<nsh_engine::ResolvedTokens>>>,
     /// JS asked for a display frame.
     js_frame: Cell<bool>,
     /// The view whose frame clock runs the tick callback
@@ -332,7 +331,7 @@ impl Surface {
             environment: Cell::new(environment),
             appearance: Cell::default(),
             host_environment: Cell::default(),
-            host_theme: RefCell::new(None),
+            host_tokens: RefCell::new(None),
             js_frame: Cell::new(false),
             ticking: RefCell::new(None),
             answered_clocks: RefCell::default(),
@@ -524,13 +523,13 @@ impl Surface {
         // The embedding app's theme overrides are in the first frame, and
         // the links that came before are the app's address when its code
         // first runs (`UrlScheme.url()`).
-        let theme = self.host_theme.borrow().clone();
+        let tokens = self.host_tokens.borrow().clone();
         let links = self.pending_links.take();
         // The app reads the displays as it first renders.
         let displays = crate::window::displays();
         let setup = |control: &EngineControl| {
-            if theme.is_some() {
-                control.set_theme_overrides(theme.as_deref());
+            if let Some(tokens) = tokens.clone() {
+                control.set_tokens(tokens);
             }
             if !displays.is_empty() {
                 control.set_displays(displays);

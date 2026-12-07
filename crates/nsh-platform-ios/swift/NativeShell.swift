@@ -284,25 +284,6 @@ public final class NshAppView: UIView {
         }
     }
 
-    /// Overrides the app's theme with the host's: a theme patch,
-    /// `{ "values": { token: value } }`
-    /// (`docs/dev/theme-format.md`, section 7, as `updateTheme` takes one),
-    /// the host layer above the app's theme and its own overrides. Its values
-    /// win in every context the app picks (`colorMode`'s
-    /// `light` and `dark` alike); the app's other tokens stay, so a branded
-    /// host sets only what its brand changes (`primary`, `radius`, ...). A
-    /// host that themes both modes sends the other mode's values when its
-    /// mode changes. Each call replaces the whole layer. A name the app's
-    /// theme does not declare, or a value that does not fit its token, is
-    /// logged and left out. Call it before or after loading: it applies at
-    /// once (classes such as `bg-primary` are resolved again) and to every
-    /// app loaded later, from its first frame. `nil` clears it, giving the
-    /// app its own theme back. Throws why the text is no JSON object; the
-    /// overrides then stay as they were.
-    public func setThemeOverrides(_ json: String?) throws {
-        try check(nsh_app_set_theme_overrides(app, json))
-    }
-
     /// Registers a font file (TrueType, OpenType, WOFF or WOFF2) the host
     /// ships, so every app this view loads can name its family in
     /// `fontFamily` without bundling the file. Call it before or after

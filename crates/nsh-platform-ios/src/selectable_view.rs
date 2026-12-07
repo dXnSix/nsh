@@ -1740,8 +1740,14 @@ mod tests {
 
     #[test]
     fn faded_keeps_the_color() {
-        assert_eq!(faded(Color::from_srgb_u32(0x0a84ffff), 0.2), Color::from_srgb_u32(0x0a84ff33));
-        assert_eq!(faded(Color::from_srgb_u32(0x0a84ff00), 0.2), Color::from_srgb_u32(0x0a84ff00));
+        assert_eq!(
+            faded(Color::from_srgb_u32(0x0a84ffff), 0.2),
+            Color::from_srgb_u32(0x0a84ff33)
+        );
+        assert_eq!(
+            faded(Color::from_srgb_u32(0x0a84ff00), 0.2),
+            Color::from_srgb_u32(0x0a84ff00)
+        );
     }
 
     #[test]

@@ -110,7 +110,10 @@ pub(super) fn slider(
             let at = move || logical(shown.get());
             let color = move || {
                 let i = at();
-                colors.with(|c| c.get(i).map_or_else(black, |&c| Hsla::from(Color::from_srgb_u32(c))))
+                colors.with(|c| {
+                    c.get(i)
+                        .map_or_else(black, |&c| Hsla::from(Color::from_srgb_u32(c)))
+                })
             };
             view()
                 .w(cell.width)

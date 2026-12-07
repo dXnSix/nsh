@@ -1,8 +1,0 @@
-{
-  "name": "Old",
-  "cssVars": {
-    "theme": { "radius": "8px" },
-    "light": { "surface": "#ffffff", "ink": "#111827" },
-    "dark": { "surface": "#0a0a0a", "ink": "#f9fafb" }
-  }
-}

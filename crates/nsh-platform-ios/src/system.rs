@@ -1271,33 +1271,17 @@ pub(crate) fn accessibility_focus(view: &UIView) {
 mod tests {
     use nsh_core::{
         Color,
-        element::{AdaptiveColor, Tokens},
+        color::rgb,
+        element::{AdaptiveColor, ResolvedTokens, Token, Tokens},
     };
 
     use super::{alert_tint, alert_tint_color};
 
-    /// The tokens of theme document `json`, under its modifiers' defaults,
-    /// and whether the app has a theme of its own.
-    fn tokens_of(json: &str, themed: bool) -> Tokens {
-        let document = nsh_theme::read(json).document;
-        let (mut tokens, _) = Tokens::resolve(
-            std::sync::Arc::new(document),
-            Default::default(),
-            Vec::new(),
-        );
-        tokens.set_themed(themed);
-        tokens
+    fn brand_tokens() -> Tokens {
+        let mut t = ResolvedTokens::new();
+        t.insert("primary", Token::Color(rgb(0x654321).into()));
+        t
     }
-
-    /// A theme whose `primary` refers to `brand`, dark by default.
-    const BRAND: &str = r##"{
-        "tokens": {
-            "brand": { "kind": "color", "value": "#123456" },
-            "primary": { "kind": "color", "value": "{brand}" } },
-        "modifiers": { "colorMode": { "default": "dark", "contexts": {
-            "light": {}, "dark": { "brand": "#654321" } } } },
-        "resolutionOrder": ["colorMode"]
-    }"##;
 
     /// The tint (light, dark) as RGBA.
     fn rgba(tint: nsh_core::element::AdaptiveColor) -> (u32, u32) {
@@ -1307,23 +1291,22 @@ mod tests {
         )
     }
 
-    /// A themed surface tints with `primary`'s current value, in the
-    /// context picked, in both slots.
+    /// A themed surface tints with `primary`'s current value in both slots.
     #[test]
     fn the_alert_tint_is_primary_s_current_value_in_both_slots() {
-        let tint = alert_tint(&tokens_of(BRAND, true)).map(rgba);
+        let tint = alert_tint(&brand_tokens()).map(rgba);
         assert_eq!(tint, Some((0x654321ff, 0x654321ff)));
     }
 
-    /// A theme without a `primary` tints with the default theme's
-    /// light one, in both slots; a surface without a theme of its own
-    /// keeps the system's.
+    /// A theme without a `primary` tints with the default look's primary in
+    /// both slots; an empty token store keeps the system's tint.
     #[test]
     fn a_theme_without_a_primary_tints_with_its_light_default_and_no_theme_with_none() {
-        let gray = r##"{ "tokens": { "gray": { "kind": "color", "value": "#808080" } } }"##;
-        let tint = alert_tint(&tokens_of(gray, true)).map(rgba);
+        let mut gray = ResolvedTokens::new();
+        gray.insert("gray", Token::Color(rgb(0x808080).into()));
+        let tint = alert_tint(&gray).map(rgba);
         assert_eq!(tint, Some((0x171717ff, 0x171717ff)));
-        assert_eq!(alert_tint(&tokens_of(BRAND, false)), None);
+        assert_eq!(alert_tint(&ResolvedTokens::new()), None);
     }
 
     /// From iOS 26 an alert's preferred action is a capsule filled with the

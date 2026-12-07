@@ -118,13 +118,7 @@ pub(crate) struct NativeModule {
 /// `nsh`: the API apps write against.
 const NSH: &[Item] = &[
     crate::env::TOKEN_EXPORT,
-    crate::env::SET_THEME_EXPORT,
-    crate::env::UPDATE_THEME_EXPORT,
-    crate::env::RESET_THEME_EXPORT,
     crate::env::TOKENS_EXPORT,
-    crate::env::SET_MODIFIER_EXPORT,
-    crate::env::MODIFIER_EXPORT,
-    crate::env::MODIFIERS_EXPORT,
     crate::env::SET_SNAP_TO_WINDOW_MARGIN_EXPORT,
     crate::env::APP_INFO_EXPORT,
     (
@@ -367,22 +361,13 @@ export interface Context<T> extends Accessor<T> {
 export type Component<P = {}> = (props: P) => JSX.Element;
 
 /**
- * The design tokens of the app's active theme document by name, and what
- * `token()` gives for each (`TokenKindValues`). nsh declares the app's
- * (`.nsh/types/nsh/tokens.d.ts`, from its active document).
+ * The design tokens of the app's resolved theme by exact DTCG path, and what
+ * `token()` gives for each (`TokenKindValues`).
  */
 export interface Tokens {}
 
 /**
- * The contexts of each modifier of the app's active theme document, by its
- * name (`{ colorMode: "light" | "dark" }`): nsh writes them per app into
- * `.nsh/types/nsh/modifiers.d.ts`.
- */
-export interface ThemeModifiers {}
-
-/**
- * The value type of each of the app's tokens, by name: nsh writes them per
- * app into `.nsh/types/nsh/tokens.d.ts` beside `Tokens`.
+ * The value kind of each of the app's tokens, by path.
  */
 export interface TokenKinds {}
 
@@ -420,107 +405,41 @@ export interface AppInfo {
 }
 "#;
 
-/// `nsh`'s theme types, made from `nsh-theme`'s own lists so none restates
-/// them: `TokenKind` and `TokenKindValues` from its value types (each typed
-/// by `nsh_core::element::token_ts_type`, the mapping `.nsh/types` types
-/// tokens with), `ThemeDiagnosticCode` from its diagnostic codes, and the
-/// document (`Theme`), patch (`ThemePatch`), diagnostic, token and modifier
-/// shapes of `docs/dev/theme-format.md` over them.
+/// `nsh`'s token types, derived from [`nsh_core::element::TokenKind`].
 pub(crate) fn theme_types() -> String {
     use std::fmt::Write as _;
 
-    let union = |names: &mut dyn Iterator<Item = &str>| {
-        names
-            .map(|name| format!("{name:?}"))
-            .collect::<Vec<_>>()
-            .join(" | ")
-    };
+    let kinds = nsh_core::element::TokenKind::ALL
+        .iter()
+        .map(|t| format!("{:?}", t.name()))
+        .collect::<Vec<_>>()
+        .join(" | ");
     let mut out = String::new();
-    let kinds = union(&mut nsh_theme::ValueType::ALL.iter().map(|t| t.name()));
     let _ = writeln!(
         out,
-        "/** A token's value type: the `kind` a theme document declares it with. */\nexport type TokenKind = {kinds};\n"
+        "/** A resolved design token's value kind. */\nexport type TokenKind = {kinds};\n"
     );
     out.push_str(
-        "/**\n * What a token of each value type holds, as `token()` and\n * `tokens.get` give it: its value in the theme format's canonical form,\n * references resolved (a color as `#rrggbb`, or `#rrggbbaa` below full\n * opacity; a duration as `<n>ms`; an easing as it was read, a keyword or\n * its four control points; a compound as an object of its members, those\n * at their default left out).\n */\nexport interface TokenKindValues {\n",
+        "/**\n * What a resolved token of each kind holds, as `token()` and\n * `tokens.get` return it.\n */\nexport interface TokenKindValues {\n",
     );
-    for value_type in nsh_theme::ValueType::ALL {
+    for kind in nsh_core::element::TokenKind::ALL {
         let _ = writeln!(
             out,
             "  {}: {};",
-            value_type.name(),
-            nsh_core::element::token_ts_type(value_type)
+            kind.name(),
+            nsh_core::element::token_ts_type(*kind)
         );
     }
     out.push_str("}\n\n");
-    let codes = union(&mut nsh_theme::code::ALL.iter().map(|(code, _)| *code));
-    let _ = writeln!(
-        out,
-        "/** A theme diagnostic's code: one per condition, stable for tools to match. */\nexport type ThemeDiagnosticCode = {codes};\n"
-    );
     out.push_str(THEME_SHAPES);
     out
 }
 
 /// The shapes [`theme_types`] declares over its generated lists.
-const THEME_SHAPES: &str = r#"/** What a token of value type `K` holds (`TokenKindValues`). */
+const THEME_SHAPES: &str = r#"/** What a token of value kind `K` holds (`TokenKindValues`). */
 export type TokenKindValue<K extends TokenKind> = TokenKindValues[K];
 
-/** A reference to another token in a document or a patch: `"{name}"`. */
-export type TokenReference = `{${string}}`;
-
-/**
- * A token a theme document declares (its `tokens`): its value type, its
- * value of that type or a reference to a token of it, its place in a
- * designer's tree and its doc.
- */
-export type TokenDeclaration = {
-  [K in TokenKind]: { kind: K; value: TokenKindValues[K] | TokenReference; path?: string; doc?: string };
-}[TokenKind];
-
-/** A modifier a theme document declares: its default context, and each context's values by token name. */
-export interface ThemeModifierDeclaration {
-  default: string;
-  contexts: Record<string, Record<string, unknown>>;
-}
-
-/**
- * A theme document: tokens with their value
- * types and values, modifiers whose contexts change token values, and the
- * order they apply in. Documents are never merged: the active one replaces
- * the others.
- */
-export interface Theme {
-  $schema?: string;
-  name?: string;
-  tokens?: Record<string, TokenDeclaration>;
-  modifiers?: Record<string, ThemeModifierDeclaration>;
-  resolutionOrder?: string[];
-}
-
-/**
- * A theme patch (`updateTheme`, a `ThemeScope`'s `theme`): token values by
- * name, each of the token's value type or a reference, over the active
- * document. A patch never adds a token: a value for a name the document
- * doesn't declare is left out.
- */
-export interface ThemePatch {
-  values?: { [N in keyof Tokens]?: Tokens[N] | TokenReference } & Record<string, unknown>;
-}
-
-/**
- * What reading, checking or resolving a theme reports (`setTheme`,
- * `updateTheme`): an error leaves its entry out, a warning keeps it.
- * `pointer` is a JSON pointer into what was given (`/tokens/brand`).
- */
-export interface ThemeDiagnostic {
-  severity: "error" | "warning";
-  code: ThemeDiagnosticCode;
-  pointer: string;
-  message: string;
-}
-
-/** A token as `tokens.get` gives it: its value type and its value. */
+/** A token as `tokens.get` gives it: its value kind and its value. */
 export interface TokenValue<K extends TokenKind = TokenKind> {
   kind: K;
   value: TokenKindValues[K];
@@ -530,34 +449,7 @@ export interface TokenValue<K extends TokenKind = TokenKind> {
 export interface TokenInfo {
   name: string;
   kind: TokenKind;
-  /** Its place in a designer's tree, when the document gives one. */
-  path?: string;
-  doc?: string;
 }
-
-/**
- * A modifier `K` of the active theme document as `modifiers()` lists it,
- * typed by `ThemeModifiers`: its name and its contexts are what
- * `setModifier` takes.
- */
-export interface ModifierAxis<K extends keyof ThemeModifiers = keyof ThemeModifiers> {
-  name: K;
-  /** Its contexts, in the document's order. */
-  contexts: ThemeModifiers[K][];
-  /** The context it shows when none is picked. */
-  default: ThemeModifiers[K];
-  /** The context it shows: the one picked, else `default`. */
-  selected: ThemeModifiers[K];
-}
-
-/**
- * An entry of `modifiers()`: the `ModifierAxis` of one of the app's
- * modifiers, each with its own contexts; names and contexts as strings
- * where `ThemeModifiers` declares none (no `.nsh/types`).
- */
-export type ModifierAxes = [keyof ThemeModifiers] extends [never]
-  ? { name: string; contexts: string[]; default: string; selected: string }
-  : { [K in keyof ThemeModifiers]: ModifierAxis<K> }[keyof ThemeModifiers];
 "#;
 
 /// The sources of what `nsh` serves (`NativeModule::moved_to`), kept by

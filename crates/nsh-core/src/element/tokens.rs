@@ -1,27 +1,27 @@
-//! Design tokens: the values of the active theme document, resolved, by
-//! name (`muted-foreground`, `radius-card`, `font-sans`). The core gives no
-//! name a meaning but `font-sans`, the app's default font (as Tailwind's
-//! `--font-sans` is a page's), and has none of its own: a theme document
-//! declares them (`docs/dev/theme-format.md`), a UI set or the app brings it
-//! ([`super::Registry::theme_document`], [`super::Root::theme`]).
+//! Flat resolved design token store: concrete values keyed by exact DTCG
+//! dot-path (`theme.colors.surfaces.app`, `tinto.components.button.primary.bg`,
+//! `tinto.nodeeditor.node.bg`).
 //!
-//! [`Tokens`] is one map, name → [`Token`], of one value per name, typed by
-//! its declaration: a name decides nothing about a type. The core makes it
-//! with `nsh_theme::resolve` once per change, never per read: the document's
-//! values, the picked modifier contexts, the app's and the host's overrides
-//! ([`super::Patch`]), references last.
+//! `nsh-core` knows nothing about DTCG documents, JSON parsing, aliases,
+//! modifiers, or expressions. An app's theme service resolves its DTCG theme
+//! into an immutable [`Arc<ResolvedTokens>`] and installs it via [`set_tokens`]
+//! (and registers a [`ScopeTokenResolver`] via [`set_scope_token_resolver`] for
+//! `<ThemeScope modifiers={...}>`).
 //!
-//! Tailwind classes name every token directly (`bg-muted`,
-//! `rounded-(--radius)`; `tailwind/theme.rs`), TS reads them with `nsh`'s
-//! `token()`, and Rust components with [`super::token`], typed keys
-//! ([`super::TokenKey`]), and look providers ([`super::use_look_provider`]).
+//! Tailwind classes read tokens directly via `(--<exact.dtcg.path>)`
+//! (`tailwind/theme.rs`), TS reads them with `nsh`'s `token()`, and Rust
+//! components read them with [`tokens`], [`super::token`], [`super::TokenKey`],
+//! and look providers ([`super::use_look_provider`]).
 
 use std::{sync::Arc, time::Duration};
 
-use nsh_theme::{Patch, Resolved, Selection, ThemeDocument, ValueType};
 use rustc_hash::FxHashMap;
 
 use super::{Blur, Border, TransitionToken, Typography};
+pub use super::{
+    ambient::{set_tokens, tokens},
+    theme_scope::{ScopeTokenResolver, set_scope_token_resolver},
+};
 use crate::{BoxShadow, color::Hsla, effects::Gradient};
 
 /// The app's default font family's token: Tailwind's `--font-sans`.
@@ -30,52 +30,76 @@ pub const FONT_SANS: &str = "font-sans";
 /// The monospaced font family's token: Tailwind's `--font-mono`.
 pub const FONT_MONO: &str = "font-mono";
 
-/// What a [`Tokens`] was resolved from: the active document, the selection
-/// and the patches over it (the app's, the host's, outer scopes'), so a
-/// [`super::ThemeScope`] resolves its subtree with the same stack.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ThemeLayers {
-    pub(crate) document: Arc<ThemeDocument>,
-    pub(crate) selection: Selection,
-    pub(crate) patches: Vec<Arc<Patch>>,
+/// Value kind of a resolved [`Token`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum TokenKind {
+    /// A color (`Hsla`).
+    Color,
+    /// A number: a length in points, or a unitless quantity (`f32`).
+    Number,
+    /// A font family list (`Arc<str>`).
+    Font,
+    /// A string (`String`).
+    String,
+    /// A boolean (`bool`).
+    Boolean,
+    /// A duration (`Duration`).
+    Duration,
+    /// A cubic Bézier easing curve (`CubicBezier`).
+    Easing,
+    /// A typography composite (`Typography`).
+    Typography,
+    /// Box shadow layers (`Arc<[BoxShadow]>`).
+    Shadow,
+    /// A gradient (`Gradient`).
+    Gradient,
+    /// A layer or background blur (`Blur`).
+    Blur,
+    /// A border composite (`Border`).
+    Border,
+    /// A transition composite (`TransitionToken`).
+    Transition,
 }
 
-impl ThemeLayers {
-    /// The layers' patches as `resolve` takes them.
-    pub(crate) fn patch_refs(&self) -> Vec<&Patch> {
-        self.patches.iter().map(|p| &**p).collect()
+impl TokenKind {
+    /// Every [`TokenKind`] variant, in canonical order.
+    pub const ALL: &[TokenKind] = &[
+        TokenKind::Color,
+        TokenKind::Number,
+        TokenKind::Font,
+        TokenKind::String,
+        TokenKind::Boolean,
+        TokenKind::Duration,
+        TokenKind::Easing,
+        TokenKind::Typography,
+        TokenKind::Shadow,
+        TokenKind::Gradient,
+        TokenKind::Blur,
+        TokenKind::Border,
+        TokenKind::Transition,
+    ];
+
+    /// Lowercase canonical kind name (`"color"`, `"number"`, etc.).
+    pub const fn name(self) -> &'static str {
+        match self {
+            TokenKind::Color => "color",
+            TokenKind::Number => "number",
+            TokenKind::Font => "font",
+            TokenKind::String => "string",
+            TokenKind::Boolean => "boolean",
+            TokenKind::Duration => "duration",
+            TokenKind::Easing => "easing",
+            TokenKind::Typography => "typography",
+            TokenKind::Shadow => "shadow",
+            TokenKind::Gradient => "gradient",
+            TokenKind::Blur => "blur",
+            TokenKind::Border => "border",
+            TokenKind::Transition => "transition",
+        }
     }
 }
 
-/// The design tokens: one resolved value per token name and the active
-/// document's declarations ([`Tokens::kind_of`], [`Tokens::path_of`],
-/// [`Tokens::names`]). The default has none.
-#[derive(Debug, Clone, Default)]
-pub struct Tokens {
-    values: FxHashMap<Box<str>, Token>,
-    /// What they were resolved from (`None`: made of values alone).
-    layers: Option<Arc<ThemeLayers>>,
-    /// What resolving the layers gave, shared with the core: each value in
-    /// nsh-theme's form, which keeps what the typed values drop (an
-    /// easing's keyword), for [`Tokens::json`]. Not compared: the values
-    /// are made of it.
-    resolved: Option<Arc<Resolved>>,
-    /// Whether the app has a theme of its own ([`Tokens::is_themed`]): not
-    /// a token, so not compared.
-    themed: bool,
-}
-
-impl PartialEq for Tokens {
-    fn eq(&self, other: &Self) -> bool {
-        self.values == other.values
-            && self.layers.as_ref().map(|l| &l.selection)
-                == other.layers.as_ref().map(|l| &l.selection)
-    }
-}
-
-/// A token's value: one variant per value type
-/// ([`nsh_theme::ValueType`]), each in its Rust type
-/// (`element/theme_values.rs`' table).
+/// A concrete resolved design token value.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Token {
@@ -108,15 +132,30 @@ pub enum Token {
 }
 
 impl Token {
-    /// Its value in the theme format's JSON form
-    /// (`docs/dev/theme-format.md`, "Value types"; `nsh_theme::Value::to_json`)
-    /// as this typed value holds it: a color as `#rrggbb` (`#rrggbbaa`
-    /// below full opacity), a number, a font family, a string, a boolean, a
-    /// duration as `<n>ms`, an easing as `[x1, y1, x2, y2]` (the typed
-    /// value keeps no keyword), a compound as an object of its members (a
-    /// shadow as an array of layers) with those at their default left out.
-    /// A value is resolved: it holds no reference. TS's reads give
-    /// [`Tokens::json`], which keeps the form the value was read in.
+    /// Its value kind.
+    pub fn kind(&self) -> TokenKind {
+        match self {
+            Token::Color(_) => TokenKind::Color,
+            Token::Number(_) => TokenKind::Number,
+            Token::Font(_) => TokenKind::Font,
+            Token::String(_) => TokenKind::String,
+            Token::Boolean(_) => TokenKind::Boolean,
+            Token::Duration(_) => TokenKind::Duration,
+            Token::Easing(_) => TokenKind::Easing,
+            Token::Typography(_) => TokenKind::Typography,
+            Token::Shadow(_) => TokenKind::Shadow,
+            Token::Gradient(_) => TokenKind::Gradient,
+            Token::Blur(_) => TokenKind::Blur,
+            Token::Border(_) => TokenKind::Border,
+            Token::Transition(_) => TokenKind::Transition,
+        }
+    }
+
+    /// Its value in canonical JSON form as TS's `token()` and `tokens.get`
+    /// return it: a color as `#rrggbb` (`#rrggbbaa` below full opacity), a
+    /// number, a font family, a string, a boolean, a duration as `<n>ms`, an
+    /// easing as `[x1, y1, x2, y2]`, and compounds as objects (a shadow as an
+    /// array of layers) with default fields omitted.
     ///
     /// ```
     /// use nsh_core::{color::rgb, element::Token};
@@ -126,26 +165,7 @@ impl Token {
     /// assert_eq!(Token::Number(12.5).to_json(), serde_json::json!(12.5));
     /// ```
     pub fn to_json(&self) -> crate::JsonValue {
-        super::theme_values::value_of(self).to_json()
-    }
-
-    /// Its value type.
-    pub fn value_type(&self) -> ValueType {
-        match self {
-            Token::Color(_) => ValueType::Color,
-            Token::Number(_) => ValueType::Number,
-            Token::Font(_) => ValueType::Font,
-            Token::String(_) => ValueType::String,
-            Token::Boolean(_) => ValueType::Boolean,
-            Token::Duration(_) => ValueType::Duration,
-            Token::Easing(_) => ValueType::Easing,
-            Token::Typography(_) => ValueType::Typography,
-            Token::Shadow(_) => ValueType::Shadow,
-            Token::Gradient(_) => ValueType::Gradient,
-            Token::Blur(_) => ValueType::Blur,
-            Token::Border(_) => ValueType::Border,
-            Token::Transition(_) => ValueType::Transition,
-        }
+        super::theme_values::token_to_json(self)
     }
 }
 
@@ -200,467 +220,254 @@ impl CubicBezier {
     }
 }
 
-/// A modifier of the active theme document, as [`super::modifiers`] lists
-/// it (TS's `modifiers()`, `ModifierAxis`).
-#[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ModifierAxis {
-    /// Its name (`brand`).
-    pub name: Box<str>,
-    /// Its contexts (`ocean`, `forest`), in the document's order.
-    pub contexts: Vec<Box<str>>,
-    /// The context picked when nothing else is.
-    pub default: Box<str>,
-    /// The context it shows: the one picked, else its default.
-    pub selected: Box<str>,
+/// Immutable flat resolved token map keyed by exact DTCG dot-path
+/// (e.g. `"theme.colors.surfaces.app"`, `"tinto.components.button.primary.bg"`,
+/// `"tinto.nodeeditor.node.bg"`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ResolvedTokens {
+    values: FxHashMap<Box<str>, Token>,
 }
 
-impl Tokens {
-    /// The tokens of `document` under `selection` and `patches` (a later
-    /// patch winning), with references resolved: what the core draws with
-    /// when that document is active. The diagnostics of resolving are
-    /// returned, not logged.
-    pub fn resolve(
-        document: Arc<ThemeDocument>,
-        selection: Selection,
-        patches: Vec<Arc<Patch>>,
-    ) -> (Tokens, Vec<nsh_theme::Diagnostic>) {
-        let layers = Arc::new(ThemeLayers {
-            document,
-            selection,
-            patches,
-        });
-        let (tokens, resolved) = Tokens::resolve_layers(layers);
-        (tokens, resolved.diagnostics.clone())
+/// Compatibility type alias for [`ResolvedTokens`].
+pub type Tokens = ResolvedTokens;
+
+impl ResolvedTokens {
+    /// Creates an empty token map.
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Resolves `[Layer 1: module_defaults (base + module modifiers)]` →
-    /// `[Layer 2: workspace base tokens & module overrides]` →
-    /// `[Layer 3: workspace modifiers]`, wrapping [`nsh_theme::resolve_layered`].
-    pub fn resolve_layered(
-        module_defaults: &[&ThemeDocument],
-        workspace: &ThemeDocument,
-        selection: &std::collections::HashMap<String, String>,
-        color_mode_hint: Option<(&str, &str, &str)>,
-    ) -> (Tokens, Vec<nsh_theme::Diagnostic>) {
-        let (resolved, diagnostics) =
-            nsh_theme::resolve_layered(module_defaults, workspace, selection, color_mode_hint);
-        let composed = Arc::new(ThemeDocument::compose_layered(
-            module_defaults,
-            workspace,
-            selection,
-            color_mode_hint,
-        ));
-        let mut sel = Selection::new();
-        let mut keys: Vec<&String> = selection.keys().collect();
-        keys.sort();
-        for key in keys {
-            if let Some(value) = selection.get(key) {
-                sel.set(key.clone(), value.clone());
-            }
-        }
-        let layers = Arc::new(ThemeLayers {
-            document: composed,
-            selection: sel,
-            patches: Vec::new(),
-        });
-        let tokens = Tokens::from_resolved(&Arc::new(resolved), layers, None);
-        (tokens, diagnostics)
+    /// Creates a token map from an existing map of paths to concrete tokens.
+    pub fn from_map(values: FxHashMap<Box<str>, Token>) -> Self {
+        Self { values }
     }
 
-    /// The tokens of `layers`, and what resolving them gave.
-    pub(crate) fn resolve_layers(layers: Arc<ThemeLayers>) -> (Tokens, Arc<Resolved>) {
-        let resolved = Arc::new(nsh_theme::resolve(
-            &layers.document,
-            &layers.selection,
-            &layers.patch_refs(),
-        ));
-        let tokens = Tokens::from_resolved(&resolved, layers, None);
-        (tokens, resolved)
+    /// Inserts or replaces the token at `path`.
+    pub fn insert(&mut self, path: impl Into<Box<str>>, value: Token) {
+        self.values.insert(path.into(), value);
     }
 
-    /// The tokens of `resolved`, made from `layers`. With `previous` (the
-    /// tokens before and what changed since), only the changed names are
-    /// converted; the others are taken from `previous`.
-    pub(crate) fn from_resolved(
-        resolved: &Arc<Resolved>,
-        layers: Arc<ThemeLayers>,
-        previous: Option<(&Tokens, &nsh_theme::Changes)>,
-    ) -> Tokens {
-        let values = match previous {
-            Some((before, changes)) => {
-                let mut values = before.values.clone();
-                for name in &changes.tokens {
-                    match resolved
-                        .values
-                        .get(name)
-                        .and_then(super::theme_values::token_of)
-                    {
-                        Some(token) => {
-                            values.insert(name.as_str().into(), token);
-                        }
-                        None => {
-                            values.remove(name.as_str());
-                        }
-                    }
-                }
-                values
-            }
-            None => resolved
-                .values
-                .iter()
-                .filter_map(|(name, value)| {
-                    Some((name.into(), super::theme_values::token_of(value)?))
-                })
-                .collect(),
-        };
-        Tokens {
-            values,
-            layers: Some(layers),
-            resolved: Some(resolved.clone()),
-            themed: false,
-        }
+    /// Removes the token at `path`, returning its previous value if any.
+    pub fn remove(&mut self, path: &str) -> Option<Token> {
+        self.values.remove(path)
     }
 
-    /// What they were resolved from.
-    pub(crate) fn layers(&self) -> Option<&Arc<ThemeLayers>> {
-        self.layers.as_ref()
+    /// The token at `path`, borrowed.
+    pub fn get(&self, path: &str) -> Option<&Token> {
+        self.values.get(path)
     }
 
-    /// The token named `name`.
-    pub fn get(&self, name: &str) -> Option<Token> {
-        self.values.get(name).cloned()
-    }
-
-    /// The token named `name`, borrowed.
-    pub fn value(&self, name: &str) -> Option<&Token> {
-        self.values.get(name)
-    }
-
-    /// Each token with its value, in no order.
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &Token)> {
-        self.values.iter().map(|(name, token)| (&**name, token))
-    }
-
-    /// The value type token `name` is declared with in the active
-    /// document (made of values alone: its value's type).
-    pub fn kind_of(&self, name: &str) -> Option<ValueType> {
-        match self.document() {
-            Some(document) => document.token(name).map(|t| t.value_type),
-            None => self.values.get(name).map(Token::value_type),
-        }
-    }
-
-    /// The path token `name` is declared at in the active document.
-    pub fn path_of(&self, name: &str) -> Option<&str> {
-        self.document()?.token(name)?.path.as_deref()
-    }
-
-    /// The doc token `name` is declared with in the active document.
-    pub fn doc_of(&self, name: &str) -> Option<&str> {
-        self.document()?.token(name)?.doc.as_deref()
-    }
-
-    /// The declared token at `path` in the active document.
-    pub fn name_at(&self, path: &str) -> Option<&str> {
-        self.document()?
-            .tokens
-            .iter()
-            .find(|(_, token)| token.path.as_deref() == Some(path))
-            .map(|(name, _)| name)
-    }
-
-    /// Each token's name: the active document's, in its order (made of
-    /// values alone: theirs, in no order).
-    pub fn names(&self) -> Box<dyn Iterator<Item = &str> + '_> {
-        match self.document() {
-            Some(document) => Box::new(document.tokens.keys()),
-            None => Box::new(self.values.keys().map(|name| &**name)),
-        }
-    }
-
-    /// Whether it has no token.
-    pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
-    }
-
-    /// The active document they were resolved from.
-    pub fn document(&self) -> Option<&ThemeDocument> {
-        self.layers.as_deref().map(|l| &*l.document)
-    }
-
-    /// The modifier contexts they were resolved with.
-    pub fn selection(&self) -> Option<&Selection> {
-        self.layers.as_deref().map(|l| &l.selection)
-    }
-
-    /// The context modifier `name` shows: the one picked, else its
-    /// default. `None`: the active document has no such modifier.
-    pub fn modifier(&self, name: &str) -> Option<&str> {
-        let layers = self.layers.as_deref()?;
-        let modifier = layers.document.modifiers.get(name)?;
-        Some(
-            layers
-                .selection
-                .get(name)
-                .filter(|context| modifier.contexts.contains_key(context))
-                .unwrap_or(modifier.default.as_str()),
-        )
-    }
-
-    /// The active document's modifiers, each with its contexts, its
-    /// default and the context it shows, in `resolutionOrder` (the order
-    /// their contexts apply in).
-    pub fn modifiers(&self) -> Vec<ModifierAxis> {
-        let Some(document) = self.document() else {
-            return Vec::new();
-        };
-        document
-            .resolution_order
-            .iter()
-            .filter_map(|name| {
-                let modifier = document.modifiers.get(name)?;
-                Some(ModifierAxis {
-                    name: name.as_str().into(),
-                    contexts: modifier.contexts.keys().map(Into::into).collect(),
-                    default: modifier.default.as_str().into(),
-                    selected: self.modifier(name)?.into(),
-                })
-            })
-            .collect()
-    }
-
-    /// The color named `name`.
-    pub fn color(&self, name: &str) -> Option<Hsla> {
-        match self.values.get(name)? {
+    /// The color at `path`.
+    pub fn color(&self, path: &str) -> Option<Hsla> {
+        match self.values.get(path)? {
             Token::Color(c) => Some(*c),
             _ => None,
         }
     }
 
-    /// The number named `name`.
-    pub fn number(&self, name: &str) -> Option<f32> {
-        match self.values.get(name)? {
+    /// The number at `path`.
+    pub fn number(&self, path: &str) -> Option<f32> {
+        match self.values.get(path)? {
             Token::Number(n) => Some(*n),
             _ => None,
         }
     }
 
-    /// The font family named `name` ([`FONT_SANS`], [`FONT_MONO`], ...).
-    pub fn font(&self, name: &str) -> Option<&Arc<str>> {
-        match self.values.get(name)? {
+    /// The font family at `path` ([`FONT_SANS`], [`FONT_MONO`], ...).
+    pub fn font(&self, path: &str) -> Option<&Arc<str>> {
+        match self.values.get(path)? {
             Token::Font(f) => Some(f),
             _ => None,
         }
     }
 
-    /// The string named `name`.
-    pub fn string(&self, name: &str) -> Option<&str> {
-        match self.values.get(name)? {
+    /// The string at `path`.
+    pub fn string(&self, path: &str) -> Option<&str> {
+        match self.values.get(path)? {
             Token::String(s) => Some(s),
             _ => None,
         }
     }
 
-    /// The boolean named `name`.
-    pub fn boolean(&self, name: &str) -> Option<bool> {
-        match self.values.get(name)? {
+    /// The boolean at `path`.
+    pub fn boolean(&self, path: &str) -> Option<bool> {
+        match self.values.get(path)? {
             Token::Boolean(b) => Some(*b),
             _ => None,
         }
     }
 
-    /// The duration named `name`.
-    pub fn duration(&self, name: &str) -> Option<Duration> {
-        match self.values.get(name)? {
+    /// The duration at `path`.
+    pub fn duration(&self, path: &str) -> Option<Duration> {
+        match self.values.get(path)? {
             Token::Duration(d) => Some(*d),
             _ => None,
         }
     }
 
-    /// The easing curve named `name`.
-    pub fn easing(&self, name: &str) -> Option<CubicBezier> {
-        match self.values.get(name)? {
+    /// The easing curve at `path`.
+    pub fn easing(&self, path: &str) -> Option<CubicBezier> {
+        match self.values.get(path)? {
             Token::Easing(e) => Some(*e),
             _ => None,
         }
     }
 
-    /// The text style named `name`.
-    pub fn typography(&self, name: &str) -> Option<&Typography> {
-        match self.values.get(name)? {
+    /// The typography composite at `path`.
+    pub fn typography(&self, path: &str) -> Option<&Typography> {
+        match self.values.get(path)? {
             Token::Typography(t) => Some(t),
             _ => None,
         }
     }
 
-    /// The box shadows named `name`.
-    pub fn shadow(&self, name: &str) -> Option<&Arc<[BoxShadow]>> {
-        match self.values.get(name)? {
+    /// The box shadow layers at `path`.
+    pub fn shadow(&self, path: &str) -> Option<&Arc<[BoxShadow]>> {
+        match self.values.get(path)? {
             Token::Shadow(s) => Some(s),
             _ => None,
         }
     }
 
-    /// The gradient named `name`.
-    pub fn gradient(&self, name: &str) -> Option<&Gradient> {
-        match self.values.get(name)? {
+    /// The gradient at `path`.
+    pub fn gradient(&self, path: &str) -> Option<&Gradient> {
+        match self.values.get(path)? {
             Token::Gradient(g) => Some(g),
             _ => None,
         }
     }
 
-    /// The blur named `name`.
-    pub fn blur(&self, name: &str) -> Option<Blur> {
-        match self.values.get(name)? {
-            Token::Blur(b) => Some(*b),
+    /// The blur at `path`.
+    pub fn blur(&self, path: &str) -> Option<&Blur> {
+        match self.values.get(path)? {
+            Token::Blur(b) => Some(b),
             _ => None,
         }
     }
 
-    /// The border named `name`.
-    pub fn border(&self, name: &str) -> Option<Border> {
-        match self.values.get(name)? {
-            Token::Border(b) => Some(*b),
+    /// The border at `path`.
+    pub fn border(&self, path: &str) -> Option<&Border> {
+        match self.values.get(path)? {
+            Token::Border(b) => Some(b),
             _ => None,
         }
     }
 
-    /// The transition named `name`.
-    pub fn transition(&self, name: &str) -> Option<TransitionToken> {
-        match self.values.get(name)? {
-            Token::Transition(t) => Some(*t),
+    /// The transition at `path`.
+    pub fn transition(&self, path: &str) -> Option<&TransitionToken> {
+        match self.values.get(path)? {
+            Token::Transition(t) => Some(t),
             _ => None,
         }
     }
 
-    /// Token `name`'s value in the theme format's canonical JSON form
-    /// (`docs/dev/theme-format.md`, "Value types"), as TS's `token()` and
-    /// `tokens.get` give it on every script runtime: the value as the
-    /// core resolved it (references resolved, a compound as an object of
-    /// its members, those at their default left out), in the form it was
-    /// read (an easing's keyword stays a keyword, a transition's easing
-    /// too), from nsh-theme's resolved value; tokens made of values alone
-    /// give their typed value's ([`Token::to_json`]). `None`: there is
-    /// none.
-    pub fn json(&self, name: &str) -> Option<crate::JsonValue> {
-        let token = self.values.get(name)?;
-        let resolved = self.resolved.as_deref().and_then(|r| r.values.get(name));
-        Some(resolved.map_or_else(|| token.to_json(), nsh_theme::Value::to_json))
+    /// Iterates over every `(path, token)` pair in arbitrary order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Token)> {
+        self.values.iter().map(|(path, token)| (&**path, token))
     }
 
-    /// Whether the app is drawn with a theme of its own: a document of the
-    /// app's or of a UI set (not only a fallback), or overrides. The core
-    /// says so on the tokens it draws with, which the platforms get
-    /// (`Command::Tokens`): their own controls take the theme's colors only
-    /// then (iOS's and Android's alerts), and keep the system's for an app
-    /// without one. `false` on tokens made elsewhere.
+    /// Number of tokens in the map.
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Whether the map contains no tokens.
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// The value kind of the token at `path`.
+    pub fn kind_of(&self, path: &str) -> Option<TokenKind> {
+        self.values.get(path).map(Token::kind)
+    }
+
+    /// Every token path in the map, in arbitrary order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.values.keys().map(|path| &**path)
+    }
+
+    /// Token `path`'s value in canonical JSON form ([`Token::to_json`]).
+    pub fn json(&self, path: &str) -> Option<crate::JsonValue> {
+        self.values.get(path).map(Token::to_json)
+    }
+
+    /// Whether the app has resolved tokens installed (non-empty token map).
     pub fn is_themed(&self) -> bool {
-        self.themed
+        !self.values.is_empty()
     }
 
-    /// Says whether the app has a theme of its own ([`Tokens::is_themed`]):
-    /// the core does on the tokens it draws with, and a host's test or a
-    /// tool does on tokens it resolved itself ([`Tokens::resolve`]).
-    pub fn set_themed(&mut self, themed: bool) {
-        self.themed = themed;
+    /// Returns the paths whose values were added, removed, or changed between
+    /// `self` and `other`.
+    pub(crate) fn changed_keys(&self, other: &ResolvedTokens) -> Vec<String> {
+        let mut changed = Vec::new();
+        for (path, value) in &self.values {
+            if other.values.get(path) != Some(value) {
+                changed.push(path.to_string());
+            }
+        }
+        for path in other.values.keys() {
+            if !self.values.contains_key(path) {
+                changed.push(path.to_string());
+            }
+        }
+        changed
     }
 }
 
-/// Setting values directly: for the core's tests, which make tokens
-/// without a document. A value given per appearance (`AdaptiveColor`,
-/// `AdaptiveShadow`, `AdaptiveGradient`, as the tests written before the
-/// theme format give them) sets its light value: a token has one.
+/// Test-only shorthand mutators for constructing [`ResolvedTokens`] fixtures.
 #[cfg(test)]
-impl Tokens {
-    pub(crate) fn insert(&mut self, name: &str, token: Token) {
-        // Values set by hand: their JSON is the typed values'.
-        self.resolved = None;
-        self.values.insert(name.into(), token);
+impl ResolvedTokens {
+    pub(crate) fn set_color(&mut self, path: &str, color: impl Into<super::AdaptiveColor>) {
+        self.insert(path, Token::Color(color.into().light));
     }
 
-    pub(crate) fn remove_named(&mut self, name: &str) {
-        self.resolved = None;
-        self.values.remove(name);
+    pub(crate) fn set_number(&mut self, path: &str, value: f32) {
+        self.insert(path, Token::Number(value));
     }
 
-    pub(crate) fn set_color(&mut self, name: &str, color: impl Into<super::AdaptiveColor>) {
-        self.insert(name, Token::Color(color.into().light));
+    pub(crate) fn set_font(&mut self, path: &str, family: impl Into<Arc<str>>) {
+        self.insert(path, Token::Font(family.into()));
     }
 
-    /// `self` with the tokens of `base` it does not have, its own winning.
-    pub(crate) fn over(&self, base: &Tokens) -> Tokens {
-        let mut out = base.clone();
-        for (name, token) in &self.values {
-            out.values.insert(name.clone(), token.clone());
-        }
-        out
-    }
-
-    pub(crate) fn set_number(&mut self, name: &str, value: f32) {
-        self.insert(name, Token::Number(value));
-    }
-
-    pub(crate) fn set_font(&mut self, name: &str, family: impl Into<Arc<str>>) {
-        self.insert(name, Token::Font(family.into()));
-    }
-
-    pub(crate) fn set_shadow(&mut self, name: &str, layers: impl Into<super::AdaptiveShadow>) {
-        self.insert(name, Token::Shadow(layers.into().light));
+    pub(crate) fn set_shadow(&mut self, path: &str, layers: impl Into<super::AdaptiveShadow>) {
+        self.insert(path, Token::Shadow(layers.into().light));
     }
 
     pub(crate) fn set_gradient(
         &mut self,
-        name: &str,
+        path: &str,
         gradient: impl Into<super::AdaptiveGradient>,
     ) {
         match gradient.into().light.first() {
-            Some(g) => self.insert(name, Token::Gradient(g.clone())),
-            None => self.remove_named(name),
+            Some(g) => self.insert(path, Token::Gradient(g.clone())),
+            None => {
+                self.remove(path);
+            }
         }
     }
 
-    pub(crate) fn set_easing(&mut self, name: &str, value: CubicBezier) {
-        self.insert(name, Token::Easing(value));
+    pub(crate) fn set_easing(&mut self, path: &str, value: CubicBezier) {
+        self.insert(path, Token::Easing(value));
     }
 
-    pub(crate) fn set_typography(&mut self, name: &str, value: Typography) {
-        self.insert(name, Token::Typography(value));
+    pub(crate) fn set_typography(&mut self, path: &str, value: Typography) {
+        self.insert(path, Token::Typography(value));
     }
 
-    /// A patch of these tokens' values: how a test overrides.
-    pub(crate) fn to_patch(&self) -> Patch {
-        let mut patch = Patch::new();
-        let mut names: Vec<&str> = self.values.keys().map(|n| &**n).collect();
-        names.sort_unstable();
-        for name in names {
-            patch.set(name, &super::theme_values::value_of(&self.values[name]));
+    /// `self` with the tokens of `base` it does not have, its own winning.
+    pub(crate) fn over(&self, base: &ResolvedTokens) -> ResolvedTokens {
+        let mut out = base.clone();
+        for (path, token) in &self.values {
+            out.values.insert(path.clone(), token.clone());
         }
-        patch
-    }
-
-    /// A theme document that declares each of these tokens with its value:
-    /// how a test hands values to a core.
-    pub(crate) fn to_document(&self) -> ThemeDocument {
-        let mut names: Vec<&str> = self.values.keys().map(|n| &**n).collect();
-        names.sort_unstable();
-        let mut document = ThemeDocument::new();
-        for name in names {
-            let token = &self.values[name];
-            document.insert_token(
-                name,
-                nsh_theme::Token::new(token.value_type(), super::theme_values::value_of(token)),
-            );
-        }
-        document
+        out
     }
 }
 
-/// Tokens as apps have them (`nsh-base`'s default theme's light values and
-/// a few of an app's own), for the core's tests.
+/// Sample tokens for core tests.
 #[cfg(test)]
-pub(crate) fn sample() -> Tokens {
-    let mut tokens = Tokens::default();
+pub(crate) fn sample() -> ResolvedTokens {
+    let mut tokens = ResolvedTokens::new();
     for (key, value) in SAMPLE_COLORS {
         tokens.set_color(key, crate::color::rgb(*value));
     }
@@ -674,7 +481,6 @@ pub(crate) fn sample() -> Tokens {
     tokens
 }
 
-/// The sample's colors: name and value.
 #[cfg(test)]
 const SAMPLE_COLORS: &[(&str, u32)] = &[
     ("background", 0xffffff),
@@ -692,73 +498,125 @@ const SAMPLE_COLORS: &[(&str, u32)] = &[
 ];
 
 #[cfg(test)]
-mod layered_tests {
-    use std::collections::HashMap;
-
+mod resolved_tokens_tests {
     use super::*;
+    use crate::{
+        color::rgb,
+        element::{BlurKind, Runtime, computed, create_root},
+        geometry::px,
+        style::BorderStyle,
+    };
 
     #[test]
-    fn tokens_resolve_layered_merges_module_and_workspace_layers() {
-        let module = nsh_theme::read(
-            r##"{
-                "name": "mod-kit",
-                "tokens": {
-                    "kit.bg": { "kind": "color", "value": "#ffffff", "hidden": true },
-                    "kit.fg": { "kind": "color", "value": "#111111", "hidden": true }
-                },
-                "modifiers": {
-                    "colorMode": {
-                        "default": "light",
-                        "contexts": {
-                            "light": {},
-                            "dark": { "kit.bg": "#18181b", "kit.fg": "#fafafa" }
-                        }
-                    }
-                },
-                "resolutionOrder": ["colorMode"]
-            }"##,
-        )
-        .document;
-        let workspace = nsh_theme::read(
-            r##"{
-                "name": "App",
-                "tokens": {
-                    "surface": { "kind": "color", "value": "#f4f4f5" },
-                    "kit.bg": { "kind": "color", "value": "{surface}", "hidden": true }
-                },
-                "modifiers": {
-                    "theme": {
-                        "default": "light",
-                        "contexts": {
-                            "light": {},
-                            "dark": { "surface": "#09090b" }
-                        }
-                    }
-                },
-                "resolutionOrder": ["theme"]
-            }"##,
-        )
-        .document;
+    fn resolved_tokens_stores_and_reads_all_token_kinds() {
+        let mut map = ResolvedTokens::new();
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
 
-        let mut selection = HashMap::new();
-        selection.insert("theme".to_owned(), "dark".to_owned());
+        let bg: Hsla = rgb(0x112233).into();
+        let typography = Typography::new(px(14.0))
+            .with_font_family("Inter")
+            .with_font_weight(500.0);
+        let blur = Blur::new(BlurKind::Background, px(12.0));
+        let border = Border::new(bg, px(1.0), BorderStyle::Solid);
+        let transition = TransitionToken::new(Duration::from_millis(150))
+            .with_delay(Duration::from_millis(25))
+            .with_easing(CubicBezier::EASE_OUT);
 
-        let (tokens, diags) = Tokens::resolve_layered(
-            &[&module],
-            &workspace,
-            &selection,
-            Some(("theme", "light", "dark")),
+        map.insert("theme.colors.surfaces.app", Token::Color(bg));
+        map.insert("platform.density.gap", Token::Number(8.0));
+        map.insert("theme.fonts.sans", Token::Font(Arc::from("Inter")));
+        map.insert("theme.meta.name", Token::String("Tinto".into()));
+        map.insert("theme.flags.compact", Token::Boolean(true));
+        map.insert(
+            "theme.motion.fast",
+            Token::Duration(Duration::from_millis(120)),
         );
-        assert!(diags.is_empty(), "{diags:#?}");
+        map.insert("theme.motion.ease", Token::Easing(CubicBezier::EASE_IN_OUT));
+        map.insert(
+            "theme.styles.text.body",
+            Token::Typography(typography.clone()),
+        );
+        map.insert("theme.styles.bgBlur.panel", Token::Blur(blur));
+        map.insert("theme.styles.border.card", Token::Border(border));
+        map.insert("theme.motion.default", Token::Transition(transition));
+
+        assert_eq!(map.len(), 11);
+        assert!(!map.is_empty());
+        assert!(map.is_themed());
+        assert_eq!(map.color("theme.colors.surfaces.app"), Some(bg));
+        assert_eq!(map.number("platform.density.gap"), Some(8.0));
+        assert_eq!(map.font("theme.fonts.sans").map(|s| &**s), Some("Inter"));
+        assert_eq!(map.string("theme.meta.name"), Some("Tinto"));
+        assert_eq!(map.boolean("theme.flags.compact"), Some(true));
         assert_eq!(
-            tokens.color("kit.bg"),
-            Some(crate::color::rgb(0x09090b).into())
+            map.duration("theme.motion.fast"),
+            Some(Duration::from_millis(120))
         );
         assert_eq!(
-            tokens.color("kit.fg"),
-            Some(crate::color::rgb(0xfafafa).into())
+            map.easing("theme.motion.ease"),
+            Some(CubicBezier::EASE_IN_OUT)
         );
-        assert_eq!(tokens.kind_of("kit.fg"), Some(ValueType::Color));
-        assert_eq!(tokens.modifier("theme"), Some("dark"));
+        assert_eq!(map.typography("theme.styles.text.body"), Some(&typography));
+        assert_eq!(map.blur("theme.styles.bgBlur.panel"), Some(&blur));
+        assert_eq!(map.border("theme.styles.border.card"), Some(&border));
+        assert_eq!(map.transition("theme.motion.default"), Some(&transition));
+        assert_eq!(
+            map.kind_of("theme.colors.surfaces.app"),
+            Some(TokenKind::Color)
+        );
+        assert_eq!(
+            map.get("theme.colors.surfaces.app").map(Token::kind),
+            Some(TokenKind::Color)
+        );
+    }
+
+    #[test]
+    fn set_tokens_notifies_reactive_readers_for_changed_paths_only() {
+        let rt = Runtime::default();
+        let _entered = rt.enter();
+
+        let mut initial = ResolvedTokens::new();
+        initial.insert(
+            "theme.colors.surfaces.app",
+            Token::Color(rgb(0xffffff).into()),
+        );
+        initial.insert("platform.density.gap", Token::Number(8.0));
+        set_tokens(Arc::new(initial));
+
+        let color_runs = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let gap_runs = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let color_runs_c = color_runs.clone();
+        let gap_runs_c = gap_runs.clone();
+
+        let (_owner, (color_memo, gap_memo)) = create_root(move || {
+            let color_memo = computed(move || {
+                color_runs_c.set(color_runs_c.get() + 1);
+                crate::element::token("theme.colors.surfaces.app")
+            });
+            let gap_memo = computed(move || {
+                gap_runs_c.set(gap_runs_c.get() + 1);
+                crate::element::token("platform.density.gap")
+            });
+            (color_memo, gap_memo)
+        });
+
+        assert_eq!(color_memo.get(), Some(Token::Color(rgb(0xffffff).into())));
+        assert_eq!(gap_memo.get(), Some(Token::Number(8.0)));
+        assert_eq!(color_runs.get(), 1);
+        assert_eq!(gap_runs.get(), 1);
+
+        let mut next = ResolvedTokens::new();
+        next.insert(
+            "theme.colors.surfaces.app",
+            Token::Color(rgb(0x111111).into()),
+        );
+        next.insert("platform.density.gap", Token::Number(8.0));
+        set_tokens(Arc::new(next));
+
+        assert_eq!(color_memo.get(), Some(Token::Color(rgb(0x111111).into())));
+        assert_eq!(gap_memo.get(), Some(Token::Number(8.0)));
+        assert_eq!(color_runs.get(), 2);
+        assert_eq!(gap_runs.get(), 1);
     }
 }

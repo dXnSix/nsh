@@ -95,8 +95,6 @@ tokio = { workspace = true, features = ["sync"] }
 nsh-bundler = { workspace = true, features = ["bundle"] }
 # The global `WebSocket` in `tests/engine/websocket.rs`.
 nsh-js = { workspace = true, features = ["websocket"] }
-# Theme patches for the host theme tests.
-nsh-theme.workspace = true
 # The language data an app ships (`locale_and_font_scale_follow_the_environment`).
 nsh-i18n.workspace = true
 crossbeam-channel.workspace = true

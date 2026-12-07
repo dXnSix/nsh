@@ -297,10 +297,9 @@ pub(crate) struct Surface {
     /// engine).
     #[cfg(test)]
     pub(crate) asked_past: RefCell<Vec<(NodeId, nsh_core::focus::Direction)>>,
-    /// The embedding app's theme: its document and its patch, given to
-    /// every engine the surface starts before its first frame
-    /// ([`HostTheme::send`]).
-    pub(crate) host_theme: RefCell<HostTheme>,
+    /// Resolved design tokens ([`crate::AppView::set_tokens`]): given to every
+    /// engine the surface starts, before its first frame.
+    pub(crate) host_tokens: RefCell<Option<Arc<nsh_engine::ResolvedTokens>>>,
     /// The theme's `background` as the engine last resolved it
     /// ([`nsh_core::Command::Tokens`], [`theme_background`]); `None` while
     /// the app has no theme of its own.
@@ -395,7 +394,7 @@ impl Surface {
             #[cfg(test)]
             asked_past: RefCell::default(),
             chrome: Default::default(),
-            host_theme: RefCell::default(),
+            host_tokens: RefCell::new(None),
             theme_background: Cell::new(None),
             transparent: Cell::new(false),
             host_dark: Cell::new(None),
@@ -495,12 +494,16 @@ impl Surface {
             return;
         };
         let family: Arc<str> = Arc::from(&*crate::text::ui_family_for(&text_system));
-        let host_theme = self.host_theme.borrow().clone();
+        let host_tokens = self.host_tokens.borrow().clone();
         match Engine::start_with(
             config,
             move || GpuiTextEngine::new(text_system, family),
             sink,
-            |control| host_theme.send(control),
+            |control| {
+                if let Some(tokens) = host_tokens.clone() {
+                    control.set_tokens(tokens);
+                }
+            },
         ) {
             Ok(engine) => {
                 // The app's downloaded images go through its disk cache.
@@ -1029,79 +1032,6 @@ pub(crate) fn flush_all(cx: &mut gpui::App) {
     for id in ids {
         cx.notify(id);
     }
-}
-
-/// The embedding app's theme a surface keeps for the apps it starts.
-#[derive(Clone, Default)]
-pub(crate) struct HostTheme {
-    /// Its document ([`crate::AppView::set_theme_json`]), active as the
-    /// app's over its built-in one.
-    pub(crate) document: Option<Arc<nsh_engine::ThemeDocument>>,
-    /// Its patch ([`crate::AppView::set_theme_overrides`]), the engine's
-    /// host layer.
-    pub(crate) patch: Option<nsh_engine::Patch>,
-}
-
-impl HostTheme {
-    /// Takes the host's document `json` (`None`: none), read here, and
-    /// returns it, for the running engine
-    /// ([`EngineControl::set_theme_document`]). A text refused whole (no
-    /// document, the old format) is an error and changes nothing.
-    pub(crate) fn set_document(
-        &mut self,
-        json: Option<&str>,
-    ) -> Result<Option<Arc<nsh_engine::ThemeDocument>>, nsh_base::ThemeError> {
-        let document = match json {
-            None => None,
-            Some(json) => match nsh_core::element::theme::read_document(json) {
-                (Some(document), _) => Some(Arc::new(document)),
-                (None, diagnostics) => return Err(refusal(&diagnostics)),
-            },
-        };
-        self.document = document.clone();
-        Ok(document)
-    }
-
-    /// Takes the host's patch `json` (`None`: none), read here, and returns
-    /// it, for the running engine's host layer
-    /// ([`EngineControl::set_tokens`]). Text that is no patch (no JSON, no
-    /// JSON object) is an error and changes nothing.
-    pub(crate) fn set_patch(
-        &mut self,
-        json: Option<&str>,
-    ) -> Result<Option<nsh_engine::Patch>, nsh_base::ThemeError> {
-        let patch = match json {
-            None => None,
-            Some(json) => {
-                let (patch, diagnostics) = nsh_core::element::theme::read_patch(json);
-                if nsh_core::element::theme::refused(&diagnostics) {
-                    return Err(refusal(&diagnostics));
-                }
-                Some(patch)
-            }
-        };
-        self.patch = patch.clone();
-        Ok(patch)
-    }
-
-    /// Gives an engine that starts both, before its first frame.
-    pub(crate) fn send(&self, control: &EngineControl) {
-        if let Some(document) = &self.document {
-            control.set_theme_document(Some(document.clone()));
-        }
-        if let Some(patch) = &self.patch {
-            control.set_tokens(Some(patch.clone()));
-        }
-    }
-}
-
-/// Why a theme text was refused whole: its first diagnostic.
-fn refusal(diagnostics: &[nsh_core::element::Diagnostic]) -> nsh_base::ThemeError {
-    nsh_base::ThemeError(
-        diagnostics
-            .first()
-            .map_or_else(|| "the theme was refused".to_owned(), |d| d.message.clone()),
-    )
 }
 
 /// The light `background` of `nsh-base`'s default theme: what a role that

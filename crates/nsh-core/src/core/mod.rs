@@ -3924,11 +3924,12 @@ impl<M: TextEngine> Core<M> {
                     && !options.builtin
                     && self.native_windows.insert(id)
                 {
-                    self.events.push(crate::element::JsEvent::NativeWindowOpened {
-                        id,
-                        key: options.id.clone(),
-                        parent: open.parent,
-                    });
+                    self.events
+                        .push(crate::element::JsEvent::NativeWindowOpened {
+                            id,
+                            key: options.id.clone(),
+                            parent: open.parent,
+                        });
                 }
                 self.key_ancestry_dirty = true;
                 if !self.components.executor.keys.borrow().list.is_empty() {
@@ -4283,9 +4284,6 @@ impl<M: TextEngine> Core<M> {
 
     /// [`Core::commit`] without counting it.
     fn commit_items(&mut self) -> Option<MountBatch> {
-        // The theme actions of the ops applied since the last commit resolve
-        // once, before anything renders with the tokens.
-        self.install_theme();
         // The last round's events were dispatched: a geometry no one took
         // is stale (its node went).
         self.geometries.clear();
@@ -7719,28 +7717,8 @@ impl<M: TextEngine> Core<M> {
                 self.set_tailwind_theme(&json);
                 return Ok(());
             }
-            Prop::UiTheme(json) => {
-                self.set_ui_theme(&json);
-                return Ok(());
-            }
-            Prop::UiThemeUpdate(patch) => {
-                self.update_tokens(Arc::unwrap_or_clone(patch));
-                return Ok(());
-            }
-            Prop::UiThemeDocument(document) => {
-                self.activate(document);
-                return Ok(());
-            }
-            Prop::UiAppTheme(document, overrides) => {
-                self.take_app_theme(document, overrides);
-                return Ok(());
-            }
-            Prop::UiModifier(name, context) => {
-                self.set_modifier(&name, &context);
-                return Ok(());
-            }
-            Prop::UiThemeReset(names) => {
-                self.reset_tokens(names.as_deref());
+            Prop::UiTokens(tokens) => {
+                self.set_tokens(tokens);
                 return Ok(());
             }
             Prop::SnapToWindowMargin(margin) => {

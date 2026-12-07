@@ -304,14 +304,9 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-/// Ends the page's turn as the engine ends one for the theme
-/// (`theme-format.test.mjs`): the theme writes the runtime collected
-/// (`Prop::UiAppTheme`, `UiThemeDocument`, `UiThemeUpdate`, `UiThemeReset`,
-/// `UiModifier` on the root) reach a core, which resolves them once in its
-/// commit, and the tokens it resolved reach the runtime
-/// (`Host::set_tokens`) when they are new. The first call makes the core
-/// with the runtime's sets and `nsh/base`'s, and hands its tokens first
-/// (`Host::initialize`'s). The other ops are dropped.
+/// Ends the page's turn as the engine ends one for tokens:
+/// any `Prop::UiTokens` write on the root reaches a core, which applies it
+/// in its commit, and the resolved tokens reach the runtime (`Host::set_tokens`).
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn nsh_browser_test_turn() {
     use nsh_core::{Op, Prop};
@@ -341,11 +336,7 @@ pub(crate) extern "C" fn nsh_browser_test_turn() {
                 &op,
                 Op::SetProp {
                     id: nsh_core::ROOT_ID,
-                    prop: Prop::UiAppTheme(..)
-                        | Prop::UiThemeDocument(_)
-                        | Prop::UiThemeUpdate(_)
-                        | Prop::UiThemeReset(_)
-                        | Prop::UiModifier(..),
+                    prop: Prop::UiTokens(_),
                 }
             );
             if theme {

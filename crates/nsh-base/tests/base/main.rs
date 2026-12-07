@@ -63,7 +63,6 @@ mod term_cells;
 mod term_input;
 mod terminal;
 mod text_view;
-mod theme_documents;
 mod time_field;
 mod toast;
 mod toggle;

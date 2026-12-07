@@ -400,12 +400,10 @@ fn write_types_of(dir: &Path, app: &Path) {
         "nsh/set-assets.d.ts".to_owned(),
         nsh_bundler::set_assets_declaration(&sets),
     ));
-    // The theme's types, and what its members say (B10).
-    let (theme, warnings) = theme_types(dir, &sets);
-    for warning in warnings {
-        ui::warn(warning);
-    }
-    definitions.extend(theme);
+    definitions.push((
+        "nsh/tokens.d.ts".to_owned(),
+        nsh_bundler::tokens_declaration(&nsh_core::element::ResolvedTokens::new()),
+    ));
     // Translation errors are the build's to report: leave them empty meanwhile.
     let translations = nsh_i18n::read_translations(app).unwrap_or_default();
     definitions.push((
@@ -441,43 +439,6 @@ fn write_types_of(dir: &Path, app: &Path) {
     }
     migrate_tsconfig(dir);
     warn_undocumented(&crate::ui_sets());
-}
-
-/// `.nsh/types`' theme files for the app in `dir` whose UI sets are `sets`:
-/// `tokens.d.ts` and `modifiers.d.ts` of its active theme document (the
-/// app's `nsh.json` `"theme"`, else the sets', under `"themeOverrides"`;
-/// `nsh_bundler::app_theme`). With the warnings of the theme's members, each naming its file
-/// and JSON pointer, and of a theme the build cannot read, whose types are
-/// then the sets' document's: printed, never a silent fallback.
-pub(crate) fn theme_types(
-    dir: &Path,
-    sets: &[nsh_core::element::description::SetDescription],
-) -> (Vec<(String, String)>, Vec<String>) {
-    let mut warnings = Vec::new();
-    let tokens = match nsh_bundler::app_theme(dir, sets) {
-        Ok(theme) => {
-            warnings.extend(theme.warnings);
-            theme.tokens
-        }
-        Err(error) => {
-            warnings.push(format!(
-                "{}; .nsh/types names the UI sets' theme meanwhile",
-                error.plain
-            ));
-            nsh_bundler::read_app_theme(None, None, sets).tokens
-        }
-    };
-    let files = vec![
-        (
-            "nsh/tokens.d.ts".to_owned(),
-            nsh_bundler::tokens_declaration(&tokens),
-        ),
-        (
-            "nsh/modifiers.d.ts".to_owned(),
-            nsh_bundler::modifiers_declaration(&tokens),
-        ),
-    ];
-    (files, warnings)
 }
 
 /// The declaration of a TSX nshm whose entry is `file`: what it exports.

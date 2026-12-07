@@ -1364,21 +1364,22 @@ unsafe extern "C" fn scope_draws(
 ) -> JsValue {
     // SAFETY: three data values (`scoped_reader`).
     let (props, outer, slot) = unsafe { (*data, *data.add(1), *data.add(2)) };
-    let theme = get(cx, props, "theme");
+    let tokens_prop = get(cx, props, "tokens");
     // SAFETY: a live value, ours.
-    if unsafe { qjs::JS_IsException(theme) } {
-        return theme;
+    if unsafe { qjs::JS_IsException(tokens_prop) } {
+        return tokens_prop;
     }
     let modifiers = get(cx, props, "modifiers");
     // SAFETY: a live value, ours.
     if unsafe { qjs::JS_IsException(modifiers) } {
-        unsafe { qjs::JS_FreeValue(cx, theme) };
+        unsafe { qjs::JS_FreeValue(cx, tokens_prop) };
         return modifiers;
     }
-    let made = crate::env::make_scope_tokens(cx, scope_slot(cx, slot), theme, modifiers, outer);
+    let made =
+        crate::env::make_scope_tokens(cx, scope_slot(cx, slot), tokens_prop, modifiers, outer);
     // SAFETY: values ours.
     unsafe {
-        qjs::JS_FreeValue(cx, theme);
+        qjs::JS_FreeValue(cx, tokens_prop);
         qjs::JS_FreeValue(cx, modifiers);
     }
     made

@@ -5,10 +5,12 @@
 
 use std::{sync::Arc, time::Duration};
 
-use nsh_base::{BaseLook, BaseLookProvider, DiffIndicators, DiffLayout, diff_view, text_view, theme};
+use nsh_base::{
+    BaseLook, BaseLookProvider, DiffIndicators, DiffLayout, diff_view, text_view, theme,
+};
 use nsh_core::{
     Color, Size,
-    element::{Patch, PatchValues, Root, TokenKey, provide_look_provider},
+    element::{ResolvedTokens, Root, Token, TokenKey, provide_look_provider, set_tokens},
     platform::{Idiom, Os},
     prelude::*,
 };
@@ -191,15 +193,19 @@ impl BaseLookProvider for TokenLook {
 #[component]
 fn ChangesAction() -> impl IntoElement {
     set_timeout(Duration::from_millis(50), || {
-        update_tokens(Patch::new().value("action", Hsla::from(rgb(0x00ff00))))
+        let mut updated = ResolvedTokens::new();
+        updated.insert("action", Token::Color(Hsla::from(rgb(0x00ff00))));
+        set_tokens(Arc::new(updated));
     });
     text(move || format!("primary {}", hex(theme().primary)))
 }
 
 #[test]
 fn a_look_provider_made_of_tokens_follows_them() {
+    let mut initial = ResolvedTokens::new();
+    initial.insert("action", Token::Color(Hsla::from(rgb(0x112233))));
     let root = Root::of::<ChangesAction>()
-        .theme(r##"{ "tokens": { "action": { "kind": "color", "value": "#112233" } } }"##)
+        .tokens(Arc::new(initial))
         .look_provider::<dyn BaseLookProvider>(Arc::new(TokenLook));
     let config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
@@ -208,6 +214,6 @@ fn a_look_provider_made_of_tokens_follows_them() {
     };
     let mut app = Headless::start(config).unwrap();
     app.first_render().unwrap();
-    // The override of `action` reached `theme()` through the provider.
+    // The updated `action` reached `theme()` through the provider.
     app.wait_for("text:primary #00ff00ff").unwrap();
 }

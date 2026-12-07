@@ -57,6 +57,11 @@ impl EngineContext {
             .map(|slot| slot.get())
     }
 
+    /// This context with a [`super::ScopeTokenResolver`], replacing one it had.
+    pub fn with_scope_token_resolver(self, resolver: Arc<dyn super::ScopeTokenResolver>) -> Self {
+        self.with(super::theme_scope::ScopeTokenResolverSlot::new(resolver))
+    }
+
     /// Makes it the current thread's until the guard drops: what
     /// [`engine_context`] reads there (the engine does this on its thread).
     pub fn enter(&self) -> EngineContextGuard {

@@ -17,8 +17,6 @@ proc-macro = true
 
 [dependencies]
 imagesize.workspace = true
-# `theme_keys!` reads theme documents as the runtime reads them.
-nsh-theme.workspace = true
 proc-macro-crate.workspace = true
 proc-macro2.workspace = true
 quote.workspace = true

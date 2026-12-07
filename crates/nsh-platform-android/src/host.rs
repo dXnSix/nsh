@@ -78,9 +78,8 @@ pub(crate) struct Host {
     storage: Mutex<Option<std::path::PathBuf>>,
     /// What the running app may reach (web view navigations check it).
     access: Mutex<Arc<nsh_engine::Access>>,
-    /// The embedding app's theme overrides (`NshView.setThemeOverrides`):
-    /// a theme patch's text the engine reads into its host layer.
-    host_theme: Mutex<Option<String>>,
+    /// Resolved design tokens set by the host.
+    host_tokens: Mutex<Option<Arc<nsh_engine::ResolvedTokens>>>,
     /// Links the system opened the app with (`NshView.openUrl`) before an
     /// engine started: the next one applies them before the app's code
     /// first runs (`UrlScheme.url()`).
@@ -163,14 +162,13 @@ impl Host {
         }
     }
 
-    /// The embedding app's theme overrides, a theme patch (`None`: none,
-    /// the app's own theme): sent to the running app at once, replacing
-    /// its host layer, and to every app loaded later before its first
-    /// frame.
-    fn set_host_theme(&self, json: Option<String>) {
-        *self.host_theme.lock().expect("theme") = json.clone();
+    /// Replaces the running app's resolved design tokens and stores them for
+    /// future apps loaded on this host.
+    #[allow(dead_code)]
+    pub(crate) fn set_host_tokens(&self, tokens: Arc<nsh_engine::ResolvedTokens>) {
+        *self.host_tokens.lock().expect("tokens") = Some(tokens.clone());
         if let Some(control) = self.control() {
-            control.set_theme_overrides(json.as_deref());
+            control.set_tokens(tokens);
         }
     }
 
@@ -281,7 +279,7 @@ impl Host {
         // The embedding app's theme overrides are in the first frame, and
         // the links that came before are the app's address when its code
         // first runs.
-        let theme = self.host_theme.lock().expect("theme").clone();
+        let tokens = self.host_tokens.lock().expect("tokens").clone();
         let links = std::mem::take(&mut *self.url_schemes.lock().expect("links"));
         let fonts = self.fonts.lock().expect("fonts").clone();
         let components_host = Arc::clone(self);
@@ -291,8 +289,8 @@ impl Host {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .set_control(control.clone());
-            if theme.is_some() {
-                control.set_theme_overrides(theme.as_deref());
+            if let Some(tokens) = tokens.clone() {
+                control.set_tokens(tokens);
             }
             for font in fonts {
                 control.register_font(font);
@@ -703,7 +701,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         support_dir,
         storage: Mutex::new(None),
         access: Mutex::new(Arc::default()),
-        host_theme: Mutex::new(None),
+        host_tokens: Mutex::new(None),
         url_schemes: Mutex::default(),
         fonts: Mutex::new(Vec::new()),
         inline_images: Mutex::default(),
@@ -985,48 +983,6 @@ extern "system" fn Java_com_longbridge_nsh_Native_imageCacheComplete<'local>(
             .byte_array_from_slice(&bytes)
             .unwrap_or_else(|_| JByteArray::default()),
         _ => JByteArray::default(),
-    }
-}
-
-/// The embedding app's theme overrides: a theme patch,
-/// `{ "values": { token → value } }`
-/// (`docs/dev/theme-format.md`, section 7), the host layer over the app's
-/// theme and its own overrides (null: none, the app's own theme again).
-/// Each call replaces the whole layer. Applies at once and to every app
-/// loaded later. Returns why the text is no JSON object (nothing changes),
-/// or null.
-#[unsafe(no_mangle)]
-extern "system" fn Java_com_longbridge_nsh_Native_setThemeOverrides<'local>(
-    mut env: JNIEnv<'local>,
-    _: JClass<'local>,
-    handle: jlong,
-    json: JString<'local>,
-) -> JString<'local> {
-    // SAFETY: Java passes its live handle.
-    let host = unsafe { host(handle) };
-    let theme = if json.is_null() {
-        Ok(None)
-    } else {
-        match env.get_string(&json) {
-            Ok(json) => {
-                let json = String::from(json);
-                match serde_json::from_str::<serde_json::Value>(&json) {
-                    Ok(value) if value.is_object() => Ok(Some(json)),
-                    Ok(_) => Err("invalid theme: a theme patch is a JSON object".to_owned()),
-                    Err(err) => Err(format!("invalid theme: {err}")),
-                }
-            }
-            Err(err) => Err(format!("invalid theme: {err}")),
-        }
-    };
-    match theme {
-        Ok(theme) => {
-            host.set_host_theme(theme);
-            JString::from(JObject::null())
-        }
-        Err(err) => env
-            .new_string(err)
-            .unwrap_or_else(|_| JString::from(JObject::null())),
     }
 }
 

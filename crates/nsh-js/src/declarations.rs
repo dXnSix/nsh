@@ -1760,12 +1760,12 @@ declare const text: "export default ignored";
             .1
     }
 
-    /// `TokenKind` and `TokenKindValues` come from `nsh-theme`'s value
-    /// types, each typed by the mapping `.nsh/types` types tokens with.
+    /// `TokenKind` and `TokenKindValues` come from `nsh-core`'s
+    /// `TokenKind`, each typed by the mapping `.nsh/types` types tokens with.
     #[test]
-    fn theme_token_kinds_are_nsh_themes_value_types() {
+    fn theme_token_kinds_match_nsh_core_token_kinds() {
         let ts = nsh_types();
-        let kinds: Vec<String> = nsh_theme::ValueType::ALL
+        let kinds: Vec<String> = nsh_core::element::TokenKind::ALL
             .iter()
             .map(|t| format!("{:?}", t.name()))
             .collect();
@@ -1773,59 +1773,16 @@ declare const text: "export default ignored";
             ts.contains(&format!("export type TokenKind = {};", kinds.join(" | "))),
             "{ts}"
         );
-        for value_type in nsh_theme::ValueType::ALL {
+        for kind in nsh_core::element::TokenKind::ALL {
             let line = format!(
                 "  {}: {};",
-                value_type.name(),
-                nsh_core::element::token_ts_type(value_type)
+                kind.name(),
+                nsh_core::element::token_ts_type(*kind)
             );
             assert!(ts.contains(&line), "{line}");
         }
-        // No type has the old format's member.
-        assert!(!ts.contains("cssVars:") && !ts.contains("cssVars?:")); // nsh theme convert reads it
-    }
-
-    /// The document, patch and diagnostic shapes are declared, the codes
-    /// from `nsh-theme`'s list, and the writes return diagnostics.
-    #[test]
-    fn theme_documents_patches_and_diagnostics_are_declared() {
-        let ts = nsh_types();
-        for shape in [
-            "export interface Theme {",
-            "export interface ThemePatch {",
-            "export interface ThemeDiagnostic {",
-            "export type TokenDeclaration = {",
-            "export interface ModifierAxis<K extends keyof ThemeModifiers = keyof ThemeModifiers> {",
-            "  selected: ThemeModifiers[K];",
-            "export type ModifierAxes = [keyof ThemeModifiers] extends [never]",
-            "{ [K in keyof ThemeModifiers]: ModifierAxis<K> }[keyof ThemeModifiers];",
-            "modifiers(): ModifierAxes[];",
-            "resolutionOrder?: string[];",
-        ] {
-            assert!(ts.contains(shape), "{shape}");
-        }
-        for (code, _) in nsh_theme::code::ALL {
-            assert!(ts.contains(&format!("{code:?}")), "{code}");
-        }
-        assert!(
-            ts.contains("setTheme(theme: Theme | null): ThemeDiagnostic[];"),
-            "{ts}"
-        );
-        assert!(
-            ts.contains("updateTheme(patch: ThemePatch): ThemeDiagnostic[];"),
-            "{ts}"
-        );
-    }
-
-    /// `setModifier` and `modifier` are typed by the app's modifiers and
-    /// their contexts (`ThemeModifiers`, `.nsh/types/nsh/modifiers.d.ts`).
-    #[test]
-    fn set_modifier_is_typed_by_the_theme_modifiers() {
-        let ts = nsh_types();
-        assert!(
-            ts.contains("setModifier<M extends keyof ThemeModifiers>(name: M, context: ThemeModifiers[M]): void;"),
-            "{ts}"
-        );
-        assert!(ts.contains("export interface ThemeModifiers {}"));
+        assert!(!ts.contains("setTheme("), "{ts}");
+        assert!(!ts.contains("updateTheme("), "{ts}");
+        assert!(!ts.contains("setModifier<"), "{ts}");
     }
 }

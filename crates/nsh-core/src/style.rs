@@ -127,7 +127,13 @@ impl Color {
     /// Creates a color from gamma-encoded sRGB channels clamped to `0.0..=1.0`.
     #[inline]
     pub fn from_srgb_f32(r: f32, g: f32, b: f32, a: f32) -> Color {
-        let clamp = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let clamp = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
         Color::from_extended_srgb(clamp(r), clamp(g), clamp(b), a)
     }
 
@@ -1490,7 +1496,9 @@ impl TextStyle {
         {
             return None;
         }
-        let color = self.shadow_color.unwrap_or(Color::from_srgb_u32(0x0000_0055));
+        let color = self
+            .shadow_color
+            .unwrap_or(Color::from_srgb_u32(0x0000_0055));
         if color.is_transparent() {
             return None;
         }
@@ -5071,10 +5079,22 @@ mod tests {
 
     #[test]
     fn parse_colors() {
-        assert_eq!(Color::parse("#fff"), Some(Color::from_srgb_u32(0xffff_ffff)));
-        assert_eq!(Color::parse("#f008"), Some(Color::from_srgb_u32(0xff00_0088)));
-        assert_eq!(Color::parse("#123456"), Some(Color::from_srgb_u32(0x1234_56ff)));
-        assert_eq!(Color::parse("#12345678"), Some(Color::from_srgb_u32(0x1234_5678)));
+        assert_eq!(
+            Color::parse("#fff"),
+            Some(Color::from_srgb_u32(0xffff_ffff))
+        );
+        assert_eq!(
+            Color::parse("#f008"),
+            Some(Color::from_srgb_u32(0xff00_0088))
+        );
+        assert_eq!(
+            Color::parse("#123456"),
+            Some(Color::from_srgb_u32(0x1234_56ff))
+        );
+        assert_eq!(
+            Color::parse("#12345678"),
+            Some(Color::from_srgb_u32(0x1234_5678))
+        );
         assert_eq!(
             Color::parse("rgb(255, 0, 10)"),
             Some(Color::from_srgb_u32(0xff00_0aff))
@@ -5083,7 +5103,10 @@ mod tests {
             Color::parse("rgba(0,0,0,0.5)").map(Color::to_srgb_u32),
             Some(0x0000_0080)
         );
-        assert_eq!(Color::parse("white"), Some(Color::from_srgb_u32(0xffff_ffff)));
+        assert_eq!(
+            Color::parse("white"),
+            Some(Color::from_srgb_u32(0xffff_ffff))
+        );
         assert_eq!(Color::parse("#12"), None);
         assert_eq!(Color::parse("nope"), None);
     }
@@ -5780,7 +5803,10 @@ mod tests {
                 _ => Color::TRANSPARENT,
             })
             .collect();
-        assert_eq!(shadow_colors, [text, text, Color::from_srgb_u32(0xff00_00ff)]);
+        assert_eq!(
+            shadow_colors,
+            [text, text, Color::from_srgb_u32(0xff00_00ff)]
+        );
         assert!(close(effects.box_shadows[0].color, 0x1234_5680));
         assert!(
             close(s.view.background_color, 0x899a_abff),
@@ -6095,16 +6121,34 @@ mod tests {
     fn inline_rem_parses_and_resolves() {
         let mut s = Style::default();
         let mut patch = StylePatch::default();
-        patch.set(&mut s, "padding", StyleValue::Str("1.5rem")).unwrap();
-        patch.set(&mut s, "width", StyleValue::Str("10rem")).unwrap();
-        patch.set(&mut s, "height", StyleValue::Str("4rem")).unwrap();
+        patch
+            .set(&mut s, "padding", StyleValue::Str("1.5rem"))
+            .unwrap();
+        patch
+            .set(&mut s, "width", StyleValue::Str("10rem"))
+            .unwrap();
+        patch
+            .set(&mut s, "height", StyleValue::Str("4rem"))
+            .unwrap();
         patch.set(&mut s, "gap", StyleValue::Str("0.5rem")).unwrap();
-        patch.set(&mut s, "marginTop", StyleValue::Str("2rem")).unwrap();
-        patch.set(&mut s, "minWidth", StyleValue::Str("3rem")).unwrap();
-        patch.set(&mut s, "maxHeight", StyleValue::Str("20rem")).unwrap();
-        patch.set(&mut s, "top", StyleValue::Str("0.25rem")).unwrap();
-        patch.set(&mut s, "marginStart", StyleValue::Str("1rem")).unwrap();
-        patch.set(&mut s, "paddingEnd", StyleValue::Str("0.75rem")).unwrap();
+        patch
+            .set(&mut s, "marginTop", StyleValue::Str("2rem"))
+            .unwrap();
+        patch
+            .set(&mut s, "minWidth", StyleValue::Str("3rem"))
+            .unwrap();
+        patch
+            .set(&mut s, "maxHeight", StyleValue::Str("20rem"))
+            .unwrap();
+        patch
+            .set(&mut s, "top", StyleValue::Str("0.25rem"))
+            .unwrap();
+        patch
+            .set(&mut s, "marginStart", StyleValue::Str("1rem"))
+            .unwrap();
+        patch
+            .set(&mut s, "paddingEnd", StyleValue::Str("0.75rem"))
+            .unwrap();
         assert!(patch.reads_rem());
 
         // Default REM_SIZE = 16pt.
@@ -6114,9 +6158,15 @@ mod tests {
         assert_eq!(s.layout.gap.width, LengthPercentage::length(8.0));
         assert_eq!(s.layout.margin.top, LengthPercentageAuto::length(32.0));
         assert_eq!(s.layout.min_size.width, LengthPercentageAuto::length(48.0));
-        assert_eq!(s.layout.max_size.height, LengthPercentageAuto::length(320.0));
+        assert_eq!(
+            s.layout.max_size.height,
+            LengthPercentageAuto::length(320.0)
+        );
         assert_eq!(s.layout.inset.top, LengthPercentageAuto::length(4.0));
-        assert_eq!(s.logical.margin[0], Some(LengthPercentageAuto::length(16.0)));
+        assert_eq!(
+            s.logical.margin[0],
+            Some(LengthPercentageAuto::length(16.0))
+        );
         assert_eq!(s.logical.padding[1], Some(LengthPercentage::length(12.0)));
 
         // Custom theme rem = 20pt.
@@ -6127,11 +6177,23 @@ mod tests {
         assert_eq!(custom.layout.size.height, Dimension::length(80.0));
         assert_eq!(custom.layout.gap.width, LengthPercentage::length(10.0));
         assert_eq!(custom.layout.margin.top, LengthPercentageAuto::length(40.0));
-        assert_eq!(custom.layout.min_size.width, LengthPercentageAuto::length(60.0));
-        assert_eq!(custom.layout.max_size.height, LengthPercentageAuto::length(400.0));
+        assert_eq!(
+            custom.layout.min_size.width,
+            LengthPercentageAuto::length(60.0)
+        );
+        assert_eq!(
+            custom.layout.max_size.height,
+            LengthPercentageAuto::length(400.0)
+        );
         assert_eq!(custom.layout.inset.top, LengthPercentageAuto::length(5.0));
-        assert_eq!(custom.logical.margin[0], Some(LengthPercentageAuto::length(20.0)));
-        assert_eq!(custom.logical.padding[1], Some(LengthPercentage::length(15.0)));
+        assert_eq!(
+            custom.logical.margin[0],
+            Some(LengthPercentageAuto::length(20.0))
+        );
+        assert_eq!(
+            custom.logical.padding[1],
+            Some(LengthPercentage::length(15.0))
+        );
 
         // Invalid rem values are rejected.
         assert_eq!(
@@ -6145,7 +6207,11 @@ mod tests {
 
         // Generated TypeScript declarations expose `${number}rem`.
         let dts = crate::js::style::declarations();
-        assert!(dts.contains(r#"export type DimensionValue = number | `${number}%` | `${number}rem` | "auto";"#));
-        assert!(dts.contains(r#"export type LengthValue = number | `${number}%` | `${number}rem`;"#));
+        assert!(dts.contains(
+            r#"export type DimensionValue = number | `${number}%` | `${number}rem` | "auto";"#
+        ));
+        assert!(
+            dts.contains(r#"export type LengthValue = number | `${number}%` | `${number}rem`;"#)
+        );
     }
 }

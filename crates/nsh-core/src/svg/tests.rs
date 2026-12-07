@@ -1100,7 +1100,10 @@ mod as_drawing {
         let paints: Vec<_> = shapes(&painted).into_iter().map(|s| s.0).collect();
         assert_eq!(
             paints,
-            [Paint::Color(GREEN), Paint::Color(Color::from_srgb_u32(0x0000_ffff))]
+            [
+                Paint::Color(GREEN),
+                Paint::Color(Color::from_srgb_u32(0x0000_ffff))
+            ]
         );
         assert!(painted.ops.contains(&CanvasOp::LineWidth(Num::Const(2.0))));
         // A `color` of the document's own is what its `currentColor` is.
@@ -1147,7 +1150,10 @@ mod as_drawing {
                 .iter()
                 .map(|(o, c)| (o.0, *c))
                 .collect::<Vec<_>>(),
-            [(0.0, Color::from_srgb_u32(0xff00_00ff)), (1.0, Color::from_srgb_u32(0x0000_ff80))]
+            [
+                (0.0, Color::from_srgb_u32(0xff00_00ff)),
+                (1.0, Color::from_srgb_u32(0x0000_ff80))
+            ]
         );
         let Paint::Gradient(radial) = &shapes[1].0 else {
             panic!("{:?}", shapes[1].0)

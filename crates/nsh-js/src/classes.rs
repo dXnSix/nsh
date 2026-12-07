@@ -1514,7 +1514,7 @@ impl Functions {
 
 /// Hands the core ops from inside a synchronous call from JS of the VM:
 /// core tasks (`nsh_core::element::start_task`, as `CallCx::start` does)
-/// and Rust's theme writes (`set_modifier`, as JS's `setModifier`).
+/// and Rust's token writes (`set_tokens`).
 impl nsh_core::element::CallTasks for Functions {
     fn in_call(&self) -> bool {
         let cx = self.cx.get();

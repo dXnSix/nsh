@@ -2951,7 +2951,7 @@ mod tests {
 
     #[test]
     fn desktop_native_windows_appear_in_ordered_windows_windows_get_focused_state_focus_capture_and_close()
-    {
+     {
         let host = desktop_host();
         host.eval_source(
             r#"

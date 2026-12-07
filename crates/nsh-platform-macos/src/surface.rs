@@ -265,10 +265,9 @@ pub(crate) struct Surface {
     /// The embedding app's locale and text size, standing in for the
     /// system's ([`crate::AppView::set_locale`], `set_font_scale`).
     pub(crate) host_environment: Cell<nsh_core::platform::HostEnvironment>,
-    /// The embedding app's theme overrides
-    /// ([`crate::AppView::set_theme_overrides`]): sent to every engine the
-    /// surface starts, before its first frame.
-    pub(crate) host_theme: RefCell<Option<String>>,
+    /// Resolved design tokens ([`crate::AppView::set_tokens`]): sent to every
+    /// engine the surface starts, before its first frame.
+    pub(crate) host_tokens: RefCell<Option<Arc<nsh_engine::ResolvedTokens>>>,
     /// Links that came before the engine started (the one that launched
     /// the app): sent before the app's code runs, so its first
     /// `UrlScheme.url()` reads them.
@@ -451,7 +450,7 @@ impl Surface {
             appearance: Cell::default(),
             chunks: RefCell::new(None),
             host_environment: Cell::default(),
-            host_theme: RefCell::new(None),
+            host_tokens: RefCell::new(None),
             launch_links: RefCell::new(Vec::new()),
             handoff: RefCell::new(None),
             js_frame: Cell::new(false),
@@ -550,13 +549,13 @@ impl Surface {
         *self.rx.borrow_mut() = Some(rx);
         *self.pending.borrow_mut() = pending;
         // The embedding app's theme overrides are in the first frame.
-        let theme = self.host_theme.borrow().clone();
+        let tokens = self.host_tokens.borrow().clone();
         // The displays are there as the app first renders.
         let displays = crate::window_state::displays(self.mtm);
         let links = std::mem::take(&mut *self.launch_links.borrow_mut());
         let setup = |control: &EngineControl| {
-            if theme.is_some() {
-                control.set_theme_overrides(theme.as_deref());
+            if let Some(tokens) = tokens.clone() {
+                control.set_tokens(tokens);
             }
             control.set_displays(displays);
             for url in links {

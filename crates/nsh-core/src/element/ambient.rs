@@ -400,9 +400,7 @@ fn write_theme(action: Action) {
     {
         let prop = match action {
             Action::Appearance(appearance) => crate::Prop::Appearance(appearance),
-            Action::SetModifier(name, context) => crate::Prop::UiModifier(name, context),
-            Action::UpdateTokens(patch) => crate::Prop::UiThemeUpdate(Arc::new(patch)),
-            Action::ResetTokens(names) => crate::Prop::UiThemeReset(names),
+            Action::SetTokens(tokens) => crate::Prop::UiTokens(tokens),
             action => return act(action),
         };
         calls.push_op(crate::Op::SetProp {
@@ -750,10 +748,10 @@ pub fn token(name: &str) -> Option<Token> {
 /// `f` of token `name` where it is read, subscribing as [`token`] does.
 pub(super) fn with_token<R>(name: &str, f: impl FnOnce(Option<&Token>) -> R) -> R {
     if let Some(scope) = super::theme_scope::ScopeTokens::nearest() {
-        return f(scope.value(name));
+        return f(scope.get(name));
     }
     track_token(name);
-    f(surface_tokens_untracked().value(name))
+    f(surface_tokens_untracked().get(name))
 }
 
 /// Subscribes what runs to the signal of token `name`, made on its first
@@ -784,85 +782,62 @@ fn surface_tokens_untracked() -> Arc<Tokens> {
         .unwrap_or_default()
 }
 
-/// Activates theme document `json` as the app's theme (TS: `setTheme`), in
-/// order with the app's other theme actions; `None`: the app's built-in
-/// document again (`Root::theme`, `nsh.json`'s `"theme"`), else the UI
-/// sets'. Returns (and logs) the read diagnostics of `json`. A text that is
-/// no document, or one of the old format (`legacy-format`), is not activated: the
-/// active document stays.
+/// Sets the surface's active resolved design tokens, notifying reactive
+/// readers of [`tokens`] and any [`token`] / [`super::TokenKey`] paths whose
+/// values changed, and updating Tailwind classes, platform chrome, and JS.
 ///
-/// Activating another document keeps the modifier contexts picked that it
-/// has, and the app's overrides as they are.
-pub fn set_theme(json: Option<&str>) -> Vec<super::Diagnostic> {
-    let Some(json) = json else {
-        act(Action::Theme(None));
-        return Vec::new();
-    };
-    let (document, diagnostics) = super::theme::read_document(json);
-    if let Some(document) = document {
-        act(Action::Theme(Some(Arc::new(document))));
+/// Inside a synchronous call from JS (where no reactive runtime is entered),
+/// queues `Prop::UiTokens` on the root with that turn's ops. Inside a reactive
+/// runtime with an engine executor, updates the ambient token signal
+/// immediately and notifies the core; in standalone reactive tests without an
+/// executor, updates the ambient token signal directly.
+pub fn set_tokens(tokens: Arc<super::ResolvedTokens>) {
+    if let Some(executor) = try_executor() {
+        let old = surface_tokens_untracked();
+        let changed = old.changed_keys(&tokens);
+        update_ambient_tokens(tokens.clone(), Some(&changed));
+        executor.act(Action::SetTokens(tokens));
+        return;
     }
-    diagnostics
+    if let Some(calls) = super::engine_thread::in_call() {
+        calls.push_op(crate::Op::SetProp {
+            id: crate::ROOT_ID,
+            prop: crate::Prop::UiTokens(tokens),
+        });
+        return;
+    }
+    if super::reactive::try_with_data(|_| ()).is_some() {
+        let old = surface_tokens_untracked();
+        let changed = old.changed_keys(&tokens);
+        update_ambient_tokens(tokens, Some(&changed));
+        return;
+    }
+    act(Action::SetTokens(tokens));
 }
 
-/// Merges `patch` into the app's overrides (TS: `updateTheme`): its entries
-/// replace the app's for the same token or role, in order with the app's
-/// other theme actions, and every theme action of a turn resolves once.
-/// Overrides win over picked modifier contexts. An entry the active
-/// document refuses (a name it does not declare, a value that does not fit
-/// the token's type) is logged and skipped, and kept: it applies when a
-/// document that declares the name is active. Inside a synchronous call
-/// from JS it goes with the call's turn, as `updateTheme` does.
-///
-/// ```
-/// use nsh_core::element::{Patch, PatchValues};
-/// # fn run() {
-/// nsh_core::element::update_tokens(Patch::new().value("radius-card", 12.0));
-/// # }
-/// ```
-pub fn update_tokens(patch: super::Patch) {
-    write_theme(Action::UpdateTokens(patch));
-}
-
-/// Gives the theme's modifier `name` (`brand`) the context `context`
-/// (`forest`), in order with the app's other theme actions, and what reads
-/// the tokens it changes follows (TS: `setModifier`). It works from the
-/// app's first turn on: a pick made while the root is built reaches the
-/// first frame. Inside a synchronous call from JS (a `#[class]` member, a
-/// class extension's method, a module function) it goes with the call's
-/// turn, as JS's `setModifier` does, so a pick made before `mount` reaches
-/// the first frame too. A modifier or context the active document lacks is
-/// logged (`unknown-modifier`, `unknown-context`) and changes nothing.
-pub fn set_modifier(name: &str, context: &str) {
-    write_theme(Action::SetModifier(name.into(), context.into()));
-}
-
-/// The context the theme's modifier `name` shows where it is read (the
-/// nearest [`super::ThemeScope`]'s tokens'), `None` when the active document
-/// has no such modifier. Reading it subscribes, as [`tokens`] does.
-pub fn modifier(name: &str) -> Option<Box<str>> {
-    tokens().modifier(name).map(Into::into)
-}
-
-/// The active document's modifiers, each with its contexts and default.
-/// Reading it subscribes, as [`tokens`] does.
-pub fn modifiers() -> Vec<super::ModifierAxis> {
-    tokens().modifiers()
-}
-
-/// Removes the names `names` from the app's overrides (TS: `resetTheme`),
-/// each as a token and as a role: what they set goes back to the layer
-/// below, and stays so across modifier switches.
-pub fn reset_tokens<S: Into<Box<str>>>(names: impl IntoIterator<Item = S>) {
-    write_theme(Action::ResetTokens(Some(
-        names.into_iter().map(Into::into).collect(),
-    )));
-}
-
-/// Empties the app's overrides (TS: `resetTheme()`), `themeOverrides`'
-/// entries included.
-pub fn reset_all_tokens() {
-    write_theme(Action::ResetTokens(None));
+/// Updates the ambient token signal and per-token reader signals on the
+/// currently entered reactive runtime.
+fn update_ambient_tokens(tokens: Arc<super::ResolvedTokens>, changed: Option<&[String]>) {
+    let signal = with_data(|d| d.ambient.tokens);
+    super::batch(|| {
+        match signal {
+            Some(signal) => signal.set(tokens),
+            None => {
+                let signal = Owner::detached().run(|| signal_with(tokens, SignalEquals::Never));
+                with_data(|d| d.ambient.tokens = Some(signal));
+            }
+        }
+        let names: Vec<Signal<()>> = with_data(|d| match changed {
+            Some(changed) => changed
+                .iter()
+                .filter_map(|name| d.ambient.token_signals.get(name.as_str()).copied())
+                .collect(),
+            None => d.ambient.token_signals.values().copied().collect(),
+        });
+        for signal in names {
+            signal.set(());
+        }
+    });
 }
 
 /// The width of `text` on one line in `font` (the CSS `font` shorthand; an

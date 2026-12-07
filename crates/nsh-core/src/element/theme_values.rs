@@ -1,8 +1,8 @@
-//! The Rust types of a theme's value types, and their conversions from and
-//! to `nsh-theme`'s literals: the one mapping that [`super::Token`],
-//! [`super::TokenKey`] and [`super::Tokens::get_as`] use.
+//! The Rust types of resolved design tokens, their canonical JSON
+//! serialization, and their TypeScript types: the one mapping used by
+//! [`super::Token`], [`super::TokenKey`], and [`super::ResolvedTokens::get_as`].
 //!
-//! | Value type | Rust type |
+//! | Value kind | Rust type |
 //! | --- | --- |
 //! | color | [`Hsla`] |
 //! | number | `f32` (points, or unitless) |
@@ -10,49 +10,28 @@
 //! | string | `String` |
 //! | boolean | `bool` |
 //! | duration | [`Duration`] |
-//! | easing | [`CubicBezier`] (the keywords are CSS's standard curves) |
+//! | easing | [`CubicBezier`] |
 //! | typography | [`Typography`] |
 //! | shadow | `Arc<[BoxShadow]>` |
 //! | gradient | [`Gradient`] |
 //! | blur | [`Blur`] |
 //! | border | [`Border`] |
 //! | transition | [`TransitionToken`] |
-//!
-//! `nsh-theme` resolves a document's references; what reaches here is
-//! literals. A value that still holds a reference (none does after
-//! `nsh_theme::resolve`) converts to nothing.
 
 use std::{sync::Arc, time::Duration};
 
-use nsh_theme::{Member, Value};
-
-use super::{CubicBezier, Token};
+use super::{CubicBezier, Token, TokenKind};
 use crate::{
-    BoxShadow, Color,
+    Color, JsonValue,
     color::Hsla,
-    effects::{ColorStop, Gradient, GradientKind, GradientSize},
-    geometry::{DefiniteLength, Percentage, Points, deg},
+    effects::GradientKind,
+    geometry::{DefiniteLength, Points},
     style::{BorderStyle, LineHeight},
 };
 
-/// The TypeScript type of a resolved value of `value_type` as TS reads it
-/// (`token()`, `tokens.get`): the value's canonical JSON form
-/// (`docs/dev/theme-format.md`; `nsh_theme::Value::to_json`), references
-/// resolved, a compound's members at their default left out. The one
-/// mapping `.nsh/types` (`tokens.d.ts`) and nsh-js's
-/// declarations type a value type with.
-///
-/// | Value type | TypeScript |
-/// | --- | --- |
-/// | color, font, string | `string` (a color `#rrggbb` or `#rrggbbaa`) |
-/// | number | `number` |
-/// | boolean | `boolean` |
-/// | duration | `` `${number}ms` `` |
-/// | easing | `[number, number, number, number]` or a keyword |
-/// | typography, shadow, gradient, blur, border, transition | an object (a shadow: an array of layers) of their members |
-pub fn token_ts_type(value_type: nsh_theme::ValueType) -> &'static str {
-    use nsh_theme::ValueType as T;
-
+/// The TypeScript type of a resolved value of `kind` as TS reads it
+/// (`token()`, `tokens.get`).
+pub fn token_ts_type(kind: TokenKind) -> &'static str {
     macro_rules! duration {
         () => {
             "`${number}ms`"
@@ -63,23 +42,25 @@ pub fn token_ts_type(value_type: nsh_theme::ValueType) -> &'static str {
             "[number, number, number, number] | \"linear\" | \"ease\" | \"ease-in\" | \"ease-out\" | \"ease-in-out\""
         };
     }
-    match value_type {
-        T::Number => "number",
-        T::Boolean => "boolean",
-        T::Duration => duration!(),
-        T::Easing => easing!(),
-        T::Typography => {
+    match kind {
+        TokenKind::Number => "number",
+        TokenKind::Boolean => "boolean",
+        TokenKind::Duration => duration!(),
+        TokenKind::Easing => easing!(),
+        TokenKind::Typography => {
             "{ fontFamily?: string; fontSize: number; fontWeight?: number; lineHeight?: number | `${number}px`; letterSpacing?: number }"
         }
-        T::Shadow => {
+        TokenKind::Shadow => {
             "{ color: string; x?: number; y?: number; blur?: number; spread?: number; inset?: boolean }[]"
         }
-        T::Gradient => {
+        TokenKind::Gradient => {
             "{ type: \"linear\" | \"radial\" | \"conic\"; angle?: number; stops: { color: string; position?: number }[] }"
         }
-        T::Blur => "{ type: \"layer\" | \"background\"; radius: number }",
-        T::Border => "{ color: string; width: number; style: \"solid\" | \"dashed\" | \"dotted\" }",
-        T::Transition => concat!(
+        TokenKind::Blur => "{ type: \"layer\" | \"background\"; radius: number }",
+        TokenKind::Border => {
+            "{ color: string; width: number; style: \"solid\" | \"dashed\" | \"dotted\" }"
+        }
+        TokenKind::Transition => concat!(
             "{ duration: ",
             duration!(),
             "; delay?: ",
@@ -88,8 +69,7 @@ pub fn token_ts_type(value_type: nsh_theme::ValueType) -> &'static str {
             easing!(),
             " }"
         ),
-        // Color, font, string, and a type a newer format adds.
-        _ => "string",
+        TokenKind::Color | TokenKind::Font | TokenKind::String => "string",
     }
 }
 
@@ -249,327 +229,210 @@ impl Default for TransitionToken {
     }
 }
 
-// From `nsh-theme`'s literals.
-
-/// A member's literal (`None`: a reference, which resolving leaves none of).
-fn member<T: Clone>(member: &Member<T>) -> Option<T> {
-    member.value().cloned()
-}
-
-fn hsla(color: nsh_theme::Color) -> Hsla {
-    Hsla::from(Color::rgba(color.r, color.g, color.b, color.a))
-}
-
-fn packed(color: nsh_theme::Color) -> Color {
-    Color::rgba(color.r, color.g, color.b, color.a)
-}
-
-fn duration(d: nsh_theme::Duration) -> Duration {
-    let nanos = (d.millis * 1e6).round();
-    if nanos.is_finite() && nanos >= 0.0 {
-        Duration::from_nanos(nanos.min(u64::MAX as f64) as u64)
-    } else {
-        Duration::ZERO
-    }
-}
-
 /// `d` in milliseconds.
 pub(crate) fn millis(d: Duration) -> f64 {
     d.as_nanos() as f64 / 1e6
 }
 
-fn bezier(easing: nsh_theme::Easing) -> CubicBezier {
-    let [a, b, c, d] = easing.to_bezier();
-    CubicBezier([a as f32, b as f32, c as f32, d as f32])
-}
-
-fn line_height(line_height: nsh_theme::LineHeight) -> Option<LineHeight> {
-    Some(match line_height {
-        nsh_theme::LineHeight::Multiple(m) => LineHeight::Multiple(m as f32),
-        nsh_theme::LineHeight::Px(p) => LineHeight::Points(Points(p as f32)),
-        _ => return None,
-    })
-}
-
-fn shadow_layer(layer: &nsh_theme::ShadowLayer) -> Option<BoxShadow> {
-    Some(BoxShadow {
-        offset_x: Points(member(&layer.x)? as f32),
-        offset_y: Points(member(&layer.y)? as f32),
-        blur: Points(member(&layer.blur)? as f32),
-        spread: Points(member(&layer.spread)? as f32),
-        color: packed(member(&layer.color)?),
-        inset: layer.inset,
-    })
-}
-
-fn gradient(gradient: &nsh_theme::Gradient) -> Option<Gradient> {
-    let center = Percentage(0.5);
-    let kind = match &gradient.kind {
-        nsh_theme::GradientKind::Linear { angle } => GradientKind::Linear {
-            angle: deg(member(angle)? as f32),
-        },
-        nsh_theme::GradientKind::Radial => GradientKind::Radial {
-            circle: false,
-            size: GradientSize::FarthestCorner,
-            x: center,
-            y: center,
-        },
-        nsh_theme::GradientKind::Conic { from } => GradientKind::Conic {
-            from: deg(member(from)? as f32),
-            x: center,
-            y: center,
-        },
-        _ => return None,
-    };
-    let stops = gradient
-        .stops
-        .iter()
-        .map(|stop| {
-            let position = match &stop.position {
-                Some(p) => Some(DefiniteLength::Fraction(Percentage(member(p)? as f32))),
-                None => None,
-            };
-            Some(ColorStop {
-                color: packed(member(&stop.color)?),
-                position,
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(Gradient {
-        kind,
-        stops,
-        repeating: false,
-    })
-}
-
-fn border_style(style: nsh_theme::BorderStyle) -> BorderStyle {
-    match style {
-        nsh_theme::BorderStyle::Dashed => BorderStyle::Dashed,
-        nsh_theme::BorderStyle::Dotted => BorderStyle::Dotted,
-        _ => BorderStyle::Solid,
-    }
-}
-
-/// The token a resolved literal is, in nsh-core's types (`None`: a value
-/// that still holds a reference).
-pub(crate) fn token_of(value: &Value) -> Option<Token> {
-    Some(match value {
-        Value::Color(c) => Token::Color(hsla(*c)),
-        Value::Number(n) => Token::Number(*n as f32),
-        Value::Font(f) => Token::Font(Arc::from(f.as_str())),
-        Value::String(s) => Token::String(s.clone()),
-        Value::Boolean(b) => Token::Boolean(*b),
-        Value::Duration(d) => Token::Duration(duration(*d)),
-        Value::Easing(e) => Token::Easing(bezier(*e)),
-        Value::Typography(t) => Token::Typography(Typography {
-            font_family: match &t.font_family {
-                Some(f) => Some(Arc::from(member(f)?.as_str())),
-                None => None,
-            },
-            size: Points(member(&t.font_size)? as f32),
-            line_height: match &t.line_height {
-                Some(l) => Some(line_height(member(l)?)?),
-                None => None,
-            },
-            letter_spacing: match &t.letter_spacing {
-                Some(l) => Some(Points(member(l)? as f32)),
-                None => None,
-            },
-            font_weight: match &t.font_weight {
-                Some(w) => Some(member(w)? as f32),
-                None => None,
-            },
-        }),
-        Value::Shadow(shadow) => Token::Shadow(
-            shadow
-                .0
-                .iter()
-                .map(shadow_layer)
-                .collect::<Option<Vec<_>>>()?
-                .into(),
-        ),
-        Value::Gradient(g) => Token::Gradient(gradient(g)?),
-        Value::Blur(b) => Token::Blur(Blur {
-            kind: match b.kind {
-                nsh_theme::BlurKind::Background => BlurKind::Background,
-                _ => BlurKind::Layer,
-            },
-            radius: Points(member(&b.radius)? as f32),
-        }),
-        Value::Border(b) => Token::Border(Border {
-            color: hsla(member(&b.color)?),
-            width: Points(member(&b.width)? as f32),
-            style: border_style(b.style),
-        }),
-        Value::Transition(t) => Token::Transition(TransitionToken {
-            duration: duration(member(&t.duration)?),
-            delay: duration(member(&t.delay)?),
-            easing: bezier(member(&t.easing)?),
-        }),
-        _ => return None,
-    })
-}
-
-// To `nsh-theme`'s literals: what a patch built from typed values holds.
-
-fn theme_color(color: Hsla) -> nsh_theme::Color {
-    let c = Color::from(color).to_srgb_u32();
-    nsh_theme::Color::rgba((c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8, c as u8)
-}
-
-fn theme_packed(color: Color) -> nsh_theme::Color {
-    let c = color.to_srgb_u32();
-    nsh_theme::Color::rgba((c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8, c as u8)
-}
-
-fn theme_duration(d: Duration) -> nsh_theme::Duration {
-    nsh_theme::Duration::from_millis(millis(d))
-}
-
-fn theme_easing(e: CubicBezier) -> nsh_theme::Easing {
-    let [a, b, c, d] = e.0;
-    nsh_theme::Easing::Bezier([decimal(a), decimal(b), decimal(c), decimal(d)])
-}
-
 /// `v` as the shortest decimal that reads back as it (`0.1`, not the
-/// widening `0.10000000149011612`): what a document wrote, read as an `f32`.
+/// widening `0.10000000149011612`).
 fn decimal(v: f32) -> f64 {
     v.to_string().parse().unwrap_or(f64::from(v))
 }
 
-/// An angle of `v` degrees, kept from radians: rounded to a ten-thousandth
-/// of a degree, so `135` reads back as `135`.
+/// An angle of `v` degrees, rounded to a ten-thousandth of a degree.
 fn degrees(v: f32) -> f64 {
     (f64::from(v) * 1e4).round() / 1e4
 }
 
-/// `token` as `nsh-theme`'s literal: what a patch's entry for it holds.
-pub(crate) fn value_of(token: &Token) -> Value {
+fn color_hex(color: Color) -> String {
+    let c = color.to_srgb_u32();
+    let (r, g, b, a) = ((c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8, c as u8);
+    if a == 255 {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+    }
+}
+
+fn duration_str(d: Duration) -> String {
+    let ms = millis(d);
+    if ms.fract() == 0.0 && ms.is_finite() {
+        format!("{}ms", ms as u64)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+fn json_number(n: f64) -> JsonValue {
+    if n.fract() == 0.0 && n.is_finite() && n >= i64::MIN as f64 && n <= i64::MAX as f64 {
+        JsonValue::from(n as i64)
+    } else {
+        serde_json::Number::from_f64(n)
+            .map(JsonValue::Number)
+            .unwrap_or(JsonValue::Null)
+    }
+}
+
+/// Serializes `token` into canonical JSON for JS/TS consumers.
+pub(crate) fn token_to_json(token: &Token) -> JsonValue {
     match token {
-        Token::Color(c) => Value::Color(theme_color(*c)),
-        Token::Number(n) => Value::Number(decimal(*n)),
-        Token::Font(f) => Value::Font(nsh_theme::Font::new(&**f)),
-        Token::String(s) => Value::String(s.clone()),
-        Token::Boolean(b) => Value::Boolean(*b),
-        Token::Duration(d) => Value::Duration(theme_duration(*d)),
-        Token::Easing(e) => Value::Easing(theme_easing(*e)),
+        Token::Color(c) => JsonValue::String(color_hex(Color::from(*c))),
+        Token::Number(n) => json_number(decimal(*n)),
+        Token::Font(f) => JsonValue::String(f.to_string()),
+        Token::String(s) => JsonValue::String(s.clone()),
+        Token::Boolean(b) => JsonValue::Bool(*b),
+        Token::Duration(d) => JsonValue::String(duration_str(*d)),
+        Token::Easing(e) => {
+            let [a, b, c, d] = e.0;
+            JsonValue::Array(vec![
+                json_number(decimal(a)),
+                json_number(decimal(b)),
+                json_number(decimal(c)),
+                json_number(decimal(d)),
+            ])
+        }
         Token::Typography(t) => {
-            let mut out = nsh_theme::Typography::new(decimal(t.size.0));
+            let mut out = serde_json::Map::new();
             if let Some(family) = &t.font_family {
-                out = out.with_font_family(nsh_theme::Font::new(&**family));
+                out.insert("fontFamily".into(), JsonValue::String(family.to_string()));
             }
+            out.insert("fontSize".into(), json_number(decimal(t.size.0)));
             if let Some(weight) = t.font_weight {
-                out = out.with_font_weight(decimal(weight));
+                out.insert("fontWeight".into(), json_number(decimal(weight)));
             }
             match t.line_height {
                 Some(LineHeight::Multiple(m)) => {
-                    out = out.with_line_height(nsh_theme::LineHeight::Multiple(decimal(m)));
+                    out.insert("lineHeight".into(), json_number(decimal(m)));
                 }
                 Some(LineHeight::Points(p)) => {
-                    out = out.with_line_height(nsh_theme::LineHeight::Px(decimal(p.0)));
+                    let v = decimal(p.0);
+                    let text = if v.fract() == 0.0 {
+                        format!("{}px", v as i64)
+                    } else {
+                        format!("{v}px")
+                    };
+                    out.insert("lineHeight".into(), JsonValue::String(text));
                 }
                 _ => {}
             }
             if let Some(spacing) = t.letter_spacing {
-                out = out.with_letter_spacing(decimal(spacing.0));
+                out.insert("letterSpacing".into(), json_number(decimal(spacing.0)));
             }
-            Value::Typography(out)
+            JsonValue::Object(out)
         }
-        Token::Shadow(layers) => Value::Shadow(nsh_theme::Shadow::new(
+        Token::Shadow(layers) => JsonValue::Array(
             layers
                 .iter()
                 .map(|l| {
-                    nsh_theme::ShadowLayer::new(theme_packed(l.color))
-                        .with_offset(decimal(l.offset_x.0), decimal(l.offset_y.0))
-                        .with_blur(decimal(l.blur.0))
-                        .with_spread(decimal(l.spread.0))
-                        .with_inset(l.inset)
+                    let mut out = serde_json::Map::new();
+                    out.insert("color".into(), JsonValue::String(color_hex(l.color)));
+                    if l.offset_x.0 != 0.0 {
+                        out.insert("x".into(), json_number(decimal(l.offset_x.0)));
+                    }
+                    if l.offset_y.0 != 0.0 {
+                        out.insert("y".into(), json_number(decimal(l.offset_y.0)));
+                    }
+                    if l.blur.0 != 0.0 {
+                        out.insert("blur".into(), json_number(decimal(l.blur.0)));
+                    }
+                    if l.spread.0 != 0.0 {
+                        out.insert("spread".into(), json_number(decimal(l.spread.0)));
+                    }
+                    if l.inset {
+                        out.insert("inset".into(), JsonValue::Bool(true));
+                    }
+                    JsonValue::Object(out)
                 })
                 .collect(),
-        )),
+        ),
         Token::Gradient(g) => {
-            let kind = match g.kind {
-                GradientKind::Linear { angle } => nsh_theme::GradientKind::Linear {
-                    angle: Member::Value(degrees(angle.to_degrees())),
-                },
-                GradientKind::Conic { from, .. } => nsh_theme::GradientKind::Conic {
-                    from: Member::Value(degrees(from.to_degrees())),
-                },
-                GradientKind::Radial { .. } => nsh_theme::GradientKind::Radial,
-                // A corner's angle depends on the box: downwards.
-                GradientKind::LinearCorner { .. } => nsh_theme::GradientKind::Linear {
-                    angle: Member::Value(180.0),
-                },
-            };
+            let mut out = serde_json::Map::new();
+            match g.kind {
+                GradientKind::Linear { angle } => {
+                    out.insert("type".into(), JsonValue::String("linear".into()));
+                    let deg = degrees(angle.to_degrees());
+                    if deg != 180.0 {
+                        out.insert("angle".into(), json_number(deg));
+                    }
+                }
+                GradientKind::LinearCorner { .. } => {
+                    out.insert("type".into(), JsonValue::String("linear".into()));
+                }
+                GradientKind::Radial { .. } => {
+                    out.insert("type".into(), JsonValue::String("radial".into()));
+                }
+                GradientKind::Conic { from, .. } => {
+                    out.insert("type".into(), JsonValue::String("conic".into()));
+                    let deg = degrees(from.to_degrees());
+                    if deg != 0.0 {
+                        out.insert("angle".into(), json_number(deg));
+                    }
+                }
+            }
             let stops = g
                 .stops
                 .iter()
                 .map(|stop| {
-                    let position = match stop.position {
-                        Some(DefiniteLength::Fraction(p)) => Some(Member::Value(decimal(p.0))),
-                        _ => None,
-                    };
-                    nsh_theme::GradientStop::new(theme_packed(stop.color), position)
+                    let mut s = serde_json::Map::new();
+                    s.insert("color".into(), JsonValue::String(color_hex(stop.color)));
+                    if let Some(DefiniteLength::Fraction(p)) = stop.position {
+                        s.insert("position".into(), json_number(decimal(p.0)));
+                    }
+                    JsonValue::Object(s)
                 })
                 .collect();
-            Value::Gradient(nsh_theme::Gradient::new(kind, stops))
+            out.insert("stops".into(), JsonValue::Array(stops));
+            JsonValue::Object(out)
         }
-        Token::Blur(b) => Value::Blur(nsh_theme::Blur::new(
-            match b.kind {
-                BlurKind::Background => nsh_theme::BlurKind::Background,
-                BlurKind::Layer => nsh_theme::BlurKind::Layer,
-            },
-            decimal(b.radius.0),
-        )),
-        Token::Border(b) => Value::Border(nsh_theme::Border::new(
-            theme_color(b.color),
-            decimal(b.width.0),
-            match b.style {
-                BorderStyle::Solid => nsh_theme::BorderStyle::Solid,
-                BorderStyle::Dashed => nsh_theme::BorderStyle::Dashed,
-                BorderStyle::Dotted => nsh_theme::BorderStyle::Dotted,
-            },
-        )),
-        Token::Transition(t) => Value::Transition(
-            nsh_theme::Transition::new(theme_duration(t.duration))
-                .with_delay(theme_duration(t.delay))
-                .with_easing(theme_easing(t.easing)),
-        ),
-    }
-}
-
-/// Building a [`super::Patch`] from typed values: the app's overrides
-/// ([`super::update_tokens`]) and a [`super::ThemeScope`]'s `theme`.
-///
-/// ```
-/// use nsh_core::{
-///     color::rgb,
-///     element::{Patch, PatchValues, TokenKey},
-/// };
-///
-/// const CARD: TokenKey<f32> = TokenKey::new("radius-card");
-/// let patch = Patch::new()
-///     .value("radius-card", 12.0)
-///     .value("primary", nsh_core::color::Hsla::from(rgb(0x3e63dd)))
-///     .key(CARD, 14.0);
-/// assert_eq!(patch.values.len(), 2);
-/// ```
-pub trait PatchValues: Sized {
-    /// With token `name` set to `value`; a later entry for the name
-    /// replaces an earlier one.
-    #[must_use]
-    fn value<V: super::TokenValue>(self, name: impl Into<String>, value: V) -> Self;
-
-    /// With the token of `key` set to `value`.
-    #[must_use]
-    fn key<V: super::TokenValue>(self, key: super::TokenKey<V>, value: V) -> Self {
-        self.value(key.name(), value)
-    }
-}
-
-impl PatchValues for nsh_theme::Patch {
-    fn value<V: super::TokenValue>(mut self, name: impl Into<String>, value: V) -> Self {
-        self.set(name, &value_of(&value.into_token()));
-        self
+        Token::Blur(b) => {
+            let mut out = serde_json::Map::new();
+            out.insert(
+                "type".into(),
+                JsonValue::String(
+                    match b.kind {
+                        BlurKind::Layer => "layer",
+                        BlurKind::Background => "background",
+                    }
+                    .into(),
+                ),
+            );
+            out.insert("radius".into(), json_number(decimal(b.radius.0)));
+            JsonValue::Object(out)
+        }
+        Token::Border(b) => {
+            let mut out = serde_json::Map::new();
+            out.insert(
+                "color".into(),
+                JsonValue::String(color_hex(Color::from(b.color))),
+            );
+            out.insert("width".into(), json_number(decimal(b.width.0)));
+            out.insert(
+                "style".into(),
+                JsonValue::String(
+                    match b.style {
+                        BorderStyle::Solid => "solid",
+                        BorderStyle::Dashed => "dashed",
+                        BorderStyle::Dotted => "dotted",
+                    }
+                    .into(),
+                ),
+            );
+            JsonValue::Object(out)
+        }
+        Token::Transition(t) => {
+            let mut out = serde_json::Map::new();
+            out.insert(
+                "duration".into(),
+                JsonValue::String(duration_str(t.duration)),
+            );
+            if !t.delay.is_zero() {
+                out.insert("delay".into(), JsonValue::String(duration_str(t.delay)));
+            }
+            if t.easing != CubicBezier::EASE {
+                out.insert("easing".into(), token_to_json(&Token::Easing(t.easing)));
+            }
+            JsonValue::Object(out)
+        }
     }
 }

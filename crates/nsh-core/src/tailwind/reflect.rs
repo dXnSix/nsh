@@ -15,8 +15,8 @@ pub struct NamespaceMeta {
     pub prefix: &'static str,
     /// The utility prefixes served by this namespace (each ends with `-`, e.g. `"gap-"`).
     pub utilities: &'static [&'static str],
-    /// The token value types accepted by this namespace.
-    pub accepts: &'static [nsh_theme::ValueType],
+    /// The token kinds accepted by this namespace.
+    pub accepts: &'static [crate::element::TokenKind],
 }
 
 /// Metadata for a prefixed Tailwind utility (e.g. `"gap-"`, `"bg-"`, `"rounded-"`).

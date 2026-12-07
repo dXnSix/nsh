@@ -1302,7 +1302,6 @@ impl<M: TextEngine> Core<M> {
         names: Option<Box<str>>,
         list: Option<Vec<Box<str>>>,
     ) {
-        self.install_theme();
         // The names it has, resolved again (the tokens or a scope changed).
         let again = names.is_none() && list.is_none();
         let node = &mut self.nodes[key as usize];
@@ -1584,7 +1583,6 @@ impl<M: TextEngine> Core<M> {
         key: Option<Key>,
         classes: &str,
     ) -> (std::rc::Rc<ClassList>, bool) {
-        self.install_theme();
         let (list, fresh) = self.tailwind.get(classes);
         let Some(scope) = key
             .map(|key| self.nodes[key as usize].token_scope)

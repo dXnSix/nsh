@@ -1448,8 +1448,8 @@ pub(crate) fn focus_scope(surface: &Surface) -> NshView {
 /// The focus scope of the window input is entering, else of the window
 /// with the keyboard focus (while a batch is applied, which enters none).
 pub(crate) fn active_focus_scope(surface: &Surface) -> NshView {
-    let window = crate::window::entered(surface)
-        .unwrap_or_else(|| crate::window::focused_root(surface));
+    let window =
+        crate::window::entered(surface).unwrap_or_else(|| crate::window::focused_root(surface));
     surface.nav.borrow().focus_scope(surface, window)
 }
 

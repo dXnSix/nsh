@@ -1,10 +1,8 @@
-//! Component look providers and module default tokens.
+//! Component look providers.
 //!
 //! Component libraries (`nsh/core`, `nsh/base`, `my-lib/components`, etc.) define
 //! typed `*Look` structs of concrete values with sensible neutral `Default`
-//! implementations, plus a `*LookProvider` trait. Libraries that ship default
-//! component design tokens register [`ModuleTokens`] entries via
-//! [`super::Registry::module_tokens`].
+//! implementations, plus a `*LookProvider` trait.
 //!
 //! Apps and workspaces bind their design tokens to those looks by installing a
 //! provider:
@@ -21,43 +19,12 @@
 
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
-
 use super::{
     Tokens, engine_context,
     reactive::{try_provide_context, try_use_context},
     tokens, try_global,
 };
 use crate::color::{Hsla, rgb};
-
-/// Default design tokens shipped by a component library / module, registered
-/// via [`super::Registry::module_tokens`] and serialized in
-/// `.nsh/rust/description.json` under `"moduleTokens"`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModuleTokens {
-    /// Package / library identifier (e.g. `"my-components"`, `"my-editor"`).
-    pub module: String,
-    /// Human-readable label shown in token tools (e.g. `"My Components"`).
-    pub label: String,
-    /// Default `nsh-theme` `ThemeDocument` JSON string (base + optional light/dark/density modifiers).
-    pub theme_json: String,
-}
-
-impl ModuleTokens {
-    /// Creates a module default token registration.
-    pub fn new(
-        module: impl Into<String>,
-        label: impl Into<String>,
-        theme_json: impl Into<String>,
-    ) -> Self {
-        Self {
-            module: module.into(),
-            label: label.into(),
-            theme_json: theme_json.into(),
-        }
-    }
-}
 
 /// Sized wrapper around `Arc<P>` (supporting `?Sized` trait objects like
 /// `dyn CoreLookProvider`) for storage in reactive context and `EngineContext`.
@@ -273,22 +240,6 @@ mod tests {
         fn core(&self) -> CoreLook {
             self.0.clone()
         }
-    }
-
-    #[test]
-    fn module_tokens_serializes_with_contract_casing() {
-        let entry = ModuleTokens::new(
-            "example-kit",
-            "Example Kit",
-            r##"{ "tokens": { "kit.bg": { "kind": "color", "value": "#ffffff" } } }"##,
-        );
-        let json = serde_json::to_value(&entry).unwrap();
-        assert_eq!(json["module"], "example-kit");
-        assert_eq!(json["label"], "Example Kit");
-        assert_eq!(json["themeJson"], entry.theme_json);
-
-        let round_trip: ModuleTokens = serde_json::from_value(json).unwrap();
-        assert_eq!(round_trip, entry);
     }
 
     #[test]

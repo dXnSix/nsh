@@ -1594,7 +1594,10 @@ mod tests {
                 end: point(px(60.0), px(70.0)),
             }
         );
-        assert_eq!(down.stops[0], (Percentage(0.0), Color::from_srgb_u32(0xff00_00ff)));
+        assert_eq!(
+            down.stops[0],
+            (Percentage(0.0), Color::from_srgb_u32(0xff00_00ff))
+        );
         assert_eq!(
             down.stops[down.stops.len() - 1],
             (Percentage(1.0), Color::from_srgb_u32(0x0000_ffff))

@@ -1919,38 +1919,52 @@ fn the_host_s_theme_overrides_win_over_the_app_s_tokens_they_name(cx: &mut TestA
         nsh_bundler::compile_module("App.tsx", &THEMED_FIELD.replace("LABEL", label), &[]).unwrap()
     };
     let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
-    view.update(cx, |view, _| {
-        view.load(App::Js(Bundle::source(code("first"))))
+    let mut initial = crate::ResolvedTokens::new();
+    initial.insert(
+        "primary",
+        crate::Token::Color(nsh_core::color::rgb(0x111111).into()),
+    );
+    initial.insert(
+        "accent",
+        crate::Token::Color(nsh_core::color::rgb(0x222222).into()),
+    );
+    initial.insert(
+        "background",
+        crate::Token::Color(nsh_core::color::rgb(0xfafafa).into()),
+    );
+    let initial = std::sync::Arc::new(initial);
+    view.update(cx, |view, cx| {
+        view.set_tokens(initial.clone(), cx);
+        view.load(App::Js(Bundle::source(code("first"))));
     });
     cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
     wait_for(&view, cx, "first #111111 #222222");
     wait_until_painted(cx, 0x111111);
-    // The window is drawn on the theme's `background`.
     wait_until_painted(cx, 0xfafafa);
-    // Given to the running app, the host's patch is drawn with no input,
-    // its `background` too.
+
+    let mut updated = (*initial).clone();
+    updated.insert(
+        "primary",
+        crate::Token::Color(nsh_core::color::rgb(0xff0000).into()),
+    );
+    updated.insert(
+        "background",
+        crate::Token::Color(nsh_core::color::rgb(0x00ffff).into()),
+    );
     view.update(cx, |view, cx| {
-        view.set_theme_overrides(
-            Some(r##"{ "values": { "primary": "#ff0000", "background": "#00ffff" } }"##),
-            cx,
-        )
-        .unwrap();
+        view.set_tokens(std::sync::Arc::new(updated), cx);
     });
     wait_until_painted(cx, 0xff0000);
     wait_until_painted(cx, 0x00ffff);
     wait_for(&view, cx, "first #ff0000 #222222");
-    // Text that is no patch changes nothing.
-    view.update(cx, |view, cx| {
-        assert!(view.set_theme_overrides(Some("{"), cx).is_err());
-    });
-    // An app loaded again starts with them.
+
     view.update(cx, |view, _| {
         view.load(App::Js(Bundle::source(code("again"))))
     });
     cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
     wait_for(&view, cx, "again #ff0000 #222222");
     wait_until_painted(cx, 0xff0000);
-    view.update(cx, |view, cx| view.set_theme_overrides(None, cx).unwrap());
+    view.update(cx, |view, cx| view.set_tokens(initial, cx));
     wait_until_painted(cx, 0x111111);
     wait_for(&view, cx, "again #111111 #222222");
     wait_until_painted(cx, 0xfafafa);

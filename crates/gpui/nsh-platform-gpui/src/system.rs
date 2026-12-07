@@ -85,8 +85,8 @@ use gpui::{
     WindowAppearance, px,
 };
 use nsh_core::{
-    Color, Command, AlertDialogRequest, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
-    Points, ROOT_ID,
+    AlertDialogRequest, Color, Command, DialogButtonStyle, EventKind, EventPayload, NodeId,
+    PayloadValue, Points, ROOT_ID,
     platform::{Appearance, clipboard},
 };
 use nsh_engine::{
@@ -2809,12 +2809,7 @@ impl Hosted for DialogItem {
                 if is_hover || is_pressed {
                     let a = if is_pressed { 2.0 } else { 1.0 };
                     let c = p.row_hover;
-                    fill_rounded(
-                        cx,
-                        *r,
-                        BUTTON_RADIUS,
-                        c.with_alpha(a),
-                    );
+                    fill_rounded(cx, *r, BUTTON_RADIUS, c.with_alpha(a));
                 }
                 match style {
                     DialogButtonStyle::Destructive => p.critical,
@@ -2823,7 +2818,9 @@ impl Hosted for DialogItem {
             } else {
                 let accent = Some(i) == self.default;
                 let (fill, text) = match style {
-                    DialogButtonStyle::Destructive => (p.critical, Color::from_srgb_u32(0xffff_ffff)),
+                    DialogButtonStyle::Destructive => {
+                        (p.critical, Color::from_srgb_u32(0xffff_ffff))
+                    }
                     _ if accent => (p.accent, p.accent_text),
                     _ => (p.button, p.text),
                 };
@@ -3204,7 +3201,10 @@ mod tests {
     fn accents() {
         assert_eq!(
             accent_shades(Color::from_srgb_u32(0x3584_e4ff), false),
-            (Color::from_srgb_u32(0x3584_e4ff), Color::from_srgb_u32(0xffff_ffff))
+            (
+                Color::from_srgb_u32(0x3584_e4ff),
+                Color::from_srgb_u32(0xffff_ffff)
+            )
         );
         assert_eq!(
             accent_shades(Color::from_srgb_u32(0xf6d3_2dff), false).1,
@@ -3220,7 +3220,10 @@ mod tests {
         assert_eq!(os::font_scale(1.25), 1.25);
         assert_eq!(os::font_scale(0.0), 1.0);
         assert_eq!(os::font_scale(f64::NAN), 1.0);
-        assert_eq!(os::accent_color(&[0.0, 0.5, 1.0]), Some(Color::from_srgb_u32(0x0080_ffff)));
+        assert_eq!(
+            os::accent_color(&[0.0, 0.5, 1.0]),
+            Some(Color::from_srgb_u32(0x0080_ffff))
+        );
         // Out of range: no accent.
         assert_eq!(os::accent_color(&[-1.0, -1.0, -1.0]), None);
         assert_eq!(os::accent_color(&[0.5]), None);
@@ -3384,9 +3387,16 @@ mod tests {
 
     #[test]
     fn colors() {
-        assert_eq!(with_alpha(Color::from_srgb_u32(0x1020_30ff), 0.0), Color::from_srgb_u32(0x1020_3000));
         assert_eq!(
-            mix(Color::from_srgb_u32(0x0000_00ff), Color::from_srgb_u32(0xffff_ffff), 0.5),
+            with_alpha(Color::from_srgb_u32(0x1020_30ff), 0.0),
+            Color::from_srgb_u32(0x1020_3000)
+        );
+        assert_eq!(
+            mix(
+                Color::from_srgb_u32(0x0000_00ff),
+                Color::from_srgb_u32(0xffff_ffff),
+                0.5
+            ),
             Color::from_srgb_u32(0x8080_80ff)
         );
     }

@@ -383,13 +383,9 @@ fn theme_tokens() {
             .any(|l| l.color == Color::from(ui.color("ring").unwrap()))
     );
     // The shadow's color keeps each layer's alpha.
-    assert!(
-        e.box_shadows
-            .iter()
-            .any(|l| {
-                l.color.to_srgb_u32() >> 8 == Color::from(ui.color("primary").unwrap()).to_srgb_u32() >> 8
-            })
-    );
+    assert!(e.box_shadows.iter().any(|l| {
+        l.color.to_srgb_u32() >> 8 == Color::from(ui.color("primary").unwrap()).to_srgb_u32() >> 8
+    }));
     let g = &e.background_images[0];
     assert_eq!(g.stops[0].color, Color::from(ui.color("primary").unwrap()));
     let accent = ui.color("accent").unwrap();
@@ -554,7 +550,10 @@ fn typography() {
         s.text.decoration_style,
         Some(crate::style::DecorationStyle::Wavy)
     );
-    assert_eq!(s.text.decoration_color, Some(Color::from_srgb_u32(0xfb2c_36ff)));
+    assert_eq!(
+        s.text.decoration_color,
+        Some(Color::from_srgb_u32(0xfb2c_36ff))
+    );
     assert_eq!(s.text.text_align, Some(crate::style::TextAlign::Center));
     assert!(
         s.text
@@ -1079,14 +1078,14 @@ fn duration_easing_and_typography_tokens_make_classes() {
     };
     let (s, list) = style(
         &theme,
-        "transition-colors duration-fast delay-fast ease-snappy",
+        "transition-colors duration-(--duration-fast) delay-(--duration-fast) ease-(--ease-snappy)",
     );
     let t = s.view.transition.unwrap();
     assert_eq!(t.duration, 120.0);
     assert_eq!(t.delay, 120.0);
     assert_eq!(t.easing, [0.2, 0.0, 0.0, 1.0]);
     assert!(list.reads_token("duration-fast") && list.reads_token("ease-snappy"));
-    let (s, list) = style(&theme, "text-title");
+    let (s, list) = style(&theme, "text-(--text-title)");
     assert_eq!(s.text.font_size, Some(px(24.0)));
     assert_eq!(s.text.font_weight, Some(650));
     assert_eq!(s.text.line_height_multiple, Some(1.25));
@@ -1095,7 +1094,7 @@ fn duration_easing_and_typography_tokens_make_classes() {
     // A size token without parts sets the size alone.
     tokens.set_number("text-caption", 11.0);
     theme.set_tokens(&tokens);
-    let (s, _) = style(&theme, "text-caption");
+    let (s, _) = style(&theme, "text-(--text-caption)");
     assert_eq!(s.text.font_size, Some(px(11.0)));
     assert_eq!(s.text.font_weight, None);
 }
@@ -1861,9 +1860,15 @@ fn placeholder_and_props() {
         (390.0, 844.0),
         0,
     );
-    assert_eq!(props.placeholder_color, Some(Color::from_srgb_u32(0x9f9f_a9ff)));
+    assert_eq!(
+        props.placeholder_color,
+        Some(Color::from_srgb_u32(0x9f9f_a9ff))
+    );
     assert_eq!(props.caret_color, Some(Color::from_srgb_u32(0x2b7f_ffff)));
-    assert_eq!(props.selection_color, Some(Color::from_srgb_u32(0x2b7f_ffff)));
+    assert_eq!(
+        props.selection_color,
+        Some(Color::from_srgb_u32(0x2b7f_ffff))
+    );
     assert_eq!(props.number_of_lines, Some(2));
     assert_eq!(
         props.pointer_events,
@@ -1918,11 +1923,11 @@ fn font_tokens_are_tailwinds_sans_and_mono() {
     ui.set_font(crate::element::FONT_MONO, "JetBrains Mono");
     theme.set_tokens(&ui);
     assert_eq!(
-        styled_in(&theme, "font-sans").text.font_family,
+        styled_in(&theme, "font-(--font-sans)").text.font_family,
         Some(FontFamily::new("Inter"))
     );
     assert_eq!(
-        styled_in(&theme, "font-mono").text.font_family,
+        styled_in(&theme, "font-(--font-mono)").text.font_family,
         Some(FontFamily::new("JetBrains Mono"))
     );
     assert_eq!(
@@ -1937,7 +1942,7 @@ fn font_tokens_are_tailwinds_sans_and_mono() {
             .font_family,
         Some(FontFamily::new("Fira Code"))
     );
-    assert_ne!(parse(&theme, "font-sans").deps() & deps::THEME, 0);
+    assert_ne!(parse(&theme, "font-(--font-sans)").deps() & deps::THEME, 0);
 }
 
 /// `classes` applied with `theme`, in light appearance.
@@ -2302,7 +2307,10 @@ fn svg_paint_utilities_follow_tailwind_css() {
             Color::from_srgb_u32(0xfb2c_36ff).with_alpha(0.5)
         ))
     );
-    assert_eq!(s.paint.stroke, Some(SvgPaint::Color(Color::from_srgb_u32(0x2b7f_ffff))));
+    assert_eq!(
+        s.paint.stroke,
+        Some(SvgPaint::Color(Color::from_srgb_u32(0x2b7f_ffff)))
+    );
     assert_eq!(s.paint.stroke_width, Some(px(2.0)));
     let s = styled("fill-none stroke-current stroke-[1.5px]");
     assert_eq!(s.paint.fill, Some(SvgPaint::None));
@@ -2310,7 +2318,10 @@ fn svg_paint_utilities_follow_tailwind_css() {
     assert_eq!(s.paint.stroke_width, Some(px(1.5)));
     let s = styled("fill-current stroke-none stroke-0 stroke-[#00ff00]");
     assert_eq!(s.paint.fill, Some(SvgPaint::CurrentColor));
-    assert_eq!(s.paint.stroke, Some(SvgPaint::Color(Color::from_srgb_u32(0x00ff_00ff))));
+    assert_eq!(
+        s.paint.stroke,
+        Some(SvgPaint::Color(Color::from_srgb_u32(0x00ff_00ff)))
+    );
     assert_eq!(s.paint.stroke_width, Some(px(0.0)));
     // `inherit` takes the parent's, which is what an unset property does.
     let s = styled("fill-red-500 fill-inherit");
@@ -2408,7 +2419,12 @@ fn var_of_a_token_in_an_arbitrary_value() {
         px(radius)
     );
     // Two tokens in one value, inside a function that stays as written.
-    let hex = |name: &str| format!("#{:08x}", Color::from(tokens.color(name).unwrap()).to_srgb_u32());
+    let hex = |name: &str| {
+        format!(
+            "#{:08x}",
+            Color::from(tokens.color(name).unwrap()).to_srgb_u32()
+        )
+    };
     same(
         "bg-[linear-gradient(90deg,var(--primary),var(--muted))]",
         &format!(
@@ -2650,31 +2666,32 @@ mod token_namespaces {
 
     #[test]
     fn number_tokens_are_their_namespaces_classes() {
-        same("rounded-card", "rounded-[14px]");
+        same("rounded-(--radius-card)", "rounded-[14px]");
         same(
-            "rounded-t-card rounded-bl-card",
+            "rounded-t-(--radius-card) rounded-bl-(--radius-card)",
             "rounded-t-[14px] rounded-bl-[14px]",
         );
         same(
-            "p-gutter px-gutter mt-gutter gap-x-gutter",
+            "p-(--spacing-gutter) px-(--spacing-gutter) mt-(--spacing-gutter) gap-x-(--spacing-gutter)",
             "p-[18px] px-[18px] mt-[18px] gap-x-[18px]",
         );
         same(
-            "w-gutter h-gutter size-gutter inset-x-gutter top-gutter",
+            "w-(--spacing-gutter) h-(--spacing-gutter) size-(--spacing-gutter) inset-x-(--spacing-gutter) top-(--spacing-gutter)",
             "w-[18px] h-[18px] size-[18px] inset-x-[18px] top-[18px]",
         );
-        same("-mt-gutter", "-mt-[18px]");
-        same("text-body", "text-[15px]");
-        same("font-strong", "font-[650]");
-        same("tracking-label", "tracking-[0.5px]");
-        same("leading-body", "leading-[1.3]");
-        same("blur-soft", "blur-[6px]");
+        same("-mt-(--spacing-gutter)", "-mt-[18px]");
+        same("text-(--text-body)", "text-[15px]");
+        same("font-(--font-weight-strong)", "font-[650]");
+        same("tracking-(--tracking-label)", "tracking-[0.5px]");
+        same("leading-(--leading-body)", "leading-[1.3]");
+        same("blur-(--blur-soft)", "blur-[6px]");
         assert_eq!(
-            style(&tokens(), "rounded-card", false).view.border_radius,
+            style(&tokens(), "rounded-(--radius-card)", false)
+                .view
+                .border_radius,
             px(14.0)
         );
-        // The color `card` stays its color utilities', and `text-card` the
-        // color as it was, with a size token of that name too.
+        // The color `card` stays its color utilities'.
         assert_eq!(
             style(&tokens(), "bg-card", false).view.background_color,
             Color::from_srgb_u32(0xffff_ffff)
@@ -2690,26 +2707,26 @@ mod token_namespaces {
     #[test]
     fn they_work_under_variants_and_follow_the_appearance_rules() {
         same(
-            "hover:rounded-card dark:p-gutter",
+            "hover:rounded-(--radius-card) dark:p-(--spacing-gutter)",
             "hover:rounded-[14px] dark:p-[18px]",
         );
-        let s = style(&tokens(), "dark:rounded-card", true);
+        let s = style(&tokens(), "dark:rounded-(--radius-card)", true);
         assert_eq!(s.view.border_radius, px(14.0));
     }
 
-    /// `radius-lg` and `spacing-4` are the theme's: `rounded-lg` and `p-4`
-    /// read them, not Tailwind's values.
+    /// Direct token names matching a Tailwind scale key (`lg`, `4`) win over
+    /// Tailwind's built-in scale; `(--<path>)` resolves any exact path directly.
     #[test]
     fn the_themes_names_win_over_tailwinds() {
-        same("rounded-lg p-4", "rounded-[99px] p-[99px]");
-        same("rounded-t-lg mt-4", "rounded-t-[99px] mt-[99px]");
+        let mut t = tokens();
+        t.set_number("lg", 99.0);
+        t.set_number("4", 99.0);
+        same_with(&t, "rounded-lg p-4", "rounded-[99px] p-[99px]");
+        same_with(&t, "rounded-t-lg mt-4", "rounded-t-[99px] mt-[99px]");
         // Without them, Tailwind's.
         let plain = style(&crate::element::Tokens::default(), "rounded-lg", false);
         assert_eq!(plain.view.border_radius, px(8.0));
-        assert_eq!(
-            style(&tokens(), "rounded-lg", false).view.border_radius,
-            px(99.0)
-        );
+        assert_eq!(style(&t, "rounded-lg", false).view.border_radius, px(99.0));
     }
 
     /// The longer utility wins: `inset-shadow-card` is the inset shadow's
@@ -2721,14 +2738,19 @@ mod token_namespaces {
         same_with(&t, "inset-shadow-card", "inset-shadow-[color:#ffffffff]");
     }
 
-    /// Named classes depend on the theme, so the class cache parses them
+    /// Token variable classes depend on the theme, so the class cache parses them
     /// again when the tokens change.
     #[test]
     fn named_classes_depend_on_the_theme() {
         let mut theme = Theme::default();
         theme.set_tokens(&tokens());
         assert_ne!(
-            parse(&theme, "rounded-card p-gutter text-body").deps() & deps::THEME,
+            parse(
+                &theme,
+                "rounded-(--radius-card) p-(--spacing-gutter) text-(--text-body)"
+            )
+            .deps()
+                & deps::THEME,
             0
         );
     }
@@ -2746,7 +2768,12 @@ mod token_namespaces {
     fn they_follow_the_tokens_values() {
         let mut t = tokens();
         t.set_number("radius-card", 4.0);
-        assert_eq!(style(&t, "rounded-card", false).view.border_radius, px(4.0));
+        assert_eq!(
+            style(&t, "rounded-(--radius-card)", false)
+                .view
+                .border_radius,
+            px(4.0)
+        );
     }
 }
 
@@ -2808,7 +2835,7 @@ mod shadow_tokens {
         let mut t = Tokens::default();
         t.set_shadow("shadow-raised", raised());
         assert_eq!(t.shadow("shadow-raised"), Some(&raised().light));
-        assert_eq!(t.get("shadow-raised"), Some(Token::Shadow(raised().light)));
+        assert_eq!(t.get("shadow-raised"), Some(&Token::Shadow(raised().light)));
         let mut top = Tokens::default();
         top.set_shadow("shadow-flat", [layer(0.0, 0)]);
         let t = top.over(&t);
@@ -2822,21 +2849,25 @@ mod shadow_tokens {
         let mut t = crate::element::tokens::sample();
         t.set_shadow("shadow-raised", raised());
         // One value, whatever the appearance.
-        for classes in ["shadow-raised", "shadow-(--shadow-raised)"] {
-            for dark in [false, true] {
-                assert_eq!(
-                    shadows(&t, classes, dark),
-                    [layer(1.0, 0x0000_001a)],
-                    "{classes}"
-                );
-            }
+        for dark in [false, true] {
+            assert_eq!(
+                shadows(&t, "shadow-(--shadow-raised)", dark),
+                [layer(1.0, 0x0000_001a)],
+            );
         }
         let mut theme = Theme::default();
         theme.set_tokens(&t);
-        assert!(parse(&theme, "hover:shadow-raised").unknown().is_empty());
-        assert_ne!(parse(&theme, "shadow-raised").deps() & deps::THEME, 0);
-        // A theme's `shadow-sm` is the class `shadow-sm`, not Tailwind's.
-        t.set_shadow("shadow-sm", [layer(9.0, 0xff00_00ff)]);
+        assert!(
+            parse(&theme, "hover:shadow-(--shadow-raised)")
+                .unknown()
+                .is_empty()
+        );
+        assert_ne!(
+            parse(&theme, "shadow-(--shadow-raised)").deps() & deps::THEME,
+            0
+        );
+        // A theme's `sm` shadow is the class `shadow-sm`, not Tailwind's.
+        t.set_shadow("sm", [layer(9.0, 0xff00_00ff)]);
         assert_eq!(shadows(&t, "shadow-sm", false), [layer(9.0, 0xff00_00ff)]);
         assert_ne!(
             shadows(&t, "shadow-sm", false),
@@ -2849,14 +2880,8 @@ mod shadow_tokens {
             shadows(&sized, "shadow-(--shadow-sm)", false),
             [layer(9.0, 0xff00_00ff)]
         );
-        // A name no token has stays unknown, and a shadow named without
-        // the namespace is no token (its name says no shadow): no class.
+        // A name no token has stays unknown.
         assert!(!parse(&theme, "shadow-nothing").unknown().is_empty());
-        let mut bare = Tokens::default();
-        bare.set_shadow("card", raised());
-        let mut theme = Theme::default();
-        theme.set_tokens(&bare);
-        assert!(!parse(&theme, "card").unknown().is_empty());
         // Several layers, negative spread and inset round-trip through the
         // class.
         let mut t = Tokens::default();
@@ -2875,7 +2900,7 @@ mod shadow_tokens {
             },
         ];
         t.set_shadow("shadow-deep", layers);
-        assert_eq!(shadows(&t, "shadow-deep", false), layers);
+        assert_eq!(shadows(&t, "shadow-(--shadow-deep)", false), layers);
     }
 }
 
@@ -2913,11 +2938,20 @@ mod namespaced_numbers_lookup {
     #[test]
     fn a_namespaced_number_makes_its_classes() {
         let mut t = plain();
-        assert_eq!(unknown(&t, "rounded-card p-gutter"), 2);
+        assert_eq!(
+            unknown(&t, "rounded-(--radius-card) p-(--spacing-gutter)"),
+            2
+        );
         t.set_number("radius-card", 14.0);
-        assert_eq!(unknown(&t, "rounded-card p-gutter"), 1);
+        assert_eq!(
+            unknown(&t, "rounded-(--radius-card) p-(--spacing-gutter)"),
+            1
+        );
         t.set_number("spacing-gutter", 18.0);
-        assert_eq!(unknown(&t, "rounded-card p-gutter"), 0);
+        assert_eq!(
+            unknown(&t, "rounded-(--radius-card) p-(--spacing-gutter)"),
+            0
+        );
     }
 
     /// A number has one value: its classes are classes under `dark:` as
@@ -2925,9 +2959,15 @@ mod namespaced_numbers_lookup {
     #[test]
     fn a_namespaced_number_makes_its_dark_classes() {
         let mut t = plain();
-        assert_eq!(unknown(&t, "dark:rounded-card"), 1);
+        assert_eq!(unknown(&t, "dark:rounded-(--radius-card)"), 1);
         t.set_number("radius-card", 14.0);
-        assert_eq!(unknown(&t, "dark:rounded-card hover:rounded-card"), 0);
+        assert_eq!(
+            unknown(
+                &t,
+                "dark:rounded-(--radius-card) hover:rounded-(--radius-card)"
+            ),
+            0
+        );
     }
 
     #[test]
@@ -3001,11 +3041,10 @@ mod tokens_by_name {
     fn a_variable_a_namespaced_number_a_font_and_a_shadow_are_read_by_name() {
         assert!(list("rounded-(--radius)").reads_token("radius"));
         assert!(list("bg-(--brand)").reads_token("brand"));
-        // The number of the utility's namespace, not the color of its name.
-        let card = list("rounded-card");
+        let card = list("rounded-(--radius-card)");
         assert!(card.reads_token("radius-card") && !card.reads_token("card"));
-        assert!(list("font-sans").reads_token("font-sans"));
-        assert!(list("shadow-raised").reads_token("shadow-raised"));
+        assert!(list("font-(--font-sans)").reads_token("font-sans"));
+        assert!(list("shadow-(--shadow-raised)").reads_token("shadow-raised"));
     }
 
     #[test]
@@ -3044,10 +3083,10 @@ mod tokens_by_name {
             tailwind.set_tokens(&t).expect("a change")
         };
         let number = change(|t| t.set_number("radius-card", 20.0));
-        assert!(list("rounded-card").reads(&number));
+        assert!(list("rounded-(--radius-card)").reads(&number));
         assert!(!list("rounded-(--radius) bg-card").reads(&number));
         let font = change(|t| t.set_font("font-sans", "Geist"));
-        assert!(list("font-sans").reads(&font) && !list("bg-brand").reads(&font));
+        assert!(list("font-(--font-sans)").reads(&font) && !list("bg-brand").reads(&font));
         let shadow = change(|t| {
             let layer = crate::BoxShadow {
                 offset_y: px(8.0),
@@ -3055,7 +3094,9 @@ mod tokens_by_name {
             };
             t.set_shadow("shadow-raised", AdaptiveShadow::new([layer], [layer]));
         });
-        assert!(list("shadow-raised").reads(&shadow) && !list("bg-brand").reads(&shadow));
+        assert!(
+            list("shadow-(--shadow-raised)").reads(&shadow) && !list("bg-brand").reads(&shadow)
+        );
     }
 
     #[test]
@@ -3151,7 +3192,7 @@ mod token_variables {
                 ("rounded-(--corner)", "rounded-corner"),
                 ("p-(--acme.space.md)", "p-[16px]"),
                 ("bg-(--brand/primary)", "bg-[#2563eb]"),
-                ("font-(family-name:--font-code)", "font-code"),
+                ("font-(family-name:--font-code)", "font-(--font-code)"),
                 ("hover:bg-(--overlay)", "hover:bg-overlay"),
                 ("dark:bg-(--overlay)", "dark:bg-overlay"),
             ] {
@@ -3263,7 +3304,7 @@ mod gradient_tokens {
         assert_eq!(t.gradient("background-image-hero"), Some(&hero().light[0]));
         assert_eq!(
             t.get("background-image-hero"),
-            Some(Token::Gradient(hero().light[0].clone()))
+            Some(&Token::Gradient(hero().light[0].clone()))
         );
         let mut top = Tokens::default();
         top.set_gradient(
@@ -3327,26 +3368,30 @@ mod gradient_tokens {
     #[test]
     fn a_gradient_token_is_the_class_of_its_name() {
         let t = themed();
-        let (light, unknown) = drawn(&t, "bg-hero", false);
-        assert!(unknown.is_empty(), "{unknown:?}");
-        assert_eq!(light, hero().light.to_vec());
-        // One value, whatever the appearance.
-        let (dark, _) = drawn(&t, "bg-hero", true);
-        assert_eq!(dark, hero().light.to_vec());
         // By its variable, bare or with `image:` type hint.
         for class in [
             "bg-(image:--background-image-hero)",
             "bg-(--background-image-hero)",
         ] {
-            let (by_variable, unknown) = drawn(&t, class, true);
-            assert!(unknown.is_empty(), "{class}: {unknown:?}");
-            assert_eq!(by_variable, hero().light.to_vec(), "{class}");
+            for dark in [false, true] {
+                let (by_variable, unknown) = drawn(&t, class, dark);
+                assert!(unknown.is_empty(), "{class}: {unknown:?}");
+                assert_eq!(by_variable, hero().light.to_vec(), "{class}");
+            }
         }
         // Under a variant.
-        let (_, unknown) = drawn(&t, "hover:bg-hero dark:bg-hero", false);
+        let (_, unknown) = drawn(
+            &t,
+            "hover:bg-(--background-image-hero) dark:bg-(--background-image-hero)",
+            false,
+        );
         assert!(unknown.is_empty(), "{unknown:?}");
         // No opacity modifier, and no other utility's value.
-        for class in ["bg-hero/50", "text-hero", "bg-nope"] {
+        for class in [
+            "bg-(--background-image-hero)/50",
+            "text-(--background-image-hero)",
+            "bg-nope",
+        ] {
             let (_, unknown) = drawn(&t, class, false);
             assert_eq!(unknown, [class], "{class}");
         }
@@ -3355,21 +3400,21 @@ mod gradient_tokens {
     #[test]
     fn a_color_comes_first_and_the_theme_over_tailwinds_own() {
         let mut t = themed();
-        // A color `hero` is what `bg-hero` means; the gradient is hidden.
+        // A color `hero` is what `bg-hero` means.
         t.set_color("hero", AdaptiveColor::rgb(0xff0000, 0xff0000));
         let (images, unknown) = drawn(&t, "bg-hero", false);
         assert!(unknown.is_empty(), "{unknown:?}");
         assert_eq!(images, Vec::new());
-        // One named as a palette color or a utility of Tailwind's is the
-        // theme's (TW-OVERRIDE).
-        t.set_gradient("background-image-black", hero());
-        t.set_gradient("background-image-none", hero());
+        // Direct gradient names matching Tailwind keywords override Tailwind's.
+        t.set_gradient("black", hero());
+        t.set_gradient("none", hero());
         for class in ["bg-black", "bg-none"] {
             let (images, unknown) = drawn(&t, class, false);
             assert!(unknown.is_empty(), "{unknown:?}");
             assert_eq!(images, hero().light.to_vec(), "{class}");
         }
         // And by its variable.
+        t.set_gradient("background-image-black", hero());
         let (images, _) = drawn(&t, "bg-(image:--background-image-black)", false);
         assert_eq!(images, hero().light.to_vec());
     }
@@ -3378,7 +3423,7 @@ mod gradient_tokens {
     fn a_class_reads_its_gradient_token_and_follows_only_it() {
         let mut theme = Theme::default();
         theme.set_tokens(&themed());
-        let list = parse(&theme, "bg-hero p-2");
+        let list = parse(&theme, "bg-(--background-image-hero) p-2");
         assert!(list.reads_token("background-image-hero"));
         assert!(!list.reads_token("primary"));
         assert_ne!(list.deps() & deps::THEME, 0);

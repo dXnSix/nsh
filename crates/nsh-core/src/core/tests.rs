@@ -539,33 +539,6 @@ fn token(key: &str) -> crate::color::Hsla {
     crate::element::tokens::sample().color(key).unwrap()
 }
 
-/// Theme document text of `tokens` with the theme format's light/dark
-/// modifier, `colorMode` (default `light`), whose `dark` context sets
-/// `dark`'s colors. The color scheme never changes a token's value:
-/// picking `colorMode`'s `dark` does (`docs/dev/theme-format.md`, "Light
-/// and dark are an ordinary modifier").
-pub(crate) fn color_mode_theme(tokens: &crate::element::Tokens, dark: &[(&str, u32)]) -> String {
-    let mut document = tokens.to_document();
-    let mut context = nsh_theme::Context::new();
-    for (name, hex) in dark {
-        let color = crate::element::Token::Color(crate::color::rgb(*hex).into());
-        context = context.with(*name, crate::element::theme_values::value_of(&color));
-    }
-    document.insert_modifier(
-        "colorMode",
-        nsh_theme::Modifier::new("light")
-            .with_context("light", nsh_theme::Context::new())
-            .with_context("dark", context),
-    );
-    document.resolution_order.push("colorMode".into());
-    nsh_theme::write(&document)
-}
-
-/// Theme document text of `tokens` (no modifiers), as an app activates it.
-pub(crate) fn theme_text(tokens: &crate::element::Tokens) -> String {
-    nsh_theme::write(&tokens.to_document())
-}
-
 fn style(props: &[(&str, StyleValue<'_>)]) -> Box<Style> {
     let mut s = Style::default();
     for &(k, v) in props {
@@ -11084,25 +11057,35 @@ fn host_foreground_is_inherited_without_resizing_the_viewport() {
             ],
         );
     }
-    // The app's theme declares `foreground`; the host's patch gives it its own.
-    apply(
-        &mut c,
-        vec![Op::SetProp {
-            id: ROOT_ID,
-            prop: Prop::UiTheme(theme_text(&crate::element::tokens::sample()).into()),
-        }],
-    );
-    let host = || {
-        use crate::element::{Patch, PatchValues};
-        Some(Patch::new().value("foreground", crate::Hsla::from(crate::color::rgb(0x111111))))
-    };
+    // Setting tokens via `Prop::UiTokens` updates inherited text color.
+    let base = crate::element::tokens::sample();
+    let mut dark_fg = base.clone();
+    dark_fg.set_color("foreground", crate::color::rgb(0x111111));
     let mut colors = [None; 2];
-    for (host, appearance, inherited) in [
-        (host(), Appearance::Light, Color::from_srgb_u32(0x1111_11ff)),
-        (None, Appearance::Light, Color::from_srgb_u32(0x0000_00ff)),
-        (host(), Appearance::Light, Color::from_srgb_u32(0x1111_11ff)),
+    for (tokens, appearance, inherited) in [
+        (
+            dark_fg.clone(),
+            Appearance::Light,
+            Color::from_srgb_u32(0x1111_11ff),
+        ),
+        (
+            base.clone(),
+            Appearance::Light,
+            Color::from_srgb_u32(0x0000_00ff),
+        ),
+        (
+            dark_fg,
+            Appearance::Light,
+            Color::from_srgb_u32(0x1111_11ff),
+        ),
     ] {
-        c.set_host_patch(host);
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: ROOT_ID,
+                prop: Prop::UiTokens(Arc::new(tokens)),
+            }],
+        );
         c.set_appearance(appearance);
         let batch = c.commit().unwrap();
         for item in &batch.items {
@@ -18999,7 +18982,7 @@ mod components {
         registry.register::<Swatch>();
         c.set_components(registry);
         let sample = crate::element::tokens::sample();
-        c.set_theme(Some(&color_mode_theme(&sample, &[("primary", 0xfafafa)])));
+        c.set_tokens(Arc::new(sample.clone()));
         apply(
             &mut c,
             vec![
@@ -19040,8 +19023,10 @@ mod components {
             ..Default::default()
         });
         assert_eq!(c.commit().as_ref().and_then(background), None);
-        // The theme's light/dark modifier: restyled natively.
-        c.set_modifier("colorMode", "dark");
+        // Pushing new resolved tokens restyles natively.
+        let mut dark = sample;
+        dark.set_color("primary", rgb(0xfafafa));
+        c.set_tokens(Arc::new(dark));
         let batch = c.commit().unwrap();
         assert_eq!(background(&batch), Some(Color::from(rgb(0xfafafa))));
         c.set_states(2, crate::tailwind::state::PRESSED);
@@ -19089,7 +19074,7 @@ mod components {
         registry.register::<Pills>();
         c.set_components(registry);
         let sample = crate::element::tokens::sample();
-        c.set_theme(Some(&color_mode_theme(&sample, &[("primary", 0xfafafa)])));
+        c.set_tokens(Arc::new(sample.clone()));
         apply(
             &mut c,
             vec![
@@ -19119,8 +19104,10 @@ mod components {
         let primary = token("primary");
         let batch = c.commit().unwrap();
         assert_eq!(styled(&batch), Some((Color::from(primary), 1.0)));
-        // The theme's dark context: the theme color switches natively.
-        c.set_modifier("colorMode", "dark");
+        // Pushing new resolved tokens switches the color natively.
+        let mut dark_tokens = sample;
+        dark_tokens.set_color("primary", rgb(0xfafafa));
+        c.set_tokens(Arc::new(dark_tokens));
         let dark = Color::from(rgb(0xfafafa));
         let batch = c.commit().unwrap();
         assert_eq!(styled(&batch), Some((dark, 1.0)));
@@ -19185,7 +19172,7 @@ mod components {
     }
 
     #[test]
-    fn the_host_theme_wins_over_the_apps_until_cleared() {
+    fn ui_tokens_deduplicates_equal_tokens() {
         let mut c = core();
         let mut registry = Registry::new();
         registry.register::<Swatch>();
@@ -19214,39 +19201,33 @@ mod components {
                 _ => None,
             })
         };
-        // The app's theme document with `primary` of `hex`.
         let themed = |hex: u32| {
             let mut tokens = crate::element::tokens::sample();
             tokens.set_color("primary", rgb(hex));
-            theme_text(&tokens)
+            Arc::new(tokens)
         };
-        let ui_theme = |c: &mut Core<FakeEngine>, json: String| {
+        let ui_tokens = |c: &mut Core<FakeEngine>, tokens: Arc<crate::element::ResolvedTokens>| {
             apply(
                 c,
                 vec![Op::SetProp {
                     id: ROOT_ID,
-                    prop: Prop::UiTheme(json.into()),
+                    prop: Prop::UiTokens(tokens),
                 }],
             );
         };
         c.commit().unwrap();
-        c.set_host_patch(Some(
-            Patch::new().value("primary", crate::Hsla::from(rgb(0x00ff00))),
-        ));
+        ui_tokens(&mut c, themed(0x00ff00));
         assert_eq!(
             c.commit().as_ref().and_then(background),
             Some(Color::from(rgb(0x00ff00)))
         );
-        // The app's own theme (`uiTheme`) waits behind the host's.
-        ui_theme(&mut c, themed(0x0000ff));
-        assert_eq!(c.commit().as_ref().and_then(background), None);
-        c.set_host_patch(None);
+        ui_tokens(&mut c, themed(0x0000ff));
         assert_eq!(
             c.commit().as_ref().and_then(background),
             Some(Color::from(rgb(0x0000ff)))
         );
-        // Setting the same theme again renders nothing.
-        ui_theme(&mut c, themed(0x0000ff));
+        // Setting the same tokens again renders nothing.
+        ui_tokens(&mut c, themed(0x0000ff));
         assert_eq!(c.commit().as_ref().and_then(background), None);
     }
 
@@ -19263,11 +19244,11 @@ mod components {
         );
         // Not a token of the app's theme.
         assert!(view_style_of(&batch, 4).is_none());
-        // A theme that declares it, with a dark value for `primary`.
+        // A token set that declares `chart-up` and updates `primary`.
         let mut tokens = crate::element::tokens::sample();
         tokens.set_color("primary", rgb(0x00ff00));
         tokens.set_color("chart-up", rgb(0x0000ff));
-        c.set_theme(Some(&color_mode_theme(&tokens, &[("primary", 0x004400)])));
+        c.set_tokens(Arc::new(tokens.clone()));
         let batch = c.commit().unwrap();
         assert_eq!(
             view_style_of(&batch, 2).unwrap().background_color,
@@ -19278,22 +19259,13 @@ mod components {
             Color::from(rgb(0x0000ff))
         );
         assert!(view_style_of(&batch, 6).is_none());
-        c.set_modifier("colorMode", "dark");
+        // Updating only `primary` restyles only the node reading `primary`.
+        tokens.set_color("primary", rgb(0x004400));
+        c.set_tokens(Arc::new(tokens.clone()));
         let batch = c.commit().unwrap();
         assert_eq!(
             view_style_of(&batch, 2).unwrap().background_color,
             Color::from(rgb(0x004400))
-        );
-        assert!(view_style_of(&batch, 4).is_none());
-        // New values of the same tokens (the host's): only their classes
-        // are resolved.
-        c.set_host_patch(Some(
-            Patch::new().value("primary", crate::Hsla::from(rgb(0xff00ff))),
-        ));
-        let batch = c.commit().unwrap();
-        assert_eq!(
-            view_style_of(&batch, 2).unwrap().background_color,
-            Color::from(rgb(0xff00ff))
         );
         assert!(view_style_of(&batch, 4).is_none());
         assert!(view_style_of(&batch, 6).is_none());
@@ -19363,44 +19335,19 @@ mod components {
                 .background_color,
             Color::from(token("primary"))
         );
-        // A theme that declares it.
+        // A token set that declares it.
         let mut tokens = crate::element::tokens::sample();
         tokens.set_color("chart-up", rgb(0x00ff00));
-        c.set_theme(Some(&theme_text(&tokens)));
+        c.set_tokens(Arc::new(tokens.clone()));
         let batch = c.commit().unwrap();
         // The app's class wins over the component's own background.
         assert_eq!(
             view_style_of(&batch, 2).unwrap().background_color,
             Color::from(rgb(0x00ff00))
         );
-        // And follows the host's value of it.
-        c.set_host_patch(Some(
-            Patch::new().value("chart-up", crate::Hsla::from(rgb(0x0000ff))),
-        ));
-        let batch = c.commit().unwrap();
-        assert_eq!(
-            view_style_of(&batch, 2).unwrap().background_color,
-            Color::from(rgb(0x0000ff))
-        );
-    }
-
-    #[test]
-    fn a_host_theme_keeps_the_apps_own_tokens() {
-        let mut c = core();
-        let registry = Registry::new();
-        c.set_components(registry);
-        let mut tokens = crate::element::tokens::sample();
+        // And follows updated values of it.
         tokens.set_color("chart-up", rgb(0x0000ff));
-        apply(
-            &mut c,
-            vec![Op::SetProp {
-                id: ROOT_ID,
-                prop: Prop::UiTheme(theme_text(&tokens).into()),
-            }],
-        );
-        view_with_classes(&mut c, 2, "w-10 h-10 bg-chart-up");
-        // The host's overrides: the sample's values, none for `chart-up`.
-        c.set_host_patch(Some(crate::element::tokens::sample().to_patch()));
+        c.set_tokens(Arc::new(tokens));
         let batch = c.commit().unwrap();
         assert_eq!(
             view_style_of(&batch, 2).unwrap().background_color,
@@ -26074,9 +26021,9 @@ mod painter {
     /// An app that sets its own design tokens while it runs.
     #[component]
     fn Themed() -> impl IntoElement {
-        let mut tokens = crate::element::Tokens::default();
+        let mut tokens = crate::element::ResolvedTokens::default();
         tokens.set_color("popover", AdaptiveColor::rgb(0xffffff, 0x18181b));
-        set_theme(Some(&nsh_theme::write(&tokens.to_document())));
+        set_tokens(Arc::new(tokens));
         view()
     }
 
@@ -57933,7 +57880,7 @@ mod theme_roles {
     use super::*;
     use crate::{
         Prop,
-        element::{Registry, Root, Tokens},
+        element::{Root, Tokens},
         platform::Os,
         prelude::*,
     };
@@ -58050,33 +57997,19 @@ mod theme_roles {
     #[test]
     fn the_core_says_whether_the_app_has_a_theme_of_its_own() {
         let mut c = Core::new(FakeEngine::default(), size_pt(320.0, 480.0));
-        let mut registry = Registry::new();
-        registry.fallback_theme_document(
-            r##"{ "tokens": { "primary": { "kind": "color", "value": "#171717" } } }"##,
-        );
-        c.set_components(registry);
-        // The UI set's fallback document: no theme of its own.
-        assert!(sent(&mut c).last().is_some_and(|t| !t.is_themed()));
+        assert!(!c.tokens().is_themed());
+        let mut tokens = crate::element::ResolvedTokens::new();
+        tokens.set_color("primary", rgb(0x0000ff));
         apply(
             &mut c,
             vec![Op::SetProp {
                 id: ROOT_ID,
-                prop: Prop::UiTheme(
-                    r##"{ "tokens": { "primary": { "kind": "color", "value": "#0000ff" } } }"##
-                        .into(),
-                ),
+                prop: Prop::UiTokens(Arc::new(tokens)),
             }],
         );
         assert!(sent(&mut c).last().is_some_and(|t| t.is_themed()));
-        // Back to the set's document (`setTheme(null)`) gives none, and an
-        // embedding app's overrides make it one again.
-        assert!(c.set_theme(None).is_empty());
-        assert!(sent(&mut c).last().is_some_and(|t| !t.is_themed()));
-        c.set_host_patch(Some(
-            Patch::new().value("primary", crate::Hsla::from(rgb(0x00ff00))),
-        ));
-        assert!(sent(&mut c).last().is_some_and(|t| t.is_themed()));
-        c.set_host_patch(None);
+        // Clearing back to empty tokens reports unthemed.
+        c.set_tokens(Arc::new(crate::element::ResolvedTokens::new()));
         assert!(sent(&mut c).last().is_some_and(|t| !t.is_themed()));
     }
 
@@ -58138,20 +58071,17 @@ mod reactive_shadow {
     }
 
     /// The sample's tokens with `shadow-raised` and `shadow-raised-dark`.
-    fn themed(light: BoxShadow, dark: BoxShadow) -> String {
+    fn themed(light: BoxShadow, dark: BoxShadow) -> Arc<crate::element::ResolvedTokens> {
         let mut t = crate::element::tokens::sample();
         t.insert("shadow-raised", Token::Shadow(Arc::from([light])));
         t.insert("shadow-raised-dark", Token::Shadow(Arc::from([dark])));
-        theme_text(&t)
+        Arc::new(t)
     }
 
     #[test]
     fn an_adaptive_shadow_follows_the_appearance_and_the_theme() {
         let mut c = core();
-        c.set_theme(Some(&themed(
-            layer(1.0, 0x0000_001a),
-            layer(2.0, 0xffff_ff33),
-        )));
+        c.set_tokens(themed(layer(1.0, 0x0000_001a), layer(2.0, 0xffff_ff33)));
         c.mount_root(&Root::of::<Raised>());
         let batch = c.commit().unwrap();
         assert_eq!(shadows(&batch), [vec![layer(1.0, 0x0000_001a)]]);
@@ -58162,10 +58092,7 @@ mod reactive_shadow {
         let batch = c.commit().unwrap();
         assert_eq!(shadows(&batch), [vec![layer(2.0, 0xffff_ff33)]]);
         // A new theme's shadow reaches the binding that read it.
-        c.set_theme(Some(&themed(
-            layer(4.0, 0x0000_001a),
-            layer(5.0, 0xffff_ff33),
-        )));
+        c.set_tokens(themed(layer(4.0, 0x0000_001a), layer(5.0, 0xffff_ff33)));
         let mut seen = Vec::new();
         while let Some(batch) = c.commit() {
             seen.extend(shadows(&batch));
@@ -58599,7 +58526,9 @@ mod token_classes_by_name {
         view_with_classes(&mut c, 6, "w-10 h-10");
         c.commit().unwrap();
         let before = [2, 4, 6].map(|id| classes(&c, id));
-        c.update_tokens(tokens_with(&[("brand", rgb(0x0000ff).into())]).to_patch());
+        let mut updated = tokens(0x111111, 0x222222);
+        updated.set_color("brand", rgb(0x0000ff));
+        c.set_test_tokens(updated);
         let batch = c.commit().unwrap();
         assert_eq!(
             view_style_of(&batch, 2).unwrap().background_color,
@@ -58707,13 +58636,16 @@ mod token_classes_by_name {
         let id = heading(&c);
         let before = classes(&c, id);
         // Another token: the element keeps its list.
-        c.update_tokens(tokens_with(&[("accent", rgb(0x00ff00).into())]).to_patch());
+        let mut t = tokens(0x111111, 0x222222);
+        t.set_color("accent", rgb(0x00ff00));
+        c.set_test_tokens(t.clone());
         if let Some(batch) = c.commit() {
             assert!(view_style_of(&batch, id).is_none());
         }
         assert!(Rc::ptr_eq(&before, &classes(&c, id)));
         // Its own: resolved again, with its own border still there.
-        c.update_tokens(tokens_with(&[("brand", rgb(0x0000ff).into())]).to_patch());
+        t.set_color("brand", rgb(0x0000ff));
+        c.set_test_tokens(t);
         let batch = c.commit().unwrap();
         let style = view_style_of(&batch, id).unwrap();
         assert_eq!(style.background_color, Color::from(rgb(0x0000ff)));
@@ -58726,12 +58658,15 @@ mod token_classes_by_name {
         c.commit().unwrap();
         let user = |c: &Core<FakeEngine>| c.components.instances[&2].user.clone().expect("classes");
         let before = user(&c);
-        c.update_tokens(tokens_with(&[("brand", rgb(0x0000ff).into())]).to_patch());
+        let mut t = tokens(0x111111, 0x222222);
+        t.set_color("brand", rgb(0x0000ff));
+        c.set_test_tokens(t.clone());
         if let Some(batch) = c.commit() {
             assert!(view_style_of(&batch, 2).is_none());
         }
         assert!(Rc::ptr_eq(&before, &user(&c)));
-        c.update_tokens(tokens_with(&[("accent", rgb(0x00ff00).into())]).to_patch());
+        t.set_color("accent", rgb(0x00ff00));
+        c.set_test_tokens(t);
         let batch = c.commit().unwrap();
         assert_eq!(
             view_style_of(&batch, 2).unwrap().background_color,
@@ -59257,12 +59192,37 @@ mod scope_tokens {
 mod theme_scope_tokens {
     use super::*;
     use crate::{
-        element::{Root, Tokens},
+        element::{ResolvedTokens, Root, ScopeModifiers, ScopeTokenResolver, Tokens},
         prelude::*,
     };
 
     thread_local! {
-        static THEME: Cell<Option<Signal<Option<crate::element::Patch>>>> = const { Cell::new(None) };
+        static MODS: Cell<Option<Signal<Option<ScopeModifiers>>>> = const { Cell::new(None) };
+    }
+
+    struct TestResolver;
+
+    impl ScopeTokenResolver for TestResolver {
+        fn resolve_scope(
+            &self,
+            base: &Arc<ResolvedTokens>,
+            modifiers: &[(String, String)],
+        ) -> Arc<ResolvedTokens> {
+            let mut next = (**base).clone();
+            for (axis, value) in modifiers {
+                if axis == "accent" {
+                    match value.as_str() {
+                        "violet" => next.set_color("primary", rgb(0x7c3aed)),
+                        "pink" => next.set_color("primary", rgb(0xdb2777)),
+                        _ => {}
+                    }
+                }
+                if axis == "outline" && value == "green" {
+                    next.set_color("border", rgb(0x00ff00));
+                }
+            }
+            Arc::new(next)
+        }
     }
 
     fn hex(tokens: &Tokens, name: &str) -> String {
@@ -59286,24 +59246,20 @@ mod theme_scope_tokens {
         }))
     }
 
-    fn with(colors: &[(&str, u32)]) -> crate::element::Patch {
-        let mut tokens = Tokens::default();
-        for (name, color) in colors {
-            tokens.set_color(name, AdaptiveColor::rgb(*color, *color));
-        }
-        tokens.to_patch()
+    fn mods(entries: &[(&str, &str)]) -> ScopeModifiers {
+        ScopeModifiers::new(entries.iter().copied())
     }
 
-    /// A reader beside a scope with its own `primary` (and a name the
-    /// theme lacks), and in it a scope with its own `border`.
+    /// A reader beside a scope with its own `accent` modifier, and in it a scope
+    /// with its own `outline` modifier.
     #[component]
     fn App() -> impl IntoElement {
-        let theme = signal(Some(with(&[("primary", 0x7c3aed), ("nope", 0x123456)])));
-        THEME.with(|saved| saved.set(Some(theme)));
+        let outer = signal(Some(mods(&[("accent", "violet")])));
+        MODS.with(|saved| saved.set(Some(outer)));
         view().child(reader()).child(
-            theme_scope().theme(theme).child(reader()).child(
+            theme_scope().modifiers(outer).child(reader()).child(
                 theme_scope()
-                    .theme(Some(with(&[("border", 0x00ff00)])))
+                    .modifiers(Some(mods(&[("outline", "green")])))
                     .child(reader()),
             ),
         )
@@ -59339,10 +59295,10 @@ mod theme_scope_tokens {
             .collect()
     }
 
-    fn theme(c: &mut Core<FakeEngine>, theme: Option<crate::element::Patch>) -> MountBatch {
+    fn set_outer(c: &mut Core<FakeEngine>, value: Option<ScopeModifiers>) -> MountBatch {
         {
             let _entered = c.components.runtime.enter();
-            THEME.with(Cell::get).unwrap().set(theme);
+            MODS.with(Cell::get).unwrap().set(value);
         }
         c.commit().unwrap()
     }
@@ -59354,10 +59310,9 @@ mod theme_scope_tokens {
     #[test]
     fn what_a_scope_holds_reads_and_draws_its_tokens() {
         let mut c = core();
-        c.mount_root(&Root::of::<App>());
+        c.mount_root(&Root::of::<App>().scope_token_resolver(Arc::new(TestResolver)));
         let batch = c.commit().unwrap();
-        // Outside; in the scope (the name the theme lacks is left out);
-        // in the scope inside it, which starts from the outer one's.
+        // Outside; in the scope; in the nested scope, which resolves over the outer one's.
         assert_eq!(
             texts(&batch),
             [
@@ -59372,13 +59327,13 @@ mod theme_scope_tokens {
     #[test]
     fn a_scopes_theme_changes_under_what_it_holds() {
         let mut c = core();
-        c.mount_root(&Root::of::<App>());
+        c.mount_root(&Root::of::<App>().scope_token_resolver(Arc::new(TestResolver)));
         c.commit().unwrap();
-        let batch = theme(&mut c, Some(with(&[("primary", 0xdb2777)])));
+        let batch = set_outer(&mut c, Some(mods(&[("accent", "pink")])));
         assert_eq!(texts(&batch), ["db2777 00ff00 none", "db2777 e5e5e5 none"]);
         assert_eq!(backgrounds(&batch), [PINK, PINK]);
-        // Without a theme of its own it is drawn with the app's.
-        let batch = theme(&mut c, None);
+        // Without modifiers of its own it is drawn with the app's.
+        let batch = set_outer(&mut c, None);
         assert_eq!(texts(&batch), ["171717 00ff00 none", "171717 e5e5e5 none"]);
         assert_eq!(backgrounds(&batch), [PRIMARY, PRIMARY]);
     }
@@ -59386,7 +59341,7 @@ mod theme_scope_tokens {
     #[test]
     fn the_apps_theme_reaches_the_tokens_a_scope_leaves_alone() {
         let mut c = core();
-        c.mount_root(&Root::of::<App>());
+        c.mount_root(&Root::of::<App>().scope_token_resolver(Arc::new(TestResolver)));
         c.commit().unwrap();
         let mut app = (**c.tokens()).clone();
         app.set_color("primary", AdaptiveColor::rgb(0x0000ff, 0x0000ff));
@@ -59452,12 +59407,12 @@ mod reactive_gradient {
 
     /// The sample's tokens with `background-image-hero` and
     /// `background-image-hero-dark`.
-    fn themed(light: &str, dark: &str) -> String {
+    fn themed(light: &str, dark: &str) -> Arc<crate::element::ResolvedTokens> {
         let mut t = crate::element::tokens::sample();
         let [light, dark] = [light, dark].map(|g| css(g).remove(0));
         t.insert("background-image-hero", Token::Gradient(light));
         t.insert("background-image-hero-dark", Token::Gradient(dark));
-        theme_text(&t)
+        Arc::new(t)
     }
 
     const LIGHT: &str = "linear-gradient(135deg, #7c3aed, #db2777)";
@@ -59466,7 +59421,7 @@ mod reactive_gradient {
     #[test]
     fn an_adaptive_gradient_follows_the_appearance_and_the_theme() {
         let mut c = core();
-        c.set_theme(Some(&themed(LIGHT, DARK)));
+        c.set_tokens(themed(LIGHT, DARK));
         c.mount_root(&Root::of::<Hero>());
         let batch = c.commit().unwrap();
         assert_eq!(images(&batch), [css(LIGHT)]);
@@ -59477,7 +59432,7 @@ mod reactive_gradient {
         let batch = c.commit().unwrap();
         assert_eq!(images(&batch), [css(DARK)]);
         // A new theme's gradient reaches the binding that read it.
-        c.set_theme(Some(&themed(LIGHT, "radial-gradient(#ffffff, #000000)")));
+        c.set_tokens(themed(LIGHT, "radial-gradient(#ffffff, #000000)"));
         let mut seen = Vec::new();
         while let Some(batch) = c.commit() {
             seen.extend(images(&batch));
@@ -59503,7 +59458,7 @@ mod reactive_gradient {
     #[test]
     fn a_token_class_and_token_draw_the_same_gradient() {
         let mut c = core();
-        c.set_theme(Some(&themed(LIGHT, DARK)));
+        c.set_tokens(themed(LIGHT, DARK));
         apply(
             &mut c,
             vec![
@@ -59511,7 +59466,7 @@ mod reactive_gradient {
                     id: 2,
                     tag: Tag::View,
                 },
-                class_op(2, "bg-hero"),
+                class_op(2, "bg-(--background-image-hero)"),
                 Op::Insert {
                     parent: ROOT_ID,
                     child: 2,
@@ -59522,7 +59477,7 @@ mod reactive_gradient {
         let batch = c.commit().unwrap();
         assert_eq!(images(&batch), [css(LIGHT)]);
         // A change of the token restyles the class that reads it.
-        c.set_theme(Some(&themed("radial-gradient(#ffffff, #000000)", DARK)));
+        c.set_tokens(themed("radial-gradient(#ffffff, #000000)", DARK));
         let batch = c.commit().unwrap();
         assert_eq!(images(&batch), [css("radial-gradient(#ffffff, #000000)")]);
     }
@@ -62379,23 +62334,21 @@ mod part_class_tokens {
             Some((Some(Color::from(token("primary"))), foreground))
         );
         // The token's value changes: the header is sent with the new one.
-        let theme = color_mode_theme(
-            &with_primary(rgb(0x00ff00).into()),
-            &[("primary", 0x004400)],
-        );
-        c.set_theme(Some(&theme));
+        let green = Arc::new(with_primary(rgb(0x00ff00).into()));
+        c.set_tokens(green.clone());
         assert_eq!(
             header(c.commit()),
             Some((Some(Color::from(rgb(0x00ff00))), foreground))
         );
-        // It stays the token's in the theme's dark context.
-        c.set_modifier("colorMode", "dark");
+        // Updated again: follows the new token value.
+        let dark_green = Arc::new(with_primary(rgb(0x004400).into()));
+        c.set_tokens(dark_green.clone());
         assert_eq!(
             header(c.commit()).map(|h| h.0),
             Some(Some(Color::from(rgb(0x004400))))
         );
         // The same values again send nothing.
-        c.set_theme(Some(&theme));
+        c.set_tokens(dark_green);
         assert_eq!(header(c.commit()), None);
     }
 
@@ -67585,9 +67538,9 @@ mod cross_window_drag_and_reparenting {
 
     #[test]
     fn desktop_ordered_windows_emits_command_deduplicates_and_settles_js_and_rust() {
-        use std::future::Future as _;
         use crate::desktop::{DesktopCommand, OpenWindow, WindowEvent, WindowOptions};
         use crate::element::desktop::ordered_windows;
+        use std::future::Future as _;
 
         let mut c = core();
         c.set_environment(Environment {
@@ -67602,7 +67555,10 @@ mod cross_window_drag_and_reparenting {
                 ..Default::default()
             };
             for op in [
-                Op::Create { id, tag: Tag::Modal },
+                Op::Create {
+                    id,
+                    tag: Tag::Modal,
+                },
                 Op::Insert {
                     parent: ROOT_ID,
                     child: id,
@@ -67697,9 +67653,9 @@ mod cross_window_drag_and_reparenting {
 
     #[test]
     fn desktop_ordered_windows_non_desktop_and_timeout_fallback() {
-        use std::future::Future as _;
         use crate::desktop::{DesktopCommand, OpenWindow, WindowOptions};
         use crate::element::desktop::ordered_windows;
+        use std::future::Future as _;
 
         // 1. Non-desktop settles immediately with [ROOT_ID] and emits no DesktopCommand.
         let mut mobile = core();
@@ -67724,12 +67680,17 @@ mod cross_window_drag_and_reparenting {
                 )
             })
         });
-        assert!(!emitted, "non-desktop must not emit DesktopCommand::OrderedWindows");
+        assert!(
+            !emitted,
+            "non-desktop must not emit DesktopCommand::OrderedWindows"
+        );
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         match std::pin::pin!(mobile_answer).poll(&mut cx) {
             std::task::Poll::Ready(ids) => assert_eq!(ids, vec![ROOT_ID]),
-            std::task::Poll::Pending => panic!("non-desktop ordered_windows must resolve immediately"),
+            std::task::Poll::Pending => {
+                panic!("non-desktop ordered_windows must resolve immediately")
+            }
         }
 
         // 2. Desktop timeout falls back to currently open windows in opening order.
@@ -67746,7 +67707,10 @@ mod cross_window_drag_and_reparenting {
                 ..Default::default()
             };
             for op in [
-                Op::Create { id, tag: Tag::Modal },
+                Op::Create {
+                    id,
+                    tag: Tag::Modal,
+                },
                 Op::Insert {
                     parent: ROOT_ID,
                     child: id,

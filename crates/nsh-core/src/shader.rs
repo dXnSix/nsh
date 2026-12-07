@@ -1640,7 +1640,10 @@ fn shade(uv: vec2f) -> vec4f {
         let layer = ShaderLayer::new(
             shader,
             &[
-                ("start".into(), UniformValue::Color(Color::from_srgb_u32(0xff000080))),
+                (
+                    "start".into(),
+                    UniformValue::Color(Color::from_srgb_u32(0xff000080)),
+                ),
                 ("end".into(), UniformValue::Animated(7)),
                 ("speed".into(), UniformValue::Number(0.5)),
                 (
