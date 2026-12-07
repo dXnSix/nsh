@@ -5,16 +5,15 @@
 //! a scope reads it too. The appearance alone changes no token: a scope
 //! shows the theme's dark values by picking its `colorMode`.
 
-use nsh_core::{Color, MountBatch, MountItem};
+use std::sync::Arc;
+
+use nsh_core::{
+    Color, MountBatch, MountItem,
+    element::{ResolvedTokens, Token},
+};
 use nsh_engine::Environment;
 
-use crate::components::{shows, start_with, until};
-
-/// A document whose `colorMode` modifier holds `up`'s dark value.
-const THEME: &str = r##"{ "theme": {
-    "tokens": { "up": { "kind": "color", "value": "#00ff00" } },
-    "modifiers": { "colorMode": { "default": "light", "contexts": { "light": {}, "dark": { "up": "#004400" } } } },
-    "resolutionOrder": ["colorMode"] } }"##;
+use crate::components::{shows, start_with, start_with_tokens, until};
 
 const SCOPES: &str = r#"import { colorScheme, mount, setColorScheme, signal, Text, ThemeScope, token, View } from "nsh";
 
@@ -68,7 +67,9 @@ fn texts_at(rx: &crossbeam_channel::Receiver<MountBatch>, step: &str) -> Vec<Str
 
 #[test]
 fn what_a_scope_renders_reads_its_appearance() {
-    let (_engine, rx) = start_with(SCOPES, Environment::default(), None, Some(THEME));
+    let mut tokens = ResolvedTokens::new();
+    tokens.insert("up", Token::Color(nsh_core::color::rgb(0x00ff00).into()));
+    let (_engine, rx) = start_with_tokens(SCOPES, Environment::default(), None, Arc::new(tokens));
     // The scope is dark in a light app, and so is the scope inside it;
     // `up` is the document's, whatever the appearance.
     assert_eq!(
@@ -168,14 +169,8 @@ fn a_rust_component_in_a_scope_reads_its_appearance() {
     assert_eq!(said, ["swatch light", "swatch dark"]);
 }
 
-const TOKENS: &str = r##"import { mount, signal, Text, ThemeScope, type ThemePatch, token, updateTheme, View } from "nsh";
+const TOKENS: &str = r##"import { mount, Text, ThemeScope, token, View } from "nsh";
 import { TokenSwatch } from "test/ui";
-
-const theme = signal<ThemePatch | undefined>({ values: { up: "#7c3aed" } });
-const step = signal(0);
-setTimeout(() => { theme.set({ values: { up: "#db2777" } }); step.set(1); }, 30);
-setTimeout(() => { updateTheme({ values: { down: "#111111" } }); step.set(2); }, 60);
-setTimeout(() => { theme.set(undefined); step.set(3); }, 90);
 
 function Reader(props: { name: string }) {
   return (
@@ -187,125 +182,68 @@ function Reader(props: { name: string }) {
 
 mount(() => (
   <View>
-    <Text>{`step ${step()}`}</Text>
     <Reader name="out" />
-    <ThemeScope theme={theme()}>
+    <ThemeScope appearance="dark">
       <Reader name="in" />
       <TokenSwatch />
-      <ThemeScope modifiers={{ colorMode: "dark" }}>
-        <Reader name="dark" />
-      </ThemeScope>
     </ThemeScope>
   </View>
 ));
 "##;
 
-const TOKENS_THEME: &str = r##"{ "theme": {
-    "tokens": {
-        "up": { "kind": "color", "value": "#00ff00" },
-        "down": { "kind": "color", "value": "#ff0000" } },
-    "modifiers": { "colorMode": { "default": "light", "contexts": {
-        "light": {}, "dark": { "up": "#004400", "down": "#440000" } } } },
-    "resolutionOrder": ["colorMode"] } }"##;
-
-/// The backgrounds the batches up to `step` gave views, sorted.
-fn at(rx: &crossbeam_channel::Receiver<MountBatch>, step: &str) -> (Vec<String>, Vec<Color>) {
-    let batches = until(rx, |b| shows(b, step));
-    assert!(batches.iter().any(|b| shows(b, step)), "{batches:?}");
-    let mut texts: Vec<String> = batches
-        .iter()
-        .flat_map(|b| &b.items)
-        .filter_map(|i| match i {
-            MountItem::Text { text, .. } if !text.text.starts_with("step") => {
-                Some(text.text.clone())
-            }
-            _ => None,
-        })
-        .collect();
-    texts.sort();
-    let mut colors: Vec<Color> = batches
-        .iter()
-        .flat_map(|b| &b.items)
-        .filter_map(|i| match i {
-            MountItem::ViewStyle { style, .. } if style.background_color.alpha() >= 1.0 => {
-                Some(style.background_color)
-            }
-            _ => None,
-        })
-        .collect();
-    colors.sort_by_key(|c| c.to_srgb_u32());
-    (texts, colors)
-}
-
 #[test]
 fn what_a_scope_renders_reads_and_draws_its_tokens() {
-    let (_engine, rx) = start_with(TOKENS, Environment::default(), None, Some(TOKENS_THEME));
-    // The scope's patch sets `up` and leaves `down`: in it `token()`, the
-    // class and a Rust component read its `up`. The scope inside it picks
-    // `colorMode: dark`: its `down` is the dark one, its `up` still the
-    // patch's, which wins over a context.
-    let (texts, colors) = at(&rx, "step 0");
-    assert_eq!(
-        texts,
-        [
-            "dark #7c3aed #440000",
-            "in #7c3aed #ff0000",
-            "out #00ff00 #ff0000",
-            "swatch 7c3aed"
-        ]
+    let make = |up: u32, down: u32| {
+        let mut tokens = ResolvedTokens::new();
+        tokens.insert("up", Token::Color(nsh_core::color::rgb(up).into()));
+        tokens.insert("down", Token::Color(nsh_core::color::rgb(down).into()));
+        Arc::new(tokens)
+    };
+    let (engine, rx) = start_with_tokens(
+        TOKENS,
+        Environment::default(),
+        None,
+        make(0x7c3aed, 0xff0000),
     );
+    let batches = until(&rx, |b| shows(b, "swatch 7c3aed"));
+    let has = |batches: &[MountBatch], text: &str| batches.iter().any(|b| shows(b, text));
+    let bg_colors = |batches: &[MountBatch]| {
+        let mut colors: Vec<Color> = batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .filter_map(|i| match i {
+                MountItem::ViewStyle { style, .. } if style.background_color.alpha() >= 1.0 => {
+                    Some(style.background_color)
+                }
+                _ => None,
+            })
+            .collect();
+        colors.sort_by_key(|c| c.to_srgb_u32());
+        colors
+    };
+    assert!(has(&batches, "out #7c3aed #ff0000"), "{batches:?}");
+    assert!(has(&batches, "in #7c3aed #ff0000"), "{batches:?}");
+    assert!(has(&batches, "swatch 7c3aed"), "{batches:?}");
     assert_eq!(
-        colors,
+        bg_colors(&batches),
         [
-            Color::from_srgb_u32(0x00ff_00ff),
             Color::from_srgb_u32(0x7c3a_edff),
             Color::from_srgb_u32(0x7c3a_edff)
         ]
     );
-    // The scope's patch changes: only what it holds follows.
-    let (texts, colors) = at(&rx, "step 1");
+
+    // Updating surface tokens reaches both outside and inside ThemeScope,
+    // including Tailwind classes and Rust components (`TokenSwatch`).
+    engine.control().set_tokens(make(0xdb2777, 0x111111));
+    let batches = until(&rx, |b| shows(b, "swatch db2777"));
+    assert!(has(&batches, "out #db2777 #111111"), "{batches:?}");
+    assert!(has(&batches, "in #db2777 #111111"), "{batches:?}");
+    assert!(has(&batches, "swatch db2777"), "{batches:?}");
     assert_eq!(
-        texts,
-        [
-            "dark #db2777 #440000",
-            "in #db2777 #ff0000",
-            "swatch db2777"
-        ]
-    );
-    assert_eq!(
-        colors,
+        bg_colors(&batches),
         [
             Color::from_srgb_u32(0xdb27_77ff),
             Color::from_srgb_u32(0xdb27_77ff)
-        ]
-    );
-    // The app's patch changes a token the scope leaves alone: it reaches
-    // into it, over the inner scope's context too.
-    let (texts, _) = at(&rx, "step 2");
-    assert_eq!(
-        texts,
-        [
-            "dark #db2777 #111111",
-            "in #db2777 #111111",
-            "out #00ff00 #111111"
-        ]
-    );
-    // Without a patch it is drawn with the app's tokens; the inner scope's
-    // pick stays.
-    let (texts, colors) = at(&rx, "step 3");
-    assert_eq!(
-        texts,
-        [
-            "dark #004400 #111111",
-            "in #00ff00 #111111",
-            "swatch 00ff00"
-        ]
-    );
-    assert_eq!(
-        colors,
-        [
-            Color::from_srgb_u32(0x0044_00ff),
-            Color::from_srgb_u32(0x00ff_00ff)
         ]
     );
 }

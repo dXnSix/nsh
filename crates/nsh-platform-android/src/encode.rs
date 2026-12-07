@@ -2270,45 +2270,27 @@ mod tests {
         }
     }
 
-    /// The tokens an app drawn with theme document `json` has (a theme of
-    /// its own).
-    fn tokens_of(json: &str) -> nsh_core::element::Tokens {
-        let document = nsh_core::element::theme::read_document(json).0.unwrap();
-        let (mut tokens, _) = nsh_core::element::Tokens::resolve(
-            std::sync::Arc::new(document),
-            Default::default(),
-            Vec::new(),
-        );
-        tokens.set_themed(true);
-        tokens
-    }
-
-    /// The dialog colors' slots (op 27): each the look's current value, in
-    /// the context picked, in both its light and its dark slot; one the
-    /// theme has no token of its light default in both; an app without a
-    /// theme of its own the system's colors (0).
+    /// The dialog colors' slots (op 27): each the look's current value in both
+    /// its light and its dark slot; one the theme has no token of takes its
+    /// light default in both; an app without a theme of its own takes the
+    /// system's colors (0).
     #[test]
     fn the_dialog_colors_fill_both_slots_with_their_current_value() {
-        // Its `colorMode` in context `mode`.
-        let json = |mode: &str| {
-            r##"{
-                "tokens": {
-                    "sheet": { "kind": "color", "value": "#123456" },
-                    "popover": { "kind": "color", "value": "{sheet}" },
-                    "primary": { "kind": "color", "value": "#ff0000" }
-                },
-                "modifiers": { "colorMode": { "default": "MODE", "contexts": {
-                    "light": {}, "dark": { "sheet": "#654321" } } } },
-                "resolutionOrder": ["colorMode"]
-            }"##
-            .replace("MODE", mode)
-        };
         let argb = |rgb: u32| (0xff00_0000 | rgb) as i32;
-        for (mode, sheet) in [("light", 0x123456), ("dark", 0x654321)] {
+        for sheet in [0x123456_u32, 0x654321_u32] {
+            let mut tokens = nsh_core::element::ResolvedTokens::new();
+            tokens.insert(
+                "popover",
+                nsh_core::element::Token::Color(nsh_core::color::rgb(sheet).into()),
+            );
+            tokens.insert(
+                "primary",
+                nsh_core::element::Token::Color(nsh_core::color::rgb(0xff0000).into()),
+            );
             assert_eq!(
-                dialog_colors(&tokens_of(&json(mode))),
+                dialog_colors(&tokens),
                 [
-                    // `popover`, which refers to `sheet`.
+                    // `popover`.
                     argb(sheet),
                     argb(sheet),
                     // `popover-foreground` and `muted-foreground`: none.
@@ -2326,7 +2308,7 @@ mod tests {
             );
         }
         assert_eq!(
-            dialog_colors(&nsh_core::element::Tokens::default()),
+            dialog_colors(&nsh_core::element::ResolvedTokens::default()),
             [0; 10]
         );
     }
