@@ -142,8 +142,9 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   is presented, and a stretched last frame would move everything by part of a pixel on each step of a resize. The last
   frame stays where it is, and DWM shows the window's redirection surface past it, which `WM_SIZE` fills with the
   window's background before it waits for the layout (`window::fill`; DWM never shows a window swap chain's own
-  background color). Growing a normal frameless app window by its edge prepares and presents a frame for the
-  proposed client size in `WM_SIZING`. `WM_SIZE` reuses it when the actual size and DPI match.
+  background color). Growing a normal app window with a custom caption prepares and presents a frame for the
+  proposed client size in `WM_SIZING`. For a hidden title bar, NSH subtracts the system frame from the proposed
+  outer size. `WM_SIZE` reuses the frame when the actual client size and DPI match.
 - **Text is typeset on the engine thread** with DirectWrite's shared, free-threaded factory; the final layout is plain
   data (glyph runs recorded through a text renderer of NSH's own), which the main thread only draws and hit-tests
   (`text.rs`).
@@ -231,14 +232,17 @@ when the pixel scale changes.
 
 - **The window's shortcuts** (`Surface::shortcuts`, wherever the focus is): the standalone app's F11 (`app.rs`: full
   screen on the window's monitor, `window::toggle_full_screen`; an embedded `AppView` has none) and the dev host's
-  Ctrl+R and F5 (`dev.rs`). Alt+F4 is `DefWindowProc`'s.
+  Ctrl+R and F5 (`dev.rs`). F11 acts on the window the key went to and no other (`app_window::full_screen_target`); in
+  one that cannot go full screen (`full_screen_eligible`: a dialog, panel or popup the app did not make resizable and
+  maximizable, a window a modal one disabled) it goes on down this list. Alt+F4 is `DefWindowProc`'s.
 - **Dialogs** (`system.rs`): Tab and the arrows between their buttons, Return / Space, Escape.
 - **The app's shortcuts** (`nsh`'s `keymap`, `keymap.rs`; see "App shortcuts" below), then **the focused custom
   view's raw keys** (`keyboard.rs`; see "Hardware keys on custom views" below): its `KeyDown` is dispatched whatever
   its capture rules say, and a `capture_keys` rule of the view or its enabled ancestors consumes the key before
   everything after this. A consumed key was taken out of `TranslateMessage` before the loop translated it, so it
   made no characters.
-- **The application menu's** shortcuts (`chrome::shortcut`, the editing roles excepted).
+- **The application menu's** shortcuts (`chrome::shortcut`, the editing roles excepted; the full screen item's, F11 by
+  default, only in a window that can go full screen, as above).
 - **The focused field** (`text_input.rs`): arrows (Ctrl: by word; Alt+Left / Right are left for navigation), Home /
   End (Ctrl: the text's edges), Up / Down and Page Up / Down in a multiline field, Backspace / Delete (Ctrl: a word),
   Ctrl+A / C / X / V / Z / Y, Ctrl+Shift+Z, Ctrl+Insert / Shift+Insert / Shift+Delete. Return does what
@@ -568,6 +572,10 @@ window maximizes they still are its normal frame's, so a maximized window's are
 its rectangle within the work area. A normal rectangle (`rcNormalPosition`, the
 placement's bounds) takes the margins measured the last time the window was in
 the normal mode (`window::normal_margins`), else the system frame's.
+For a frameless window, NSH fits the maximized outer rectangle to the target
+work area and the invisible resize border in `WM_WINDOWPOSCHANGING`, after
+Windows has resolved the target monitor. `WM_NCCALCSIZE` removes that border
+from the client area.
 `WindowRef.setBounds`, `center`, `setPlacement` and an opening `defaultPosition`
 place that visible frame: the window's rectangle is it grown by the margins.
 `WindowRef.setBounds` merges supplied fields with those bounds and uses
@@ -620,15 +628,30 @@ features (`OleInitialize`); the standalone runner already does so. Registration
 ends when the last destination disappears or the surface stops.
 
 `DragEnter` reads and retains the `CF_HDROP` filename list (not file contents)
-for `onFileDragEnter`. Moves between destinations reuse it. Enter and
-over callbacks convert screen pixels to client points and use retained view hit
-testing, stopping at a modal root. Eligible targets advertise Copy. Drop reads
-the local file list in native order and converts absolute paths to escaped file
-URLs, then releases the storage medium with `ReleaseStgMedium`; the drop
-event carries the drop point converted as the over callbacks do (client
-points, `pagePosition`, `EventPayload::FileDropAt`). Leave, drop,
-disablement and deletion clear the active destination. Applications decide what
-to do with the URLs; receiving a drop does not itself open or transfer a file.
+for `onFileDragEnter`, keeping `QueryGetData` eligibility when `CF_HDROP` fails
+to render at entry and reporting no URL while `CF_HDROP` is offered. Moves
+between destinations reuse the retained offer. When `CF_HDROP` is not offered
+at entry, or yields no local file at drop, `DragEnter` and `Drop` read
+`UniformResourceLocatorW` (`CFSTR_INETURLW`, NUL-terminated UTF-16) and fall
+back to `UniformResourceLocator` (`CFSTR_INETURLA`, NUL-terminated ANSI),
+bounded to `MAX_URL_LEN` characters plus NUL and filtered through
+`nsh_core::platform::web_link` (only absolute `http:`/`https:` URLs with a
+host; plain-text formats are ignored and an unreadable or rejected URL does not
+accept the drag). The URL format carries no per-item association with
+`CF_HDROP`, so a drag with local files delivers only the files (covering a
+browser dragging an image as a temporary file plus its URL); NSH does not read
+`FILEDESCRIPTOR`/`FILECONTENTS` on Windows, so an image a browser offers only
+as file contents plus its URL arrives as its link. Enter and over callbacks
+convert screen pixels to client points and use retained view hit testing,
+stopping at a modal root. Eligible targets advertise Copy for either files or a
+web link. Drop reads the local file list in native order and converts absolute
+paths to escaped file URLs, or reads the web link, releasing the storage medium
+with `ReleaseStgMedium`; local-only drags keep `EventPayload::FileDrop` /
+`EventPayload::FileDropAt`, while drags with links send
+`EventPayload::FileContents` with `links` (and `pagePosition` on drop). Leave,
+drop, disablement and deletion clear the active destination. Applications
+decide what to do with the URLs; receiving a drop does not itself open or
+transfer a file.
 
 This implementation still needs compilation and Explorer drag verification on
 Windows, including target switching, cancellation, modal isolation, directories

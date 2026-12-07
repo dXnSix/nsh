@@ -1158,7 +1158,9 @@ browsers' touches into what phones report:
   the raw string as `check_address` does before resolving, in the app's realm). `setUrl` / `set_app_url` reach the
   root as `Command::SetAppUrl` (the core sends it to every platform: iOS and macOS hand it off, `embedding.md`), and `setPageUrl` keeps the URL in `pageUrl` when the app is the page.
   `syncHistory` applies it last, with `history.replaceState(history.state, "", url)`, after pushing the entries of
-  the turn's pages, so the address lands on the new top entry; while a `history.go` of its own is in flight
+  the turn's pages, so the address lands on the new top entry. The entries are written a task later, which an animation
+  frame can precede; an address of an earlier turn still waiting then stays that turn's, on the entry of the pages it
+  left shown, under the pages a later turn pushed (`keepEarlierUrl`). While a `history.go` of its own is in flight
   (`ignoredPops`) it waits, and when the last ignored `popstate` lands the waiting address goes to the entry, or the
   core takes the entry's (`tellAddress`). A `replaceState` that throws shows the error. A new `run` clears `pageUrl`.
   The player keeps the address of the app's first entry (`firstUrl`), where every run starts, and hands it to the
@@ -1226,6 +1228,16 @@ browsers' touches into what phones report:
   `anchor` and `focus` (the list items the selection starts and ends in, `text.md`) stay out on the web. It is reported when the text or
   the box changed (the same text selected elsewhere); the layout moving the selected text after a batch is not
   looked for, which would read the page's layout after every batch.
+- **File and link drops** (`installFileDrop`, `nsh_file_drop`, `event::file_drop`): drags whose `DataTransfer.types`
+  include `Files` or `text/uri-list` (never plain text alone) are accepted with `dropEffect = "copy"` over the nearest
+  `onFileDrop` destination. Because browsers hide drag data until the drop, hover acceptance of `text/uri-list` is
+  provisional and `onFileDragEnter` reports only file item MIME types and no links. A drop carrying `Files` takes the
+  file path and delivers files only (no links), because `DataTransfer` ties no URL to a file (an image dragged out of a
+  page can offer both its `File` and URL); a drop without `Files` forwards non-comment lines of `text/uri-list` to
+  Rust, where `event::file_drop` classifies them with `nsh_core::platform::web_link`. When a `text/uri-list` drop
+  yields no acceptable link (comment-only, `javascript:`, `ftp:`), no `onFileDrop` fires and an entered destination
+  hears `onFileDragLeave`. `browser/events.rs` carries `links` on every file drag/drop event and prepends `uris`'
+  name-derived MIME types before `files`' types on `FileContents`, matching `nsh-js`.
 - **Elsewhere**: the browser shows its context menu unless an app view takes the right click with `onContextMenu`.
   CSS suppresses iOS's touch callout outside fields and selectable text. A mouse drag selects only in selectable text
   and fields. Overflow is `clip`, never `hidden`, so that the browser cannot scroll a box the core laid out to show
@@ -1413,9 +1425,11 @@ browser's margins, fonts, colors, underlines and list markers off those tags, so
 link gets `href` and is not draggable; a plain click on it stays the app's (`Link`'s press; the root's `click`
 listener prevents the browser's navigation), a click with a modifier key or the middle button opens `href` as the
 browser does and starts no press (`pointerDown`: the link does not open it again, nor hear `onOpen` or `onPress`),
-and a context menu on it is the browser's (open in a new tab, copy the link) unless the link or a view
-in it listens for `onContextMenu` (`contextMenu`, where the runtime otherwise prevents the browser's menu). The other
-backends store `web_element` and draw nothing differently.
+and a context menu on it is the browser's (open in a new tab, copy the link) unless the link or a view in it listens
+for `onContextMenu`, or it is inside an enabled `ContextMenu`'s trigger, which takes it as the other backends do (the
+trigger carries `ViewProps::context_menu_trigger`, `contextMenuTrigger`, which `nsh-base` sets on the web only); a
+plain view's or a page's `onContextMenu` around the link leaves it to the browser (`contextMenu`). Shift+F10 and the
+Menu key on a focused link follow the same rule. The other backends store `web_element` and draw nothing differently.
 
 **Links of text.** A link of a text (a nested `<Text>` taking presses, `AttributedText::links`) whose span has an
 `href` (`AttributedText::link_hrefs`: `TextView` gives each of its links its URL, as `Link` gives its view its `href`)
@@ -1429,7 +1443,8 @@ first element the stop (`linkStops`); a span drawing one is read as a link. The 
 (`linkFocus`: `focus:`, `onFocus` / `onBlur`, the browser's ring on all its elements), stays on it as its text is drawn
 again, and Return and Space press it as they press a view (`focusedLinkPress`). Its clicks are a `Link`'s
 (`LINK_SELECTOR`): a plain click presses the link through its text (`linkPress`), a click with a modifier key or the
-middle button is the browser's alone; its context menu is the browser's unless its text listens for `onContextMenu`.
+middle button is the browser's alone; its context menu is the browser's unless its text listens for `onContextMenu` or
+the text is inside a `ContextMenu`'s trigger, as for a `Link`.
 `text-browser.test.mjs` checks that the `a` sits where the span would.
 
 **The page's head.** `nsh/web` is a native module like the platform modules (`nsh_core::js::NATIVE_MODULES`): the

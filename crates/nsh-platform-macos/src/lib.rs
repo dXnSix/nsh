@@ -33,6 +33,7 @@ mod canvas;
 mod capture;
 mod chrome;
 mod decor;
+mod edit_menu;
 #[cfg(feature = "dev")]
 mod design;
 #[cfg(feature = "dev")]

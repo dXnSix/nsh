@@ -1464,7 +1464,6 @@ impl AreaCx {
             win.set_mode(next);
         }
     }
-
     /// Whether tab group `node`'s tabs can be dragged out of it (tracked).
     pub(crate) fn draggable(self, node: NodeId) -> bool {
         let locked = self.props.locked.get() || self.zoomed.get().is_some();
@@ -1521,6 +1520,13 @@ impl AreaCx {
             true => self.presented.get() == Some(placement),
             false => self.area.with(|area| area.is_dock_open(placement)),
         }
+    }
+
+    /// Whether the dock at `placement` shows no panel (tracked): it takes
+    /// no room and presents nothing (`Area::is_dock_empty`).
+    pub(crate) fn is_dock_empty(self, placement: DockPlacement) -> bool {
+        self.area
+            .with(|area| area.is_dock_empty(placement, |p| self.visible(p)))
     }
 
     pub(crate) fn is_dock_open_untracked(self, placement: DockPlacement) -> bool {
@@ -1596,14 +1602,9 @@ impl AreaCx {
         // A presented drawer or sheet whose last panel left (closed through
         // the ref) is dismissed, as the full presentation closes the dock.
         effect(move || {
-            let Some(placement) = self.presented.get() else {
-                return;
-            };
-            let empty = self.area.with(|area| {
-                area.dock(placement)
-                    .is_none_or(|pane| pane.tree.panels().next().is_none())
-            });
-            if empty {
+            if let Some(placement) = self.presented.get()
+                && self.is_dock_empty(placement)
+            {
                 untracked(|| self.presented.set(None));
             }
         });
@@ -1944,7 +1945,10 @@ fn dock_frame(a: AreaCx, placement: DockPlacement) -> AnyElement {
                     .get()
                     .map_or(Points::ZERO, |info| fit_dock(a, placement, info.size)),
             };
-            let open = move || info.get().is_some_and(|info| info.open);
+            // A dock whose last panel left it takes no room until one
+            // comes back, open or not.
+            let empty = computed(move || a.is_dock_empty(placement));
+            let open = move || info.get().is_some_and(|info| info.open) && !empty.get();
             let terminal = crate::terminal::is_terminal();
             let (axis, edge) = match placement {
                 DockPlacement::Left => (Axis::Horizontal, HandleEdge::Trailing),

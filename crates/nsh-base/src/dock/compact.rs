@@ -75,6 +75,7 @@ pub(crate) fn compact_view(a: AreaCx) -> AnyElement {
             .collect::<Vec<_>>()
     });
     let hosted = computed(move || super::tab_bar::is_compact_hosted_externally(a));
+    let strip = signal(None::<Points>);
     // The tab panel the strip's tabs control. Not the group's `content`,
     // which drops would split: here a drop only reorders.
     let content = a.compact_content_ref;
@@ -108,7 +109,9 @@ pub(crate) fn compact_view(a: AreaCx) -> AnyElement {
                             .app_class(a.props.tab_bar_class)
                             .inline_style(a.props.tab_bar_style)
                             .child(super::tab_group::prefix(a, current))
-                            .child(super::tab_group::tab_strip(each(
+                            .child(super::tab_group::tab_strip(
+                                strip,
+                                each(
                                 move || tabs.get(),
                                 |panel: &PanelId| panel.clone(),
                                 move |panel, index| {
@@ -123,9 +126,10 @@ pub(crate) fn compact_view(a: AreaCx) -> AnyElement {
                                             })
                                         })
                                     };
-                                    tab(a, id, None, value, content, tab_refs.clone())
+                                    tab(a, id, None, value, content, tab_refs.clone(), strip)
                                 },
-                            )))
+                            ),
+                            ))
                             // The group shown: the bar's tabs are every group's.
                             .child(super::tab_group::toolbar(a, current))
                     },

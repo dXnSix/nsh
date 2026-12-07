@@ -15,7 +15,7 @@ use std::{any::Any, cell::RefCell, rc::Rc, sync::Arc};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{Core, Key, Kind, NO_KEY, views::Anchor};
+use super::{Core, Key, Kind, NO_KEY, ReorderBatch, position_from_ends, views::Anchor};
 use crate::{
     ApplyError, Command, EdgeInsets, EventKind, EventMask, EventPayload, NodeId, Op, Prop, ROOT_ID,
     Tag, TextEngine,
@@ -636,6 +636,25 @@ impl Expanded {
     }
 }
 
+#[cfg(test)]
+impl Components {
+    /// The styles the views' elements keep (their roots' and their
+    /// regions'), in no particular order.
+    pub(super) fn kept_styles(&self) -> Vec<&StyleRefinement> {
+        fn walk<'a>(e: &'a Expanded, out: &mut Vec<&'a StyleRefinement>) {
+            if !e.style.is_empty() {
+                out.push(&e.style);
+            }
+            e.children.iter().for_each(|c| walk(c, out));
+        }
+        let mut out = Vec::new();
+        let roots = self.instances.values().filter_map(|i| i.root.as_ref());
+        let regions = self.regions.values().flat_map(|r| &r.children);
+        roots.chain(regions).for_each(|e| walk(e, &mut out));
+        out
+    }
+}
+
 /// A child to match with a parent's old elements
 /// ([`Core::match_children`]).
 #[allow(
@@ -1034,10 +1053,19 @@ pub(super) struct Components {
     /// ([`Core::shifting`]).
     #[cfg(test)]
     pub(super) shift_work: std::cell::Cell<usize>,
+    /// Reorder batches considered and started for long regions.
+    #[cfg(test)]
+    pub(super) reorder_batch_probes: std::cell::Cell<usize>,
+    #[cfg(test)]
+    pub(super) reorder_batch_plans: std::cell::Cell<usize>,
     /// Children culling looked at and overlays whose hosts were worked out
     /// again ([`Core::scrolling`]).
     #[cfg(test)]
     pub(super) scroll_work: std::cell::Cell<usize>,
+    /// Culled views whose frames were laid out again
+    /// ([`Core::framing_culled`]).
+    #[cfg(test)]
+    pub(super) cull_frame_work: std::cell::Cell<usize>,
     /// Siblings looked at to find children's positions among them
     /// ([`Core::positions_changed`], `position_bits`).
     #[cfg(test)]
@@ -1251,6 +1279,9 @@ pub(super) struct Components {
     /// Their views' regions, by id.
     pub(super) regions: FxHashMap<u32, super::views::RegionState>,
     pub(super) next_region: u32,
+    /// Scroll views whose children are being expanded, around what binds
+    /// a region now (`Core::bind_region`).
+    pub(super) in_scroll: u32,
     /// The JS calls Rust posts (the engine's queue, shared with the
     /// script): a call posted during a synchronous call from JS waits for
     /// its op ([`RustCall::Post`]).
@@ -1284,7 +1315,13 @@ impl Default for Components {
             #[cfg(test)]
             shift_work: Default::default(),
             #[cfg(test)]
+            reorder_batch_probes: Default::default(),
+            #[cfg(test)]
+            reorder_batch_plans: Default::default(),
+            #[cfg(test)]
             scroll_work: Default::default(),
+            #[cfg(test)]
+            cull_frame_work: Default::default(),
             #[cfg(test)]
             position_work: Default::default(),
             #[cfg(test)]
@@ -1378,6 +1415,7 @@ impl Default for Components {
             patches: super::views::Patches::default(),
             regions: FxHashMap::default(),
             next_region: 1,
+            in_scroll: 0,
             posts: Posts::default(),
             renders: Default::default(),
             app_classes: FxHashMap::default(),
@@ -1420,6 +1458,20 @@ impl Components {
             inst.dirty = true;
             self.dirty.push(host);
         }
+    }
+
+    /// `style` as an element keeps it to compare the next render with: the
+    /// copy the lowered styles hold when they have it, so the rows of a long
+    /// list that look alike keep one set of declarations rather than one each.
+    /// A style with bound parts is kept as it is (those are compared by
+    /// identity).
+    pub(super) fn kept_style(&self, style: StyleRefinement) -> StyleRefinement {
+        if !style.is_bound()
+            && let Some((shared, _)) = self.styles.get_key_value(&style)
+        {
+            return shared.clone();
+        }
+        style.shrunk()
     }
 
     /// `style` as rules, shared between the elements that have it (its
@@ -2948,7 +3000,16 @@ impl<M: TextEngine> Core<M> {
             let failed = self.report_failures();
             let woke = self.wake_waiting() | self.resume_placed();
             let called = self.run_parked_methods();
-            if !changed && !rendered && !failed && !woke && !called && !self.run_after_render() {
+            // Last, once the commit's views settled: a Rust renderer's key
+            // whose placeholder went is released unless placed again.
+            if !changed
+                && !rendered
+                && !failed
+                && !woke
+                && !called
+                && !self.run_after_render()
+                && !crate::element::renderer::release_unplaced()
+            {
                 break;
             }
         }
@@ -2977,6 +3038,9 @@ impl<M: TextEngine> Core<M> {
     fn forget_node_extras(&mut self, id: NodeId) {
         if !self.components.renders.is_empty() {
             self.forget_render_place(id);
+        }
+        if !self.context_menu_fallbacks.is_empty() {
+            self.context_menu_fallbacks.remove(&id);
         }
         if !self.components.app_classes.is_empty() {
             self.components.app_classes.remove(&id);
@@ -3298,10 +3362,19 @@ impl<M: TextEngine> Core<M> {
     /// The owner of the nearest component above `host` in the tree (where
     /// its view places its children, its view's, or a list cell's row),
     /// else none; with that component's view's owner, which what JS made
-    /// there goes with (none for a row).
+    /// there goes with (none for a row). In a render's holder: the view of
+    /// the component whose render it is, for both.
     fn owner_above(&self, host: NodeId) -> (crate::element::Owner, crate::element::Owner) {
         let mut key = self.key(host).ok();
         while let Some(k) = key {
+            // What JS renders for a component's render prop is that
+            // component's: its holder moves between the placeholders the
+            // component's view makes (a dock's panel going to another
+            // group), so what is made in it goes with the component, not
+            // with the view of the placeholder it shows in now.
+            if let Some(owner) = self.render_holder_owner(self.nodes[k as usize].id) {
+                return (owner, owner);
+            }
             let parent = self.nodes[k as usize].parent;
             if parent == NO_KEY {
                 break;
@@ -3349,6 +3422,16 @@ impl<M: TextEngine> Core<M> {
         match crate::element::reactive::take_component_owner(host) {
             Some(tied) if !is_above(tied, above) => (tied, keeper),
             _ => (above, keeper),
+        }
+    }
+
+    /// For a render's holder: the view owner of the component whose
+    /// render it holds, while it lives.
+    fn render_holder_owner(&self, id: NodeId) -> Option<crate::element::Owner> {
+        let host = self.components.renders.holder_host(id)?;
+        match &self.components.instances.get(&host)?.inner {
+            Inner::Component(inner) => inner.owner().filter(|o| o.is_live()),
+            _ => None,
         }
     }
 
@@ -3862,7 +3945,7 @@ impl<M: TextEngine> Core<M> {
             key: None,
             text,
             attrs: el.attrs,
-            style: el.style.shrunk(),
+            style: self.components.kept_style(el.style),
             classes,
             events,
             list,
@@ -4551,6 +4634,296 @@ impl<M: TextEngine> Core<M> {
         out
     }
 
+    /// The number of trailing detached rows of a long region that can be
+    /// inserted directly as an append. More than that is a reorder update's
+    /// work, not a small tail change.
+    const SMALL_TAIL_APPEND: usize = 2;
+
+    /// Where `ids`' retained prefix ends when the update only appends up to
+    /// two detached rows at the region's end. The retained rows must already
+    /// be exactly the children before the anchor: then inserting the new
+    /// rows there is the whole update, with no reorder plan or copied child
+    /// vectors.
+    pub(super) fn small_tail_append(
+        &self,
+        parent: NodeId,
+        ids: &[NodeId],
+        before: Option<NodeId>,
+    ) -> Option<usize> {
+        if ids.len() <= 32 {
+            return None;
+        }
+        let parent_key = self.key(parent).ok()?;
+        let children = &self.nodes[parent_key as usize].children;
+        let anchor_at = match before {
+            Some(id) => {
+                let anchor = self.key(id).ok()?;
+                let (at, looked) = position_from_ends(children, &anchor)?;
+                self.placing(looked);
+                at
+            }
+            None => children.len(),
+        };
+        let mut added = 0;
+        for &id in ids.iter().rev() {
+            let child = self.key(id).ok()?;
+            if self.nodes[child as usize].parent != NO_KEY {
+                break;
+            }
+            added += 1;
+            if added > Self::SMALL_TAIL_APPEND {
+                return None;
+            }
+        }
+        if added == 0 {
+            return None;
+        }
+        let retained = ids.len() - added;
+        if retained > anchor_at {
+            return None;
+        }
+        let start = anchor_at - retained;
+        for (at, &id) in ids[..retained].iter().enumerate() {
+            if self.key(id).ok()? != children[start + at] {
+                return None;
+            }
+        }
+        let new = &ids[retained..];
+        if new.iter().enumerate().any(|(i, &a)| {
+            new[i + 1..]
+                .iter()
+                .any(|&b| self.key(a).ok() == self.key(b).ok())
+        }) {
+            return None;
+        }
+        Some(retained)
+    }
+
+    /// Rebuilds a long region's logical and layout children at once and
+    /// starts the batch the inserts of its moved rows then only adjust.
+    /// Returns the rows that do not need a native move. `None` leaves
+    /// everything untouched for the caller's fallback.
+    ///
+    /// The fast path is deliberately narrow: plain view children of a plain
+    /// view or scroll view, either detached or already in the parent, whose
+    /// existing rows form one contiguous range immediately before the
+    /// region's anchor.
+    /// Foreign children before the range keep their places; a child between
+    /// the range and the anchor would not, because the row-by-row path moves
+    /// the region past it when the anchor is the end. Ranked children and
+    /// `space-*` parents also fall back: their native and style order depend
+    /// on the individual moves.
+    pub(super) fn begin_reorder_batch(
+        &mut self,
+        parent: NodeId,
+        ids: &[NodeId],
+        before: Option<NodeId>,
+    ) -> Option<FxHashSet<NodeId>> {
+        #[cfg(test)]
+        self.components
+            .reorder_batch_probes
+            .set(self.components.reorder_batch_probes.get() + 1);
+        if ids.len() <= 32 || self.reorder_batch.is_some() {
+            return None;
+        }
+        let parent_key = self.key(parent).ok()?;
+        let parent_node = &self.nodes[parent_key as usize];
+        if !matches!(parent_node.kind, Kind::View | Kind::Scroll)
+            || parent_node.list.is_some()
+            || parent_node.ranked_children
+            || parent_node
+                .class_props
+                .as_ref()
+                .is_some_and(|props| props.space.is_some())
+            || parent_node
+                .scroll
+                .as_ref()
+                .is_some_and(|scroll| scroll.bar.is_some())
+        {
+            return None;
+        }
+        let parent_layout = parent_node.layout?;
+        let anchor = match before {
+            Some(id) => Some(self.key(id).ok()?),
+            None => None,
+        };
+        let child_count = parent_node.children.len();
+        let mut child_positions =
+            FxHashMap::with_capacity_and_hasher(child_count, Default::default());
+        let anchor_at = {
+            let children = &self.nodes[parent_key as usize].children;
+            for (at, &child) in children.iter().enumerate() {
+                child_positions.insert(child, at);
+            }
+            match anchor {
+                Some(key) => {
+                    let (at, looked) = position_from_ends(children, &key)?;
+                    self.placing(looked);
+                    at
+                }
+                None => children.len(),
+            }
+        };
+
+        let mut wanted = FxHashSet::with_capacity_and_hasher(ids.len(), Default::default());
+        let mut wanted_keys = Vec::with_capacity(ids.len());
+        // `(desired index, current index)` for rows already in the parent.
+        let mut ranks = Vec::with_capacity(ids.len());
+        let mut first = usize::MAX;
+        let mut last = 0;
+        for (desired_at, &id) in ids.iter().enumerate() {
+            let child = self.key(id).ok()?;
+            if !wanted.insert(child) || anchor == Some(child) {
+                return None;
+            }
+            let node = &self.nodes[child as usize];
+            if node.kind != Kind::View
+                || node.inline
+                || node.layout.is_none()
+                || node.is_layout_root()
+                || node.is_overlay()
+                || node.stack_rank() != (0, false)
+            {
+                return None;
+            }
+            // Conditional `z` / `sticky` classes can acquire or lose their
+            // rank as the rows move or join this parent, too late for the
+            // insertion anchors already sent.
+            if node
+                .classes
+                .as_ref()
+                .is_some_and(|classes| classes.may_set_stack_rank())
+            {
+                return None;
+            }
+            match node.parent {
+                NO_KEY => {
+                    let depth = self
+                        .depth_outside(child, parent_key)
+                        .filter(|_| child != self.root)?;
+                    if depth + node.height > super::MAX_TREE_DEPTH as u32
+                        && depth + self.count_heights(child) > super::MAX_TREE_DEPTH as u32
+                    {
+                        return None;
+                    }
+                }
+                p if p == parent_key => {
+                    let at = *child_positions.get(&child)?;
+                    if at >= anchor_at {
+                        return None;
+                    }
+                    first = first.min(at);
+                    last = last.max(at);
+                    ranks.push((desired_at, at));
+                }
+                _ => return None,
+            }
+            wanted_keys.push(child);
+        }
+        let (replace_at, replace_len) = if ranks.is_empty() {
+            (anchor_at, 0)
+        } else {
+            // No foreign child may be inside the retained range, and none
+            // may sit between it and the anchor. Only then is replacing the
+            // range with the desired rows the same order the row-by-row
+            // path produces.
+            if last - first + 1 != ranks.len() || last + 1 != anchor_at {
+                return None;
+            }
+            (first, last - first + 1)
+        };
+
+        // The parent's layout children are exactly its rendering logical
+        // children, in order. Anonymous/extra layout nodes make the simple
+        // one-pass rebuild below unable to represent this parent.
+        let children = self.nodes[parent_key as usize].children.clone();
+        let mut layout_len = 0;
+        for &child in &children {
+            let node = &self.nodes[child as usize];
+            if node.layout.is_some() && !node.is_layout_root() {
+                layout_len += 1;
+            }
+        }
+        let layout_children = self.layout.children(parent_layout);
+        if layout_children.len() != layout_len {
+            return None;
+        }
+        let mut layout_at = 0;
+        for &child in &children {
+            let node = &self.nodes[child as usize];
+            if let Some(layout) = node.layout.filter(|_| !node.is_layout_root()) {
+                if layout_children.get(layout_at) != Some(&layout) {
+                    return None;
+                }
+                layout_at += 1;
+            }
+        }
+
+        let mut final_children = Vec::with_capacity(children.len() + ids.len() - ranks.len());
+        final_children.extend_from_slice(&children[..replace_at]);
+        final_children.extend_from_slice(&wanted_keys);
+        final_children.extend_from_slice(&children[replace_at + replace_len..]);
+        let final_layout: Vec<_> = final_children
+            .iter()
+            .filter_map(|&child| {
+                let node = &self.nodes[child as usize];
+                node.layout.filter(|_| !node.is_layout_root())
+            })
+            .collect();
+        let mut positions =
+            FxHashMap::with_capacity_and_hasher(final_children.len(), Default::default());
+        for (at, &child) in final_children.iter().enumerate() {
+            positions.insert(child, at);
+        }
+
+        // Longest strictly increasing subsequence of current positions in
+        // desired order.
+        let mut tails: Vec<usize> = Vec::with_capacity(ranks.len());
+        let mut previous = vec![usize::MAX; ranks.len()];
+        for (i, &(_, rank)) in ranks.iter().enumerate() {
+            let at = tails.partition_point(|&j| ranks[j].1 < rank);
+            if at > 0 {
+                previous[i] = tails[at - 1];
+            }
+            if at == tails.len() {
+                tails.push(i);
+            } else {
+                tails[at] = i;
+            }
+        }
+        let mut keep = FxHashSet::with_capacity_and_hasher(tails.len(), Default::default());
+        let mut at = tails.last().copied().unwrap_or(usize::MAX);
+        while at != usize::MAX {
+            keep.insert(ids[ranks[at].0]);
+            at = previous[at];
+        }
+
+        self.nodes[parent_key as usize].children = final_children;
+        self.layout.replace_children(parent_layout, &final_layout);
+        self.needs_layout = true;
+        for &id in ids {
+            if !keep.contains(&id)
+                && let Some(layout) = self.nodes[self.key(id).ok()? as usize].layout
+            {
+                self.layout.mark_stale(layout);
+            }
+        }
+        self.reorder_batch = Some(ReorderBatch {
+            parent: parent_key,
+            positions,
+        });
+        #[cfg(test)]
+        self.components
+            .reorder_batch_plans
+            .set(self.components.reorder_batch_plans.get() + 1);
+        Some(keep)
+    }
+
+    /// Ends the batch started by [`Self::begin_reorder_batch`].
+    pub(super) fn end_reorder_batch(&mut self) {
+        self.reorder_batch = None;
+    }
+
     /// Matches `new` with the `old` elements of `parent` and applies them;
     /// releases the old ones left. The elements as applied, and where the
     /// JS children go among them.
@@ -4862,7 +5235,13 @@ impl<M: TextEngine> Core<M> {
                 out.push(e);
             }
             kind => {
-                el.kind = kind;
+                let row = match kind {
+                    ElKind::RowPlaceholder(row) => Some(row),
+                    kind => {
+                        el.kind = kind;
+                        None
+                    }
+                };
                 let part = match &el.kind {
                     ElKind::Component(c) => Part::Component(c.name),
                     ElKind::VirtualList(_) => Part::VirtualList,
@@ -4888,11 +5267,17 @@ impl<M: TextEngine> Core<M> {
                     }
                 };
                 let prev = at.and_then(|j| old[j].take());
+                let made = prev.is_none();
                 let e = if wrapper {
                     self.reconcile_wrapper(prev, el, host, inst)
                 } else {
                     self.reconcile_node(prev, el, part, host, inst)
                 };
+                if let Some(row) = row
+                    && made
+                {
+                    self.row_placeholder(e.id, row);
+                }
                 out.push(e);
             }
         }
@@ -5474,6 +5859,18 @@ impl<M: TextEngine> Core<M> {
     #[inline(always)]
     pub(super) fn scrolling(&self) {}
 
+    /// One more culled view whose frame was laid out again
+    /// ([`Components::cull_frame_work`]).
+    #[cfg(test)]
+    pub(super) fn framing_culled(&self) {
+        let work = &self.components.cull_frame_work;
+        work.set(work.get() + 1);
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(super) fn framing_culled(&self) {}
+
     /// `n` more mount items looked at for views taking the kind of their
     /// component's root ([`Components::retag_work`]).
     #[cfg(test)]
@@ -5530,7 +5927,7 @@ impl<M: TextEngine> Core<M> {
             key: None,
             text: None,
             attrs: el.attrs,
-            style: el.style.shrunk(),
+            style: self.components.kept_style(el.style),
             classes,
             events,
             list: None,
@@ -5782,7 +6179,7 @@ impl<M: TextEngine> Core<M> {
                 key: el.key,
                 text: None,
                 attrs: kept_attrs,
-                style: el.style.shrunk(),
+                style: self.components.kept_style(el.style),
                 classes: (None, None),
                 events: EventMask::default(),
                 list: None,
@@ -5814,7 +6211,12 @@ impl<M: TextEngine> Core<M> {
         }
         let events = self.apply_handlers(host, id, &el, old_events, EventMask::default(), inst);
         let new_children = std::mem::take(&mut el.children);
+        // What a scroll view holds is placed in it after it is expanded:
+        // its `each`s know from this that culling makes their rows.
+        let scroll = el.tag == Tag::Scroll;
+        self.components.in_scroll += u32::from(scroll);
         let children = self.reconcile_children(id, old_children, new_children, host, inst);
+        self.components.in_scroll -= u32::from(scroll);
         let list = match virtual_list {
             Some(list) => {
                 let config = list.config;
@@ -5829,7 +6231,7 @@ impl<M: TextEngine> Core<M> {
             key: el.key,
             text,
             attrs: el.attrs,
-            style: el.style.shrunk(),
+            style: self.components.kept_style(el.style),
             classes,
             events,
             list,
@@ -6518,6 +6920,62 @@ impl<M: TextEngine> Core<M> {
         handled
     }
 
+    /// The view around `id` a context menu on it goes to instead, and the
+    /// event in that view, when `id`'s `onContextMenu` is a fallback
+    /// ([`crate::ops::Prop::ContextMenuFallback`]) and a view around it
+    /// listens: the nearest that is not a fallback itself.
+    fn context_menu_outer(
+        &self,
+        id: NodeId,
+        event: &crate::ContextMenuEvent,
+    ) -> Option<(NodeId, crate::ContextMenuEvent)> {
+        if !self.context_menu_fallbacks.contains(&id) {
+            return None;
+        }
+        let mut key = self.nodes[self.key(id).ok()? as usize].parent;
+        while key != NO_KEY {
+            let node = &self.nodes[key as usize];
+            if node.mounted_events().contains(EventKind::ContextMenu)
+                && !self.context_menu_fallbacks.contains(&node.id)
+            {
+                let mut event = *event;
+                // Not laid out: where it is in the root view.
+                let origin = self
+                    .window_frame_unclipped(key)
+                    .map_or(crate::geometry::point(Points(0.0), Points(0.0)), |f| {
+                        f.origin
+                    });
+                event.position = crate::geometry::point(
+                    Points(event.page_position.x.0 - origin.x.0),
+                    Points(event.page_position.y.0 - origin.y.0),
+                );
+                return Some((node.id, event));
+            }
+            key = node.parent;
+        }
+        None
+    }
+
+    /// The node an event on `id` goes to, and its payload: a context menu
+    /// on a fallback listener ([`crate::ops::Prop::ContextMenuFallback`])
+    /// goes to the app's listener around it, a JS handler as a Rust one
+    /// (the engine hands JS the events no component took, on the node it
+    /// names). Any other event stays.
+    pub fn event_target(
+        &self,
+        id: NodeId,
+        kind: EventKind,
+        payload: EventPayload,
+    ) -> (NodeId, EventPayload) {
+        if kind == EventKind::ContextMenu
+            && let EventPayload::ContextMenu(event) = &payload
+            && let Some((outer, event)) = self.context_menu_outer(id, event)
+        {
+            return (outer, EventPayload::ContextMenu(event));
+        }
+        (id, payload)
+    }
+
     /// Whether node `id` has a listener for `event` (a JS handler or a Rust
     /// component's), as the platform sees it mounted. The engine skips
     /// nodes without one when it fans a key notification out.
@@ -6713,6 +7171,13 @@ impl<M: TextEngine> Core<M> {
     }
 
     fn dispatch_event(&mut self, id: NodeId, kind: EventKind, payload: &EventPayload) -> bool {
+        // A built-in menu yields to the app's around it.
+        if kind == EventKind::ContextMenu
+            && let EventPayload::ContextMenu(event) = payload
+            && let Some((outer, event)) = self.context_menu_outer(id, event)
+        {
+            return self.dispatch_event(outer, kind, &EventPayload::ContextMenu(event));
+        }
         // Before a cancelled press's release is dropped: it still ends the
         // span's press.
         self.span_state(id, kind);
@@ -8657,7 +9122,7 @@ impl<M: TextEngine> Core<M> {
                     return false;
                 }
                 if binding == super::overlay::ESCAPE_BINDING {
-                    self.overlay_cancel();
+                    self.overlay_cancel(false);
                     return true;
                 }
                 let found = self.components.executor.keys.borrow().handler(binding);
@@ -8729,8 +9194,8 @@ impl<M: TextEngine> Core<M> {
                 true
             }
             EventKind::BackPress if id == crate::ROOT_ID => {
-                // The top overlay listening takes it first.
-                if self.overlay_cancel() {
+                // The top overlay listening to it takes it first.
+                if self.overlay_cancel(true) {
                     return true;
                 }
                 let listeners = self.components.executor.back.borrow().newest_first();
@@ -8758,7 +9223,7 @@ impl<M: TextEngine> Core<M> {
                 // `onCancel` takes is the overlay's: the app follows only
                 // the gestures that start without one.
                 if event.phase == crate::BackPhase::Start {
-                    self.components.back_gesture = !self.overlay_state.cancel;
+                    self.components.back_gesture = !self.overlay_state.back;
                 }
                 if !self.components.back_gesture {
                     return true;
@@ -9094,7 +9559,7 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Listen {
             id: crate::ROOT_ID,
             event: EventKind::BackPress,
-            enabled: rust || self.components.js_back || self.overlay_state.cancel,
+            enabled: rust || self.components.js_back || self.overlay_state.back,
         });
     }
 

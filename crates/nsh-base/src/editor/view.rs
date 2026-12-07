@@ -132,10 +132,14 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
                 .on_scroll(move |e: &ScrollEvent| {
                     vscroll_ed.scroll_y.set(e.offset.y);
                     vscroll_ed.viewport.set(e.size);
+                    vscroll_ed.reveal_pending();
                     // Lines scrolled into view far past the parse are guessed.
                     vscroll_ed.schedule_highlight();
                 })
-                .on_layout(move |b: &Bounds<Points>| layout_ed.viewport.set(b.size))
+                .on_layout(move |b: &Bounds<Points>| {
+                    layout_ed.viewport.set(b.size);
+                    layout_ed.reveal_pending();
+                })
                 .child(
                     view()
                         .flex_row()
@@ -1002,6 +1006,7 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
                     layout.text_width.set(b.size.width);
                 }
                 layout.measure_place();
+                layout.rows_laid_out();
             })
             .child(rows)
             .child(blocks(ed.clone()))

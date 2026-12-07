@@ -582,10 +582,9 @@ impl Ctx {
         // The window's focus widget, not `has-focus`: an inactive window
         // keeps its focused field, as an app in the background does.
         let widget = input.editor.borrow().widget();
-        let focused = widget
-            .root()
-            .and_then(|r| r.focus())
-            .is_some_and(|f| f == widget || f.is_ancestor(&widget));
+        let focused = widget.root().and_then(|r| r.focus()).is_some_and(|f| {
+            f == widget || f.is_ancestor(&widget) || crate::input::in_edit_menu(&f)
+        });
         if focused != entered {
             return;
         }

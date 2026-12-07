@@ -273,10 +273,15 @@ fn fire(target: &EventTarget, id: u32) {
 /// A Tab delivered as a `UIKeyCommand` (`wantsPriorityOverSystemBehavior`,
 /// which has no `UIPress`): runs the app's binding for it first, as a press
 /// does. True when a binding consumed the key; a pass-through binding fires
-/// and the key goes on. `control`: the focused view takes presses
-/// ([`Keymap::find_at`]).
-pub(crate) fn tab_binding_consumes(target: &EventTarget, stroke: Keystroke, control: bool) -> bool {
-    match tab_match(target, &stroke, control) {
+/// and the key goes on. `editing`: the focus is in a text input; `control`:
+/// the focused view takes presses ([`Keymap::find_at`]).
+pub(crate) fn tab_binding_consumes(
+    target: &EventTarget,
+    stroke: Keystroke,
+    editing: bool,
+    control: bool,
+) -> bool {
+    match tab_match(target, &stroke, editing, control) {
         KeyMatch::Fire(id) => {
             fire(target, id);
             true
@@ -293,15 +298,15 @@ pub(crate) fn tab_binding_consumes(target: &EventTarget, stroke: Keystroke, cont
 /// focused view's Tab is taken before UIKit's focus traversal, so a
 /// priority `UIKeyCommand` is registered for it ([`crate::keyboard`]).
 pub(crate) fn tab_bound(target: &EventTarget, stroke: &Keystroke, control: bool) -> bool {
-    !matches!(tab_match(target, stroke, control), KeyMatch::None)
+    !matches!(tab_match(target, stroke, false, control), KeyMatch::None)
 }
 
-fn tab_match(target: &EventTarget, stroke: &Keystroke, control: bool) -> KeyMatch {
+fn tab_match(target: &EventTarget, stroke: &Keystroke, editing: bool, control: bool) -> KeyMatch {
     let state = target.keymap();
     let Some(table) = state.table.borrow().clone() else {
         return KeyMatch::None;
     };
-    table.find_at(ROOT_ID, *stroke, false, control, false)
+    table.find_at(ROOT_ID, *stroke, editing, control, false)
 }
 
 /// Fires the repeating binding of held key `code` again after `delay`,

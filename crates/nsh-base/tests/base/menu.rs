@@ -2407,3 +2407,47 @@ fn menu_item_keyboard_selection_carries_default_modifiers() {
         .wait_for("text:last:Collapse:ctrl=false,alt=false,shift=false,cmd=false,alt_graph=false")
         .unwrap();
 }
+
+/// An enabled `ContextMenu`'s trigger, a disabled one's and a plain view
+/// listening to `onContextMenu`.
+#[component]
+fn LinkTriggers() -> impl IntoElement {
+    let trigger = |label: &'static str| view().w(px(80.0)).h(px(30.0)).child(text(label));
+    view()
+        .child(
+            context_menu()
+                .trigger(trigger("Enabled"))
+                .child(menu_item().child(text("Open"))),
+        )
+        .child(
+            context_menu()
+                .disabled(true)
+                .trigger(trigger("Disabled"))
+                .child(menu_item().child(text("Open"))),
+        )
+        .child(trigger("Plain").on_context_menu(|_: &ContextMenuEvent| {}))
+}
+
+#[test]
+fn the_web_marks_an_enabled_context_menus_trigger_only() {
+    // The web's `contextMenu` gives the trigger the menu of a link inside
+    // it; the other backends have no link menu, so no mark is sent.
+    for (os, marked) in [(Os::Web, 1), (Os::MacOs, 0)] {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<LinkTriggers>());
+        config.environment.os = os;
+        let mut app = Headless::start(config).unwrap();
+        let seen = Arc::new(Mutex::new(HashMap::<NodeId, bool>::new()));
+        let log = seen.clone();
+        app.observe(move |_: &str, batch: &nsh_core::MountBatch| {
+            for item in &batch.items {
+                if let MountItem::ViewProps { id, props } = item {
+                    log.lock().unwrap().insert(*id, props.context_menu_trigger);
+                }
+            }
+        });
+        app.first_render().unwrap();
+        app.wait_for("Plain").unwrap();
+        let marks = seen.lock().unwrap().values().filter(|on| **on).count();
+        assert_eq!(marks, marked, "{os:?}");
+    }
+}

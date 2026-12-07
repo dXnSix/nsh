@@ -436,7 +436,7 @@ impl NshPlugin {
             .i18n
             .is_some()
             .then(|| format!("import {I18N_MODULE:?};\n"));
-        let i18n = match (app, i18n) {
+        match (app, i18n) {
             (None, None) => None,
             (app, i18n) => Some(app.unwrap_or_default() + &i18n.unwrap_or_default()),
         };
@@ -775,8 +775,12 @@ impl Plugin for NshPlugin {
         }
         if args.id == APP_ID && !self.tailwind.app.is_empty() {
             // The release the app is built for (`target`) comes first, before
-            // any module of the app runs; `setup`'s fifth argument hands over
-            // the app's information. A runtime that predates either ignores it.
+            // any module of the app runs; `setup` hands over the app's themes,
+            // appearance and status bar, then its information (the fifth
+            // argument). A runtime that predates either ignores it. The themes
+            // are installed here rather than in the entry's body, which runs
+            // after the modules it imports: a `setTheme` one of them calls as
+            // it loads would be undone (#4823).
             // `target` is called without the namespace as its receiver and
             // `setup` is a named import, so the bundler still sees which
             // exports of `nsh:rt` the app uses and links its modules on demand:
@@ -1104,6 +1108,53 @@ mod tests {
             bundle.code
         );
         assert_eq!(assets(&bundle), ["sounds/tap.wav"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The app's themes are installed before any module of the app runs,
+    /// not in the entry's body: a `setTheme` a module the entry imports
+    /// calls as it loads stays (#4823).
+    #[test]
+    fn the_theme_is_set_up_before_the_modules_the_entry_imports() {
+        let dir = std::env::temp_dir().join(format!("nsh-early-theme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{ "name": "A", "id": "com.example.a", "theme": "theme.json" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("theme.json"),
+            r##"{ "cssVars": { "light": { "primary": "#0000ff" }, "dark": { "primary": "#0000ff" } } }"##,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("early.ts"),
+            "import { setTheme } from \"nsh\";\nsetTheme({ cssVars: { light: { primary: \"#ff0000\" } } });\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("App.tsx"),
+            "import { mount, Text } from \"nsh\";\nimport \"./early\";\nmount(() => <Text>a</Text>);\n",
+        )
+        .unwrap();
+        for development in [true, false] {
+            let options = BundleOptions {
+                entry: dir.join("App.tsx"),
+                minify: !development,
+                development,
+                ..Default::default()
+            };
+            let code = bundle(&options).unwrap().code;
+            // The theme file's tokens, as a JSON string in `setup`'s
+            // arguments, and the app's own call.
+            let theme = code.find("#0000ff").expect(&code);
+            let early = code.find("#ff0000").expect(&code);
+            assert!(theme < early, "the theme comes first: {code}");
+            // Not set up again by the entry, after the app's call.
+            assert!(!code[early..].contains("#0000ff"), "{code}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

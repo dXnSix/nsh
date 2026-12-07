@@ -638,6 +638,7 @@ fn projected_group_bar(
     });
 
     let content_ref = a.content_ref_of(node);
+    let strip = signal(None::<Points>);
 
     view()
         .role(AccessibilityRole::Tablist)
@@ -648,29 +649,33 @@ fn projected_group_bar(
         .min_w(px(0.0))
         .element_ref(&bar_ref)
         .child(prefix(a, group))
-        .child(tab_strip(each(
-            move || tabs.get(),
-            |panel: &PanelId| panel.clone(),
-            move |panel, _| {
-                let id = panel.get_untracked();
-                let value = {
-                    let id = id.clone();
-                    computed(move || tab_value(a, &id))
-                };
-                tab_with_options(
-                    a,
-                    id,
-                    Some(node),
-                    surface.clone(),
-                    value,
-                    content_ref,
-                    tab_refs.clone(),
-                    Some(extra_tab_class),
-                    Some(extra_tab_style),
-                    true,
-                )
-            },
-        )))
+        .child(tab_strip(
+            strip,
+            each(
+                move || tabs.get(),
+                |panel: &PanelId| panel.clone(),
+                move |panel, _| {
+                    let id = panel.get_untracked();
+                    let value = {
+                        let id = id.clone();
+                        computed(move || tab_value(a, &id))
+                    };
+                    tab_with_options(
+                        a,
+                        id,
+                        Some(node),
+                        surface.clone(),
+                        value,
+                        content_ref,
+                        tab_refs.clone(),
+                        strip,
+                        Some(extra_tab_class),
+                        Some(extra_tab_style),
+                        true,
+                    )
+                },
+            ),
+        ))
         .child(toolbar(a, group))
         .into_element()
 }
@@ -713,6 +718,7 @@ fn projected_compact_bar(
     });
 
     let content_ref = a.compact_content_ref;
+    let strip = signal(None::<Points>);
 
     view()
         .role(AccessibilityRole::Tablist)
@@ -723,35 +729,39 @@ fn projected_compact_bar(
         .min_w(px(0.0))
         .element_ref(&bar_ref)
         .child(prefix(a, current))
-        .child(tab_strip(each(
-            move || tabs.get(),
-            |panel: &PanelId| panel.clone(),
-            move |panel, index| {
-                let id = panel.get_untracked();
-                let value = {
-                    let id = id.clone();
-                    computed(move || {
-                        tab_value(a, &id).map(|tab| DockTab {
-                            index: index.get(),
-                            active: shown.with(|s| s.as_ref() == Some(&id)),
-                            ..tab
+        .child(tab_strip(
+            strip,
+            each(
+                move || tabs.get(),
+                |panel: &PanelId| panel.clone(),
+                move |panel, index| {
+                    let id = panel.get_untracked();
+                    let value = {
+                        let id = id.clone();
+                        computed(move || {
+                            tab_value(a, &id).map(|tab| DockTab {
+                                index: index.get(),
+                                active: shown.with(|s| s.as_ref() == Some(&id)),
+                                ..tab
+                            })
                         })
-                    })
-                };
-                tab_with_options(
-                    a,
-                    id,
-                    None,
-                    surface.clone(),
-                    value,
-                    Some(content_ref),
-                    tab_refs.clone(),
-                    Some(extra_tab_class),
-                    Some(extra_tab_style),
-                    true,
-                )
-            },
-        )))
+                    };
+                    tab_with_options(
+                        a,
+                        id,
+                        None,
+                        surface.clone(),
+                        value,
+                        Some(content_ref),
+                        tab_refs.clone(),
+                        strip,
+                        Some(extra_tab_class),
+                        Some(extra_tab_style),
+                        true,
+                    )
+                },
+            ),
+        ))
         .child(toolbar(a, current))
         .into_element()
 }

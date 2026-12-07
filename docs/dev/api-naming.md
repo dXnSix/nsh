@@ -183,7 +183,7 @@ go elsewhere under these rules rather than into them.
   a terminal, never the TV idiom (`Idiom::desktop_on`, `Environment::desktop()`); everything else is mobile, Mac
   Catalyst included (it runs the iOS backend: `ios={{…}}` applies), and TVs. `desktop={{…}}` props, `platform.select({ desktop, mobile })`,
   `platform.desktop`, `platform.idiom === "desktop"` (`Idiom::reported_on`; a terminal reports `"terminal"`), Rust's
-  `is_desktop()` and `nsh-base`'s per-device presentation (a menu's also by an iPad's horizontal size class:
+  `is_desktop()` and `nsh-base`'s per-device presentation (a menu's also by a tablet's horizontal size class:
   `components.md` "Popups") all follow it; nothing apps see defines desktop otherwise. `"mac"` stays UIKit's Mac idiom under
   Catalyst (mobile), `platform.catalyst` is Catalyst in either idiom (`Os::is_catalyst`). The one narrower check is
   `nsh/desktop`'s `isAvailable` (`Os::is_desktop`): where its window and menu APIs work, the desktop OSes (decided by
@@ -520,6 +520,7 @@ and `Input`'s React Native names follow the rules as well.
 | `selectionColor` (Input, Text) | style key `selectionColor` (the highlight), class `selection:text-*` | CSS `::selection` | |
 | `cursorColor` (Input) | style key `caretColor`, class `caret-*` | CSS `caret-color` | |
 | Switch `trackColor` (on) (a native component's system switch) | style key `accentColor`, class `accent-*` | CSS `accent-color` | A color of a part is a style key. Set on the control (not inherited); a native component gets it as its `accentColor` prop |
+| (new) | style key `fontSmoothing` (`"auto" \| "antialiased"`), classes `antialiased` / `subpixel-antialiased`, Rust `.font_smoothing(FontSmoothing)` | CSS `-webkit-font-smoothing`, which Tailwind's classes write | Without the vendor prefix. Only `auto` and `antialiased`: `subpixel-antialiased` draws as `auto` (Tailwind's class writes `auto`), and `none` would do nothing outside macOS; CSS Fonts 4's `font-smooth` (`never` / `always`) is in no browser. Inherited |
 | `editable` | `readonly` (`editable={false}` = `readonly`) | *guides* "readonly"; `gpui-component` `Input::readonly` | `disabled` (no focus, `disabled:` classes) stays separate |
 | `onChangeText(text)` | `onChange({ value })` (was `onChange(text)` until 2026-10-27) | `InputEvent::Change`; `on_change` observes (*guides*) | |
 | `onSubmitEditing` | `onSubmit` | `InputEvent::PressEnter` (not followed) | The return key, whatever `returnKeyType` shows: on a phone it says Done / Search / Go, not Enter; HTML's `submit` |
