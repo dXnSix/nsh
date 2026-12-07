@@ -288,6 +288,7 @@ impl<M: TextEngine> Core<M> {
         self.layout.emitted(layout);
         let node = &self.nodes[key as usize];
         if !node.kind.is_container() || node.kind == Kind::List {
+            self.nodes[key as usize].escapes = escaping;
             return;
         }
         let inner = Origin::of(
@@ -298,14 +299,27 @@ impl<M: TextEngine> Core<M> {
             unrounded.size,
             ratio,
         );
+        let mut escapes = escaping;
         let children = std::mem::take(&mut self.nodes[key as usize].children);
         for &child in &children {
             let c = &self.nodes[child as usize];
-            if !c.is_layout_root() && !c.created {
+            if c.is_layout_root() {
+                continue;
+            }
+            if c.created {
+                // An already-created subtree reparented under an uncreated
+                // culled parent still needs its own frame refreshed and its
+                // descendants walked so newly inserted culled or created
+                // children receive frames before `sync_culled_in` runs.
+                self.emit_frames_in(child, hidden, inner);
+            } else {
                 self.cull_frames_in(child, hidden, inner);
             }
+            escapes |= self.nodes[child as usize].escapes;
         }
-        self.nodes[key as usize].children = children;
+        let node = &mut self.nodes[key as usize];
+        node.children = children;
+        node.escapes = escapes;
     }
 
     /// Scroll view `key` scrolled or was laid out again: what it culls is
@@ -483,9 +497,20 @@ impl<M: TextEngine> Core<M> {
                 {
                     continue;
                 }
+                let unplaced =
+                    f.origin.x.0.is_nan() && !self.nodes[child as usize].is_layout_root();
                 self.make_culled(parent, child);
+                if unplaced {
+                    self.emit_frames(child);
+                }
                 made = true;
                 if self.nodes[child as usize].kind.is_container() {
+                    let (cx, cy) = if unplaced {
+                        let f = self.nodes[child as usize].frame;
+                        (px + f.origin.x.0, py + f.origin.y.0)
+                    } else {
+                        (cx, cy)
+                    };
                     stack.push((child, cx, cy, rx, ry));
                 }
             }

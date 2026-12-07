@@ -71160,3 +71160,6 @@ fn window_at_screen_point_js_command_resolves_exclusions_and_answers_string_id()
         .expect("non-desktop immediate null reply");
     assert_eq!(answer, serde_json::Value::Null);
 }
+
+#[path = "cull_reparent_tests.rs"]
+mod cull_reparent_tests;
