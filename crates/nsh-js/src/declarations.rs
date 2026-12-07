@@ -13,7 +13,7 @@
 use std::{collections::BTreeMap, fmt::Write as _};
 
 use nsh_core::element::{
-    Registry,
+    PrimitiveKind, PrimitiveSpec, Registry,
     description::{ClassExtensionDescription, ExportKind, SetDescription},
 };
 
@@ -417,25 +417,82 @@ fn generated(module: &str) -> String {
 
 /// The declarations of a registry's exports, leaving out those `own`
 /// declares.
-fn registry_part(out: &mut String, registry: &Registry, own: &[Item]) {
+fn registry_part(out: &mut String, path: &str, registry: &Registry, own: &[Item]) {
     let omit: Vec<&str> = own.iter().map(|(n, ..)| *n).collect();
     out.push_str(&nsh_core::element::declarations(registry, &omit));
     let (values, types) = registry.reexports();
-    reexports_part(out, values, types, registry.native_value_names());
+    reexports_part(out, path, values, types, registry.native_value_names());
+    primitives_part(out, path, registry.primitives());
 }
 
 /// The declarations of a described UI set's exports.
-fn set_part(out: &mut String, set: &SetDescription) {
+fn set_part(out: &mut String, path: &str, set: &SetDescription) {
     out.push_str(&set.declarations);
     fn strs(names: &[String]) -> Vec<&str> {
         names.iter().map(String::as_str).collect()
     }
     reexports_part(
         out,
+        path,
         &strs(&set.reexported_values),
         &strs(&set.reexported_types),
         &strs(&set.native_values),
     );
+    primitives_part(out, path, &set.primitives);
+}
+
+/// The declarations of a set's compiled JSX primitives (`Registry::primitive_*`).
+fn primitives_part(out: &mut String, path: &str, primitives: &[PrimitiveSpec]) {
+    if primitives.is_empty() {
+        return;
+    }
+    let mut nsh_exports: Vec<&str> = Vec::new();
+    for p in primitives {
+        match &p.kind {
+            PrimitiveKind::If => {
+                let name = &p.export;
+                let _ = writeln!(
+                    out,
+                    "/** `<{name} when={{…}} else={{…}}>…</{name}>`: renders its children while `when` is truthy, else `else`. */\n\
+                     export declare function {name}<T>(props: {{\n  \
+                       when: T;\n  \
+                       else?: JSX.Element;\n  \
+                       children?: JSX.Element | ((value: () => NonNullable<T>) => JSX.Element);\n\
+                     }}): JSX.Element;\n\
+                     export declare function {name}(props: {{\n  \
+                       when: unknown;\n  \
+                       else?: JSX.Element;\n  \
+                       children?: JSX.Element;\n\
+                     }}): JSX.Element;\n"
+                );
+            }
+            PrimitiveKind::Each => {
+                let name = &p.export;
+                let _ = writeln!(
+                    out,
+                    "/** `<{name} of={{items}} key={{…}}>{{(item, index) => …}}</{name}>`: renders `children(item, index)` for each item of `of`. */\n\
+                     export declare function {name}<T>(props: {{\n  \
+                       of: readonly T[] | null | undefined;\n  \
+                       key?: \"index\" | ((item: T, index: number) => unknown);\n  \
+                       children: (item: () => T, index: () => number) => JSX.Element;\n\
+                     }}): JSX.Element;\n"
+                );
+            }
+            PrimitiveKind::Host { .. } | PrimitiveKind::List | PrimitiveKind::Component(_) => {
+                if !nsh_exports.contains(&p.export.as_str()) {
+                    nsh_exports.push(&p.export);
+                }
+            }
+        }
+    }
+    if !nsh_exports.is_empty() && path != "nsh/index.d.ts" {
+        let from = relative(path, "nsh/index.d.ts");
+        let _ = writeln!(
+            out,
+            "export {{ {} }} from \"{from}\";",
+            nsh_exports.join(", ")
+        );
+    }
 }
 
 /// The props of `Input`, declared beside it (`nsh/base`).
@@ -452,17 +509,32 @@ export interface IOSInputProps extends IOSProps, IOSInputHostProps {}
 /// The declarations of what a set exports as the runtime makes it: the
 /// runtime's `values` and `types`, and the values nsh-js makes for it
 /// (`natives`: `Input` and navigation's).
-fn reexports_part(out: &mut String, values: &[&str], types: &[&str], natives: &[&str]) {
+fn reexports_part(out: &mut String, path: &str, values: &[&str], types: &[&str], natives: &[&str]) {
     let made = crate::env::REEXPORTS
         .iter()
         .chain(crate::env::ELEMENTS)
         .chain(crate::navigation::EXPORTS);
     let mut navigation = false;
+    let mut emitted: Vec<&str> = Vec::new();
     for item in made {
         if values.contains(&item.0) || natives.contains(&item.0) {
             navigation |= crate::navigation::EXPORTS.iter().any(|n| n.0 == item.0);
             export(out, item.0, item.2);
+            emitted.push(item.0);
         }
+    }
+    let extra_values: Vec<&str> = values
+        .iter()
+        .copied()
+        .filter(|v| !emitted.contains(v))
+        .collect();
+    if !extra_values.is_empty() && path != "nsh/index.d.ts" {
+        let from = relative(path, "nsh/index.d.ts");
+        let _ = writeln!(
+            out,
+            "export {{ {} }} from \"{from}\";",
+            extra_values.join(", ")
+        );
     }
     if navigation {
         out.push_str(crate::navigation::TYPES);
@@ -472,7 +544,16 @@ fn reexports_part(out: &mut String, values: &[&str], types: &[&str], natives: &[
         out.push_str(INPUT_TYPES);
     }
     if !types.is_empty() {
-        let _ = writeln!(out, "export type {{ {} }};", types.join(", "));
+        if path != "nsh/index.d.ts" {
+            let from = relative(path, "nsh/index.d.ts");
+            let _ = writeln!(
+                out,
+                "export type {{ {} }} from \"{from}\";",
+                types.join(", ")
+            );
+        } else {
+            let _ = writeln!(out, "export type {{ {} }};", types.join(", "));
+        }
     }
 }
 
@@ -495,13 +576,14 @@ fn bodies(ui_sets: &[SetDescription]) -> Vec<(String, String)> {
             .flat_map(|o| o.exports.iter().copied())
             .chain(m.exports.iter().copied())
             .collect();
+        let path = path_of(m.name);
         for registry in registries.iter().filter(|r| r.specifier() == Some(m.name)) {
-            registry_part(&mut body, registry, &own);
+            registry_part(&mut body, &path, registry, &own);
         }
         // A UI set is a module of its own (the command line refuses one
         // named as nsh's): nothing of nsh's to leave out.
         for set in ui_sets.iter().filter(|s| s.specifier == m.name) {
-            set_part(&mut body, set);
+            set_part(&mut body, &path, set);
         }
         exports(&mut body, m.exports);
         body
@@ -532,8 +614,9 @@ fn bodies(ui_sets: &[SetDescription]) -> Vec<(String, String)> {
             continue;
         }
         let mut body = String::new();
-        registry_part(&mut body, registry, &[]);
-        files.push((path_of(specifier), body));
+        let path = path_of(specifier);
+        registry_part(&mut body, &path, registry, &[]);
+        files.push((path, body));
     }
     // The UI sets (`nsh/base`, an app's own).
     for set in ui_sets {
@@ -541,8 +624,9 @@ fn bodies(ui_sets: &[SetDescription]) -> Vec<(String, String)> {
             continue;
         }
         let mut body = String::new();
-        set_part(&mut body, set);
-        files.push((path_of(&set.specifier), body));
+        let path = path_of(&set.specifier);
+        set_part(&mut body, &path, set);
+        files.push((path, body));
     }
     files
 }
@@ -912,7 +996,18 @@ pub(crate) fn exported_values(body: &str) -> Vec<String> {
 /// The names `body` uses, declares itself (at any depth, and type
 /// parameters) or imports.
 fn references(body: &str) -> (Vec<String>, Vec<String>) {
-    let code = code_only(body);
+    // Re-export-from lines (`export { ... } from "...";` and `export type { ... } from "...";`)
+    // resolve directly against their target module and do not need local `import type` lines.
+    let filtered: String = body
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !((trimmed.starts_with("export {") || trimmed.starts_with("export type {"))
+                && trimmed.contains("} from \""))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let code = code_only(&filtered);
     let mut used = Vec::new();
     let mut local = Vec::new();
     for (before, word) in words(&code) {

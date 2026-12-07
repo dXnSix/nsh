@@ -24,7 +24,7 @@ use std::{
 use nsh_core::{
     decl,
     element::{
-        ClassExtensionDef, ComponentSpec, DECLARATIONS, ModuleSpec, Registry,
+        ClassExtensionDef, ComponentSpec, DECLARATIONS, ModuleSpec, PrimitiveKind, Registry,
         description::SetDescription,
     },
     host_channel::ModuleFake,
@@ -650,8 +650,14 @@ enum Made {
     Default(Arc<ModuleSpec>),
     /// A Rust class (`#[class]`).
     Class(&'static nsh_core::element::ClassDef),
-    /// A runtime value a registry exports as it is (`safeArea`).
+    /// A runtime value a registry exports as it is (`safeArea`), or re-exported from `"nsh"`.
     Reexport(&'static str),
+    /// A compiled host-element primitive with optional default base Tailwind classes.
+    HostPrimitive(String, String),
+    /// A compiled primitive re-exported directly from `"nsh"` (e.g. `Image`, `List`, `Canvas`).
+    NshReexport(String),
+    /// A compiled JSX control-flow tag (`If`, `Each`), throwing if invoked outside JSX.
+    ControlFlow(String),
 }
 
 /// The modules a VM (or the bytecode compiler) serves: nsh's own, the
@@ -998,6 +1004,23 @@ fn registry_exports(registry: &Registry, out: &mut Vec<(String, Made)>) {
     {
         out.push((value.to_owned(), Made::Reexport(value)));
     }
+    for primitive in registry.primitives() {
+        let made = match &primitive.kind {
+            PrimitiveKind::Host { tag, default_class } => {
+                if default_class.is_empty()
+                    && matches!(primitive.export.as_str(), "Image" | "WebView" | "Video")
+                {
+                    Made::NshReexport(primitive.export.clone())
+                } else {
+                    Made::HostPrimitive(tag.clone(), default_class.clone())
+                }
+            }
+            PrimitiveKind::List => Made::NshReexport("List".to_owned()),
+            PrimitiveKind::Component(_) => Made::NshReexport(primitive.export.clone()),
+            PrimitiveKind::If | PrimitiveKind::Each => Made::ControlFlow(primitive.export.clone()),
+        };
+        out.push((primitive.export.clone(), made));
+    }
 }
 
 /// The table is owned by State (or the bytecode compiler), and outlives
@@ -1299,9 +1322,54 @@ fn make(
         },
         Made::Reexport(value) => match default_spec {
             Some(spec) => member(spec, value),
-            None => env::reexport(cx, value),
+            None if env::has_reexport(value) => env::reexport(cx, value),
+            None => make_nsh_reexport(cx, table, value),
         },
+        Made::HostPrimitive(tag, default_class) => {
+            let children = !matches!(tag.as_str(), "screeneffect" | "screentransition");
+            dom::host_component_with_default_class(cx, &tag, children, &default_class)
+        }
+        Made::NshReexport(target) => make_nsh_reexport(cx, table, &target),
+        Made::ControlFlow(tag_name) => make_control_flow_stub(cx, &tag_name),
     }
+}
+
+/// Resolves export `target` from `"nsh"` on behalf of another registry that re-exports it.
+fn make_nsh_reexport(cx: *mut JsContext, table: &ModuleTable, target: &str) -> JsValue {
+    if let Some(nsh_exports) = table.exports("nsh")
+        && let Some((_, made)) = nsh_exports.into_iter().find(|(n, _)| n == target)
+    {
+        return make(cx, table, "nsh", None, target, made);
+    }
+    env::reexport(cx, target)
+}
+
+/// Runtime stub for a compiled JSX control-flow primitive (`If`, `Each`): compiled in place in JSX;
+/// throws a clear `TypeError` if invoked directly as a JS function.
+fn make_control_flow_stub(cx: *mut JsContext, name: &str) -> JsValue {
+    let msg = format!(
+        "nsh: `{name}` is a JSX control-flow primitive and must be used as `<{name} ...>` in JSX"
+    );
+    let msg_val = unsafe { qjs::JS_NewStringLen(cx, msg.as_ptr().cast(), msg.len() as _) };
+    let mut data = [msg_val];
+    unsafe {
+        let f = qjs::JS_NewCFunctionData(cx, Some(throw_control_flow), 1, 0, 1, data.as_mut_ptr());
+        qjs::JS_FreeValue(cx, msg_val);
+        f
+    }
+}
+
+unsafe extern "C" fn throw_control_flow(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    let msg = dom::string_arg(cx, unsafe { *data }).unwrap_or_default();
+    let cmsg = CString::new(msg).unwrap_or_default();
+    unsafe { qjs::JS_ThrowTypeError(cx, c"%s".as_ptr(), cmsg.as_ptr()) }
 }
 
 /// `value` (owned), export `export` of module `specifier`, with the

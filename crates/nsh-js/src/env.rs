@@ -1514,6 +1514,16 @@ pub(crate) const ELEMENTS: &[Item] = &[(
     ),
 )];
 
+/// Whether `name` is one of the environment / navigation / base-element re-exports
+/// handled directly by [`reexport`].
+pub(crate) fn has_reexport(name: &str) -> bool {
+    REEXPORTS
+        .iter()
+        .chain(ELEMENTS)
+        .chain(crate::navigation::EXPORTS)
+        .any(|(n, ..)| *n == name)
+}
+
 /// Value `name` a registry re-exports or names as native
 /// (`Registry::native_values`): [`REEXPORTS`], [`ELEMENTS`] and
 /// navigation's.

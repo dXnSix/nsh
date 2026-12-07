@@ -25,7 +25,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::Registry;
+use super::{PrimitiveKind, PrimitiveSpec, Registry};
 
 /// The version of the JSON format of a [`Description`]: bumped when a
 /// reader of the previous format would misread it. What such a reader
@@ -138,6 +138,8 @@ pub struct SetDescription {
     /// tells the toolchain two sets register one component
     /// ([`component_clash`]).
     pub component_types: Vec<ComponentTypeDescription>,
+    /// Compiled JSX primitives declared by this set (`Registry::primitive_*`).
+    pub primitives: Vec<PrimitiveSpec>,
 }
 
 /// A component a set registers, by its export and its Rust type.
@@ -278,6 +280,9 @@ impl SetDescription {
         for value in values.iter().chain(registry.native_value_names()) {
             add(value, ExportKind::Value);
         }
+        for primitive in registry.primitives() {
+            add(&primitive.export, ExportKind::Value);
+        }
         let strings = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
         Some(SetDescription {
             specifier: specifier.to_owned(),
@@ -316,6 +321,7 @@ impl SetDescription {
                 .iter()
                 .map(|c| ComponentTypeDescription::new(c.export.clone(), c.name))
                 .collect(),
+            primitives: registry.primitives().to_vec(),
         })
     }
 
@@ -362,6 +368,31 @@ impl SetDescription {
                 "name": c.name,
                 "type": c.rust_type,
             })).collect::<Vec<_>>(),
+            "primitives": self.primitives.iter().map(|p| match &p.kind {
+                PrimitiveKind::Host { tag, default_class } => json!({
+                    "export": p.export,
+                    "kind": "host",
+                    "tag": tag,
+                    "defaultClass": default_class,
+                }),
+                PrimitiveKind::List => json!({
+                    "export": p.export,
+                    "kind": "list",
+                }),
+                PrimitiveKind::Component(tag) => json!({
+                    "export": p.export,
+                    "kind": "component",
+                    "tag": tag,
+                }),
+                PrimitiveKind::If => json!({
+                    "export": p.export,
+                    "kind": "if",
+                }),
+                PrimitiveKind::Each => json!({
+                    "export": p.export,
+                    "kind": "each",
+                }),
+            }).collect::<Vec<_>>(),
         })
     }
 
@@ -470,6 +501,35 @@ impl SetDescription {
                     ))
                 })
                 .collect::<Result<Vec<_>, String>>()?,
+            primitives: match set.get("primitives") {
+                None => Vec::new(),
+                Some(_) => array(set, "primitives", &at)?
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let at = format!("{at}.primitives[{i}]");
+                        let p = object(p, &at)?;
+                        let export = string(p, "export", &at)?;
+                        let kind = match string(p, "kind", &at)?.as_str() {
+                            "host" => PrimitiveKind::Host {
+                                tag: string(p, "tag", &at)?,
+                                default_class: match p.get("defaultClass") {
+                                    Some(_) => string(p, "defaultClass", &at)?,
+                                    None => String::new(),
+                                },
+                            },
+                            "list" => PrimitiveKind::List,
+                            "component" => PrimitiveKind::Component(string(p, "tag", &at)?),
+                            "if" => PrimitiveKind::If,
+                            "each" => PrimitiveKind::Each,
+                            other => {
+                                return Err(format!("{at}.kind: unknown primitive kind {other:?}"));
+                            }
+                        };
+                        Ok(PrimitiveSpec { export, kind })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+            },
         })
     }
 }

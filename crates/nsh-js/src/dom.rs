@@ -163,6 +163,9 @@ struct NodeData {
     stamp: Option<crate::dev_source::Stamp>,
     /// The hot component instance it was made under (0: none).
     instance: u32,
+    /// Optional lowest-priority default Tailwind classes prepended to `class`
+    /// when this node was created via `host_component_with_default_class`.
+    default_class: Option<Box<str>>,
 }
 
 /// The renderer of `cx`.
@@ -801,6 +804,7 @@ fn new_node(cx: *mut JsContext, id: NodeId, text: bool, tag: Option<Tag>) -> JsV
         owner: reactive::owner_handle(cx),
         stamp: None,
         instance: crate::dev_source::current_instance(cx),
+        default_class: None,
     }));
     // SAFETY: a registered class; the opaque is the boxed data, freed by
     // the finalizer.
@@ -1676,6 +1680,29 @@ fn set_prop(
             return set_prop(cx, content, name, value, prev);
         }
         "tooltip" if followed(cx, name, value) => return bind_prop_with(cx, node, name, value),
+        "class" => {
+            // SAFETY: live node data; clone before any JS string read.
+            let default_class = unsafe { (*p).default_class.clone() };
+            if let Some(base) = default_class {
+                let extra = if unsafe { qjs::JS_IsString(value) } {
+                    string_arg(cx, value).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let combined: Box<str> = if extra.trim().is_empty() {
+                    base
+                } else {
+                    format!("{base} {extra}").into()
+                };
+                return dom(cx).push(
+                    cx,
+                    Op::SetProp {
+                        id,
+                        prop: nsh_core::Prop::Class(combined),
+                    },
+                );
+            }
+        }
         _ => {}
     }
     if name == "selectionMenu" {
@@ -4044,7 +4071,23 @@ pub(crate) fn handler(cx: *mut JsContext, id: NodeId, event: EventKind) -> Optio
 /// are as values. Their tags are made in place by the compiler; this is
 /// the path of `<C />` where `C` holds one.
 pub(crate) fn host_component(cx: *mut JsContext, tag: &str, children: bool) -> JsValue {
+    host_component_with_default_class(cx, tag, children, "")
+}
+
+/// Like [`host_component`], optionally prepending `default_class` at lowest priority
+/// before any user `class` prop on the created host element.
+pub(crate) fn host_component_with_default_class(
+    cx: *mut JsContext,
+    tag: &str,
+    children: bool,
+    default_class: &str,
+) -> JsValue {
     let name = new_string(cx, tag);
+    let base = if default_class.is_empty() {
+        UNDEFINED
+    } else {
+        new_string(cx, default_class)
+    };
     let mut data = [
         name,
         if children {
@@ -4052,11 +4095,13 @@ pub(crate) fn host_component(cx: *mut JsContext, tag: &str, children: bool) -> J
         } else {
             qjs::JS_FALSE
         },
+        base,
     ];
-    // SAFETY: the function keeps dups of `data`; ours is freed.
+    // SAFETY: the function keeps dups of `data`; ours are freed.
     unsafe {
-        let f = qjs::JS_NewCFunctionData(cx, Some(render_host), 1, 0, 2, data.as_mut_ptr());
+        let f = qjs::JS_NewCFunctionData(cx, Some(render_host), 1, 0, 3, data.as_mut_ptr());
         qjs::JS_FreeValue(cx, name);
+        qjs::JS_FreeValue(cx, base);
         f
     }
 }
@@ -4075,15 +4120,38 @@ unsafe extern "C" fn render_host(
     data: *mut JsValue,
 ) -> JsValue {
     let props = arg(argc, argv, 0);
-    // SAFETY: two data values (`host_component`).
-    let (tag, children) = unsafe { (*data, qjs::JS_ToBool(cx, *data.add(1)) == 1) };
+    // SAFETY: three data values (`host_component_with_default_class`).
+    let (tag, children, base) =
+        unsafe { (*data, qjs::JS_ToBool(cx, *data.add(1)) == 1, *data.add(2)) };
     let Some(tag) = string_arg(cx, tag).and_then(|t| Tag::from_name(&t)) else {
         return UNDEFINED;
+    };
+    let default_class = if unsafe { qjs::JS_IsString(base) } {
+        string_arg(cx, base).filter(|s| !s.is_empty())
+    } else {
+        None
     };
     let node = match create_host_element(cx, tag) {
         Ok(node) => node,
         Err(e) => return e,
     };
+    if let Some(base) = default_class {
+        let p = node_ptr(cx, node);
+        if !p.is_null() {
+            // SAFETY: live node data; store default classes before spreading props.
+            unsafe { (*p).default_class = Some(base.clone().into_boxed_str()) };
+            if let Err(e) = dom(cx).push(
+                cx,
+                Op::SetProp {
+                    id: unsafe { (*p).id },
+                    prop: nsh_core::Prop::Class(base.into_boxed_str()),
+                },
+            ) {
+                unsafe { qjs::JS_FreeValue(cx, node) };
+                return e;
+            }
+        }
+    }
     let skip: &[&str] = if children { &[] } else { &["children"] };
     let r = spread_except(cx, node, props, skip).and_then(|()| {
         if !children {

@@ -2259,6 +2259,42 @@ pub trait Styled: Sized {
         self.size(relative(1.0))
     }
 
+    /// Width hugging its content (`w-fit`).
+    fn w_fit(mut self) -> Self {
+        self.style().value(
+            StyleKey::Width,
+            PropertyValue::Dimension(taffy::Dimension::fit_content()),
+        );
+        self
+    }
+
+    /// Height hugging its content (`h-fit`).
+    fn h_fit(mut self) -> Self {
+        self.style().value(
+            StyleKey::Height,
+            PropertyValue::Dimension(taffy::Dimension::fit_content()),
+        );
+        self
+    }
+
+    /// Automatic width (`w-auto`).
+    fn w_auto(mut self) -> Self {
+        self.style().value(
+            StyleKey::Width,
+            PropertyValue::Dimension(taffy::Dimension::auto()),
+        );
+        self
+    }
+
+    /// Automatic height (`h-auto`).
+    fn h_auto(mut self) -> Self {
+        self.style().value(
+            StyleKey::Height,
+            PropertyValue::Dimension(taffy::Dimension::auto()),
+        );
+        self
+    }
+
     /// Width over height.
     fn aspect_ratio(mut self, ratio: impl IntoReactive<f32>) -> Self {
         self.style().bind_value(ratio, |s, ratio: f32| {
