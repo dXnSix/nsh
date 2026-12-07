@@ -436,19 +436,24 @@ fn EmbeddedTheme() -> impl nsh_core::element::IntoElement {
 
 /// Save actual NSH embeddings in both host appearances.
 fn embedding_screenshots(cx: &mut HeadlessAppContext, output: &Path) {
-    use nsh_core::platform::Appearance;
+    use nsh_core::{
+        color::rgb,
+        element::{ResolvedTokens, Token},
+        platform::Appearance,
+    };
 
-    // nshx: a theme document (the fork reads no `cssVars`), dark values in its `colorMode`.
-    let theme = r##"{
-        "tokens": {
-            "background": { "kind": "color", "value": "#f8fafc" },
-            "foreground": { "kind": "color", "value": "#172033" }
-        },
-        "modifiers": { "colorMode": { "default": "light", "contexts": {
-            "light": {}, "dark": { "background": "#141821", "foreground": "#edf2f7" } } } },
-        "resolutionOrder": ["colorMode"]
-    }"##;
-    for (name, appearance) in [("light", Appearance::Light), ("dark", Appearance::Dark)] {
+    let make_tokens = |bg: u32, fg: u32| {
+        let mut tokens = ResolvedTokens::new();
+        tokens.insert("background", Token::Color(rgb(bg).into()));
+        tokens.insert("foreground", Token::Color(rgb(fg).into()));
+        std::sync::Arc::new(tokens)
+    };
+    let light_tokens = make_tokens(0xf8fafc, 0x172033);
+    let dark_tokens = make_tokens(0x141821, 0xedf2f7);
+    for (name, appearance, tokens) in [
+        ("light", Appearance::Light, light_tokens),
+        ("dark", Appearance::Dark, dark_tokens),
+    ] {
         let (tx, rx) = futures_channel::oneshot::channel();
         let options = AppOptions {
             context: nsh_engine::EngineContext::default().with(LaidOut(Mutex::new(Some(tx)))),
@@ -464,7 +469,7 @@ fn embedding_screenshots(cx: &mut HeadlessAppContext, output: &Path) {
         cx.update(|cx| {
             window
                 .update(cx, |view, _, cx| {
-                    view.set_theme_json(Some(theme), cx).unwrap();
+                    view.set_tokens(tokens.clone(), cx);
                     view.set_appearance(appearance, cx);
                     view.load(App::Rust(Root::of::<EmbeddedTheme>()));
                 })

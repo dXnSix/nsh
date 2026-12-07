@@ -1297,11 +1297,11 @@ mod tests {
         let pkg = f.root.join("design-kit");
         fs::create_dir_all(&app).unwrap();
         fs::create_dir_all(pkg.join("src")).unwrap();
-        fs::create_dir_all(pkg.join("tokens")).unwrap();
+        fs::create_dir_all(pkg.join("assets/themes")).unwrap();
         fs::write(pkg.join("src/index.tsx"), "export const x = 1;").unwrap();
         fs::write(
-            pkg.join("tokens/default.theme.json"),
-            r##"{ "tokens": { "kit.bg": { "kind": "color", "value": "#ffffff" } } }"##,
+            pkg.join("assets/themes/tokens.json"),
+            r##"{ "kit": { "bg": { "$type": "color", "$value": "#ffffff" } } }"##,
         )
         .unwrap();
         fs::write(
@@ -1309,7 +1309,7 @@ mod tests {
             r#"{
                 "name": "design-kit",
                 "version": "0.1.0",
-                "tokens": "tokens/default.theme.json",
+                "tokens": "assets/themes/tokens.json",
                 "exports": { "design-kit": "src/index.tsx" }
             }"#,
         )
@@ -1335,7 +1335,7 @@ mod tests {
         assert_eq!(resolved.len(), 1);
         assert_eq!(
             resolved[0].locked.tokens.as_deref(),
-            Some("tokens/default.theme.json")
+            Some("assets/themes/tokens.json")
         );
 
         let lock = Lock::of(&resolved);
@@ -1346,7 +1346,7 @@ mod tests {
         let discovered = nsh_bundler::nshm::tokens(&app).unwrap();
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].0, "design-kit");
-        assert!(discovered[0].1.ends_with("tokens/default.theme.json"));
+        assert!(discovered[0].1.ends_with("assets/themes/tokens.json"));
         fs::remove_dir_all(&f.root).unwrap();
     }
 }
