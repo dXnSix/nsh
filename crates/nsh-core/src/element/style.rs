@@ -1183,6 +1183,12 @@ impl StyleRefinement {
         out
     }
 
+    /// Whether it holds the same declarations as `other`, not a copy.
+    #[cfg(test)]
+    pub(crate) fn shares_declarations(&self, other: &Self) -> bool {
+        matches!((&self.entries.0, &other.entries.0), (Some(a), Some(b)) if Rc::ptr_eq(a, b))
+    }
+
     /// Itself with no room kept past its declarations: what a view keeps of
     /// an element for as long as the element lives.
     pub(crate) fn shrunk(mut self) -> Self {
@@ -4483,6 +4489,17 @@ pub trait Styled: Sized {
     /// a line. A view's reaches the texts in it.
     fn text_pretty(mut self) -> Self {
         self.style().push(Declaration::Pretty);
+        self
+    }
+
+    /// How its texts' glyph edges are smoothed (`fontSmoothing`; classes
+    /// `antialiased` / `subpixel-antialiased`). A view's reaches the texts
+    /// in it.
+    fn font_smoothing(mut self, smoothing: crate::FontSmoothing) -> Self {
+        self.style().value(
+            StyleKey::FontSmoothing,
+            PropertyValue::FontSmoothing(Some(smoothing)),
+        );
         self
     }
 

@@ -1,12 +1,11 @@
 import { mount, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
-import { colorScheme, setColorScheme, setModifier } from "nsh";
+import { colorScheme, setColorScheme } from "nsh";
 import { Button, Card, colors, followColorScheme, Segmented, Toggle } from "..";
 
 /** Shows `scheme`, and the theme's values for it (its `colorMode` modifier). */
 function show(scheme: "light" | "dark") {
   setColorScheme(scheme);
-  setModifier("colorMode", scheme);
 }
 
 function App() {

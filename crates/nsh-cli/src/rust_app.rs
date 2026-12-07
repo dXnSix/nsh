@@ -487,9 +487,10 @@ pub(crate) fn may_make_web_view(app: &RustApp) -> bool {
 
 /// What the app's own Rust code may use that no bundle import tells
 /// about, by what a source file under one of its crates' directories
-/// spells: a web view (`WebView`, `web_view`, anywhere in a name), or the
-/// functions that make the rest, `load_sound`, `audio_player` and `video`
-/// (called, or named by a path). Its runner keeps their features then.
+/// spells: a web view (`WebView`, `web_view`, anywhere in a name), a GPU
+/// view (`gpu_view`), or the functions that make the rest, `load_sound`,
+/// `audio_player` and `video` (called, or named by a path). Its runner
+/// keeps their features then.
 /// Those count only as whole names, not the types they return: `Sound`
 /// and `Video` are common in other names (`Win32_SoundDevice`, an icon
 /// set's `Icon::Video`).
@@ -509,6 +510,7 @@ pub(crate) fn rust_code_use(app: &RustApp) -> crate::native_features::RustCodeUs
                 && let Ok(s) = std::fs::read_to_string(&path)
             {
                 found.web_view |= s.contains("WebView") || s.contains("web_view");
+                found.gpu_view |= s.contains("gpu_view");
                 for (before, name, after) in names(&s) {
                     let sound = name == "load_sound";
                     found.sound |= sound;
@@ -538,6 +540,138 @@ pub(crate) fn rust_code_use(app: &RustApp) -> crate::native_features::RustCodeUs
         read(dir, &mut found);
     }
     found
+}
+
+/// The platform crate features a Rust app's own code may need, by the
+/// names a source file under one of its crates' directories spells
+/// ([`rust_code_use`]'s reading): a name that, without case and
+/// underscores, has `shader`, `screentransition` or `screeneffect` (or
+/// is `gpuview`) keeps `shader`;
+/// `emojipicker` `emoji-picker`; `textview`, `markdown`, `math` or
+/// `richeditor` `math` and `highlight`; `editor` or `diffview` `editor`
+/// and `highlight`; `richeditor` `rich-editor`; `plot` or `chart` `plot`;
+/// `terminal` `term`; `websocket` and `updater` theirs. A name kept by
+/// mistake only keeps a feature; one missed leaves a component out of the
+/// package, so the list errs on keeping.
+pub(crate) fn rust_code_features(app: &RustApp) -> Vec<&'static str> {
+    fn read(dir: &Path, found: &mut Vec<&'static str>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            let name = e.file_name();
+            if path.is_dir() {
+                if name != "target" && !name.to_string_lossy().starts_with('.') {
+                    read(&path, found);
+                }
+            } else if path.extension().is_some_and(|x| x == "rs")
+                && let Ok(s) = std::fs::read_to_string(&path)
+            {
+                for word in s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                    for feature in code_name_features(word) {
+                        if !found.contains(feature) {
+                            found.push(feature);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for dir in &app.watched {
+        read(dir, &mut found);
+    }
+    found
+}
+
+/// The platform crate features a name in a Rust app's code may need
+/// ([`rust_code_features`]).
+fn code_name_features(word: &str) -> &'static [&'static str] {
+    let word: String = word
+        .chars()
+        .filter(|c| *c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let has = |part: &str| word.contains(part);
+    if has("richeditor") {
+        &["rich-editor", "editor", "highlight", "math"]
+    } else if has("textview") || has("markdown") || has("math") {
+        &["highlight", "math"]
+    } else if has("editor") || has("diffview") {
+        &["editor", "highlight"]
+    } else if has("shader") || word == "gpuview" || has("screentransition") || has("screeneffect") {
+        &["shader"]
+    } else if has("emojipicker") {
+        &["emoji-picker"]
+    } else if has("plot") || has("chart") {
+        &["plot"]
+    } else if has("terminal") {
+        &["term"]
+    } else if has("websocket") {
+        &["websocket"]
+    } else if has("updater")
+        || has("updateprompt")
+        || has("promptforupdate")
+        || has("updatepresenter")
+        || word == "packageversion"
+    {
+        &["updater"]
+    } else {
+        &[]
+    }
+}
+
+/// The features a Rust app's `nsh.json` keeps (`"features"`), which its
+/// package has whatever its code spells ([`rust_runner_features`]).
+static RUST_KEPT_FEATURES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Makes a Rust app's package keep `features` ([`RUST_KEPT_FEATURES`]).
+pub(crate) fn set_rust_kept_features(features: Vec<String>) {
+    *RUST_KEPT_FEATURES.lock().unwrap_or_else(|e| e.into_inner()) = features;
+}
+
+/// The cargo arguments that turn a Rust app's runner's (`rust-<platform>`)
+/// platform crate features on, on top of those the app's crates name
+/// (#3961): every feature [`rust_app_platform`] names for `nsh run`
+/// (`release` false), so development has every component, and for a
+/// package only those `code` says its Rust code may need
+/// ([`rust_code_features`]; Linux's `sound` when it may load one,
+/// [`rust_code_use`]) or `nsh.json` keeps ([`set_rust_kept_features`]). An app whose crates name the platform crate with
+/// only a few features (the `nsh init` template, [`rust_template_platform`])
+/// thus packages only what it uses.
+fn rust_runner_features(
+    platform: Platform,
+    release: bool,
+    code: impl FnOnce() -> (Vec<&'static str>, bool),
+) -> Vec<String> {
+    let krate = match platform {
+        Platform::Linux => "nsh-platform-linux",
+        Platform::MacOs => "nsh-platform-macos",
+        Platform::Windows => "nsh-platform-windows",
+        Platform::IphoneOs | Platform::IphoneSimulator | Platform::MacCatalyst => {
+            "nsh-platform-ios"
+        }
+        Platform::Tui | Platform::Gpui => return Vec::new(),
+    };
+    let all = rust_app_platform_features(krate);
+    let kept: Vec<&str> = if release {
+        let (used, sound) = code();
+        let kept = RUST_KEPT_FEATURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        all.into_iter()
+            .filter(|f| used.contains(f) || *f == "sound" && sound || kept.iter().any(|k| k == f))
+            .collect()
+    } else {
+        all
+    };
+    if kept.is_empty() {
+        return Vec::new();
+    }
+    let list: Vec<String> = kept.iter().map(|f| format!("{krate}/{f}")).collect();
+    vec!["--features".into(), list.join(",")]
 }
 
 /// The cargo arguments that turn web views on in a Rust app's runner
@@ -685,10 +819,58 @@ pub(crate) struct RustApp {
     /// The oldest Apple systems its packages declare, which its builds for
     /// them compile for ([`set_deployment_target`]).
     minimums: AppleMinimums,
+    /// Inputs from `nsh.json` for embedding simulated entitlements
+    /// (`__TEXT,__entitlements`) when linking iOS Simulator binaries.
+    ios_simulator: IosSimulatorConfig,
     /// Its Rust is nshm installed in `~/.nsh/nshms` only, which never
     /// change: its workspace is one every app with the same nshm shares
     /// ([`shared_workspace`]), built once, optimized throughout.
     shared: bool,
+}
+
+/// Inputs from `nsh.json` used to build simulated entitlements
+/// (`simulator.xcent`) for iOS Simulator binaries (`ios-host`, `ios-app`,
+/// `rust-ios`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct IosSimulatorConfig {
+    /// The app's bundle identifier for `ios-app` and `rust-ios` (from
+    /// `nsh.json` `"id"` or derived from the app's name/directory; overridden
+    /// by `nsh package --id`). `ios-host` always uses [`crate::run::BUNDLE_ID`].
+    app_id: String,
+    /// `nsh.json` `ios.entitlements`.
+    entitlements: serde_json::Map<String, serde_json::Value>,
+    /// `nsh.json` `links`, whose web hosts become `applinks:<host>` in
+    /// `com.apple.developer.associated-domains` for packaged simulator apps.
+    links: Option<serde_json::Value>,
+}
+
+impl IosSimulatorConfig {
+    /// Reads the app's simulator entitlement inputs from `nsh.json` (`config`),
+    /// deriving `app_id` from `entry` when `"id"` is omitted.
+    fn of(entry: &Path, config: Option<&serde_json::Value>) -> Self {
+        let mut minimal = crate::package::AppConfig::default();
+        minimal.id = config
+            .and_then(|c| c.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        minimal.name = config
+            .and_then(|c| c.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let app_id = crate::package::name_and_id(entry, &minimal).1;
+        let entitlements = config
+            .and_then(|c| c.get("ios"))
+            .and_then(|ios| ios.get("entitlements"))
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let links = config.and_then(|c| c.get("links")).cloned();
+        Self {
+            app_id,
+            entitlements,
+            links,
+        }
+    }
 }
 
 /// A crate of the app (`nsh.json` `"rust"`).
@@ -1372,6 +1554,39 @@ fn hack_spec(package: &serde_json::Value, node: Option<&serde_json::Value>) -> O
 /// only some platform crates have ([`rust_app_platform`]).
 pub(crate) const RUST_APP_PLATFORM: &str = ", default-features = false, features = [\"shader\", \"editor\", \"emoji-picker\", \"highlight\", \"math\", \"plot\", \"rich-editor\", \"term\", \"websocket\", \"updater\", \"svg\"]";
 
+/// The features [`rust_app_platform`] names for `platform`.
+fn rust_app_platform_features(platform: &str) -> Vec<&'static str> {
+    let own: &[&str] = match platform {
+        "nsh-platform-linux" => &["net", "sound"],
+        "nsh-platform-windows" => &["net"],
+        _ => &[],
+    };
+    let (_, list) = RUST_APP_PLATFORM
+        .split_once('[')
+        .expect("RUST_APP_PLATFORM lists features");
+    list.trim_end_matches(']')
+        .split(", ")
+        .map(|f| f.trim_matches('"'))
+        .chain(own.iter().copied())
+        .collect()
+}
+
+/// How the `nsh init` template's crate names the platform crate
+/// `platform`: only `svg` (an image's format depends on data, D-0695) and
+/// Linux's and Windows' `net` (`fetch` and remote images), as a TSX app's
+/// package keeps whatever it imports. `nsh run` turns every other feature
+/// on and a package those the app's code uses ([`rust_runner_features`]),
+/// so the editors, charts, shaders and the rest are not in every package
+/// (#3961).
+pub(crate) fn rust_template_platform(platform: &str) -> String {
+    match platform {
+        "nsh-platform-linux" | "nsh-platform-windows" => {
+            ", default-features = false, features = [\"svg\", \"net\"]".to_owned()
+        }
+        _ => ", default-features = false, features = [\"svg\"]".to_owned(),
+    }
+}
+
 /// [`RUST_APP_PLATFORM`] for the platform crate `platform` (Linux, macOS,
 /// Windows, iOS, Android), with the features only it has: `net` (HTTP on
 /// ureq) on Linux and Windows, whose `fetch` and remote images are not the
@@ -1553,12 +1768,16 @@ pub(crate) fn runner_only(entry: &Path) -> anyhow::Result<RustApp> {
     let nsh = nshx_tag::runner_nsh(nsh, &dir.join(".nsh/rust"))?;
     let watched = watched(&[], nsh.source());
     // A TSX app packaged from flags alone has no `nsh.json`: the runtime's.
-    let minimums = match nsh_bundler::app_dir::read(&dir.join("nsh.json")) {
-        Ok(text) => {
-            AppleMinimums::of(&serde_json::from_str(&text).context("nsh.json is not JSON")?)?
-        }
-        Err(_) => AppleMinimums::default(),
+    let manifest: Option<serde_json::Value> =
+        match nsh_bundler::app_dir::read(&dir.join("nsh.json")) {
+            Ok(text) => Some(serde_json::from_str(&text).context("nsh.json is not JSON")?),
+            Err(_) => None,
+        };
+    let minimums = match &manifest {
+        Some(config) => AppleMinimums::of(config)?,
+        None => AppleMinimums::default(),
     };
+    let ios_simulator = IosSimulatorConfig::of(&entry, manifest.as_ref());
     let app = RustApp {
         workspace: dir.join(".nsh/rust"),
         nsh,
@@ -1571,6 +1790,7 @@ pub(crate) fn runner_only(entry: &Path) -> anyhow::Result<RustApp> {
         unify: true,
         modules: Vec::new(),
         minimums,
+        ios_simulator,
         shared: false,
     };
     app.write_workspace()?;
@@ -1650,6 +1870,7 @@ pub(crate) fn of(
         dir,
     );
     let minimums = AppleMinimums::of(&config)?;
+    let ios_simulator = IosSimulatorConfig::of(&entry, Some(&config));
     // Only installed nshm, with a released or nightly nsh: nothing of the
     // build is the app's, so every app with these nshm shares it.
     let installed = nsh_bundler::nshm::installed_dir().and_then(|d| dunce::canonicalize(d).ok());
@@ -1688,6 +1909,7 @@ pub(crate) fn of(
         unify,
         modules: module_patches,
         minimums,
+        ios_simulator,
         shared,
     };
     app.write_workspace()?;
@@ -3064,21 +3286,52 @@ fn partial_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{name}.{}-{n}{PARTIAL}", std::process::id()))
 }
 
+/// Filename of the simulated entitlements property list written beside
+/// `build.rs` for iOS Simulator binaries (`__TEXT,__entitlements`).
+const SIMULATOR_ENTITLEMENTS_FILE: &str = "simulator.xcent";
+
+/// Which generated iOS binary package is being linked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IosBinary {
+    /// Development host (`ios-host`, `CFBundleIdentifier = com.longbridge.nsh.host`).
+    Host,
+    /// Packaged release runner (`ios-app`, `CFBundleIdentifier = app id`).
+    App,
+    /// Rust-root app runner (`rust-ios`, `CFBundleIdentifier = app id`).
+    RustApp,
+}
+
 /// Writes the `build.rs` of the generated package at `dir`: the crates'
-/// linker arguments (`[package.metadata.nsh.ios.linkerArgs]`), each one a
-/// `cargo:rustc-link-arg-bins` of the binary the package links.
+/// linker arguments (`[package.metadata.nsh.ios.linkerArgs]`), and when
+/// `simulator_entitlements` is true, the `-sectcreate __TEXT __entitlements`
+/// linker flags embedding [`SIMULATOR_ENTITLEMENTS_FILE`] in the binary.
 ///
 /// A build script is the only way to add an argument to the link of a binary
 /// from outside its own package: Cargo keeps a dependency's
 /// `rustc-link-arg` for that dependency's targets, and `target.<triple>`'s
 /// `rustflags` would replace the app's own `build.rustflags` and give every
 /// crate of the graph a new fingerprint.
-fn write_link_args(dir: &Path, args: &[String]) -> anyhow::Result<()> {
+fn write_link_args(
+    dir: &Path,
+    args: &[String],
+    simulator_entitlements: bool,
+) -> anyhow::Result<()> {
     let mut script = String::from(
-        "//! The linker arguments the app's crates declare (`[package.metadata.nsh.ios.linkerArgs]`),\n\
-         //! which the binary this package links takes (`cargo:rustc-link-arg-bins`).\n\
+        "//! The linker arguments the app's crates declare (`[package.metadata.nsh.ios.linkerArgs]`)\n\
+         //! and, for iOS Simulator targets, the simulated entitlements section\n\
+         //! (`cargo:rustc-link-arg-bins`).\n\
          fn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n",
     );
+    if simulator_entitlements {
+        script.push_str(&format!(
+            "    println!(\"cargo:rerun-if-changed={SIMULATOR_ENTITLEMENTS_FILE}\");\n\
+             \x20   let entitlements = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join({SIMULATOR_ENTITLEMENTS_FILE:?});\n\
+             \x20   for argument in [\"-Xlinker\", \"-sectcreate\", \"-Xlinker\", \"__TEXT\", \"-Xlinker\", \"__entitlements\", \"-Xlinker\"] {{\n\
+             \x20       println!(\"cargo:rustc-link-arg-bins={{argument}}\");\n\
+             \x20   }}\n\
+             \x20   println!(\"cargo:rustc-link-arg-bins={{}}\", entitlements.display());\n"
+        ));
+    }
     if !args.is_empty() {
         script.push_str(&format!(
             "    let arguments: &[&str] = &{args:?};\n    for argument in arguments {{\n        \
@@ -4037,10 +4290,11 @@ incremental = false
                 self.root_fn(&cfg, root),
             ),
         )?;
-        // The app's crates' linker arguments, written again before each
-        // build ([`RustApp::build_with`]).
-        if dir == "rust-ios" {
-            write_link_args(&ws.join(dir), &[])?;
+        // The app's crates' linker arguments and simulator entitlements are
+        // written before each build ([`RustApp::build_with`]); leave an
+        // existing script in place so repeated builds keep its mtime.
+        if dir == "rust-ios" && !ws.join(dir).join("build.rs").exists() {
+            write_link_args(&ws.join(dir), &[], false)?;
         }
         Ok(())
     }
@@ -4803,10 +5057,11 @@ opt-level = \"s\"
                 self.app_sets(&cfg)
             ),
         )?;
-        // The app's crates' linker arguments, written again before each
-        // build ([`RustApp::build_with`]).
-        if dir.starts_with("ios") {
-            write_link_args(&ws.join(dir), &[])?;
+        // The app's crates' linker arguments and simulator entitlements are
+        // written before each build ([`RustApp::build_with`]); leave an
+        // existing script in place so repeated builds keep its mtime.
+        if dir.starts_with("ios") && !ws.join(dir).join("build.rs").exists() {
+            write_link_args(&ws.join(dir), &[], false)?;
         }
         Ok(())
     }
@@ -4846,14 +5101,67 @@ opt-level = \"s\"
         self.build_with(Command::new(cargo()), &build)
     }
 
-    /// The directory of the generated `package` of `workspace` that links the
-    /// app's iOS binary, when it is one: the development host, the release
-    /// runner, or a Rust app's runner.
-    fn ios_link_args_dir(&self, workspace: &Path, package: &str) -> Option<PathBuf> {
-        ["ios-host", "ios-app", "rust-ios"]
-            .into_iter()
-            .find(|dir| self.bin(dir) == package)
-            .map(|dir| workspace.join(dir))
+    /// The generated iOS binary kind and directory of `package` in `workspace`,
+    /// when it is one: the development host, the release runner, or a Rust
+    /// app's runner.
+    fn ios_binary(&self, workspace: &Path, package: &str) -> Option<(IosBinary, PathBuf)> {
+        [
+            (IosBinary::Host, "ios-host"),
+            (IosBinary::App, "ios-app"),
+            (IosBinary::RustApp, "rust-ios"),
+        ]
+        .into_iter()
+        .find(|(_, dir)| self.bin(dir) == package)
+        .map(|(kind, dir)| (kind, workspace.join(dir)))
+    }
+
+    /// Writes `dir/build.rs` (and, for iOS Simulator triples only,
+    /// `dir/simulator.xcent`) for `kind` linked against `triple`.
+    ///
+    /// Keeping `simulator.xcent` inside the generated member directory lets
+    /// `BuiltOnce` hash its exact contents automatically and lets `build.rs`
+    /// track it with a portable `cargo:rerun-if-changed=simulator.xcent`.
+    fn prepare_ios_link_in(
+        &self,
+        dir: &Path,
+        kind: IosBinary,
+        triple: &str,
+        package_id: Option<&str>,
+        meta: &crate::module_meta::ModuleMeta,
+    ) -> anyhow::Result<()> {
+        let xcent = dir.join(SIMULATOR_ENTITLEMENTS_FILE);
+        if crate::apple::is_ios_simulator_triple(triple) {
+            let bundle_id = match kind {
+                IosBinary::Host => crate::run::BUNDLE_ID,
+                IosBinary::App | IosBinary::RustApp => {
+                    package_id.unwrap_or(&self.ios_simulator.app_id)
+                }
+            };
+            let mut raw = self.ios_simulator.entitlements.clone();
+            if matches!(kind, IosBinary::App | IosBinary::RustApp) {
+                crate::module_meta::under(&mut raw, &meta.ios_entitlements);
+            }
+            let mut entitlements = crate::apple::entitlements_from_map(&raw, ApplePlatform::Ios)?;
+            if matches!(kind, IosBinary::App | IosBinary::RustApp)
+                && let Some(links) = &self.ios_simulator.links
+            {
+                let mut config = crate::package::AppConfig::default();
+                config.links = Some(links.clone());
+                config.add_links_to_entitlements(&mut entitlements)?;
+            }
+            let simulated = crate::apple::simulator_entitlements(bundle_id, entitlements)?;
+            let mut xml = Vec::new();
+            plist::Value::Dictionary(simulated)
+                .to_writer_xml(&mut xml)
+                .context("encode iOS simulator entitlements")?;
+            let xml = String::from_utf8(xml).context("iOS simulator entitlements is UTF-8")?;
+            write(&xcent, &xml)?;
+            write_link_args(dir, &meta.ios_linker_args, true)?;
+        } else {
+            let _ = fs::remove_file(&xcent);
+            write_link_args(dir, &meta.ios_linker_args, false)?;
+        }
+        Ok(())
     }
 
     fn build_with(&self, mut cmd: Command, build: &Build<'_>) -> anyhow::Result<PathBuf> {
@@ -4872,16 +5180,22 @@ opt-level = \"s\"
             env::var_os(name).is_some()
         });
         // The crates declare what their frameworks' linkers need (`-ObjC` for
-        // a static framework's categories): the generated package that links
-        // the app's iOS binary takes them through its `build.rs`, which no
-        // other package's or platform's build reads.
+        // a static framework's categories), and iOS Simulator builds embed
+        // simulated entitlements (`__TEXT,__entitlements`) for Apple Keychain
+        // access: both reach the binary through its generated `build.rs`,
+        // which no other package's or platform's build reads.
         if let Some(triple) = triple
             && ApplePlatform::of_triple(Some(triple)) == Some(ApplePlatform::Ios)
-            && let Some(dir) = self.ios_link_args_dir(workspace, package)
+            && let Some((kind, dir)) = self.ios_binary(workspace, package)
         {
-            let args =
-                crate::module_meta::ios_linker_args(&self.workspace.join("Cargo.toml"), triple)?;
-            write_link_args(&dir, &args)?;
+            let meta =
+                crate::module_meta::for_ios_build(&self.workspace.join("Cargo.toml"), triple)?;
+            let package_id = PACKAGE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|identity| identity.id.clone());
+            self.prepare_ios_link_in(&dir, kind, triple, package_id.as_deref(), &meta)?;
         }
         cmd.arg("build")
             .arg("--manifest-path")
@@ -5100,7 +5414,15 @@ opt-level = \"s\"
             if release { "" } else { " (debug)" },
             crate::runtime::other_triple(platform, triple)
         );
-        let web_view = rust_runner_web_view(platform, || may_make_web_view(self));
+        let mut features = rust_runner_features(platform, release, || {
+            (rust_code_features(self), rust_code_use(self).sound)
+        });
+        features.extend(
+            rust_runner_web_view(platform, || may_make_web_view(self))
+                .into_iter()
+                .map(str::to_owned),
+        );
+        let features: Vec<&str> = features.iter().map(String::as_str).collect();
         self.build(
             &self.workspace,
             &self.bin(dir),
@@ -5110,7 +5432,7 @@ opt-level = \"s\"
             } else {
                 Profile::Dev
             },
-            &web_view,
+            &features,
             &what,
         )
     }
@@ -6523,6 +6845,102 @@ mod tests {
     }
 
     #[test]
+    fn rust_runners_turn_on_every_feature_in_development_and_used_ones_in_packages() {
+        use crate::runtime::Platform;
+        let unused = || -> (Vec<&'static str>, bool) { panic!("development reads no code") };
+        // `nsh run`: every feature the platform crate has of the list.
+        let dev = super::rust_runner_features(Platform::MacOs, false, unused);
+        assert_eq!(dev[0], "--features");
+        let all = super::rust_app_platform_features("nsh-platform-macos");
+        assert_eq!(
+            dev[1],
+            all.iter()
+                .map(|f| format!("nsh-platform-macos/{f}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(dev[1].contains("nsh-platform-macos/editor"), "{dev:?}");
+        let linux = super::rust_runner_features(Platform::Linux, false, unused);
+        assert!(linux[1].ends_with("nsh-platform-linux/net,nsh-platform-linux/sound"));
+        // A package: only what the code uses, of what the crate has.
+        assert!(super::rust_runner_features(Platform::MacOs, true, || (vec![], true)).is_empty());
+        assert_eq!(
+            super::rust_runner_features(Platform::MacOs, true, || (
+                vec!["plot", "net", "math"],
+                true
+            )),
+            [
+                "--features",
+                "nsh-platform-macos/math,nsh-platform-macos/plot"
+            ]
+        );
+        assert_eq!(
+            super::rust_runner_features(Platform::Linux, true, || (vec![], true)),
+            ["--features", "nsh-platform-linux/sound"]
+        );
+        // What `nsh.json` keeps, whatever the code spells.
+        super::set_rust_kept_features(vec!["math".into(), "js".into()]);
+        assert_eq!(
+            super::rust_runner_features(Platform::MacOs, true, || (vec![], false)),
+            ["--features", "nsh-platform-macos/math"]
+        );
+        super::set_rust_kept_features(Vec::new());
+        assert!(super::rust_runner_features(Platform::Tui, false, unused).is_empty());
+    }
+
+    #[test]
+    fn rust_code_names_keep_the_features_they_need() {
+        let case = |w: &str| super::code_name_features(w).to_vec();
+        assert!(case("text").is_empty());
+        assert!(case("View").is_empty());
+        assert_eq!(case("TextView"), ["highlight", "math"]);
+        assert_eq!(case("text_view"), ["highlight", "math"]);
+        assert_eq!(case("Editor"), ["editor", "highlight"]);
+        assert_eq!(case("diff_view"), ["editor", "highlight"]);
+        assert_eq!(
+            case("RichEditor"),
+            ["rich-editor", "editor", "highlight", "math"]
+        );
+        assert_eq!(case("gpu_view"), ["shader"]);
+        assert_eq!(case("ShaderEffect"), ["shader"]);
+        assert_eq!(case("screen_transition"), ["shader"]);
+        assert_eq!(case("emoji_picker"), ["emoji-picker"]);
+        assert_eq!(case("plot"), ["plot"]);
+        assert_eq!(case("Terminal"), ["term"]);
+        assert_eq!(case("WebSocket"), ["websocket"]);
+        assert_eq!(case("updater"), ["updater"]);
+        assert_eq!(case("prompt_for_update"), ["updater"]);
+        assert_eq!(case("UpdatePromptOptions"), ["updater"]);
+        assert_eq!(case("set_update_presenter"), ["updater"]);
+        assert_eq!(case("PackageVersion"), ["updater"]);
+
+        let dir =
+            std::env::temp_dir().join(format!("nsh-rust-code-features-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let native = dir.join("native");
+        std::fs::create_dir_all(native.join("src")).unwrap();
+        std::fs::create_dir_all(native.join("target")).unwrap();
+        std::fs::write(native.join("target/x.rs"), "Terminal::new()").unwrap();
+        std::fs::write(
+            native.join("src/lib.rs"),
+            "fn view() -> View { text(\"hi\") }",
+        )
+        .unwrap();
+        let app = app(&dir, &[("app_native", native.clone())], None);
+        assert!(super::rust_code_features(&app).is_empty());
+        std::fs::write(
+            native.join("src/lib.rs"),
+            "use nsh_base::text_view; plot(data)",
+        )
+        .unwrap();
+        assert_eq!(
+            super::rust_code_features(&app),
+            ["highlight", "math", "plot"]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn rust_app_platforms_name_only_features_they_have() {
         let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         for platform in [
@@ -6754,6 +7172,7 @@ mod tests {
                 "libA.a".to_owned(),
                 "-Wl,-rpath,/usr/lib/swift".to_owned(),
             ],
+            false,
         )
         .unwrap();
         let script = std::fs::read_to_string(dir.join("build.rs")).unwrap();
@@ -6767,11 +7186,27 @@ mod tests {
             script.contains("println!(\"cargo:rustc-link-arg-bins={argument}\");"),
             "{script}"
         );
-        // An empty list still writes the script: a package that linked
-        // arguments before must not keep them.
-        super::write_link_args(&dir, &[]).unwrap();
+        assert!(!script.contains("sectcreate"), "{script}");
+        assert!(!script.contains("simulator.xcent"), "{script}");
+        // Enabling simulator entitlements emits rerun-if-changed and
+        // `-sectcreate __TEXT __entitlements` using `CARGO_MANIFEST_DIR`.
+        super::write_link_args(&dir, &["-ObjC".to_owned()], true).unwrap();
+        let script = std::fs::read_to_string(dir.join("build.rs")).unwrap();
+        assert!(
+            script.contains("println!(\"cargo:rerun-if-changed=simulator.xcent\");"),
+            "{script}"
+        );
+        assert!(script.contains("\"-sectcreate\""), "{script}");
+        assert!(script.contains("\"__TEXT\""), "{script}");
+        assert!(script.contains("\"__entitlements\""), "{script}");
+        assert!(script.contains("env!(\"CARGO_MANIFEST_DIR\")"), "{script}");
+        assert!(script.contains("\"-ObjC\""), "{script}");
+        // An empty list without simulator entitlements still writes the script:
+        // a package that linked arguments before must not keep them.
+        super::write_link_args(&dir, &[], false).unwrap();
         let script = std::fs::read_to_string(dir.join("build.rs")).unwrap();
         assert!(!script.contains("let arguments"), "{script}");
+        assert!(!script.contains("sectcreate"), "{script}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -6793,14 +7228,271 @@ mod tests {
         let app = app(&dir, &[("app_native", native)], None);
         app.write_workspace().unwrap();
         let ws = dir.join(".nsh/rust");
-        for what in ["ios-host", "ios-app"] {
+        for (what, expected_kind) in [
+            ("ios-host", super::IosBinary::Host),
+            ("ios-app", super::IosBinary::App),
+        ] {
             let package = app.bin(what);
-            let dir = app.ios_link_args_dir(&ws, &package).unwrap();
+            let (kind, dir) = app.ios_binary(&ws, &package).unwrap();
+            assert_eq!(kind, expected_kind);
             assert!(dir.join("build.rs").is_file(), "{}", dir.display());
         }
         // A binary of another platform links no iOS arguments.
-        assert!(app.ios_link_args_dir(&ws, &app.bin("linux-host")).is_none());
+        assert!(app.ios_binary(&ws, &app.bin("linux-host")).is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Simulator builds embed a unified `.xcent` in `__TEXT,__entitlements`
+    /// with the right bundle ID per package kind, while physical iOS devices
+    /// and Mac Catalyst emit zero `-sectcreate` flags and remove stale `.xcent`.
+    #[test]
+    fn ios_simulator_link_embeds_entitlements_and_isolates_triples() {
+        let dir = std::env::temp_dir().join(format!("nsh-sim-entitlements-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let native = dir.join("native");
+        std::fs::create_dir_all(&native).unwrap();
+        let mut app = app(&dir, &[("app_native", native)], None);
+        app.ios_simulator = super::IosSimulatorConfig {
+            app_id: "com.acme.notes".to_owned(),
+            entitlements: serde_json::json!({
+                "com.apple.security.application-groups": ["group.com.acme.notes"],
+                "keychain-access-groups": ["TEAMID.com.acme.shared"]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            links: Some(serde_json::json!([{ "host": "notes.acme.com" }])),
+        };
+        let mut meta = crate::module_meta::ModuleMeta::default();
+        meta.ios_linker_args.push("-ObjC".to_owned());
+        meta.ios_entitlements
+            .insert("aps-environment".to_owned(), "development".into());
+
+        // 1. `ios-host` on arm64 simulator uses `com.longbridge.nsh.host`,
+        //    ignores `--id` overrides and package-only crate entitlements/links.
+        let host_dir = dir.join("ios-host");
+        app.prepare_ios_link_in(
+            &host_dir,
+            super::IosBinary::Host,
+            "aarch64-apple-ios-sim",
+            Some("com.override.ignored"),
+            &meta,
+        )
+        .unwrap();
+        let host_xcent = plist::Value::from_file(host_dir.join("simulator.xcent"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            host_xcent["application-identifier"].as_string(),
+            Some("FAKETEAMID.com.longbridge.nsh.host")
+        );
+        assert_eq!(
+            host_xcent["keychain-access-groups"],
+            plist::Value::Array(vec![
+                "TEAMID.com.acme.shared".into(),
+                "FAKETEAMID.com.longbridge.nsh.host".into(),
+            ])
+        );
+        assert_eq!(
+            host_xcent["com.apple.security.application-groups"],
+            plist::Value::Array(vec!["group.com.acme.notes".into()])
+        );
+        assert!(!host_xcent.contains_key("aps-environment"));
+        assert!(!host_xcent.contains_key("com.apple.developer.associated-domains"));
+        let host_script = fs::read_to_string(host_dir.join("build.rs")).unwrap();
+        assert!(host_script.contains("cargo:rerun-if-changed=simulator.xcent"));
+        assert!(host_script.contains("\"-sectcreate\""));
+        assert!(host_script.contains("\"-ObjC\""));
+
+        // 2. `ios-app` on x86_64 simulator uses `--id` override and merges
+        //    crate `ios.entitlements` + `links` associated domains.
+        let app_dir = dir.join("ios-app");
+        app.prepare_ios_link_in(
+            &app_dir,
+            super::IosBinary::App,
+            "x86_64-apple-ios",
+            Some("com.acme.override"),
+            &meta,
+        )
+        .unwrap();
+        let app_xcent = plist::Value::from_file(app_dir.join("simulator.xcent"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            app_xcent["application-identifier"].as_string(),
+            Some("FAKETEAMID.com.acme.override")
+        );
+        assert_eq!(
+            app_xcent["keychain-access-groups"],
+            plist::Value::Array(vec![
+                "TEAMID.com.acme.shared".into(),
+                "FAKETEAMID.com.acme.override".into(),
+            ])
+        );
+        assert_eq!(
+            app_xcent["aps-environment"].as_string(),
+            Some("development")
+        );
+        assert_eq!(
+            app_xcent["com.apple.developer.associated-domains"],
+            plist::Value::Array(vec!["applinks:notes.acme.com".into()])
+        );
+
+        // 3. `rust-ios` without `--id` uses `config.id`.
+        let rust_dir = dir.join("rust-ios");
+        app.prepare_ios_link_in(
+            &rust_dir,
+            super::IosBinary::RustApp,
+            "aarch64-apple-ios-sim",
+            None,
+            &meta,
+        )
+        .unwrap();
+        let rust_xcent = plist::Value::from_file(rust_dir.join("simulator.xcent"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            rust_xcent["application-identifier"].as_string(),
+            Some("FAKETEAMID.com.acme.notes")
+        );
+
+        // 4. Device (`aarch64-apple-ios`) and Mac Catalyst (`*-apple-ios-macabi`)
+        //    must NEVER embed `-sectcreate` and must delete any stale `.xcent`.
+        for non_sim in [
+            "aarch64-apple-ios",
+            "aarch64-apple-ios-macabi",
+            "x86_64-apple-ios-macabi",
+        ] {
+            // Seed a stale simulator.xcent first.
+            app.prepare_ios_link_in(
+                &app_dir,
+                super::IosBinary::App,
+                "aarch64-apple-ios-sim",
+                None,
+                &meta,
+            )
+            .unwrap();
+            assert!(app_dir.join("simulator.xcent").exists());
+
+            app.prepare_ios_link_in(&app_dir, super::IosBinary::App, non_sim, None, &meta)
+                .unwrap();
+            assert!(
+                !app_dir.join("simulator.xcent").exists(),
+                "{non_sim} left simulator.xcent behind"
+            );
+            let script = fs::read_to_string(app_dir.join("build.rs")).unwrap();
+            assert!(
+                !script.contains("sectcreate") && !script.contains("simulator.xcent"),
+                "{non_sim} emitted simulator entitlements in build.rs:\n{script}"
+            );
+            assert!(script.contains("\"-ObjC\""), "{non_sim} dropped linkerArgs");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Changing the app's `id`/`--id` or `ios.entitlements` updates
+    /// `simulator.xcent` inside the member directory and invalidates
+    /// [`BuiltOnce`]'s fingerprint so the binary is re-linked.
+    #[test]
+    fn built_once_invalidates_when_simulator_entitlements_change() {
+        let base =
+            std::env::temp_dir().join(format!("nsh-built-once-sim-ent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let member = ws.join("ios-app");
+        fs::create_dir_all(&member).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"ios-app\"]\n",
+        )
+        .unwrap();
+        fs::write(ws.join("Cargo.lock"), "").unwrap();
+        fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"ios-app\"\nversion = \"0.0.0\"\n",
+        )
+        .unwrap();
+        fs::write(member.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let mut app = app(&base, &[], None);
+        app.ios_simulator.app_id = "com.acme.alpha".to_owned();
+        let meta = crate::module_meta::ModuleMeta::default();
+
+        let mut cmd = Command::new("cargo");
+        cmd.args([
+            "build",
+            "-p",
+            "ios-app",
+            "--target",
+            "aarch64-apple-ios-sim",
+        ]);
+        let binary = base.join("ios-app-bin");
+        fs::write(&binary, b"binary-v1").unwrap();
+
+        app.prepare_ios_link_in(
+            &member,
+            super::IosBinary::App,
+            "aarch64-apple-ios-sim",
+            None,
+            &meta,
+        )
+        .unwrap();
+        let once_v1 = BuiltOnce::of_in(&ws, "ios-app", &cmd, None).unwrap();
+        once_v1.record(&binary);
+        assert_eq!(once_v1.built(), Some(dunce::canonicalize(&binary).unwrap()));
+
+        // Identical inputs keep the cache warm.
+        app.prepare_ios_link_in(
+            &member,
+            super::IosBinary::App,
+            "aarch64-apple-ios-sim",
+            None,
+            &meta,
+        )
+        .unwrap();
+        let once_same = BuiltOnce::of_in(&ws, "ios-app", &cmd, None).unwrap();
+        assert_eq!(once_same.fingerprint, once_v1.fingerprint);
+        assert_eq!(
+            once_same.built(),
+            Some(dunce::canonicalize(&binary).unwrap())
+        );
+
+        // Changing `--id` updates `simulator.xcent` and invalidates BuiltOnce.
+        app.prepare_ios_link_in(
+            &member,
+            super::IosBinary::App,
+            "aarch64-apple-ios-sim",
+            Some("com.acme.beta"),
+            &meta,
+        )
+        .unwrap();
+        let once_new_id = BuiltOnce::of_in(&ws, "ios-app", &cmd, None).unwrap();
+        assert_ne!(once_new_id.fingerprint, once_v1.fingerprint);
+        assert_eq!(once_new_id.built(), None);
+
+        // Changing `ios.entitlements` also invalidates BuiltOnce.
+        app.ios_simulator.entitlements.insert(
+            "com.apple.security.application-groups".to_owned(),
+            serde_json::json!(["group.com.acme.alpha"]),
+        );
+        app.prepare_ios_link_in(
+            &member,
+            super::IosBinary::App,
+            "aarch64-apple-ios-sim",
+            None,
+            &meta,
+        )
+        .unwrap();
+        let once_new_ent = BuiltOnce::of_in(&ws, "ios-app", &cmd, None).unwrap();
+        assert_ne!(once_new_ent.fingerprint, once_v1.fingerprint);
+        assert_ne!(once_new_ent.fingerprint, once_new_id.fingerprint);
+        assert_eq!(once_new_ent.built(), None);
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// What `nsh.json`'s `"watch"` names is out of the watcher's events.
@@ -6889,6 +7581,13 @@ mod tests {
                 ..Default::default()
             }
         );
+        assert_eq!(
+            case("nsh_core::element::gpu_view().renderer(make)"),
+            RustCodeUse {
+                gpu_view: true,
+                ..Default::default()
+            }
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -6910,6 +7609,10 @@ mod tests {
             unify: true,
             modules: Vec::new(),
             minimums: crate::apple::AppleMinimums::default(),
+            ios_simulator: super::IosSimulatorConfig {
+                app_id: "com.example.app".to_owned(),
+                ..Default::default()
+            },
             shared: false,
         }
     }

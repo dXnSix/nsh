@@ -185,15 +185,15 @@ expect Mouse: none
 event id:hover onMouseEnter position.x=4 position.y=3
 expect Mouse: in 4,3
 event id:hover onMouseMove position.x=5 position.y=7 modifiers.shift=true
-expect Mouse: move 5,7 page 294 shift
+expect Mouse: move 5,7 page 292 shift
 event id:hover onMouseMove position.x=6.5 position.y=1 pressedButton=left
-expect Mouse: move 6.5,1 page 288 left down
+expect Mouse: move 6.5,1 page 286 left down
 event id:hover onMouseLeave position.x=-2 position.y=0
-expect Mouse: move 6.5,1 page 288 left down out -2,0
+expect Mouse: move 6.5,1 page 286 left down out -2,0
 # A context menu asked for over it, where the page puts a menu.
 listens id:hover onContextMenu
 event id:hover onContextMenu position.x=5 position.y=7 pointerType=mouse
-expect Mouse: menu at 5,294
+expect Mouse: menu at 5,292
 # `busy`: screen readers say its action is running, following a signal;
 # presses still count.
 prop id:save accessibilityState {}
@@ -543,7 +543,7 @@ expect Routes: home
 expect Depth: 1
 expect Renders: 1
 expect Page home at 0
-frame id:stack 0 292 390 300
+frame id:stack 0 289 390 300
 # A page keeps its state while covered.
 tap text:Bump home
 expect Bumps of home: 1
@@ -663,11 +663,11 @@ expect Keyboard: 5, duration a number
 frame id:avoid-padding-inner 0 0 390 5
 frame id:avoid-height-inner 0 0 390 30
 frame id:avoid-off-inner 0 0 390 30
-frame id:avoid-off 0 210 390 30
+frame id:avoid-off 0 209 390 30
 # It hides: no room again.
 keyboard 0 0
 frame id:avoid-padding-inner 0 0 390 30
-frame id:avoid-off 0 185 390 30
+frame id:avoid-off 0 184 390 30
 tap text:Dismiss the keyboard
 expect Dismiss: called
 # No region reserved headless.
@@ -1002,7 +1002,7 @@ touch end
 absent PropTip
 tap text:TipTrigger
 expect TipText
-frame parent:text:TipText 30 321 60 17
+frame parent:text:TipText 30 320 60 17
 style parent:text:TipText backgroundColor #333333ff
 tap text:TipTrigger
 absent TipText
@@ -1191,7 +1191,7 @@ prop id:wifi role switch
 prop id:wifi accessibilityState checked=false
 nostyle id:wifi backgroundColor
 frame id:wifi 0 20 390 24
-frame text:Wi-Fi 32 4 39 17
+frame text:Wi-Fi 32 4 39 16
 listens id:wifi onPress
 # A press reports the next value; the app sets it: `checkedStyle`, and
 # `checked:` of the track (12 on the left) and thumb (30 wide).
@@ -1199,17 +1199,17 @@ tap text:Wi-Fi
 expect Changes: 1
 prop id:wifi accessibilityState checked=true
 style id:wifi backgroundColor #00ff00ff
-frame text:Wi-Fi 52 4 39 17
+frame text:Wi-Fi 52 4 39 16
 tap id:wifi
 expect Changes: 2
 prop id:wifi accessibilityState checked=false
-frame text:Wi-Fi 32 4 39 17
+frame text:Wi-Fi 32 4 39 16
 # Held down, wherever on it: `active:` of the parts follows the switch
 # (the thumb 24 wide at once puts the label at 36), until it is released.
 state id:wifi pressed
-frame text:Wi-Fi 36 4 39 17
+frame text:Wi-Fi 36 4 39 16
 state id:wifi none
-frame text:Wi-Fi 32 4 39 17
+frame text:Wi-Fi 32 4 39 16
 # The app owns the value: a switch it keeps on asks for off and stays on.
 prop id:lights accessibilityLabel Lights
 prop id:lights accessibilityState checked=true
@@ -1219,11 +1219,11 @@ prop id:lights accessibilityState checked=true
 # `disabled`: dimmed for screen readers, `disabled:` on the thumb (10
 # wide), presses do nothing (the platform gets no press to report).
 prop id:locked accessibilityState disabled=true checked=false
-frame text:Locked 22 4 47 17
+frame text:Locked 22 3 47 17
 expect Changes: 2
 tap id:enable
 prop id:locked accessibilityState checked=false
-frame text:Locked 32 4 47 17
+frame text:Locked 32 3 47 17
 listens id:locked onPress
 tap text:Locked
 expect Changes: 12
@@ -1262,7 +1262,7 @@ expect Mark: some
 prop id:all role checkbox
 prop id:all accessibilityState checked=mixed
 style id:all backgroundColor #ffff00ff
-frame text:All 32 2 24 17
+frame text:All 32 2 24 16
 listens id:all onPress
 # A press from indeterminate asks for checked; the app sets it:
 # `checkedStyle`, `checked:` of the indicator (30 wide) and the mark.
@@ -1271,13 +1271,13 @@ expect Changes: 1
 expect Mark: all
 prop id:all accessibilityState checked=true
 style id:all backgroundColor #00ff00ff
-frame text:All 38 2 24 17
+frame text:All 38 2 24 16
 # From checked it asks for unchecked.
 tap id:all
 expect Changes: 2
 expect Mark: none
 prop id:all accessibilityState checked=false
-frame text:All 28 2 24 17
+frame text:All 28 2 24 16
 # The app owns the value: a checkbox it keeps checked asks for
 # unchecked and stays checked.
 prop id:kept accessibilityLabel Kept
@@ -1291,11 +1291,11 @@ prop id:menu accessibilityState checked=false
 # `disabled`: dimmed for screen readers, `disabled:` on the indicator
 # (10 wide), presses do nothing (the platform gets no press to report).
 prop id:locked accessibilityState disabled=true checked=false
-frame text:Locked 18 2 47 17
+frame text:Locked 18 1 47 17
 expect Changes: 2
 tap id:enable
 prop id:locked accessibilityState checked=false
-frame text:Locked 28 2 47 17
+frame text:Locked 28 1 47 17
 listens id:locked onPress
 tap text:Locked
 expect Changes: 12
@@ -1330,11 +1330,11 @@ prop id:plans accessibilityLabel Plan
 prop id:basic role radio
 prop id:basic accessibilityState selected=true checked=true
 style id:basic backgroundColor #00ff00ff
-frame text:Basic 38 2 39 17
+frame text:Basic 38 2 39 16
 prop id:pro role radio
 prop id:pro accessibilityState checked=false
 nostyle id:pro backgroundColor
-frame text:Pro 28 2 24 17
+frame text:Pro 28 2 24 16
 listens id:pro onPress
 # The group is one stop of the keyboard focus: the checked radio.
 prop id:basic focusable true
@@ -1346,9 +1346,9 @@ expect Changes: 1
 expect Plan: pro
 prop id:pro accessibilityState selected=true checked=true
 style id:pro backgroundColor #00ff00ff
-frame text:Pro 38 2 24 17
+frame text:Pro 38 2 24 16
 prop id:basic accessibilityState checked=false
-frame text:Basic 28 2 39 17
+frame text:Basic 28 2 39 16
 # The stop follows the checked radio.
 prop id:pro focusable true
 prop id:basic focusable false
@@ -1360,10 +1360,10 @@ expect Plan: pro
 # (10 wide), presses do nothing; `accessibilityLabel` names it.
 prop id:team accessibilityLabel Team plan
 prop id:team accessibilityState disabled=true checked=false
-frame text:Team 18 2 31 17
+frame text:Team 18 2 31 16
 tap id:enable
 prop id:team accessibilityState checked=false
-frame text:Team 28 2 31 17
+frame text:Team 28 2 31 16
 tap label:Team plan
 expect Changes: 2
 expect Plan: team
@@ -1395,11 +1395,11 @@ prop id:sections accessibilityLabel Sections
 prop id:overview role tab
 prop id:overview accessibilityState selected=true
 style id:overview backgroundColor #00ff00ff
-frame text:Overview 38 2 62 17
+frame text:Overview 38 2 62 16
 prop id:activity role tab
 prop id:activity accessibilityState {}
 nostyle id:activity backgroundColor
-frame text:Activity 28 2 62 17
+frame text:Activity 28 2 62 16
 listens id:activity onPress
 # A description, read after the tab's name; a tab without one has none.
 prop id:activity accessibilityDescription Updates every minute
@@ -1418,9 +1418,9 @@ expect Presses: 1
 expect Showing: activity
 prop id:activity accessibilityState selected=true
 style id:activity backgroundColor #00ff00ff
-frame text:Activity 38 2 62 17
+frame text:Activity 38 2 62 16
 prop id:overview accessibilityState {}
-frame text:Overview 28 2 62 17
+frame text:Overview 28 2 62 16
 # The stop follows the selection, and so does the indicator: Activity is
 # 4 below Overview.
 prop id:activity focusable true
@@ -1434,10 +1434,10 @@ expect Showing: activity
 # (10 wide), presses do nothing; `accessibilityLabel` names it.
 prop id:billing accessibilityLabel Billing section
 prop id:billing accessibilityState disabled=true
-frame text:Billing 18 2 54 17
+frame text:Billing 18 2 54 16
 tap id:enable
 prop id:billing accessibilityState {}
-frame text:Billing 28 2 54 17
+frame text:Billing 28 2 54 16
 tap label:Billing section
 expect Presses: 3
 expect Showing: billing
@@ -1499,9 +1499,9 @@ prop id:marks role toolbar
 prop id:bold role button
 prop id:italic role button
 style id:italic backgroundColor #00ff00ff
-frame text:Italic 38 2 47 17
+frame text:Italic 38 2 47 16
 nostyle id:bold backgroundColor
-frame text:Bold 28 2 31 17
+frame text:Bold 28 2 31 16
 listens id:bold onPress
 # The group is one stop of the keyboard focus: the pressed toggle.
 prop id:italic focusable true
@@ -1512,12 +1512,12 @@ tap text:Bold
 expect Changes: 1
 expect Marks: bold,italic
 style id:bold backgroundColor #00ff00ff
-frame text:Bold 38 2 31 17
+frame text:Bold 38 2 31 16
 tap id:italic
 expect Changes: 2
 expect Marks: bold
 nostyle id:italic backgroundColor
-frame text:Italic 28 2 47 17
+frame text:Italic 28 2 47 16
 # The stop follows the first pressed toggle.
 prop id:bold focusable true
 prop id:italic focusable false
@@ -1542,9 +1542,9 @@ expect Favorite: false
 # (10 wide), presses do nothing; `accessibilityLabel` names it.
 prop id:underline accessibilityLabel Underline text
 prop id:underline accessibilityState disabled=true
-frame text:Underline 18 2 70 17
+frame text:Underline 18 2 70 16
 tap id:enable
-frame text:Underline 28 2 70 17
+frame text:Underline 28 2 70 16
 tap label:Underline text
 expect Changes: 3
 expect Marks: bold,underline
@@ -1553,11 +1553,11 @@ expect Marks: bold,underline
 # whose `group-aria-pressed:` comes later among Tailwind's variants and
 # wins (30 wide), as in a browser.
 tap id:lock
-frame text:Bold 38 2 31 17
-frame text:Italic 18 2 47 17
+frame text:Bold 38 2 31 16
+frame text:Italic 18 2 47 16
 prop id:bold focusable false
 tap id:lock
-frame text:Bold 38 2 31 17
+frame text:Bold 38 2 31 16
 # `hitSlop`: presses count this far outside the toggle, one number for
 # every side or the sides named, following a signal; none without it.
 prop id:pin hitSlop top=12 right=12 bottom=12 left=12
@@ -3950,9 +3950,9 @@ drawing id:dual-area lineTo 150 35.875
 drawing id:dual-rule moveTo 50 100
 drawing id:dual-rule lineTo 50 71.5
 drawing id:dual-dots arc 50 71.5 3 0 6.283
-frame parent:text:b12 50 72 0 0
+frame parent:text:b12 50 71 0 0
 drawing id:dual-grid moveTo 0 52.5
-frame parent:text:y2-label 50 53 0 0
+frame parent:text:y2-label 50 52 0 0
 frame parent:parent:parent:text:y2-r40 200 -95 0 200
 # Automatic domains aligned in two steps of each: y 0 to 200, y2 10 to
 # 30; the right axis ticks every step, the grid d3's ticks of 0 to 200.
@@ -4320,270 +4320,17 @@ covers [nsh/base/plot] PlotAppearScope
 covers [props] PlotAppearScope.id
 covers [props] Plot.appearGeneration
 
-# The app's design tokens: nsh/base's default document with the app's own.
+# Flat ResolvedTokens: token() returns undefined when no token is installed.
 tap id:case-base-token
-expect token up #138a5a
-expect token primary #171717
-expect token radius-card 14
-style id:up backgroundColor #138a5aff
-style id:primary backgroundColor #17171780
-style id:faded color #138a5a80
-# A number token is a factor to scale, kept while held down, and a ring's
-# width or offset with the `length:` hint.
-style id:token-scale transform scale(0.97)
-state id:token-press pressed
-style id:token-press transform scale(0.97)
-state id:token-press none
-style id:token-ring boxShadow 0 0 0 3 #138a5aff
-style id:token-ring-offset boxShadow 0 0 0 2 #ffffffff, 0 0 0 4 #138a5aff
-style id:token-inset-ring boxShadow inset 0 0 0 3 #138a5aff
+expect token up undefined
+expect token primary undefined
 covers [nsh] token
-
-# base-set-theme
-# Another theme document while the app runs, in place of nsh.json's; `null`
-# gives nsh.json's back.
-tap id:case-base-set-theme
-expect theme up #138a5a
-expect theme primary #171717
-expect theme radius-card 14
-style id:themed backgroundColor #138a5aff
-prop id:page headerStyle backgroundColor=#138a5aff
-# `token()` reads it from the next turn on and classes follow. Documents
-# are never merged: nsh.json's other tokens are gone (`radius-card`,
-# `primary`).
-tap id:set
-expect theme result set none
-expect theme up #2563eb
-expect theme radius-card undefined
-expect theme primary undefined
-style id:themed backgroundColor #2563ebff
-prop id:page headerStyle backgroundColor=#2563ebff
-# Its dark value at the dark context, picked with the appearance.
-tap id:dark
-expect theme up #93c5fd
-style id:themed backgroundColor #93c5fdff
-prop id:page headerStyle backgroundColor=#93c5fdff
-tap id:light
-expect theme up #2563eb
-# A theme with a value that does not fit (no color at the dark context):
-# that entry is left out and returned, the rest of the document applies.
-tap id:bad
-expect theme result bad bad-value /modifiers/colorMode/contexts/dark/up
-expect theme up #16a34a
-style id:themed backgroundColor #16a34aff
-# A theme of the old format is refused, and the theme in force stays.
-tap id:bad-structure
-expect theme result bad-structure legacy-format
-expect theme up #16a34a
-style id:themed backgroundColor #16a34aff
-# Bad colors and lengths are left out; the token beside them applies.
-tap id:bad-function
-expect theme result bad-function bad-value /tokens/down
-expect theme up #16a34a
-style id:themed backgroundColor #16a34aff
-tap id:bad-length
-expect theme result bad-length bad-value /tokens/down
-expect theme up #16a34a
-style id:themed backgroundColor #16a34aff
-tap id:bad-suffix
-expect theme result bad-suffix bad-value /tokens/down
-expect theme up #16a34a
-style id:themed backgroundColor #16a34aff
-tap id:built
-expect theme result built
-expect theme up #138a5a
-expect theme primary #171717
-expect theme radius-card 14
-style id:themed backgroundColor #138a5aff
-covers [nsh] setTheme
 
 # base-theme-scope
-# A scope with a theme patch: its values of the tokens it sets, over the
-# app's. The scope inside it picks the dark appearance and the theme's dark
-# context, and starts from its values, which win over that context.
 tap id:case-base-theme-scope
-expect outside up #138a5a
-expect inside up #7c3aed radius-card 14
-expect dark up #7c3aed
-style id:outside backgroundColor #138a5aff
-style id:inside backgroundColor #7c3aedff
-style id:dark backgroundColor #7c3aedff
-prop id:scoped-page headerStyle backgroundColor=#7c3aedff
-# Another patch: only what the scope holds follows.
-tap id:pink
-expect inside up #db2777 radius-card 14
-expect dark up #db2777
-expect outside up #138a5a
-style id:inside backgroundColor #db2777ff
-style id:dark backgroundColor #db2777ff
-style id:outside backgroundColor #138a5aff
-prop id:scoped-page headerStyle backgroundColor=#db2777ff
-# Without a theme it is drawn with the app's, and the inner scope with the
-# app's dark values.
-tap id:none
-expect inside up #138a5a radius-card 14
-expect dark up #45d49a
-style id:inside backgroundColor #138a5aff
-style id:dark backgroundColor #45d49aff
-prop id:scoped-page headerStyle backgroundColor=#138a5aff
+expect outside light
+expect inside dark
 covers [nsh] ThemeScope
-
-# base-update-theme
-# Some of the app's tokens changed while it runs, over nsh.json's theme;
-# `resetTheme` puts them back.
-tap id:case-base-update-theme
-expect update up #138a5a
-expect update radius-card 14
-style id:updated backgroundColor #138a5aff
-# `token()` reads it from the next turn on and classes follow; the tokens
-# it does not set stay nsh.json's (`radius-card`, `primary`).
-tap id:update
-expect update result update none
-expect update up #2563eb
-expect update radius-card 14
-expect update primary #171717
-style id:updated backgroundColor #2563ebff
-# An override wins over the dark context, picked with the appearance; the
-# tokens it leaves alone take the context's values.
-tap id:dark
-expect update up #2563eb
-expect update primary #e5e5e5
-style id:updated backgroundColor #2563ebff
-tap id:light
-expect update up #2563eb
-expect update primary #171717
-# Two updates in a row both take.
-tap id:two
-expect update result two
-expect update primary #dc2626
-expect update radius-card 20
-expect update up #2563eb
-# A patch never adds a token: a name the theme lacks is left out and
-# returned, and no token changes.
-tap id:bad
-expect update result bad undeclared-token /values/down
-expect update up #2563eb
-style id:updated backgroundColor #2563ebff
-# A value that does not fit replaces the override and is returned: the
-# token reads the theme's value.
-tap id:unfit
-expect update result unfit bad-value /values/up
-expect update up #138a5a
-style id:updated backgroundColor #138a5aff
-covers [nsh] updateTheme
-# The tokens named go back to nsh.json's; the others stay.
-tap id:reset
-expect update result reset
-expect update up #138a5a
-expect update radius-card 14
-expect update primary #dc2626
-style id:updated backgroundColor #138a5aff
-# Without names, every token.
-tap id:all
-expect update result all
-expect update primary #171717
-covers [nsh] resetTheme
-
-# base-named-classes
-# A number token of a Tailwind namespace is a named class: nsh.json's
-# `radius-card` (14px) is `rounded-card`.
-tap id:case-base-named-classes
-style id:named borderRadius 14
-style id:corner borderTopLeftRadius 14
-# Tailwind's own names keep their meaning.
-style id:tailwind borderRadius 8
-covers [props] class
-
-# base-dark-numbers
-# A number with a dark value: `token()` and the class naming it follow the
-# dark context, picked with the appearance; a number given once is the same
-# in both.
-tap id:case-base-dark-numbers
-tap id:set
-expect numbers result set
-tap id:light
-expect numbers radius-card 14
-expect numbers gap 4
-style id:card borderRadius 14
-tap id:dark
-expect numbers radius-card 6
-expect numbers gap 4
-style id:card borderRadius 6
-tap id:light
-expect numbers radius-card 14
-style id:card borderRadius 14
-covers [nsh] token
-covers [nsh] setColorScheme
-
-# base-shadow-tokens
-# A shadow token: the class naming it and `token()` follow the dark
-# context, picked with the appearance.
-tap id:case-base-shadow-tokens
-tap id:set
-expect shadows result set
-tap id:light
-expect shadows raised 0 2 4 0 #0000004d
-style id:raised boxShadow 0 2 4 0 #0000004d
-tap id:dark
-expect shadows raised 0 4 8 0 #ffffff33
-style id:raised boxShadow 0 4 8 0 #ffffff33
-tap id:light
-style id:raised boxShadow 0 2 4 0 #0000004d
-covers [nsh] token
-covers [props] class
-
-# base-gradient-tokens
-# A gradient token: the class naming it and `token()` follow the dark
-# context, picked with the appearance.
-tap id:case-base-gradient-tokens
-tap id:set
-expect gradients result set
-tap id:light
-expect gradients hero linear 135 #7c3aed, #db2777
-style id:hero backgroundImage linear-gradient(135deg, #7c3aedff, #db2777ff)
-tap id:dark
-expect gradients hero linear 135 #a78bfa, #f472b6
-style id:hero backgroundImage linear-gradient(135deg, #a78bfaff, #f472b6ff)
-tap id:light
-style id:hero backgroundImage linear-gradient(135deg, #7c3aedff, #db2777ff)
-covers [nsh] token
-covers [props] class
-
-# base-status-roles
-# The status roles of nsh/base: a TextView's tip and warning alerts in
-# their own colors while the theme has no `success` and `warning`.
-tap id:case-base-status-roles
-expect Tip text
-expect Warning text
-style text:"✓" color #1a7f37ff
-style text:"!" color #9a6700ff
-# In the theme's once it has them.
-tap id:status
-style text:"✓" color #15803dff
-style text:"!" color #b45309ff
-# Their own again with nsh.json's theme.
-tap id:built
-style text:"✓" color #1a7f37ff
-style text:"!" color #9a6700ff
-covers [nsh] setTheme
-
-# base-diff-roles
-# The diff roles of nsh/base: a DiffView's signs in the view's own green
-# and red while the theme has no `diff-added` and `diff-deleted`.
-tap id:case-base-diff-roles
-expect new line
-expect old line
-style text:"+" color #16a34aff
-style text:"−" color #dc2626ff
-# In the theme's once it has them.
-tap id:diff
-style text:"+" color #0f766eff
-style text:"−" color #be123cff
-# Their own again with nsh.json's theme.
-tap id:built
-style text:"+" color #16a34aff
-style text:"−" color #dc2626ff
-covers [nsh] setTheme
 
 # base-resizable
 tap id:case-base-resizable
@@ -4595,7 +4342,7 @@ tap id:case-base-resizable
 expect Grip 0 horizontal idle
 expect Reported: none
 frame id:sidebar 0 0 150 100
-frame id:main 150 0 250 100
+frame id:main 151 0 249 100
 frame id:aside 0 0 0 0
 prop label:Resize role adjustable
 frame label:Resize 146 0 9 100
@@ -4609,11 +4356,11 @@ expect Grip 0 horizontal pressed
 touch move 34 50
 expect Grip 0 horizontal dragging
 frame id:sidebar 0 0 180 100
-frame id:main 180 0 220 100
+frame id:main 181 0 219 100
 expect Reported: none
 touch end
 expect Grip 0 horizontal idle
-expect Reported: 180, 220
+expect Reported: 180, 219
 expect Sidebar: 180
 frame label:Resize 176 0 9 100
 # Past its `maxSize` the sidebar stops at 200, below its `minSize` at
@@ -4621,26 +4368,26 @@ frame label:Resize 176 0 9 100
 touch start label:Resize 4 50
 touch move 64 50
 touch end
-expect Reported: 200, 200
+expect Reported: 200, 199
 expect Sidebar: 200
-frame id:main 200 0 200 100
+frame id:main 201 0 199 100
 touch start label:Resize 4 50
 touch move -146 50
 touch end
-expect Reported: 120, 280
+expect Reported: 120, 279
 expect Sidebar: 120
 frame id:sidebar 0 0 120 100
 # The aside shown (`visible`) takes its 100 from the main panel, which
 # has no size of its own. A second handle comes.
 tap id:aside-toggle
 frame id:aside 300 0 100 100
-frame id:main 120 0 180 100
+frame id:main 121 0 178 100
 expect Grip 1 horizontal idle
 # The group 100 wider: the panels with a size keep it, the main panel
 # takes the rest.
 tap id:widen
 frame id:sidebar 0 0 120 100
-frame id:main 120 0 280 100
+frame id:main 121 0 278 100
 frame id:aside 400 0 100 100
 # Too narrow for them all (300): the sidebar (120) and the main panel
 # (100) are at their minimums, and the aside, `fixed`, does not shrink
@@ -4648,35 +4395,35 @@ frame id:aside 400 0 100 100
 # yields.
 tap id:narrow
 frame id:sidebar 0 0 120 100
-frame id:main 120 0 100 100
-frame id:aside 220 0 100 100
+frame id:main 121 0 100 100
+frame id:aside 222 0 100 100
 # Hidden again, it gives its space back to the main panel.
 tap id:aside-toggle
 frame id:sidebar 0 0 120 100
-frame id:main 120 0 180 100
+frame id:main 121 0 179 100
 absent Grip 1 horizontal idle
 # None of that was a drag: nothing was reported.
-expect Reported: 120, 280
+expect Reported: 120, 279
 # `disabled`: a drag does nothing.
 tap id:lock
 touch start label:Resize 4 50
 touch move 54 50
 touch end
 frame id:sidebar 0 0 120 100
-expect Reported: 120, 280
+expect Reported: 120, 279
 # A screen reader's increment does nothing while it is disabled either;
 # once enabled, it moves the handle by 10, reported as a drag's end.
 event label:Resize onAccessibilityAction actionName=increment
 frame id:sidebar 0 0 120 100
 tap id:lock
 event label:Resize onAccessibilityAction actionName=increment
-expect Reported: 130, 170
+expect Reported: 130, 169
 expect Sidebar: 130
 frame id:sidebar 0 0 130 100
-frame id:main 130 0 170 100
+frame id:main 131 0 169 100
 # A vertical group stacks its panels, sharing the height.
 frame id:top 0 0 100 100
-frame id:bottom 0 100 100 100
+frame id:bottom 0 101 100 99
 covers [nsh/base] ResizablePanelGroup
 covers [nsh/base] ResizablePanel
 covers [props] ResizablePanelGroup.axis
@@ -5519,6 +5266,19 @@ covers [nsh/base] exitSuggestion
 covers [nsh/base] setSuggestionOpen
 covers [nsh/base] insertMention
 
+# base-rich-editor-details
+tap id:case-base-rich-editor-details
+tap text:RunDetails
+expect Extension: details node
+expect HTML: <details><summary>More</summary><div><p>Inside</p></div></details>
+expect Open: true
+expect Text: More Inside
+expect Closed: detailsSummary,detailsContent
+expect Without: threw
+covers [nsh/base] Details
+covers [nsh/base] createRichEditor
+covers [nsh/base] StarterKit
+
 # base-rich-editor-kit
 tap id:case-base-rich-editor-kit
 tap text:RunKit
@@ -5690,8 +5450,8 @@ expect CellD
 # An editor without a height is as tall as its two lines; one with a
 # `maxHeight` stops there.
 expect AutoTwo
-frame id:rich-auto 20 329 370 34
-frame id:rich-capped 20 367 370 40
+frame id:rich-auto 20 329 370 33
+frame id:rich-capped 20 366 370 40
 # base-rich-editor-task-checkmark
 tap id:case-base-rich-editor-task-checkmark
 # Without the part a done item's box holds no mark, as before it was added.

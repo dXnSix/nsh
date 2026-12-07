@@ -650,11 +650,19 @@ fn Primary() -> impl IntoElement {
 
 #[test]
 fn a_rust_roots_theme_tokens_color_its_views() {
-    let theme = r##"{ "tokens": { "primary": { "kind": "color", "value": "#d43a4a" } } }"##;
+    let mut tokens = nsh_core::element::ResolvedTokens::new();
+    tokens.insert(
+        "primary",
+        nsh_core::element::Token::Color(nsh_core::color::Hsla::from(nsh_core::color::rgb(
+            0xd43a4a,
+        ))),
+    );
     let (mut view, rx) = surface();
     let mut terminal = Terminal::new(TestBackend::new(20, 2)).unwrap();
-    view.load(App::Rust(Root::new::<Primary>(|| ()).theme(theme)))
-        .unwrap();
+    view.load(App::Rust(
+        Root::new::<Primary>(|| ()).tokens(std::sync::Arc::new(tokens)),
+    ))
+    .unwrap();
     draw_until(&mut view, &mut terminal, &rx, "Brand");
     // The tokens' red is the accent of its hue; the default theme's
     // `primary` is a near-black ink, the terminal's own foreground.

@@ -550,6 +550,39 @@ test("pasted and dropped files cross one by one, each taken over by the engine",
   assert.equal(frees.length, 4);
 });
 
+test("a directory-only file drop keeps the async microtask and current-app guard", async () => {
+  const { player } = fakePlayer();
+  const listeners = new Map();
+  const root = { parentNode: null, addEventListener: (type, fn) => listeners.set(type, fn) };
+  const target = { _id: 5, _events: new Set(["onFileDrop"]), parentNode: root };
+  player.root = root;
+  player.app = 1;
+  player.point = () => [12, 34];
+  const calls = [];
+  player.fileDrop = (el, kind, info, parts) => calls.push({ id: el._id, kind, info, parts });
+  player.installFileDrop(root);
+
+  const dirDrop = () => ({
+    target,
+    preventDefault() {},
+    dataTransfer: {
+      types: ["Files"],
+      items: [{ kind: "file", type: "", webkitGetAsEntry: () => ({ isDirectory: true }) }],
+    },
+  });
+
+  listeners.get("drop")(dirDrop());
+  assert.equal(calls.length, 0);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(calls, [{ id: 5, kind: 1, info: { mimeTypes: [""], x: 12, y: 34, files: [] }, parts: [] }]);
+
+  calls.length = 0;
+  listeners.get("drop")(dirDrop());
+  player.app = 2;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(calls.length, 0);
+});
+
 test("a picked file's bytes are taken over by the engine and let go by the page", async () => {
   const { player } = fakePlayer();
   const { frees } = trackMemory(player);
@@ -5489,6 +5522,76 @@ function realSoon(player) {
   player.syncHistorySoon = Player.prototype.syncHistorySoon;
 }
 
+test("an address set a frame before a turn that opens a page stays the entry's under that page", async (t) => {
+  const { player, calls, app, entries, at } = historyPlayer(t);
+  realSoon(player);
+  // A turn gives the page shown another address and waits a frame...
+  player.setPageUrl("/new");
+  // ...which runs before the task that writes the entries: the next turn
+  // opens a modal with an address of its own.
+  await Promise.resolve();
+  app.depth = 1;
+  player.setPageUrl("/settings");
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [
+    ["replace", 0, 0, "https://a.test/new"],
+    ["push", 1, 1],
+    ["replace", 1, 1, "https://a.test/settings"],
+  ]);
+  assert.deepEqual(entries().map((e) => e.url), ["https://a.test/new", "https://a.test/settings"]);
+  assert.equal(at(), 1);
+  assert.equal(player.firstUrl, "https://a.test/new");
+});
+
+test("a turn that opens a page and sets no address leaves the earlier turn's on the entry under it", async (t) => {
+  const { player, calls, app, entries } = historyPlayer(t);
+  realSoon(player);
+  player.setPageUrl("/new");
+  await Promise.resolve();
+  app.depth = 1;
+  player.syncHistorySoon();
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [["replace", 0, 0, "https://a.test/new"], ["push", 1, 1]]);
+  assert.deepEqual(entries().map((e) => e.url), ["https://a.test/new", "https://a.test/new"]);
+});
+
+test("an earlier turn's push stays an entry of its own under the page a later turn opens", async (t) => {
+  const { player, calls, app, entries } = historyPlayer(t);
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  realSoon(player);
+  player.setPageUrl("?item=1", true);
+  await Promise.resolve();
+  app.depth = 2;
+  player.setPageUrl("?item=1&detail=2");
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [
+    ["push", 1, 2, "https://a.test/inbox?item=1"],
+    ["push", 2, 3],
+    ["replace", 2, 3, "https://a.test/inbox?item=1&detail=2"],
+  ]);
+  assert.deepEqual(entries().map((e) => e.url), [
+    "https://a.test/inbox",
+    "https://a.test/inbox",
+    "https://a.test/inbox?item=1",
+    "https://a.test/inbox?item=1&detail=2",
+  ]);
+});
+
+test("turns that open no page before their entries are written are one: the last address wins, and a push over a replace", async (t) => {
+  const { player, calls, app } = historyPlayer(t);
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  realSoon(player);
+  player.setPageUrl("?tab=live", true);
+  await Promise.resolve();
+  player.setPageUrl("?tab=mine");
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [["push", 1, 2, "https://a.test/inbox?tab=mine"]]);
+});
+
 test("a push with no page open writes its entry in the task it came in, before the browser draws", (t) => {
   const { player, calls, user } = historyPlayer(t);
   realSoon(player);
@@ -6941,6 +7044,52 @@ test("prefetching skips on-demand side modules, and a failed prefetch leaves the
   assert.deepEqual(gates, ["g", "g"]);
 });
 
+test("an event a side module's gate causes enters the engine after the gate returns, and its pump delay is kept", async () => {
+  const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
+  const { player } = sidePlayer();
+  delete player.afterGate;
+  const memory = { buffer: new ArrayBuffer(1 << 12) };
+  const entries = [];
+  let depth = 0;
+  player.wasm = {
+    memory,
+    nsh_alloc: () => 8,
+    nsh_dealloc() {},
+    // The gate's batch moves the focus, and the focus listener reports
+    // it through `call` (`keyFocus` -> `setState`) while the gate runs.
+    nsh_after_gate: (p, l) => {
+      entries.push(depth > 0 ? "gate inside an entry" : `gate ${player.str(p, l)}`);
+      depth++;
+      try {
+        player.call(() => {
+          entries.push(depth > 0 ? "event inside the gate" : "event");
+          return -1;
+        });
+      } finally {
+        depth--;
+      }
+      return 16;
+    },
+  };
+  player.depth = 0;
+  const delays = [];
+  player.schedule = (delay) => delays.push(delay);
+  await player.loadSide("nsh_part_fields", table);
+  assert.deepEqual(entries, ["gate g", "event"]);
+  assert.deepEqual(delays, [16, -1]);
+});
+
+test("a gate that runs after the engine trapped does not enter it", async () => {
+  const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
+  const { player } = sidePlayer();
+  delete player.afterGate;
+  let entered = 0;
+  player.wasm = { memory: { buffer: new ArrayBuffer(64) }, nsh_alloc: () => 8, nsh_dealloc() {}, nsh_after_gate: () => entered++ };
+  player.trapped = true;
+  await player.loadSide("nsh_part_fields", table);
+  assert.equal(entered, 0);
+});
+
 /** A minimal DOM parent with ordered children, recording every node moved. */
 function fakeHost() {
   const host = { kids: [], moved: [] };
@@ -7834,6 +7983,103 @@ test("a link of text has the browser's menu unless its text shows one", () => {
   // A text with a menu of its own shows it on its links too.
   text._events = new Set(["onContextMenu"]);
   assert.deepEqual(menu(link), [true, true, [8]]);
+});
+
+test("a ContextMenu's trigger takes the menu of a link inside it; a plain view's or page's leaves it to the browser", () => {
+  const { player } = fakePlayer();
+  const node = (id, localName, props) => ({
+    _id: id,
+    _events: new Set(),
+    _props: props,
+    localName,
+    hasAttribute: (name) => localName === "a" && name === "href",
+    matches: () => false,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 20 }),
+  });
+  const listening = (el) => (el._events.add("onContextMenu"), el);
+  player.point = () => [0, 0];
+  player.cssZoom = () => 1;
+  const handled = [];
+  player.event = (id) => handled.push(id);
+  const menu = (target, ancestors) => {
+    handled.length = 0;
+    player.viewOf = () => ancestors[0];
+    player.ancestors = () => ancestors;
+    let prevented = false;
+    const shown = player.contextMenu({ target, button: 2, pointerType: "mouse", clientX: 5, clientY: 5,
+      preventDefault: () => { prevented = true; } });
+    return [shown, prevented, [...handled]];
+  };
+  const text = node(8, "span");
+  const link = node(6, "a");
+  const trigger = listening(node(4, "div", { contextMenuTrigger: true }));
+  const page = listening(node(2, "div"));
+  const textLink = { closest: (selector) => (selector === "a.nsh-link[href]" ? textLink : null) };
+  // A `Link` that is the trigger: its own menu.
+  const linkTrigger = listening(node(6, "a", { contextMenuTrigger: true }));
+  assert.deepEqual(menu(text, [text, linkTrigger, page]), [true, true, [6]]);
+  // A `Link` inside a trigger, and a link of a text inside one: the trigger's.
+  assert.deepEqual(menu(text, [text, link, trigger, page]), [true, true, [4]]);
+  assert.deepEqual(menu(textLink, [text, trigger, page]), [true, true, [4]]);
+  // No menu around the link: the browser's.
+  assert.deepEqual(menu(text, [text, link]), [true, false, []]);
+  // A page's menu (a plain view listening) leaves links to the browser.
+  assert.deepEqual(menu(text, [text, link, page]), [true, false, []]);
+  assert.deepEqual(menu(textLink, [text, page]), [true, false, []]);
+  // A trigger whose mark is off (a disabled `ContextMenu`) is a plain view.
+  const off = listening(node(4, "div", { contextMenuTrigger: false }));
+  assert.deepEqual(menu(text, [text, link, off]), [true, false, []]);
+});
+
+test("Shift+F10 and the Menu key on a focused link inside a ContextMenu's trigger open the trigger's menu", () => {
+  const { player } = fakePlayer();
+  const savedStyle = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => ({ direction: "ltr" });
+  try {
+    const link = {
+      _id: 6,
+      _events: new Set(),
+      localName: "a",
+      hasAttribute: (name) => name === "href",
+      matches: () => false,
+      closest: () => null,
+    };
+    const trigger = {
+      _id: 4,
+      _events: new Set(["onContextMenu"]),
+      _props: { contextMenuTrigger: true },
+      localName: "div",
+      hasAttribute: () => false,
+      matches: () => false,
+      getBoundingClientRect: () => ({ left: 10, top: 0, right: 110, bottom: 20 }),
+    };
+    player.viewOf = () => link;
+    player.ancestors = () => [link, trigger];
+    player.point = (at) => [at.clientX, at.clientY];
+    player.cssZoom = () => 1;
+    player.modifiersChanged = () => {};
+    player.takesKeys = () => true;
+    player.focusedLinkPress = () => null;
+    player.shortcut = () => -1;
+    player.typedKey = () => false;
+    player.root = { contains: () => true };
+    const opened = [];
+    player.event = (id, name, payload) => opened.push([id, name, payload.pointerType, payload.position]);
+    for (const key of [{ key: "F10", shiftKey: true }, { key: "ContextMenu" }]) {
+      globalThis.document = { activeElement: link };
+      let prevented = false;
+      player.keyDown({ target: link, composedPath: () => [], preventDefault: () => { prevented = true; }, stopPropagation() {}, ...key });
+      delete globalThis.document;
+      assert.ok(prevented, key.key);
+    }
+    // No pointer: placed at the trigger's bottom-start corner.
+    assert.deepEqual(opened, [
+      [4, "onContextMenu", null, { x: 0, y: 20 }],
+      [4, "onContextMenu", null, { x: 0, y: 20 }],
+    ]);
+  } finally {
+    globalThis.getComputedStyle = savedStyle;
+  }
 });
 
 test("a web view's relative URL is the site's where the page names its base", () => {

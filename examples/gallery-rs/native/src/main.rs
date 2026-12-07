@@ -18,11 +18,7 @@ fn main() -> impl std::process::Termination {
     // nsh.json's id: the window's and where the app keeps its data.
     let app_id = "com.longbridge.nsh.galleryrs";
     platform::run_app(
-        platform::AppSource::Rust(
-            platform::Root::of::<gallery_native::Gallery>()
-                .theme(include_str!("../../theme.json"))
-                .app_id(app_id),
-        ),
+        platform::AppSource::Rust(platform::Root::of::<gallery_native::Gallery>().app_id(app_id)),
         platform::AppOptions {
             title: "Rust Gallery".to_owned(),
             asset_base: Some(platform::AssetBase::Directory(assets)),

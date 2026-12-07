@@ -84,6 +84,27 @@ enum Message {
     Run(MainThreadTask),
 }
 
+/// A batch with `rasters` is about to wait behind `queued`: the batches
+/// waiting right before it (back to the first message that is not a batch,
+/// which may read what they mount) let go of the texts it painted again
+/// ([`crate::text::Rasters::supersede`]). While the main thread falls
+/// behind (a busy machine, a label that ticks on every batch), each
+/// waiting batch held a 4–8 MiB atlas of pictures that would show for a
+/// frame at most, and what the queue held grew with it; now only the last
+/// batch to paint a text holds its picture.
+fn supersede(queued: &mut VecDeque<Message>, rasters: &crate::text::Rasters) {
+    let mut later: rustc_hash::FxHashSet<NodeId> = rasters.ids().collect();
+    for message in queued.iter_mut().rev() {
+        if later.is_empty() {
+            break;
+        }
+        let Message::Batch(batch, _, earlier) = message else {
+            break;
+        };
+        earlier.supersede(&mut batch.items, &mut later);
+    }
+}
+
 /// How long the main thread waits for the layout at a new window size
 /// (a frame at 60 Hz): see the module doc.
 const RESIZE_WAIT: std::time::Duration = std::time::Duration::from_millis(16);
@@ -428,8 +449,8 @@ impl From<bool> for Next {
 }
 
 impl Surface {
-    /// A surface with no app yet.
-    pub(crate) fn new(mtm: MainThreadMarker, environment: Environment) -> Rc<Surface> {
+    /// A surface with no app yet, not registered for the event monitors.
+    fn detached(mtm: MainThreadMarker, environment: Environment) -> Rc<Surface> {
         let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         let root = NshView::new(mtm, ROOT_ID, nsh_core::ViewKind::View);
         let surface = Rc::new(Surface {
@@ -501,17 +522,33 @@ impl Surface {
             shaders: Default::default(),
             gpu: Default::default(),
         });
-        SURFACES.with(|s| s.borrow_mut().insert(key, Rc::downgrade(&surface)));
+        root.set_surface(Rc::downgrade(&surface));
+        surface
+    }
+
+    /// A surface with no app yet.
+    pub(crate) fn new(mtm: MainThreadMarker, environment: Environment) -> Rc<Surface> {
+        let surface = Self::detached(mtm, environment);
+        SURFACES.with(|s| s.borrow_mut().insert(surface.key, Rc::downgrade(&surface)));
         // CoreText's first use loads fonts and caches (tens of
         // milliseconds): done off the main thread before the first text.
         static PREWARM: std::sync::Once = std::sync::Once::new();
         PREWARM.call_once(|| {
             std::thread::spawn(crate::text::prewarm);
         });
-        root.set_surface(Rc::downgrade(&surface));
         crate::keyboard::install(&surface);
         crate::input::install(&surface);
         surface
+    }
+
+    /// A surface without the process-wide event monitors, for unit tests
+    /// that mount views without starting AppKit.
+    #[cfg(test)]
+    pub(crate) fn detached_for_tests(
+        mtm: MainThreadMarker,
+        environment: Environment,
+    ) -> Rc<Surface> {
+        Self::detached(mtm, environment)
     }
 
     /// The surface's key ([`Surface::with_key`]).
@@ -877,7 +914,11 @@ impl Surface {
                     _ => !self.queued.borrow().is_empty(),
                 };
                 if wait {
-                    self.queued.borrow_mut().push_back(message);
+                    let mut queued = self.queued.borrow_mut();
+                    if let Message::Batch(_, _, rasters) = &message {
+                        supersede(&mut queued, rasters);
+                    }
+                    queued.push_back(message);
                     continue;
                 }
                 applied |= self.handle(message, monitor.as_deref());

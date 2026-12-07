@@ -160,8 +160,9 @@ fn bar_part(
 /// The tabs of a tab bar: `tabs` in a row in a horizontal scroll view, so
 /// tabs that do not fit scroll instead of running past the bar's end. The
 /// scroll view is as wide as its tabs and shrinks to the room the bar
-/// leaves it.
-pub(crate) fn tab_strip(tabs: impl IntoElement) -> AnyElement {
+/// leaves it. Its laid-out width goes to `width`, for the displayed tab
+/// to come back into view when the bar narrows.
+pub(crate) fn tab_strip(width: Signal<Option<Points>>, tabs: impl IntoElement) -> AnyElement {
     scroll()
         .horizontal()
         .scrollbar(false)
@@ -169,6 +170,7 @@ pub(crate) fn tab_strip(tabs: impl IntoElement) -> AnyElement {
         .self_stretch()
         .h_full()
         .min_w(px(0.0))
+        .on_layout(move |frame: &Bounds<Points>| width.set(Some(frame.size.width)))
         .child(view().flex_row().items_stretch().h_full().child(tabs))
         .into_element()
 }
@@ -254,6 +256,7 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId, is_top_edge: Memo<bool>) -> Any
         tabs: Rc::default(),
     });
 
+    let strip = signal(None::<Points>);
     let bar_surface = surface.clone();
     let disable_tab_window_drag = title_bar_ctx.is_some();
     view()
@@ -370,29 +373,33 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId, is_top_edge: Memo<bool>) -> Any
                     .app_class(a.props.tab_bar_class)
                     .state_inline_style(bar_style)
                     .child(prefix_in_bar(a, group, in_title_bar))
-                    .child(tab_strip(each(
-                        move || tabs.get(),
-                        |panel: &PanelId| panel.clone(),
-                        move |panel, _| {
-                            let id = panel.get_untracked();
-                            let value = {
-                                let id = id.clone();
-                                computed(move || tab_value(a, &id))
-                            };
-                            tab_with_options(
-                                a,
-                                id,
-                                Some(node),
-                                tab_surface.clone(),
-                                value,
-                                Some(content),
-                                tab_refs.clone(),
-                                None,
-                                None,
-                                disable_tab_window_drag,
-                            )
-                        },
-                    )))
+                    .child(tab_strip(
+                        strip,
+                        each(
+                            move || tabs.get(),
+                            |panel: &PanelId| panel.clone(),
+                            move |panel, _| {
+                                let id = panel.get_untracked();
+                                let value = {
+                                    let id = id.clone();
+                                    computed(move || tab_value(a, &id))
+                                };
+                                tab_with_options(
+                                    a,
+                                    id,
+                                    Some(node),
+                                    tab_surface.clone(),
+                                    value,
+                                    Some(content),
+                                    tab_refs.clone(),
+                                    strip,
+                                    None,
+                                    None,
+                                    disable_tab_window_drag,
+                                )
+                            },
+                        ),
+                    ))
                     .child(toolbar(a, group))
             },
         ))
@@ -641,6 +648,7 @@ pub(crate) fn tab(
     value: Memo<Option<DockTab>>,
     content: ElementRef,
     tabs: Rc<RefCell<Vec<(PanelId, ElementRef)>>>,
+    strip: Signal<Option<Points>>,
 ) -> View {
     tab_with_options(
         a,
@@ -650,6 +658,7 @@ pub(crate) fn tab(
         value,
         Some(content),
         tabs,
+        strip,
         None,
         None,
         false,
@@ -665,6 +674,7 @@ pub(crate) fn tab_with_options(
     value: Memo<Option<DockTab>>,
     content: Option<ElementRef>,
     tabs: Rc<RefCell<Vec<(PanelId, ElementRef)>>>,
+    strip: Signal<Option<Points>>,
     extra_tab_class: Option<Prop<Option<SharedString>>>,
     extra_tab_style: Option<Prop<Style>>,
     in_title_bar: bool,
@@ -695,9 +705,17 @@ pub(crate) fn tab_with_options(
     let selected = move || value.with(|v| v.as_ref().is_some_and(|v| v.active));
     // The tab that becomes the displayed one (a press in another group,
     // the ref's `selectPanel`, a panel added) comes into view in its bar's
-    // scroll view, by as little as shows it.
+    // scroll view, by as little as shows it; and again when that scroll
+    // view changes width, so a bar that narrows keeps it in view (#4713).
+    // A bar that widens leaves the strip where it is: the user may have
+    // scrolled it.
+    let last = Cell::new((false, None::<Points>));
     effect(move || {
-        if selected() {
+        let width = strip.get();
+        let now = selected();
+        let (was, before) = last.replace((now, width));
+        let narrowed = matches!((before, width), (Some(b), Some(w)) if w < b);
+        if now && (!was || narrowed || before.is_none()) {
             me.reveal(RevealOptions::default().vertical(ScrollAlignment::Nearest));
         }
     });

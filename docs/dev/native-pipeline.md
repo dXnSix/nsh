@@ -108,14 +108,12 @@ module:
 - **Text** follows Babel's algorithm (what React renders): lines are trimmed except at the text's ends, whitespace-only
   lines dropped, the rest joined with a space; whitespace on one line is kept (`{a} {b}` keeps its space).
 - The app's expressions keep their spans, so the source map points at the app.
-- The entry's prologue imports, before any other module, `virtual:nsh-setup`, whose `setup(…)` gives the renderer the
-  app's themes (the Tailwind theme and `setup.ui`, `{ document, overrides }`, which the runtime reads at once with
-  `Tokens::with_app_theme`, so a module's top-level `token()` reads the app's theme), the appearance and the status
-  bar's default (`nsh.json` `"statusBar"`), before anything renders. The fourth argument to `setup` is the default as
-  a JSON string, or `null` to leave the status bar alone. Then it imports `virtual:nsh-app`, whose
-  `setup(null, null, null, null, app)` hands over what `appInfo()`
-  reports (`nsh.json`'s id, name, version and build, the package's `--version` and `--build`, and whether the build is
-  a development one), so a module reads it at its top level; a runtime that predates the fifth argument ignores it. A
+- Before any other import, the entry imports `virtual:nsh-app`, whose `setup(tailwind, uiTheme, appearance,
+  statusBar, app)` gives the renderer the app's Tailwind theme (`uiTheme` is `null`), the appearance and the status
+  bar's default (`nsh.json` `"statusBar"` as a JSON string, or `null` to leave the status bar alone) before anything
+  renders, and hands over what `appInfo()` reports (`nsh.json`'s id, name, version and build, the package's
+  `--version` and `--build`, and whether the build is a development one), so a module reads it at its top level and
+  setup runs before any imported module (#4823); a runtime that predates the fifth argument ignores it. A
   bundle run from a verified package reports its header's id, name, version and build instead: the engine hands them
   to the VM before evaluation, and the header wins over what the bundle carries. A font import
   (`import Inter from "./Inter.ttf"`) compiles to `nsh:rt`'s `font(uri, family)`: its family, registered by the host

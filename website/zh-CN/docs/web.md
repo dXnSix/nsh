@@ -330,6 +330,33 @@ nsh package --target tizen-web --probe             # 一个包，显示电视如
 - **加载探针**（`--probe`）是一个独立的包 `NshLdProbe.Probe`：它在电视上逐一尝试应用页面加载文件的各种方式（module
   脚本、import map、iframe 的 realm、用 CORS 获取的脚本、WebAssembly、页面内容安全策略下的 fetch、三星的 `webapis.js`），并显示每一项的结果和引擎的版本。
 
+### 连接自己的 API 服务器
+
+页面来自开发服务器，所以相对地址的 `fetch("/api/…")` 会发到开发服务器，得到 `404`。发布后的应用通常在站点自己的源上访问
+API：用相对地址，并带上浏览器发往那里的 Cookie（见[网络](#网络)）。要在开发时以同样方式工作，在开发服务器前面放一个反向代理，
+把 API 的路径转给你的后端，其余请求转给开发服务器；用固定端口启动开发服务器，然后打开代理的地址，而不是开发服务器的地址。
+以 [Caddy](https://caddyserver.com) 为例：
+
+```sh
+nsh run App.tsx --target web --port 8790
+caddy run --config Caddyfile --adapter caddyfile
+```
+
+```
+http://127.0.0.1:8080 {
+	reverse_proxy /api/* 127.0.0.1:3000   # 你的后端
+	reverse_proxy 127.0.0.1:8790          # 开发服务器
+}
+```
+
+任何反向代理都可以，只要它保留请求的 `Host` 头，并把 WebSocket 升级请求转给开发服务器：开发服务器只响应 IP 地址或
+`localhost` 的请求，并且只接受 `Origin` 与 `Host` 一致的页面建立实时更新 WebSocket。Caddy 默认两者都满足。之后后端设置的
+Cookie（包括 `HttpOnly` 的）属于代理的源，会随应用之后发往该源的请求一起发送。
+
+`nsh test --target web` 直接打开开发服务器的页面，测试不会经过这样的代理：请改用 `open` 的
+[`network` 路由](./testing-and-trace.md#模拟网络)应答应用的 API 请求。相对地址在那里按开发服务器的页面解析，
+所以路由用 `*` 匹配它：`"GET */api/items"`。
+
 ## 构建本站的播放器
 
 ```sh
@@ -540,7 +567,7 @@ const Stocks = lazy(() => import("./demos/Stocks").then((m) => m.Stocks));
 </View>
 ```
 
-按压链接触发的是应用的 `onOpen`，应用照常导航；爬虫跟随 `href`，按住修饰键点击或用鼠标中键点击时在新标签页中打开它；右键点击显示浏览器的链接菜单（在新标签页中打开、复制链接），除非应用用 `onContextMenu` 显示自己的菜单。
+按压链接触发的是应用的 `onOpen`，应用照常导航；爬虫跟随 `href`，按住修饰键点击或用鼠标中键点击时在新标签页中打开它；右键点击显示浏览器的链接菜单（在新标签页中打开、复制链接），除非链接自己用 `onContextMenu` 监听，或者它位于 `ContextMenu` 的触发器内：触发器内的任何内容都会显示触发器的菜单，和其他平台一样。外层用 `onContextMenu` 监听的视图或页面会把链接的菜单留给浏览器。
 
 ### 标题和描述
 

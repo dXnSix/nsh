@@ -114,7 +114,9 @@ pub fn describe_resolved(theme: &Theme, token: &str) -> Option<ClassResolution> 
                 let (px, color, num) = resolved_values(&rule.decls);
                 (targets(&rule.decls), true, px, color, num)
             }
-            Token::Group(_) | Token::Ignored => (Vec::new(), false, None, None, None),
+            Token::Group(_) | Token::Container(_) | Token::Ignored => {
+                (Vec::new(), false, None, None, None)
+            }
             Token::UnknownThemed => return None,
         };
     // The class keeps the tokens it reads by key; the theme has their names.
@@ -394,7 +396,13 @@ mod describe_tests {
         }
         // Accepted, and nothing to set.
         assert!(describe(&theme, "group").unwrap().targets.is_empty());
-        assert!(describe(&theme, "antialiased").unwrap().targets.is_empty());
+        assert!(describe(&theme, "@container").unwrap().targets.is_empty());
+        assert!(
+            describe(&theme, "isolation-auto")
+                .unwrap()
+                .targets
+                .is_empty()
+        );
     }
 
     /// The utilities table (`utilities.rs`: its keywords and its prefixes)

@@ -150,6 +150,13 @@ const IDLE_GC_LONGEST_ANIMATING: Duration = Duration::from_secs(30);
 /// frames at 60 Hz, so a frame skipped under load does not end it.
 const ANIMATING_GAP: Duration = Duration::from_millis(100);
 
+/// How long the loop goes on taking messages already queued before it turns
+/// ([`drive`]): what arrived together is coalesced into one turn, but a
+/// stream of messages each handled more slowly than the next arrives, so
+/// that the queue never empties, no longer holds the turn off (its timers,
+/// its commit, its collection) for as long as the stream lasts.
+const COALESCE_LONGEST: Duration = nsh_core::time::FRAME;
+
 /// The shortest time between two deliveries of mouse motion: a frame at
 /// 120 Hz. Mice report moves far more often (up to 1000 Hz), and a handler
 /// that redraws a crosshair needs no more than one per frame.
@@ -2466,11 +2473,15 @@ fn drive<M: TextEngine + 'static>(driver: &mut Driver<M>, rx: &Receiver<Message>
         let running = with_autorelease_pool(|| {
             let started = driver.state.perf.is_some().then(Instant::now);
             if let Some(message) = message {
+                let until = Instant::now() + COALESCE_LONGEST;
                 if !driver.handle(message, rx) {
                     return false;
                 }
-                // Coalesce everything already queued into this frame.
-                while let Ok(message) = rx.try_recv() {
+                // Coalesce what is already queued into this turn, for a frame
+                // at most: what is still queued then comes after the turn.
+                while Instant::now() < until
+                    && let Ok(message) = rx.try_recv()
+                {
                     if !driver.handle(message, rx) {
                         return false;
                     }
@@ -2479,7 +2490,9 @@ fn drive<M: TextEngine + 'static>(driver: &mut Driver<M>, rx: &Receiver<Message>
             driver.turn();
             driver.state.record_perf(started);
             driver.read_perf_stats();
-            if rx.is_empty() {
+            // A quiet moment collects only with nothing queued; a queue that
+            // never empties still collects once the longest wait is over.
+            if rx.is_empty() || driver.collection_overdue() {
                 driver.collect_if_idle();
             }
             true
@@ -2578,6 +2591,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
             }
         });
         self.driver.state.core.set_task_notify(notify.clone());
+        self.driver.state.net.notify.set(notify.clone());
         self.driver.posts.set_notify(notify);
         self.wake = Some(wake);
     }
@@ -3028,6 +3042,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             net: Net {
                 network: config.network.clone(),
                 tx,
+                notify: NetNotify::default(),
                 queue: NetworkQueue::default(),
                 inflight: FxHashMap::default(),
                 tasks: Vec::new(),
@@ -3241,6 +3256,11 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.state.core.download_deadline(),
             self.state.resize_burst_ends,
             self.state.window_state.settles,
+            // A commit that ran out of rounds with work left (an answer
+            // whose continuation asked again, #4762) goes on in a turn now:
+            // nothing else may come to run it.
+            (self.state.rounds_left_over() || self.script.as_ref().is_some_and(Script::has_posted))
+                .then(|| self.clock.now()),
         ]
         .into_iter()
         .flatten()
@@ -3568,16 +3588,31 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// [`IDLE_GC_LONGEST`] after the last, [`IDLE_GC_LONGEST_ANIMATING`]
     /// while display frames come one after another).
     fn next_gc(&self) -> Instant {
+        let longest = self.gc_longest();
+        let quiet = (self.last_active + IDLE_GC_QUIET).min(self.last_gc + longest);
+        (self.last_gc + IDLE_GC_INTERVAL).max(quiet)
+    }
+
+    /// The longest wait between idle collections now: [`IDLE_GC_LONGEST`],
+    /// or [`IDLE_GC_LONGEST_ANIMATING`] while display frames come one after
+    /// another.
+    fn gc_longest(&self) -> Duration {
         let animating = self
             .last_display_frame
             .is_some_and(|at| at.elapsed() < ANIMATING_GAP);
-        let longest = if animating {
+        if animating {
             IDLE_GC_LONGEST_ANIMATING
         } else {
             IDLE_GC_LONGEST
-        };
-        let quiet = (self.last_active + IDLE_GC_QUIET).min(self.last_gc + longest);
-        (self.last_gc + IDLE_GC_INTERVAL).max(quiet)
+        }
+    }
+
+    /// Whether the longest wait since the last idle collection is over, so
+    /// that one is due even with messages queued ([`drive`]): a quiet
+    /// moment waits for an empty queue, and a queue that never empties
+    /// would otherwise never collect.
+    fn collection_overdue(&self) -> bool {
+        self.last_gc.elapsed() >= self.gc_longest()
     }
 
     /// Collects cycles when the engine has been idle long enough after
@@ -3789,6 +3824,11 @@ enum Requester {
 struct Net {
     network: Option<Arc<dyn Network>>,
     tx: Sender<Message>,
+    /// Wakes an in-process host ([`LocalEngine::set_wake`]) when a
+    /// response's event arrives outside a pump: a test's stubbed route
+    /// answers from the host's own callbacks, and nothing else may pump
+    /// before the app's next input.
+    notify: NetNotify,
     queue: NetworkQueue,
     inflight: FxHashMap<Requester, Inflight>,
     /// The tasks' requests taken from the core, and those they gave up
@@ -3806,6 +3846,27 @@ struct Net {
     /// tasks').
     #[cfg(not(target_arch = "wasm32"))]
     runtime: tokio::runtime::Handle,
+}
+
+/// The host's wake-up for what the network reports from outside a pump
+/// (`None`: a host that blocks on the engine's queue needs none).
+#[derive(Clone, Default)]
+struct NetNotify(Arc<std::sync::Mutex<Option<Wake>>>);
+
+/// A host's wake-up ([`LocalEngine::set_wake`]).
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+impl NetNotify {
+    fn set(&self, notify: Wake) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(notify);
+    }
+
+    fn wake(&self) {
+        let notify = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
 }
 
 /// The task of a request for a bundled file while it is read: the read
@@ -3965,8 +4026,10 @@ impl Net {
             return;
         };
         let tx = self.tx.clone();
+        let notify = self.notify.clone();
         let events: FetchEvents = Box::new(move |event| {
             let _ = tx.send(Message::Fetch(id, hop, event));
+            notify.wake();
         });
         let task = network.fetch(request, events);
         self.inflight.insert(
@@ -4030,10 +4093,12 @@ impl Net {
         {
             let assets = assets.clone();
             let tx = self.tx.clone();
+            let notify = self.notify.clone();
             // The read reports itself; nothing awaits its handle.
             drop(self.runtime.spawn_blocking(move || {
                 let bytes = assets.read(&file);
                 let _ = tx.send(Message::AssetRead(who, hop, request, bytes));
+                notify.wake();
             }));
         }
         #[cfg(target_arch = "wasm32")]
@@ -4374,12 +4439,21 @@ impl<M: TextEngine> State<M> {
 
     /// Asks the platform for a frame when JS or a component's task waits
     /// for one.
+    /// Whether the last commit stopped at [`MAX_LIST_ROUNDS`] with events
+    /// (calls' answers among them) or posts still to run, which the next
+    /// round would have run. Posts are the script's; lists' binds left
+    /// over wait for a frame.
+    fn rounds_left_over(&self) -> bool {
+        !self.events.is_empty() || self.core.has_due_answers()
+    }
+
     fn request_frame(&mut self, script: Option<&Script>, sink: &dyn MountSink) {
         if !self.frame_requested
             && (script.is_some_and(Script::wants_frame)
                 || self.core.wants_frame()
                 || self.core.has_paced_mounts()
-                || (script.is_some() && self.core.has_paced_list_binds()))
+                || (script.is_some()
+                    && (self.core.has_paced_list_binds() || !self.binds.is_empty())))
         {
             self.frame_requested = true;
             sink.request_frame();
@@ -4980,6 +5054,9 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                     return true;
                 }
             }
+            // A built-in menu yields to the app's around it, to a JS
+            // listener as to a Rust one.
+            let (id, payload) = state.core.event_target(id, event, payload);
             // Key transitions bubble to the focused view's enabled
             // ancestors within its window, for Rust and JS listeners
             // alike, from this one platform event.

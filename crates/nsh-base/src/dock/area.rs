@@ -960,6 +960,18 @@ impl Area {
         pane.dock != before
     }
 
+    /// Whether the dock at `placement` shows no panel (its last visible
+    /// one was dragged out or removed; `visible` says which panels show):
+    /// it then takes no room, whether open or not, until one comes back.
+    pub(crate) fn is_dock_empty(
+        &self,
+        placement: DockPlacement,
+        visible: impl Fn(&PanelId) -> bool,
+    ) -> bool {
+        self.tree(placement)
+            .is_none_or(|tree| !tree.panels().any(|p| visible(&p)))
+    }
+
     /// Whether the dock at `placement` is open (a dock the area does not
     /// have never is).
     pub(crate) fn is_dock_open(&self, placement: DockPlacement) -> bool {
@@ -1159,9 +1171,11 @@ mod tests {
         let rules = area.rules(files, false, |_| true);
         assert!(rules.alone);
         assert!(rules.draggable);
+        assert!(rules.closable);
         assert!(!area.rules(files, true, |_| true).draggable);
         let ab = group_of(&area, "a");
         assert!(area.rules(ab, false, |_| true).draggable);
+        assert!(area.rules(ab, false, |_| true).closable);
         assert!(!area.rules(ab, true, |_| true).draggable);
         // The center's last panel, its group alone, stays.
         assert!(area.remove_panel("c"));
@@ -1170,6 +1184,7 @@ mod tests {
         let rules = area.rules(a, false, |_| true);
         assert!(rules.alone);
         assert!(!rules.draggable);
+        assert!(!rules.closable);
     }
 
     #[test]
