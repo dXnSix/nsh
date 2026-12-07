@@ -599,15 +599,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
     // A single-instance app runs once too: a second launch hands its whole
     // command line to the first (`command-line`) and ends.
     let single = options.single_instance;
+    let new_instance = is_new_instance_env(std::env::var_os("NSH_NEW_INSTANCE").as_deref());
     let app = gtk::Application::builder()
         .application_id(&options.app_id)
-        .flags(if single {
-            gtk::gio::ApplicationFlags::HANDLES_COMMAND_LINE
-        } else if links {
-            gtk::gio::ApplicationFlags::HANDLES_OPEN
-        } else {
-            gtk::gio::ApplicationFlags::NON_UNIQUE
-        })
+        .flags(application_flags(single, links, new_instance))
         // Told by the session manager before the session ends (`query-end`).
         .register_session(true)
         .build();
@@ -659,7 +654,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
     }
     let args: Vec<String> = if single {
         std::env::args().collect()
-    } else if links {
+    } else if links && !new_instance {
         crate::links::launch_args(&options.schemes, &options.file_types)
     } else {
         Vec::new()
@@ -1005,6 +1000,28 @@ fn skip_idle_portal() {
     }
 }
 
+/// Whether `NSH_NEW_INSTANCE` asks for an independent secondary process.
+fn is_new_instance_env(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1" || v == "true")
+}
+
+/// The `GApplication` flags for [`run_app`]: `single_instance` always routes
+/// through `HANDLES_COMMAND_LINE`; otherwise `links` uses `HANDLES_OPEN`
+/// unless `new_instance` asks for an independent `NON_UNIQUE` process.
+fn application_flags(
+    single_instance: bool,
+    links: bool,
+    new_instance: bool,
+) -> gtk::gio::ApplicationFlags {
+    if single_instance {
+        gtk::gio::ApplicationFlags::HANDLES_COMMAND_LINE
+    } else if links && !new_instance {
+        gtk::gio::ApplicationFlags::HANDLES_OPEN
+    } else {
+        gtk::gio::ApplicationFlags::NON_UNIQUE
+    }
+}
+
 /// Gives the app the `XDG_DATA_DIRS` a desktop session would when whatever
 /// launched it passed none (a panel, a systemd user service, `env -i`):
 /// GIO finds the handler of a URL or file (`GtkUriLauncher`, `open_url`)
@@ -1225,5 +1242,40 @@ mount(() => {
         assert!(!AppSource::Bundle(Bundle::source(String::new())).is_dev_server());
         #[cfg(feature = "dev")]
         assert!(AppSource::DevServer("ws://127.0.0.1:0/ws".into()).is_dev_server());
+    }
+
+    #[test]
+    fn new_instance_env_accepts_only_one_and_true() {
+        assert!(is_new_instance_env(Some(OsStr::new("1"))));
+        assert!(is_new_instance_env(Some(OsStr::new("true"))));
+        assert!(!is_new_instance_env(None));
+        assert!(!is_new_instance_env(Some(OsStr::new(""))));
+        assert!(!is_new_instance_env(Some(OsStr::new("0"))));
+        assert!(!is_new_instance_env(Some(OsStr::new("false"))));
+        assert!(!is_new_instance_env(Some(OsStr::new("TRUE"))));
+    }
+
+    #[test]
+    fn new_instance_uses_non_unique_flags_when_not_single_instance() {
+        assert_eq!(
+            application_flags(false, true, false),
+            gtk::gio::ApplicationFlags::HANDLES_OPEN
+        );
+        assert_eq!(
+            application_flags(false, true, true),
+            gtk::gio::ApplicationFlags::NON_UNIQUE
+        );
+        assert_eq!(
+            application_flags(false, false, false),
+            gtk::gio::ApplicationFlags::NON_UNIQUE
+        );
+        assert_eq!(
+            application_flags(true, true, true),
+            gtk::gio::ApplicationFlags::HANDLES_COMMAND_LINE
+        );
+        assert_eq!(
+            application_flags(true, false, false),
+            gtk::gio::ApplicationFlags::HANDLES_COMMAND_LINE
+        );
     }
 }

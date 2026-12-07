@@ -1053,6 +1053,9 @@ pub(crate) fn desktop_app_json(
     if let Some(application) = &config.application {
         info["application"] = application.clone();
     }
+    if !config.schemes.is_empty() {
+        info["schemes"] = serde_json::json!(config.schemes);
+    }
     if config.single_instance {
         info["singleInstance"] = true.into();
     }
@@ -2604,8 +2607,7 @@ fn package_linux(
         asset.write_to(&assets_dir)?;
     }
     let version = config.version.as_deref().unwrap_or("1.0.0");
-    let mut info = desktop_app_json(config, name, id, version);
-    info["schemes"] = serde_json::json!(config.schemes);
+    let info = desktop_app_json(config, name, id, version);
     fs::write(resources.join("app.json"), info.to_string())?;
     let store = crate::linux_store::StoreConfig::read(options.entry)?;
     let icon = config.icon(PackageTarget::Linux);
@@ -5567,6 +5569,16 @@ mod tests {
         assert_eq!(info["singleInstance"], serde_json::json!(true));
         let info = desktop_app_json(&AppConfig::default(), "A", "com.a", "1.0.0");
         assert!(info.get("singleInstance").is_none());
+    }
+
+    #[test]
+    fn desktop_app_json_includes_schemes_when_configured() {
+        let config: AppConfig =
+            serde_json::from_str(r#"{ "schemes": ["myapp", "myapp-dev"] }"#).unwrap();
+        let info = desktop_app_json(&config, "A", "com.a", "1.0.0");
+        assert_eq!(info["schemes"], serde_json::json!(["myapp", "myapp-dev"]));
+        let empty = desktop_app_json(&AppConfig::default(), "A", "com.a", "1.0.0");
+        assert!(empty.get("schemes").is_none());
     }
 
     #[test]
