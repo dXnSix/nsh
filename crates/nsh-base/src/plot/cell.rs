@@ -887,7 +887,8 @@ mod tests {
     /// one grows from its middle and one that is gone shrinks to it.
     #[test]
     fn poses_move_grow_and_shrink_cells() {
-        let [red, green] = [0xff0000ff_u32, 0x00ff00ff].map(|c| Hsla::from(nsh_core::Color::from_srgb_u32(c)));
+        let [red, green] =
+            [0xff0000ff_u32, 0x00ff00ff].map(|c| Hsla::from(nsh_core::Color::from_srgb_u32(c)));
         let spot = |x: f32, color| Spot {
             x,
             y: 0.0,
@@ -919,7 +920,10 @@ mod tests {
         for c in [0x4ade80ff, 0xfcd34dff, 0xfecacaff, 0xffffffff] {
             assert!(!of(c), "{c:08x}");
         }
-        assert!((oklab_lightness(Hsla::from(nsh_core::Color::from_srgb_u32(0xffffffff))) - 1.0).abs() < 1e-3);
+        assert!(
+            (oklab_lightness(Hsla::from(nsh_core::Color::from_srgb_u32(0xffffffff))) - 1.0).abs()
+                < 1e-3
+        );
     }
 
     /// A band narrowed to its widest stays in the middle of its place.

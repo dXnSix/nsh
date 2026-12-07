@@ -437,38 +437,6 @@ pub unsafe extern "C" fn nsh_app_register_font(
 }
 
 /// The embedding app's theme overrides: a theme patch,
-/// `{ "values": { token → value } }`
-/// (`docs/dev/theme-format.md`, section 7), the host layer above the app's
-/// theme and its own overrides ([`crate::AppView::set_theme_overrides`]).
-/// Each call replaces the whole layer; `NULL` clears it, giving the app its
-/// own theme back. Applies at once (classes naming the tokens are resolved
-/// again) and to every app loaded later, from its first frame. Returns why
-/// the text is no JSON object (nothing changes), or `NULL`.
-///
-/// # Safety
-///
-/// `app` must come from [`nsh_app_create`]; `json` must be `NULL` or a
-/// NUL-terminated string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsh_app_set_theme_overrides(
-    app: *mut NshApp,
-    json: *const c_char,
-) -> *mut c_char {
-    // SAFETY: guaranteed by the caller.
-    let app = unsafe { &*app };
-    let json = if json.is_null() {
-        Ok(None)
-    } else {
-        // SAFETY: guaranteed by the caller.
-        unsafe { utf8(json, "the theme") }.map(Some)
-    };
-    status(json.and_then(|json| {
-        app.view
-            .set_theme_overrides(json)
-            .map_err(|err| format!("invalid theme: {err}"))
-    }))
-}
-
 /// Development: loads from a `nsh dev` server (`ws://host:port/ws`) and
 /// reloads on every change, showing errors over the app. Returns an error
 /// when the library was built without development support, or `NULL`.

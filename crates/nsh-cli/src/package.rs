@@ -451,14 +451,9 @@ pub(crate) fn split_package_profiles(
     let mut asset_profile: Option<String> = None;
     for path in raw {
         let s = path.to_string_lossy();
-        let is_provisioning = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| {
-                e.eq_ignore_ascii_case("mobileprovision")
-                    || e.eq_ignore_ascii_case("provisionprofile")
-            })
-            || s.contains('/')
+        let is_provisioning = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            e.eq_ignore_ascii_case("mobileprovision") || e.eq_ignore_ascii_case("provisionprofile")
+        }) || s.contains('/')
             || s.contains('\\')
             || path.is_file();
         if is_provisioning {

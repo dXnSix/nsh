@@ -370,9 +370,9 @@ mod describe_tests {
         theme.set_tokens(&tokens);
         let read = |class: &str| describe(&theme, class).unwrap().tokens;
         assert_eq!(read("bg-primary"), ["primary"]);
-        assert_eq!(read("md:hover:rounded-card"), ["radius-card"]);
+        assert_eq!(read("md:hover:rounded-(--radius-card)"), ["radius-card"]);
         assert_eq!(read("border-x-primary/50"), ["primary"]);
-        assert_eq!(read("shadow-raised"), ["shadow-raised"]);
+        assert_eq!(read("shadow-(--shadow-raised)"), ["shadow-raised"]);
         assert_eq!(read("bg-(--surface)"), ["surface"]);
         assert_eq!(read("p-(--acme.space.md)"), ["acme.space.md"]);
         assert_eq!(

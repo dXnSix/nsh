@@ -1,100 +1,128 @@
 //! [`ThemeScope`]: a view that shows itself and the views in it in a color
-//! scheme of its own, with modifier contexts and overrides of its own, or
-//! both, whatever the surface shows (a dark sidebar beside a light page, a
-//! card with its own `primary`).
+//! scheme of its own, with scoped modifier overrides (resolved via
+//! [`ScopeTokenResolver`]), or with direct [`ResolvedTokens`] overrides,
+//! whatever the surface shows.
 //!
 //! The core resolves both by node (`core/classes.rs`): the color scheme
 //! (`Core::dark_at`: `dark:` variants and the adaptive styles of Rust
-//! components pick the scope's side with nothing running) and the tokens
-//! (`Core::classes_at`: a class list that reads a token the scope changes is
-//! parsed with the scope's values, once). What reads them in code reads the
-//! nearest scope's: [`super::dark`], [`super::color`], [`super::tokens`],
-//! [`super::token`] and typed keys ([`super::TokenKey::get`]) through the
-//! context a scope provides to what it renders, TS's `colorScheme()` and
-//! `token()` through `nsh-js`'s (`components.rs`).
-//!
-//! A scope's tokens are the same stack as the surface's
-//! (`nsh_theme::resolve`): its `modifiers` picks over the selection around
-//! it, its `theme` patch appended after every patch around it (the app's,
-//! the host's, outer scopes'), references resolved once for the subtree.
-//! They are made here and given to the core whole (`Prop::ScopeTokens`):
-//! when the tokens around the scope change they are made again.
+//! components pick the scope's side) and the tokens (`Core::classes_at`: a
+//! class list that reads a token the scope changes is parsed with the scope's
+//! values, once). Code inside the scope reads the nearest scope's values
+//! through [`super::dark`], [`super::color`], [`super::tokens`],
+//! [`super::token`], and [`super::TokenKey::get`].
 
-use std::sync::Arc;
+use std::{cell::RefCell, sync::Arc};
 
 use crate::{
     JsonValue,
     element::{
-        JsHost, JsIn, JsOwned, JsValue, Memo, NoEvent, Patch, PropError, Tokens, TsTypes, computed,
-        provide_context, reactive::with_data, tokens::ThemeLayers, use_context,
+        JsHost, JsIn, JsOwned, JsValue, Memo, NoEvent, PropError, ResolvedTokens, Token, Tokens,
+        TsTypes, computed, engine_context, provide_context, reactive::with_data, try_global,
+        use_context,
     },
     platform::{Appearance, ColorScheme},
     prelude::*,
 };
 
-/// The tokens a scope with picks `picks` and patch `patch` draws with,
-/// around `around`: the same stack, its picks over the selection around it
-/// and its patch after every patch around it, references resolved once.
-/// A pick of a modifier or context the document lacks, and a patch entry it
-/// refuses, are left out and returned as diagnostics.
-pub(crate) fn scoped(
-    around: &Arc<Tokens>,
-    picks: Option<&ScopeModifiers>,
-    patch: Option<Patch>,
-) -> (Arc<Tokens>, Vec<nsh_theme::Diagnostic>) {
-    let Some(layers) = around.layers() else {
-        return (around.clone(), Vec::new());
-    };
-    let document = layers.document.clone();
-    let mut selection = layers.selection.clone();
-    let mut said = Vec::new();
-    for (name, context) in picks.iter().flat_map(|picks| picks.0.iter()) {
-        match super::theme::unknown_pick(&document, name, context) {
-            Some(diagnostic) => said.push(diagnostic),
-            None => {
-                selection.set(&**name, &**context);
-            }
-        }
-    }
-    let mut patches = layers.patches.clone();
-    if let Some(patch) = patch {
-        said.extend(patch.check(&document));
-        patches.push(Arc::new(patch));
-    }
-    let (mut tokens, resolved) = Tokens::resolve_layers(Arc::new(ThemeLayers {
-        document,
-        selection,
-        patches,
-    }));
-    said.extend(
-        resolved
-            .diagnostics
-            .iter()
-            .filter(|d| d.code != nsh_theme::code::REFERENCE_MISSING)
-            .cloned(),
-    );
-    tokens.set_themed(around.is_themed());
-    (Arc::new(tokens), said)
+/// Hook registered by a theme service so `<ThemeScope modifiers={...}>`
+/// resolves scoped modifier overrides via the theme service's cache without
+/// `nsh-core` knowing about DTCG.
+pub trait ScopeTokenResolver: Send + Sync + 'static {
+    /// Resolves the token map for a scope over `base` with modifier overrides
+    /// `modifiers` (each a `(modifier_name, context_name)` pair).
+    fn resolve_scope(
+        &self,
+        base: &Arc<ResolvedTokens>,
+        modifiers: &[(String, String)],
+    ) -> Arc<ResolvedTokens>;
 }
 
-impl Tokens {
-    /// The tokens a [`ThemeScope`] with picks `picks` and patch `patch`
-    /// draws with inside these, as the core makes them: the same stack,
-    /// its picks over the selection and its patch after every patch,
-    /// references resolved once (TS's `ThemeScope` in `nsh-js`). What it
-    /// leaves out is returned as diagnostics. Tokens made of no document
-    /// are the scope's as they are.
+/// Sized wrapper around `Arc<dyn ScopeTokenResolver>` for storage in
+/// [`super::EngineContext`].
+pub(crate) struct ScopeTokenResolverSlot(Arc<dyn ScopeTokenResolver>);
+
+impl ScopeTokenResolverSlot {
+    pub(crate) fn new(resolver: Arc<dyn ScopeTokenResolver>) -> Self {
+        Self(resolver)
+    }
+
+    pub(crate) fn get(&self) -> Arc<dyn ScopeTokenResolver> {
+        Arc::clone(&self.0)
+    }
+}
+
+thread_local! {
+    /// Thread-local active [`ScopeTokenResolver`] for the engine running on
+    /// this thread (accessible to both Rust components and JS `ThemeScope`
+    /// rendering).
+    static SCOPE_TOKEN_RESOLVER: RefCell<Option<Arc<dyn ScopeTokenResolver>>> =
+        const { RefCell::new(None) };
+}
+
+/// Reactive version counter bumped when [`set_scope_token_resolver`] is called
+/// inside a reactive runtime so mounted [`ThemeScope`] memos re-evaluate.
+#[derive(Default, Clone, Copy)]
+struct ScopeResolverVersion(u64);
+
+/// Registers or clears the active [`ScopeTokenResolver`] used by
+/// [`ThemeScope`] when resolving `modifiers` overrides.
+pub fn set_scope_token_resolver(resolver: Option<Arc<dyn ScopeTokenResolver>>) {
+    SCOPE_TOKEN_RESOLVER.with(|cell| {
+        *cell.borrow_mut() = resolver;
+    });
+    if let Some(version) = try_global::<ScopeResolverVersion>() {
+        version.update(|v| v.0 = v.0.wrapping_add(1));
+    }
+}
+
+/// Returns the currently registered [`ScopeTokenResolver`], if any.
+/// When called inside a reactive runtime, subscribes to resolver updates.
+pub(crate) fn scope_token_resolver() -> Option<Arc<dyn ScopeTokenResolver>> {
+    if let Some(version) = try_global::<ScopeResolverVersion>() {
+        let _ = version.get();
+    }
+    SCOPE_TOKEN_RESOLVER
+        .with(|cell| cell.borrow().clone())
+        .or_else(|| engine_context::<ScopeTokenResolverSlot>().map(|slot| slot.get()))
+}
+
+/// Resolves scoped tokens for a [`ThemeScope`] from `around`, optional direct
+/// `tokens` override, and optional `modifiers` overrides.
+pub(crate) fn resolve_scoped_tokens(
+    around: &Arc<ResolvedTokens>,
+    direct: Option<&Arc<ResolvedTokens>>,
+    modifiers: Option<&ScopeModifiers>,
+) -> Arc<ResolvedTokens> {
+    let base = direct.unwrap_or(around);
+    let Some(modifiers) = modifiers else {
+        return Arc::clone(base);
+    };
+    if modifiers.0.is_empty() {
+        return Arc::clone(base);
+    }
+    let Some(resolver) = scope_token_resolver() else {
+        return Arc::clone(base);
+    };
+    let pairs = modifiers.to_pairs();
+    resolver.resolve_scope(base, &pairs)
+}
+
+impl ResolvedTokens {
+    /// Resolves the tokens a [`ThemeScope`] with optional `modifiers` picks
+    /// and optional direct `tokens` override draws with inside `self`.
+    /// Falls back to `self` (or `direct`) when no [`ScopeTokenResolver`] is
+    /// registered.
     pub fn scoped(
         self: &Arc<Self>,
-        picks: Option<&ScopeModifiers>,
-        patch: Option<Patch>,
-    ) -> (Arc<Tokens>, Vec<nsh_theme::Diagnostic>) {
-        scoped(self, picks, patch)
+        modifiers: Option<&ScopeModifiers>,
+        direct: Option<&Arc<Self>>,
+    ) -> Arc<Self> {
+        resolve_scoped_tokens(self, direct, modifiers)
     }
 }
 
 /// The contexts a [`ThemeScope`] picks of the theme's modifiers: each
-/// modifier's name and the context's (TS: `{ brand: "forest" }`).
+/// modifier's name and context (TS: `{ accent: "sky" }`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ScopeModifiers(pub Arc<[(Box<str>, Box<str>)]>);
 
@@ -111,10 +139,8 @@ impl ScopeModifiers {
         )
     }
 
-    /// These picks and context `context` of another modifier (one of the
-    /// enums `theme_keys!` makes): `Brand::Forest.into()` then
-    /// `.and(Density::Compact)`. A context of a modifier these pick already
-    /// takes its place.
+    /// These picks and context `context` of another modifier. A context of a
+    /// modifier these pick already takes its place.
     #[must_use]
     pub fn and<C: ModifierContext>(self, context: C) -> Self {
         let mut picks: Vec<(Box<str>, Box<str>)> = self
@@ -126,14 +152,21 @@ impl ScopeModifiers {
         picks.push((C::MODIFIER.into(), context.context().into()));
         Self(picks.into())
     }
+
+    /// Converts picks into `(String, String)` pairs for [`ScopeTokenResolver`].
+    pub fn to_pairs(&self) -> Vec<(String, String)> {
+        self.0
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
 }
 
-/// A context of a theme modifier as a typed value: the enums `theme_keys!`
-/// makes per modifier implement it (`modifiers::Brand::Forest`).
+/// A context of a theme modifier as a typed value.
 pub trait ModifierContext: Copy {
-    /// The modifier's name (`brand`).
+    /// The modifier's name (`accent`).
     const MODIFIER: &'static str;
-    /// The context's name (`forest`).
+    /// The context's name (`sky`).
     fn context(self) -> &'static str;
 }
 
@@ -144,10 +177,10 @@ impl<C: ModifierContext> From<C> for ScopeModifiers {
     }
 }
 
-/// In TS an object of modifiers' names and contexts' (`{ brand: "forest" }`).
+/// In TS an object of modifiers' names and contexts' (`{ accent: "sky" }`).
 impl JsValue for ScopeModifiers {
     fn ts_type(_types: &mut TsTypes) -> String {
-        "{ [M in keyof ThemeModifiers]?: ThemeModifiers[M] }".into()
+        "Record<string, string>".into()
     }
 
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
@@ -175,25 +208,49 @@ impl JsValue for ScopeModifiers {
     }
 }
 
-/// In TS a theme patch's object (`ThemePatch`, as `updateTheme` takes
-/// one): `{ values? }`. What it cannot read is logged and left out.
-impl JsValue for Patch {
+/// In TS a direct token map `{ [path: string]: unknown }`; in Rust an
+/// immutable [`Arc<ResolvedTokens>`] passed directly with zero copying.
+impl JsValue for Arc<ResolvedTokens> {
     fn ts_type(_types: &mut TsTypes) -> String {
-        "ThemePatch".into()
+        "Record<string, unknown>".into()
     }
 
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
         let json = JsonValue::from_js(value)?;
-        if !json.is_object() {
-            return Err(PropError::expected("a theme patch", &json));
+        let Some(object) = json.as_object() else {
+            return Err(PropError::expected("a resolved tokens object", &json));
+        };
+        let mut tokens = ResolvedTokens::new();
+        for (path, val) in object {
+            if let Some(tok) = json_to_token(val) {
+                tokens.insert(path.as_str(), tok);
+            }
         }
-        Ok(super::theme::read_patch(&json.to_string()).0)
+        Ok(Arc::new(tokens))
     }
 
     fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
-        let json: JsonValue = serde_json::from_str(&nsh_theme::write_patch(self))
-            .map_err(|e| PropError(format!("a theme patch: {e}")))?;
-        json.to_js(host)
+        let object: serde_json::Map<String, JsonValue> = self
+            .iter()
+            .map(|(k, v)| (k.to_owned(), v.to_json()))
+            .collect();
+        JsonValue::Object(object).to_js(host)
+    }
+}
+
+/// Best-effort conversion of a JSON literal from JS into a concrete [`Token`].
+fn json_to_token(val: &JsonValue) -> Option<Token> {
+    match val {
+        JsonValue::Bool(b) => Some(Token::Boolean(*b)),
+        JsonValue::Number(n) => n.as_f64().map(|v| Token::Number(v as f32)),
+        JsonValue::String(s) => {
+            if let Some(c) = crate::css::color(s) {
+                Some(Token::Color(c.into()))
+            } else {
+                Some(Token::String(s.clone()))
+            }
+        }
+        _ => None,
     }
 }
 
@@ -201,25 +258,19 @@ impl JsValue for Patch {
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct ThemeScopeProps {
     /// The color scheme the scope and what is in it are shown in, whatever
-    /// the app's or the system's: `"light"` or `"dark"`. It drives `dark:`
-    /// variants, `colorScheme()`, adaptive style values and platform
-    /// controls, never token values: a scope shows the theme's dark values
-    /// by also picking the theme's light/dark modifier in `modifiers`. Left
-    /// out, the scope is shown as the view around it.
+    /// the app's or the system's: `"light"` or `"dark"`. Drives `dark:`
+    /// variants, `colorScheme()`, adaptive style values, and platform
+    /// controls.
     #[prop(default)]
     pub appearance: Prop<Option<ColorScheme>>,
-    /// Overrides of the scope (`{ values: { primary: "#7c3aed" } }`, a
-    /// patch as `updateTheme` takes one): a layer above every override
-    /// around it (the app's, the host's, outer scopes'). It sets tokens the
-    /// active document declares: an entry it refuses is left out with a
-    /// warning. Left out, the scope is drawn with the overrides around it.
-    #[prop(default)]
-    pub theme: Prop<Option<Patch>>,
     /// The contexts the scope picks of the theme's modifiers
-    /// (`{ brand: "forest" }`), over the picks around it. A modifier or
-    /// context the theme has not is left out with a warning.
+    /// (`{ accent: "sky" }`), resolved via the registered
+    /// [`ScopeTokenResolver`].
     #[prop(default)]
     pub modifiers: Prop<Option<ScopeModifiers>>,
+    /// Direct [`ResolvedTokens`] override for the scope's subtree.
+    #[prop(default)]
+    pub tokens: Prop<Option<Arc<ResolvedTokens>>>,
     /// What the scope holds.
     pub children: Prop<Children>,
 }
@@ -241,7 +292,6 @@ impl ScopeAppearance {
     /// The nearest scope's appearance, if a scope is around the current
     /// owner. Reading it subscribes.
     pub(crate) fn dark() -> Option<bool> {
-        // No scope was ever made on this surface: nothing to look for.
         if !with_data(|d| d.ambient.scoped()) {
             return None;
         }
@@ -266,32 +316,9 @@ impl ScopeTokens {
 }
 
 /// A view that shows itself and everything in it in an appearance of its
-/// own, with design tokens of its own, or both, whatever the app's and the
-/// system's: a dark sidebar beside a light page, a card with its own
-/// `primary`, a theme's preview beside the app. It is a view: its `class`
-/// and `style` lay it out and draw it.
-///
-/// In it, everything that follows the color scheme follows the scope's
-/// `appearance`: `dark:` classes, adaptive style values, `colorScheme()`
-/// and the platform's own controls (a text input's keyboard and menus).
-/// Token values follow its `modifiers` and `theme`: the classes of theme
-/// tokens (`bg-background`), the components' theme and `token()` take the
-/// scope's values, resolved once for the subtree. A scope shows the
-/// theme's dark values by picking the theme's light/dark modifier. Scopes
-/// nest: an inner one starts from the outer one's. Without `appearance`,
-/// `modifiers` and `theme` a scope is shown as the view around it.
-///
-/// As in CSS, what a view inherited stays what it was: a scope's root sets
-/// its own background and text color (`bg-background text-foreground`).
-/// Menus, alerts and sheets the platform draws are the surface's, also
-/// when a view in a scope opens them.
-///
-/// # Rust
-///
-/// Read the appearance and the tokens where they are used (a binding, a
-/// style's closure): [`dark`], [`color`], [`tokens`], [`super::token`] and
-/// typed keys answer for the scope around what reads them, and an
-/// element built before the scope places it is built outside it.
+/// own, with scoped modifier overrides (resolved via [`ScopeTokenResolver`]),
+/// or with direct [`ResolvedTokens`] overrides, whatever the surface shows.
+/// It is a view: its `class` and `style` lay it out and draw it.
 #[component]
 pub fn ThemeScope(props: ThemeScopeProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let outer = use_context::<ScopeAppearance>();
@@ -301,30 +328,20 @@ pub fn ThemeScope(props: ThemeScopeProps, _cx: Scope<NoEvent>) -> impl IntoEleme
         Some(ColorScheme::Light) => false,
         None => outer.map_or_else(super::ambient::surface_dark, |scope| scope.0.get()),
     });
-    // Its tokens: the stack around it with its picks and its patch (made
-    // again when either changes), else the ones around it.
     let around = use_context::<ScopeTokens>();
-    let theme = props.theme;
+    let direct = props.tokens;
     let modifiers = props.modifiers;
-    // What it said, logged once each while it lives.
-    let logged = std::rc::Rc::new(std::cell::RefCell::new(rustc_hash::FxHashSet::default()));
     let own = computed(move || {
-        let (theme, modifiers) = (theme.get(), modifiers.get());
-        if theme.is_none() && modifiers.is_none() {
+        let (direct, modifiers) = (direct.get(), modifiers.get());
+        if direct.is_none() && modifiers.is_none() {
             return None;
         }
-        let around = around.map_or_else(super::ambient::surface_tokens, |scope| scope.0.get());
-        let (tokens, said) = scoped(&around, modifiers.as_ref(), theme);
-        let fresh: Vec<_> = said
-            .into_iter()
-            .filter(|d| {
-                logged
-                    .borrow_mut()
-                    .insert(format!("{} {}: {}", d.code, d.pointer, d.message))
-            })
-            .collect();
-        super::theme::report(&fresh);
-        Some(tokens)
+        let parent = around.map_or_else(super::ambient::surface_tokens, |scope| scope.0.get());
+        Some(resolve_scoped_tokens(
+            &parent,
+            direct.as_ref(),
+            modifiers.as_ref(),
+        ))
     });
     let tokens = computed(move || {
         own.get().unwrap_or_else(|| {
@@ -350,4 +367,67 @@ pub fn ThemeScope(props: ThemeScopeProps, _cx: Scope<NoEvent>) -> impl IntoEleme
         },
     );
     scope.child(props.children)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::rgb;
+
+    struct AccentResolver;
+
+    impl ScopeTokenResolver for AccentResolver {
+        fn resolve_scope(
+            &self,
+            base: &Arc<ResolvedTokens>,
+            modifiers: &[(String, String)],
+        ) -> Arc<ResolvedTokens> {
+            let mut next = (**base).clone();
+            for (k, v) in modifiers {
+                if k == "accent" && v == "sky" {
+                    next.insert(
+                        "theme.colors.intents.primary.bg",
+                        Token::Color(rgb(0x0284c7).into()),
+                    );
+                }
+            }
+            Arc::new(next)
+        }
+    }
+
+    #[test]
+    fn scope_token_resolver_resolves_modifiers_and_falls_back_when_unset() {
+        let mut base = ResolvedTokens::new();
+        base.insert(
+            "theme.colors.intents.primary.bg",
+            Token::Color(rgb(0x0891b2).into()),
+        );
+        let base = Arc::new(base);
+        let mods = ScopeModifiers::new([("accent", "sky")]);
+
+        // Without resolver: falls back to parent tokens.
+        set_scope_token_resolver(None);
+        let unresolved = base.scoped(Some(&mods), None);
+        assert!(Arc::ptr_eq(&unresolved, &base));
+
+        // With resolver: invokes ScopeTokenResolver::resolve_scope.
+        set_scope_token_resolver(Some(Arc::new(AccentResolver)));
+        let resolved = base.scoped(Some(&mods), None);
+        assert_eq!(
+            resolved.color("theme.colors.intents.primary.bg"),
+            Some(rgb(0x0284c7).into())
+        );
+
+        // Direct tokens override replaces base without mutating parent.
+        let mut override_tokens = ResolvedTokens::new();
+        override_tokens.insert(
+            "theme.colors.surfaces.app",
+            Token::Color(rgb(0x18181b).into()),
+        );
+        let override_tokens = Arc::new(override_tokens);
+        let direct = base.scoped(None, Some(&override_tokens));
+        assert!(Arc::ptr_eq(&direct, &override_tokens));
+
+        set_scope_token_resolver(None);
+    }
 }

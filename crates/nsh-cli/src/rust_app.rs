@@ -1498,71 +1498,12 @@ fn checkout_version(dir: &Path) -> anyhow::Result<String> {
     bail!("{}: no [workspace.package] version", manifest.display())
 }
 
-/// One of `nsh.json`'s theme members, `"theme"` or `"themeOverrides"`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ThemeMember {
-    /// Where it is, as its warnings name it: its path as `nsh.json` gives
-    /// it, or `nsh.json#/theme` for one inline.
-    place: String,
-    /// Its file: the one `nsh.json` names, or the inline member written to
-    /// the workspace.
-    path: PathBuf,
-    /// Whether the runners get it: a theme document (not one of the old
-    /// format, nor no JSON object), or a patch that is a JSON
-    /// object (`nsh_bundler::read_app_theme`).
-    shipped: bool,
-}
-
-impl ThemeMember {
-    /// `nsh.json`'s member `key` of the app in `dir`, an inline one written
-    /// to `workspace` as `file`. `Err`: the file it names isn't there.
-    fn of(
-        dir: &Path,
-        config: &serde_json::Value,
-        workspace: &Path,
-        key: &str,
-        file: &str,
-    ) -> anyhow::Result<Option<ThemeMember>> {
-        Ok(match config.get(key) {
-            None => None,
-            Some(serde_json::Value::String(name)) => Some(ThemeMember {
-                place: name.clone(),
-                path: dunce::canonicalize(dir.join(name))
-                    .with_context(|| format!("nsh.json: {key}: no {name}"))?,
-                shipped: true,
-            }),
-            Some(inline) => {
-                let path = workspace.join(file);
-                write(&path, &inline.to_string())?;
-                Some(ThemeMember {
-                    place: format!("nsh.json#/{key}"),
-                    path,
-                    shipped: true,
-                })
-            }
-        })
-    }
-
-    /// `(place, text)`, as `nsh_bundler::read_app_theme` takes it.
-    fn read(&self) -> anyhow::Result<(String, String)> {
-        let text = nsh_bundler::app_dir::read(&self.path)
-            .with_context(|| format!("read {}", self.path.display()))?;
-        Ok((self.place.clone(), text))
-    }
-}
-
 /// The root component of a Rust app (`nsh.json` `"root"`), as the
 /// generated runners make it ([`root_fn`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RootConfig {
     /// Its path in the app's crate (`App`, `shell::Gallery`).
     component: String,
-    /// The app's theme document (`nsh.json` `"theme"`), compiled into the
-    /// runners (`Root::theme`) when it is one.
-    theme: Option<ThemeMember>,
-    /// The app's override patch (`nsh.json` `"themeOverrides"`), compiled
-    /// into the runners (`Root::theme_overrides`) when it is one.
-    theme_overrides: Option<ThemeMember>,
     /// `"light"` / `"dark"`; `None`: the system's.
     appearance: Option<String>,
     /// The app's id (`nsh.json` `"id"`), which names where it keeps its
@@ -2285,32 +2226,6 @@ pub(crate) fn root_config(
     if !component.split("::").all(ident) {
         bail!("nsh.json: \"root\": {component:?} is not a Rust path (`App`, `shell::Gallery`)");
     }
-    // Read as a TSX app's are (`nsh_bundler::read_app_theme`): a theme of
-    // the old format, or no document, is not given to the root. What the
-    // members say is warned of once the app's sets are described
-    // ([`theme_warnings`]).
-    let mut theme = ThemeMember::of(dir, config, workspace, "theme", "theme.json")?;
-    let mut theme_overrides = ThemeMember::of(
-        dir,
-        config,
-        workspace,
-        "themeOverrides",
-        "theme-overrides.json",
-    )?;
-    let texts = (
-        theme.as_ref().map(ThemeMember::read).transpose()?,
-        theme_overrides
-            .as_ref()
-            .map(ThemeMember::read)
-            .transpose()?,
-    );
-    let read = nsh_bundler::read_app_theme(texts.0.as_ref(), texts.1.as_ref(), &[]);
-    if let Some(theme) = &mut theme {
-        theme.shipped = read.document.is_some();
-    }
-    if let Some(overrides) = &mut theme_overrides {
-        overrides.shipped = read.overrides.is_some();
-    }
     let appearance = match config.get("appearance").and_then(|a| a.as_str()) {
         None | Some("system") => None,
         Some(a @ ("light" | "dark")) => Some(a.to_owned()),
@@ -2416,8 +2331,6 @@ pub(crate) fn root_config(
     let app_info = app_info_json(dir, config, package, android_id.as_deref())?;
     Ok(RootConfig {
         component,
-        theme,
-        theme_overrides,
         appearance,
         app_id: android_id.or_else(|| crate::package::app_id(&entry).ok()),
         status_bar,
@@ -2530,7 +2443,6 @@ fn tizen_patches() -> String {
 const NSH_CRATES: &[&str] = &[
     "nsh-macros",
     "nsh-core",
-    "nsh-theme",
     "nsh-base",
     "nsh-package",
     "nsh-js",
@@ -3429,11 +3341,6 @@ impl RustApp {
                     .modules
                     .iter()
                     .any(|(_, _, copy)| krate.dir.starts_with(copy));
-        }
-        if let Some(root) = &self.root {
-            for warning in theme_warnings(root, &sets)? {
-                crate::ui::warn(warning);
-            }
         }
         Ok((sets, splits))
     }
@@ -5743,18 +5650,6 @@ pub(crate) fn root_fn(cfg: &str, krate: &str, root: &RootConfig) -> String {
         "nsh_core::element::Root::of::<{krate}::{}>()",
         root.component
     );
-    if let Some(theme) = root.theme.as_ref().filter(|t| t.shipped) {
-        make.push_str(&format!(
-            "\n        .theme(include_str!({:?}))",
-            theme.path.to_string_lossy()
-        ));
-    }
-    if let Some(overrides) = root.theme_overrides.as_ref().filter(|t| t.shipped) {
-        make.push_str(&format!(
-            "\n        .theme_overrides(include_str!({:?}))",
-            overrides.path.to_string_lossy()
-        ));
-    }
     if let Some(id) = &root.app_id {
         make.push_str(&format!("\n        .app_id({id:?})"));
     }
@@ -5848,23 +5743,6 @@ fn stamp(program: &Path) -> anyhow::Result<String> {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     Ok(format!("{}:{}", metadata.len(), modified.as_nanos()))
-}
-
-/// What the app's theme members (`root`'s `"theme"` and `"themeOverrides"`)
-/// say, which the CLI warns of: read with nsh-theme as a TSX app's are
-/// (`nsh_bundler::read_app_theme`), against the UI sets `sets`'
-/// documents, each warning naming its file and JSON pointer.
-pub(crate) fn theme_warnings(
-    root: &RootConfig,
-    sets: &[SetDescription],
-) -> anyhow::Result<Vec<String>> {
-    let theme = root.theme.as_ref().map(ThemeMember::read).transpose()?;
-    let overrides = root
-        .theme_overrides
-        .as_ref()
-        .map(ThemeMember::read)
-        .transpose()?;
-    Ok(nsh_bundler::read_app_theme(theme.as_ref(), overrides.as_ref(), sets).warnings)
 }
 
 /// The sets of `crates` (`what` the steps call them) in `text`, the output
@@ -7414,8 +7292,6 @@ mod tests {
                 .join(format!("nsh-rust-android-{package}-{}", std::process::id()));
             let root = RootConfig {
                 component: "App".into(),
-                theme: None,
-                theme_overrides: None,
                 appearance: None,
                 app_id: None,
                 status_bar: None,
@@ -7624,7 +7500,6 @@ mod tests {
         .unwrap();
         assert_eq!(root.component, "shell::Gallery");
         assert_eq!(root.appearance.as_deref(), Some("dark"));
-        assert_eq!(root.theme, None);
         // `"system"` is the system's appearance: nothing to set.
         let root = super::root_config(
             &dir,
@@ -7680,16 +7555,6 @@ mod tests {
             "app_native",
             &super::RootConfig {
                 component: "App".into(),
-                theme: Some(super::ThemeMember {
-                    place: "theme.json".into(),
-                    path: "/app/theme.json".into(),
-                    shipped: true,
-                }),
-                theme_overrides: Some(super::ThemeMember {
-                    place: "nsh.json#/themeOverrides".into(),
-                    path: "/app/.nsh/rust/theme-overrides.json".into(),
-                    shipped: true,
-                }),
                 appearance: Some("dark".into()),
                 app_id: Some("com.example.app".into()),
                 status_bar: Some(r#"{"foreground":"light","hidden":false}"#.into()),
@@ -7707,8 +7572,6 @@ mod tests {
         for line in [
             "#[cfg(x)]\nfn app_root() -> nsh_core::element::Root {",
             "nsh_core::element::Root::of::<app_native::App>()",
-            ".theme(include_str!(\"/app/theme.json\"))",
-            ".theme_overrides(include_str!(\"/app/.nsh/rust/theme-overrides.json\"))",
             ".appearance(nsh_core::element::Appearance::Dark)",
             ".application_json(",
             ".main_window_json(",
@@ -7875,8 +7738,6 @@ mod tests {
             &[("app-native", dir.join("native"))],
             Some(super::RootConfig {
                 component: "App".into(),
-                theme: None,
-                theme_overrides: None,
                 appearance: None,
                 app_id: None,
                 status_bar: None,
@@ -8462,8 +8323,6 @@ mod tests {
         // A Rust app's root, which the library runs.
         app.root = Some(super::RootConfig {
             component: "App".into(),
-            theme: None,
-            theme_overrides: None,
             appearance: None,
             app_id: None,
             status_bar: None,
@@ -9793,8 +9652,6 @@ panic = \"abort\"
             ],
             Some(super::RootConfig {
                 component: "shell::Home".into(),
-                theme: None,
-                theme_overrides: None,
                 appearance: None,
                 app_id: None,
                 status_bar: None,
@@ -10278,7 +10135,6 @@ panic = \"abort\"
         let text = |sets: Vec<SetDescription>| {
             Description {
                 nsh: super::VERSION.into(),
-                module_tokens: Vec::new(),
                 sets,
             }
             .to_json()
@@ -10668,217 +10524,6 @@ panic = \"abort\"
             extra.dependency(),
             r#"app_nsh_extra = { package = "nsh-extra", path = "/cache/nsh-extra", features = ["camera", "push"] }"#
         );
-    }
-
-    /// A Rust app's theme reaches its root as the theme document
-    /// (`Root::theme`) and the overrides (`Root::theme_overrides`), which
-    /// the core reads with nsh-theme, at every place the generated code
-    /// makes the root.
-    mod root_theme {
-        use super::*;
-        use crate::rust_app::ThemeMember;
-
-        pub(in super::super) fn member(path: &str) -> ThemeMember {
-            ThemeMember {
-                place: "theme.json".into(),
-                path: path.into(),
-                shipped: true,
-            }
-        }
-
-        pub(in super::super) fn root(
-            theme: Option<ThemeMember>,
-            overrides: Option<ThemeMember>,
-        ) -> RootConfig {
-            RootConfig {
-                component: "App".into(),
-                theme,
-                theme_overrides: overrides,
-                appearance: None,
-                app_id: None,
-                status_bar: None,
-                url_schemes: Vec::new(),
-                links: None,
-                window: None,
-                application: None,
-                capabilities: None,
-                translations: None,
-                app_info: "{}".into(),
-            }
-        }
-
-        #[test]
-        fn the_root_takes_the_theme_file() {
-            let code = super::super::root_fn(
-                "",
-                "app_native",
-                &root(Some(member("/app/theme.json")), None),
-            );
-            assert!(
-                code.contains(".theme(include_str!(\"/app/theme.json\"))"),
-                "{code}"
-            );
-            assert!(!code.contains(".tokens("), "{code}");
-            assert!(!code.contains(".theme_overrides("), "{code}");
-            let code = super::super::root_fn("", "app_native", &root(None, None));
-            assert!(!code.contains(".theme("), "{code}");
-        }
-
-        /// Every file the workspace generates that makes the root gives it
-        /// the theme so.
-        #[test]
-        fn every_generated_root_takes_the_theme_file() {
-            let dir = std::env::temp_dir().join(format!("nsh-root-theme-{}", std::process::id()));
-            let theme = dir.join("theme.json");
-            let overrides = dir.join("overrides.json");
-            let app = app(
-                &dir,
-                &[("app-native", dir.join("native"))],
-                Some(root(
-                    Some(member(&theme.to_string_lossy())),
-                    Some(member(&overrides.to_string_lossy())),
-                )),
-            );
-            app.write_workspace().unwrap();
-            let mut roots = 0;
-            let mut stack = vec![app.workspace.clone()];
-            while let Some(path) = stack.pop() {
-                for entry in std::fs::read_dir(&path).unwrap().flatten() {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        stack.push(path);
-                    } else if path.extension().is_some_and(|e| e == "rs") {
-                        let code = std::fs::read_to_string(&path).unwrap();
-                        if code.contains("fn app_root()") {
-                            roots += 1;
-                            assert!(code.contains(".theme(include_str!("), "{}", path.display());
-                            assert!(
-                                code.contains(".theme_overrides(include_str!("),
-                                "{}",
-                                path.display()
-                            );
-                        }
-                    }
-                }
-            }
-            assert!(roots > 1, "{roots}");
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-
-        /// `cargo run`'s binary gives the root `nsh.json`'s theme and
-        /// overrides.
-        #[test]
-        fn the_cargo_run_template_reads_the_theme() {
-            let main = include_str!("templates/rust/main.rs");
-            assert!(main.contains("root = root.theme(theme);"), "{main}");
-            assert!(
-                main.contains("root = root.theme_overrides(overrides);"),
-                "{main}"
-            );
-            assert!(main.contains("member(\"theme\")"), "{main}");
-            assert!(main.contains("member(\"themeOverrides\")"), "{main}");
-        }
-    }
-
-    /// The app's theme members are checked by the described sets: the
-    /// active document's tokens.
-    mod declared_theme {
-        use nsh_core::element::{Registry, description::SetDescription};
-
-        use super::root_theme::root;
-        use crate::rust_app::ThemeMember;
-
-        const DS: &str = r##"{
-            "tokens": { "surface-overlay": { "kind": "color", "value": "#111111" } }
-        }"##;
-
-        /// The warnings of a root whose `theme.json` is `theme` and whose
-        /// `overrides.json` is `overrides`, under `sets`.
-        fn warned(
-            theme: Option<&str>,
-            overrides: Option<&str>,
-            sets: &[SetDescription],
-        ) -> Vec<String> {
-            static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "nsh-rust-theme-warnings-{}-{call}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            let member = |file: &str, text: Option<&str>| {
-                text.map(|text| {
-                    std::fs::write(dir.join(file), text).unwrap();
-                    ThemeMember {
-                        place: file.into(),
-                        path: dir.join(file),
-                        shipped: true,
-                    }
-                })
-            };
-            let root = root(
-                member("theme.json", theme),
-                member("overrides.json", overrides),
-            );
-            let warned = super::super::theme_warnings(&root, sets).unwrap();
-            let _ = std::fs::remove_dir_all(&dir);
-            warned
-        }
-
-        /// The overrides are checked by the sets' document: a name it
-        /// doesn't declare is warned of.
-        #[test]
-        fn a_theme_is_checked_by_the_described_documents() {
-            let mut registry = Registry::ui_set("ds/native");
-            registry.theme_document(DS);
-            let sets = [SetDescription::from(&registry)];
-            let warned = warned(
-                None,
-                Some(r##"{ "values": { "surface-overlay": "#333333", "brand": "#000000" } }"##),
-                &sets,
-            );
-            assert_eq!(warned.len(), 1, "{warned:?}");
-            assert!(
-                warned[0].starts_with("overrides.json#/values/brand: undeclared-token: "),
-                "{warned:?}"
-            );
-        }
-
-        /// A theme document of the app's own replaces the sets': the
-        /// overrides are checked by its tokens.
-        #[test]
-        fn a_theme_that_declares_its_tokens_is_checked_by_them() {
-            let mut registry = Registry::ui_set("ds/native");
-            registry.theme_document(DS);
-            let sets = [SetDescription::from(&registry)];
-            let warned = warned(
-                Some(r##"{ "tokens": { "page": { "kind": "color", "value": "#ffffff" } } }"##),
-                Some(r##"{ "values": { "page": "#fafafa", "surface-overlay": "#000000" } }"##),
-                &sets,
-            );
-            assert_eq!(warned.len(), 1, "{warned:?}");
-            assert!(
-                warned[0].starts_with("overrides.json#/values/surface-overlay: undeclared-token: "),
-                "{warned:?}"
-            );
-        }
-
-        /// Without a document of its own or a set's, `nsh/base`'s fallback
-        /// is the active one; a bad value is warned of where it is.
-        #[test]
-        fn without_declared_tokens_nsh_base_reads_it() {
-            let base: SetDescription = nsh_base::registry().into();
-            let warned = warned(
-                None,
-                Some(r##"{ "values": { "primary": "#zz" } }"##),
-                &[base],
-            );
-            assert_eq!(warned.len(), 1, "{warned:?}");
-            assert!(
-                warned[0].starts_with("overrides.json#/values/primary: bad-value: "),
-                "{warned:?}"
-            );
-        }
     }
 }
 

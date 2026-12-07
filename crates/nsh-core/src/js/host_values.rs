@@ -954,11 +954,6 @@ pub(crate) fn snap_to_window_margin<I: HostInput>(input: &I, _: &mut HostCx) -> 
     (n.is_finite() && n >= 0.0).then(|| Prop::SnapToWindowMargin(Points(n as f32)))
 }
 
-/// `uiTheme`: JSON; nothing without it.
-pub(crate) fn ui_theme<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
-    Some(Prop::UiTheme(input.as_string()?.into()))
-}
-
 /// `role`: one of the role names; others are no role (and a
 /// warning).
 pub(crate) fn role<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<AccessibilityProp> {

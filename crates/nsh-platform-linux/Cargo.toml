@@ -93,10 +93,8 @@ nsh-testing = { workspace = true, features = ["agent"], optional = true }
 # decisions use.
 webkit6 = { workspace = true, optional = true, features = ["v2_42"] }
 
-# The menu style tests read theme documents; `design_wayland` bundles its test
-# app in process and runs a minimal Smithay Wayland compositor.
+# `design_wayland` bundles its test app in process and runs a minimal Smithay Wayland compositor.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-nsh-theme.workspace = true
 nsh-bundler = { workspace = true, features = ["bundle"] }
 nsh-gpu.workspace = true
 smithay = { version = "0.7", default-features = false, features = ["wayland_frontend"] }

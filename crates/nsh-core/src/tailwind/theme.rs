@@ -1,7 +1,7 @@
 //! The design tokens classes resolve against: Tailwind CSS v4.1's default
 //! theme (`theme.css`) in points (1rem = 16pt), extended by the app's
-//! `nsh.json` (`"tailwind": { ... }`), and the app's theme tokens directly
-//! indexed by `ValueType` ([`ClassTokens`]).
+//! `nsh.json` (`"tailwind": { ... }`), and the app's flat [`ResolvedTokens`]
+//! indexed by [`TokenKind`] ([`ClassTokens`]).
 
 use std::{
     fmt::Write,
@@ -9,14 +9,13 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use nsh_theme::ValueType;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::utilities::{Decl, Part};
 use crate::{
     css,
     effects::{BoxShadow, Filter},
-    element::{AdaptiveShadow, Token, Typography},
+    element::{AdaptiveShadow, Token, TokenKind, Typography},
     geometry::px,
     style::{Color, PropertyValue, StyleDecl, StyleKey, StyleValue, TextShadow},
 };
@@ -70,17 +69,16 @@ pub struct Theme {
     tokens: Option<Arc<ClassTokens>>,
 }
 
-/// One of Tailwind's theme namespaces: the utilities whose value it is, the
-/// optional token prefix stripped for convenience (`radius-card` → `rounded-card`),
-/// and the value types it accepts.
+/// One of Tailwind's theme namespaces: the utilities whose value it is, its
+/// canonical prefix metadata, and the token kinds it accepts.
 #[derive(Debug)]
 pub(crate) struct Namespace {
     /// The utilities (`rounded`, `rounded-t`, …).
     pub(crate) utilities: &'static [&'static str],
-    /// The optional token prefix stripped when serving names (`radius-`).
+    /// Metadata prefix for reflection (`radius-`).
     pub(crate) prefix: &'static str,
-    /// The value types its utilities accept.
-    pub(crate) accepts: &'static [ValueType],
+    /// The token kinds its utilities accept.
+    pub(crate) accepts: &'static [TokenKind],
 }
 
 const RADIUS: usize = 0;
@@ -125,7 +123,7 @@ pub(crate) const NAMESPACES: &[Namespace] = &[
             "rounded-ee",
         ],
         prefix: "radius-",
-        accepts: &[ValueType::Number],
+        accepts: &[TokenKind::Number],
     },
     Namespace {
         utilities: &[
@@ -190,57 +188,57 @@ pub(crate) const NAMESPACES: &[Namespace] = &[
             "scroll-pl",
         ],
         prefix: "spacing-",
-        accepts: &[ValueType::Number],
+        accepts: &[TokenKind::Number],
     },
     Namespace {
         utilities: &["text"],
         prefix: "text-",
-        accepts: &[ValueType::Typography, ValueType::Number],
+        accepts: &[TokenKind::Typography, TokenKind::Number],
     },
     Namespace {
         utilities: &["font"],
         prefix: "font-",
-        accepts: &[ValueType::Font],
+        accepts: &[TokenKind::Font],
     },
     Namespace {
         utilities: &["font"],
         prefix: "font-weight-",
-        accepts: &[ValueType::Number],
+        accepts: &[TokenKind::Number],
     },
     Namespace {
         utilities: &["tracking"],
         prefix: "tracking-",
-        accepts: &[ValueType::Number],
+        accepts: &[TokenKind::Number],
     },
     Namespace {
         utilities: &["leading"],
         prefix: "leading-",
-        accepts: &[ValueType::Number],
+        accepts: &[TokenKind::Number],
     },
     Namespace {
         utilities: &["blur", "backdrop-blur"],
         prefix: "blur-",
-        accepts: &[ValueType::Number, ValueType::Blur],
+        accepts: &[TokenKind::Number, TokenKind::Blur],
     },
     Namespace {
         utilities: &["duration", "delay"],
         prefix: "duration-",
-        accepts: &[ValueType::Duration],
+        accepts: &[TokenKind::Duration],
     },
     Namespace {
         utilities: &["ease"],
         prefix: "ease-",
-        accepts: &[ValueType::Easing],
+        accepts: &[TokenKind::Easing],
     },
     Namespace {
         utilities: &["shadow"],
         prefix: "shadow-",
-        accepts: &[ValueType::Shadow],
+        accepts: &[TokenKind::Shadow],
     },
     Namespace {
         utilities: &["bg"],
         prefix: "background-image-",
-        accepts: &[ValueType::Gradient],
+        accepts: &[TokenKind::Gradient],
     },
 ];
 
@@ -337,46 +335,30 @@ impl ClassTokens {
         let valid_suffix =
             |name: &str| !name.is_empty() && !name.ends_with('-') && !name.contains('/');
 
-        // First pass: serve every token under its full name into all rows
-        // whose ValueType accepts it directly.
+        // Serve every token under its exact path into all rows whose TokenKind
+        // accepts it directly. DTCG dot-path tokens are read via `(--<path>)`.
         for (tok, token) in &values {
-            let ty = token.value_type();
+            let ty = token.kind();
             let mut serve_if_absent = |row: usize, name: &str| {
                 if valid_suffix(name) {
                     rows[row].entry(name.into()).or_insert_with(|| tok.clone());
                 }
             };
             match ty {
-                ValueType::Color => serve_if_absent(COLOR, tok),
-                ValueType::Number => {
+                TokenKind::Color => serve_if_absent(COLOR, tok),
+                TokenKind::Number => {
                     for row in [SPACING, RADIUS, TRACKING, LEADING, FONT_WEIGHT, BLUR] {
                         serve_if_absent(row, tok);
                     }
                 }
-                ValueType::Typography => serve_if_absent(TEXT, tok),
-                ValueType::Font => serve_if_absent(FONT, tok),
-                ValueType::Shadow => serve_if_absent(SHADOW, tok),
-                ValueType::Blur => serve_if_absent(BLUR, tok),
-                ValueType::Duration => serve_if_absent(DURATION, tok),
-                ValueType::Easing => serve_if_absent(EASE, tok),
-                ValueType::Gradient => serve_if_absent(BG_IMAGE, tok),
+                TokenKind::Typography => serve_if_absent(TEXT, tok),
+                TokenKind::Font => serve_if_absent(FONT, tok),
+                TokenKind::Shadow => serve_if_absent(SHADOW, tok),
+                TokenKind::Blur => serve_if_absent(BLUR, tok),
+                TokenKind::Duration => serve_if_absent(DURATION, tok),
+                TokenKind::Easing => serve_if_absent(EASE, tok),
+                TokenKind::Gradient => serve_if_absent(BG_IMAGE, tok),
                 _ => {}
-            }
-        }
-
-        // Second pass: serve prefix-stripped aliases (e.g. `radius-default` ->
-        // `default` in RADIUS, `spacing-gap2` -> `gap2` in SPACING, `text-h1`
-        // -> `h1` in TEXT, `text-caption` -> `caption` in TEXT). Explicitly
-        // prefixed tokens win over unprefixed tokens of the same suffix.
-        for (tok, token) in &values {
-            let ty = token.value_type();
-            for (row, namespace) in NAMESPACES.iter().enumerate() {
-                if namespace.accepts.contains(&ty)
-                    && let Some(stripped) = tok.strip_prefix(namespace.prefix)
-                    && valid_suffix(stripped)
-                {
-                    rows[row].insert(stripped.into(), tok.clone());
-                }
             }
         }
 
@@ -412,7 +394,7 @@ impl ClassTokens {
                 other
                     .values
                     .get(name)
-                    .is_some_and(|o| o.value_type() == token.value_type())
+                    .is_some_and(|o| o.kind() == token.kind())
             });
         let same_keys = |a: &FxHashMap<Box<str>, Box<str>>, b: &FxHashMap<Box<str>, Box<str>>| {
             a.len() == b.len() && a.keys().all(|name| b.contains_key(name))
@@ -501,10 +483,10 @@ impl ClassTokens {
 
     /// Direct variable syntax `<prefix>-(--<token_name>)[/<modifier>]` without
     /// an explicit CSS type hint, resolving any token in `self.values`
-    /// (including names containing `.` or `/`) whose [`ValueType`] fits one of
-    /// the utility's rows. Handles compound tokens (`Typography`, `Font`,
-    /// `Shadow`, `Blur`, `Duration`, `Easing`, `Gradient`) as well as `Color`
-    /// and `Number`.
+    /// (including DTCG dot-paths such as `theme.colors.surfaces.app`) whose
+    /// [`TokenKind`] fits the utility. Handles all token kinds (`Color`,
+    /// `Number`, `Font`, `Typography`, `Shadow`, `Blur`, `Duration`, `Easing`,
+    /// `Gradient`, `Border`, `Transition`).
     pub(crate) fn variable_class(
         &self,
         theme: &Theme,
@@ -530,11 +512,63 @@ impl ClassTokens {
             return None;
         }
         let value = self.values.get(token_name)?;
-        let ty = value.value_type();
+        match value {
+            Token::Border(b) if tail.is_empty() => {
+                let (widths, colors): (&[StyleKey], &[StyleKey]) = match prefix {
+                    "border" => (&[StyleKey::BorderWidth], &[StyleKey::BorderColor]),
+                    "border-x" => (
+                        &[StyleKey::BorderLeftWidth, StyleKey::BorderRightWidth],
+                        &[StyleKey::BorderLeftColor, StyleKey::BorderRightColor],
+                    ),
+                    "border-y" => (
+                        &[StyleKey::BorderTopWidth, StyleKey::BorderBottomWidth],
+                        &[StyleKey::BorderTopColor, StyleKey::BorderBottomColor],
+                    ),
+                    "border-t" => (&[StyleKey::BorderTopWidth], &[StyleKey::BorderTopColor]),
+                    "border-r" => (&[StyleKey::BorderRightWidth], &[StyleKey::BorderRightColor]),
+                    "border-b" => (
+                        &[StyleKey::BorderBottomWidth],
+                        &[StyleKey::BorderBottomColor],
+                    ),
+                    "border-l" => (&[StyleKey::BorderLeftWidth], &[StyleKey::BorderLeftColor]),
+                    "border-s" => (&[StyleKey::BorderStartWidth], &[StyleKey::BorderStartColor]),
+                    "border-e" => (&[StyleKey::BorderEndWidth], &[StyleKey::BorderEndColor]),
+                    _ => return None,
+                };
+                let mut decls = Vec::with_capacity(widths.len() + colors.len() + 1);
+                for &w in widths {
+                    decls.push(Decl::Set(w, PropertyValue::Points(b.width)));
+                }
+                let color = Some(Color::from(b.color));
+                for &c in colors {
+                    decls.push(Decl::Set(c, PropertyValue::Color(color)));
+                }
+                decls.push(Decl::Set(
+                    StyleKey::BorderStyle,
+                    PropertyValue::BorderStyle(b.style, false),
+                ));
+                read.push(token_key(token_name));
+                return Some(decls);
+            }
+            Token::Transition(t) if tail.is_empty() && prefix == "transition" => {
+                read.push(token_key(token_name));
+                return Some(vec![
+                    Decl::Part(Part::Duration(
+                        crate::element::theme_values::millis(t.duration) as f32,
+                    )),
+                    Decl::Part(Part::Delay(
+                        crate::element::theme_values::millis(t.delay) as f32
+                    )),
+                    Decl::Part(Part::Ease(t.easing.0)),
+                ]);
+            }
+            _ => {}
+        }
+        let ty = value.kind();
         let unsigned = prefix.strip_prefix('-').unwrap_or(prefix);
         for row in row_order(unsigned) {
             let accepts = if row == COLOR {
-                ty == ValueType::Color
+                ty == TokenKind::Color
             } else {
                 NAMESPACES[row].accepts.contains(&ty)
             };

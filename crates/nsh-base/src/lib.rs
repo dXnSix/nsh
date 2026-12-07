@@ -269,7 +269,7 @@ pub use crate::{
         TextViewParts, TextViewProps, TextViewSelectionEvent, TextViewStyles,
         TextViewTaskPressEvent, text_view,
     },
-    theme::{BaseLook, BaseLookProvider, DEFAULT_THEME, Theme, ThemeError, theme},
+    theme::{BaseLook, BaseLookProvider, Theme, ThemeError, theme},
     time_field::{
         HourCycle, TimeField, TimeFieldElement, TimeFieldEvent, TimeFieldProps,
         TimeFieldSegmentEntry, TimeOfDay, TimePrecision, TimeSegment, time_field,
@@ -332,10 +332,7 @@ pub fn registry_of(parts: impl IntoIterator<Item = parts::Part>) -> Registry {
     registry
         // Navigation and `Input`: made by `nsh-js` (`navigation.rs`,
         // `env.rs`), declared by hand.
-        .native_values(&["NavStack", "NavPage", "Dialog", "createNavStack", "Input"])
-        // The default theme, the document drawn with when neither the app
-        // nor another set has one.
-        .fallback_theme_document(theme::DEFAULT_THEME);
+        .native_values(&["NavStack", "NavPage", "Dialog", "createNavStack", "Input"]);
     registry
 }
 
@@ -360,13 +357,12 @@ pub mod parts {
         CarouselNext, CarouselPagination, CarouselPaginationItem, CarouselPrevious, Checkbox,
         Collapsible, ColorArea, ColorEyeDropper, ColorField, ColorPicker, ColorSlider, ColorSwatch,
         Combobox, Command, ContextMenu, DataTable, DatePicker, DockArea, DockScope, DockTabBar,
-        FocusGroup, HoverCard,
-        Link, Menu, MenuButton, MenuItem, MenuSeparator, NumberInput, OtpInput, Pagination,
-        Popover, Progress, Radio, RadioGroup, ResizablePanel, ResizablePanelGroup, Scrollbar,
-        Select, Sheet, Slider, SplitView, Submenu, Switch, Tab, Table, TableBody, TableCaption,
-        TableCell, TableFooter, TableHead, TableHeader, TableRow, Tabs, TextView, TimeField,
-        TitleBar, Toast, ToastStack, Toggle, ToggleGroup, Toolbar, ToolbarGroup, ToolbarSeparator,
-        Tooltip, Tree,
+        FocusGroup, HoverCard, Link, Menu, MenuButton, MenuItem, MenuSeparator, NumberInput,
+        OtpInput, Pagination, Popover, Progress, Radio, RadioGroup, ResizablePanel,
+        ResizablePanelGroup, Scrollbar, Select, Sheet, Slider, SplitView, Submenu, Switch, Tab,
+        Table, TableBody, TableCaption, TableCell, TableFooter, TableHead, TableHeader, TableRow,
+        Tabs, TextView, TimeField, TitleBar, Toast, ToastStack, Toggle, ToggleGroup, Toolbar,
+        ToolbarGroup, ToolbarSeparator, Tooltip, Tree,
     };
     #[cfg(feature = "editor")]
     use crate::{DiffView, Editor};

@@ -504,210 +504,18 @@ impl ResolveSetup {
     }
 }
 
-/// The app's theme as the build reads it: `nsh.json`'s `"theme"` (the
-/// app's theme document) and `"themeOverrides"` (its override patch), each
-/// a path relative to `nsh.json` or an inline object, read with nsh-theme
-/// (`docs/dev/theme-format.md`).
-#[derive(Debug, Clone, Default)]
-#[non_exhaustive]
-pub struct AppTheme {
-    /// The app's document as written, which the build ships (`None`: the
-    /// app has none, or it is no document: `not-a-document`, or one of the
-    /// old format, `legacy-format`).
-    pub document: Option<String>,
-    /// The app's override patch as written, which the build ships (`None`:
-    /// none, or no JSON object).
-    pub overrides: Option<String>,
-    /// The tokens the classes and `.nsh/types` read: the active document
-    /// (the app's, else the first a UI set registers, else the first
-    /// fallback) at its default contexts, under the overrides.
-    pub tokens: nsh_core::element::Tokens,
-    /// The diagnostics of the app's document and overrides, each naming
-    /// its file and JSON pointer (`theme.json#/tokens/brand: bad-value:
-    /// …`; inline: `nsh.json#/theme/tokens/brand: …`).
-    pub warnings: Vec<String>,
-}
-
-/// The app's theme ([`AppTheme`]) of the app in `dir`, whose UI sets are
-/// `ui_sets`. `Err`: `nsh.json` is not JSON, or a file a theme member names
-/// cannot be read. What the members hold never fails the build: it is
-/// reported ([`AppTheme::warnings`]).
-pub fn app_theme(
-    dir: &std::path::Path,
-    ui_sets: &[nsh_core::element::description::SetDescription],
-) -> Result<AppTheme, BundleError> {
-    let text = crate::app_dir::read(&dir.join("nsh.json")).ok();
-    let config = match &text {
-        Some(text) => {
-            serde_json::from_str(text).map_err(|e| BundleError::other(format!("nsh.json: {e}")))?
-        }
-        None => serde_json::Value::Null,
-    };
-    // The members as written, their order kept: a `serde_json::Value`
-    // sorts an object's members without serde_json's `preserve_order`.
-    let members = text
-        .as_deref()
-        .and_then(|text| nsh_theme::object_members(text).0)
-        .unwrap_or_default();
-    let theme = theme_member(dir, &config, &members, "theme")?;
-    let overrides = theme_member(dir, &config, &members, "themeOverrides")?;
-    Ok(read_app_theme(theme.as_ref(), overrides.as_ref(), ui_sets))
-}
-
-/// The app's theme ([`AppTheme`]) of its document `theme` and its
-/// overrides `overrides`, each `(place, text)`: where it is, as warnings
-/// name it (`theme.json`, a path relative to `nsh.json`; `nsh.json#/theme`
-/// inline), and its text. `ui_sets` give the document when the app has
-/// none. Never fails, never panics.
-pub fn read_app_theme(
-    theme: Option<&(String, String)>,
-    overrides: Option<&(String, String)>,
-    ui_sets: &[nsh_core::element::description::SetDescription],
-) -> AppTheme {
-    use nsh_theme::code;
-
-    let mut out = AppTheme::default();
-    let mut said: Vec<(&str, nsh_theme::Diagnostic)> = Vec::new();
-    let mut app_document = None;
-    if let Some((place, text)) = theme {
-        let read = nsh_theme::read(text);
-        let refused = read
-            .diagnostics
-            .iter()
-            .any(|d| d.code == code::NOT_A_DOCUMENT || d.code == code::LEGACY_FORMAT)
-            || serde_json::from_str::<serde_json::Value>(text).is_err();
-        said.extend(read.diagnostics.into_iter().map(|d| (place.as_str(), d)));
-        if !refused {
-            out.document = Some(text.clone());
-            app_document = Some(read.document);
-        }
-    }
-    let app_has_document = app_document.is_some();
-    let document = app_document
-        .or_else(|| nsh_core::element::description::theme_document(ui_sets).0)
-        .unwrap_or_default();
-    let mut patches = Vec::new();
-    if let Some((place, text)) = overrides {
-        let (patch, read) = nsh_theme::read_patch(text);
-        let refused = read.iter().any(|d| d.code == code::NOT_A_DOCUMENT)
-            || serde_json::from_str::<serde_json::Value>(text).is_err();
-        said.extend(read.into_iter().map(|d| (place.as_str(), d)));
-        if !refused {
-            said.extend(
-                patch
-                    .check(&document)
-                    .into_iter()
-                    .map(|d| (place.as_str(), d)),
-            );
-            out.overrides = Some(text.clone());
-            patches.push(Arc::new(patch));
-        }
-    }
-    let (tokens, resolved) =
-        nsh_core::element::Tokens::resolve(Arc::new(document), Default::default(), patches);
-    out.tokens = tokens;
-    // What resolving says of the overrides is theirs;
-    // the rest is the document's, reported when it is the app's (a set's
-    // document is its own to report).
-    for diagnostic in resolved {
-        let of_overrides =
-            diagnostic.message.starts_with("Patch ") || diagnostic.pointer.starts_with("/values/");
-        match (of_overrides, overrides, theme) {
-            (true, Some((place, _)), _) => said.push((place.as_str(), diagnostic)),
-            (false, _, Some((place, _))) if app_has_document => {
-                said.push((place.as_str(), diagnostic))
-            }
-            _ => {}
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    for (place, diagnostic) in said {
-        let line = format!(
-            "{}: {}: {}",
-            locate(place, &diagnostic.pointer),
-            diagnostic.code,
-            diagnostic.message
-        );
-        if seen.insert(line.clone()) {
-            out.warnings.push(line);
-        }
-    }
-    out
-}
-
-/// `place` (a file, or `nsh.json#/<member>`) with the JSON pointer
-/// `pointer` into it as its fragment.
-fn locate(place: &str, pointer: &str) -> String {
-    match (pointer.is_empty(), place.contains('#')) {
-        (true, _) => place.to_owned(),
-        (false, true) => format!("{place}{pointer}"),
-        (false, false) => format!("{place}#{pointer}"),
-    }
-}
-
-/// `nsh.json`'s member `key` (`"theme"`, `"themeOverrides"`) as `(place,
-/// text)` ([`read_app_theme`]): a file named by a path relative to
-/// `nsh.json`, or the member itself, as `members` (`nsh.json`'s members
-/// as written, `nsh_theme::object_members`) has it. `Err`: the file cannot
-/// be read.
-fn theme_member(
-    dir: &std::path::Path,
-    config: &serde_json::Value,
-    members: &[(String, String)],
-    key: &str,
-) -> Result<Option<(String, String)>, BundleError> {
-    Ok(match config.get(key) {
-        None => None,
-        Some(serde_json::Value::String(file)) => Some((
-            file.clone(),
-            crate::app_dir::read(&dir.join(file))
-                .map_err(|e| BundleError::other(format!("nsh.json: {key}: {file}: {e}")))?,
-        )),
-        Some(v) => {
-            let written = members.iter().find(|(name, _)| name == key);
-            let text = written.map_or_else(|| v.to_string(), |(_, text)| text.clone());
-            Some((format!("nsh.json#/{key}"), text))
-        }
-    })
-}
-
-/// What the runtime's setup takes of the app's theme (`setup.ui`): `{
-/// "document": …, "overrides": … }`, each as written or `null`; `None`
-/// when the app ships neither.
-fn shipped_theme(theme: &AppTheme) -> Option<String> {
-    if theme.document.is_none() && theme.overrides.is_none() {
-        return None;
-    }
-    let part = |text: &Option<String>| text.as_deref().unwrap_or("null").trim().to_owned();
-    Some(format!(
-        "{{\"document\":{},\"overrides\":{}}}",
-        part(&theme.document),
-        part(&theme.overrides)
-    ))
-}
-
-/// The `"tailwind"`, `"theme"`, `"themeOverrides"`, `"appearance"` and
-/// `"statusBar"` of the `nsh.json` in the app directory ([`app_dir`]),
-/// checked, and the app's information (`development`: a development build;
-/// [`app_json`]). The theme is read as [`app_theme`] reads it: its
-/// diagnostics are the build's warnings, and the classes name the active
-/// document's tokens.
+/// The `"tailwind"`, `"appearance"` and `"statusBar"` of the `nsh.json` in
+/// the app directory ([`app_dir`]), checked, and the app's information
+/// (`development`: a development build; [`app_json`]).
 pub(crate) fn tailwind_setup(
     dir: &std::path::Path,
     development: bool,
     info: &AppInfo,
-    ui_sets: &[nsh_core::element::description::SetDescription],
+    _ui_sets: &[nsh_core::element::description::SetDescription],
 ) -> Result<Arc<plugin::ThemeSetup>, BundleError> {
     let mut setup = plugin::ThemeSetup::default();
-    let theme = app_theme(dir, ui_sets)?;
-    for warning in &theme.warnings {
-        log::warn!(target: "nsh::build", "{warning}");
-    }
-    setup.ui = shipped_theme(&theme);
-    setup.theme_warnings = theme.warnings.clone();
     let path = dir.join("nsh.json");
     let Ok(text) = crate::app_dir::read(&path) else {
-        setup.theme.set_tokens(&theme.tokens);
         setup.i18n = i18n_json(dir, None)?;
         setup.app = app_json(&serde_json::Value::Null, development, info);
         return Ok(Arc::new(setup));
@@ -723,8 +531,6 @@ pub(crate) fn tailwind_setup(
         warn_ignored("tailwind", &ignored);
         setup.json = Some(json);
     }
-    // The theme's tokens are classes (`bg-primary`, `bg-(--popover)`).
-    setup.theme.set_tokens(&theme.tokens);
     if let Some(appearance) = config.get("appearance") {
         setup.appearance = match appearance.as_str() {
             Some("light") => Some("light"),
@@ -1191,17 +997,6 @@ fn watch_files(
     if let Ok(path) = dunce::canonicalize(dir.join(crate::nshm::LOCK)) {
         files.push(path);
     }
-    if let Ok(config) = crate::app_dir::read(&dir.join("nsh.json"))
-        && let Ok(config) = serde_json::from_str::<serde_json::Value>(&config)
-    {
-        // The theme and its overrides, files of their own.
-        files.extend(
-            ["theme", "themeOverrides"]
-                .into_iter()
-                .filter_map(|key| config.get(key)?.as_str())
-                .filter_map(|file| dunce::canonicalize(dir.join(file)).ok()),
-        );
-    }
     // The app's translations: a change rebuilds it.
     files.extend(
         nsh_i18n::locale_files(dir)
@@ -1605,15 +1400,6 @@ fn compute_config_stamp(
     context: Option<&nsh_core::element::BuildContext>,
 ) -> ConfigStamp {
     let mut tracked = vec![app.join("nsh.json"), app.join("nsh.lock")];
-    if let Ok(text) = crate::app_dir::read(&app.join("nsh.json"))
-        && let Ok(config) = serde_json::from_str::<serde_json::Value>(&text)
-    {
-        for key in ["theme", "themeOverrides"] {
-            if let Some(file) = config.get(key).and_then(|v| v.as_str()) {
-                tracked.push(app.join(file));
-            }
-        }
-    }
     tracked.extend(nsh_i18n::locale_files(app));
     tracked.sort();
     tracked.dedup();
@@ -3052,20 +2838,14 @@ mod tests {
     }
 
     #[test]
-    fn shared_sources_and_external_themes_are_watched() {
+    fn shared_sources_are_watched() {
         let dir = app("shared-watch");
         let entry_dir = dir.join("example");
         let ui = dir.join("ui");
         std::fs::create_dir_all(&entry_dir).unwrap();
         std::fs::create_dir_all(&ui).unwrap();
         std::fs::write(ui.join("index.ts"), "export const label = 'shared';").unwrap();
-        std::fs::write(ui.join("theme.json"), r#"{"tokens":{}}"#).unwrap();
-        std::fs::write(ui.join("overrides.json"), r#"{"values":{}}"#).unwrap();
-        std::fs::write(
-            entry_dir.join("nsh.json"),
-            r#"{"theme":"../ui/theme.json","themeOverrides":"../ui/overrides.json"}"#,
-        )
-        .unwrap();
+        std::fs::write(entry_dir.join("nsh.json"), r#"{}"#).unwrap();
         std::fs::write(
             entry_dir.join("App.tsx"),
             "import { mount, Text } from 'nsh'; import { label } from '../ui'; mount(() => <Text>{label}</Text>);",
@@ -3075,8 +2855,6 @@ mod tests {
         let hot = bundle_hot(&entry_dir.join("App.tsx"), &[]).unwrap();
         for files in [&built.watch_files, &hot.watch_files] {
             assert!(files.contains(&dunce::canonicalize(ui.join("index.ts")).unwrap()));
-            assert!(files.contains(&dunce::canonicalize(ui.join("theme.json")).unwrap()));
-            assert!(files.contains(&dunce::canonicalize(ui.join("overrides.json")).unwrap()));
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3098,12 +2876,7 @@ mod tests {
         std::fs::write(dir.join("img/logo.png"), &png_1x).unwrap();
         std::fs::write(dir.join("img/logo@2x.png"), &png_2x).unwrap();
         std::fs::write(dir.join("data/payload.bin"), b"\0\x01").unwrap();
-        std::fs::write(
-            dir.join("theme.json"),
-            r#"{"cssVars":{"theme":{},"light":{},"dark":{}}}"#,
-        )
-        .unwrap();
-        std::fs::write(dir.join("nsh.json"), r#"{"theme":"theme.json"}"#).unwrap();
+        std::fs::write(dir.join("nsh.json"), r#"{}"#).unwrap();
         std::fs::write(dir.join("locales/en.json"), r#"{"hello":"Hello"}"#).unwrap();
         std::fs::write(
             dir.join("App.tsx"),
@@ -3122,7 +2895,6 @@ mod tests {
                 "img/logo@2x.png",
                 "data/payload.bin",
                 "nsh.json",
-                "theme.json",
                 "locales/en.json",
             ] {
                 let canonical = dunce::canonicalize(dir.join(expected)).unwrap();
@@ -3416,12 +3188,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("tests")).unwrap();
         std::fs::write(
             dir.join("nsh.json"),
-            r##"{ "theme": "theme.json", "appearance": "dark" }"##,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("theme.json"),
-            r##"{ "tokens": { "overlay-strong": { "kind": "color", "value": "#123456" } } }"##,
+            r##"{ "tailwind": { "colors": { "overlay-strong": "#123456" } }, "appearance": "dark" }"##,
         )
         .unwrap();
         let code = "import { mount, View } from \"nsh\";\n\
@@ -3951,25 +3718,6 @@ mod tests {
         .unwrap();
         let caps = capabilities(&dir).unwrap().unwrap();
         assert_eq!(caps.network.hosts.len(), 1);
-        assert_ne!(
-            app_theme(&dir, &[]).unwrap().tokens.color("primary"),
-            Some(nsh_base::BaseLook::default().primary)
-        );
-        // The theme in a file of its own, itself with a BOM.
-        std::fs::write(
-            dir.join("nsh.json"),
-            "\u{feff}{ \"theme\": \"theme.json\" }",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("theme.json"),
-            "\u{feff}{ \"tokens\": { \"primary\": { \"kind\": \"color\", \"value\": \"#0ea5e9\" } } }",
-        )
-        .unwrap();
-        assert_ne!(
-            app_theme(&dir, &[]).unwrap().tokens.color("primary"),
-            Some(nsh_base::BaseLook::default().primary)
-        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4040,18 +3788,6 @@ mod tests {
         assert!(ResolveSetup::read(&dir).is_ok());
         let setup = tailwind_setup(&dir, false, &AppInfo::default(), &[]).unwrap();
         assert!(setup.theme.color("brand").is_some());
-        let theme = app_theme(&dir, &[]).unwrap();
-        assert_ne!(
-            theme.tokens.color("primary"),
-            Some(nsh_base::BaseLook::default().primary)
-        );
-        // The theme member this NSH does not know is warned of.
-        assert_eq!(theme.warnings.len(), 1, "{:?}", theme.warnings);
-        assert!(
-            theme.warnings[0].starts_with("nsh.json#/theme/futureThemeMember: unknown-member: "),
-            "{:?}",
-            theme.warnings
-        );
         assert_eq!(setup.appearance, None);
         assert!(setup.status_bar.is_some());
         assert_eq!(url_schemes(&dir).unwrap(), ["myapp"]);
@@ -4314,339 +4050,32 @@ mod tests {
     }
 }
 
-/// A theme's namespaced number tokens are classes (`rounded-card`), which
-/// the build's class check knows.
-#[cfg(test)]
-mod token_namespaces {
-    use oxc::span::SourceType;
-
-    fn theme(json: &str) -> nsh_core::tailwind::Theme {
-        // A directory of each call's own: the tests run at once, and one
-        // removing a shared directory fails the other.
-        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "nsh-token-namespaces-{}-{call}-{}",
-            std::process::id(),
-            json.len()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("nsh.json"), format!(r#"{{ "theme": {json} }}"#)).unwrap();
-        let setup = super::tailwind_setup(&dir, false, &super::AppInfo::default(), &[]).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        setup.theme.clone()
-    }
-
-    const THEME: &str = r#"{ "tokens": {
-        "radius-card": { "kind": "number", "value": 14 },
-        "spacing-gutter": { "kind": "number", "value": 18 },
-        "radius-lg": { "kind": "number", "value": 20 },
-        "text-body": { "kind": "number", "value": 15 },
-        "font-weight-strong": { "kind": "number", "value": 650 },
-        "spacing-md": { "kind": "number", "value": 7 }
-    } }"#;
-
-    #[test]
-    fn the_class_check_knows_named_classes() {
-        let theme = theme(THEME);
-        let unknown = crate::classes::check(
-            r#"const a = <View class="rounded-card p-gutter text-body font-strong p-md rounded-nothing" />;"#,
-            SourceType::tsx(),
-            &theme,
-        );
-        let unknown: Vec<&str> = unknown.iter().map(|u| u.class.as_str()).collect();
-        assert_eq!(unknown, ["rounded-nothing"]);
-    }
-}
-
-/// An app whose UI sets register theme documents: the build seeds its
-/// classes from the active document's defaults, layers `nsh.json`'s
-/// `"themeOverrides"` over it (a name it does not declare left out and
-/// warned of), checks classes by its names and types `token()` by their
-/// value types; an app's own theme document replaces the sets'.
-#[cfg(test)]
-mod declared_theme {
-    use nsh_core::element::{Registry, Tokens, description::SetDescription};
-    use oxc::span::SourceType;
-
-    const DS: &str = r##"{
-        "tokens": {
-            "surface-overlay": { "kind": "color", "value": "#111111", "doc": "Popovers and menus." },
-            "radius-card": { "kind": "number", "value": 14, "doc": "Cards' corners." }
-        },
-        "modifiers": { "colorMode": { "default": "light", "contexts": {
-            "light": {}, "dark": { "surface-overlay": "#222222" } } } },
-        "resolutionOrder": ["colorMode"]
-    }"##;
-
-    fn sets() -> Vec<SetDescription> {
-        let mut registry = Registry::ui_set("ds/native");
-        registry.theme_document(DS);
-        vec![SetDescription::from(&registry)]
-    }
-
-    /// An app directory whose `nsh.json` is `config`, beside its
-    /// `theme.json`, `theme` (when given).
-    fn app(config: &str, theme: Option<&str>) -> std::path::PathBuf {
-        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("nsh-declared-theme-{}-{call}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("nsh.json"), config).unwrap();
-        if let Some(theme) = theme {
-            std::fs::write(dir.join("theme.json"), theme).unwrap();
-        }
-        dir
-    }
-
-    const OVERRIDES: &str = r##"{ "themeOverrides": { "values": { "surface-overlay": "#333333", "primary": "#444444" } } }"##;
-
-    #[test]
-    fn classes_are_the_declared_names() {
-        let dir = app(OVERRIDES, None);
-        let setup =
-            super::tailwind_setup(&dir, false, &super::AppInfo::default(), &sets()).unwrap();
-        let unknown = crate::classes::check(
-            r#"const a = <View class="bg-surface-overlay rounded-card bg-primary" />;"#,
-            SourceType::tsx(),
-            &setup.theme,
-        );
-        let unknown: Vec<&str> = unknown.iter().map(|u| u.class.as_str()).collect();
-        // `primary` is no token of the active document: `bg-primary` is no
-        // class, and the overrides' value for it is left out.
-        assert_eq!(unknown, ["bg-primary"]);
-        let theme = super::app_theme(&dir, &sets()).unwrap();
-        assert_eq!(
-            theme
-                .tokens
-                .color("surface-overlay")
-                .map(nsh_core::Color::from),
-            Some(nsh_core::Color::from(nsh_core::color::rgb(0x333333)))
-        );
-        assert!(theme.tokens.color("primary").is_none());
-        assert_eq!(theme.warnings.len(), 1, "{:?}", theme.warnings);
-        assert!(
-            theme.warnings[0]
-                .starts_with("nsh.json#/themeOverrides/values/primary: undeclared-token: "),
-            "{:?}",
-            theme.warnings
-        );
-        // Under `nsh/base`'s fallback document, `primary` is a token.
-        let base: SetDescription = nsh_base::registry().into();
-        assert!(
-            super::app_theme(&dir, &[base])
-                .unwrap()
-                .tokens
-                .color("primary")
-                .is_some()
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn tokens_d_ts_lists_the_declared_tokens_by_kind_with_their_docs() {
-        let dir = app(OVERRIDES, None);
-        let tokens = super::app_theme(&dir, &sets()).unwrap().tokens;
-        let _ = std::fs::remove_dir_all(&dir);
-        let declaration = crate::types::tokens_declaration(&tokens);
-        assert!(
-            declaration
-                .contains("    /** Popovers and menus. */\n    \"surface-overlay\": string;"),
-            "{declaration}"
-        );
-        assert!(
-            declaration.contains("    \"radius-card\": number;"),
-            "{declaration}"
-        );
-        assert!(!declaration.contains("primary"), "{declaration}");
-        // Each token's value type, for `tokens.get`.
-        assert!(
-            declaration.contains("  interface TokenKinds {\n    \"radius-card\": \"number\";\n    \"surface-overlay\": \"color\";\n  }"),
-            "{declaration}"
-        );
-    }
-
-    #[test]
-    fn modifiers_d_ts_types_each_modifier_by_its_contexts() {
-        let dir = app(
-            r#"{ "theme": "theme.json" }"#,
-            Some(
-                r##"{ "tokens": { "accent": { "kind": "color", "value": "#111111" } },
-                      "modifiers": { "brand": { "default": "ocean", "contexts": {
-                          "ocean": {}, "forest": { "accent": "#00ff00" } } } },
-                      "resolutionOrder": ["brand"] }"##,
-            ),
-        );
-        let tokens = super::app_theme(&dir, &[]).unwrap().tokens;
-        let _ = std::fs::remove_dir_all(&dir);
-        let declaration = crate::types::modifiers_declaration(&tokens);
-        assert!(
-            declaration.contains("    \"brand\": \"ocean\" | \"forest\";"),
-            "{declaration}"
-        );
-        // A theme without modifiers: an empty interface.
-        assert!(
-            crate::types::modifiers_declaration(&Tokens::default())
-                .contains("interface ThemeModifiers {\n  }")
-        );
-    }
-
-    /// Strings, booleans, durations, easings and text styles: typed by
-    /// value type in `tokens.d.ts`, and their classes known to the class
-    /// check.
-    #[test]
-    fn the_newer_kinds_are_typed_and_make_classes() {
-        let dir = app(
-            r#"{ "theme": "theme.json" }"#,
-            Some(
-                r##"{ "tokens": {
-                    "brand-name": { "kind": "string", "value": "Acme" },
-                    "feature-beta": { "kind": "boolean", "value": true },
-                    "duration-fast": { "kind": "duration", "value": "120ms" },
-                    "ease-snappy": { "kind": "easing", "value": "ease-out" },
-                    "text-title": { "kind": "typography", "value": { "fontSize": 24, "fontWeight": 650 } }
-                } }"##,
-            ),
-        );
-        let setup = super::tailwind_setup(&dir, false, &super::AppInfo::default(), &[]).unwrap();
-        let unknown = crate::classes::check(
-            r#"const a = <View class="transition duration-fast delay-fast ease-snappy text-title" />;"#,
-            SourceType::tsx(),
-            &setup.theme,
-        );
-        assert!(
-            unknown.is_empty(),
-            "{:?}",
-            unknown.iter().map(|u| &u.class).collect::<Vec<_>>()
-        );
-        let tokens = super::app_theme(&dir, &[]).unwrap().tokens;
-        let _ = std::fs::remove_dir_all(&dir);
-        let declaration = crate::types::tokens_declaration(&tokens);
-        for line in [
-            "    \"brand-name\": string;",
-            "    \"feature-beta\": boolean;",
-            "    \"duration-fast\": `${number}ms`;",
-            "    \"ease-snappy\": [number, number, number, number] | \"linear\" | \"ease\" | \"ease-in\" | \"ease-out\" | \"ease-in-out\";",
-            "    \"text-title\": { fontFamily?: string; fontSize: number; fontWeight?: number; lineHeight?: number | `${number}px`; letterSpacing?: number };",
-            "    \"feature-beta\": \"boolean\";",
-            "    \"text-title\": \"typography\";",
-        ] {
-            assert!(declaration.contains(line), "{line}\n{declaration}");
-        }
-    }
-
-    #[test]
-    fn an_apps_theme_file_declares_its_own_tokens() {
-        let dir = app(
-            r#"{ "theme": "theme.json" }"#,
-            Some(
-                r##"{ "tokens": { "page": { "kind": "color", "value": "#ffffff", "doc": "The page." },
-                                 "radius-card": { "kind": "number", "value": 12 } } }"##,
-            ),
-        );
-        let setup =
-            super::tailwind_setup(&dir, false, &super::AppInfo::default(), &sets()).unwrap();
-        let unknown = crate::classes::check(
-            r#"const a = <View class="bg-page rounded-card bg-primary bg-brand bg-surface-overlay" />;"#,
-            SourceType::tsx(),
-            &setup.theme,
-        );
-        let unknown: Vec<&str> = unknown.iter().map(|u| u.class.as_str()).collect();
-        // The UI set's document is replaced, and so is its names; a name the
-        // file does not declare is none.
-        assert_eq!(unknown, ["bg-primary", "bg-brand", "bg-surface-overlay"]);
-        let tokens = super::app_theme(&dir, &sets()).unwrap().tokens;
-        let _ = std::fs::remove_dir_all(&dir);
-        let declaration = crate::types::tokens_declaration(&tokens);
-        assert!(
-            declaration.contains("    /** The page. */\n    \"page\": string;"),
-            "{declaration}"
-        );
-        let plain = crate::types::tests_support::tokens_of(
-            r##"{ "tokens": { "radius": { "kind": "number", "value": 10 } } }"##,
-        );
-        assert!(crate::types::tokens_declaration(&plain).contains("\"radius\": number;"));
-    }
-}
-
-/// The class check knows a theme's tokens as variables: `bg-(--popover)` is
-/// a class where the active document declares `popover`.
+/// The class check knows a resolved token set's exact DTCG paths as
+/// CSS-variable classes: `bg-(--theme.colors.bg.surface)`, `rounded-(--theme.radius.card)`.
 #[cfg(test)]
 mod token_variable_classes {
-    use nsh_core::element::{Registry, description::SetDescription};
+    use nsh_core::element::{ResolvedTokens, Token};
     use oxc::span::SourceType;
 
-    const DS: &str = r##"{
-        "tokens": {
-            "surface-overlay": { "kind": "color", "value": "#111111" },
-            "corner": { "kind": "number", "value": 6 },
-            "ink": { "kind": "color", "value": "#0a0a0a" }
-        },
-        "modifiers": { "colorMode": { "default": "light", "contexts": {
-            "light": {}, "dark": { "surface-overlay": "#222222", "ink": "#fafafa" } } } },
-        "resolutionOrder": ["colorMode"]
-    }"##;
-
-    fn sets() -> Vec<SetDescription> {
-        let mut registry = Registry::ui_set("ds/native");
-        registry.theme_document(DS);
-        vec![SetDescription::from(&registry)]
-    }
-
-    /// The classes of `classes` the check does not know, in an app whose
-    /// `nsh.json` is `config` (`None`: it has none) with `sets`.
-    fn unknown(config: Option<&str>, sets: &[SetDescription], classes: &str) -> Vec<String> {
-        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "nsh-token-var-classes-{}-{call}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        if let Some(config) = config {
-            std::fs::write(dir.join("nsh.json"), config).unwrap();
-        }
-        let setup = super::tailwind_setup(&dir, false, &super::AppInfo::default(), sets).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        crate::classes::check(
-            &format!(r#"const a = <View class="{classes}" />;"#),
+    #[test]
+    fn resolved_tokens_resolve_as_dtcg_path_variables() {
+        let mut tokens = ResolvedTokens::new();
+        tokens.insert(
+            "theme.colors.bg.surface",
+            Token::Color(nsh_core::color::rgb(0x111111).into()),
+        );
+        tokens.insert("theme.radius.card", Token::Number(6.0));
+        let mut theme = nsh_core::tailwind::Theme::default();
+        theme.set_tokens(&tokens);
+        let unknown: Vec<String> = crate::classes::check(
+            r#"const a = <View class="bg-(--theme.colors.bg.surface) rounded-(--theme.radius.card) text-(--theme.colors.missing)" />;"#,
             SourceType::tsx(),
-            &setup.theme,
+            &theme,
         )
         .into_iter()
         .map(|u| u.class)
-        .collect()
-    }
-
-    const CLASSES: &str =
-        "bg-(--surface-overlay) rounded-(--corner) text-(--warning) bg-surface-overlay";
-
-    #[test]
-    fn declared_tokens_resolve_directly_and_as_variables() {
-        assert_eq!(unknown(None, &sets(), CLASSES), ["text-(--warning)"]);
-        let file = r##"{ "themeOverrides": { "values": { "surface-overlay": "#333333" } } }"##;
-        assert_eq!(unknown(Some(file), &sets(), CLASSES), ["text-(--warning)"]);
-        // The app's own document replaces the set's.
-        let file = r##"{ "theme": { "tokens": { "warning": { "kind": "color", "value": "#f59e0b" } } } }"##;
-        assert_eq!(
-            unknown(Some(file), &sets(), CLASSES),
-            ["bg-(--surface-overlay)", "rounded-(--corner)", "bg-surface-overlay"]
-        );
-    }
-
-    #[test]
-    fn base_fallback_tokens_resolve_as_variables() {
-        let base: SetDescription = nsh_base::registry().into();
-        let sets = std::slice::from_ref(&base);
-        assert_eq!(
-            unknown(
-                None,
-                sets,
-                "bg-(--popover) rounded-(--radius) text-(--warning) bg-popover"
-            ),
-            ["text-(--warning)"]
-        );
+        .collect();
+        assert_eq!(unknown, ["text-(--theme.colors.missing)"]);
     }
 }
 

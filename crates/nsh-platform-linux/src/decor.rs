@@ -1188,10 +1188,7 @@ fn dehue(stops: &mut [(Color, f32)]) {
 fn mix(a: Color, b: Color, t: f32) -> Color {
     let (a, b) = (a.to_srgb_u32(), b.to_srgb_u32());
     let ch = |shift: u32| {
-        let (x, y) = (
-            ((a >> shift) & 0xff) as f32,
-            ((b >> shift) & 0xff) as f32,
-        );
+        let (x, y) = (((a >> shift) & 0xff) as f32, ((b >> shift) & 0xff) as f32);
         ((x + (y - x) * t).round().clamp(0.0, 255.0) as u32) << shift
     };
     Color::from_srgb_u32(ch(24) | ch(16) | ch(8) | ch(0))

@@ -2,32 +2,27 @@
 //! whose width reads a theme token or a signal is drawn again at the new
 //! width when it changes, and stays solid.
 
-use super::theme_format_store::bare_core;
+use std::sync::Arc;
+
 use crate::{
     BorderStyle, Core, MountBatch, MountItem,
     core::tests::FakeEngine,
     effects::Outline,
-    element::{Patch, PatchValues, Root, TokenKey},
+    element::{ResolvedTokens, Root, Token, TokenKey},
     prelude::*,
 };
 
-const DOCUMENT: &str = r##"{
-  "tokens": {
-    "border-width-focus-ring": { "kind": "number", "value": 2 }
-  },
-  "modifiers": {
-    "density": { "default": "desktop",
-      "contexts": { "desktop": {}, "touch": { "border-width-focus-ring": 4 } } }
-  },
-  "resolutionOrder": ["density"]
-}"##;
+const FOCUS_RING: TokenKey<Points> = TokenKey::new("theme.styles.focusRing.width");
 
-const FOCUS_RING: TokenKey<Points> = TokenKey::new("border-width-focus-ring");
+fn tokens_with(width: f32) -> Arc<ResolvedTokens> {
+    let mut t = ResolvedTokens::new();
+    t.insert(FOCUS_RING.name(), Token::Number(width));
+    Arc::new(t)
+}
 
 fn themed() -> Core<FakeEngine> {
-    let mut c = bare_core();
-    assert!(c.set_theme(Some(DOCUMENT)).is_empty());
-    c.install_theme();
+    let mut c = crate::core::tests::core();
+    c.set_tokens(tokens_with(2.0));
     c.commit();
     c
 }
@@ -57,25 +52,14 @@ fn an_outline_bound_to_a_token_takes_its_width() {
 }
 
 #[test]
-fn a_patch_of_the_token_redraws_the_outline_at_its_new_width() {
+fn updating_resolved_tokens_redraws_the_outline_at_its_new_width() {
     let mut c = themed();
     c.mount_root(&Root::of::<TokenOutline>());
     c.commit();
-    c.update_tokens(Patch::new().key(FOCUS_RING, px(3.0)));
-    c.install_theme();
+    assert!(c.set_tokens(tokens_with(3.0)));
     let outline = last_outline(&c.commit().unwrap()).unwrap();
     assert_eq!(outline.width, px(3.0));
     assert_eq!(outline.style, BorderStyle::Solid);
-}
-
-#[test]
-fn a_context_that_sets_the_token_redraws_the_outline() {
-    let mut c = themed();
-    c.mount_root(&Root::of::<TokenOutline>());
-    c.commit();
-    c.set_modifier("density", "touch");
-    assert!(c.install_theme());
-    assert_eq!(last_outline(&c.commit().unwrap()).unwrap().width, px(4.0));
 }
 
 thread_local! {

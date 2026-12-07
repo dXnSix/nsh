@@ -669,9 +669,18 @@ mod tests {
 
     #[test]
     fn faded_scales_alpha() {
-        assert_eq!(faded(Color::from_srgb_u32(0x1020_30ff), 0.5).to_srgb_u32(), 0x1020_3080);
-        assert_eq!(faded(Color::from_srgb_u32(0x1020_30ff), 2.0).to_srgb_u32(), 0x1020_30ff);
-        assert_eq!(with_alpha(Color::from_srgb_u32(0x1020_30ff), 0.0).to_srgb_u32(), 0x1020_3000);
+        assert_eq!(
+            faded(Color::from_srgb_u32(0x1020_30ff), 0.5).to_srgb_u32(),
+            0x1020_3080
+        );
+        assert_eq!(
+            faded(Color::from_srgb_u32(0x1020_30ff), 2.0).to_srgb_u32(),
+            0x1020_30ff
+        );
+        assert_eq!(
+            with_alpha(Color::from_srgb_u32(0x1020_30ff), 0.0).to_srgb_u32(),
+            0x1020_3000
+        );
     }
 
     #[test]

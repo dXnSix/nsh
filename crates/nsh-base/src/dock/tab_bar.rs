@@ -154,7 +154,10 @@ pub(crate) struct DockScopeContext {
     pub(crate) registry: DockSlotRegistry,
 }
 
-fn resolve_dock_id(explicit: Option<SharedString>, scope: Option<&DockScopeContext>) -> SharedString {
+fn resolve_dock_id(
+    explicit: Option<SharedString>,
+    scope: Option<&DockScopeContext>,
+) -> SharedString {
     if let Some(id) = explicit
         && !id.is_empty()
     {
@@ -585,12 +588,19 @@ pub fn DockTabBar(props: DockTabBarProps, _cx: Scope<NoEvent>) -> impl IntoEleme
             let (a, mode, surface) = hosted.get()?;
             match mode {
                 HostedMode::None => None,
-                HostedMode::Group(node) => {
-                    Some(projected_group_bar(a, node, surface, props.tab_class, props.tab_style))
-                }
-                HostedMode::Compact => {
-                    Some(projected_compact_bar(a, surface, props.tab_class, props.tab_style))
-                }
+                HostedMode::Group(node) => Some(projected_group_bar(
+                    a,
+                    node,
+                    surface,
+                    props.tab_class,
+                    props.tab_style,
+                )),
+                HostedMode::Compact => Some(projected_compact_bar(
+                    a,
+                    surface,
+                    props.tab_class,
+                    props.tab_style,
+                )),
             }
         }))
 }
@@ -671,11 +681,7 @@ fn projected_compact_bar(
     extra_tab_class: Prop<Option<SharedString>>,
     extra_tab_style: Prop<Style>,
 ) -> AnyElement {
-    let groups = computed(move || {
-        a.area.with(|area| {
-            area.center_groups()
-        })
-    });
+    let groups = computed(move || a.area.with(|area| area.center_groups()));
     let current = computed(move || {
         let pick = a.current.get();
         groups.with(|groups| {

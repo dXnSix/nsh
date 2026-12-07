@@ -452,7 +452,11 @@ impl DockAreaLayout {
     /// windows dropped during normalization.
     pub(crate) fn to_area_trees(
         &self,
-    ) -> (PaneTree, Vec<(DockPlacement, PaneTree, Dock)>, Vec<FloatingPane>) {
+    ) -> (
+        PaneTree,
+        Vec<(DockPlacement, PaneTree, Dock)>,
+        Vec<FloatingPane>,
+    ) {
         reserve_ids(&self.center);
         for placement in DockPlacement::DOCKS {
             if let Some(region) = self.dock(placement) {

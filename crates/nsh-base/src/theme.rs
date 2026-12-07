@@ -23,12 +23,6 @@ use nsh_core::{
     geometry::{Points, px},
 };
 
-/// The default theme document (`docs/dev/theme-format.md`): shadcn/ui's
-/// `neutral` theme, light by default, with its dark values in the
-/// `colorMode` modifier's `dark` context. `nsh/base` registers it as the
-/// fallback theme document.
-pub const DEFAULT_THEME: &str = include_str!("default-theme.json");
-
 /// A theme file that does not parse.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThemeError(pub String);
@@ -324,7 +318,8 @@ impl BaseLook {
             primary: color("primary").unwrap_or(base.primary),
             primary_foreground: color("primary-foreground").unwrap_or(base.primary_foreground),
             secondary: color("secondary").unwrap_or(base.secondary),
-            secondary_foreground: color("secondary-foreground").unwrap_or(base.secondary_foreground),
+            secondary_foreground: color("secondary-foreground")
+                .unwrap_or(base.secondary_foreground),
             muted: color("muted").unwrap_or(base.muted),
             muted_foreground: color("muted-foreground").unwrap_or(base.muted_foreground),
             accent: color("accent").unwrap_or(base.accent),
@@ -424,15 +419,7 @@ fn scoped(tokens: Arc<Tokens>) -> Arc<BaseLook> {
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::element::description::SetDescription;
-
     use super::*;
-
-    #[test]
-    fn base_registry_emits_no_module_tokens() {
-        let described = SetDescription::of(&crate::registry()).unwrap();
-        assert!(described.module_tokens.is_empty());
-    }
 
     #[test]
     fn default_base_look_has_neutral_shadcn_light_values() {

@@ -644,11 +644,7 @@ fn to_mix_space(c: Color, space: MixSpace) -> ([f32; 3], f32, bool) {
                 a: alpha,
             }
             .to_hsla();
-            return (
-                [hsla.h * 360.0, hsla.s, hsla.l],
-                alpha,
-                hsla.s < ACHROMATIC,
-            );
+            return ([hsla.h * 360.0, hsla.s, hsla.l], alpha, hsla.s < ACHROMATIC);
         }
     };
     (v, alpha, false)
@@ -1899,15 +1895,33 @@ mod tests {
         use std::collections::HashSet;
 
         // HWB
-        assert_eq!(color("hwb(120 0% 0%)").map(Color::to_srgb_u32), Some(0x00ff_00ff));
-        assert_eq!(color("hwb(0deg 20% 20% / 50%)").map(Color::to_srgb_u32), Some(0xcc33_3380));
-        assert_eq!(color("hwb(240 60% 60%)").map(Color::to_srgb_u32), Some(0x8080_80ff));
+        assert_eq!(
+            color("hwb(120 0% 0%)").map(Color::to_srgb_u32),
+            Some(0x00ff_00ff)
+        );
+        assert_eq!(
+            color("hwb(0deg 20% 20% / 50%)").map(Color::to_srgb_u32),
+            Some(0xcc33_3380)
+        );
+        assert_eq!(
+            color("hwb(240 60% 60%)").map(Color::to_srgb_u32),
+            Some(0x8080_80ff)
+        );
         assert!(color("hwb(120, 0%, 0%)").is_none());
 
         // CIE Lab & LCH (D50 -> D65)
-        assert_eq!(color("lab(100 0 0)").map(Color::to_srgb_u32), Some(0xffff_ffff));
-        assert_eq!(color("lab(0 0 0)").map(Color::to_srgb_u32), Some(0x0000_00ff));
-        assert_eq!(color("lch(100 0 0)").map(Color::to_srgb_u32), Some(0xffff_ffff));
+        assert_eq!(
+            color("lab(100 0 0)").map(Color::to_srgb_u32),
+            Some(0xffff_ffff)
+        );
+        assert_eq!(
+            color("lab(0 0 0)").map(Color::to_srgb_u32),
+            Some(0x0000_00ff)
+        );
+        assert_eq!(
+            color("lch(100 0 0)").map(Color::to_srgb_u32),
+            Some(0xffff_ffff)
+        );
         let vivid_lch = color("lch(75% 120 140deg)").expect("vivid lch");
         assert!(vivid_lch.is_wide_gamut());
         let lab_red = color("lab(54.29 80.81 69.89)").expect("lab red");
@@ -1953,9 +1967,10 @@ mod tests {
         let wide_oklch = color("oklch(70% 0.30 145)").expect("wide oklch");
         assert!(wide_oklch.is_wide_gamut());
         assert!(color("oklab(0.70 -0.25 0.18)").unwrap().is_wide_gamut());
-        let p3_mix =
-            color("color-mix(in srgb-linear, color(display-p3 1 0 0) 90%, color(display-p3 0 1 0))")
-                .expect("wide mix");
+        let p3_mix = color(
+            "color-mix(in srgb-linear, color(display-p3 1 0 0) 90%, color(display-p3 0 1 0))",
+        )
+        .expect("wide mix");
         assert!(p3_mix.is_wide_gamut());
 
         // Perceptual OKLCH gamut mapping preserves lightness & hue much better than naive channel clipping.
@@ -1965,7 +1980,9 @@ mod tests {
         let wide = Color::from_oklch(target_l as f32, target_c as f32, target_h as f32, 1.0);
         assert!(wide.is_wide_gamut());
         let (mr, mg, mb, ma) = wide.to_f64();
-        assert!((0.0..=1.0).contains(&mr) && (0.0..=1.0).contains(&mg) && (0.0..=1.0).contains(&mb));
+        assert!(
+            (0.0..=1.0).contains(&mr) && (0.0..=1.0).contains(&mg) && (0.0..=1.0).contains(&mb)
+        );
         assert_eq!(ma, 1.0);
         let mapped_lab = crate::color::linear_srgb_to_oklab_f64(
             crate::color::srgb_decode_extended_f64(mr),
@@ -1978,8 +1995,16 @@ mod tests {
             (lg as f64).clamp(0.0, 1.0),
             (lb as f64).clamp(0.0, 1.0),
         );
-        let mapped_h = mapped_lab.2.atan2(mapped_lab.1).to_degrees().rem_euclid(360.0);
-        let naive_h = naive_lab.2.atan2(naive_lab.1).to_degrees().rem_euclid(360.0);
+        let mapped_h = mapped_lab
+            .2
+            .atan2(mapped_lab.1)
+            .to_degrees()
+            .rem_euclid(360.0);
+        let naive_h = naive_lab
+            .2
+            .atan2(naive_lab.1)
+            .to_degrees()
+            .rem_euclid(360.0);
         let hue_err = |h: f64| {
             let d = (h - target_h).abs();
             d.min(360.0 - d)

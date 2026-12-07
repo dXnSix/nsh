@@ -25,7 +25,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::{ModuleTokens, Registry};
+use super::Registry;
 
 /// The version of the JSON format of a [`Description`]: bumped when a
 /// reader of the previous format would misread it. What such a reader
@@ -128,12 +128,6 @@ pub struct SetDescription {
     /// The exports TS sees without a doc comment ([`Registry::undocumented`]),
     /// which the toolchain warns of.
     pub undocumented: Vec<String>,
-    /// The theme documents it registers, as written: its own
-    /// ([`Registry::theme_document`]), then its fallbacks
-    /// ([`Registry::fallback_theme_document`]), marked.
-    pub theme_documents: Vec<ThemeDocumentDescription>,
-    /// The default module tokens this set exports ([`Registry::module_tokens`]).
-    pub module_tokens: Vec<ModuleTokens>,
     /// The class extensions it registers ([`Registry::class_extension`]):
     /// the methods `.nsh/types` adds to its classes' other declarations.
     pub class_extensions: Vec<ClassExtensionDescription>,
@@ -214,28 +208,6 @@ impl ClassExtensionDescription {
     }
 }
 
-/// A theme document a set registers, as data: its text as written, and
-/// whether it is a fallback ([`Registry::fallback_theme_document`]), active
-/// only when no set registers a document of its own.
-#[non_exhaustive]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ThemeDocumentDescription {
-    /// The document as written.
-    pub json: String,
-    /// Whether it is a fallback document.
-    pub fallback: bool,
-}
-
-impl ThemeDocumentDescription {
-    /// The document `json`, a fallback or not.
-    pub fn new(json: impl Into<String>, fallback: bool) -> Self {
-        Self {
-            json: json.into(),
-            fallback,
-        }
-    }
-}
-
 /// The first component two of `sets` register, by its Rust type
 /// ([`SetDescription::component_types`]): the message an engine serving
 /// them would panic with as it starts ([`Registry::merged`]), which the
@@ -262,71 +234,6 @@ pub fn component_clash(sets: &[SetDescription]) -> Option<String> {
         }
     }
     None
-}
-
-/// The module default tokens `sets` export, deduplicated by `module` and
-/// sorted by `module`.
-pub fn module_tokens(sets: &[SetDescription]) -> Vec<ModuleTokens> {
-    let mut out: Vec<ModuleTokens> = Vec::new();
-    for mt in sets.iter().flat_map(|s| s.module_tokens.iter().cloned()) {
-        if !out.iter().any(|existing| existing.module == mt.module) {
-            out.push(mt);
-        }
-    }
-    out.sort_by(|a, b| a.module.cmp(&b.module));
-    out
-}
-
-/// The document `sets` make active when the app has none of its own, as
-/// the core takes it ([`Registry::theme_document_of_sets`]): the first a set
-/// registers, else the first fallback, read, with its diagnostics and a
-/// `document-unused` warning of each other set's own. Documents are never
-/// merged. How the toolchain reads the theme the core will draw with.
-pub fn theme_document(
-    sets: &[SetDescription],
-) -> (Option<nsh_theme::ThemeDocument>, Vec<nsh_theme::Diagnostic>) {
-    let of = |fallback: bool| {
-        sets.iter().flat_map(move |set| {
-            set.theme_documents
-                .iter()
-                .filter(move |d| d.fallback == fallback)
-                .map(move |d| (set.specifier.as_str(), d.json.as_str()))
-        })
-    };
-    let mut documents = of(false);
-    let mut said = Vec::new();
-    let mut active = None;
-    for (owner, text) in documents.by_ref() {
-        let read = nsh_theme::read(text);
-        let refused = super::theme::refused(&read.diagnostics);
-        said.extend(read.diagnostics);
-        if !refused {
-            active = Some((owner, read.document));
-            break;
-        }
-    }
-    if active.is_none() {
-        for (owner, text) in of(true) {
-            let read = nsh_theme::read(text);
-            let refused = super::theme::refused(&read.diagnostics);
-            said.extend(read.diagnostics);
-            if !refused {
-                active = Some((owner, read.document));
-                break;
-            }
-        }
-    }
-    for (owner, _) in documents {
-        said.push(nsh_theme::Diagnostic::warning(
-            nsh_theme::code::DOCUMENT_UNUSED,
-            "",
-            format!(
-                "The theme document of {owner} is unused: {} registers the active one.",
-                active.as_ref().map_or("another set", |(a, _)| *a)
-            ),
-        ));
-    }
-    (active.map(|(_, document)| document), said)
 }
 
 impl SetDescription {
@@ -396,18 +303,6 @@ impl SetDescription {
                 })
                 .collect(),
             undocumented: registry.undocumented(),
-            theme_documents: registry
-                .theme_documents()
-                .into_iter()
-                .map(|(_, json)| ThemeDocumentDescription::new(json, false))
-                .chain(
-                    registry
-                        .fallback_theme_documents()
-                        .into_iter()
-                        .map(|(_, json)| ThemeDocumentDescription::new(json, true)),
-                )
-                .collect(),
-            module_tokens: registry.registered_module_tokens().to_vec(),
             class_extensions: ClassExtensionDescription::of(registry),
             class_types: registry
                 .class_specs()
@@ -452,11 +347,6 @@ impl SetDescription {
                 "targets": a.targets.iter().map(|t| t.name()).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             "undocumented": self.undocumented,
-            "theme_documents": self.theme_documents.iter().map(|d| json!({
-                "json": d.json,
-                "fallback": d.fallback,
-            })).collect::<Vec<_>>(),
-            "moduleTokens": self.module_tokens,
             "classExtensions": self.class_extensions.iter().map(|e| json!({
                 "class": e.class,
                 "classType": e.class_type,
@@ -541,26 +431,6 @@ impl SetDescription {
             native_values: strings(set, "native_values", &at)?,
             assets,
             undocumented: strings(set, "undocumented", &at)?,
-            theme_documents: array(set, "theme_documents", &at)?
-                .iter()
-                .enumerate()
-                .map(|(i, d)| {
-                    let at = format!("{at}.theme_documents[{i}]");
-                    let d = object(d, &at)?;
-                    Ok(ThemeDocumentDescription::new(
-                        string(d, "json", &at)?,
-                        boolean(d, "fallback", &at)?,
-                    ))
-                })
-                .collect::<Result<Vec<_>, String>>()?,
-            module_tokens: array(set, "moduleTokens", &at)?
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    serde_json::from_value::<ModuleTokens>(s.clone())
-                        .map_err(|e| format!("{at}.moduleTokens[{i}]: {e}"))
-                })
-                .collect::<Result<Vec<_>, String>>()?,
             class_extensions: array(set, "classExtensions", &at)?
                 .iter()
                 .enumerate()
@@ -657,8 +527,6 @@ pub struct Description {
     pub nsh: String,
     /// The sets.
     pub sets: Vec<SetDescription>,
-    /// All module default tokens exported by the described sets, deduplicated by `module`.
-    pub module_tokens: Vec<ModuleTokens>,
 }
 
 impl Description {
@@ -680,11 +548,9 @@ impl Description {
                 ..SetDescription::from(set)
             })
             .collect();
-        let module_tokens = module_tokens(&sets);
         Description {
             nsh: VERSION.to_owned(),
             sets,
-            module_tokens,
         }
     }
 
@@ -694,7 +560,6 @@ impl Description {
             "format": FORMAT,
             "nsh": self.nsh,
             "sets": self.sets.iter().map(SetDescription::to_value).collect::<Vec<_>>(),
-            "moduleTokens": self.module_tokens,
         })
         .to_string()
     }
@@ -719,22 +584,9 @@ impl Description {
             .enumerate()
             .map(|(i, set)| SetDescription::from_value(set, &format!("sets[{i}]")))
             .collect::<Result<Vec<_>, String>>()?;
-        let module_tokens = match doc.get("moduleTokens") {
-            Some(Value::Array(items)) => items
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    serde_json::from_value::<ModuleTokens>(s.clone())
-                        .map_err(|e| format!("the description.moduleTokens[{i}]: {e}"))
-                })
-                .collect::<Result<Vec<_>, String>>()?,
-            Some(_) => return Err("the description: no list moduleTokens".to_owned()),
-            None => module_tokens(&sets),
-        };
         Ok(Description {
             nsh: string(doc, "nsh", "the description")?,
             sets,
-            module_tokens,
         })
     }
 }
@@ -854,7 +706,6 @@ fn describe_with(
         "format": FORMAT,
         "nsh": VERSION,
         "sets": written,
-        "moduleTokens": description.module_tokens,
     })
     .to_string()
 }
@@ -997,13 +848,6 @@ fn string(object: &Map<String, Value>, key: &str, at: &str) -> Result<String, St
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| format!("{at}: no string {key}"))
-}
-
-fn boolean(object: &Map<String, Value>, key: &str, at: &str) -> Result<bool, String> {
-    object
-        .get(key)
-        .and_then(Value::as_bool)
-        .ok_or_else(|| format!("{at}: no boolean {key}"))
 }
 
 fn array<'v>(object: &'v Map<String, Value>, key: &str, at: &str) -> Result<&'v [Value], String> {
@@ -1371,120 +1215,6 @@ mod tests {
         badge.remove("submodules");
         let read = parts_from_json(&value.to_string()).unwrap();
         assert_eq!(read[0].parts[1], part("Badge", &["Badge"], false, &[]));
-    }
-}
-
-/// Theme documents as data: the description carries each set's documents
-/// as written, and the toolchain takes the first as the core does.
-#[cfg(test)]
-mod theme_documents {
-    use super::*;
-
-    const DS: &str = r##"{
-        "tokens": {
-            "surface-overlay": { "kind": "color", "value": "#111111", "doc": "Popovers." },
-            "radius-card": { "kind": "number", "value": 14, "doc": "Cards." },
-            "font-body": { "kind": "font", "value": "Inter" }
-        }
-    }"##;
-
-    fn set(specifier: &'static str, json: &'static str) -> SetDescription {
-        let mut registry = Registry::ui_set(specifier);
-        registry.theme_document(json);
-        SetDescription::from(&registry)
-    }
-
-    #[test]
-    fn a_sets_documents_round_trip() {
-        let sets = vec![set("ds/native", DS)];
-        let doc = Description {
-            nsh: VERSION.into(),
-            module_tokens: module_tokens(&sets),
-            sets,
-        };
-        let text = doc.to_json();
-        let format = format!("\"format\":{FORMAT}");
-        assert!(text.contains(&format), "{text}");
-        let read = Description::from_json(&text).unwrap();
-        assert_eq!(read, doc);
-        assert_eq!(
-            read.sets[0].theme_documents,
-            [ThemeDocumentDescription::new(DS, false)]
-        );
-        // The format before is refused, as every other.
-        let before = format!("\"format\":{}", FORMAT - 1);
-        assert!(Description::from_json(&text.replace(&format, &before)).is_err());
-    }
-
-    #[test]
-    fn the_toolchain_takes_the_first_document_as_the_core_does() {
-        let other = r##"{ "tokens": { "panel": { "kind": "color", "value": "#222222" } } }"##;
-        let (document, said) = theme_document(&[set("ds/native", DS), set("app/native", other)]);
-        let document = document.unwrap();
-        assert!(document.token("surface-overlay").is_some());
-        assert!(document.token("panel").is_none());
-        let codes: Vec<_> = said.iter().map(|d| d.code).collect();
-        assert_eq!(codes, [nsh_theme::code::DOCUMENT_UNUSED]);
-        let (none, _) = theme_document(&[SetDescription::from(&Registry::ui_set("x/native"))]);
-        assert!(none.is_none());
-    }
-}
-
-/// The module default tokens a UI set lists ([`Registry::module_tokens`]): in
-/// its description, read back from JSON, and deduplicated by `module`.
-#[cfg(test)]
-mod set_module_tokens {
-    use super::*;
-    use crate::element::ModuleTokens;
-
-    fn kit_tokens() -> ModuleTokens {
-        ModuleTokens::new(
-            "test-kit",
-            "Test Kit",
-            r##"{ "tokens": { "kit.bg": { "kind": "color", "value": "#ffffff", "hidden": true } } }"##,
-        )
-    }
-
-    fn set() -> Registry {
-        let mut registry = Registry::ui_set("test/kit");
-        registry.module_tokens(kit_tokens());
-        registry
-    }
-
-    #[test]
-    fn a_sets_module_tokens_are_in_its_description() {
-        let described = SetDescription::of(&set()).unwrap();
-        assert_eq!(described.module_tokens, [kit_tokens()]);
-    }
-
-    #[test]
-    fn the_module_tokens_survive_the_json() {
-        let registry = set();
-        let json = Description::of(std::slice::from_ref(&registry)).to_json();
-        let read = Description::from_json(&json).unwrap();
-        assert_eq!(
-            read.sets[0].module_tokens,
-            SetDescription::of(&registry).unwrap().module_tokens
-        );
-        assert_eq!(read.module_tokens, [kit_tokens()]);
-    }
-
-    #[test]
-    fn the_toolchain_deduplicates_module_tokens_by_module() {
-        let mut other = Registry::ui_set("test/other");
-        other.module_tokens(kit_tokens());
-        other.module_tokens(ModuleTokens::new(
-            "alpha-kit",
-            "Alpha Kit",
-            r##"{ "tokens": {} }"##,
-        ));
-        let sets = [
-            SetDescription::of(&set()).unwrap(),
-            SetDescription::of(&other).unwrap(),
-        ];
-        let all = module_tokens(&sets);
-        let keys: Vec<&str> = all.iter().map(|mt| mt.module.as_str()).collect();
-        assert_eq!(keys, ["alpha-kit", "test-kit"]);
     }
 }
 

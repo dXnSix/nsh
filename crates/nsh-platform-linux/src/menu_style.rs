@@ -129,43 +129,28 @@ fn css_color(color: Hsla) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
-    use nsh_core::element::Tokens;
+    use nsh_core::{
+        color::rgb,
+        element::{ResolvedTokens, Token, Tokens},
+    };
 
     use super::css;
 
-    /// The tokens of theme document `json` under the modifier picks
-    /// `picks`.
-    fn tokens_of(json: &str, picks: &[(&str, &str)]) -> Tokens {
-        let document = nsh_theme::read(json).document;
-        let selection = picks
-            .iter()
-            .fold(nsh_theme::Selection::new(), |s, (m, c)| s.with(*m, *c));
-        Tokens::resolve(Arc::new(document), selection, Vec::new()).0
+    fn popover_tokens(hex: u32) -> Tokens {
+        let mut t = ResolvedTokens::new();
+        t.insert("popover", Token::Color(rgb(hex).into()));
+        t
     }
 
-    /// A theme whose `popover` refers to a token of its own, with a dark
-    /// context.
-    const REFERRING: &str = r##"{
-        "tokens": {
-            "surface-overlay": { "kind": "color", "value": "#123456" },
-            "popover": { "kind": "color", "value": "{surface-overlay}" } },
-        "modifiers": { "colorMode": { "default": "light", "contexts": {
-            "light": {}, "dark": { "surface-overlay": "#654321" } } } },
-        "resolutionOrder": ["colorMode"]
-    }"##;
-
-    /// A token is drawn in its current value, its reference resolved in the
-    /// context the app picked, the same outside `.nsh-dark` and under it.
+    /// A token is drawn in its current value, the same outside `.nsh-dark` and under it.
     #[test]
     fn menu_style_draws_a_token_in_its_current_value_in_both_slots() {
-        for (picks, rgba) in [
-            (&[][..], "rgba(18, 52, 86, 1)"),
-            (&[("colorMode", "dark")][..], "rgba(101, 67, 33, 1)"),
+        for (hex, rgba) in [
+            (0x123456, "rgba(18, 52, 86, 1)"),
+            (0x654321, "rgba(101, 67, 33, 1)"),
         ] {
-            let sheet = css(&tokens_of(REFERRING, picks));
+            let sheet = css(&popover_tokens(hex));
             for (scope, root) in [("", ".nsh-light"), (".nsh-dark ", ".nsh-dark")] {
                 assert!(
                     sheet.contains(&format!(
@@ -178,11 +163,10 @@ mod tests {
         }
     }
 
-    /// What the theme has no token of takes the default theme's light
-    /// value, in both slots, even under a dark pick.
+    /// What the theme has no token of takes the default look's value, in both slots.
     #[test]
     fn menu_style_draws_a_missing_token_in_its_light_default_in_both_slots() {
-        let sheet = css(&tokens_of(REFERRING, &[("colorMode", "dark")]));
+        let sheet = css(&popover_tokens(0x654321));
         for (scope, root) in [("", ".nsh-light"), (".nsh-dark ", ".nsh-dark")] {
             assert!(sheet.contains(&format!(
                 "\n{scope}popover.menu modelbutton:hover, {scope}popover.menu modelbutton:selected {{ \
@@ -196,15 +180,13 @@ mod tests {
         assert!(!sheet.contains("rgba(38, 38, 38, 1)"));
     }
 
-    /// The style sheet takes the app's colors, the default theme's where
+    /// The style sheet takes the app's colors, the default look's where
     /// it has none, and GTK reads every rule of it (where a display can be
     /// opened).
     #[test]
     fn menu_style_follows_the_tokens_and_parses() {
-        let tokens = tokens_of(
-            r##"{ "tokens": { "accent": { "kind": "color", "value": "#ff0000" } } }"##,
-            &[],
-        );
+        let mut tokens = ResolvedTokens::new();
+        tokens.insert("accent", Token::Color(rgb(0xff0000).into()));
         let sheet = css(&tokens);
         for scope in ["", ".nsh-dark "] {
             assert!(sheet.contains(&format!(

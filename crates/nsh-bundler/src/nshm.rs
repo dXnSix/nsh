@@ -158,15 +158,15 @@ mod tests {
         let ui = std::env::temp_dir().join("nsh-nshm-exports-ui");
         std::fs::create_dir_all(&app).unwrap();
         std::fs::create_dir_all(ui.join("src")).unwrap();
-        std::fs::create_dir_all(ui.join("tokens")).unwrap();
+        std::fs::create_dir_all(ui.join("assets/themes")).unwrap();
         std::fs::write(ui.join("src/index.tsx"), "export const x = 1;").unwrap();
-        std::fs::write(ui.join("tokens/default.theme.json"), r#"{ "tokens": {} }"#).unwrap();
+        std::fs::write(ui.join("assets/themes/tokens.json"), r#"{}"#).unwrap();
         assert!(exports(&app).unwrap().is_empty());
         assert!(tokens(&app).unwrap().is_empty());
         std::fs::write(
             app.join(LOCK),
             r#"{ "version": 2, "packages": [
-                { "name": "acme-ui", "path": "../nsh-nshm-exports-ui", "exports": { "acme-ui": "src/index.tsx" }, "tokens": "tokens/default.theme.json" },
+                { "name": "acme-ui", "path": "../nsh-nshm-exports-ui", "exports": { "acme-ui": "src/index.tsx" }, "tokens": "assets/themes/tokens.json" },
                 { "name": "acme-gauge", "path": "../nsh-nshm-exports-ui", "module": "acme-gauge" }
             ] }"#,
         )
@@ -178,7 +178,7 @@ mod tests {
         let found_tokens = tokens(&app).unwrap();
         assert_eq!(found_tokens.len(), 1);
         assert_eq!(found_tokens[0].0, "acme-ui");
-        assert!(found_tokens[0].1.ends_with("tokens/default.theme.json"));
+        assert!(found_tokens[0].1.ends_with("assets/themes/tokens.json"));
         assert_eq!(
             modules(&app).unwrap(),
             [("acme-gauge".to_owned(), "acme-gauge".to_owned())]

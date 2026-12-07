@@ -1866,7 +1866,10 @@ mod tests {
     /// ending shape) as fractions of that.
     #[test]
     fn repeating_stops_unroll_over_the_line() {
-        let (red, blue) = (Color::from_srgb_u32(0xff00_00ff), Color::from_srgb_u32(0x0000_ffff));
+        let (red, blue) = (
+            Color::from_srgb_u32(0xff00_00ff),
+            Color::from_srgb_u32(0x0000_ffff),
+        );
         let box_size = size(px(100.0), px(100.0));
         let g = bands(&[(red, 0.0), (blue, 0.1)], true);
         let stops = g.unrolled_stops(box_size, percentage(1.0));
@@ -1893,7 +1896,10 @@ mod tests {
         // A fade to transparent keeps its hue where it is cut.
         let g = bands(&[(red, 0.0), (Color::TRANSPARENT, 0.3)], true);
         let stops = g.unrolled_stops(box_size, percentage(1.0));
-        assert_eq!(stops[stops.len() - 1].0.to_srgb_u32() & 0xffff_ff00, 0xff00_0000);
+        assert_eq!(
+            stops[stops.len() - 1].0.to_srgb_u32() & 0xffff_ff00,
+            0xff00_0000
+        );
         // Over twice the line.
         let g = bands(&[(red, 0.0), (blue, 0.1)], true);
         let stops = g.unrolled_stops(box_size, percentage(2.0));
@@ -1942,7 +1948,10 @@ mod tests {
     /// vanishes; a period of 1pt along a long line still repeats.
     #[test]
     fn other_stops_unroll_as_resolved() {
-        let (red, blue) = (Color::from_srgb_u32(0xff00_00ff), Color::from_srgb_u32(0x0000_ffff));
+        let (red, blue) = (
+            Color::from_srgb_u32(0xff00_00ff),
+            Color::from_srgb_u32(0x0000_ffff),
+        );
         let box_size = size(px(100.0), px(100.0));
         for g in [
             bands(&[(red, 0.0), (blue, 0.1)], false),

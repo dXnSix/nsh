@@ -2322,10 +2322,7 @@ fn lerp(a: Color, b: Color, t: f32) -> Color {
     let (a, b) = (a.to_srgb_u32(), b.to_srgb_u32());
     let mut out = 0u32;
     for shift in [24, 16, 8, 0] {
-        let (x, y) = (
-            ((a >> shift) & 0xff) as f32,
-            ((b >> shift) & 0xff) as f32,
-        );
+        let (x, y) = (((a >> shift) & 0xff) as f32, ((b >> shift) & 0xff) as f32);
         out |= ((x + (y - x) * t).round() as u32 & 0xff) << shift;
     }
     Color::from_srgb_u32(out)
@@ -2440,7 +2437,9 @@ mod tests {
     fn gradient(stops: &[(f32, u32)]) -> CanvasGradient {
         stops.iter().fold(
             CanvasGradient::conic(Radians(0.0), nsh_core::Point::default()),
-            |g, (o, c)| g.add_color_stop(nsh_core::geometry::Percentage(*o), Color::from_srgb_u32(*c)),
+            |g, (o, c)| {
+                g.add_color_stop(nsh_core::geometry::Percentage(*o), Color::from_srgb_u32(*c))
+            },
         )
     }
 
@@ -2588,7 +2587,9 @@ mod tests {
                 CanvasOp::Fill(None, FillRule::NonZero),
             ]
         };
-        let mut ops = vec![CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x2060ffff)))];
+        let mut ops = vec![CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(
+            0x2060ffff,
+        )))];
         ops.extend(dot(20.0));
         ops.extend(dot(280.0));
         let drawing = Arc::new(Drawing {
@@ -2679,7 +2680,9 @@ mod tests {
                 )));
             }
             ops.push(CanvasOp::Stroke(None));
-            ops.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff3030ff))));
+            ops.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(
+                0xff3030ff,
+            ))));
             for i in 0..dots {
                 // Spread along the diagonal: the box around them grows.
                 let t = (i as f32 + 0.5) / dots as f32;
@@ -2888,10 +2891,14 @@ mod tests {
                 c(100.0 + 50.0 * (i as f32 * 0.1).sin()),
             )));
         }
-        ops.push(CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))));
+        ops.push(CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(
+            0xff0000ff,
+        ))));
         ops.push(CanvasOp::Stroke(None));
         for i in 0..240 {
-            ops.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x00ff00ff))));
+            ops.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(
+                0x00ff00ff,
+            ))));
             ops.push(CanvasOp::FillRect([
                 c(i as f32 * 3.4),
                 c(280.0),

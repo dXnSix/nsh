@@ -85,17 +85,6 @@ pub(crate) mod status_bar;
 mod style;
 mod system;
 pub(crate) mod task;
-pub mod theme;
-mod theme_checks;
-pub mod theme_convert;
-#[cfg(test)]
-mod theme_format_describe;
-#[cfg(test)]
-mod theme_format_layers;
-#[cfg(test)]
-mod theme_format_signals;
-#[cfg(test)]
-mod theme_format_store;
 mod theme_scope;
 pub(crate) mod theme_values;
 mod token_info;
@@ -135,20 +124,18 @@ macro_rules! decl {
 
 pub use nsh_macros::{
     Event, JsObject, PropEnum, Props, asset, assets, class, class_extension, component, interface,
-    methods, module, native_components, native_module, theme_keys,
+    methods, module, native_components, native_module,
 };
-/// The theme format's types the runtime takes and gives (`nsh-theme`).
-pub use nsh_theme::{Diagnostic, Patch, ThemeDocument, ValueType};
 
 // The core's parts of `nsh_base`'s navigation and dialogs.
 #[allow(deprecated)]
 pub use self::host::{Modal, Screen, Stack};
 #[doc(hidden)]
 pub use self::host::{modal, screen, stack};
-#[doc(hidden)]
-pub use self::theme_scope::is_theme_scope;
 #[cfg(test)]
 pub(crate) use self::system::{listener_task, started_task};
+#[doc(hidden)]
+pub use self::theme_scope::is_theme_scope;
 #[allow(deprecated)]
 pub(crate) use self::{
     ambient::act,
@@ -232,7 +219,7 @@ pub use self::{
     json_host::from_json,
     keyboard::Keyboard,
     look::{
-        CoreLook, CoreLookProvider, ModuleTokens, clear_look_provider, core_look, core_look_for,
+        CoreLook, CoreLookProvider, clear_look_provider, core_look, core_look_for,
         provide_look_provider, set_look_provider, use_look_provider,
     },
     module::{
@@ -266,15 +253,13 @@ pub use self::{
         DialogReply, ImageSize, Task,
     },
     theme_scope::{
-        ModifierContext, ScopeModifiers, ThemeScope, ThemeScopeElement, ThemeScopeProps,
-        theme_scope,
+        ModifierContext, ScopeModifiers, ScopeTokenResolver, ThemeScope, ThemeScopeElement,
+        ThemeScopeProps, set_scope_token_resolver, theme_scope,
     },
-    theme_values::{
-        Blur, BlurKind, Border, PatchValues, TransitionToken, Typography, token_ts_type,
-    },
+    theme_values::{Blur, BlurKind, Border, TransitionToken, Typography, token_ts_type},
     token_info::TokenInfo,
     token_keys::{TokenError, TokenKey, TokenValue},
-    tokens::{CubicBezier, FONT_MONO, FONT_SANS, ModifierAxis, Token, Tokens},
+    tokens::{CubicBezier, FONT_MONO, FONT_SANS, ResolvedTokens, Token, TokenKind, Tokens},
     ts_alias::TsAlias,
     value::{
         InContext, JsValue, NodeRef, PropEnum, PropError, SharedString, TsType, TsTypes,

@@ -1191,7 +1191,10 @@ fn platform_classes_follow_the_os() {
             })
     };
     assert_eq!(background(Os::Ios), Some(Color::from_srgb_u32(0xff00_00ff)));
-    assert_eq!(background(Os::Android), Some(Color::from_srgb_u32(0x00ff_00ff)));
+    assert_eq!(
+        background(Os::Android),
+        Some(Color::from_srgb_u32(0x00ff_00ff))
+    );
     assert_eq!(background(Os::Web), Some(Color::from_srgb_u32(0x0000_ffff)));
 }
 

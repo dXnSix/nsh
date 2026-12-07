@@ -271,18 +271,8 @@ pub(crate) enum Action {
     Frame(AnswerSlot<Instant>),
     /// Sets the app's appearance.
     Appearance(crate::platform::Appearance),
-    /// Activates the app's theme document (`None`: the app's built-in
-    /// one again, else the sets'; [`super::set_theme`]).
-    Theme(Option<std::sync::Arc<nsh_theme::ThemeDocument>>),
-    /// Merges a patch into the app's overrides
-    /// ([`super::update_tokens`]).
-    UpdateTokens(nsh_theme::Patch),
-    /// Picks the context of a theme modifier: its name, the context's
-    /// ([`super::set_modifier`]).
-    SetModifier(Box<str>, Box<str>),
-    /// Removes these tokens from the app's overrides (`None`: every one;
-    /// [`super::reset_tokens`]).
-    ResetTokens(Option<Vec<Box<str>>>),
+    /// Installs resolved design tokens on the surface ([`super::set_tokens`]).
+    SetTokens(std::sync::Arc<super::ResolvedTokens>),
     /// Sets the app's translations ([`crate::i18n`]).
     Translations(crate::i18n::Translations),
     /// Merges translations into the app's dictionary ([`crate::i18n`]).

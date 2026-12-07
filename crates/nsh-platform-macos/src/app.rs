@@ -617,36 +617,12 @@ impl AppView {
         crate::system::host_environment_changed(&self.surface);
     }
 
-    /// The embedding app's theme overrides: a theme patch,
-    /// `{ "values": { token → value } }`
-    /// (`docs/dev/theme-format.md`, section 7), the host layer above the
-    /// app's own overrides. Its values win over the app's
-    /// theme while the rest of it stays (a brand's `primary` and `radius`),
-    /// in every context the app picks (`colorMode`'s `light` and `dark`
-    /// alike): a host that themes both modes sends the other mode's values
-    /// when its mode changes. Each call replaces the whole layer, and `None`
-    /// clears it, giving the app its own theme back. Classes naming them
-    /// (`bg-primary`) are resolved again at once, and every app loaded later
-    /// starts with them. An entry the app's theme refuses (a token it does
-    /// not declare, a value of the wrong type) is logged and left out
-    /// (`nsh::theme`). Fails, changing nothing, on text that is no JSON
-    /// object.
-    pub fn set_theme_overrides(&self, json: Option<&str>) -> Result<(), nsh_base::ThemeError> {
-        if let Some(json) = json {
-            let value = serde_json::from_str::<serde_json::Value>(json)
-                .map_err(|e| nsh_base::ThemeError(e.to_string()))?;
-            if !value.is_object() {
-                return Err(nsh_base::ThemeError(
-                    "a theme patch is a JSON object".into(),
-                ));
-            }
-        }
-        *self.surface.host_theme.borrow_mut() = json.map(str::to_owned);
-        // The engine reads the patch into its host layer.
+    /// Replaces the surface's active resolved design tokens.
+    pub fn set_tokens(&self, tokens: std::sync::Arc<nsh_engine::ResolvedTokens>) {
+        *self.surface.host_tokens.borrow_mut() = Some(tokens.clone());
         self.surface.control(|c| {
-            c.set_theme_overrides(json);
+            c.set_tokens(tokens.clone());
         });
-        Ok(())
     }
 
     /// Stops the app.

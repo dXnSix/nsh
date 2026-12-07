@@ -124,21 +124,13 @@ pub(crate) fn hash_source(source: &str) -> u64 {
     h.finish()
 }
 
-/// The `"tailwind"`, `"theme"`, `"themeOverrides"`, `"appearance"` and
-/// `"statusBar"` of the app's `nsh.json`.
+/// The `"tailwind"`, `"appearance"` and `"statusBar"` of the app's `nsh.json`.
 #[derive(Debug, Default)]
 pub(crate) struct ThemeSetup {
     /// The Tailwind theme as JSON, for the runtime (`None`: the default).
     pub(crate) json: Option<String>,
     /// Parsed, to check classes at build time.
     pub(crate) theme: nsh_core::tailwind::Theme,
-    /// The app's theme for the runtime (`setup.ui`): `{ "document": …,
-    /// "overrides": … }`, its theme document and its override patch as
-    /// written, each `null` when it ships none (`bundle::AppTheme`).
-    pub(crate) ui: Option<String>,
-    /// The diagnostics of the app's theme and overrides, which the build
-    /// warns of.
-    pub(crate) theme_warnings: Vec<String>,
     /// `"appearance"`: `"light"` or `"dark"` (`None`: the system's).
     pub(crate) appearance: Option<&'static str>,
     /// `"statusBar"`, checked, as JSON: the status bar's default.
@@ -152,10 +144,8 @@ pub(crate) struct ThemeSetup {
     pub(crate) app: String,
 }
 
-/// The module that hands the runtime the app's Tailwind theme, its theme
-/// (`setup.ui`), appearance and status bar (`setup`), imported first by
-/// the entry, so that it runs before any other module's code: a token read
-/// at the top level of a module the entry imports reads the app's theme.
+/// The module that hands the runtime the app's Tailwind theme,
+/// appearance and status bar (`setup`), imported first by the entry.
 pub(crate) const SETUP_MODULE: &str = "virtual:nsh-setup";
 const SETUP_ID: &str = "\0nsh-setup";
 
@@ -469,19 +459,16 @@ impl NshPlugin {
             None => "null".to_owned(),
         };
         let setup = &self.tailwind;
-        (setup.json.is_some()
-            || setup.ui.is_some()
-            || setup.appearance.is_some()
-            || setup.status_bar.is_some())
-        .then(|| {
-            format!(
-                "setup({}, {}, {}, {});",
-                json(&setup.json),
-                json(&setup.ui),
-                json(&setup.appearance.map(str::to_owned)),
-                json(&setup.status_bar)
-            )
-        })
+        (setup.json.is_some() || setup.appearance.is_some() || setup.status_bar.is_some()).then(
+            || {
+                format!(
+                    "setup({}, null, {}, {});",
+                    json(&setup.json),
+                    json(&setup.appearance.map(str::to_owned)),
+                    json(&setup.status_bar)
+                )
+            },
+        )
     }
 
     /// Records `message` as the build's error (shown as it is).

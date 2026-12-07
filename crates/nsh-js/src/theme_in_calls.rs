@@ -1,12 +1,13 @@
 //! Rust's theme writes inside a synchronous call from JS, headless:
-//! `set_modifier` and `set_color_scheme` called from a `#[class]` member
+//! `set_tokens` and `set_color_scheme` called from a `#[class]` member
 //! go as the root's ops with the call's turn, after what JS sent before
-//! the call, as JS's `setModifier` and `setColorScheme` send theirs. The
-//! reactive runtime is not entered in the call.
+//! the call. The reactive runtime is not entered in the call.
+
+use std::sync::Arc;
 
 use nsh_core::{
     Op, Prop, ROOT_ID,
-    element::{Registry, runtime_entered, set_color_scheme, set_modifier},
+    element::{Registry, ResolvedTokens, Token, runtime_entered, set_color_scheme, set_tokens},
     platform::Appearance,
     prelude::*,
 };
@@ -19,10 +20,11 @@ pub(crate) struct Picker;
 
 #[class]
 impl Picker {
-    /// Gives modifier `name` the context `context`; whether the runtime
-    /// was entered.
-    pub(crate) fn pick(name: String, context: String) -> bool {
-        set_modifier(&name, &context);
+    /// Installs resolved tokens; returns whether the runtime was entered.
+    pub(crate) fn apply(path: String, value: f32) -> bool {
+        let mut tokens = ResolvedTokens::new();
+        tokens.insert(path, Token::Number(value));
+        set_tokens(Arc::new(tokens));
         runtime_entered()
     }
 
@@ -42,8 +44,6 @@ fn host() -> Host {
     .unwrap()
 }
 
-/// What the ops `code` (a module importing the class) sent hold, in order:
-/// a text's content, a root prop's debug form.
 fn sent(code: &str) -> Vec<String> {
     let host = host();
     host.eval_source(&format!(
@@ -57,7 +57,11 @@ fn sent(code: &str) -> Vec<String> {
             Op::CreateText { text, .. } => Some(text.to_string()),
             Op::SetProp {
                 id: ROOT_ID,
-                prop: prop @ (Prop::UiModifier(..) | Prop::Appearance(_)),
+                prop: Prop::UiTokens(t),
+            } => Some(format!("UiTokens({})", t.len())),
+            Op::SetProp {
+                id: ROOT_ID,
+                prop: prop @ Prop::Appearance(_),
             } => Some(format!("{prop:?}")),
             _ => None,
         })
@@ -69,7 +73,7 @@ fn a_write_goes_with_the_turn_in_order_with_what_js_sent_before_the_call() {
     let sent = sent(
         r#"
         show("before");
-        show(String(Picker.pick("colorMode", "dark")));
+        show(String(Picker.apply("platform.density.gap", 8)));
         Picker.dark();
         show("after");
         "#,
@@ -78,7 +82,7 @@ fn a_write_goes_with_the_turn_in_order_with_what_js_sent_before_the_call() {
         sent,
         [
             "before",
-            r#"UiModifier("colorMode", "dark")"#,
+            "UiTokens(1)",
             "false",
             "Appearance(Dark)",
             "after"

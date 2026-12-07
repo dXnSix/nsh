@@ -165,9 +165,8 @@ pub(crate) struct RootViewIvars {
     /// The embedding app's locale and text size over the system's
     /// ([`Surface::set_host_environment`]).
     host: Cell<nsh_engine::HostEnvironment>,
-    /// The embedding app's theme overrides ([`Surface::set_host_tokens`],
-    /// [`Surface::set_host_theme`]).
-    host_theme: RefCell<Option<HostTheme>>,
+    /// Resolved design tokens ([`Surface::set_host_tokens`]).
+    host_tokens: RefCell<Option<std::sync::Arc<nsh_engine::ResolvedTokens>>>,
     /// Font files the embedding app registers ([`Surface::add_font`]).
     fonts: RefCell<Vec<Vec<u8>>>,
     /// Keyboard notification registrations.
@@ -416,7 +415,7 @@ impl RootView {
             lifecycle: Cell::new(lifecycle(mtm)),
             environment: Cell::new(None),
             host: Cell::default(),
-            host_theme: RefCell::new(None),
+            host_tokens: RefCell::new(None),
             fonts: RefCell::new(Vec::new()),
             observers: RefCell::new(Vec::new()),
             url_schemes: RefCell::new(Vec::new()),
@@ -1063,17 +1062,13 @@ impl RootView {
         // The embedding app's theme overrides are in the first frame, and
         // the links that came before are the app's address when its code
         // first runs (`UrlScheme.url()`).
-        let theme = self.ivars().host_theme.borrow().clone();
+        let tokens = self.ivars().host_tokens.borrow().clone();
         let links = std::mem::take(&mut *self.ivars().url_schemes.borrow_mut());
         let fonts = self.ivars().fonts.borrow().clone();
         let errors = sink.clone();
         let engine = match Engine::start_with(config, CoreTextEngine::default, sink, |control| {
-            match theme {
-                Some(HostTheme::Patch(patch)) => control.set_tokens(Some(*patch)),
-                Some(HostTheme::File(json)) => {
-                    control.set_theme_overrides(Some(&json));
-                }
-                None => {}
+            if let Some(tokens) = tokens {
+                control.set_tokens(tokens);
             }
             for font in fonts {
                 control.register_font(font);
@@ -1357,28 +1352,12 @@ impl Surface {
         self.view.publish_environment();
     }
 
-    /// The embedding app's theme overrides, a theme patch whose values
-    /// win over the app's (`None`: none, the app's own
-    /// again): the engine's host layer, replaced whole, sent to the running
-    /// app at once and to every app started later before its first frame.
-    pub fn set_host_tokens(&self, patch: Option<nsh_engine::Patch>) {
-        *self.view.ivars().host_theme.borrow_mut() =
-            patch.clone().map(|p| HostTheme::Patch(Box::new(p)));
+    /// Sets the resolved design tokens for the running app and any app started later.
+    pub fn set_host_tokens(&self, tokens: std::sync::Arc<nsh_engine::ResolvedTokens>) {
+        *self.view.ivars().host_tokens.borrow_mut() = Some(tokens.clone());
         if let Some(running) = &*self.view.ivars().running.borrow() {
-            running.engine.control().set_tokens(patch);
+            running.engine.control().set_tokens(tokens);
         }
-    }
-
-    /// [`Surface::set_host_tokens`] with a theme patch's text, which the
-    /// engine reads (`None`: none, the app's own theme again).
-    pub fn set_host_theme(&self, json: Option<String>) {
-        if let Some(running) = &*self.view.ivars().running.borrow() {
-            running
-                .engine
-                .control()
-                .set_theme_overrides(json.as_deref());
-        }
-        *self.view.ivars().host_theme.borrow_mut() = json.map(HostTheme::File);
     }
 
     /// Replaces the fonts registered before the app starts. The engine reads
@@ -1562,14 +1541,4 @@ pub(crate) fn os_version(mtm: MainThreadMarker) -> (u16, u16) {
         let mut parts = version.split('.').map(|p| p.parse().unwrap_or(0));
         (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
     })
-}
-
-/// The embedding app's theme overrides a surface keeps for the apps it
-/// starts: a theme patch ([`Surface::set_host_tokens`]), or a patch's
-/// text the engine reads ([`Surface::set_host_theme`]).
-#[derive(Clone)]
-enum HostTheme {
-    /// Boxed: a patch is large beside a file's text.
-    Patch(Box<nsh_engine::Patch>),
-    File(String),
 }

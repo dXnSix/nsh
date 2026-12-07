@@ -37,8 +37,8 @@ struct State {
     options: SurfaceOptions,
     /// The embedding app's locale and text size.
     host: nsh_engine::HostEnvironment,
-    /// The embedding app's theme overrides: a theme file.
-    host_theme: Option<String>,
+    /// Resolved design tokens set by the host.
+    host_tokens: Option<std::sync::Arc<nsh_engine::ResolvedTokens>>,
     /// Font files the embedding app registers.
     fonts: Vec<Vec<u8>>,
     on_error: Option<ErrorHandler>,
@@ -66,7 +66,7 @@ impl AppView {
                     surface: None,
                     options,
                     host: nsh_engine::HostEnvironment::default(),
-                    host_theme: None,
+                    host_tokens: None,
                     fonts: Vec::new(),
                     on_error: None,
                     urls: Vec::new(),
@@ -237,35 +237,13 @@ impl AppView {
     }
 
     /// The embedding app's theme overrides: a theme patch,
-    /// `{ "values": { token → value } }`
-    /// (`docs/dev/theme-format.md`, section 7), the host layer above the
-    /// app's own overrides. Its values win over the app's
-    /// theme while the rest of it stays (a brand's `primary` and `radius`),
-    /// in every context the app picks (`colorMode`'s `light` and `dark`
-    /// alike): a host that themes both modes sends the other mode's values
-    /// when its mode changes. Each call replaces the whole layer, and `None`
-    /// clears it, giving the app its own theme back. Classes naming them
-    /// (`bg-primary`) are resolved again at once, and every app loaded later
-    /// starts with them. An entry the app's theme refuses (a token it does
-    /// not declare, a value of the wrong type) is logged and left out
-    /// (`nsh::theme`). Fails, changing nothing, on text that is no JSON
-    /// object.
-    pub fn set_theme_overrides(&self, json: Option<&str>) -> Result<(), nsh_base::ThemeError> {
-        if let Some(json) = json {
-            let value = serde_json::from_str::<serde_json::Value>(json)
-                .map_err(|e| nsh_base::ThemeError(e.to_string()))?;
-            if !value.is_object() {
-                return Err(nsh_base::ThemeError(
-                    "a theme patch is a JSON object".into(),
-                ));
-            }
-        }
+    /// Replaces the surface's active resolved design tokens.
+    pub fn set_tokens(&self, tokens: std::sync::Arc<nsh_engine::ResolvedTokens>) {
         let mut state = self.inner.state.borrow_mut();
-        state.host_theme = json.map(str::to_owned);
+        state.host_tokens = Some(tokens.clone());
         if let Some(surface) = &state.surface {
-            surface.set_host_theme(state.host_theme.clone());
+            surface.set_host_tokens(tokens);
         }
-        Ok(())
     }
 
     /// Registers a font file (TrueType, OpenType, WOFF or WOFF2) the host
@@ -360,7 +338,9 @@ impl Inner {
             UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
         );
         surface.set_host_environment(state.host);
-        surface.set_host_theme(state.host_theme.clone());
+        if let Some(tokens) = state.host_tokens.clone() {
+            surface.set_host_tokens(tokens);
+        }
         surface.set_host_fonts(state.fonts.clone());
         #[cfg(feature = "dev")]
         surface.set_test_model(state.test_model.clone());

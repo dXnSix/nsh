@@ -4103,30 +4103,8 @@ pub enum Prop {
     /// The app's Tailwind theme (JSON, on the root).
     #[prop(js = "tailwindTheme", with = crate::js::host_values::tailwind_theme, internal)]
     TailwindTheme(Box<str>),
-    /// A theme document's text, activated as the app's document while it
-    /// runs ([`crate::Core::set_ui_theme`]), on the root.
-    #[prop(js = "uiTheme", with = crate::js::host_values::ui_theme, internal)]
-    UiTheme(Box<str>),
-    /// A theme patch merged into the app's one patch, on the root (`nsh`'s
-    /// `updateTheme`, read by the script runtime).
-    UiThemeUpdate(std::sync::Arc<nsh_theme::Patch>),
-    /// The app's theme document while it runs, read by the script runtime
-    /// (`None`: its built-in document again, else the UI sets'), on the root
-    /// (`nsh`'s `setTheme`).
-    UiThemeDocument(Option<std::sync::Arc<nsh_theme::ThemeDocument>>),
-    /// The app's built-in theme document and its overrides, read by the
-    /// script runtime from the bundle's setup (`nsh.json`'s `"theme"` and
-    /// `"themeOverrides"`; `None`: none), on the root.
-    UiAppTheme(
-        Option<std::sync::Arc<nsh_theme::ThemeDocument>>,
-        Option<std::sync::Arc<nsh_theme::Patch>>,
-    ),
-    /// The app's design tokens of these names (`None`: every one) go back
-    /// to its theme's, on the root (`nsh`'s `resetTheme`).
-    UiThemeReset(Option<Vec<Box<str>>>),
-    /// A theme modifier (its name) takes another context (the context's
-    /// name), on the root (`nsh`'s `setModifier`).
-    UiModifier(Box<str>, Box<str>),
+    /// Installs resolved design tokens on the root ([`crate::Core::set_tokens`]).
+    UiTokens(std::sync::Arc<crate::element::ResolvedTokens>),
     /// The distance overlays without a `margin` keep from the window's
     /// edges (`setSnapToWindowMargin`), on the root.
     #[prop(js = "snapToWindowMargin", with = crate::js::host_values::snap_to_window_margin, internal)]

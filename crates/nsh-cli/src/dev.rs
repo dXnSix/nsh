@@ -2169,12 +2169,10 @@ mod tests {
                 dir.join("nsh.json"),
                 r#"{
                     "name": "Watch lifecycle",
-                    "theme": "theme.json",
                     "resolve": { "alias": { "./label": "./active-label.ts" } }
                 }"#,
             )
             .unwrap();
-            std::fs::write(dir.join("theme.json"), r#"{"tokens":{}}"#).unwrap();
             std::fs::write(dir.join("locales/en.json"), r#"{"hello":"Hello"}"#).unwrap();
             std::fs::write(dir.join("label.ts"), "export const label = 'shadowed';\n").unwrap();
             std::fs::write(
@@ -2208,7 +2206,6 @@ mod tests {
             assert!(!session.should_rebuild(&modified(dir.join("label.ts"))));
             assert!(session.should_rebuild(&modified(dir.join("active-label.ts"))));
             assert!(session.should_rebuild(&modified(dir.join("nsh.json"))));
-            assert!(session.should_rebuild(&modified(dir.join("theme.json"))));
             assert!(session.should_rebuild(&modified(dir.join("locales/en.json"))));
             assert!(session.should_rebuild(&created(dir.join("locales/ja.yml"))));
 

@@ -64,17 +64,6 @@ struct Runtime {
     scope_tokens: RefCell<Vec<Option<std::sync::Arc<nsh_core::element::Tokens>>>>,
     scope_free: RefCell<Vec<usize>>,
     scope_versions: std::cell::Cell<u32>,
-    /// The document `setTheme(null)` gives back, as nsh-js's
-    /// (`Env::base_document`): the app's built-in one (`nsh.json`'s
-    /// `"theme"`), else the UI sets' the core resolved with while no
-    /// `setTheme` document was active (`None`: none known yet).
-    base_document: RefCell<Option<std::sync::Arc<nsh_core::element::ThemeDocument>>>,
-    /// Whether a `setTheme` document is active (until `setTheme(null)`).
-    runtime_theme: std::cell::Cell<bool>,
-    /// The document a write of this turn activated (the bundle's setup,
-    /// `setTheme`), until the core hands tokens resolved with it: what
-    /// `setModifier` and `updateTheme` are checked against meanwhile.
-    turn_document: RefCell<Option<std::sync::Arc<nsh_core::element::ThemeDocument>>>,
     host: RefCell<Option<Rc<dyn nsh_core::host_channel::HostBridge>>>,
     wake: RefCell<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     fonts: RefCell<Vec<String>>,
@@ -102,9 +91,6 @@ impl Default for Runtime {
             scope_tokens: RefCell::default(),
             scope_free: RefCell::default(),
             scope_versions: std::cell::Cell::new(0),
-            base_document: RefCell::default(),
-            runtime_theme: std::cell::Cell::new(false),
-            turn_document: RefCell::default(),
             host: RefCell::default(),
             wake: RefCell::default(),
             fonts: RefCell::default(),
@@ -132,17 +118,17 @@ fn token_changes(
         return Some(serde_json::json!({ "names": [], "whole": true, "shape": true }));
     };
     let values = old != new;
-    let shape = !old.same_names(new) || old.modifiers() != new.modifiers();
+    let shape = !old.same_names(new);
     if !values && !shape {
         return None;
     }
     let changed: std::collections::BTreeSet<&str> = new
         .iter()
-        .filter(|(name, token)| old.value(name) != Some(*token))
+        .filter(|(name, token)| old.get(name) != Some(*token))
         .map(|(name, _)| name)
         .chain(
             old.iter()
-                .filter(|(name, _)| new.value(name).is_none())
+                .filter(|(name, _)| new.get(name).is_none())
                 .map(|(name, _)| name),
         )
         .collect();
@@ -168,26 +154,6 @@ impl Runtime {
         self.tokens.borrow().clone().unwrap_or_default()
     }
 
-    /// The document this turn's writes are checked against, as nsh-js's
-    /// (`env.rs`, `active_document`): the one a write of this turn
-    /// activated, else the one the tokens were resolved with.
-    fn active_document(&self) -> std::sync::Arc<nsh_core::element::ThemeDocument> {
-        let turn = self.turn_document.borrow().clone();
-        turn.or_else(|| self.current_tokens().active_document().cloned())
-            .unwrap_or_default()
-    }
-
-    /// Hands the core theme write `prop`, on the root, with this turn's
-    /// ops: it resolves the theme once for all of them, and `token()`
-    /// reads the result when the core hands the tokens on
-    /// ([`Runtime::take_tokens`]).
-    fn write_theme(&self, prop: nsh_core::Prop) {
-        self.bindings.ops.borrow_mut().push(nsh_core::Op::SetProp {
-            id: nsh_core::ROOT_ID,
-            prop,
-        });
-    }
-
     /// `json` as a page value (owned).
     fn json_value(
         &self,
@@ -196,30 +162,12 @@ impl Runtime {
         Ok(Value(self.bindings.json(json)?.0[0] as u32))
     }
 
-    /// `diagnostics` as `setTheme` and `updateTheme` return them: an array
-    /// of `ThemeDiagnostic`s (`theme::diagnostics_json`, as nsh-js's).
-    fn diagnostics(
-        &self,
-        diagnostics: &[nsh_core::element::Diagnostic],
-    ) -> Result<Value, nsh_core::element::PropError> {
-        self.json_value(&nsh_core::element::theme::diagnostics_json(diagnostics))
-    }
-
-    /// Takes in the tokens the core draws the app with (after a theme
-    /// change, the host's included), as nsh-js's `set_tokens` (`env.rs`):
-    /// while no `setTheme` document is active, their document is the one
-    /// `setTheme(null)` gives back. Returns what changed for the page's
-    /// readers ([`token_changes`]), `None` when nothing did.
+    /// Takes in the tokens the core draws the app with. Returns what changed
+    /// for the page's readers ([`token_changes`]), `None` when nothing did.
     pub(super) fn take_tokens(
         &self,
         tokens: std::sync::Arc<nsh_core::element::Tokens>,
     ) -> Option<nsh_core::JsonValue> {
-        self.turn_document.replace(None);
-        if !self.runtime_theme.get()
-            && let Some(document) = tokens.active_document()
-        {
-            self.base_document.replace(Some(document.clone()));
-        }
         let old = self.tokens.borrow_mut().replace(tokens.clone());
         token_changes(old.as_deref(), &tokens)
     }
@@ -327,171 +275,11 @@ impl Runtime {
                     None => Ok(Value(0)),
                 }
             }
-            // The bundle's setup of the app's theme (`setup.ui`:
-            // `{ document, overrides }`, `nsh.json`'s `"theme"` and
-            // `"themeOverrides"`), as nsh-js's `take_app_theme`: the core
-            // takes them with this turn's ops. The built-in document is the
-            // one `setTheme(null)` gives back. What the entry reads from
-            // here on is the core's install of them over the tokens it
-            // handed at start (`Tokens::with_app_theme`), which its own
-            // install, after this turn, gives again: returns what changed
-            // for the page's readers (`token_changes` as JSON), `undefined`
-            // for nothing.
-            403 => {
-                let json = args.index(0)?.as_string().unwrap_or_default();
-                let (document, overrides, _) = nsh_core::element::theme::read_app_theme(&json);
-                if document.is_none() && overrides.is_none() {
-                    return Ok(Value(0));
-                }
-                let document = document.map(std::sync::Arc::new);
-                if let Some(document) = &document {
-                    self.base_document.replace(Some(document.clone()));
-                    self.turn_document.replace(Some(document.clone()));
-                }
-                let overrides = overrides.map(std::sync::Arc::new);
-                let changes = if self.runtime_theme.get() {
-                    None
-                } else {
-                    let current = self.current_tokens();
-                    let tokens = current.with_app_theme(document.as_ref(), overrides.as_ref());
-                    self.tokens.replace(Some(tokens.clone()));
-                    token_changes(Some(&current), &tokens)
-                };
-                self.write_theme(nsh_core::Prop::UiAppTheme(document, overrides));
-                match changes {
-                    Some(changes) => Value::string(&changes.to_string()),
-                    None => Ok(Value(0)),
-                }
-            }
-            // `setTheme(theme)`, as nsh-js's (`env.rs`): theme document
-            // `theme` is the app's from now on, with this turn's ops; `null`
-            // gives the built-in one back. Returns the read's diagnostics;
-            // a text that is no document, or a theme of the old format
-            // (`legacy-format`), keeps the active document.
-            406 => {
-                use nsh_core::element::JsError;
-                let value = args.index(0)?;
-                if value.is_nullish() {
-                    self.runtime_theme.set(false);
-                    let base = self.base_document.borrow().clone();
-                    self.turn_document.replace(base);
-                    self.write_theme(nsh_core::Prop::UiThemeDocument(None));
-                    return self.diagnostics(&[]);
-                }
-                if !value.is_object() {
-                    let message = "setTheme: expected a theme document (an object) or null";
-                    return Err(self.throw(JsError::Type(message.into())));
-                }
-                let json = protocol::to_json_text(&compat::Value::new(value))?;
-                let (document, mut said) = nsh_core::element::theme::read_document(&json);
-                if let Some(document) = document {
-                    let document = std::sync::Arc::new(document);
-                    said.extend(self.current_tokens().check_document(&document));
-                    self.runtime_theme.set(true);
-                    self.turn_document.replace(Some(document.clone()));
-                    self.write_theme(nsh_core::Prop::UiThemeDocument(Some(document)));
-                }
-                self.diagnostics(&said)
-            }
-            // `updateTheme(patch)`, as nsh-js's (`env.rs`): the core merges
-            // the theme patch into the app's one patch with this turn's
-            // ops. Returns its diagnostics: what reading it and the active
-            // document refuse.
-            409 => {
-                use nsh_core::element::JsError;
-                let value = args.index(0)?;
-                if !value.is_object() {
-                    let message = "updateTheme: expected a theme patch (an object)";
-                    return Err(self.throw(JsError::Type(message.into())));
-                }
-                let json = protocol::to_json_text(&compat::Value::new(value))?;
-                let (patch, mut said) = nsh_core::element::theme::read_patch(&json);
-                said.extend(
-                    self.current_tokens()
-                        .check_patch(&self.active_document(), &patch),
-                );
-                self.write_theme(nsh_core::Prop::UiThemeUpdate(std::sync::Arc::new(patch)));
-                self.diagnostics(&said)
-            }
-            // `resetTheme(names?)`, as nsh-js's: the app's overrides of the
-            // names (none: every one) go, with this turn's ops.
-            410 => {
-                use nsh_core::element::JsError;
-                let value = args.index(0)?;
-                let names = if value.is_nullish() {
-                    None
-                } else {
-                    let json = protocol::to_json(&compat::Value::new(value))?;
-                    let names: Option<Vec<Box<str>>> = json
-                        .as_array()
-                        .and_then(|list| list.iter().map(|n| n.as_str().map(Into::into)).collect());
-                    let Some(names) = names else {
-                        let message = "resetTheme: expected token names (string[]) or nothing";
-                        return Err(self.throw(JsError::Type(message.into())));
-                    };
-                    Some(names)
-                };
-                self.write_theme(nsh_core::Prop::UiThemeReset(names));
-                Ok(Value(0))
-            }
-            // `setModifier(name, context)`, as nsh-js's (`env.rs`): the
-            // active document's modifier shows the context, with this
-            // turn's ops. The document is the one active in this turn (a
-            // `setTheme` of it counts): a modifier or context it lacks
-            // throws a `TypeError` naming it, and nothing changes.
-            415 => {
-                use nsh_core::element::JsError;
-                let name = args.index(0)?.as_string();
-                let context = args.index(1)?.as_string();
-                let (Some(name), Some(context)) = (name, context) else {
-                    let message =
-                        "setModifier: expected a modifier's name and a context's (strings)";
-                    return Err(self.throw(JsError::Type(message.into())));
-                };
-                let document = self.active_document();
-                let what = match nsh_core::element::theme::unknown_pick(&document, &name, &context)
-                {
-                    Some(said) if said.code == nsh_theme::code::UNKNOWN_MODIFIER => {
-                        Some(format!("the theme has no modifier `{name}`"))
-                    }
-                    Some(_) => Some(format!("the modifier `{name}` has no context `{context}`")),
-                    None => None,
-                };
-                if let Some(what) = what {
-                    return Err(self.throw(JsError::Type(format!("setModifier: {what}"))));
-                }
-                self.write_theme(nsh_core::Prop::UiModifier(name.into(), context.into()));
-                Ok(Value(0))
-            }
-            // `modifier(name)` (416) and `modifiers()` (417), as nsh-js's: the
-            // context a modifier shows, and the active document's modifiers
-            // in `resolutionOrder` as JSON.
-            416 | 417 => {
-                let tokens = self.current_tokens();
-                if op == 416 {
-                    let name = args.index(0)?.as_string().unwrap_or_default();
-                    return match tokens.modifier(&name) {
-                        Some(context) => Value::string(context),
-                        None => Ok(Value(0)),
-                    };
-                }
-                let list: Vec<serde_json::Value> = tokens
-                    .modifiers()
-                    .into_iter()
-                    .map(|axis| {
-                        serde_json::json!({
-                            "name": &*axis.name,
-                            "contexts": axis.contexts.iter().map(|c| &**c).collect::<Vec<_>>(),
-                            "default": &*axis.default,
-                            "selected": &*axis.selected,
-                        })
-                    })
-                    .collect();
-                Value::string(&serde_json::Value::Array(list).to_string())
-            }
+            // Legacy theme document / patch / modifier ops: no-ops under flat ResolvedTokens.
+            403 | 406 | 409 | 410 | 415 | 416 => Ok(Value(0)),
+            417 => Value::string("[]"),
             // `tokens.get` (418), `kind` (419), `names` (420) and `entries`
-            // (421), as nsh-js's (`env.rs`): the token dictionary as JSON
-            // (`Tokens::value_json`, `kind_name`, `infos`), of the scope the
+            // (421): the flat token dictionary as JSON, of the scope the
             // page names (argument 1), else the surface's.
             418..=421 => {
                 let scoped = args
@@ -504,13 +292,13 @@ impl Runtime {
                 let json = match op {
                     418 => {
                         let name = args.index(0)?.as_string().unwrap_or_default();
-                        tokens.value_json(&name).unwrap_or(serde_json::Value::Null)
+                        tokens.json(&name).unwrap_or(serde_json::Value::Null)
                     }
                     419 => {
                         let name = args.index(0)?.as_string().unwrap_or_default();
                         tokens
-                            .kind_name(&name)
-                            .map_or(serde_json::Value::Null, Into::into)
+                            .kind_of(&name)
+                            .map_or(serde_json::Value::Null, |k| k.name().into())
                     }
                     420 => {
                         let filter = protocol::to_json(&compat::Value::new(args.index(0)?))
@@ -519,7 +307,7 @@ impl Runtime {
                         let names = tokens
                             .infos()
                             .into_iter()
-                            .filter(|info| text("kind").is_none_or(|k| info.kind == k))
+                            .filter(|info| text("kind").is_none_or(|k| info.kind.name() == k))
                             .filter(|info| text("prefix").is_none_or(|p| info.name.starts_with(p)))
                             .map(|info| serde_json::Value::from(&*info.name))
                             .collect();
@@ -531,23 +319,17 @@ impl Runtime {
                 };
                 Value::string(&json.to_string())
             }
-            // A `ThemeScope`'s tokens, as nsh-js's `make_scope_tokens`
-            // (`env.rs`): its picks and theme patch over the tokens around it
-            // (the ones the scope around it names, else the surface's), kept
-            // in its slot. Returns the scope's memo value, new when the
-            // tokens are.
+            // A `ThemeScope`'s tokens, as nsh-js's `make_scope_tokens`:
+            // its modifier picks resolved via `ScopeTokenResolver` over the
+            // tokens around it, kept in its slot.
             411 => {
                 let slot = args.index(0)?.as_number().unwrap_or(-1.0) as usize;
-                let theme = args.index(1)?;
                 let around = args
                     .index(2)?
                     .as_number()
                     .and_then(|named| self.scope_tokens_named(named))
                     .or_else(|| self.tokens.borrow().clone())
                     .unwrap_or_default();
-                // Its modifiers' contexts first (argument 3), its theme patch
-                // over them; what it leaves out is said once, by the
-                // component in the core.
                 let picks = protocol::to_json(&compat::Value::new(args.index(3)?))
                     .unwrap_or(serde_json::Value::Null);
                 let picks = picks.as_object().map(|picks| {
@@ -557,13 +339,7 @@ impl Runtime {
                             .filter_map(|(n, c)| Some((n.as_str(), c.as_str()?))),
                     )
                 });
-                let patch = if theme.is_object() {
-                    let json = protocol::to_json_text(&compat::Value::new(theme))?;
-                    Some(nsh_theme::read_patch(&json).0)
-                } else {
-                    None
-                };
-                let tokens = around.scoped(picks.as_ref(), patch).0;
+                let tokens = around.scoped(picks.as_ref(), None);
                 let mut slots = self.scope_tokens.borrow_mut();
                 let Some(held) = slots.get_mut(slot) else {
                     return Ok(Value(0));

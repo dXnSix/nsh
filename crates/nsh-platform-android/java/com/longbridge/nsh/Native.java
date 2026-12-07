@@ -166,12 +166,6 @@ final class Native {
     static native byte[] imageCacheComplete(
             long handle, String url, int status, String[] headers, byte[] body, String[] redirects);
 
-    /**
-     * The embedding app's theme overrides (a theme patch, null: none, the
-     * app's own theme). Returns why the text is no JSON object, or null.
-     */
-    static native String setThemeOverrides(long handle, String json);
-
     /** Registers a font file; returns an error, or null. */
     static native String registerFont(long handle, byte[] data);
 

@@ -10,8 +10,6 @@ use std::cell::RefCell;
 
 mod native_components;
 mod native_module;
-mod theme_format_keys;
-mod theme_keys;
 
 // `#[native_components]` as an app's crate has it: at the crate's root, one
 // function per platform, named as the attribute's documentation names it

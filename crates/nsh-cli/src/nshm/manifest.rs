@@ -629,17 +629,17 @@ mod tests {
     #[test]
     fn nshm_tokens_field_is_read_and_validated() {
         let d = dir("tokens");
-        fs::create_dir_all(d.join("tokens")).unwrap();
+        fs::create_dir_all(d.join("assets/themes")).unwrap();
         fs::write(d.join("src/index.tsx"), "export const a = 1;").unwrap();
-        fs::write(d.join("tokens/default.theme.json"), r#"{ "tokens": {} }"#).unwrap();
+        fs::write(d.join("assets/themes/tokens.json"), r#"{}"#).unwrap();
         fs::write(
             d.join("nsh.json"),
-            r#"{ "name": "acme-ui", "version": "1.0.0", "tokens": "tokens/default.theme.json",
+            r#"{ "name": "acme-ui", "version": "1.0.0", "tokens": "assets/themes/tokens.json",
                 "exports": { "acme-ui": "src/index.tsx" } }"#,
         )
         .unwrap();
         let m = Manifest::read(&d, "acme-ui").unwrap();
-        assert_eq!(m.tokens.as_deref(), Some("tokens/default.theme.json"));
+        assert_eq!(m.tokens.as_deref(), Some("assets/themes/tokens.json"));
 
         for bad in [
             r#""../escape.theme.json""#,
