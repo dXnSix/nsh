@@ -61,6 +61,29 @@ pub struct BundleOptions {
     /// chunks during the `NativeUse` pass (used when QuickJS bytecode
     /// compilation is skipped, e.g. `nsh package --target web`).
     pub validate_output: bool,
+    /// Allow importing design-only modules (`*.design.{ts,tsx}`,
+    /// `*.meta.{ts,tsx}`). Default `false`: refused whenever `nsh.json`
+    /// `build.strictDesignIsolation` is true (the default). Set `true` only
+    /// for `nsh test` and design-host (`NSH_DESIGN_SOCKET`) runs.
+    pub allow_design_modules: bool,
+}
+
+/// What to bundle for hot module replacement and how.
+#[derive(Debug, Clone, Default)]
+pub struct HotOptions {
+    /// Entry module (usually `App.tsx`).
+    pub entry: PathBuf,
+    /// The app's directory when the entry is a module kept outside it
+    /// (`nsh run --app <dir>`, a tool's entry); `None`: found from `entry`.
+    pub app_dir: Option<PathBuf>,
+    /// The UI sets the hosts serve, described.
+    pub ui_sets: Vec<nsh_core::element::description::SetDescription>,
+    /// Active build context dimensions.
+    pub context: Option<nsh_core::element::BuildContext>,
+    /// Allow importing design-only modules (`*.design.{ts,tsx}`,
+    /// `*.meta.{ts,tsx}`). Default `false`: refused whenever `nsh.json`
+    /// `build.strictDesignIsolation` is true.
+    pub allow_design_modules: bool,
 }
 
 /// The app's directory: `given` canonical (`BundleOptions::app_dir`), else
@@ -504,6 +527,118 @@ impl ResolveSetup {
     }
 }
 
+/// Production/release tree-shaking aggressiveness from `nsh.json` `"build.treeshake"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TreeshakeMode {
+    /// Rolldown's default tree-shaking (`"recommended"` or `true`).
+    #[default]
+    Recommended,
+    /// Aggressive tree-shaking (`"smallest"`): strips unused property reads,
+    /// property writes, and unknown globals while preserving side-effect imports.
+    Smallest,
+    /// Tree-shaking disabled (`"off"` or `false`).
+    Off,
+}
+
+impl TreeshakeMode {
+    fn to_rolldown(self) -> rolldown_common::TreeshakeOptions {
+        match self {
+            TreeshakeMode::Recommended => rolldown_common::TreeshakeOptions::Boolean(true),
+            TreeshakeMode::Smallest => {
+                rolldown_common::TreeshakeOptions::Option(rolldown_common::InnerOptions {
+                    // Keep `module_side_effects: true` (analyze source) so
+                    // prologue side-effect imports (`virtual:nsh-app`,
+                    // `virtual:nsh-i18n`) are never dropped.
+                    module_side_effects: rolldown_common::ModuleSideEffects::Boolean(true),
+                    annotations: Some(true),
+                    unknown_global_side_effects: Some(false),
+                    property_read_side_effects: Some(
+                        rolldown_common::PropertyReadSideEffects::False,
+                    ),
+                    property_write_side_effects: Some(
+                        rolldown_common::PropertyWriteSideEffects::False,
+                    ),
+                    invalid_import_side_effects: Some(false),
+                    ..Default::default()
+                })
+            }
+            TreeshakeMode::Off => rolldown_common::TreeshakeOptions::Boolean(false),
+        }
+    }
+}
+
+/// Bundler settings from `nsh.json`'s optional `"build"` object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BuildSetup {
+    treeshake: TreeshakeMode,
+    minify: bool,
+    strict_design_isolation: bool,
+}
+
+impl Default for BuildSetup {
+    fn default() -> Self {
+        Self {
+            treeshake: TreeshakeMode::Recommended,
+            minify: true,
+            strict_design_isolation: true,
+        }
+    }
+}
+
+impl BuildSetup {
+    fn read(dir: &std::path::Path) -> Result<Self, BundleError> {
+        let Ok(text) = crate::app_dir::read(&dir.join("nsh.json")) else {
+            return Ok(Self::default());
+        };
+        let config: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| BundleError::other(format!("nsh.json: {e}")))?;
+        let Some(build) = config.get("build") else {
+            return Ok(Self::default());
+        };
+        // `"build": 1` is the integer build number used by `appInfo()` and packagers.
+        if build.is_number() {
+            return Ok(Self::default());
+        }
+        let mut ignored = Vec::new();
+        let mut setup = Self::default();
+        let Some(build) = build.as_object() else {
+            warn_ignored("build", &["expected an object".to_owned()]);
+            return Ok(setup);
+        };
+        for (key, value) in build {
+            match key.as_str() {
+                "treeshake" => match value {
+                    serde_json::Value::String(mode) => match mode.as_str() {
+                        "recommended" => setup.treeshake = TreeshakeMode::Recommended,
+                        "smallest" => setup.treeshake = TreeshakeMode::Smallest,
+                        "off" => setup.treeshake = TreeshakeMode::Off,
+                        other => ignored.push(format!(
+                            "treeshake: {other:?} is not \"recommended\", \"smallest\" or \"off\""
+                        )),
+                    },
+                    serde_json::Value::Bool(true) => setup.treeshake = TreeshakeMode::Recommended,
+                    serde_json::Value::Bool(false) => setup.treeshake = TreeshakeMode::Off,
+                    _ => ignored.push(
+                        "treeshake: expected \"recommended\", \"smallest\", \"off\" or a boolean"
+                            .into(),
+                    ),
+                },
+                "minify" => match value.as_bool() {
+                    Some(b) => setup.minify = b,
+                    None => ignored.push("minify: expected a boolean".into()),
+                },
+                "strictDesignIsolation" => match value.as_bool() {
+                    Some(b) => setup.strict_design_isolation = b,
+                    None => ignored.push("strictDesignIsolation: expected a boolean".into()),
+                },
+                other => ignored.push(format!("unknown key `{other}`")),
+            }
+        }
+        warn_ignored("build", &ignored);
+        Ok(setup)
+    }
+}
+
 /// The `"tailwind"`, `"appearance"` and `"statusBar"` of the `nsh.json` in
 /// the app directory ([`app_dir`]), checked, and the app's information
 /// (`development`: a development build; [`app_json`]).
@@ -754,6 +889,7 @@ async fn bundle_impl(
     let main_window = main_window(&config_dir)?;
     let application = application(&config_dir)?;
     let resolve = ResolveSetup::read(&app)?.with_nshm(&app)?;
+    let build = BuildSetup::read(&app)?;
     let modules = Arc::new(compile::NativeModules::new(&options.ui_sets));
     let asset_root = match &options.asset_root_from {
         Some(file) => {
@@ -777,6 +913,7 @@ async fn bundle_impl(
     let globs = Arc::new(Mutex::new(Vec::new()));
     let entry_import = bundler_path(&entry);
     let bundler_cwd = bundler_path(&cwd);
+    let minify = options.minify && build.minify;
     let mut bundler_options = BundlerOptions {
         input: Some(vec![InputItem {
             import: entry_import.to_string_lossy().into_owned(),
@@ -792,7 +929,7 @@ async fn bundle_impl(
         // bytes, source maps count UTF-16 units; with non-ASCII text
         // earlier on a minified line they differ and a stack maps to later
         // source. Unminified code keeps its text, its lines stay right.
-        minify: Some(if options.minify {
+        minify: Some(if minify {
             RawMinifyOptions::Object(RawMinifyOptionsDetailed {
                 mangle: Some(Default::default()),
                 mangle_properties: None,
@@ -803,6 +940,7 @@ async fn bundle_impl(
         } else {
             RawMinifyOptions::Bool(false)
         }),
+        treeshake: build.treeshake.to_rolldown(),
         // Kept out of the code; used to symbolicate stack traces.
         sourcemap: Some(SourceMapType::Hidden),
         // Split: the entry is the module every chunk imports as
@@ -856,6 +994,8 @@ async fn bundle_impl(
             globs: globs.clone(),
             set_assets,
             transform_cache: None,
+            allow_design_modules: options.allow_design_modules,
+            strict_design_isolation: build.strict_design_isolation,
         })],
     )
     .map_err(|e| BundleError::new(e.into_vec()))?;
@@ -1339,8 +1479,36 @@ pub async fn bundle_hot_in_async_with_context(
     ui_sets: &[nsh_core::element::description::SetDescription],
     context: Option<&nsh_core::element::BuildContext>,
 ) -> Result<HotBundle, BundleError> {
-    let (hot, _) =
-        bundle_hot_internal(entry, app_dir, ui_sets, context, None, None, None, None).await?;
+    let (hot, _) = bundle_hot_internal(
+        entry, app_dir, ui_sets, context, false, None, None, None, None,
+    )
+    .await?;
+    Ok(hot)
+}
+
+/// Bundles an app for development with hot module replacement using explicit [`HotOptions`],
+/// blocking the current thread.
+pub fn bundle_hot_with_options(options: &HotOptions) -> Result<HotBundle, BundleError> {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .map_err(BundleError::other)?
+        .block_on(bundle_hot_async_with_options(options))
+}
+
+/// Bundles an app for development with hot module replacement using explicit [`HotOptions`].
+pub async fn bundle_hot_async_with_options(options: &HotOptions) -> Result<HotBundle, BundleError> {
+    let (hot, _) = bundle_hot_internal(
+        &options.entry,
+        options.app_dir.as_deref(),
+        &options.ui_sets,
+        options.context.as_ref(),
+        options.allow_design_modules,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
     Ok(hot)
 }
 
@@ -1390,6 +1558,7 @@ struct ConfigStamp {
     app_dir: PathBuf,
     ui_set_specifiers: Vec<String>,
     context_defines: Vec<(String, String)>,
+    allow_design_modules: bool,
     files: Vec<(PathBuf, FileFingerprint)>,
 }
 
@@ -1398,6 +1567,7 @@ fn compute_config_stamp(
     app: &std::path::Path,
     ui_sets: &[nsh_core::element::description::SetDescription],
     context: Option<&nsh_core::element::BuildContext>,
+    allow_design_modules: bool,
 ) -> ConfigStamp {
     let mut tracked = vec![app.join("nsh.json"), app.join("nsh.lock")];
     tracked.extend(nsh_i18n::locale_files(app));
@@ -1419,6 +1589,7 @@ fn compute_config_stamp(
         app_dir: app.to_path_buf(),
         ui_set_specifiers: ui_sets.iter().map(|s| s.specifier.clone()).collect(),
         context_defines,
+        allow_design_modules,
         files,
     }
 }
@@ -1428,6 +1599,7 @@ struct CachedAppSetup {
     capabilities: Option<nsh_core::access::Capabilities>,
     links: nsh_core::url_scheme::AppLinks,
     resolve: ResolveSetup,
+    build: BuildSetup,
     set_assets: Arc<plugin::set_assets::SetAssets>,
 }
 
@@ -1501,6 +1673,34 @@ impl HotCache {
         context: Option<&nsh_core::element::BuildContext>,
         changed_files: &[PathBuf],
     ) -> Result<HotBundle, BundleError> {
+        self.bundle_impl(entry, app_dir, ui_sets, context, false, changed_files)
+    }
+
+    /// [`Self::bundle`] with explicit [`HotOptions`] (including `allow_design_modules`).
+    pub fn bundle_with_options(
+        &mut self,
+        options: &HotOptions,
+        changed_files: &[PathBuf],
+    ) -> Result<HotBundle, BundleError> {
+        self.bundle_impl(
+            &options.entry,
+            options.app_dir.as_deref(),
+            &options.ui_sets,
+            options.context.as_ref(),
+            options.allow_design_modules,
+            changed_files,
+        )
+    }
+
+    fn bundle_impl(
+        &mut self,
+        entry: &std::path::Path,
+        app_dir: Option<&std::path::Path>,
+        ui_sets: &[nsh_core::element::description::SetDescription],
+        context: Option<&nsh_core::element::BuildContext>,
+        allow_design_modules: bool,
+        changed_files: &[PathBuf],
+    ) -> Result<HotBundle, BundleError> {
         let start = Instant::now();
         let entry_canon = dunce::canonicalize(entry).map_err(|e| {
             BundleError::other(format!("entry not found: {}: {e}", entry.display()))
@@ -1525,7 +1725,13 @@ impl HotCache {
             built
         };
 
-        let stamp = compute_config_stamp(&entry_canon, &app, ui_sets, context);
+        let stamp = compute_config_stamp(
+            &entry_canon,
+            &app,
+            ui_sets,
+            context,
+            allow_design_modules,
+        );
         let config_changed = self.config_stamp.as_ref() != Some(&stamp);
         if config_changed {
             self.transform_cache
@@ -1565,6 +1771,7 @@ impl HotCache {
             let capabilities = capabilities(&app)?;
             let links = app_links(&app)?;
             let resolve = ResolveSetup::read(&app)?.with_nshm(&app)?;
+            let build = BuildSetup::read(&app)?;
             let set_assets = Arc::new(
                 plugin::set_assets::SetAssets::new_with_context(ui_sets, context)
                     .map_err(BundleError::other)?,
@@ -1574,6 +1781,7 @@ impl HotCache {
                 capabilities,
                 links,
                 resolve,
+                build,
                 set_assets,
             });
         }
@@ -1584,6 +1792,7 @@ impl HotCache {
             app_dir,
             ui_sets,
             context,
+            allow_design_modules,
             Some(modules),
             Some(setup),
             Some(self.transform_cache.clone()),
@@ -2001,6 +2210,7 @@ async fn bundle_hot_internal(
     app_dir: Option<&std::path::Path>,
     ui_sets: &[nsh_core::element::description::SetDescription],
     context: Option<&nsh_core::element::BuildContext>,
+    allow_design_modules: bool,
     cached_modules: Option<Arc<compile::NativeModules>>,
     cached_setup: Option<&CachedAppSetup>,
     transform_cache: Option<Arc<Mutex<plugin::TransformCache>>>,
@@ -2029,6 +2239,7 @@ async fn bundle_hot_internal(
             capabilities: capabilities(&app)?,
             links: app_links(&app)?,
             resolve: ResolveSetup::read(&app)?.with_nshm(&app)?,
+            build: BuildSetup::read(&app)?,
             set_assets: Arc::new(
                 plugin::set_assets::SetAssets::new_with_context(ui_sets, context)
                     .map_err(BundleError::other)?,
@@ -2124,6 +2335,8 @@ async fn bundle_hot_internal(
             globs: globs.clone(),
             set_assets,
             transform_cache,
+            allow_design_modules,
+            strict_design_isolation: setup.build.strict_design_isolation,
         })],
     )
     .map_err(|e| BundleError::new(e.into_vec()))?;
@@ -3452,7 +3665,13 @@ mod tests {
         )
         .unwrap();
 
-        let hot = bundle_hot_in(&tool.join("Stage.ts"), Some(&app), &[]).unwrap();
+        let hot = bundle_hot_with_options(&HotOptions {
+            entry: tool.join("Stage.ts"),
+            app_dir: Some(app.clone()),
+            allow_design_modules: true,
+            ..Default::default()
+        })
+        .unwrap();
         let ids: Vec<&str> = hot.modules.iter().map(|m| m.id.as_str()).collect();
         assert!(ids.contains(&"src/Card.js"), "{ids:?}");
         assert!(
@@ -4363,7 +4582,13 @@ mod hot_cache_tests {
         .unwrap();
 
         let mut cache = HotCache::new().unwrap();
-        let first = cache.bundle(&entry, Some(&dir), &[], None, &[]).unwrap();
+        let hot_opts = super::HotOptions {
+            entry: entry.clone(),
+            app_dir: Some(dir.clone()),
+            allow_design_modules: true,
+            ..Default::default()
+        };
+        let first = cache.bundle_with_options(&hot_opts, &[]).unwrap();
 
         let host = nsh_js::Host::new().unwrap();
         let (initial_script, _) = first.script();
@@ -4387,7 +4612,7 @@ mod hot_cache_tests {
         for mode in ["styles", "none", "full"] {
             std::fs::write(&meta, meta_source(mode)).unwrap();
             let next = cache
-                .bundle(&entry, Some(&dir), &[], None, std::slice::from_ref(&meta))
+                .bundle_with_options(&hot_opts, std::slice::from_ref(&meta))
                 .unwrap();
             let stats = cache.last_stats();
             assert!(
@@ -4437,13 +4662,7 @@ mod hot_cache_tests {
         )
         .unwrap();
         let after_banner = cache
-            .bundle(
-                &entry,
-                Some(&dir),
-                &[],
-                None,
-                std::slice::from_ref(&default_comp),
-            )
+            .bundle_with_options(&hot_opts, std::slice::from_ref(&default_comp))
             .unwrap();
         assert!(cache.last_stats().single_module_fast_path);
         let HotPatch::Update {
@@ -4472,7 +4691,7 @@ mod hot_cache_tests {
         )
         .unwrap();
         let after_mixed = cache
-            .bundle(&entry, Some(&dir), &[], None, std::slice::from_ref(&mixed))
+            .bundle_with_options(&hot_opts, std::slice::from_ref(&mixed))
             .unwrap();
         assert!(cache.last_stats().single_module_fast_path);
         let HotPatch::Update {
@@ -4581,7 +4800,12 @@ mod hot_cache_tests {
         .unwrap();
 
         let mut cache = HotCache::new().unwrap();
-        let mut prev = cache.bundle(&entry, None, &[], None, &[]).unwrap();
+        let hot_opts = super::HotOptions {
+            entry: entry.clone(),
+            allow_design_modules: true,
+            ..Default::default()
+        };
+        let mut prev = cache.bundle_with_options(&hot_opts, &[]).unwrap();
         let host = nsh_js::Host::new().unwrap();
         let (init, _) = prev.script();
         host.eval_source(&init).unwrap();
@@ -4650,7 +4874,7 @@ mod hot_cache_tests {
         for (label, path, next_src, expect_kv, expect_fast_path) in edits {
             std::fs::write(path, next_src).unwrap();
             let next = cache
-                .bundle(&entry, None, &[], None, std::slice::from_ref(path))
+                .bundle_with_options(&hot_opts, std::slice::from_ref(path))
                 .unwrap();
             let stats = cache.last_stats();
             assert_eq!(
@@ -4683,7 +4907,7 @@ mod hot_cache_tests {
         )
         .unwrap();
         let next = cache
-            .bundle(&entry, None, &[], None, std::slice::from_ref(&jsx_meta))
+            .bundle_with_options(&hot_opts, std::slice::from_ref(&jsx_meta))
             .unwrap();
         assert!(cache.last_stats().single_module_fast_path);
         let chunk = next
@@ -4753,7 +4977,12 @@ mod hot_cache_tests {
         .unwrap();
 
         let mut cache = HotCache::new().unwrap();
-        let first = cache.bundle(&entry, None, &[], None, &[]).unwrap();
+        let hot_opts = super::HotOptions {
+            entry: entry.clone(),
+            allow_design_modules: true,
+            ..Default::default()
+        };
+        let first = cache.bundle_with_options(&hot_opts, &[]).unwrap();
         let host = nsh_js::Host::new().unwrap();
         let (init, _) = first.script();
         host.eval_source(&init).unwrap();
@@ -4770,7 +4999,7 @@ mod hot_cache_tests {
         )
         .unwrap();
         let next = cache
-            .bundle(&entry, None, &[], None, std::slice::from_ref(&meta))
+            .bundle_with_options(&hot_opts, std::slice::from_ref(&meta))
             .unwrap();
         assert!(
             !cache.last_stats().single_module_fast_path,
@@ -4789,6 +5018,317 @@ mod hot_cache_tests {
             "if (globalThis.__res !== 'header:function:helper-ok:const-ok,footer:function') throw new Error('res=' + globalThis.__res);",
         )
         .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod design_isolation_and_build_config {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-design-guard-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn bundle_and_bundle_hot_refuse_design_and_meta_imports_when_disallowed() {
+        let dir = temp_dir("refuse");
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "GuardApp" }"#).unwrap();
+        std::fs::write(
+            dir.join("Foo.design.ts"),
+            "export const DESIGN_SECRET = 'design-only-secret';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Card.meta.tsx"),
+            "export default { id: 'card', title: 'Card' };\n",
+        )
+        .unwrap();
+
+        for (label, import_stmt, expected_file) in [
+            ("explicit design.ts", r#"import { DESIGN_SECRET } from "./Foo.design.ts"; console.log(DESIGN_SECRET);"#, "Foo.design.ts"),
+            ("extensionless design", r#"import { DESIGN_SECRET } from "./Foo.design"; console.log(DESIGN_SECRET);"#, "Foo.design.ts"),
+            ("explicit meta.tsx", r#"import meta from "./Card.meta.tsx"; console.log(meta);"#, "Card.meta.tsx"),
+            ("extensionless meta", r#"import meta from "./Card.meta"; console.log(meta);"#, "Card.meta.tsx"),
+            ("uppercase extension", r#"import { DESIGN_SECRET } from "./Foo.DESIGN.TS"; console.log(DESIGN_SECRET);"#, "DESIGN.TS"),
+        ] {
+            let entry = dir.join("App.ts");
+            std::fs::write(&entry, format!("{import_stmt}\n")).unwrap();
+
+            let err = bundle(&BundleOptions {
+                entry: entry.clone(),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .plain;
+            assert!(
+                err.contains("App.ts") && err.contains(expected_file) && err.contains("App.design.ts"),
+                "{label}: bundle() error should name importer, file, and App.design.ts:\n{err}"
+            );
+
+            let hot_err = bundle_hot(&entry, &[]).unwrap_err().plain;
+            assert!(
+                hot_err.contains("App.ts")
+                    && hot_err.contains(expected_file)
+                    && hot_err.contains("App.design.ts"),
+                "{label}: bundle_hot() error should name importer, file, and App.design.ts:\n{hot_err}"
+            );
+        }
+
+        // Alias pointing to a design file is also caught in load().
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{ "name": "GuardApp", "resolve": { "alias": { "@mock": "./Foo.design.ts" } } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("App.ts"),
+            "import { DESIGN_SECRET } from \"@mock\";\nconsole.log(DESIGN_SECRET);\n",
+        )
+        .unwrap();
+        let alias_err = bundle(&BundleOptions {
+            entry: dir.join("App.ts"),
+            ..Default::default()
+        })
+        .unwrap_err()
+        .plain;
+        assert!(
+            alias_err.contains("Foo.design.ts") && alias_err.contains("App.design.ts"),
+            "aliased design import should be refused:\n{alias_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn design_imports_succeed_when_allowed_or_strict_isolation_disabled() {
+        let dir = temp_dir("allow");
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "GuardAllow" }"#).unwrap();
+        std::fs::write(
+            dir.join("Foo.design.ts"),
+            "export const DESIGN_VAL = 'design-ok';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Card.meta.tsx"),
+            "export default { id: 'card-meta' };\n",
+        )
+        .unwrap();
+        let entry = dir.join("App.ts");
+        std::fs::write(
+            &entry,
+            "import { DESIGN_VAL } from \"./Foo.design.ts\";\n\
+             import meta from \"./Card.meta.tsx\";\n\
+             console.log(DESIGN_VAL, meta.id);\n",
+        )
+        .unwrap();
+
+        // 1. Succeeds when allow_design_modules = true (nsh test / NSH_DESIGN_SOCKET).
+        let prod_allowed = bundle(&BundleOptions {
+            entry: entry.clone(),
+            allow_design_modules: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(prod_allowed.code.contains("design-ok"));
+        assert!(prod_allowed.code.contains("card-meta"));
+
+        let hot_allowed = bundle_hot_with_options(&HotOptions {
+            entry: entry.clone(),
+            allow_design_modules: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(hot_allowed.modules.iter().any(|m| m.id.contains("Foo.design")));
+
+        // 2. Succeeds when nsh.json sets strictDesignIsolation: false even with allow_design_modules = false.
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{ "name": "GuardAllow", "build": { "strictDesignIsolation": false } }"#,
+        )
+        .unwrap();
+        let prod_relaxed = bundle(&BundleOptions {
+            entry: entry.clone(),
+            allow_design_modules: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(prod_relaxed.code.contains("design-ok"));
+        let hot_relaxed = bundle_hot(&entry, &[]).unwrap();
+        assert!(hot_relaxed.modules.iter().any(|m| m.id.contains("Foo.design")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unimported_sibling_design_file_emits_zero_bytes_in_bundle() {
+        let dir = temp_dir("sibling-zero");
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "SiblingZero" }"#).unwrap();
+        std::fs::write(
+            dir.join("Foo.ts"),
+            "export const PROD_LABEL = 'production-only-label';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Foo.design.ts"),
+            "export const DESIGN_MARKER = 'UNIQUE_DESIGN_ONLY_MARKER_998877';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("App.ts"),
+            "import { PROD_LABEL } from \"./Foo\";\nconsole.log(PROD_LABEL);\n",
+        )
+        .unwrap();
+
+        let out = bundle(&BundleOptions {
+            entry: dir.join("App.ts"),
+            minify: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(out.code.contains("production-only-label"));
+        assert!(
+            !out.code.contains("UNIQUE_DESIGN_ONLY_MARKER_998877"),
+            "unimported sibling design file must emit zero bytes:\n{}",
+            out.code
+        );
+        assert!(
+            !out.watch_files
+                .iter()
+                .any(|p| p.to_string_lossy().contains("Foo.design")),
+            "unimported sibling design file should not be in watch_files"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nsh_json_build_section_parses_and_applies_treeshake_and_minify() {
+        let dir = temp_dir("build-config");
+        std::fs::write(
+            dir.join("helper.ts"),
+            "export const USED_EXPORT = 'kept-value';\n\
+             export const UNUSED_EXPORT = 'DEAD_CODE_MARKER_XYZ';\n\
+             const unusedObj = { prop: 'DEAD_PROP_READ_MARKER' };\n\
+             const _read = unusedObj.prop;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("App.ts"),
+            "import { USED_EXPORT } from \"./helper\";\n\
+             function verboseFunctionNameForMinifyCheck(longParameterName: string) {\n\
+               return longParameterName + ':' + USED_EXPORT;\n\
+             }\n\
+             console.log(verboseFunctionNameForMinifyCheck('hello'));\n",
+        )
+        .unwrap();
+
+        // 1. Legacy integer `"build": 1` parses as default BuildSetup.
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "B", "build": 1 }"#).unwrap();
+        assert_eq!(BuildSetup::read(&dir).unwrap(), BuildSetup::default());
+
+        // 2. Boolean shorthands for `treeshake`.
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{ "build": { "treeshake": false, "minify": false, "strictDesignIsolation": false } }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            BuildSetup::read(&dir).unwrap(),
+            BuildSetup {
+                treeshake: TreeshakeMode::Off,
+                minify: false,
+                strict_design_isolation: false,
+            }
+        );
+
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{ "build": { "treeshake": true } }"#,
+        )
+        .unwrap();
+        assert_eq!(BuildSetup::read(&dir).unwrap().treeshake, TreeshakeMode::Recommended);
+
+        // 3. `treeshake: "off"` retains unused exports; `minify: false` prevents minification even when options.minify is true.
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{ "build": { "treeshake": "off", "minify": false } }"#,
+        )
+        .unwrap();
+        let off = bundle(&BundleOptions {
+            entry: dir.join("App.ts"),
+            minify: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            off.code.contains("DEAD_CODE_MARKER_XYZ"),
+            "treeshake: off should keep unused export:\n{}",
+            off.code
+        );
+        assert!(
+            off.code.contains("verboseFunctionNameForMinifyCheck"),
+            "minify: false in nsh.json should keep unminified identifier:\n{}",
+            off.code
+        );
+
+        // 4. `treeshake: "recommended"` strips unused export and minifies when options.minify is true.
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{ "build": { "treeshake": "recommended", "minify": true } }"#,
+        )
+        .unwrap();
+        let recommended = bundle(&BundleOptions {
+            entry: dir.join("App.ts"),
+            minify: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            !recommended.code.contains("DEAD_CODE_MARKER_XYZ"),
+            "treeshake: recommended should strip unused export:\n{}",
+            recommended.code
+        );
+        assert!(
+            !recommended.code.contains("verboseFunctionNameForMinifyCheck"),
+            "minify: true should mangle long function name:\n{}",
+            recommended.code
+        );
+
+        // 5. `treeshake: "smallest"` strips unused property read too and preserves app prologue.
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{ "name": "SmallestApp", "build": { "treeshake": "smallest", "minify": false } }"#,
+        )
+        .unwrap();
+        let smallest = bundle(&BundleOptions {
+            entry: dir.join("App.ts"),
+            minify: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            !smallest.code.contains("DEAD_CODE_MARKER_XYZ"),
+            "treeshake: smallest should strip unused export:\n{}",
+            smallest.code
+        );
+        assert!(
+            !smallest.code.contains("DEAD_PROP_READ_MARKER"),
+            "treeshake: smallest should strip unused property read:\n{}",
+            smallest.code
+        );
+        assert!(
+            smallest.code.contains("SmallestApp"),
+            "treeshake: smallest must keep virtual:nsh-app prologue:\n{}",
+            smallest.code
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

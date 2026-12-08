@@ -1149,6 +1149,12 @@ pub struct Registry {
     fakes: Arc<Vec<(&'static str, Arc<dyn crate::fake::Fake>)>>,
     /// GPU views' renderers by name ([`Registry::gpu_renderer_source`]).
     gpu_renderers: Arc<Vec<(&'static str, crate::gpu::GpuSource)>>,
+    /// Additive ViewModel metadata recorded for `.nsh/rust/description.json`
+    /// ([`Registry::describe_view_model`], [`Registry::describe_view_model_variant`]).
+    view_models: Arc<Vec<super::description::ViewModelDescription>>,
+    /// Additive service/ViewModel contract metadata recorded for `.nsh/rust/description.json`
+    /// ([`Registry::describe_contract`]).
+    contracts: Arc<Vec<super::description::ContractDescription>>,
 }
 
 /// A function each engine serving a set runs once ([`Registry::setup`]).
@@ -1639,6 +1645,76 @@ impl Registry {
         &self.primitives
     }
 
+    /// Records additive ViewModel metadata for `.nsh/rust/description.json`.
+    ///
+    /// If `desc.module` is empty, it defaults to this registry's specifier
+    /// (`self.specifier()`). When an entry with the same `(class_name, module)`
+    /// already exists, `contract` is updated if `Some` and any new
+    /// `design_variants` are merged by `id`.
+    pub fn describe_view_model(
+        &mut self,
+        mut desc: super::description::ViewModelDescription,
+    ) -> &mut Self {
+        if desc.module.is_empty()
+            && let Some(spec) = self.specifier()
+        {
+            desc.module = spec.to_owned();
+        }
+        super::description::merge_view_model(Arc::make_mut(&mut self.view_models), desc);
+        self
+    }
+
+    /// Appends or updates a named design-time variant for ViewModel
+    /// `class_name` in this registry's module, creating the ViewModel metadata
+    /// entry if it has not been described yet.
+    pub fn describe_view_model_variant(
+        &mut self,
+        class_name: impl Into<String>,
+        id: impl Into<String>,
+        label: impl Into<String>,
+    ) -> &mut Self {
+        let module = self.specifier().unwrap_or_default().to_owned();
+        self.describe_view_model(super::description::ViewModelDescription {
+            class_name: class_name.into(),
+            module,
+            contract: None,
+            design_variants: vec![super::description::ViewModelVariantDescription {
+                id: id.into(),
+                label: label.into(),
+            }],
+        })
+    }
+
+    /// Records additive service or ViewModel contract metadata for
+    /// `.nsh/rust/description.json`.
+    ///
+    /// If `desc.module` is empty, it defaults to this registry's specifier
+    /// (`self.specifier()`). When an entry with the same `(trait_name, module)`
+    /// already exists, its fields are updated and `is_view_model` is preserved
+    /// if either registration marks it as a ViewModel contract.
+    pub fn describe_contract(
+        &mut self,
+        mut desc: super::description::ContractDescription,
+    ) -> &mut Self {
+        if desc.module.is_empty()
+            && let Some(spec) = self.specifier()
+        {
+            desc.module = spec.to_owned();
+        }
+        super::description::merge_contract(Arc::make_mut(&mut self.contracts), desc);
+        self
+    }
+
+    /// Additive ViewModel metadata recorded on this registry.
+    pub fn view_model_descriptions(&self) -> &[super::description::ViewModelDescription] {
+        &self.view_models
+    }
+
+    /// Additive contract metadata recorded on this registry.
+    pub fn contract_descriptions(&self) -> &[super::description::ContractDescription] {
+        &self.contracts
+    }
+
     /// The components of all of `sets` and the sets they serve
     /// ([`Registry::served_sets`]), for making them by name (the core's
     /// view of the sets a host serves). Not a module of its own.
@@ -1880,6 +1956,8 @@ impl Registry {
             && *self.primitives == *other.primitives
             && *self.reexports == *other.reexports
             && *self.native_values == *other.native_values
+            && *self.view_models == *other.view_models
+            && *self.contracts == *other.contracts
     }
 
     /// What the set and its submodules register that their description

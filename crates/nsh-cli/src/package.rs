@@ -216,7 +216,9 @@ pub(crate) struct AppConfig {
     pub(crate) id: Option<String>,
     /// User-visible version (`1.2.0`).
     pub(crate) version: Option<String>,
-    /// Build number.
+    /// Build number (`"build": 1`), or ignored when `"build"` is the bundler's
+    /// options object (`"build": { "treeshake": ..., "minify": ..., "strictDesignIsolation": ... }`).
+    #[serde(default, deserialize_with = "deserialize_build")]
     pub(crate) build: Option<u32>,
     /// App icon: a square PNG, ideally 1024×1024, relative to `nsh.json`;
     /// one for every target or one per platform ([`AppIcon`]).
@@ -1647,6 +1649,46 @@ pub(crate) fn bundle_languages(
         }
     }
     list
+}
+
+/// `nsh.json`'s `"build"` may be either an integer build number (`1`) or the
+/// bundler's options object (`{ "treeshake": ..., "minify": ..., "strictDesignIsolation": ... }`),
+/// which `nsh-bundler` reads and validates. Any other JSON value (such as a string)
+/// fails deserialization so `parse_config` records and ignores it.
+fn deserialize_build<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BuildVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for BuildVisitor {
+        type Value = Option<u32>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a build number (u32) or a build options object")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            u32::try_from(v)
+                .map(Some)
+                .map_err(|_| E::invalid_value(serde::de::Unexpected::Unsigned(v), &self))
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while let Some((_, _)) = map.next_entry::<String, serde_json::Value>()? {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(BuildVisitor)
 }
 
 /// `nsh.json`'s text as an [`AppConfig`], with what it left out: keys it
@@ -5946,6 +5988,16 @@ mod tests {
         // Text that is no JSON object is still an error.
         assert!(parse_config("not json").is_err());
         assert!(parse_config("[]").is_err());
+        // `"build"` as a bundler options object is accepted without warning.
+        let (obj_config, obj_ignored) = parse_config(
+            r#"{
+                "name": "Orders",
+                "build": { "treeshake": "recommended", "minify": true, "strictDesignIsolation": true }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(obj_config.build, None);
+        assert!(obj_ignored.is_empty(), "{obj_ignored:?}");
     }
 
     #[test]
