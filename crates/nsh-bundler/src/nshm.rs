@@ -148,6 +148,178 @@ pub fn tokens(app: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     Ok(out)
 }
 
+/// Optional `"sideEffects"` declaration of a TSX nshm (`nsh.json` and `nsh.lock`):
+/// `false` means no module in the nshm has top-level side effects; `true` preserves
+/// default Rolldown analysis; a list of relative paths or globs names the files
+/// inside the nshm that have side effects (all other files in the nshm are
+/// side-effect-free).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SideEffects {
+    /// `false` marks all files in the nshm side-effect-free; `true` keeps default analysis.
+    Bool(bool),
+    /// Relative paths or globs inside the nshm that have side effects; all other files are pure.
+    Paths(Vec<String>),
+}
+
+impl SideEffects {
+    /// Parses and validates a JSON `"sideEffects"` value (`bool` or array of relative
+    /// file paths / glob patterns inside the nshm).
+    pub fn parse(value: &serde_json::Value, what: &str) -> Result<Self, String> {
+        match value {
+            serde_json::Value::Bool(b) => Ok(Self::Bool(*b)),
+            serde_json::Value::Array(items) => {
+                let mut paths = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(s) = item.as_str() else {
+                        return Err(format!(
+                            "{what}: \"sideEffects\" entries must be relative path or glob strings"
+                        ));
+                    };
+                    if s.is_empty()
+                        || Path::new(s).is_absolute()
+                        || s.split(['/', '\\']).any(|p| p == "..")
+                    {
+                        return Err(format!(
+                            "{what}: sideEffects: {s:?} is not a relative path inside the nshm"
+                        ));
+                    }
+                    paths.push(s.to_owned());
+                }
+                Ok(Self::Paths(paths))
+            }
+            _ => Err(format!(
+                "{what}: \"sideEffects\" must be a boolean or an array of relative paths"
+            )),
+        }
+    }
+
+    /// Evaluates side effects for a file at `rel` (slash-separated path relative to
+    /// the nshm's root directory): `Some(false)` marks the file side-effect-free,
+    /// `Some(true)` marks it as having side effects, and `None` falls back to default
+    /// analysis.
+    pub fn matches_relative(&self, rel: &str) -> Option<bool> {
+        match self {
+            Self::Bool(false) => Some(false),
+            Self::Bool(true) => None,
+            Self::Paths(patterns) => {
+                let rel = rel.strip_prefix("./").unwrap_or(rel);
+                let has = patterns.iter().any(|p| glob_matches(p, rel));
+                Some(has)
+            }
+        }
+    }
+}
+
+/// Glob matcher for `"sideEffects"` path patterns (`*`, `**`, `?`).
+/// Patterns without `/` match either the full relative path or the basename
+/// (matching webpack/Rolldown `package.json#sideEffects` semantics, e.g. `"*.css"`).
+fn glob_matches(pattern: &str, rel: &str) -> bool {
+    let norm_pat = pattern.replace('\\', "/");
+    let norm_pat = norm_pat.strip_prefix("./").unwrap_or(&norm_pat);
+    let (pat_cmp, rel_cmp) = if cfg!(windows) {
+        (norm_pat.to_ascii_lowercase(), rel.to_ascii_lowercase())
+    } else {
+        (norm_pat.to_owned(), rel.to_owned())
+    };
+    if !pat_cmp.contains('/') {
+        let base = rel_cmp.rsplit('/').next().unwrap_or(&rel_cmp);
+        if glob_match_bytes(pat_cmp.as_bytes(), base.as_bytes()) {
+            return true;
+        }
+    }
+    glob_match_bytes(pat_cmp.as_bytes(), rel_cmp.as_bytes())
+}
+
+fn glob_match_bytes(pat: &[u8], text: &[u8]) -> bool {
+    let mut pi = 0;
+    let mut ti = 0;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0;
+    let mut star_cross_slash = false;
+    while ti < text.len() {
+        if pi < pat.len() && pat[pi] == b'*' {
+            let mut cross = false;
+            while pi < pat.len() && pat[pi] == b'*' {
+                if pi + 1 < pat.len() && pat[pi + 1] == b'*' {
+                    cross = true;
+                }
+                pi += 1;
+            }
+            if cross && pi < pat.len() && pat[pi] == b'/' {
+                // `**/` can match zero path segments as well as one or more.
+                if glob_match_bytes(&pat[pi + 1..], &text[ti..]) {
+                    return true;
+                }
+            }
+            star_pi = Some(pi);
+            star_ti = ti;
+            star_cross_slash = cross;
+        } else if pi < pat.len() && (pat[pi] == text[ti] || (pat[pi] == b'?' && text[ti] != b'/')) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            if !star_cross_slash && text[star_ti] == b'/' {
+                return false;
+            }
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+/// The `"sideEffects"` declarations of the nshm the lock in `app` holds:
+/// each package's root directory with its [`SideEffects`] setting (skipping
+/// packages with no declaration or `"sideEffects": true`). Reads `"sideEffects"`
+/// from the lock entry first, falling back to `<package_dir>/nsh.json` when
+/// absent from the lock.
+pub fn side_effects(app: &Path) -> Result<Vec<(PathBuf, SideEffects)>, String> {
+    let Ok(text) = std::fs::read_to_string(app.join(LOCK)) else {
+        return Ok(Vec::new());
+    };
+    let lock: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{LOCK} is not JSON: {e}"))?;
+    let Some(packages) = lock.get("packages").and_then(|p| p.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for package in packages {
+        let name = package["name"].as_str().unwrap_or_default();
+        let dir = match (package["path"].as_str(), package["dir"].as_str()) {
+            (Some(path), _) => app.join(path),
+            (None, Some(dir)) => installed_dir()
+                .ok_or("no home directory to find nshm in: set NSH_HOME")?
+                .join(dir),
+            (None, None) => continue,
+        };
+        let value = match package.get("sideEffects") {
+            Some(v) => Some((v.clone(), format!("{LOCK}: {name}"))),
+            None => std::fs::read_to_string(dir.join("nsh.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| {
+                    v.get("sideEffects")
+                        .cloned()
+                        .map(|se| (se, format!("{name}: nsh.json")))
+                }),
+        };
+        let Some((value, what)) = value else {
+            continue;
+        };
+        let parsed = SideEffects::parse(&value, &what)?;
+        if parsed != SideEffects::Bool(true) {
+            out.push((dir, parsed));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,5 +381,69 @@ mod tests {
         assert!(tokens(&app).unwrap_err().contains("not a relative file"));
         std::fs::remove_dir_all(&app).unwrap();
         std::fs::remove_dir_all(&ui).unwrap();
+    }
+
+    #[test]
+    fn side_effects_are_read_from_lock_and_manifest_and_match_globs() {
+        let app =
+            std::env::temp_dir().join(format!("nsh-nshm-side-effects-{}", std::process::id()));
+        let ui = std::env::temp_dir().join(format!("nsh-nshm-se-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&app);
+        let _ = std::fs::remove_dir_all(&ui);
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&ui).unwrap();
+
+        // Read directly from `nsh.lock`.
+        std::fs::write(
+            app.join(LOCK),
+            format!(
+                r#"{{ "version": 2, "packages": [
+                    {{ "name": "acme-ui", "path": "../nsh-nshm-se-ui-{}", "sideEffects": false }}
+                ] }}"#,
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        let found = side_effects(&app).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, SideEffects::Bool(false));
+
+        // Fallback to `<dir>/nsh.json` when the lock entry omits `sideEffects`.
+        std::fs::write(
+            app.join(LOCK),
+            format!(
+                r#"{{ "version": 2, "packages": [
+                    {{ "name": "acme-ui", "path": "../nsh-nshm-se-ui-{}" }}
+                ] }}"#,
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            ui.join("nsh.json"),
+            r#"{ "name": "acme-ui", "version": "1.0.0", "exports": { "acme-ui": "src/index.tsx" }, "sideEffects": ["./src/init.ts", "*.css"] }"#,
+        )
+        .unwrap();
+        let found = side_effects(&app).unwrap();
+        assert_eq!(found.len(), 1);
+        let se = &found[0].1;
+        assert_eq!(se.matches_relative("src/init.ts"), Some(true));
+        assert_eq!(se.matches_relative("src/theme/base.css"), Some(true));
+        assert_eq!(se.matches_relative("src/Button.tsx"), Some(false));
+
+        // Invalid path escape rejected.
+        assert!(
+            SideEffects::parse(&serde_json::json!(["../escape.ts"]), "test")
+                .unwrap_err()
+                .contains("not a relative path")
+        );
+        assert!(
+            SideEffects::parse(&serde_json::json!(123), "test")
+                .unwrap_err()
+                .contains("boolean or an array")
+        );
+
+        let _ = std::fs::remove_dir_all(&app);
+        let _ = std::fs::remove_dir_all(&ui);
     }
 }

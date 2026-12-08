@@ -2,7 +2,9 @@
 //! worked out from what its bundle imports ([`linked_gates`]): `nsh
 //! package` builds an app's own runner with them (#1878).
 
-use crate::web::linked_gates;
+use crate::web::{
+    AppSet, described_app_sets, linked_gates, linked_gates_of, ui_set_gate, ui_set_part_gate,
+};
 
 /// A runner feature and why it is kept or left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +63,7 @@ const MEDIA_EXPORTS: &[&str] = &["Sound", "AudioPlayer", "Video"];
 
 /// What the app's own Rust code may use that no bundle import tells
 /// about ([`crate::rust_app::rust_code_use`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RustCodeUse {
     /// It may make a web view (#2377).
     pub web_view: bool,
@@ -71,6 +73,15 @@ pub(crate) struct RustCodeUse {
     pub sound: bool,
     /// It may load a sound, or make an audio player or a video.
     pub media: bool,
+    /// It calls `nsh_base::registry()` / `nsh_base::set()` directly: keep all
+    /// `nsh/base` parts.
+    pub all_base_parts: bool,
+    /// It calls `ComponentElement::by_name(...)` with a non-literal argument:
+    /// conservatively keep all parts of `nsh/base` and every app/served UI set.
+    pub dynamic_by_name: bool,
+    /// Component names passed as string literals to `by_name("...")` in the
+    /// app's own Rust crates.
+    pub by_name_components: Vec<String>,
 }
 
 /// The runner features for an app whose bundle uses `uses` (`None`: not
@@ -80,9 +91,17 @@ pub(crate) struct RustCodeUse {
 pub(crate) fn choose(
     uses: Option<&nsh_bundler::NativeUse>,
     keep: &[String],
-    rust: RustCodeUse,
+    rust: &RustCodeUse,
 ) -> Vec<Choice> {
-    let gates = linked_gates(uses);
+    let mut gates = linked_gates(uses);
+    for comp in &rust.by_name_components {
+        if let Some(part) = nsh_base::part_of_component(comp) {
+            let gate = format!("nsh_part_{part}");
+            if !gates.contains(&gate) {
+                gates.push(gate);
+            }
+        }
+    }
     let named = |f: &str| keep.iter().any(|k| k == f);
     let mut out = Vec::new();
     for (feature, why) in ALWAYS {
@@ -225,15 +244,70 @@ pub(crate) fn choose(
 /// [`choose`] keeps its feature.
 const PART_FEATURES: &[&str] = &["editor", "rich-editor", "plot", "term", "emoji-picker"];
 
-/// The gates of the parts of `nsh/base` a runner linked for the app keeps:
-/// those its bundle links ([`linked_gates`]), and those of the part
-/// features [`choose`] keeps.
+/// The gates of the parts (`nsh/base`, the app's crates, and split-capable
+/// served UI sets) a release runner keeps: those its bundle links
+/// ([`linked_gates_of`]), those needed by the app's own Rust code (`rust`),
+/// and those of the part features [`choose`] keeps.
 pub(crate) fn part_gates(
     uses: Option<&nsh_bundler::NativeUse>,
     keep: &[String],
-    rust: RustCodeUse,
+    rust: &RustCodeUse,
 ) -> Vec<String> {
-    let mut gates = linked_gates(uses);
+    part_gates_of(uses, keep, rust, &described_app_sets())
+}
+
+/// [`part_gates`] for an explicit slice of described [`AppSet`]s (used by tests
+/// and release runner generation).
+pub(crate) fn part_gates_of(
+    uses: Option<&nsh_bundler::NativeUse>,
+    keep: &[String],
+    rust: &RustCodeUse,
+    app_sets: &[AppSet],
+) -> Vec<String> {
+    if rust.dynamic_by_name {
+        return linked_gates_of(None, app_sets);
+    }
+    let mut gates = linked_gates_of(uses, app_sets);
+    let mut add = |gate: String| {
+        if !gates.contains(&gate) {
+            gates.push(gate);
+        }
+    };
+    if rust.all_base_parts {
+        for (name, _) in nsh_base::parts::ALL {
+            add(format!("nsh_part_{name}"));
+        }
+    }
+    for comp in &rust.by_name_components {
+        if let Some(part) = nsh_base::part_of_component(comp) {
+            add("nsh_part_core".to_owned());
+            add(format!("nsh_part_{part}"));
+        }
+        for set in app_sets {
+            if set.parts.is_empty() {
+                if set.linked_with_set.iter().any(|c| c == comp) {
+                    add(ui_set_gate(&set.specifier));
+                }
+            } else if set
+                .parts
+                .iter()
+                .any(|p| p.exports.iter().any(|e| e == comp))
+            {
+                for part in &set.parts {
+                    if part.set_level || part.exports.iter().any(|e| e == comp) {
+                        add(ui_set_part_gate(&set.specifier, &part.name));
+                    }
+                }
+                if let Some(parent_spec) = set.served_by.as_deref()
+                    && let Some(parent) = app_sets.iter().find(|s| s.specifier == parent_spec)
+                {
+                    for gate in parent.gates(|p| p.set_level) {
+                        add(gate);
+                    }
+                }
+            }
+        }
+    }
     for choice in choose(uses, keep, rust) {
         if !choice.keep || !PART_FEATURES.contains(&choice.feature) {
             continue;
@@ -243,9 +317,7 @@ pub(crate) fn part_gates(
             .find(|(feature, _)| *feature == choice.feature)
             .map_or(&[][..], |(_, need)| *need);
         for gate in need {
-            if !gates.iter().any(|g| g == gate) {
-                gates.push((*gate).to_owned());
-            }
+            add((*gate).to_owned());
         }
     }
     gates
@@ -282,7 +354,7 @@ mod tests {
     fn a_button_app_leaves_the_large_parts_out() {
         let uses = bundle("import { Button } from 'nsh/base'; Button;");
         assert_eq!(
-            kept(&choose(Some(&uses), &[], RustCodeUse::default())),
+            kept(&choose(Some(&uses), &[], &RustCodeUse::default())),
             ["js", "net", "svg"]
         );
     }
@@ -290,12 +362,12 @@ mod tests {
     #[test]
     fn an_import_keeps_its_feature_and_dropping_it_leaves_it_out() {
         let with = bundle("import { Editor } from 'nsh/base'; Editor;");
-        let k = kept(&choose(Some(&with), &[], RustCodeUse::default()));
+        let k = kept(&choose(Some(&with), &[], &RustCodeUse::default()));
         assert!(k.contains(&"editor") && k.contains(&"highlight"), "{k:?}");
         let k = kept(&choose(
             Some(&bundle("import { Button } from 'nsh/base'; Button;")),
             &[],
-            RustCodeUse::default(),
+            &RustCodeUse::default(),
         ));
         assert!(!k.contains(&"editor"), "{k:?}");
     }
@@ -304,14 +376,14 @@ mod tests {
     fn a_gpu_view_keeps_the_shader_feature() {
         let by_import =
             bundle("import { gpuView } from 'nsh'; gpuView('app/scene', { props: [] });");
-        assert!(kept(&choose(Some(&by_import), &[], RustCodeUse::default())).contains(&"shader"));
+        assert!(kept(&choose(Some(&by_import), &[], &RustCodeUse::default())).contains(&"shader"));
         // A view the app's Rust code makes: no import tells.
         let button = bundle("import { Button } from 'nsh/base'; Button;");
         let made = |gpu_view| {
             let c = choose(
                 Some(&button),
                 &[],
-                RustCodeUse {
+                &RustCodeUse {
                     gpu_view,
                     ..Default::default()
                 },
@@ -325,16 +397,16 @@ mod tests {
     #[test]
     fn a_linked_runner_keeps_the_parts_imported_or_named() {
         let button = bundle("import { Button } from 'nsh/base'; Button;");
-        let gates = part_gates(Some(&button), &[], RustCodeUse::default());
+        let gates = part_gates(Some(&button), &[], &RustCodeUse::default());
         assert!(!gates.iter().any(|g| g == "nsh_part_editor"), "{gates:?}");
-        let gates = part_gates(Some(&button), &["plot".into()], RustCodeUse::default());
+        let gates = part_gates(Some(&button), &["plot".into()], &RustCodeUse::default());
         assert!(gates.iter().any(|g| g == "nsh_part_plot"), "{gates:?}");
         let editor = bundle("import { Editor } from 'nsh/base'; Editor;");
-        let gates = part_gates(Some(&editor), &[], RustCodeUse::default());
+        let gates = part_gates(Some(&editor), &[], &RustCodeUse::default());
         assert!(gates.iter().any(|g| g == "nsh_part_editor"), "{gates:?}");
         // Highlighting is kept with a `TextView`, but is not a part.
         let text = bundle("import { TextView } from 'nsh/base'; TextView;");
-        let gates = part_gates(Some(&text), &[], RustCodeUse::default());
+        let gates = part_gates(Some(&text), &[], &RustCodeUse::default());
         assert!(!gates.iter().any(|g| g == "nsh_part_editor"), "{gates:?}");
     }
 
@@ -343,7 +415,7 @@ mod tests {
         let k = kept(&choose(
             Some(&bundle("import { TextView } from 'nsh/base'; TextView;")),
             &[],
-            RustCodeUse::default(),
+            &RustCodeUse::default(),
         ));
         assert!(k.contains(&"highlight") && k.contains(&"math"), "{k:?}");
     }
@@ -351,14 +423,14 @@ mod tests {
     #[test]
     fn what_cannot_be_told_keeps_everything() {
         assert!(
-            choose(None, &[], RustCodeUse::default())
+            choose(None, &[], &RustCodeUse::default())
                 .iter()
                 .all(|c| c.keep)
         );
         let k = choose(
             Some(&bundle("const m = 'nsh/' + x; import(m);")),
             &[],
-            RustCodeUse::default(),
+            &RustCodeUse::default(),
         );
         assert!(k.iter().all(|c| c.keep), "{k:?}");
     }
@@ -367,9 +439,9 @@ mod tests {
     fn the_global_websocket_keeps_websocket() {
         let uses = bundle("const ws = new WebSocket('wss://example.com'); ws;");
         assert!(uses.global_websocket);
-        assert!(kept(&choose(Some(&uses), &[], RustCodeUse::default())).contains(&"websocket"));
+        assert!(kept(&choose(Some(&uses), &[], &RustCodeUse::default())).contains(&"websocket"));
         let uses = bundle("import { Button } from 'nsh/base'; Button;");
-        assert!(!kept(&choose(Some(&uses), &[], RustCodeUse::default())).contains(&"websocket"));
+        assert!(!kept(&choose(Some(&uses), &[], &RustCodeUse::default())).contains(&"websocket"));
     }
 
     #[test]
@@ -378,7 +450,7 @@ mod tests {
         let k = kept(&choose(
             Some(&uses),
             &["plot".into()],
-            RustCodeUse::default(),
+            &RustCodeUse::default(),
         ));
         assert!(
             k.contains(&"websocket") && k.contains(&"plot") && !k.contains(&"updater"),
@@ -390,19 +462,19 @@ mod tests {
     fn web_view_only_when_something_makes_one() {
         let has = |c: &[Choice]| c.iter().any(|c| c.feature == "webview" && c.keep);
         let plain = bundle("import { Text } from 'nsh'; element('text');");
-        assert!(!has(&choose(Some(&plain), &[], RustCodeUse::default())));
-        assert!(has(&choose(Some(&plain), &[], web_view())));
+        assert!(!has(&choose(Some(&plain), &[], &RustCodeUse::default())));
+        assert!(has(&choose(Some(&plain), &[], &web_view())));
         assert!(has(&choose(
             Some(&plain),
             &["webview".into()],
-            RustCodeUse::default()
+            &RustCodeUse::default()
         )));
         assert!(has(&choose(
             Some(&bundle("element('webview', {});")),
             &[],
-            RustCodeUse::default()
+            &RustCodeUse::default()
         )));
-        assert!(has(&choose(None, &[], RustCodeUse::default())));
+        assert!(has(&choose(None, &[], &RustCodeUse::default())));
     }
 
     #[test]
@@ -412,13 +484,13 @@ mod tests {
         // A button app, as sysmon's: neither GStreamer nor Media Foundation.
         let plain =
             bundle("import { Button } from 'nsh/base'; import { View } from 'nsh'; Button; View;");
-        let c = choose(Some(&plain), &[], none);
+        let c = choose(Some(&plain), &[], &none);
         assert!(!has(&c, "sound") && !has(&c, "media"), "{c:?}");
         // `Sound` needs both.
         let c = choose(
             Some(&bundle("import { Sound } from 'nsh'; Sound.load('a.wav');")),
             &[],
-            none,
+            &none,
         );
         assert!(has(&c, "sound") && has(&c, "media"), "{c:?}");
         // GTK plays `AudioPlayer` and `Video` on Linux: only Windows' `media`.
@@ -427,41 +499,107 @@ mod tests {
             "import { Video } from 'nsh'; f(Video);",
             "_$element('video', { src: 'a.mp4' });",
         ] {
-            let c = choose(Some(&bundle(code)), &[], none);
+            let c = choose(Some(&bundle(code)), &[], &none);
             assert!(!has(&c, "sound") && has(&c, "media"), "{code}: {c:?}");
         }
         // A namespace used whole may load a sound.
         let c = choose(
             Some(&bundle("import * as n from 'nsh'; use(n);")),
             &[],
-            none,
+            &none,
         );
         assert!(has(&c, "sound") && has(&c, "media"), "{c:?}");
         // What cannot be told, the app's Rust code and `nsh.json` keep them.
         for c in [
-            choose(None, &[], none),
-            choose(Some(&bundle("import(name);")), &[], none),
+            choose(None, &[], &none),
+            choose(Some(&bundle("import(name);")), &[], &none),
             choose(
                 Some(&plain),
                 &[],
-                RustCodeUse {
+                &RustCodeUse {
                     sound: true,
                     media: true,
                     ..Default::default()
                 },
             ),
-            choose(Some(&plain), &["sound".into(), "media".into()], none),
+            choose(Some(&plain), &["sound".into(), "media".into()], &none),
         ] {
             assert!(has(&c, "sound") && has(&c, "media"), "{c:?}");
         }
         let c = choose(
             Some(&plain),
             &[],
-            RustCodeUse {
+            &RustCodeUse {
                 media: true,
                 ..Default::default()
             },
         );
         assert!(!has(&c, "sound") && has(&c, "media"), "{c:?}");
+    }
+
+    #[test]
+    fn part_gates_unions_tsx_native_use_with_rust_by_name_and_all_base_parts() {
+        let part = |name: &str, exports: &[&str]| {
+            let mut p = nsh_core::element::description::PartDescription::default();
+            p.name = name.to_owned();
+            p.exports = exports.iter().map(|e| (*e).to_owned()).collect();
+            p
+        };
+        let sets = [AppSet {
+            specifier: "acme/ui".into(),
+            parts: vec![part("button", &["Button"]), part("tree", &["Tree"])],
+            split_package: Some("acme-ui".into()),
+            ..AppSet::default()
+        }];
+        let mut tsx = nsh_bundler::NativeUse::default();
+        tsx.add("import { Button } from 'acme/ui'; Button;", |s| {
+            s == "acme/ui" || s == "nsh/base"
+        });
+
+        // Rust `by_name("Select")` + `by_name("Tree")` unions with TSX `Button`.
+        let rust = RustCodeUse {
+            by_name_components: vec!["Select".into(), "Tree".into()],
+            ..Default::default()
+        };
+        let gates = part_gates_of(Some(&tsx), &[], &rust, &sets);
+        assert!(gates.contains(&"nsh_part_select".to_owned()), "{gates:?}");
+        assert!(
+            gates.contains(&"nsh_ui_set_acme_ui__button".to_owned()),
+            "{gates:?}"
+        );
+        assert!(
+            gates.contains(&"nsh_ui_set_acme_ui__tree".to_owned()),
+            "{gates:?}"
+        );
+        assert!(!gates.contains(&"nsh_part_editor".to_owned()), "{gates:?}");
+
+        // Direct `nsh_base::registry()` keeps all `nsh/base` parts while still
+        // narrowing `acme/ui` to TSX imports.
+        let all_base = RustCodeUse {
+            all_base_parts: true,
+            ..Default::default()
+        };
+        let gates = part_gates_of(Some(&tsx), &[], &all_base, &sets);
+        assert!(gates.contains(&"nsh_part_table".to_owned()), "{gates:?}");
+        assert!(
+            gates.contains(&"nsh_ui_set_acme_ui__button".to_owned()),
+            "{gates:?}"
+        );
+        assert!(
+            !gates.contains(&"nsh_ui_set_acme_ui__tree".to_owned()),
+            "{gates:?}"
+        );
+
+        // Dynamic `by_name(var)` conservatively keeps every part of every set.
+        let dynamic = RustCodeUse {
+            dynamic_by_name: true,
+            ..Default::default()
+        };
+        let gates = part_gates_of(Some(&tsx), &[], &dynamic, &sets);
+        assert!(gates.contains(&"nsh_part_table".to_owned()), "{gates:?}");
+        assert!(
+            gates.contains(&"nsh_ui_set_acme_ui__tree".to_owned()),
+            "{gates:?}"
+        );
     }
 }

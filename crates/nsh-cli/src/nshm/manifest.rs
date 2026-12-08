@@ -40,6 +40,9 @@ pub(crate) struct Manifest {
     pub module: Option<String>,
     /// Optional default theme document path, relative to its directory (`"tokens"`).
     pub tokens: Option<String>,
+    /// Optional `"sideEffects"` declaration for TSX tree-shaking (`false`, `true`,
+    /// or a list of relative file paths / globs with side effects).
+    pub side_effects: Option<nsh_bundler::nshm::SideEffects>,
 }
 
 impl Manifest {
@@ -61,6 +64,7 @@ impl Manifest {
                 || c.get("exports").is_some()
                 || c.get("platform").is_some()
                 || c.get("tokens").is_some()
+                || c.get("sideEffects").is_some()
         });
         let (mut name, mut version, mut module) = (None, None, None);
         if let Some(cargo) = &cargo {
@@ -100,6 +104,7 @@ impl Manifest {
                 Vec::new(),
                 None,
                 module,
+                None,
                 None,
             );
         };
@@ -141,6 +146,13 @@ impl Manifest {
             Some(serde_json::Value::String(s)) => Some(s.clone()),
             Some(_) => bail!("{what}: nsh.json: \"tokens\" must be a relative file path string"),
         };
+        let side_effects = match config.get("sideEffects") {
+            None => None,
+            Some(v) => Some(
+                nsh_bundler::nshm::SideEffects::parse(v, &format!("{what}: nsh.json"))
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+            ),
+        };
         Self::finish(
             dir,
             what,
@@ -151,6 +163,7 @@ impl Manifest {
             platform,
             module,
             tokens,
+            side_effects,
         )
     }
 
@@ -165,6 +178,7 @@ impl Manifest {
         platform: Option<String>,
         module: Option<String>,
         tokens: Option<String>,
+        side_effects: Option<nsh_bundler::nshm::SideEffects>,
     ) -> anyhow::Result<Self> {
         let name = name.with_context(|| format!("{what}: nsh.json has no \"name\""))?;
         if !is_package_name(&name) {
@@ -217,6 +231,7 @@ impl Manifest {
             platform,
             module,
             tokens,
+            side_effects,
         })
     }
 }

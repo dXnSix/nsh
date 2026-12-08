@@ -310,23 +310,36 @@ pub(crate) fn set_runner_features(features: Vec<String>) {
     *RUNNER_FEATURES.lock().unwrap_or_else(|e| e.into_inner()) = Some(features);
 }
 
-/// The parts of `nsh/base` (`nsh_base::parts`) a TSX app's own release
-/// runners register: those whose gates its bundle links
-/// (`crate::native_features::part_gates`). `None`: all of them.
+/// The gates (`nsh_part_*`, `nsh_ui_set_*`, `nsh_ui_set_*__*`) that release
+/// runners register (`crate::native_features::part_gates`). `None`: all of
+/// them (development, design-host, test, describe, or unanalyzed builds).
 static RUNNER_PARTS: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
 
-/// Builds this command's release runners with only the parts of `nsh/base`
-/// whose gates (`nsh_part_<name>`) are in `gates` ([`RUNNER_PARTS`]), as
-/// `nsh package` links a prebuilt runner (`crate::runner_link`): a part
-/// nothing imports is then not linked, nor the crates only it uses
-/// (TextView's Markdown and HTML parsers).
+/// Builds this command's release runners with only the parts whose gates are
+/// in `gates` ([`RUNNER_PARTS`]): both `nsh/base` (`nsh_part_<name>`) and
+/// split app / served UI sets (`nsh_ui_set_<spec>__<part>`). Unused parts are
+/// never referenced in the generated runner so `rustc` + LTO strips them.
+/// Design-host, development, test, and describe builds ignore this setting.
 pub(crate) fn set_runner_parts(gates: &[String]) {
-    let parts = gates
-        .iter()
-        .filter_map(|gate| gate.strip_prefix("nsh_part_"))
-        .map(str::to_owned)
-        .collect();
-    *RUNNER_PARTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(parts);
+    *RUNNER_PARTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(gates.to_vec());
+}
+
+/// The active release-runner gates, or `None` when none were set or when
+/// running as a design host (design hosts must never strip components).
+fn runner_gates() -> Option<Vec<String>> {
+    if design_host().is_some() {
+        return None;
+    }
+    RUNNER_PARTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// The Rust crate alias used in generated runner manifests for a split-capable
+/// served UI set package (`Registry::split_parts`).
+pub(crate) fn split_dep_ident(package: &str) -> String {
+    format!("split_{}", package.replace('-', "_"))
 }
 
 /// The parts of `nsh/base` but the core, and the runner feature each needs
@@ -539,7 +552,89 @@ pub(crate) fn rust_code_use(app: &RustApp) -> crate::native_features::RustCodeUs
     for dir in &app.watched {
         read(dir, &mut found);
     }
+    // Inspect the app's own listed crates' library source (excluding tests /
+    // examples / benches) for direct `nsh_base::registry()` / `by_name(...)`
+    // calls so release-runner part narrowing stays sound for mixed-Rust apps.
+    fn read_part_use(dir: &Path, found: &mut crate::native_features::RustCodeUse) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            let name = e.file_name();
+            if path.is_dir() {
+                if !matches!(
+                    name.to_str(),
+                    Some("target" | "tests" | "examples" | "benches")
+                ) && !name.to_string_lossy().starts_with('.')
+                {
+                    read_part_use(&path, found);
+                }
+            } else if path.extension().is_some_and(|x| x == "rs")
+                && let Ok(s) = std::fs::read_to_string(&path)
+            {
+                scan_rust_part_use(&s, found);
+            }
+        }
+    }
+    for krate in app.crates.iter().filter(|c| c.is_listed()) {
+        let src = krate.dir.join("src");
+        if src.is_dir() {
+            read_part_use(&src, &mut found);
+        } else {
+            read_part_use(&krate.dir, &mut found);
+        }
+    }
     found
+}
+
+/// Scans Rust source `code` for direct `nsh_base::registry()` / `nsh_base::set()`
+/// calls and `by_name(...)` dynamic component lookups.
+fn scan_rust_part_use(code: &str, found: &mut crate::native_features::RustCodeUse) {
+    let bytes = code.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i < bytes.len() {
+        // Direct `nsh_base::registry(` or `nsh_base::set(`.
+        if (code[i..].starts_with("nsh_base::registry") || code[i..].starts_with("nsh_base::set"))
+            && (i == 0 || !is_word(bytes[i - 1]))
+        {
+            let prefix_len = if code[i..].starts_with("nsh_base::registry") {
+                "nsh_base::registry".len()
+            } else {
+                "nsh_base::set".len()
+            };
+            let after = &code[i + prefix_len..];
+            if after.trim_start().starts_with('(') {
+                found.all_base_parts = true;
+            }
+        }
+        // `::by_name(...)` or `.by_name(...)`.
+        if code[i..].starts_with("by_name")
+            && i > 0
+            && (code[..i].ends_with("::") || code[..i].ends_with('.'))
+        {
+            let after = code[i + "by_name".len()..].trim_start();
+            if let Some(after_open) = after.strip_prefix('(') {
+                let inner = after_open.trim_start();
+                if let Some(lit_rest) = inner.strip_prefix('"')
+                    && let Some(end_quote) = lit_rest.find('"')
+                    && !lit_rest[..end_quote].contains('\\')
+                    && lit_rest[end_quote + 1..]
+                        .trim_start()
+                        .starts_with([')', ','])
+                {
+                    let name = lit_rest[..end_quote].to_owned();
+                    if !name.is_empty() && !found.by_name_components.contains(&name) {
+                        found.by_name_components.push(name);
+                    }
+                } else {
+                    found.dynamic_by_name = true;
+                }
+            }
+        }
+        i += 1;
+    }
 }
 
 /// The platform crate features a Rust app's own code may need, by the
@@ -3625,15 +3720,6 @@ impl RustApp {
 
     /// The generated workspace.
     fn write_workspace(&self) -> anyhow::Result<()> {
-        let src = |c: &str| self.nsh.dep(c, "");
-        let app = self.dependencies();
-        let package = |name: &str| {
-            format!(
-                "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n",
-                self.bin(name)
-            )
-        };
-        let sets = self.sets();
         let ws = &self.workspace;
         let web_dev = self.web_dev_profile();
         // A Rust app's runners too (`nsh.json` "root"), only then: they
@@ -3736,6 +3822,56 @@ incremental = false
         if let Some(root) = &self.root {
             self.write_rust_runners(ws, root)?;
         }
+        self.write_android(ws, false)?;
+        self.follow_nsh_patches(ws);
+        self.unify_features(ws);
+        Ok(())
+    }
+
+    /// Writes `<ws>/android` (`Cargo.toml`, `build.rs`, `lib.rs`). When
+    /// `release_stripped` is true (release `nsh package`, never dev or design
+    /// hosts), applies `RUNNER_PARTS` and described split sets; otherwise
+    /// writes full `self.sets()`.
+    fn write_android(&self, ws: &Path, release_stripped: bool) -> anyhow::Result<()> {
+        let src = |c: &str| self.nsh.dep(c, "");
+        let app = self.dependencies();
+        let package = |name: &str| {
+            format!(
+                "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n",
+                self.bin(name)
+            )
+        };
+        let described = if release_stripped {
+            crate::web::described_app_sets()
+        } else {
+            Vec::new()
+        };
+        let gates = if release_stripped {
+            runner_gates()
+        } else {
+            None
+        };
+        let resolved_split = if gates.is_some() {
+            self.resolve_split_deps(&described)
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let (sets, whole_crates, split_deps) = match gates.as_deref() {
+            Some(gates) => {
+                let rs = self.runner_sets_with(gates, &described, &resolved_split);
+                (rs.expr, rs.whole_crates, rs.split_deps)
+            }
+            None => (
+                self.sets(),
+                self.crates.iter().collect::<Vec<_>>(),
+                Vec::new(),
+            ),
+        };
+        let extra_split = if split_deps.is_empty() {
+            String::new()
+        } else {
+            format!("\n{}", split_deps.join("\n"))
+        };
         // Its features forward to the platform crate's, with no crate's
         // defaults, so `nsh package` can build the release library with
         // only those the app uses ([`runner_feature_args`]); by default,
@@ -3756,7 +3892,7 @@ incremental = false
             &format!(
                 "{}\n[lib]\nname = {:?}\npath = \"lib.rs\"\ncrate-type = [\"cdylib\"]\n\n\
                  [features]\ndefault = [{default}]\ndev = [\"nsh-platform-android/dev\"]\n{forward}\n\
-                 [dependencies]\nnsh-core = {}\nnsh-platform-android = {}\nnsh-base = {}\n{app}\n",
+                 [dependencies]\nnsh-core = {}\nnsh-platform-android = {}\nnsh-base = {}\n{app}{extra_split}\n",
                 package("android"),
                 self.android_lib(false),
                 src("nsh-core"),
@@ -3780,13 +3916,10 @@ incremental = false
             &format!(
                 "//! The app's `libnsh.so`: the Android runtime with `nsh/base` and the\n//! app's Rust components.\n\n\
                  {android}nsh::ui_sets!({sets});\n{android}nsh::components!(app_components);\n{root}{}{}",
-                self.app_sets(android),
+                set_fns(android, &whole_crates),
                 self.app_components(android, "nsh", "android"),
             ),
-        )?;
-        self.follow_nsh_patches(ws);
-        self.unify_features(ws);
-        Ok(())
+        )
     }
 
     /// Has the lock of the generated workspace `ws` take nsh's crates from
@@ -4353,8 +4486,21 @@ incremental = false
     /// `nsh.js` registers through the module's `nsh_app_init`. Its library
     /// waits for the app's description ([`Self::write_web_lib`]).
     fn write_web(&self, ws: &Path) -> anyhow::Result<()> {
+        self.write_web_manifest(ws, &[])?;
+        // nsh's `.cargo/config.toml` gives its own web runtime this stack
+        // (deep component trees); the app's build does
+        // not run under it, so this package passes the link argument.
+        write(&ws.join("web/build.rs"), WEB_BUILD_RS)
+    }
+
+    fn write_web_manifest(&self, ws: &Path, split_deps: &[String]) -> anyhow::Result<()> {
         let src = |c: &str| self.nsh.dep(c, "");
         let app = self.dependencies();
+        let extra = if split_deps.is_empty() {
+            String::new()
+        } else {
+            format!("\n{}", split_deps.join("\n"))
+        };
         write(
             &ws.join("web/Cargo.toml"),
             &format!(
@@ -4365,7 +4511,7 @@ incremental = false
                  # The development host's: hot updates, and what `nsh test --target web` asks about.\n\
                  dev = [\"nsh-platform-web/dev\"]\n                 # What `nsh package` links the app's runtime from (its relocations kept).\n\
                  linkable = [\"nsh-platform-web/linkable\"]\n\n\
-                 [dependencies]\nnsh-core = {}\nnsh-base = {}\n{app}\n\n\
+                 [dependencies]\nnsh-core = {}\nnsh-base = {}\n{app}{extra}\n\n\
                  [target.'cfg(target_arch = \"wasm32\")'.dependencies]\nnsh-platform-web = {}\n",
                 self.bin("web"),
                 self.web_lib(),
@@ -4374,11 +4520,7 @@ incremental = false
                 self.nsh
                     .dep("nsh-platform-web", ", default-features = false"),
             ),
-        )?;
-        // nsh's `.cargo/config.toml` gives its own web runtime this stack
-        // (deep component trees); the app's build does
-        // not run under it, so this package passes the link argument.
-        write(&ws.join("web/build.rs"), WEB_BUILD_RS)
+        )
     }
 
     /// Writes the library of the crate `<ws>/web` ([`Self::write_web`]),
@@ -4387,7 +4529,25 @@ incremental = false
     /// which a set registered in parts gates part by part
     /// ([`Self::set_gates`]).
     fn write_web_lib(&self, ws: &Path, described: &[crate::web::AppSet]) -> anyhow::Result<()> {
+        let resolved_split = self.resolve_split_deps(described);
+        self.write_web_lib_with(ws, described, &resolved_split)
+    }
+
+    fn write_web_lib_with(
+        &self,
+        ws: &Path,
+        described: &[crate::web::AppSet],
+        resolved_split: &std::collections::BTreeMap<String, String>,
+    ) -> anyhow::Result<()> {
         let wasm = "#[cfg(target_arch = \"wasm32\")]\n";
+        let split_deps: Vec<String> = described
+            .iter()
+            .filter_map(|s| s.split_package.as_deref())
+            .filter_map(|pkg| resolved_split.get(pkg).cloned())
+            .collect();
+        if !split_deps.is_empty() {
+            self.write_web_manifest(ws, &split_deps)?;
+        }
         // A Rust app's root too, which the development host's page runs
         // when a test session says so (`nsh test --target web`).
         let (register, sets, root) = match &self.root {
@@ -4409,7 +4569,7 @@ incremental = false
                     .filter(|c| parts_of(c, described).is_empty())
                     .collect();
                 (
-                    self.set_gates(wasm, described),
+                    self.set_gates(wasm, described, resolved_split),
                     set_fns(wasm, &whole),
                     String::new(),
                 )
@@ -4923,12 +5083,68 @@ opt-level = \"s\"
     /// Writes the crate `<ws>/<dir>`: the development host or release runner
     /// `lib` (`nsh-linux-host`, ...) with `nsh/base` and the app's set.
     fn write_host(&self, ws: &Path, dir: &str, lib: &str, what: &str) -> anyhow::Result<()> {
+        let release = dir.ends_with("-app");
+        let gates = if release { runner_gates() } else { None };
+        let described = if gates.is_some() {
+            crate::web::described_app_sets()
+        } else {
+            Vec::new()
+        };
+        let resolved_split = if gates.is_some() {
+            self.resolve_split_deps(&described)
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        self.write_host_with(
+            ws,
+            dir,
+            lib,
+            what,
+            gates.as_deref(),
+            &described,
+            &resolved_split,
+        )
+    }
+
+    /// [`Self::write_host`] with explicit release-runner `gates`, `described`
+    /// sets, and resolved split-served Cargo dependency lines (pure and
+    /// testable without mutating global state). Development and design hosts
+    /// (`!dir.ends_with("-app")`) always ignore `gates` and register full sets.
+    #[allow(clippy::too_many_arguments)]
+    fn write_host_with(
+        &self,
+        ws: &Path,
+        dir: &str,
+        lib: &str,
+        what: &str,
+        gates: Option<&[String]>,
+        described: &[crate::web::AppSet],
+        resolved_split: &std::collections::BTreeMap<String, String>,
+    ) -> anyhow::Result<()> {
         let src = |c: &str| self.nsh.dep(c, "");
         let app = self.dependencies();
-        let sets = if dir.ends_with("-app") {
-            self.runner_sets()
+        // A release runner names its features itself, on its runner library
+        // and with no crate's defaults, so `nsh package` can build it with
+        // only those the app uses ([`runner_feature_args`]); by default,
+        // all of them.
+        let release = dir.ends_with("-app");
+        let (sets, whole_crates, split_deps) = if release
+            && design_host().is_none()
+            && let Some(gates) = gates
+        {
+            let rs = self.runner_sets_with(gates, described, resolved_split);
+            (rs.expr, rs.whole_crates, rs.split_deps)
         } else {
-            self.sets()
+            (
+                self.sets(),
+                self.crates.iter().collect::<Vec<_>>(),
+                Vec::new(),
+            )
+        };
+        let extra_split = if split_deps.is_empty() {
+            String::new()
+        } else {
+            format!("\n{}", split_deps.join("\n"))
         };
         let exit = " -> std::process::ExitCode";
         let (os, name, platform, exit) = if dir.starts_with("ios") {
@@ -4972,11 +5188,6 @@ opt-level = \"s\"
         } else {
             (String::new(), "")
         };
-        // A release runner names its features itself, on its runner library
-        // and with no crate's defaults, so `nsh package` can build it with
-        // only those the app uses ([`runner_feature_args`]); by default,
-        // all of them.
-        let release = dir.ends_with("-app");
         let (lib_dep, base_dep, platform_dep, features) = if release {
             let all = runner_features(platform);
             let forward: String = all
@@ -5015,7 +5226,7 @@ opt-level = \"s\"
             &ws.join(dir).join("Cargo.toml"),
             &format!(
                 "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
-                 [[bin]]\nname = {:?}\npath = \"main.rs\"\n\n[dependencies]\n{lib} = {lib_dep}\nnsh-core = {}\nnsh-base = {base_dep}\n{app}\n{hack}{dylib_dep}\n\
+                 [[bin]]\nname = {:?}\npath = \"main.rs\"\n\n[dependencies]\n{lib} = {lib_dep}\nnsh-core = {}\nnsh-base = {base_dep}\n{app}{extra_split}\n{hack}{dylib_dep}\n\
                  [target.'cfg({os})'.dependencies]\n{platform} = {platform_dep}\n{features}",
                 self.bin(dir),
                 self.bin(dir),
@@ -5054,7 +5265,7 @@ opt-level = \"s\"
             &format!(
                 "//! The {name} {what} with `nsh/base` and the app's Rust components.\n{subsystem}{dylib_extern}\n\
                  fn main(){exit} {{\n    #[cfg({os})]\n    {platform}::set_ui_sets({sets});{set_components}{set_root}\n    {lib}::main()\n}}\n{}{components_fn}{root_fn}{hack_use}",
-                self.app_sets(&cfg)
+                set_fns(&cfg, &whole_crates)
             ),
         )?;
         // The app's crates' linker arguments and simulator entitlements are
@@ -5353,7 +5564,21 @@ opt-level = \"s\"
         let (workspace, features) = match platform {
             Platform::Gpui => (self.gpui_workspace()?, crate::runtime::gpui_features()),
             Platform::Tui => (self.tui_workspace()?, &[][..]),
-            _ => (self.workspace.clone(), &trimmed[..]),
+            _ => {
+                // Refresh release-runner sources right before building so
+                // mixed-Rust apps pick up `RUNNER_PARTS` and described split
+                // sets computed after `RustApp::of` wrote the workspace.
+                if runner && design_host().is_none() {
+                    let lib = match platform {
+                        Platform::Linux => "nsh-linux-app",
+                        Platform::MacOs => "nsh-macos-app",
+                        Platform::Windows => "nsh-windows-app",
+                        _ => "nsh-ios-app",
+                    };
+                    self.write_host(&self.workspace, name, lib, "release runner")?;
+                }
+                (self.workspace.clone(), &trimmed[..])
+            }
         };
         let package = self.bin(name);
         let asked = RELEASE_HOSTS.load(std::sync::atomic::Ordering::Relaxed);
@@ -5608,6 +5833,9 @@ opt-level = \"s\"
         abis: &[String],
     ) -> anyhow::Result<PathBuf> {
         let sdk = crate::android::Sdk::find()?;
+        if !rust {
+            self.write_android(&self.workspace, !dev)?;
+        }
         let out = self.workspace.join(match (rust, dev) {
             (true, true) => "android-rust-dev",
             (true, false) => "android-rust-release",
@@ -5762,19 +5990,206 @@ impl RustApp {
         format!("vec![{}]", sets.join(", "))
     }
 
-    /// The UI sets of a release runner: [`Self::sets`], with only the parts
-    /// of `nsh/base` [`set_runner_parts`] chose.
-    fn runner_sets(&self) -> String {
-        let parts = RUNNER_PARTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let Some(parts) = parts else {
-            return self.sets();
+    /// Resolves Cargo dependency lines (`split_<pkg> = { ... }`) for any
+    /// split-capable served UI sets (`Registry::split_parts`) in `described`.
+    fn resolve_split_deps(
+        &self,
+        described: &[crate::web::AppSet],
+    ) -> std::collections::BTreeMap<String, String> {
+        let mut wanted: Vec<&str> = described
+            .iter()
+            .filter_map(|s| s.split_package.as_deref())
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        if wanted.is_empty() {
+            return std::collections::BTreeMap::new();
+        }
+        let manifest = self.workspace.join("Cargo.toml");
+        if !manifest.is_file() {
+            return std::collections::BTreeMap::new();
+        }
+        let Ok(output) = Command::new(cargo())
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--offline",
+                "--manifest-path",
+            ])
+            .arg(&manifest)
+            .stderr(std::process::Stdio::null())
+            .output()
+        else {
+            return std::collections::BTreeMap::new();
         };
-        let mut sets = vec![base_set_of(&parts)];
-        sets.extend(self.crates.iter().map(|c| format!("{}()", set_fn(c))));
-        format!("vec![{}]", sets.join(", "))
+        if !output.status.success() {
+            return std::collections::BTreeMap::new();
+        }
+        let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+            return std::collections::BTreeMap::new();
+        };
+        let Some(packages) = metadata["packages"].as_array() else {
+            return std::collections::BTreeMap::new();
+        };
+        let mut resolved = std::collections::BTreeMap::new();
+        for pkg_name in wanted {
+            let Some(p) = packages
+                .iter()
+                .find(|p| p["name"].as_str() == Some(pkg_name))
+            else {
+                continue;
+            };
+            let alias = split_dep_ident(pkg_name);
+            let line = match cargo_source(p) {
+                Ok(Some(keys)) => format!(
+                    "{alias} = {{ package = {pkg_name:?}, {keys}, default-features = false }}"
+                ),
+                Ok(None) => {
+                    let Some(dir) = p["manifest_path"]
+                        .as_str()
+                        .and_then(|m| Path::new(m).parent())
+                    else {
+                        continue;
+                    };
+                    let dir = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+                    format!(
+                        "{alias} = {{ package = {pkg_name:?}, path = {:?}, default-features = false }}",
+                        dir.to_string_lossy()
+                    )
+                }
+                Err(_) => continue,
+            };
+            resolved.insert(pkg_name.to_owned(), line);
+        }
+        resolved
+    }
+
+    /// The UI sets of a release runner for `gates` and `described`: narrows
+    /// `nsh/base` via `nsh_base::registry_of`, each split `#[native_module]`
+    /// crate via its `__nsh_native_part_*` functions, and each split-capable
+    /// served UI set (`Registry::split_parts`) via `set_of([parts::*])`.
+    fn runner_sets_with<'a>(
+        &'a self,
+        gates: &[String],
+        described: &[crate::web::AppSet],
+        resolved_split: &std::collections::BTreeMap<String, String>,
+    ) -> RunnerSets<'a> {
+        let base_parts: Vec<String> = gates
+            .iter()
+            .filter_map(|gate| gate.strip_prefix("nsh_part_"))
+            .map(str::to_owned)
+            .collect();
+        let mut sets = vec![base_set_of(&base_parts)];
+        let mut whole_crates = Vec::new();
+        let mut split_deps = Vec::new();
+        let has_gate = |g: &str| gates.iter().any(|x| x == g);
+
+        for krate in &self.crates {
+            let specifier = specifier_of(&krate.dir).unwrap_or_else(|| krate.name());
+            let Some(app_set) = described.iter().find(|s| s.specifier == specifier) else {
+                sets.push(format!("{}()", set_fn(krate)));
+                whole_crates.push(krate);
+                continue;
+            };
+            if app_set.parts.is_empty() && app_set.split_served_parts.is_empty() {
+                if has_gate(&crate::web::ui_set_gate(&app_set.specifier)) {
+                    sets.push(format!("{}()", set_fn(krate)));
+                    whole_crates.push(krate);
+                }
+                continue;
+            }
+            let mut kept_parts: Vec<&str> = app_set
+                .parts
+                .iter()
+                .filter(|p| has_gate(&crate::web::ui_set_part_gate(&app_set.specifier, &p.name)))
+                .map(|p| p.name.as_str())
+                .collect();
+            // Fallback: if a promoted split-capable served set could not be
+            // resolved into `Cargo.toml`, keep its parent's `__serve_*` part
+            // whenever any gate of that served set is active.
+            for (served_spec, parent_part) in &app_set.split_served_parts {
+                let Some(served_set) = described.iter().find(|s| s.specifier == *served_spec)
+                else {
+                    continue;
+                };
+                let resolved = served_set
+                    .split_package
+                    .as_deref()
+                    .is_some_and(|pkg| resolved_split.contains_key(pkg));
+                if resolved {
+                    continue;
+                }
+                let needed = has_gate(&crate::web::ui_set_gate(served_spec))
+                    || served_set
+                        .parts
+                        .iter()
+                        .any(|p| has_gate(&crate::web::ui_set_part_gate(served_spec, &p.name)));
+                if needed && !kept_parts.contains(&parent_part.as_str()) {
+                    kept_parts.push(parent_part.as_str());
+                }
+            }
+            if kept_parts.is_empty() {
+                continue;
+            }
+            if app_set.split_served_parts.is_empty() && kept_parts.len() == app_set.parts.len() {
+                sets.push(format!("{}()", set_fn(krate)));
+                whole_crates.push(krate);
+                continue;
+            }
+            let mut block = format!(
+                "{{ let mut set = nsh_core::element::Registry::ui_set({:?}); ",
+                app_set.specifier
+            );
+            for part_name in kept_parts {
+                block.push_str(&format!("{}::{PART}{part_name}(&mut set); ", krate.name()));
+            }
+            block.push_str("set }");
+            sets.push(block);
+        }
+
+        // Split-capable served UI sets (`Registry::split_parts`).
+        for set in described {
+            let Some(pkg) = set.split_package.as_deref() else {
+                continue;
+            };
+            let Some(dep_line) = resolved_split.get(pkg) else {
+                continue;
+            };
+            let kept_parts: Vec<&str> = set
+                .parts
+                .iter()
+                .filter(|p| has_gate(&crate::web::ui_set_part_gate(&set.specifier, &p.name)))
+                .map(|p| p.name.as_str())
+                .collect();
+            let has_base = has_gate(&crate::web::ui_set_gate(&set.specifier));
+            if kept_parts.is_empty() && !has_base {
+                continue;
+            }
+            if !split_deps.contains(dep_line) {
+                split_deps.push(dep_line.clone());
+            }
+            let ident = split_dep_ident(pkg);
+            if !set.parts.is_empty() && kept_parts.len() == set.parts.len() {
+                sets.push(format!("{ident}::set()"));
+            } else if kept_parts.is_empty() {
+                sets.push(format!(
+                    "{ident}::set_of(::core::iter::empty::<{ident}::parts::Part>())"
+                ));
+            } else {
+                let items: Vec<String> = kept_parts
+                    .iter()
+                    .map(|p| format!("{ident}::parts::{p} as {ident}::parts::Part"))
+                    .collect();
+                sets.push(format!("{ident}::set_of([{}])", items.join(", ")));
+            }
+        }
+
+        RunnerSets {
+            expr: format!("vec![{}]", sets.join(", ")),
+            whole_crates,
+            split_deps,
+        }
     }
 
     /// The UI sets of a Rust app's runners and web runtime: `nsh/base`'s core part
@@ -5820,34 +6235,83 @@ impl RustApp {
     /// says) has a gate per part instead, [`crate::web::ui_set_part_gate`],
     /// which names only its part's function (`app::__nsh_native_part_maps`),
     /// so the runtime keeps and splits off each part's code on its own.
-    fn set_gates(&self, cfg: &str, described: &[crate::web::AppSet]) -> String {
-        self.crates
+    fn set_gates(
+        &self,
+        cfg: &str,
+        described: &[crate::web::AppSet],
+        resolved_split: &std::collections::BTreeMap<String, String>,
+    ) -> String {
+        let mut out: String = self
+            .crates
             .iter()
             .map(|krate| {
                 let specifier = specifier_of(&krate.dir).unwrap_or_else(|| krate.name());
-                let parts = parts_of(krate, described);
-                if parts.is_empty() {
+                let app_set = described.iter().find(|s| s.specifier == specifier);
+                let parts = app_set.map(|s| s.parts.as_slice()).unwrap_or_default();
+                let unresolved_served: Vec<&str> = app_set
+                    .map(|s| {
+                        s.split_served_parts
+                            .iter()
+                            .filter(|(served_spec, _)| {
+                                !described.iter().any(|ds| {
+                                    ds.specifier == *served_spec
+                                        && ds
+                                            .split_package
+                                            .as_deref()
+                                            .is_some_and(|pkg| resolved_split.contains_key(pkg))
+                                })
+                            })
+                            .map(|(_, parent_part)| parent_part.as_str())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if parts.is_empty() && unresolved_served.is_empty() {
                     return format!(
                         "{cfg}nsh_platform_web::ui_set!({}, {}());\n",
                         crate::web::ui_set_gate(&specifier),
                         set_fn(krate)
                     );
                 }
-                parts
-                    .iter()
-                    .enumerate()
-                    .map(|(index, part)| {
-                        format!(
-                            "{cfg}nsh_platform_web::ui_set_part!({}, {specifier:?}, {:?}, {index}, {}::{PART}{});\n",
-                            crate::web::ui_set_part_gate(&specifier, &part.name),
-                            part.name,
-                            krate.name(),
-                            part.name,
-                        )
-                    })
-                    .collect()
+                let mut block = String::new();
+                for (index, part) in parts.iter().enumerate() {
+                    block.push_str(&format!(
+                        "{cfg}nsh_platform_web::ui_set_part!({}, {specifier:?}, {:?}, {index}, {}::{PART}{});\n",
+                        crate::web::ui_set_part_gate(&specifier, &part.name),
+                        part.name,
+                        krate.name(),
+                        part.name,
+                    ));
+                }
+                for (offset, part_name) in unresolved_served.iter().enumerate() {
+                    let index = parts.len() + offset;
+                    block.push_str(&format!(
+                        "{cfg}nsh_platform_web::ui_set_part!({}, {specifier:?}, {part_name:?}, {index}, {}::{PART}{part_name});\n",
+                        crate::web::ui_set_part_gate(&specifier, part_name),
+                        krate.name(),
+                    ));
+                }
+                block
             })
-            .collect()
+            .collect();
+        for set in described {
+            let Some(pkg) = set.split_package.as_deref() else {
+                continue;
+            };
+            if !resolved_split.contains_key(pkg) {
+                continue;
+            }
+            let ident = split_dep_ident(pkg);
+            for (index, part) in set.parts.iter().enumerate() {
+                out.push_str(&format!(
+                    "{cfg}nsh_platform_web::ui_set_part!({}, {:?}, {:?}, {index}, {ident}::parts::{});\n",
+                    crate::web::ui_set_part_gate(&set.specifier, &part.name),
+                    set.specifier,
+                    part.name,
+                    part.name,
+                ));
+            }
+        }
+        out
     }
 
     /// A function per crate (`set_app_charts()`), for the generated code
@@ -5896,6 +6360,14 @@ impl RustApp {
         let krate = self.crates.first().map(AppCrate::name).unwrap_or_default();
         root_fn(cfg, &krate, root)
     }
+}
+
+/// Generated UI set expression, remaining whole-set crates, and extra
+/// split-served Cargo dependency lines for a release runner.
+struct RunnerSets<'a> {
+    expr: String,
+    whole_crates: Vec<&'a AppCrate>,
+    split_deps: Vec<String>,
 }
 
 /// The platform (`#[native_components(<platform>)]`) whose native
@@ -6109,6 +6581,8 @@ fn read_description(
                 parts: parts.map(|p| p.parts.clone()).unwrap_or_default(),
                 split_changes: parts.is_some_and(|p| p.split_changes),
                 foreign: false,
+                split_package: parts.and_then(|p| p.split_package.clone()),
+                served_by: parts.and_then(|p| p.served_by.clone()),
             }
         })
         .collect();
@@ -6189,7 +6663,7 @@ fn check_specifiers(
     // of them must still differ.
     let mut gates: Vec<(String, String)> = Vec::new();
     for (k, (set, split)) in sets.iter().zip(splits).enumerate() {
-        if own(set.entry) != Some(k) {
+        if own(set.entry) != Some(k) && split.split_package.is_none() {
             continue;
         }
         let krate = &crates[set.entry];
@@ -7593,7 +8067,7 @@ mod tests {
 
     /// An app in `dir` with `crates` (package, directory), built against
     /// this checkout.
-    fn app(dir: &Path, crates: &[(&str, PathBuf)], root: Option<RootConfig>) -> RustApp {
+    pub(super) fn app(dir: &Path, crates: &[(&str, PathBuf)], root: Option<RootConfig>) -> RustApp {
         let crates: Vec<AppCrate> = crates
             .iter()
             .map(|(package, dir)| AppCrate::new((*package).into(), dir.clone()))
@@ -11307,5 +11781,196 @@ mod stale_nsh_core_tests {
         let message = stale_nsh_core(&behind, "0.8.0").unwrap();
         assert!(message.contains("requires nsh-core ^0.7"), "{message}");
         assert!(!message.contains("`nsh update`"), "{message}");
+    }
+
+    #[test]
+    fn rust_code_use_scans_listed_src_for_nsh_base_registry_and_by_name_but_ignores_tests() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-part-use-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let native = dir.join("native");
+        std::fs::create_dir_all(native.join("src")).unwrap();
+        std::fs::create_dir_all(native.join("tests")).unwrap();
+        // Test files calling `nsh_base::registry()` must not defeat release stripping.
+        std::fs::write(
+            native.join("tests/it.rs"),
+            "fn test() { let _ = nsh_base::registry(); ComponentElement::by_name(dynamic); }",
+        )
+        .unwrap();
+        let app = super::tests::app(&dir, &[("app_native", native.clone())], None);
+        let lib = native.join("src/lib.rs");
+
+        std::fs::write(
+            &lib,
+            "fn ok() { let _ = ComponentElement::by_name(\"Select\"); }",
+        )
+        .unwrap();
+        let found = super::rust_code_use(&app);
+        assert!(!found.all_base_parts);
+        assert!(!found.dynamic_by_name);
+        assert_eq!(found.by_name_components, ["Select"]);
+
+        std::fs::write(&lib, "fn ok() { let _ = nsh_base::registry(); }").unwrap();
+        let found = super::rust_code_use(&app);
+        assert!(found.all_base_parts);
+        assert!(!found.dynamic_by_name);
+
+        std::fs::write(
+            &lib,
+            "fn ok(name: &str) { let _ = ComponentElement::by_name(name); }",
+        )
+        .unwrap();
+        let found = super::rust_code_use(&app);
+        assert!(found.dynamic_by_name);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Native release runners register only the parts reached by `NativeUse`
+    /// (both `#[native_module]` per-component parts and split-capable served
+    /// UI sets), while development / design hosts and `describe` always keep
+    /// full registration.
+    #[test]
+    fn native_release_runner_strips_unused_parts_while_dev_and_design_hosts_keep_all() {
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-native-runner-stripping-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ui_dir = dir.join("ui");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        let app = super::tests::app(&dir, &[("ui", ui_dir)], None);
+        app.write_workspace().unwrap();
+
+        let mk_part = |name: &str, exports: &[&str], set_level: bool| {
+            let mut p = super::PartDescription::default();
+            p.name = name.to_owned();
+            p.exports = exports.iter().map(|e| (*e).to_owned()).collect();
+            p.set_level = set_level;
+            p
+        };
+        let described = [
+            crate::web::AppSet {
+                specifier: "app_ui".to_owned(),
+                parts: vec![
+                    mk_part("__set", &["Host"], true),
+                    mk_part("OwnButton", &["OwnButton"], false),
+                    mk_part("UnusedOwn", &["UnusedOwn"], false),
+                ],
+                split_served_parts: vec![("acme/ui".into(), "__serve_0".into())],
+                ..crate::web::AppSet::default()
+            },
+            crate::web::AppSet {
+                specifier: "acme/ui".to_owned(),
+                parts: vec![
+                    mk_part("button", &["Button"], false),
+                    mk_part("select", &["Select"], false),
+                    mk_part("tree", &["Tree"], false),
+                ],
+                split_package: Some("acme-ui".into()),
+                served_by: Some("app_ui".into()),
+                ..crate::web::AppSet::default()
+            },
+        ];
+        let mut uses = nsh_bundler::NativeUse::default();
+        uses.add(
+            "import { OwnButton } from 'app_ui'; import { Button } from 'acme/ui'; OwnButton; Button;",
+            |s| s == "app_ui" || s == "acme/ui" || s == "nsh/base",
+        );
+        let gates = crate::native_features::part_gates_of(
+            Some(&uses),
+            &[],
+            &crate::native_features::RustCodeUse::default(),
+            &described,
+        );
+        let mut resolved_split = std::collections::BTreeMap::new();
+        resolved_split.insert(
+            "acme-ui".to_owned(),
+            "split_acme_ui = { package = \"acme-ui\", path = \"../acme-ui\", default-features = false }".to_owned(),
+        );
+
+        // Release runner (`windows-app`): strips unused `nsh/base`, `app_ui`, and `acme/ui` parts.
+        app.write_host_with(
+            &app.workspace,
+            "windows-app",
+            "nsh-windows-app",
+            "release runner",
+            Some(&gates),
+            &described,
+            &resolved_split,
+        )
+        .unwrap();
+        let release_main =
+            std::fs::read_to_string(app.workspace.join("windows-app/main.rs")).unwrap();
+        let release_toml =
+            std::fs::read_to_string(app.workspace.join("windows-app/Cargo.toml")).unwrap();
+        assert!(
+            release_main.contains(
+                "nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part])"
+            ),
+            "{release_main}"
+        );
+        assert!(
+            release_main.contains("app_ui::__nsh_native_part___set(&mut set);"),
+            "{release_main}"
+        );
+        assert!(
+            release_main.contains("app_ui::__nsh_native_part_OwnButton(&mut set);"),
+            "{release_main}"
+        );
+        assert!(
+            !release_main.contains("UnusedOwn"),
+            "unused component must not be registered:\n{release_main}"
+        );
+        assert!(
+            !release_main.contains("set_app_ui()"),
+            "whole set fn must not be called when split:\n{release_main}"
+        );
+        assert!(
+            !release_main.contains("__serve_0"),
+            "isolated split-served part must not be called when resolved:\n{release_main}"
+        );
+        assert!(
+            release_main.contains("split_acme_ui::set_of([split_acme_ui::parts::button as split_acme_ui::parts::Part])"),
+            "{release_main}"
+        );
+        assert!(
+            !release_main.contains("split_acme_ui::parts::select")
+                && !release_main.contains("split_acme_ui::parts::tree")
+                && !release_main.contains("split_acme_ui::set()"),
+            "{release_main}"
+        );
+        assert!(
+            release_toml.contains("split_acme_ui = { package = \"acme-ui\""),
+            "{release_toml}"
+        );
+
+        // Dev / design host (`windows-host`): NEVER strips even when `gates` is passed.
+        app.write_host_with(
+            &app.workspace,
+            "windows-host",
+            "nsh-windows-host",
+            "development host",
+            Some(&gates),
+            &described,
+            &resolved_split,
+        )
+        .unwrap();
+        let host_main =
+            std::fs::read_to_string(app.workspace.join("windows-host/main.rs")).unwrap();
+        assert!(
+            host_main.contains("vec![nsh_base::registry(), set_app_ui()]"),
+            "dev/design host must always register full sets:\n{host_main}"
+        );
+        assert!(!host_main.contains("split_acme_ui::set_of"), "{host_main}");
+
+        // Describe program always registers full sets + split verification.
+        let describe_main =
+            std::fs::read_to_string(app.workspace.join("describe/main.rs")).unwrap();
+        assert!(
+            describe_main.contains("describe_split(&[set_app_ui]"),
+            "{describe_main}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

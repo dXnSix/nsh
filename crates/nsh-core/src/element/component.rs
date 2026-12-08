@@ -1149,7 +1149,13 @@ pub struct Registry {
     fakes: Arc<Vec<(&'static str, Arc<dyn crate::fake::Fake>)>>,
     /// GPU views' renderers by name ([`Registry::gpu_renderer_source`]).
     gpu_renderers: Arc<Vec<(&'static str, crate::gpu::GpuSource)>>,
+    /// Optional split-parts table (`Registry::split_parts`): Cargo package name
+    /// and `(part_name, register_fn)` pairs for dead-code stripping in release builds.
+    split_parts: Option<(&'static str, &'static [SplitPart])>,
 }
+
+/// One named registration part of a split-capable UI set ([`Registry::split_parts`]).
+pub type SplitPart = (&'static str, fn(&mut Registry));
 
 /// A function each engine serving a set runs once ([`Registry::setup`]).
 type Setup = Arc<dyn Fn() + Send + Sync>;
@@ -1779,6 +1785,26 @@ impl Registry {
         }
         Arc::make_mut(&mut self.served).push(set);
         self
+    }
+
+    /// Declares that this UI set can be built from a subset of its parts
+    /// (`<crate>::set_of([<crate>::parts::<name> as <crate>::parts::Part, ...])`)
+    /// in release runners and web runtimes: `package` is the crate's Cargo
+    /// package name (`env!("CARGO_PKG_NAME")`), and `parts` lists each part's
+    /// function name in `<crate>::parts` alongside its registration function.
+    ///
+    /// Development, design-host, test, and describe builds still register the
+    /// full set; `nsh`'s describe program inspects `parts` to map exports to
+    /// parts so release builds link only the parts the app reaches.
+    pub fn split_parts(&mut self, package: &'static str, parts: &'static [SplitPart]) -> &mut Self {
+        self.split_parts = Some((package, parts));
+        self
+    }
+
+    /// The split-parts declaration registered by [`Registry::split_parts`], if any.
+    #[doc(hidden)]
+    pub fn split_parts_info(&self) -> Option<(&'static str, &'static [SplitPart])> {
+        self.split_parts
     }
 
     /// This set, its submodules ([`Registry::submodule`]), then the sets

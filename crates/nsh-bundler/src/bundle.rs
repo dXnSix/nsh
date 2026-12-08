@@ -355,6 +355,9 @@ struct ResolveSetup {
     /// The Rust modules of the app's nshm (`nsh.lock`,
     /// [`crate::nshm::modules`]): package and specifier.
     nshm_modules: Vec<(String, String)>,
+    /// The `"sideEffects"` rules of the app's TSX nshm (`nsh.lock` / `nsh.json`,
+    /// [`crate::nshm::side_effects`]): normalized root directory and setting.
+    nshm_side_effects: Vec<(String, crate::nshm::SideEffects)>,
 }
 
 impl ResolveSetup {
@@ -433,7 +436,36 @@ impl ResolveSetup {
             ));
         }
         self.nshm_modules = crate::nshm::modules(dir).map_err(BundleError::other)?;
+        for (pkg_dir, se) in crate::nshm::side_effects(dir).map_err(BundleError::other)? {
+            let canonical = dunce::canonicalize(&pkg_dir).unwrap_or(pkg_dir);
+            let root = normalize_side_effects_path(&bundler_path(&canonical).to_string_lossy());
+            self.nshm_side_effects.push((root, se));
+        }
         Ok(self)
+    }
+
+    /// Rolldown `module_side_effects` callback honoring `"sideEffects"` from
+    /// installed/path TSX nshm manifests during release bundling, falling back
+    /// to Rolldown's default analysis (`None`) for all other modules.
+    fn module_side_effects(&self) -> Option<rolldown_common::ModuleSideEffects> {
+        if self.nshm_side_effects.is_empty() {
+            return None;
+        }
+        let entries = Arc::new(self.nshm_side_effects.clone());
+        Some(rolldown_common::ModuleSideEffects::Function(Arc::new(
+            move |id: &str, is_external: bool| {
+                let result = if is_external {
+                    None
+                } else {
+                    let norm = normalize_side_effects_path(id);
+                    entries.iter().find_map(|(root, se)| {
+                        let rel = strip_dir_prefix(&norm, root)?;
+                        se.matches_relative(rel)
+                    })
+                };
+                Box::pin(async move { Ok(result) })
+            },
+        )))
     }
 
     /// The Rust modules of the app's nshm this build's hosts do not serve
@@ -502,6 +534,30 @@ impl ResolveSetup {
         // written yet. Aliases come from nsh.json, the JSX transform is nsh's.
         options.tsconfig = Some(rolldown_common::TsConfig::Auto(false));
     }
+}
+
+/// Normalizes a filesystem path or Rolldown module id for `"sideEffects"`
+/// prefix matching across Windows, macOS, and Linux.
+fn normalize_side_effects_path(path: &str) -> String {
+    let trimmed = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let no_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let slashed = no_query.replace('\\', "/");
+    slashed.trim_end_matches('/').to_owned()
+}
+
+/// Strips `root` + `'/'` from `path` (case-insensitively on Windows),
+/// preserving the relative path's original casing.
+fn strip_dir_prefix<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    let rest = if cfg!(windows) {
+        let prefix = path.get(..root.len())?;
+        if !prefix.eq_ignore_ascii_case(root) {
+            return None;
+        }
+        &path[root.len()..]
+    } else {
+        path.strip_prefix(root)?
+    };
+    rest.strip_prefix('/')
 }
 
 /// The `"tailwind"`, `"appearance"` and `"statusBar"` of the `nsh.json` in
@@ -818,6 +874,13 @@ async fn bundle_impl(
         ..Default::default()
     };
     resolve.apply(&mut bundler_options, options.minify);
+    if let Some(module_side_effects) = resolve.module_side_effects() {
+        bundler_options.treeshake =
+            rolldown_common::TreeshakeOptions::Option(rolldown_common::InnerOptions {
+                module_side_effects,
+                ..Default::default()
+            });
+    }
     if let Some(context) = &options.context {
         let defines = context.define_constants();
         if !defines.is_empty() {
@@ -4082,7 +4145,7 @@ mod token_variable_classes {
 /// Incremental per-module HMR transform cache and single-module fast path.
 #[cfg(test)]
 mod hot_cache_tests {
-    use super::{HotCache, HotPatch};
+    use super::{BundleOptions, HotCache, HotPatch, bundle};
 
     #[test]
     fn incremental_hot_cache_retransforms_only_changed_module_and_falls_back_on_graph_and_config_changes()
@@ -4791,5 +4854,138 @@ mod hot_cache_tests {
         .unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nshm_side_effects_false_drops_unused_reexported_components_in_release_bundles() {
+        let root =
+            std::env::temp_dir().join(format!("nsh-bundler-side-effects-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = root.join("app");
+        let pkg = root.join("acme-ui");
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+
+        std::fs::write(
+            pkg.join("src/Used.tsx"),
+            "import { Text } from \"nsh\";\n\
+             import \"./Kept\";\n\
+             (globalThis as any).__used_init = \"USED_SIDE_EFFECT\";\n\
+             export function UsedWidget() { return <Text>Used</Text>; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("src/Unused.tsx"),
+            "import { Text } from \"nsh\";\n\
+             (globalThis as any).__unused_init = \"UNUSED_SIDE_EFFECT_MARKER\";\n\
+             export function UnusedWidget() { return <Text>Unused</Text>; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("src/Kept.tsx"),
+            "(globalThis as any).__kept_init = \"KEPT_BY_ARRAY_MARKER\";\n\
+             export const keptTag = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("src/index.tsx"),
+            "export { UsedWidget } from \"./Used\";\n\
+             export { UnusedWidget } from \"./Unused\";\n\
+             export { keptTag } from \"./Kept\";\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("nsh.json"), r#"{ "name": "SideEffectsApp" }"#).unwrap();
+        let entry = app.join("App.tsx");
+        std::fs::write(
+            &entry,
+            "import { mount } from \"nsh\";\n\
+             import { UsedWidget } from \"acme-ui\";\n\
+             export function App() { return <UsedWidget />; }\n\
+             mount(App);\n",
+        )
+        .unwrap();
+
+        // 1. Without `"sideEffects": false`, Rolldown conservatively keeps Unused.tsx's top-level side effect.
+        std::fs::write(
+            pkg.join("nsh.json"),
+            r#"{ "name": "acme-ui", "version": "1.0.0", "exports": { "acme-ui": "src/index.tsx" } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app.join(crate::nshm::LOCK),
+            r#"{ "version": 2, "packages": [
+                { "name": "acme-ui", "path": "../acme-ui", "exports": { "acme-ui": "src/index.tsx" } }
+            ] }"#,
+        )
+        .unwrap();
+        let baseline = bundle(&BundleOptions {
+            entry: entry.clone(),
+            minify: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            baseline.code.contains("UNUSED_SIDE_EFFECT_MARKER"),
+            "without sideEffects: false, top-level side effect should be preserved:\n{}",
+            baseline.code
+        );
+
+        // 2. With `"sideEffects": false` in `nsh.json`, release bundling drops Unused.tsx completely.
+        std::fs::write(
+            pkg.join("nsh.json"),
+            r#"{ "name": "acme-ui", "version": "1.0.0", "exports": { "acme-ui": "src/index.tsx" }, "sideEffects": false }"#,
+        )
+        .unwrap();
+        let shaken = bundle(&BundleOptions {
+            entry: entry.clone(),
+            minify: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(shaken.code.contains("USED_SIDE_EFFECT"), "{}", shaken.code);
+        assert!(
+            !shaken.code.contains("UNUSED_SIDE_EFFECT_MARKER"),
+            "sideEffects: false should drop unimported re-export:\n{}",
+            shaken.code
+        );
+        assert!(
+            !shaken.code.contains("KEPT_BY_ARRAY_MARKER"),
+            "sideEffects: false should drop Kept.tsx too:\n{}",
+            shaken.code
+        );
+
+        // 3. With `"sideEffects": ["./src/Kept.tsx"]`, Kept.tsx is retained while Unused.tsx is dropped.
+        std::fs::write(
+            pkg.join("nsh.json"),
+            r#"{ "name": "acme-ui", "version": "1.0.0", "exports": { "acme-ui": "src/index.tsx" }, "sideEffects": ["./src/Kept.tsx"] }"#,
+        )
+        .unwrap();
+        let selective = bundle(&BundleOptions {
+            entry: entry.clone(),
+            minify: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            selective.code.contains("KEPT_BY_ARRAY_MARKER"),
+            "file listed in sideEffects array should be kept:\n{}",
+            selective.code
+        );
+        assert!(
+            !selective.code.contains("UNUSED_SIDE_EFFECT_MARKER"),
+            "file omitted from sideEffects array should be dropped:\n{}",
+            selective.code
+        );
+
+        // 4. Hot bundles leave tree-shaking disabled (`treeshake: false`).
+        let mut cache = HotCache::new().unwrap();
+        let hot = cache.bundle(&entry, None, &[], None, &[]).unwrap();
+        let (init, _) = hot.script();
+        assert!(
+            init.contains("UNUSED_SIDE_EFFECT_MARKER"),
+            "hot bundle must keep treeshake: false"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

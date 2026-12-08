@@ -171,6 +171,7 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
         param,
         uses,
         rest,
+        served,
         components,
     } = split;
     // The function's own lints hold for its statements wherever they go.
@@ -179,7 +180,7 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
     let unused_imports = (!uses.is_empty()).then(|| quote!(unused_imports,));
     let mut names: Vec<String> = Vec::new();
     let mut fns = Vec::new();
-    let mut parts = Vec::new();
+    let mut part_entries = Vec::new();
     if !rest.is_empty() {
         let set_fn = syn::Ident::new(&format!("{PART}__set"), span);
         // The function warns of the user's own unused code; the parameter
@@ -193,7 +194,35 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
                 #(#rest)*
             }
         });
-        parts.push(("__set".to_owned(), set_fn));
+        part_entries.push(quote!(("__set", #set_fn)));
+    }
+    for (i, served_item) in served.iter().enumerate() {
+        let mut name = format!("__serve_{i}");
+        let mut n = i;
+        while names.contains(&name) || name == "__set" {
+            n += 1;
+            name = format!("__serve_{n}");
+        }
+        names.push(name.clone());
+        let part_fn = syn::Ident::new(&format!("{PART}{name}"), span);
+        let method = &served_item.method;
+        let arg = &served_item.arg;
+        let cfgs = &served_item.cfgs;
+        let call = quote_spanned!(served_item.at=> #param.#method(#arg););
+        fns.push(quote! {
+            #(#cfgs)*
+            #[doc(hidden)]
+            #(#lints)*
+            #[allow(#unused_imports non_snake_case, reason = "made by `#[native_module]`")]
+            pub fn #part_fn(#param: &mut #ui::Registry) {
+                #(#uses)*
+                #call
+            }
+        });
+        part_entries.push(quote! {
+            #(#cfgs)*
+            (#name, #part_fn)
+        });
     }
     for (ty, at) in &components {
         let base = type_name(ty);
@@ -217,9 +246,8 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
                 #register
             }
         });
-        parts.push((name, part_fn));
+        part_entries.push(quote!((#name, #part_fn)));
     }
-    let (names, part_fns): (Vec<String>, Vec<syn::Ident>) = parts.into_iter().unzip();
     quote! {
         #(#fns)*
 
@@ -227,7 +255,7 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
         /// program compares the set they make with `registry()`'s.
         #[doc(hidden)]
         pub fn #split_entry() -> #listed {
-            const PARTS: &[(&str, fn(&mut #ui::Registry))] = &[#((#names, #part_fns)),*];
+            const PARTS: &[(&str, fn(&mut #ui::Registry))] = &[#(#part_entries),*];
             ::core::option::Option::Some((#specifier, PARTS))
         }
     }
@@ -285,13 +313,23 @@ fn lint_attrs(attrs: &[syn::Attribute]) -> Vec<syn::Attribute> {
         .collect()
 }
 
+/// A served or submoduled UI set extracted into its own part (`__serve_<n>`).
+struct Served {
+    method: syn::Ident,
+    arg: syn::Expr,
+    cfgs: Vec<syn::Attribute>,
+    at: Span,
+}
+
 /// A body [`split_body`] splits: its parameter, its `use`s (each part
-/// repeats them), its statements left for `__set` and the components it
-/// registers directly, in order, each with the span of its `register`.
+/// repeats them), its statements left for `__set`, the served/submoduled sets
+/// extracted into their own parts, and the components it registers directly,
+/// in order, each with the span of its `register`.
 struct Split {
     param: syn::Ident,
     uses: Vec<syn::Stmt>,
     rest: Vec<syn::Stmt>,
+    served: Vec<Served>,
     components: Vec<(syn::Type, Span)>,
 }
 
@@ -303,9 +341,19 @@ const CHAIN: &[&str] = &[
     "register",
     "module",
     "class",
+    "class_extension",
+    "interface",
+    "ts_alias",
     "reexport",
+    "serve",
     "submodule",
+    "split_parts",
     "native_values",
+    "primitive_host",
+    "primitive_list",
+    "primitive_component",
+    "primitive_if",
+    "primitive_each",
     "assets",
     "assets_for",
     "tokens_from",
@@ -349,7 +397,9 @@ fn split_body(item: &ItemFn) -> Option<Split> {
     }
     let mut uses = Vec::new();
     let mut rest = Vec::new();
+    let mut served = Vec::new();
     let mut components = Vec::new();
+    let mut locals: Vec<syn::Ident> = Vec::new();
     let mut macros = false;
     for stmt in &item.block.stmts {
         match stmt {
@@ -358,7 +408,12 @@ fn split_body(item: &ItemFn) -> Option<Split> {
                 continue;
             }
             syn::Stmt::Item(_) => return None,
-            syn::Stmt::Local(local) if binds(&local.pat, &param) => return None,
+            syn::Stmt::Local(local) => {
+                if binds(&local.pat, &param) {
+                    return None;
+                }
+                collect_bindings(&local.pat, &mut locals);
+            }
             syn::Stmt::Macro(m) => macros |= !by_std_crate(&m.mac.path),
             _ => {}
         }
@@ -366,12 +421,13 @@ fn split_body(item: &ItemFn) -> Option<Split> {
         if per_target(tokens.clone()) && mentions(tokens, &param) && !on_param(stmt, &param) {
             return None;
         }
-        match chain(stmt, &param) {
+        match chain(stmt, &param, &locals) {
             Some(_) if macros => return None,
             Some(links) => {
                 for link in links {
                     match link {
                         Link::Component(ty, at) => components.push((ty, at)),
+                        Link::Serve(s) => served.push(s),
                         Link::Call(stmt) => rest.push(stmt),
                     }
                 }
@@ -379,13 +435,14 @@ fn split_body(item: &ItemFn) -> Option<Split> {
             None => rest.push(stmt.clone()),
         }
     }
-    if components.is_empty() {
+    if components.is_empty() && served.is_empty() {
         return None;
     }
     Some(Split {
         param,
         uses,
         rest,
+        served,
         components,
     })
 }
@@ -394,18 +451,50 @@ fn split_body(item: &ItemFn) -> Option<Split> {
 enum Link {
     /// `.register::<C>()`: a part of its own, and where `register` is.
     Component(syn::Type, Span),
+    /// `.serve(expr)` / `.submodule(expr)`: a part of its own (`__serve_<n>`).
+    Serve(Served),
     /// Any other, on the parameter: `registry.module::<M>();`, for `__set`.
     Call(syn::Stmt),
 }
 
+/// Whether `arg` is safe to lift into its own part function (does not reference
+/// the registry parameter or any local variable bound in the function body).
+fn can_lift_serve_arg(arg: &syn::Expr, param: &syn::Ident, locals: &[syn::Ident]) -> bool {
+    let tokens = quote!(#arg);
+    !mentions(tokens.clone(), param) && !locals.iter().any(|l| mentions(tokens.clone(), l))
+}
+
 /// The calls of `stmt`, in order, when it is a chain of the registry's
-/// own methods ([`CHAIN`]) on `param` that registers a component:
-/// `param.register::<A>().module::<M>().register::<B>();`, without
-/// attributes.
-fn chain(stmt: &syn::Stmt, param: &syn::Ident) -> Option<Vec<Link>> {
+/// own methods ([`CHAIN`]) on `param` that registers a component or serves/
+/// submodules a UI set: `param.register::<A>().module::<M>().serve(ui::set());`,
+/// without attributes (except `#[cfg(...)]` on a standalone `serve`/`submodule`).
+fn chain(stmt: &syn::Stmt, param: &syn::Ident, locals: &[syn::Ident]) -> Option<Vec<Link>> {
     let syn::Stmt::Expr(expr, Some(semi)) = stmt else {
         return None;
     };
+    // Standalone `#[cfg(...)] param.serve(arg);` or `#[cfg(...)] param.submodule(arg);`.
+    if let syn::Expr::MethodCall(call) = expr
+        && !call.attrs.is_empty()
+        && call.attrs.iter().all(|a| a.path().is_ident("cfg"))
+        && (call.method == "serve" || call.method == "submodule")
+        && call.turbofish.is_none()
+        && call.args.len() == 1
+        && let syn::Expr::Path(path) = &*call.receiver
+        && path.attrs.is_empty()
+        && path.qself.is_none()
+        && path.path.is_ident(param)
+    {
+        let arg = call.args.first()?;
+        if can_lift_serve_arg(arg, param, locals) {
+            return Some(vec![Link::Serve(Served {
+                method: call.method.clone(),
+                arg: arg.clone(),
+                cfgs: call.attrs.clone(),
+                at: call.method.span(),
+            })]);
+        }
+        return None;
+    }
     let mut links = Vec::new();
     let mut expr = expr;
     loop {
@@ -424,6 +513,17 @@ fn chain(stmt: &syn::Stmt, param: &syn::Ident) -> Option<Vec<Link>> {
                         return None;
                     }
                     links.push(Link::Component(ty.clone(), call.method.span()));
+                } else if (call.method == "serve" || call.method == "submodule")
+                    && call.turbofish.is_none()
+                    && call.args.len() == 1
+                    && can_lift_serve_arg(call.args.first()?, param, locals)
+                {
+                    links.push(Link::Serve(Served {
+                        method: call.method.clone(),
+                        arg: call.args.first()?.clone(),
+                        cfgs: Vec::new(),
+                        at: call.method.span(),
+                    }));
                 } else {
                     let mut call = call.clone();
                     call.receiver = Box::new(syn::parse_quote!(#param));
@@ -437,7 +537,10 @@ fn chain(stmt: &syn::Stmt, param: &syn::Ident) -> Option<Vec<Link>> {
             syn::Expr::Path(path)
                 if path.attrs.is_empty() && path.qself.is_none() && path.path.is_ident(param) =>
             {
-                if !links.iter().any(|l| matches!(l, Link::Component(..))) {
+                if !links
+                    .iter()
+                    .any(|l| matches!(l, Link::Component(..) | Link::Serve(..)))
+                {
                     return None;
                 }
                 links.reverse();
@@ -446,6 +549,18 @@ fn chain(stmt: &syn::Stmt, param: &syn::Ident) -> Option<Vec<Link>> {
             _ => return None,
         }
     }
+}
+
+/// Collects every identifier bound by `pat`.
+fn collect_bindings(pat: &syn::Pat, out: &mut Vec<syn::Ident>) {
+    struct Collect<'a>(&'a mut Vec<syn::Ident>);
+    impl<'ast> Visit<'ast> for Collect<'_> {
+        fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
+            self.0.push(pat.ident.clone());
+            visit::visit_pat_ident(self, pat);
+        }
+    }
+    Collect(out).visit_pat(pat);
 }
 
 /// Whether `path` names a macro of the standard library or `log` through
@@ -627,6 +742,53 @@ mod tests {
                 !s.rest.is_empty(),
             )
         })
+    }
+
+    #[test]
+    fn serve_and_submodule_calls_are_split_into_their_own_parts() {
+        // Standalone `serve` and `submodule` (including `#[cfg]`-gated ones)
+        // split even when there are no direct `register::<C>()` calls.
+        let item: syn::ItemFn = parse_quote!(
+            fn native(registry: &mut Registry) {
+                framework::register_core(registry);
+                #[cfg(feature = "ui")]
+                registry.submodule(acme_ui::set());
+                registry.serve(other_ui::set());
+            }
+        );
+        let s = split_body(&item).unwrap();
+        assert!(s.components.is_empty());
+        assert_eq!(s.rest.len(), 1);
+        assert_eq!(s.served.len(), 2);
+        assert_eq!(s.served[0].method, "submodule");
+        assert_eq!(s.served[0].cfgs.len(), 1);
+        assert_eq!(s.served[1].method, "serve");
+        assert!(s.served[1].cfgs.is_empty());
+
+        // Chained with other registry methods and components.
+        let chained: syn::ItemFn = parse_quote!(
+            fn native(r: &mut Registry) {
+                r.ts_alias(ALIAS).serve(acme_ui::set()).register::<Button>();
+            }
+        );
+        let s = split_body(&chained).unwrap();
+        assert_eq!(s.rest.len(), 1);
+        assert_eq!(s.served.len(), 1);
+        assert_eq!(s.components.len(), 1);
+
+        // A `serve` referencing a local variable stays in `__set` so the
+        // generated part functions still compile.
+        let with_local: syn::ItemFn = parse_quote!(
+            fn native(r: &mut Registry) {
+                let ui = acme_ui::set();
+                r.serve(ui);
+                r.register::<Button>();
+            }
+        );
+        let s = split_body(&with_local).unwrap();
+        assert!(s.served.is_empty());
+        assert_eq!(s.rest.len(), 2);
+        assert_eq!(s.components.len(), 1);
     }
 
     #[test]

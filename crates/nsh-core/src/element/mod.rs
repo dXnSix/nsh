@@ -188,7 +188,7 @@ pub use self::{
         Api, BuiltInScrollbar, Component, ComponentError, ComponentSpec, Event, EventSpec,
         HOST_PROPS, Method, MethodSpec, Methods, NoEvent, Param, PrimitiveKind, PrimitiveSpec,
         PropDecode, PropKind, PropSpec, Props, Registry, Root, ScrollbarSource,
-        ScrollbarThemeValue, declarations,
+        ScrollbarThemeValue, SplitPart, declarations,
     },
     element_ref::{
         ComponentRef, ElementRef, ElementTarget, EvaluateOptions, Evaluation, FocusGroupTargets,

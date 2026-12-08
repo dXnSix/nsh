@@ -2065,14 +2065,21 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     // its bundle can reach, and those `nsh.json` keeps. A TSX app does too
     // where cargo is, else it ships the prebuilt runner, which has all.
     let has_crates = crate::rust_app::current().is_some();
-    // A TSX app's own runner registers only the parts of `nsh/base` its
-    // bundle imports, as a prebuilt runner linked for it has
-    // (`link_macos_runner`): set before `trimmed_runner` writes it.
-    if !has_crates && let Some(uses) = built.native_use.as_ref() {
+    // Release runners (pure-TSX and mixed-Rust alike) register only the parts
+    // of `nsh/base`, the app's crates, and split-capable served UI sets that
+    // the bundle or Rust code reaches (plus `nsh.json` `"features"`): set
+    // before `trimmed_runner` writes the pure-TSX workspace or `runtime`
+    // refreshes a mixed-Rust app's release runner.
+    let rust_use = crate::rust_app::current()
+        .map(|app| crate::rust_app::rust_code_use(&app))
+        .unwrap_or_default();
+    if !crate::rust_app::is_root(&entry)
+        && let Some(uses) = built.native_use.as_ref()
+    {
         crate::rust_app::set_runner_parts(&crate::native_features::part_gates(
             Some(uses),
             &config.features,
-            Default::default(),
+            &rust_use,
         ));
     }
     if options.target == PackageTarget::Tui {
@@ -2084,13 +2091,8 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         && (has_crates || trimmed_runner(&entry, options.target))
     {
         own_runner = !has_crates;
-        let choices = crate::native_features::choose(
-            built.native_use.as_ref(),
-            &config.features,
-            crate::rust_app::current()
-                .map(|app| crate::rust_app::rust_code_use(&app))
-                .unwrap_or_default(),
-        );
+        let choices =
+            crate::native_features::choose(built.native_use.as_ref(), &config.features, &rust_use);
         // Why each feature is in or out is detail: only verbose runs
         // (`-v`) show it, a normal build stays quiet.
         for c in &choices {
@@ -2572,7 +2574,7 @@ fn package_linux(
         && let Some(kit) = crate::runner_link::kit_for(&runner)
     {
         let gates =
-            crate::native_features::part_gates(Some(uses), &config.features, Default::default());
+            crate::native_features::part_gates(Some(uses), &config.features, &Default::default());
         if let Err(e) = crate::runner_link::ensure_linker(crate::runner_link::Os::Linux, &kit) {
             ui::warn(format!("could not add the runner's linker: {e:#}"));
         }
@@ -3321,7 +3323,7 @@ fn link_macos_runner(
     let uses = built.native_use.as_ref()?;
     let kit = crate::runner_link::kit_for(&runner.path)?;
     let gates =
-        crate::native_features::part_gates(Some(uses), &config.features, Default::default());
+        crate::native_features::part_gates(Some(uses), &config.features, &Default::default());
     if let Err(e) = crate::runner_link::ensure_linker(Os::Macos, &kit) {
         ui::warn(format!("could not add the runner's linker: {e:#}"));
     }
