@@ -377,16 +377,33 @@ fn base_set_of(parts: &[String]) -> String {
     if BASE_PARTS.iter().all(|(name, _)| has(name)) {
         return "nsh_base::registry()".to_owned();
     }
-    let mut set =
-        String::from("nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part");
-    for (name, feature) in BASE_PARTS.iter().filter(|(name, _)| has(name)) {
-        set.push_str(", ");
+    let selected: Vec<_> = BASE_PARTS.iter().filter(|(name, _)| has(name)).collect();
+    if !selected.iter().any(|(_, feature)| feature.is_some()) {
+        let mut set =
+            String::from("nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part");
+        for (name, _) in selected {
+            set.push_str(&format!(
+                ", nsh_base::parts::{name} as nsh_base::parts::Part"
+            ));
+        }
+        set.push_str("])");
+        return set;
+    }
+    // Stable Rust rejects `#[cfg(...)]` attributes on expression elements
+    // inside `[...]`, so emit statement-level `#[cfg(...)]` pushes in a block
+    // whenever any selected part is feature-gated.
+    let mut set = String::from(
+        "{ let mut __parts: Vec<nsh_base::parts::Part> = vec![nsh_base::parts::core as nsh_base::parts::Part]; ",
+    );
+    for (name, feature) in selected {
         if let Some(feature) = feature {
             set.push_str(&format!("#[cfg(feature = {feature:?})] "));
         }
-        set.push_str(&format!("nsh_base::parts::{name} as nsh_base::parts::Part"));
+        set.push_str(&format!(
+            "__parts.push(nsh_base::parts::{name} as nsh_base::parts::Part); "
+        ));
     }
-    set.push_str("])");
+    set.push_str("nsh_base::registry_of(__parts) }");
     set
 }
 
@@ -7152,9 +7169,10 @@ mod tests {
         let set = super::base_set_of(&parts(&["menu", "rich_editor", "unknown"]));
         assert_eq!(
             set,
-            "nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part, \
-             nsh_base::parts::menu as nsh_base::parts::Part, \
-             #[cfg(feature = \"rich-editor\")] nsh_base::parts::rich_editor as nsh_base::parts::Part])"
+            "{ let mut __parts: Vec<nsh_base::parts::Part> = vec![nsh_base::parts::core as nsh_base::parts::Part]; \
+             __parts.push(nsh_base::parts::menu as nsh_base::parts::Part); \
+             #[cfg(feature = \"rich-editor\")] __parts.push(nsh_base::parts::rich_editor as nsh_base::parts::Part); \
+             nsh_base::registry_of(__parts) }"
         );
         assert!(!set.contains("text_view"), "{set}");
         let all: Vec<String> = super::BASE_PARTS
