@@ -7,10 +7,11 @@
 use nsh_base::{
     TitleBar,
     dock::{
-        DockArea, DockAreaApi, DockAreaLayout, DockDropIndicator, DockFloatOptions, DockFloating,
-        DockFloatingMode, DockFloatingOptions, DockFloatingWindow, DockFloatingWindowInfo,
-        DockFloatingWindowOptions, DockLayout, DockNode, DockPanel, DockPanelOptions, DockTab,
-        DockTabBarSplitBehavior, DockTitleBarOptions, PanelId, dock_area, dock_scope, dock_tab_bar,
+        DockArea, DockAreaApi, DockAreaLayout, DockBackTarget, DockDropIndicator, DockFloatOptions,
+        DockFloating, DockFloatingMode, DockFloatingOptions, DockFloatingWindow,
+        DockFloatingWindowInfo, DockFloatingWindowOptions, DockLayout, DockNode, DockPanel,
+        DockPanelOptions, DockPlacement, DockTab, DockTabBarSplitBehavior, DockTitleBarOptions,
+        PanelId, dock_area, dock_scope, dock_tab_bar,
     },
     title_bar,
 };
@@ -2589,4 +2590,366 @@ fn native_floating_ignores_parent_close_and_removes_on_close_press() {
         .wait_for("text:State Center=h([*a])")
         .unwrap();
     app_close_press.wait_for("text:Removed b").unwrap();
+}
+
+// --- Dock-target constraints: `dockable: false` and `allowed_docks` ---------
+
+#[component]
+fn DockableFalseApp() -> impl IntoElement {
+    let mut initial =
+        DockAreaLayout::new(DockLayout::h_split().child(DockLayout::tabs().panel("a"), None));
+    initial = initial.with_floating(
+        DockFloatingWindow::new(DockLayout::tabs().panel("tool"))
+            .with_id("float-tool")
+            .with_bounds(Bounds::new(
+                point(px(420.0), px(40.0)),
+                size(px(260.0), px(180.0)),
+            )),
+    );
+    let layout = signal(initial);
+    let area = component_ref::<DockArea>();
+    let float_opts = DockFloating::Options(
+        DockFloatingOptions::enabled()
+            .with_mode(DockFloatingMode::Inline)
+            .with_window_drag_redock(true),
+    );
+
+    view()
+        .flex_col()
+        .child(
+            view().w(px(800.0)).h(px(400.0)).child(
+                dock_area()
+                    .dock_id("dock-a")
+                    .layout(move || layout.get())
+                    .panels(vec![
+                        DockPanelOptions::new("a"),
+                        DockPanelOptions::new("tool").with_dockable(false),
+                    ])
+                    .floating(float_opts)
+                    .tab_bar_class("flex-row h-6")
+                    .render_tab(|tab: &DockTab| {
+                        view()
+                            .test_id(&format!("tab-{}", tab.panel))
+                            .w(px(80.0))
+                            .h(px(24.0))
+                            .child(text(format!("Tab {}", tab.panel)))
+                    })
+                    .render_panel(|p: &DockPanel| {
+                        view().flex_1().child(text(format!("Panel {}", p.id)))
+                    })
+                    .render_drop_indicator(|drop: &DockDropIndicator| {
+                        view()
+                            .test_id("drop-indicator")
+                            .flex_1()
+                            .child(text(format!("Drop {:?}", drop.side)))
+                    })
+                    .on_layout_change(move |n: &DockAreaLayout| layout.set(n.clone()))
+                    .component_ref(&area)
+                    .size_full(),
+            ),
+        )
+        .child(text(move || {
+            format!("State {}", layout_summary(&layout.get()))
+        }))
+        .child(
+            view()
+                .flex_row()
+                .child(
+                    view()
+                        .test_id("dock-panel")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || {
+                            if let Some(api) = area.api::<DockAreaApi>() {
+                                api.dock_panel("tool".into(), None);
+                            }
+                        }),
+                )
+                .child(
+                    view()
+                        .test_id("dock-panel-left")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || {
+                            if let Some(api) = area.api::<DockAreaApi>() {
+                                api.dock_panel(
+                                    "tool".into(),
+                                    Some(DockBackTarget::Placement(DockPlacement::Left)),
+                                );
+                            }
+                        }),
+                )
+                .child(
+                    view()
+                        .test_id("dock-win")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || {
+                            if let Some(api) = area.api::<DockAreaApi>() {
+                                api.dock_window("float-tool".into(), None);
+                            }
+                        }),
+                )
+                .child(
+                    view()
+                        .test_id("add-tool")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || {
+                            if let Some(api) = area.api::<DockAreaApi>() {
+                                api.add_panel("tool".into(), Some(DockPlacement::Center), None);
+                            }
+                        }),
+                ),
+        )
+}
+
+#[test]
+fn dockable_false_blocks_drag_highlights_drops_and_programmatic_docking() {
+    let mut app = start_web(
+        nsh_testing::windowed_root::<DockableFalseApp>(),
+        800.0,
+        500.0,
+    );
+    let expected = "State Center=[*a] Float=float-tool:[*tool]:";
+    app.wait_for(&format!("text:{expected}")).unwrap();
+
+    // 1. Dragging `tool`'s tab over the center of the main DockArea shows no drop indicator and does not dock.
+    let tab_tool = bounds_of(&app, "tab-tool").center();
+    app.drag_and_hold(
+        "id:tab-tool",
+        point(px(200.0) - tab_tool.x, px(200.0) - tab_tool.y),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(80)).unwrap();
+    assert!(
+        !app.shows("Drop "),
+        "dockable:false tab drag must not show a drop indicator; texts={:?}",
+        app.screen().texts()
+    );
+    app.drop_held().unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    assert!(
+        app.shows(expected),
+        "dockable:false tab drop must not dock; texts={:?}",
+        app.screen().texts()
+    );
+
+    // 2. Dragging the floating window header over the main DockArea shows no drop indicator and does not dock.
+    let header = bounds_of(&app, "floating-header-float-tool").center();
+    app.drag_and_hold(
+        "id:floating-header-float-tool",
+        point(px(200.0) - header.x, px(200.0) - header.y),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(80)).unwrap();
+    assert!(
+        !app.shows("Drop "),
+        "dockable:false header drag must not show a drop indicator; texts={:?}",
+        app.screen().texts()
+    );
+    app.drop_held().unwrap();
+    // Moving the floating window updates its bounds without docking `tool`.
+    let after_move = "State Center=h([*a]) Float=float-tool:[*tool]:Normal";
+    app.wait_for(&format!("text:{after_move}")).unwrap();
+
+    // 3. Programmatic dockPanel, dockWindow, and addPanel are all rejected.
+    app.press("id:dock-panel").unwrap();
+    app.press("id:dock-panel-left").unwrap();
+    app.press("id:dock-win").unwrap();
+    app.press("id:add-tool").unwrap();
+    app.wait(std::time::Duration::from_millis(80)).unwrap();
+    assert!(
+        app.shows(after_move),
+        "dockable:false panel must reject programmatic docking; texts={:?}",
+        app.screen().texts()
+    );
+}
+
+#[component]
+fn AllowedDocksApp() -> impl IntoElement {
+    let mut left_initial =
+        DockAreaLayout::new(DockLayout::h_split().child(DockLayout::tabs().panel("a"), None));
+    left_initial = left_initial.with_floating(
+        DockFloatingWindow::new(DockLayout::tabs().panel("tool"))
+            .with_id("float-tool")
+            .with_bounds(Bounds::new(
+                point(px(40.0), px(220.0)),
+                size(px(220.0), px(110.0)),
+            )),
+    );
+    let left_layout = signal(left_initial);
+    let right_layout = signal(DockAreaLayout::new(
+        DockLayout::h_split().child(DockLayout::tabs().panel("x"), None),
+    ));
+    let left_area = component_ref::<DockArea>();
+    let right_area = component_ref::<DockArea>();
+
+    let panels = vec![DockPanelOptions::new("tool").with_allowed_docks(["dock-a"])];
+    let float_opts = DockFloating::Options(
+        DockFloatingOptions::enabled()
+            .with_mode(DockFloatingMode::Inline)
+            .with_window_drag_redock(true),
+    );
+
+    view()
+        .flex_col()
+        .child(
+            view()
+                .flex_row()
+                .w(px(800.0))
+                .h(px(340.0))
+                .child(
+                    view().w(px(400.0)).h(px(340.0)).child(
+                        dock_area()
+                            .group("ws-allowed")
+                            .dock_id("dock-a")
+                            .compact(Some(false))
+                            .layout(move || left_layout.get())
+                            .panels(panels.clone())
+                            .floating(float_opts.clone())
+                            .tab_bar_class("flex-row h-6")
+                            .render_tab(|tab: &DockTab| {
+                                view()
+                                    .test_id(&format!("tab-{}", tab.panel))
+                                    .w(px(80.0))
+                                    .h(px(24.0))
+                                    .child(text(format!("Tab {}", tab.panel)))
+                            })
+                            .render_panel(|p: &DockPanel| {
+                                view().flex_1().child(text(format!("Panel {}", p.id)))
+                            })
+                            .render_drop_indicator(|drop: &DockDropIndicator| {
+                                view()
+                                    .test_id("drop-indicator-a")
+                                    .flex_1()
+                                    .child(text(format!("DropA {:?}", drop.side)))
+                            })
+                            .on_layout_change(move |n: &DockAreaLayout| left_layout.set(n.clone()))
+                            .component_ref(&left_area)
+                            .size_full(),
+                    ),
+                )
+                .child(
+                    view().w(px(400.0)).h(px(340.0)).child(
+                        dock_area()
+                            .group("ws-allowed")
+                            .dock_id("dock-b")
+                            .compact(Some(false))
+                            .layout(move || right_layout.get())
+                            .panels(panels)
+                            .floating(float_opts)
+                            .tab_bar_class("flex-row h-6")
+                            .render_tab(|tab: &DockTab| {
+                                view()
+                                    .test_id(&format!("tab-{}", tab.panel))
+                                    .w(px(80.0))
+                                    .h(px(24.0))
+                                    .child(text(format!("Tab {}", tab.panel)))
+                            })
+                            .render_panel(|p: &DockPanel| {
+                                view().flex_1().child(text(format!("Panel {}", p.id)))
+                            })
+                            .render_drop_indicator(|drop: &DockDropIndicator| {
+                                view()
+                                    .test_id("drop-indicator-b")
+                                    .flex_1()
+                                    .child(text(format!("DropB {:?}", drop.side)))
+                            })
+                            .on_layout_change(move |n: &DockAreaLayout| right_layout.set(n.clone()))
+                            .component_ref(&right_area)
+                            .size_full(),
+                    ),
+                ),
+        )
+        .child(text(move || {
+            format!(
+                "A=[{}] B=[{}]",
+                layout_summary(&left_layout.get()),
+                layout_summary(&right_layout.get())
+            )
+        }))
+        .child(
+            view()
+                .flex_row()
+                .child(
+                    view()
+                        .test_id("add-to-b")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || {
+                            if let Some(api) = right_area.api::<DockAreaApi>() {
+                                api.add_panel("tool".into(), Some(DockPlacement::Center), None);
+                            }
+                        }),
+                )
+                .child(
+                    view()
+                        .test_id("dock-to-a")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || {
+                            if let Some(api) = left_area.api::<DockAreaApi>() {
+                                api.dock_panel("tool".into(), None);
+                            }
+                        }),
+                ),
+        )
+}
+
+#[test]
+fn allowed_docks_permits_listed_dock_a_and_rejects_dock_b() {
+    let mut app = start_web(
+        nsh_testing::windowed_root::<AllowedDocksApp>(),
+        800.0,
+        440.0,
+    );
+    let initial = "A=[Center=[*a] Float=float-tool:[*tool]:] B=[Center=[*x]]";
+    app.wait_for(&format!("text:{initial}")).unwrap();
+
+    // 1. Dragging `tool` over `dock-b` (x=600, y=120) must NOT show DropB and must NOT drop into `dock-b`.
+    let tab_tool = bounds_of(&app, "tab-tool").center();
+    app.drag_and_hold(
+        "id:tab-tool",
+        point(px(600.0) - tab_tool.x, px(120.0) - tab_tool.y),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(80)).unwrap();
+    assert!(
+        !app.shows("DropB"),
+        "dock-b must not highlight for allowed_docks=[dock-a]; texts={:?}",
+        app.screen().texts()
+    );
+    app.drop_held().unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    assert!(
+        app.shows(initial),
+        "dropping onto disallowed dock-b must leave layout unchanged; texts={:?}",
+        app.screen().texts()
+    );
+
+    // 2. Programmatic addPanel onto `dock-b` is rejected.
+    app.press("id:add-to-b").unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    assert!(
+        app.shows(initial),
+        "programmatic addPanel onto disallowed dock-b must be rejected; texts={:?}",
+        app.screen().texts()
+    );
+
+    // 3. Dragging `tool` onto `dock-a`'s center (x=200, y=150) highlights DropA and docks into `dock-a`.
+    let tab_tool = bounds_of(&app, "tab-tool").center();
+    app.drag_and_hold(
+        "id:tab-tool",
+        point(px(200.0) - tab_tool.x, px(150.0) - tab_tool.y),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("DropA None").unwrap();
+    app.drop_held().unwrap();
+    app.wait_for("text:A=[Center=h([a *tool])] B=[Center=[*x]]")
+        .unwrap();
 }

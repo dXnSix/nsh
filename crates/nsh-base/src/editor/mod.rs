@@ -44,6 +44,7 @@ mod view;
 pub use completion::{
     EditorCompletionAcceptEvent, EditorCompletionItem, EditorCompletionKind,
     EditorCompletionRequest, EditorCompletionTrigger, EditorInlineCompletionRequest,
+    EditorInsertTextFormat,
 };
 pub use data::{
     EditorBlock, EditorBlockPlacement, EditorDecoration, EditorDiagnostic,

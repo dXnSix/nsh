@@ -25,11 +25,12 @@
 //! Accepting replaces the item's `range` (default: the query) with its
 //! `insertText` (default its label) as one undo step at the primary caret,
 //! and at every other caret preceded by the same text, as VS Code does; a
-//! caret preceded by something else is left as it is. An item of kind
-//! `snippet` is inserted as its LSP snippet: its placeholders are expanded
-//! and the first is selected, Tab and Shift+Tab walk them (`snippet.rs`),
-//! and Escape or an edit outside them ends the walk. Other items go in as
-//! their text is.
+//! caret preceded by something else is left as it is. An item whose
+//! `insertTextFormat` is `snippet` (or whose `insertTextFormat` is omitted
+//! and whose `kind` is `snippet`) is inserted as its LSP snippet: its
+//! placeholders are expanded and the first is selected, Tab and Shift+Tab
+//! walk them (`snippet.rs`), and Escape or an edit outside them ends the
+//! walk. Other items go in as their text is.
 
 use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
 
@@ -99,6 +100,21 @@ pub struct EditorCompletionItem {
     /// to the caret).
     #[prop(skip_none)]
     pub range: Option<EditorRange>,
+    /// Controls whether `insertText` is expanded as an LSP snippet (default
+    /// `"plainText"`, or `"snippet"` when `kind` is `"snippet"`).
+    #[prop(skip_none)]
+    pub insert_text_format: Option<EditorInsertTextFormat>,
+}
+
+/// Controls whether a completion item's `insertText` is inserted as plain text
+/// or expanded as an LSP snippet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PropEnum)]
+pub enum EditorInsertTextFormat {
+    /// Insert `insertText` verbatim as plain text.
+    PlainText,
+    /// Parse and expand `insertText` as an LSP snippet (placeholders and `$0`
+    /// final cursor stop).
+    Snippet,
 }
 
 impl EditorCompletionItem {
@@ -1156,8 +1172,10 @@ impl Ed {
                 .insert_text
                 .clone()
                 .unwrap_or_else(|| item.label.clone());
-            let snippet = (item.kind == Some(EditorCompletionKind::Snippet))
-                .then(|| snippet::Parsed::parse(text.as_ref()));
+            let is_snippet = item.insert_text_format == Some(EditorInsertTextFormat::Snippet)
+                || (item.insert_text_format.is_none()
+                    && item.kind == Some(EditorCompletionKind::Snippet));
+            let snippet = is_snippet.then(|| snippet::Parsed::parse(text.as_ref()));
             let edits = match &snippet {
                 Some(parsed) => vec![(range.clone(), parsed.text.clone())],
                 None => completion_edits(&st, range.clone(), text.as_ref()),
@@ -2075,6 +2093,27 @@ mod tests {
         assert_eq!(
             st.buffer.text(),
             r#"<View class="hover:bg-surface-panel1" />"#
+        );
+    }
+
+    #[test]
+    fn completion_item_declares_insert_text_format_in_ts() {
+        let declarations = nsh_core::element::declarations(&crate::registry(), &[]);
+        assert!(
+            declarations
+                .contains(r#"export type EditorInsertTextFormat = "plainText" | "snippet";"#),
+            "EditorInsertTextFormat type missing or mismatched in declarations"
+        );
+        let iface = declarations
+            .split_once("export interface EditorCompletionItem")
+            .expect("EditorCompletionItem interface must be declared")
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(
+            iface.contains("insertTextFormat?: EditorInsertTextFormat"),
+            "{iface}"
         );
     }
 }

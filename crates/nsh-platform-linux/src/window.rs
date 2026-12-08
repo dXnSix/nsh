@@ -1256,7 +1256,8 @@ fn update_header(surface: &Rc<Surface>, id: NodeId) {
     if let Some(bar) = window.titlebar().and_downcast::<gtk::HeaderBar>() {
         bar.set_decoration_layout(Some(&layout));
     }
-    let controls = if want == Header::Hidden {
+    let frameless = a.frame == Some(WindowFrameStyle::None);
+    let controls = if want == Header::Hidden && !frameless {
         let existing = surface
             .windows
             .borrow()
