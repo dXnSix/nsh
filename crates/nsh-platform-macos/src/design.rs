@@ -176,13 +176,15 @@ pub(crate) fn start(mtm: MainThreadMarker) {
     });
     ACTIVE.store(true, Ordering::Relaxed);
     treat_app(mtm);
-    // The windows: found, made unseen and reported, from the main thread.
-    std::thread::spawn(|| {
-        loop {
-            std::thread::sleep(Duration::from_millis(50));
-            dispatch2::DispatchQueue::main().exec_async(tick);
-        }
-    });
+    // Initial empty report; all subsequent updates are event-driven via
+    // `report_now()` / `set_window_live` (zero idle wakeups so App Nap works).
+    dispatch2::DispatchQueue::main().exec_async(tick);
+}
+
+/// Tells the tool at once when a design window opens, closes, resizes, or
+/// changes live state (event-driven, zero idle polling).
+pub(crate) fn report_now() {
+    tick();
 }
 
 thread_local! {
@@ -201,6 +203,10 @@ thread_local! {
     /// loop of its own, which takes the drags and the release from the
     /// app's event queue.
     static TRACKING: Cell<bool> = const { Cell::new(false) };
+    /// Coalesced one-shot retry counter when a newly live window's `CAContext`
+    /// has not been assigned by Core Animation's first commit yet.
+    static CONTEXT_RETRY_ARMED: Cell<bool> = const { Cell::new(false) };
+    static CONTEXT_RETRIES: Cell<u8> = const { Cell::new(0) };
 }
 
 /// Whether design window `id` is an offscreen picture-pool window (`picture:*`)
@@ -274,6 +280,7 @@ pub(crate) fn name_window(window: &NSWindow, id: &str) {
     if is_pool_window(id) || !is_window_live(id) {
         window.orderOut(None);
     }
+    tick();
 }
 
 /// Immediately orders out any main window (regardless of dimensions) and any
@@ -331,13 +338,14 @@ fn unseen(window: &NSWindow) {
     window.setAlphaValue(alpha);
     window.setIgnoresMouseEvents(true);
     window.setHasShadow(false);
-    // NSStatusWindowLevel.
-    window.setLevel(25);
+    // NSFloatingWindowLevel (3): sits above Studio's normal window so macOS
+    // keeps its display link ticking while Studio is active, without claiming
+    // system-wide NSStatusWindowLevel (25) or CanJoinAllSpaces / FullScreenAuxiliary
+    // across every other Space and full-screen app.
+    window.setLevel(3);
     window.setCollectionBehavior(
-        objc2_app_kit::NSWindowCollectionBehavior::CanJoinAllSpaces
-            | objc2_app_kit::NSWindowCollectionBehavior::Transient
-            | objc2_app_kit::NSWindowCollectionBehavior::IgnoresCycle
-            | objc2_app_kit::NSWindowCollectionBehavior::FullScreenAuxiliary,
+        objc2_app_kit::NSWindowCollectionBehavior::Transient
+            | objc2_app_kit::NSWindowCollectionBehavior::IgnoresCycle,
     );
     window.orderFrontRegardless();
 }
@@ -351,6 +359,7 @@ fn tick() {
     };
     sync_windows(mtm);
     let mut shown = Vec::new();
+    let mut waiting_for_context = false;
     for window in NSApplication::sharedApplication(mtm).windows().iter() {
         let Some(id) = id_of(&window) else {
             continue;
@@ -380,6 +389,7 @@ fn tick() {
             }
         }
         let Some(context) = context_id(&content).filter(|c| *c != 0) else {
+            waiting_for_context = true;
             continue;
         };
         let size = content.frame().size;
@@ -393,6 +403,17 @@ fn tick() {
         });
     }
     core::report(&shown);
+    if waiting_for_context {
+        if !CONTEXT_RETRY_ARMED.replace(true) && CONTEXT_RETRIES.get() < 30 {
+            CONTEXT_RETRIES.set(CONTEXT_RETRIES.get() + 1);
+            crate::surface::after(FRAME_MS, || {
+                CONTEXT_RETRY_ARMED.set(false);
+                tick();
+            });
+        }
+    } else {
+        CONTEXT_RETRIES.set(0);
+    }
 }
 
 /// The Core Animation context of `content`'s layer, which another process
@@ -577,6 +598,7 @@ fn set_window_live(mtm: MainThreadMarker, id: &str, active: bool) {
         return;
     }
     if active {
+        CONTEXT_RETRIES.set(0);
         LIVE_WINDOWS.with_borrow_mut(|live| {
             live.insert(id.to_owned());
         });
@@ -666,6 +688,7 @@ fn input(mtm: MainThreadMarker, message: &Value) {
                 .max(1.0);
             if (width, height) != (frame.size.width, frame.size.height) {
                 window.setContentSize(NSSize::new(width, height));
+                tick();
             }
         }
     }

@@ -1029,20 +1029,13 @@ pub(crate) fn invalidate(hwnd: HWND) {
     }
 }
 
-/// True when `hwnd` is visible and neither it nor its root window is minimized.
+/// True when `hwnd` is visible, uncloaked (`DWMWA_CLOAKED == 0`), and neither
+/// it nor its root window is minimized.
 pub(crate) fn is_paintable(hwnd: HWND) -> bool {
     if hwnd.is_invalid() {
         return false;
     }
-    // SAFETY: plain window state queries on a handle.
-    unsafe {
-        if !IsWindowVisible(hwnd).as_bool() {
-            return false;
-        }
-        let root = GetAncestor(hwnd, GA_ROOT);
-        let check = if root.is_invalid() { hwnd } else { root };
-        !IsIconic(check).as_bool()
-    }
+    crate::gfx::composed(hwnd)
 }
 
 /// A UI thread that runs closures posted from other threads: its

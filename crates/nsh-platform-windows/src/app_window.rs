@@ -266,12 +266,14 @@ const RETIRED_SWAP_TTL: std::time::Duration = std::time::Duration::from_millis(4
 const MAX_RETIRED_SWAPS: usize = 4;
 
 /// Releases expired retired design-mode swap chains on `surface`'s windows.
+/// Returns `true` if any retired swap chains still remain within their TTL.
 #[cfg(feature = "dev")]
-pub(crate) fn gc_retired_swaps(surface: &Surface) {
+pub(crate) fn gc_retired_swaps(surface: &Surface) -> bool {
     let now = std::time::Instant::now();
     let Ok(windows) = surface.windows.try_borrow() else {
-        return;
+        return false;
     };
+    let mut remaining = false;
     for window in windows.iter() {
         let Ok(mut retired) = window.retired_swaps.try_borrow_mut() else {
             continue;
@@ -282,7 +284,11 @@ pub(crate) fn gc_retired_swaps(surface: &Surface) {
         {
             retired.pop_front();
         }
+        if !retired.is_empty() {
+            remaining = true;
+        }
     }
+    remaining
 }
 
 /// The window F11 takes to full screen or back: the one the key went to
@@ -904,17 +910,15 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     let design_active = crate::design::active();
     #[cfg(not(feature = "dev"))]
     let design_active = false;
-    // In design mode, offscreen pool windows (`picture:*`) are never
-    // composited. Non-pool design windows drop their GDI redirection bitmap at
-    // creation (`WS_EX_NOREDIRECTIONBITMAP`) so they can compose cleanly when
-    // live, while only `MOUNT_WINDOW` pre-allocates `Composition::new(hwnd)`
-    // (other non-pool windows allocate it lazily on `live: active: true`).
+    // In design mode, ALL design windows drop their GDI redirection bitmap at
+    // creation (`WS_EX_NOREDIRECTIONBITMAP`) so neither offscreen pool windows
+    // (`picture:*`) nor live windows allocate DWM GDI redirection surfaces.
+    // Only non-pool windows may attach DirectComposition (`MOUNT_WINDOW`
+    // eagerly; other non-pool windows lazily on `live: active: true`).
     #[cfg(feature = "dev")]
     let design_composed = design_active && !crate::design::is_pool_window(&options.id);
-    #[cfg(not(feature = "dev"))]
-    let design_composed = false;
     let composed = if design_active {
-        design_composed
+        true
     } else {
         resolved.transparent
             || crate::shell::system_backdrop(resolved.backdrop) != Backdrop::None
@@ -1178,13 +1182,14 @@ fn first_show(surface: &Rc<Surface>, window: &Rc<AppWindow>) {
     let cloaked_design = false;
     #[cfg(feature = "dev")]
     if cloaked_design {
+        // Keep pool windows (`picture:*`) and non-live design windows completely
+        // hidden (`WS_VISIBLE == 0`) AND cloaked (`DWMWA_CLOAK = 1`) so DWM
+        // never tracks or composites them until `activate_design_live` runs.
         crate::gfx::set_cloaked(window.hwnd, true);
+        report_now(surface, window);
+        return;
     }
     crate::window::show(window.hwnd);
-    #[cfg(feature = "dev")]
-    if cloaked_design {
-        crate::gfx::set_cloaked(window.hwnd, true);
-    }
     if focus && !cloaked_design {
         crate::shell::request(window.hwnd, &WindowRequest::Focus);
     }
@@ -1497,6 +1502,8 @@ pub(crate) fn activate_design_live(surface: &Rc<Surface>, id: NodeId) {
     if !window.is_opened() && !window.closed.get() && !window.hidden.get() {
         first_show(surface, &window);
     }
+    // Show the HWND (`SW_SHOWNOACTIVATE`) strictly while live and uncloak it.
+    crate::window::show(window.hwnd);
     crate::gfx::set_cloaked(window.hwnd, false);
     if let Ok(swap) = window.swap.try_borrow()
         && let Some(chain) = swap.as_ref()
@@ -1513,27 +1520,34 @@ pub(crate) fn activate_design_live(surface: &Rc<Surface>, id: NodeId) {
     surface.ensure_ticking();
 }
 
-/// Re-cloaks `MOUNT_WINDOW` when leaving live interactive compositing, clears
-/// any cropped live viewport (retiring its swap chain cleanly), and wakes the
-/// ticker so `DwmFlush()` parks immediately.
+/// Re-cloaks and hides `MOUNT_WINDOW` (`WS_VISIBLE == 0`) when leaving live
+/// interactive compositing, clears any cropped live viewport, detaches &
+/// retires its shared swap chain (`base.SetContent(None)` + `Commit()`), and
+/// wakes the ticker so `DwmFlush()` parks immediately.
 #[cfg(feature = "dev")]
 pub(crate) fn deactivate_design_live(surface: &Rc<Surface>, id: NodeId) {
     let Some(window) = get(surface, id) else {
         return;
     };
     crate::gfx::set_cloaked(window.hwnd, true);
-    let had_viewport = window.viewport.take().is_some();
-    let had_presented = window.presented_viewport.take().is_some();
-    if (had_viewport || had_presented)
-        && let Ok(mut swap) = window.swap.try_borrow_mut()
-        && swap.as_ref().is_some_and(|s| s.shared_handle().is_some())
+    // SAFETY: plain hide on a window of this thread; clears `WS_VISIBLE` so
+    // DWM drops the window from active visible desktop tracking while idle.
+    let _ = unsafe { ShowWindow(window.hwnd, SW_HIDE) };
+    let _ = window.viewport.take();
+    let _ = window.presented_viewport.take();
+    if let Ok(mut swap) = window.swap.try_borrow_mut()
         && let Some(old) = swap.take()
+        && old.shared_handle().is_some()
         && let Ok(mut retired) = window.retired_swaps.try_borrow_mut()
     {
         while retired.len() >= MAX_RETIRED_SWAPS {
             retired.pop_front();
         }
         retired.push_back((old, std::time::Instant::now()));
+        crate::design::schedule_retired_swap_gc();
+    }
+    if let Some(c) = window.composition.borrow().as_ref() {
+        c.release_surfaces();
     }
     window.damage.whole();
     crate::window::wake_ticker(surface.hwnd());
@@ -1616,6 +1630,7 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
             retired.pop_front();
         }
         retired.push_back((old, std::time::Instant::now()));
+        crate::design::schedule_retired_swap_gc();
     }
     #[cfg(feature = "dev")]
     let prev_shared = window
@@ -2146,6 +2161,10 @@ fn destroy(surface: &Surface, window: &AppWindow) {
     window.placed.borrow_mut().clear();
     window.composed.borrow_mut().clear();
     release_surface(window);
+    #[cfg(feature = "dev")]
+    if let Ok(mut retired) = window.retired_swaps.try_borrow_mut() {
+        retired.clear();
+    }
     crate::file_drop::window_closing(surface, window.hwnd);
     crate::box_none::forget(window.hwnd);
     // SAFETY: plain calls on a window of this thread, if it is still there
@@ -2154,6 +2173,10 @@ fn destroy(surface: &Surface, window: &AppWindow) {
         if IsWindow(Some(window.hwnd)).as_bool() {
             let _ = DestroyWindow(window.hwnd);
         }
+    }
+    #[cfg(feature = "dev")]
+    if crate::design::active() {
+        crate::design::report_now();
     }
 }
 
