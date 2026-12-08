@@ -151,6 +151,36 @@ fn is_windows_symbol_limit_error(stderr: &str) -> bool {
                 || lower.contains("library limit")))
 }
 
+/// Whether Cargo failed because a generated `.nsh/rust/Cargo.lock` pins a
+/// stale patch version (for example `getrandom 0.4.3`) that now conflicts with
+/// a newly raised minimum requirement (for example `getrandom 0.4.4`).
+fn is_stale_lockfile_conflict(stderr: &str) -> bool {
+    stderr.contains("failed to select a version for")
+        && stderr.contains("all possible versions conflict with previously selected packages")
+        && stderr.contains("(locked to ")
+}
+
+/// Runs `cmd` against the generated workspace `workspace`. If Cargo fails due
+/// to a stale generated `Cargo.lock` conflict, removes that generated lockfile
+/// and retries once so Cargo re-resolves cleanly.
+fn run_workspace_cargo(workspace: &Path, cmd: &mut Command, what: &str) -> anyhow::Result<()> {
+    match ui::cargo(cmd, what) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if is_stale_lockfile_conflict(&format!("{error:#}"))
+                && workspace.join("Cargo.lock").is_file()
+                && fs::remove_file(workspace.join("Cargo.lock")).is_ok() =>
+        {
+            ui::note(format!(
+                "refreshed stale generated lockfile {}",
+                ui::path(&workspace.join("Cargo.lock"))
+            ));
+            ui::cargo(cmd, what)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// The generated workspace's [`DESIGN_PROFILE`]: light optimization with no
 /// debug info, built again on every change to the app's Rust code, so without
 /// LTO and incremental, in its own `target/design`, apart from the `release`
@@ -5446,7 +5476,7 @@ opt-level = \"s\"
             ui::debug(format!("{what}: built already ({})", ui::path(&path)));
             return Ok(path);
         }
-        if let Err(error) = ui::cargo(&mut cmd, what) {
+        if let Err(error) = run_workspace_cargo(workspace, &mut cmd, what) {
             if design_dylib_enabled() && is_windows_symbol_limit_error(&format!("{error:#}")) {
                 return Err(error.context(
                     "NSH_DESIGN_DYLIB=1 hit the Windows PE/COFF 65,535 exported-symbols limit; \
@@ -5823,7 +5853,7 @@ opt-level = \"s\"
             .arg("--release")
             .args(build.extra)
             .env("CARGO_TARGET_DIR", self.target_dir()?);
-        if let Err(error) = ui::cargo(&mut cmd, build.what) {
+        if let Err(error) = run_workspace_cargo(build.workspace, &mut cmd, build.what) {
             if RESTARTED.load(std::sync::atomic::Ordering::Relaxed) {
                 self.wait_after(&error)?;
                 return Err(Restart.into());
@@ -11840,6 +11870,24 @@ mod stale_nsh_core_tests {
         assert!(found.dynamic_by_name);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_lockfile_conflict_detector_matches_getrandom_conflict_and_ignores_unrelated_errors() {
+        let getrandom_err = "\
+error: failed to select a version for `getrandom`.\n\
+    ... required by package `zip v9.9.0`\n\
+versions that meet the requirements `^0.4` (locked to 0.4.3) are: 0.4.3\n\
+all possible versions conflict with previously selected packages\n\
+  previously selected package `getrandom v0.4.4`\n\
+failed to select a version for `getrandom` which could resolve this conflict";
+        assert!(super::is_stale_lockfile_conflict(getrandom_err));
+        assert!(!super::is_stale_lockfile_conflict(
+            "error: failed to select a version for `foo`.\nversions that meet `^1` are: 1.0.0"
+        ));
+        assert!(!super::is_stale_lockfile_conflict(
+            "error[E0425]: cannot find value `x` in this scope"
+        ));
     }
 
     /// Native release runners register only the parts reached by `NativeUse`
