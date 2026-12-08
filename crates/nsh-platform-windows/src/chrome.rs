@@ -145,10 +145,30 @@ struct Bar {
     icons: MenuIcons,
 }
 
+/// Where a context menu opens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PopupAt {
+    /// At the current cursor position (`GetCursorPos`).
+    Cursor,
+    /// In the target window's client points (scaled and converted via `ClientToScreen`).
+    Client(f32, f32),
+    /// Already in physical screen pixels (e.g. a tray icon's position).
+    Screen(POINT),
+}
+
+impl PopupAt {
+    fn from_client(at: Option<(f32, f32)>) -> Self {
+        match at {
+            Some((x, y)) => Self::Client(x, y),
+            None => Self::Cursor,
+        }
+    }
+}
+
 /// A context menu: its items and where it shows.
 pub(crate) struct Popup {
     items: Arc<[MenuItem]>,
-    at: Option<(f32, f32)>,
+    at: PopupAt,
     /// `at` is the menu's top-end corner rather than its top-start one: it
     /// opens towards the left (a right-to-left layout's, anchored to a
     /// view's bottom-end corner).
@@ -220,7 +240,7 @@ impl Chrome {
     pub(crate) fn app_popup(&self, items: Arc<[MenuItem]>, at: Option<(f32, f32)>) -> Popup {
         Popup {
             items,
-            at,
+            at: PopupAt::from_client(at),
             end: false,
             actions: Vec::new(),
             area: self.context_area.take(),
@@ -756,7 +776,7 @@ fn popup_local(
         hwnd,
         Popup {
             items: items.into(),
-            at,
+            at: PopupAt::from_client(at),
             end,
             actions,
             area: None,
@@ -766,16 +786,16 @@ fn popup_local(
     );
 }
 
-/// Shows the tray icon's menu at `at` (in the window's points): its items
+/// Shows the tray icon's menu at `at` (in physical screen pixels): its items
 /// are reported as the app's context menus' are.
-pub(crate) fn popup_tray(surface: &Surface, items: Arc<[MenuItem]>, at: (f32, f32)) {
+pub(crate) fn popup_tray(surface: &Surface, items: Arc<[MenuItem]>, at: POINT) {
     surface.chrome.context_area.take();
     popup(
         surface,
         surface.hwnd(),
         Popup {
             items,
-            at: Some(at),
+            at: PopupAt::Screen(at),
             end: false,
             actions: Vec::new(),
             area: None,
@@ -2748,6 +2768,32 @@ fn close_by_menu(hwnd: HWND) {
     let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
 }
 
+/// Resolves a popup anchor into physical screen pixels.
+///
+/// - [`PopupAt::Screen`] is already in physical screen pixels and is returned
+///   unchanged without consulting the target window's DPI scale or origin.
+/// - [`PopupAt::Client`] scales logical client points by `scale()` and converts
+///   them through `client_to_screen`.
+/// - [`PopupAt::Cursor`] queries `cursor_pos()`.
+fn resolve_popup_point(
+    at: PopupAt,
+    scale: impl FnOnce() -> f32,
+    client_to_screen: impl FnOnce(POINT) -> POINT,
+    cursor_pos: impl FnOnce() -> POINT,
+) -> POINT {
+    match at {
+        PopupAt::Screen(pt) => pt,
+        PopupAt::Client(x, y) => {
+            let scale = scale();
+            client_to_screen(POINT {
+                x: (x * scale).round() as i32,
+                y: (y * scale).round() as i32,
+            })
+        }
+        PopupAt::Cursor => cursor_pos(),
+    }
+}
+
 /// `WM_NSH_MENU`: shows the context menu asked for.
 pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
     let Some(Popup {
@@ -2780,18 +2826,19 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         // goes on them while the menu is open.
         let loads = load_icons(surface, hwnd, icons, &bitmaps);
         surface.chrome.popup_icons.borrow_mut().clear();
-        let mut p = POINT::default();
-        match at {
-            Some((x, y)) => {
-                let scale = scale_of(surface, hwnd);
-                p.x = (x * scale).round() as i32;
-                p.y = (y * scale).round() as i32;
+        let p = resolve_popup_point(
+            at,
+            || scale_of(surface, hwnd),
+            |mut p| {
                 let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut p);
-            }
-            None => {
+                p
+            },
+            || {
+                let mut p = POINT::default();
                 let _ = GetCursorPos(&mut p);
-            }
-        }
+                p
+            },
+        );
         theme_menus(crate::system::dark(surface));
         // The window must be in front for the menu to close when clicking
         // elsewhere; a background app's stays behind (the test agent closes
@@ -4025,5 +4072,61 @@ mod tests {
         // No active owned window and no focused app window: falls back to main.
         assert_eq!(resolve_popup_hwnd(null, main, &windows, None), main);
         assert_eq!(resolve_popup_hwnd(foreign, main, &windows, None), main);
+    }
+
+    #[test]
+    fn resolve_popup_point_preserves_screen_pixels_without_window_conversion() {
+        let screen = POINT { x: 1840, y: 1055 };
+        let resolved = resolve_popup_point(
+            PopupAt::Screen(screen),
+            || panic!("PopupAt::Screen must not query window DPI scale"),
+            |_| panic!("PopupAt::Screen must not call ClientToScreen"),
+            || panic!("PopupAt::Screen must not query cursor position"),
+        );
+        assert_eq!(resolved, screen);
+
+        // Multi-monitor negative screen coordinates are preserved verbatim too.
+        let secondary_monitor = POINT { x: -420, y: 980 };
+        let resolved_secondary = resolve_popup_point(
+            PopupAt::Screen(secondary_monitor),
+            || panic!("PopupAt::Screen must not query window DPI scale"),
+            |_| panic!("PopupAt::Screen must not call ClientToScreen"),
+            || panic!("PopupAt::Screen must not query cursor position"),
+        );
+        assert_eq!(resolved_secondary, secondary_monitor);
+    }
+
+    #[test]
+    fn resolve_popup_point_scales_client_points_and_uses_cursor_fallback() {
+        let mut client_px = None;
+        let resolved = resolve_popup_point(
+            PopupAt::Client(100.4, 20.6),
+            || 1.5,
+            |p| {
+                client_px = Some(p);
+                POINT {
+                    x: p.x + 300,
+                    y: p.y + 120,
+                }
+            },
+            || panic!("PopupAt::Client must not query cursor position"),
+        );
+        assert_eq!(client_px, Some(POINT { x: 151, y: 31 }));
+        assert_eq!(resolved, POINT { x: 451, y: 151 });
+
+        let cursor = POINT { x: 640, y: 480 };
+        let resolved_cursor = resolve_popup_point(
+            PopupAt::Cursor,
+            || panic!("PopupAt::Cursor must not query window DPI scale"),
+            |_| panic!("PopupAt::Cursor must not call ClientToScreen"),
+            || cursor,
+        );
+        assert_eq!(resolved_cursor, cursor);
+
+        assert_eq!(PopupAt::from_client(None), PopupAt::Cursor);
+        assert_eq!(
+            PopupAt::from_client(Some((12.5, 34.0))),
+            PopupAt::Client(12.5, 34.0)
+        );
     }
 }
