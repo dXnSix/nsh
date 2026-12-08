@@ -799,6 +799,7 @@ fn bytecode_of(
         split: false,
         ui_sets: sets.to_vec(),
         development: !release,
+        allow_design_modules: true,
         ..Default::default()
     };
     let bundle = match coverage_root {

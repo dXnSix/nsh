@@ -77,6 +77,12 @@ pub(crate) struct NshPlugin {
     pub(crate) set_assets: Arc<set_assets::SetAssets>,
     /// Optional per-module transform cache for incremental hot rebuilds (`None` in release/one-shot builds).
     pub(crate) transform_cache: Option<Arc<Mutex<TransformCache>>>,
+    /// Allow importing design-only modules (`*.design.{ts,tsx}`, `*.meta.{ts,tsx}`).
+    /// True only for `nsh test` and design-host (`NSH_DESIGN_SOCKET`) builds.
+    pub(crate) allow_design_modules: bool,
+    /// Refuse design-only modules in non-design, non-test builds (`nsh.json`
+    /// `build.strictDesignIsolation`, default `true`).
+    pub(crate) strict_design_isolation: bool,
 }
 
 /// Cached output of `NshPlugin::transform` for one source file in a hot session.
@@ -181,6 +187,33 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| extensions.iter().any(|x| x.eq_ignore_ascii_case(e)))
+}
+
+fn strip_query_and_hash(s: &str) -> &str {
+    let s = s.split_once('?').map_or(s, |(base, _)| base);
+    s.split_once('#').map_or(s, |(base, _)| base)
+}
+
+/// Whether a module specifier or resolved file path names a design-only module
+/// (`*.design.ts`, `*.design.tsx`, `*.meta.ts`, `*.meta.tsx`). Matched ASCII
+/// case-insensitively so Windows case differences cannot bypass the guard.
+pub(crate) fn has_design_extension(spec_or_path: &str) -> bool {
+    let clean = strip_query_and_hash(spec_or_path);
+    let file = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+    let lower = file.to_ascii_lowercase();
+    lower.ends_with(".design.ts")
+        || lower.ends_with(".design.tsx")
+        || lower.ends_with(".meta.ts")
+        || lower.ends_with(".meta.tsx")
+}
+
+/// Whether an extensionless specifier could resolve to a design-only module
+/// (`./Foo.design` -> `Foo.design.ts(x)`, `./Card.meta` -> `Card.meta.ts(x)`).
+fn has_extensionless_design_stem(spec: &str) -> bool {
+    let clean = strip_query_and_hash(spec);
+    let file = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+    let lower = file.to_ascii_lowercase();
+    lower.ends_with(".design") || lower.ends_with(".meta")
 }
 
 /// The family name a font registers under ([`nsh_core::font_family`]).
@@ -464,6 +497,21 @@ impl NshPlugin {
         anyhow!(message)
     }
 
+    fn enforce_design_isolation(&self) -> bool {
+        !self.allow_design_modules && self.strict_design_isolation
+    }
+
+    fn refuse_design_module(&self, importer: Option<&str>, target: &str) -> anyhow::Error {
+        let from = importer
+            .map(|i| format!("{}: ", self.rel(Path::new(i))))
+            .unwrap_or_default();
+        self.refuse(format!(
+            "{from}cannot import design-only module `{target}` in a non-design build: \
+             move design-only registrations to `App.design.ts` or `*.design.ts` \
+             (or set `\"build\": {{ \"strictDesignIsolation\": false }}` in `nsh.json`)"
+        ))
+    }
+
     /// `path` relative to the entry's directory with `/` separators, as
     /// module ids and messages name it on every system (asset URLs:
     /// [`NshPlugin::ship`]).
@@ -606,7 +654,7 @@ impl Plugin for NshPlugin {
 
     async fn resolve_id(
         &self,
-        _cx: &PluginContext,
+        cx: &PluginContext,
         args: &HookResolveIdArgs<'_>,
     ) -> HookResolveIdReturn {
         let spec = args.specifier;
@@ -682,6 +730,15 @@ impl Plugin for NshPlugin {
                 modules.join(", ")
             )));
         }
+        if self.enforce_design_isolation() && has_design_extension(spec) {
+            let clean = strip_query_and_hash(spec);
+            let target = if Path::new(clean).is_absolute() {
+                self.rel(Path::new(clean))
+            } else {
+                spec.to_owned()
+            };
+            return Err(self.refuse_design_module(args.importer, &target));
+        }
         if let Some(file) = spec.strip_suffix(URL_SUFFIX) {
             let path = if Path::new(file).is_absolute() {
                 PathBuf::from(file)
@@ -714,12 +771,39 @@ impl Plugin for NshPlugin {
         {
             return Err(self.refuse(format!("{from}nsh has no module `{spec}`")));
         }
+        if self.enforce_design_isolation() && has_extensionless_design_stem(spec)
+            && let Ok(Ok(resolved)) = cx
+                .resolve(
+                    spec,
+                    args.importer,
+                    Some(rolldown::plugin::PluginContextResolveOptions {
+                        import_kind: args.kind,
+                        is_entry: args.is_entry,
+                        skip_self: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+            && has_design_extension(resolved.id.as_str())
+        {
+            let clean = strip_query_and_hash(resolved.id.as_str());
+            let target = self.rel(Path::new(clean));
+            return Err(self.refuse_design_module(args.importer, &target));
+        }
         Ok(None)
     }
 
     async fn load(&self, _cx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
         if let Some(module) = self.load_set_asset(args.id) {
             return module.map(Some);
+        }
+        if self.enforce_design_isolation()
+            && !args.id.starts_with('\0')
+            && has_design_extension(args.id)
+        {
+            let clean = strip_query_and_hash(args.id);
+            let target = self.rel(Path::new(clean));
+            return Err(self.refuse_design_module(None, &target));
         }
         if let Some(coverage) = &self.coverage
             && let Some(spec) = args.id.strip_prefix('\0')

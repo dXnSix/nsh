@@ -377,6 +377,7 @@ pub(crate) fn compile(entry: &Path, release: bool) -> Result<Built, BuildError> 
 }
 
 /// [`compile`] with a platform's ID for `appInfo()`.
+#[cfg(test)]
 pub(crate) fn compile_with_id(
     entry: &Path,
     release: bool,
@@ -398,7 +399,39 @@ pub(crate) fn compile_with_context(
     if let Some(id) = id {
         info.id = Some(id.to_owned());
     }
-    compile_with(entry, release, split, false, release.into(), info, context)
+    compile_with(
+        entry,
+        release,
+        split,
+        false,
+        release.into(),
+        info,
+        context,
+        false,
+    )
+}
+
+/// [`compile_with_id`] for `nsh test` host runs, where design-only modules
+/// (`*.design.{ts,tsx}`, `*.meta.{ts,tsx}`) are permitted.
+pub(crate) fn compile_with_id_for_test(
+    entry: &Path,
+    release: bool,
+    id: Option<&str>,
+) -> Result<Built, BuildError> {
+    let mut info = AppInfo::default();
+    if let Some(id) = id {
+        info.id = Some(id.to_owned());
+    }
+    compile_with(
+        entry,
+        release,
+        false,
+        false,
+        release.into(),
+        info,
+        None,
+        true,
+    )
 }
 
 /// [`compile`] in release mode for a package of `config`'s app (`split`:
@@ -420,6 +453,7 @@ pub(crate) fn compile_package_with_context(
         true.into(),
         app_info(entry, config),
         Some(context),
+        false,
     )
 }
 
@@ -438,6 +472,7 @@ pub(crate) fn compile_package(
         true.into(),
         app_info(entry, config),
         None,
+        false,
     )
 }
 
@@ -453,6 +488,7 @@ pub(crate) fn compile_split(entry: &Path, release: bool) -> Result<Built, BuildE
         release.into(),
         AppInfo::default(),
         None,
+        false,
     )
 }
 
@@ -472,6 +508,7 @@ pub(crate) fn compile_release(
         strip,
         app_info(entry, config),
         None,
+        false,
     )
 }
 
@@ -489,6 +526,7 @@ pub(crate) fn app_info(entry: &Path, config: &crate::package::AppConfig) -> AppI
     info
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_with(
     entry: &Path,
     release: bool,
@@ -497,6 +535,7 @@ fn compile_with(
     strip: nsh_js::Strip,
     app: AppInfo,
     context: Option<&BuildContext>,
+    allow_design_modules: bool,
 ) -> Result<Built, BuildError> {
     let start = Instant::now();
     let mut bundle = nsh_bundler::bundle(&BundleOptions {
@@ -510,6 +549,7 @@ fn compile_with(
         app_dir: crate::entry::app_dir_override().map(Path::to_path_buf),
         context: context.cloned(),
         validate_output: skip_bytecode,
+        allow_design_modules,
     })?;
     let mut chunk_native_use = std::mem::take(&mut bundle.chunk_native_use);
     // Web packages execute JS source natively in the browser and never ship QuickJS bytecode.
@@ -579,21 +619,23 @@ fn compile_with(
 /// app (source and bytecode) plus the modules, to compute later updates.
 #[cfg(test)]
 pub(crate) fn compile_hot(entry: &Path) -> Result<(Built, nsh_bundler::HotBundle), BuildError> {
-    compile_hot_with_context(entry, None)
+    compile_hot_with_context(entry, None, false)
 }
 
 /// [`compile_hot`] with an explicit [`BuildContext`].
 pub(crate) fn compile_hot_with_context(
     entry: &Path,
     context: Option<&BuildContext>,
+    allow_design_modules: bool,
 ) -> Result<(Built, nsh_bundler::HotBundle), BuildError> {
     let start = Instant::now();
-    let hot = nsh_bundler::bundle_hot_in_with_context(
-        entry,
-        crate::entry::app_dir_override(),
-        &crate::ui_sets(),
-        context,
-    )?;
+    let hot = nsh_bundler::bundle_hot_with_options(&nsh_bundler::HotOptions {
+        entry: entry.to_path_buf(),
+        app_dir: crate::entry::app_dir_override().map(Path::to_path_buf),
+        ui_sets: crate::ui_sets().to_vec(),
+        context: context.cloned(),
+        allow_design_modules,
+    })?;
     finish_hot_build(hot, start)
 }
 
@@ -603,14 +645,18 @@ pub(crate) fn compile_hot_cached_with_context(
     cache: &mut nsh_bundler::HotCache,
     entry: &Path,
     context: Option<&BuildContext>,
+    allow_design_modules: bool,
     changed_files: &[PathBuf],
 ) -> Result<(Built, nsh_bundler::HotBundle), BuildError> {
     let start = Instant::now();
-    let hot = cache.bundle(
-        entry,
-        crate::entry::app_dir_override(),
-        &crate::ui_sets(),
-        context,
+    let hot = cache.bundle_with_options(
+        &nsh_bundler::HotOptions {
+            entry: entry.to_path_buf(),
+            app_dir: crate::entry::app_dir_override().map(Path::to_path_buf),
+            ui_sets: crate::ui_sets().to_vec(),
+            context: context.cloned(),
+            allow_design_modules,
+        },
         changed_files,
     )?;
     finish_hot_build(hot, start)

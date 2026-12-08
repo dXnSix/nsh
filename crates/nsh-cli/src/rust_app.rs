@@ -10839,6 +10839,7 @@ panic = \"abort\"
             Description {
                 nsh: super::VERSION.into(),
                 sets,
+                ..Description::default()
             }
             .to_json()
         };

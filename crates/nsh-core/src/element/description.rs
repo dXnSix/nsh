@@ -578,15 +578,175 @@ impl From<Registry> for SetDescription {
     }
 }
 
+/// A named design-time variant of a Rust ViewModel (`description.json`
+/// `view_models[].design_variants`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ViewModelVariantDescription {
+    /// Stable variant identifier (e.g. `"Empty"`, `"Filled"`).
+    pub id: String,
+    /// Human-readable label (e.g. `"Empty"`, `"Filled"`).
+    pub label: String,
+}
+
+/// Additive metadata for a Rust ViewModel exported by a UI set
+/// (`description.json` `view_models[]`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ViewModelDescription {
+    /// Exported JS/TS class name (e.g. `"OrdersVm"`).
+    pub class_name: String,
+    /// Module specifier exporting the class (e.g. `"app/native"`).
+    pub module: String,
+    /// Optional contract / interface name implemented by this ViewModel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<String>,
+    /// Named design-time variants registered for this ViewModel.
+    #[serde(default)]
+    pub design_variants: Vec<ViewModelVariantDescription>,
+}
+
+impl ViewModelDescription {
+    fn to_value(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("class_name".into(), json!(self.class_name));
+        obj.insert("module".into(), json!(self.module));
+        if let Some(contract) = &self.contract {
+            obj.insert("contract".into(), json!(contract));
+        }
+        obj.insert(
+            "design_variants".into(),
+            Value::Array(
+                self.design_variants
+                    .iter()
+                    .map(|v| json!({ "id": v.id, "label": v.label }))
+                    .collect(),
+            ),
+        );
+        Value::Object(obj)
+    }
+
+    fn from_value(value: &Value, at: &str) -> Result<Self, String> {
+        let vm = object(value, at)?;
+        let contract = match vm.get("contract") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(string(vm, "contract", at)?),
+        };
+        let design_variants = match vm.get("design_variants") {
+            None => Vec::new(),
+            Some(_) => array(vm, "design_variants", at)?
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let at = format!("{at}.design_variants[{i}]");
+                    let v = object(v, &at)?;
+                    Ok(ViewModelVariantDescription {
+                        id: string(v, "id", &at)?,
+                        label: string(v, "label", &at)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+        };
+        Ok(Self {
+            class_name: string(vm, "class_name", at)?,
+            module: string(vm, "module", at)?,
+            contract,
+            design_variants,
+        })
+    }
+}
+
+/// Additive metadata for a Rust service or ViewModel contract
+/// (`description.json` `contracts[]`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ContractDescription {
+    /// Rust trait name (e.g. `"UserService"`).
+    pub trait_name: String,
+    /// Exported JS/TS token identifier (e.g. `"UserService"`).
+    pub token_export: String,
+    /// TypeScript interface name (e.g. `"UserService"`).
+    pub ts_interface: String,
+    /// Module specifier exporting the contract (e.g. `"app/native"`).
+    pub module: String,
+    /// Whether this contract is a ViewModel contract (`true`) or service contract (`false`).
+    pub is_view_model: bool,
+}
+
+impl ContractDescription {
+    fn to_value(&self) -> Value {
+        json!({
+            "trait_name": self.trait_name,
+            "token_export": self.token_export,
+            "ts_interface": self.ts_interface,
+            "module": self.module,
+            "is_view_model": self.is_view_model,
+        })
+    }
+
+    fn from_value(value: &Value, at: &str) -> Result<Self, String> {
+        let c = object(value, at)?;
+        let is_view_model = c
+            .get("is_view_model")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| format!("{at}: no boolean is_view_model"))?;
+        Ok(Self {
+            trait_name: string(c, "trait_name", at)?,
+            token_export: string(c, "token_export", at)?,
+            ts_interface: string(c, "ts_interface", at)?,
+            module: string(c, "module", at)?,
+            is_view_model,
+        })
+    }
+}
+
+pub(crate) fn merge_view_model(list: &mut Vec<ViewModelDescription>, desc: ViewModelDescription) {
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|v| v.class_name == desc.class_name && v.module == desc.module)
+    {
+        if desc.contract.is_some() {
+            existing.contract = desc.contract;
+        }
+        for variant in desc.design_variants {
+            if let Some(ev) = existing
+                .design_variants
+                .iter_mut()
+                .find(|v| v.id == variant.id)
+            {
+                ev.label = variant.label;
+            } else {
+                existing.design_variants.push(variant);
+            }
+        }
+    } else {
+        list.push(desc);
+    }
+}
+
+pub(crate) fn merge_contract(list: &mut Vec<ContractDescription>, desc: ContractDescription) {
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|c| c.trait_name == desc.trait_name && c.module == desc.module)
+    {
+        existing.token_export = desc.token_export;
+        existing.ts_interface = desc.ts_interface;
+        existing.is_view_model |= desc.is_view_model;
+    } else {
+        list.push(desc);
+    }
+}
+
 /// The document an app's describe program prints: its crates' sets, in the
 /// order `nsh.json` `"rust"` lists the crates, each crate's own set, then
 /// its submodules and the sets it serves ([`SetDescription::entry`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Description {
     /// The version of nsh-core that wrote it ([`VERSION`]).
     pub nsh: String,
     /// The sets.
     pub sets: Vec<SetDescription>,
+    /// Additive ViewModel metadata across the described sets (omitted in JSON when empty).
+    pub view_models: Vec<ViewModelDescription>,
+    /// Additive service/ViewModel contract metadata across the described sets (omitted in JSON when empty).
+    pub contracts: Vec<ContractDescription>,
 }
 
 impl Description {
@@ -601,27 +761,74 @@ impl Description {
     /// of their files (`SetDescription::from`).
     #[track_caller]
     pub fn of(sets: &[Registry]) -> Description {
+        let mut view_models = Vec::new();
+        let mut contracts = Vec::new();
         let sets: Vec<SetDescription> = Registry::served_sets_by_entry(sets)
             .into_iter()
-            .map(|(entry, set)| SetDescription {
-                entry,
-                ..SetDescription::from(set)
+            .map(|(entry, set)| {
+                let spec = set.specifier().unwrap_or_default();
+                for vm in set.view_model_descriptions() {
+                    let mut vm = vm.clone();
+                    if vm.module.is_empty() {
+                        vm.module = spec.to_owned();
+                    }
+                    merge_view_model(&mut view_models, vm);
+                }
+                for contract in set.contract_descriptions() {
+                    let mut contract = contract.clone();
+                    if contract.module.is_empty() {
+                        contract.module = spec.to_owned();
+                    }
+                    merge_contract(&mut contracts, contract);
+                }
+                SetDescription {
+                    entry,
+                    ..SetDescription::from(set)
+                }
             })
             .collect();
         Description {
             nsh: VERSION.to_owned(),
             sets,
+            view_models,
+            contracts,
         }
+    }
+
+    fn to_doc_value(&self, written_sets: Vec<Value>) -> Value {
+        let mut doc = Map::new();
+        doc.insert("format".into(), json!(FORMAT));
+        doc.insert("nsh".into(), json!(self.nsh));
+        doc.insert("sets".into(), Value::Array(written_sets));
+        if !self.view_models.is_empty() {
+            doc.insert(
+                "view_models".into(),
+                Value::Array(
+                    self.view_models
+                        .iter()
+                        .map(ViewModelDescription::to_value)
+                        .collect(),
+                ),
+            );
+        }
+        if !self.contracts.is_empty() {
+            doc.insert(
+                "contracts".into(),
+                Value::Array(
+                    self.contracts
+                        .iter()
+                        .map(ContractDescription::to_value)
+                        .collect(),
+                ),
+            );
+        }
+        Value::Object(doc)
     }
 
     /// The document as JSON.
     pub fn to_json(&self) -> String {
-        json!({
-            "format": FORMAT,
-            "nsh": self.nsh,
-            "sets": self.sets.iter().map(SetDescription::to_value).collect::<Vec<_>>(),
-        })
-        .to_string()
+        let written_sets = self.sets.iter().map(SetDescription::to_value).collect();
+        self.to_doc_value(written_sets).to_string()
     }
 
     /// Reads a document [`Description::to_json`] wrote. A document of
@@ -644,9 +851,27 @@ impl Description {
             .enumerate()
             .map(|(i, set)| SetDescription::from_value(set, &format!("sets[{i}]")))
             .collect::<Result<Vec<_>, String>>()?;
+        let view_models = match doc.get("view_models") {
+            None => Vec::new(),
+            Some(_) => array(doc, "view_models", "the description")?
+                .iter()
+                .enumerate()
+                .map(|(i, vm)| ViewModelDescription::from_value(vm, &format!("view_models[{i}]")))
+                .collect::<Result<Vec<_>, String>>()?,
+        };
+        let contracts = match doc.get("contracts") {
+            None => Vec::new(),
+            Some(_) => array(doc, "contracts", "the description")?
+                .iter()
+                .enumerate()
+                .map(|(i, c)| ContractDescription::from_value(c, &format!("contracts[{i}]")))
+                .collect::<Result<Vec<_>, String>>()?,
+        };
         Ok(Description {
             nsh: string(doc, "nsh", "the description")?,
             sets,
+            view_models,
+            contracts,
         })
     }
 }
@@ -762,21 +987,18 @@ fn describe_with(
             written[first]["split_changes"] = Value::Bool(true);
         }
     }
-    json!({
-        "format": FORMAT,
-        "nsh": VERSION,
-        "sets": written,
-    })
-    .to_string()
+    description.to_doc_value(written).to_string()
 }
 
 /// What the describe program compares of a set made two ways: its
 /// description, submodules and all, and what the description leaves out
 /// ([`Registry::undescribed`]).
 fn compared(set: &Registry) -> Value {
-    let described = Description::of(std::slice::from_ref(set)).sets;
+    let described = Description::of(std::slice::from_ref(set));
     json!({
-        "sets": described.iter().map(SetDescription::to_value).collect::<Vec<_>>(),
+        "sets": described.sets.iter().map(SetDescription::to_value).collect::<Vec<_>>(),
+        "view_models": described.view_models.iter().map(ViewModelDescription::to_value).collect::<Vec<_>>(),
+        "contracts": described.contracts.iter().map(ContractDescription::to_value).collect::<Vec<_>>(),
         "undescribed": set.undescribed(),
     })
 }
@@ -1275,6 +1497,116 @@ mod tests {
         badge.remove("submodules");
         let read = parts_from_json(&value.to_string()).unwrap();
         assert_eq!(read[0].parts[1], part("Badge", &["Badge"], false, &[]));
+    }
+
+    #[test]
+    fn empty_view_models_and_contracts_are_omitted_in_json() {
+        let description = Description::of(&[set()]);
+        assert!(description.view_models.is_empty());
+        assert!(description.contracts.is_empty());
+        let json = description.to_json();
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert!(value.get("view_models").is_none(), "{json}");
+        assert!(value.get("contracts").is_none(), "{json}");
+        assert_eq!(Description::from_json(&json).unwrap(), description);
+        // `describe_with` also omits empty keys.
+        let split_json = describe(&[set], &[|| None]);
+        let split_val: Value = serde_json::from_str(&split_json).unwrap();
+        assert!(split_val.get("view_models").is_none(), "{split_json}");
+        assert!(split_val.get("contracts").is_none(), "{split_json}");
+    }
+
+    #[test]
+    fn view_models_and_contracts_round_trip_and_merge() {
+        let mut r = Registry::ui_set("app/native");
+        r.register::<Badge>();
+        // Variant registered before the VM itself merges cleanly.
+        r.describe_view_model_variant("OrdersVm", "Empty", "Empty");
+        r.describe_view_model(ViewModelDescription {
+            class_name: "OrdersVm".into(),
+            module: String::new(), // defaults to registry specifier
+            contract: Some("OrdersViewModel".into()),
+            design_variants: vec![ViewModelVariantDescription {
+                id: "Filled".into(),
+                label: "Filled".into(),
+            }],
+        });
+        // A VM without a contract omits the optional `contract` key.
+        r.describe_view_model(ViewModelDescription {
+            class_name: "SettingsVm".into(),
+            module: String::new(),
+            contract: None,
+            design_variants: Vec::new(),
+        });
+        r.describe_contract(ContractDescription {
+            trait_name: "UserService".into(),
+            token_export: "UserService".into(),
+            ts_interface: "UserService".into(),
+            module: String::new(),
+            is_view_model: false,
+        });
+        // Contract upgraded to ViewModel contract preserves `is_view_model = true`.
+        r.describe_contract(ContractDescription {
+            trait_name: "OrdersViewModel".into(),
+            token_export: "OrdersViewModel".into(),
+            ts_interface: "OrdersViewModel".into(),
+            module: String::new(),
+            is_view_model: false,
+        });
+        r.describe_contract(ContractDescription {
+            trait_name: "OrdersViewModel".into(),
+            token_export: "OrdersViewModel".into(),
+            ts_interface: "OrdersViewModel".into(),
+            module: "app/native".into(),
+            is_view_model: true,
+        });
+
+        let description = Description::of(&[r]);
+        let json = description.to_json();
+        let value: Value = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(
+            value["view_models"],
+            json!([
+                {
+                    "class_name": "OrdersVm",
+                    "module": "app/native",
+                    "contract": "OrdersViewModel",
+                    "design_variants": [
+                        { "id": "Empty", "label": "Empty" },
+                        { "id": "Filled", "label": "Filled" },
+                    ],
+                },
+                {
+                    "class_name": "SettingsVm",
+                    "module": "app/native",
+                    "design_variants": [],
+                },
+            ])
+        );
+        assert!(value["view_models"][1].get("contract").is_none());
+        assert_eq!(
+            value["contracts"],
+            json!([
+                {
+                    "trait_name": "UserService",
+                    "token_export": "UserService",
+                    "ts_interface": "UserService",
+                    "module": "app/native",
+                    "is_view_model": false,
+                },
+                {
+                    "trait_name": "OrdersViewModel",
+                    "token_export": "OrdersViewModel",
+                    "ts_interface": "OrdersViewModel",
+                    "module": "app/native",
+                    "is_view_model": true,
+                },
+            ])
+        );
+
+        let parsed = Description::from_json(&json).unwrap();
+        assert_eq!(parsed, description);
     }
 }
 

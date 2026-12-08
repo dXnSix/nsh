@@ -123,6 +123,9 @@ pub(crate) struct DevSession {
     /// Whether this session serves minified release JS bundles instead of hot
     /// bundles (`--release` outside design mode).
     release_bundle: bool,
+    /// Allow importing design-only modules (`*.design.{ts,tsx}`, `*.meta.{ts,tsx}`):
+    /// true ONLY when running as a design host (`NSH_DESIGN_SOCKET` set).
+    allow_design_modules: bool,
     /// The platform ID shared with the host for this run.
     app_id: Option<String>,
     server: DevServer,
@@ -266,16 +269,16 @@ impl DevSession {
             )?;
             server.serve_web(page, files);
         }
-        let release_bundle = use_release_bundle(
-            release,
-            std::env::var_os(nsh_core::runtime::design::SOCKET).as_deref(),
-        );
+        let design_socket = std::env::var_os(nsh_core::runtime::design::SOCKET);
+        let allow_design_modules = design_socket.as_deref().is_some_and(|v| !v.is_empty());
+        let release_bundle = use_release_bundle(release, design_socket.as_deref());
         let session = DevSession {
             entry,
             src_dir,
             app_dir,
             watch_ignored,
             release_bundle,
+            allow_design_modules,
             app_id: app_id.map(str::to_owned),
             server,
             devices,
@@ -729,9 +732,14 @@ impl DevSession {
                     cache,
                     &self.entry,
                     active_ctx,
+                    self.allow_design_modules,
                     changed_files,
                 ),
-                None => build::compile_hot_with_context(&self.entry, active_ctx),
+                None => build::compile_hot_with_context(
+                    &self.entry,
+                    active_ctx,
+                    self.allow_design_modules,
+                ),
             }
         };
         match compiled {

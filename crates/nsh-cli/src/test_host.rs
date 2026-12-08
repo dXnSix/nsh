@@ -482,7 +482,10 @@ pub(crate) fn serve(
     let built = if root {
         None
     } else {
-        Some(build::compile_with_id(entry, release, android_id.as_deref()).map_err(|e| e.plain)?)
+        Some(
+            build::compile_with_id_for_test(entry, release, android_id.as_deref())
+                .map_err(|e| e.plain)?,
+        )
     };
     // The media files a literal `asset:/` URL names, from where the build
     // named the imported ones: the app's directory, as a package has them.
