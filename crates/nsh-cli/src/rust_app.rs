@@ -593,8 +593,7 @@ pub(crate) fn rust_code_use(app: &RustApp) -> crate::native_features::RustCodeUs
 fn scan_rust_part_use(code: &str, found: &mut crate::native_features::RustCodeUse) {
     let bytes = code.as_bytes();
     let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut i = 0;
-    while i < bytes.len() {
+    for (i, _) in code.char_indices() {
         // Direct `nsh_base::registry(` or `nsh_base::set(`.
         if (code[i..].starts_with("nsh_base::registry") || code[i..].starts_with("nsh_base::set"))
             && (i == 0 || !is_word(bytes[i - 1]))
@@ -633,7 +632,6 @@ fn scan_rust_part_use(code: &str, found: &mut crate::native_features::RustCodeUs
                 }
             }
         }
-        i += 1;
     }
 }
 
@@ -11802,7 +11800,7 @@ mod stale_nsh_core_tests {
 
         std::fs::write(
             &lib,
-            "fn ok() { let _ = ComponentElement::by_name(\"Select\"); }",
+            "// §3.2 — multi-byte UTF-8 comment → must not panic\nfn ok() { let _ = ComponentElement::by_name(\"Select\"); }",
         )
         .unwrap();
         let found = super::rust_code_use(&app);
