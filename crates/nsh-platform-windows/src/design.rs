@@ -9,20 +9,21 @@
 //! the run a token the hello carries (`NSH_DESIGN_TOKEN`).
 //!
 //! **Out of sight.** The app's main window never shows, and its own windows
-//! show where no display is: the window procedure keeps them there
-//! ([`window_message`]), not a timer. Each gets the tool-window and
-//! no-activate styles before it first shows (no taskbar button, no place in
-//! the window switcher, never the foreground window); every
+//! stay hidden (`WS_VISIBLE == 0`, `DWMWA_CLOAK = 1`, `WS_EX_NOREDIRECTIONBITMAP`)
+//! until Studio activates live compositing (`live: { active: true }`), at which
+//! point only the active live window shows off-screen beside the virtual screen:
+//! the window procedure keeps it there ([`window_message`]), not a timer. Each
+//! gets the tool-window and no-activate styles before it first shows (no taskbar
+//! button, no place in the window switcher, never the foreground window); every
 //! `WM_WINDOWPOSCHANGING` of one, the one that changes its size included,
 //! puts its whole rectangle beside the virtual screen (the union of every
 //! display's), left of it where its origin stays in the range Windows keeps,
 //! else right of it ([`out_of_sight`]); `WM_DISPLAYCHANGE` places them all
-//! again. DWM
-//! still composes them, so their thumbnails stay live and their frames
-//! keep coming. A window lays out at its content's size, which may be far
-//! larger than a display; what its swap chain presents is cut to the
-//! device's largest texture ([`crate::gfx::presentable`]), its pictures
-//! being drawn apart. The 50 ms tick only reports the windows to the tool.
+//! again. A window lays out at its content's size, which may be far larger than
+//! a display; what its swap chain presents is cut to the device's largest
+//! texture ([`crate::gfx::presentable`]), its pictures being drawn apart.
+//! Window state reports to the tool are purely event-driven ([`report_now`])
+//! with zero background polling when idle.
 //!
 //! **Pictures** (`design.settled`, `design.picture`): [`crate::picture`].
 //!
@@ -94,6 +95,8 @@ thread_local! {
     static SCREEN: Cell<Option<RECT>> = const { Cell::new(None) };
     /// The pointer buttons the tool holds down.
     static HELD: Cell<u8> = const { Cell::new(0) };
+    /// Whether a one-shot retired-swap-chain GC timer is currently armed.
+    static RETIRED_GC_SCHEDULED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Thread-safe mirror of HWNDs currently in [`LIVE_WINDOWS`], read by the
@@ -191,12 +194,9 @@ pub(crate) fn start() {
     // keyboard is kept by the app ([`crate::window::run_in_background`]).
     crate::window::run_in_background();
     crate::picture::install(ui);
-    std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(Duration::from_millis(50));
-            ui.invoke(tick);
-        }
-    });
+    // Initial empty report; all subsequent updates are event-driven via
+    // `report_now()` / `schedule_retired_swap_gc()` (zero idle wakeups).
+    ui.invoke(tick);
 }
 
 /// The window the tool calls `id`: the surface showing it, its root view
@@ -422,10 +422,33 @@ pub(crate) fn window_message(
     }
 }
 
-/// Tells the tool at once when a window's shared surface or presented
-/// viewport changed, without waiting for the 50 ms poll timer.
+/// Tells the tool at once when a window's shared surface, size, live state,
+/// or presented viewport changed (event-driven, zero background polling).
 pub(crate) fn report_now() {
     tick();
+}
+
+/// Schedules a single coalesced one-shot timer to release retired design-mode
+/// swap chains after their grace window, re-arming only if newer retired swap
+/// chains remain (zero timers or wakeups while idle).
+pub(crate) fn schedule_retired_swap_gc() {
+    if RETIRED_GC_SCHEDULED.replace(true) {
+        return;
+    }
+    crate::input::after_precise(Duration::from_millis(420), run_retired_swap_gc);
+}
+
+fn run_retired_swap_gc() {
+    RETIRED_GC_SCHEDULED.set(false);
+    let mut any_remaining = false;
+    for surface in Surface::all() {
+        if crate::app_window::gc_retired_swaps(&surface) {
+            any_remaining = true;
+        }
+    }
+    if any_remaining {
+        schedule_retired_swap_gc();
+    }
 }
 
 /// A window [`tick`] reports: what it shows, its extra handles, and the
@@ -446,7 +469,7 @@ fn tick() {
         NAMED.with_borrow(|named| named.iter().map(|(k, v)| (k.clone(), *v)).collect());
     let pid = u64::from(std::process::id());
     for surface in Surface::all() {
-        crate::app_window::gc_retired_swaps(&surface);
+        let _ = crate::app_window::gc_retired_swaps(&surface);
         for (id, root) in &named {
             if !is_window_live(id) {
                 continue;
@@ -599,6 +622,9 @@ fn input(message: &Value) {
         _ => {
             if let Some(hwnd) = crate::app_window::hwnd_of(&surface, root) {
                 resize(hwnd, n("width").max(1.0), n("height").max(1.0));
+                if is_hwnd_live(hwnd.0 as isize) {
+                    report_now();
+                }
             }
         }
     }
@@ -858,48 +884,69 @@ mod tests {
         let mount_hwnd = open_design_window(mount_id, core::MOUNT_WINDOW);
         let aux_hwnd = open_design_window(aux_id, "aux");
 
-        // Pool window: cloaked, no DirectComposition, no shared surface, never drives vsync.
+        // Pool window: hidden (WS_VISIBLE == 0), cloaked, no redirection bitmap,
+        // no DirectComposition, no shared surface, never paintable or driving vsync.
+        assert!(
+            unsafe { !IsWindowVisible(pic_hwnd).as_bool() },
+            "picture:0 must never be WS_VISIBLE in DWM"
+        );
+        assert_ne!(
+            unsafe { GetWindowLongPtrW(pic_hwnd, GWL_EXSTYLE) as u32 }
+                & windows::Win32::UI::WindowsAndMessaging::WS_EX_NOREDIRECTIONBITMAP.0,
+            0,
+            "picture:0 must carry WS_EX_NOREDIRECTIONBITMAP"
+        );
         assert!(
             !crate::gfx::composed(pic_hwnd),
             "picture:0 must be DWMWA_CLOAKed"
         );
+        assert!(!crate::window::is_paintable(pic_hwnd));
         assert!(crate::app_window::compose(&surface, pic_id).is_err());
         assert!(crate::app_window::shared_surface_of(&surface, pic_id).is_none());
         assert!(crate::app_window::presented_size(&surface, pic_hwnd).is_none());
         assert!(!crate::window::window_drives_vsync(pic_hwnd, false, true));
 
-        // Non-`MOUNT_WINDOW` design window (`aux`): starts cloaked with zero
+        // Non-`MOUNT_WINDOW` design window (`aux`): starts hidden & cloaked with zero
         // swap chain, then lazily attaches `Composition` + shared surface on `live: true`.
         assert!(!is_window_live("aux"));
+        assert!(unsafe { !IsWindowVisible(aux_hwnd).as_bool() });
         assert!(!crate::gfx::composed(aux_hwnd));
+        assert!(!crate::window::is_paintable(aux_hwnd));
         assert!(crate::app_window::shared_surface_of(&surface, aux_id).is_none());
         input(&serde_json::json!({ "live": { "id": "aux", "active": true } }));
         assert!(is_window_live("aux"));
+        assert!(unsafe { IsWindowVisible(aux_hwnd).as_bool() });
         assert!(crate::gfx::composed(aux_hwnd));
         assert!(crate::app_window::shared_surface_of(&surface, aux_id).is_some());
         input(&serde_json::json!({ "live": { "id": "aux", "active": false } }));
         assert!(!is_window_live("aux"));
+        assert!(unsafe { !IsWindowVisible(aux_hwnd).as_bool() });
         assert!(!crate::gfx::composed(aux_hwnd));
+        assert!(crate::app_window::shared_surface_of(&surface, aux_id).is_none());
 
         // Attempting to mark a pool window live is ignored.
         input(&serde_json::json!({ "live": { "id": "picture:0", "active": true } }));
         assert!(!is_window_live("picture:0"));
+        assert!(unsafe { !IsWindowVisible(pic_hwnd).as_bool() });
         assert!(!crate::gfx::composed(pic_hwnd));
         assert!(crate::app_window::shared_surface_of(&surface, pic_id).is_none());
 
-        // Mounted window starts cloaked with `live = false` and zero swap chain.
+        // Mounted window starts hidden & cloaked with `live = false` and zero swap chain.
         assert!(!is_window_live(core::MOUNT_WINDOW));
+        assert!(unsafe { !IsWindowVisible(mount_hwnd).as_bool() });
         assert!(
             !crate::gfx::composed(mount_hwnd),
             "mounted must start DWMWA_CLOAKed until live: true"
         );
+        assert!(!crate::window::is_paintable(mount_hwnd));
         assert!(crate::app_window::shared_surface_of(&surface, mount_id).is_none());
         assert!(!crate::window::window_drives_vsync(mount_hwnd, false, true));
 
-        // Transition to `active: true` uncloaks, paints & commits synchronously,
+        // Transition to `active: true` shows, uncloaks, paints & commits synchronously,
         // and populates `shared_surface_of` immediately!
         input(&serde_json::json!({ "live": { "id": "mounted", "active": true } }));
         assert!(is_window_live(core::MOUNT_WINDOW));
+        assert!(unsafe { IsWindowVisible(mount_hwnd).as_bool() });
         assert!(crate::gfx::composed(mount_hwnd));
         assert!(crate::window::window_drives_vsync(mount_hwnd, false, true));
         assert!(
@@ -924,10 +971,19 @@ mod tests {
         input(&serde_json::json!({ "live": { "id": "mounted", "active": false } }));
         assert!(!is_window_live(core::MOUNT_WINDOW));
         assert!(
+            unsafe { !IsWindowVisible(mount_hwnd).as_bool() },
+            "mounted must hide (WS_VISIBLE == 0) immediately on live: false"
+        );
+        assert!(
             !crate::gfx::composed(mount_hwnd),
             "mounted must re-cloak immediately on live: false"
         );
+        assert!(!crate::window::is_paintable(mount_hwnd));
         assert!(!crate::window::window_drives_vsync(mount_hwnd, false, true));
+        assert!(
+            crate::app_window::shared_surface_of(&surface, mount_id).is_none(),
+            "shared swap chain must detach on live: false"
+        );
         assert!(
             crate::app_window::presented_viewport_of(&surface, mount_id).is_none(),
             "cropped design viewport must clear on live: false"

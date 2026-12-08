@@ -3366,6 +3366,10 @@ fn close(w: AppWindow) {
     w.window.setContentView(None);
     w.window.close();
     drop(w.container);
+    #[cfg(feature = "dev")]
+    if crate::design::active() {
+        crate::design::report_now();
+    }
 }
 
 // --- Modal dialogs ------------------------------------------------------------------------
