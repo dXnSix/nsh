@@ -2251,7 +2251,11 @@ impl<M: TextEngine> Core<M> {
             Op::Insert { parent, child, .. }
                 if self.components.slot_hosts.contains_key(&parent) && self.is_list(parent) =>
             {
+                let old = self.slot_holder_of(child).filter(|&h| h != parent);
                 self.apply_op(op)?;
+                if let Some(old) = old {
+                    self.slot_holder_child_left(old);
+                }
                 if let Some((place, _)) = self.components.lists.get(&parent).cloned() {
                     self.wrap_row(child, place);
                 }
@@ -2267,12 +2271,21 @@ impl<M: TextEngine> Core<M> {
             Op::Insert { parent, .. } | Op::Remove { parent, .. }
                 if self.components.slot_hosts.contains_key(&parent) =>
             {
+                let old = match op {
+                    Op::Insert { child, .. } => self.slot_holder_of(child).filter(|&h| h != parent),
+                    _ => None,
+                };
                 let empty = |core: &Self| {
                     core.key(parent)
                         .map_or(true, |k| core.nodes[k as usize].children.is_empty())
                 };
                 let before = empty(self);
                 self.apply_op(op)?;
+                // Clean up the old slot holder before the new holder adopts
+                // the moved child so its props/listeners are restored first.
+                if let Some(old) = old {
+                    self.slot_holder_child_left(old);
+                }
                 if empty(self) != before {
                     let host = self.components.slot_hosts[&parent];
                     self.components.mark(host);
@@ -2352,6 +2365,7 @@ impl<M: TextEngine> Core<M> {
                 // A raw text run (`<Button>Open</Button>`) has no node
                 // until a use needs one: the view places it, so it does.
                 self.materialize_run(child)?;
+                let old_slot = self.slot_holder_of(child);
                 let key = self.key(child)?;
                 let kind = self.nodes[key as usize].kind;
                 let is_text = matches!(kind, Kind::Text | Kind::RawText);
@@ -2392,6 +2406,14 @@ impl<M: TextEngine> Core<M> {
                     Placement::Each if moved => {}
                     Placement::Each => self.detach_id(child),
                     Placement::None => self.detach_id(child),
+                }
+                if let Some(old) = old_slot
+                    && self.key(child).is_ok_and(|k| {
+                        let p = self.nodes[k as usize].parent;
+                        p == NO_KEY || self.nodes[p as usize].id != old
+                    })
+                {
+                    self.slot_holder_child_left(old);
                 }
                 self.retarget_through(parent);
                 Ok(None)
@@ -2535,6 +2557,18 @@ impl<M: TextEngine> Core<M> {
             Op::Release { id } if self.is_host(id) => {
                 self.release_instance(id);
                 Ok(Some(Op::Release { id }))
+            }
+            // A child moving out of a slot holder into a regular view or an
+            // unattached slot holder: clean up the old holder's slot target so
+            // delayed destruction of the old host cannot strip a new host's
+            // listeners or props from the moved node.
+            Op::Insert { parent, child, .. }
+                if self.slot_holder_of(child).is_some_and(|old| old != parent) =>
+            {
+                let old = self.slot_holder_of(child).expect("old slot holder");
+                self.apply_op(op)?;
+                self.slot_holder_child_left(old);
+                Ok(None)
             }
             op => Ok(Some(op)),
         }
@@ -2863,6 +2897,44 @@ impl<M: TextEngine> Core<M> {
             }
             self.components.mark(host);
         }
+    }
+
+    /// The slot holder `child` is currently in (directly, or adopted through
+    /// pass-through components), if any.
+    fn slot_holder_of(&self, child: NodeId) -> Option<NodeId> {
+        if let Ok(key) = self.key(child) {
+            let parent = self.nodes[key as usize].parent;
+            if parent != NO_KEY {
+                let parent_id = self.nodes[parent as usize].id;
+                if self.components.slot_hosts.contains_key(&parent_id) && !self.is_list(parent_id) {
+                    return Some(parent_id);
+                }
+            }
+        }
+        if !self.components.adopted.is_empty() {
+            return self
+                .components
+                .adopted
+                .get(&child)
+                .or_else(|| self.components.adopted.get(&self.base_of(child)))
+                .copied();
+        }
+        None
+    }
+
+    /// A child left slot holder `holder` by reparenting (`Op::Insert` into
+    /// another parent): notify its host if the slot became empty and retarget
+    /// its slot props and listeners off the moved node.
+    fn slot_holder_child_left(&mut self, holder: NodeId) {
+        if self.components.slot_hosts.contains_key(&holder)
+            && self
+                .key(holder)
+                .map_or(true, |k| self.nodes[k as usize].children.is_empty())
+        {
+            let host = self.components.slot_hosts[&holder];
+            self.components.mark(host);
+        }
+        self.retarget_slot(holder, None);
     }
 
     /// `componentSlot` on a view: it holds a slot's JSX.
