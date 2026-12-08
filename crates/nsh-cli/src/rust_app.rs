@@ -167,7 +167,7 @@ fn run_workspace_cargo(workspace: &Path, cmd: &mut Command, what: &str) -> anyho
     match ui::cargo(cmd, what) {
         Ok(()) => Ok(()),
         Err(error)
-            if is_stale_lockfile_conflict(&format!("{error:#}"))
+            if is_stale_lockfile_conflict(&ui::strip_ansi(&ui::with_details(&error)))
                 && workspace.join("Cargo.lock").is_file()
                 && fs::remove_file(workspace.join("Cargo.lock")).is_ok() =>
         {
@@ -11881,7 +11881,10 @@ versions that meet the requirements `^0.4` (locked to 0.4.3) are: 0.4.3\n\
 all possible versions conflict with previously selected packages\n\
   previously selected package `getrandom v0.4.4`\n\
 failed to select a version for `getrandom` which could resolve this conflict";
-        assert!(super::is_stale_lockfile_conflict(getrandom_err));
+        let wrapped = crate::ui::failure("building 4 Rust crates failed", getrandom_err);
+        assert!(super::is_stale_lockfile_conflict(&crate::ui::strip_ansi(
+            &crate::ui::with_details(&wrapped)
+        )));
         assert!(!super::is_stale_lockfile_conflict(
             "error: failed to select a version for `foo`.\nversions that meet `^1` are: 1.0.0"
         ));
