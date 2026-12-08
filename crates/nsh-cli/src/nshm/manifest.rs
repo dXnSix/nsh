@@ -76,10 +76,17 @@ impl Manifest {
                     .with_context(|| format!("{what}: Cargo.toml has no [package] version"))?,
             );
             // A platform nshm's crate builds the platform's binary and may
-            // give the app no module of its own.
+            // give the app no module of its own; a Cargo crate with TSX
+            // `"exports"` in `nsh.json` (e.g. feature-gating `nsh-base` or
+            // serving a submodule UI set) likewise needs no root `#[native_module]`.
             let platform = config.as_ref().is_some_and(|c| c.get("platform").is_some());
+            let has_exports = config
+                .as_ref()
+                .and_then(|c| c.get("exports"))
+                .and_then(|v| v.as_object())
+                .is_some_and(|m| !m.is_empty());
             module = rust_app::specifier_of(dir);
-            if module.is_none() && !platform {
+            if module.is_none() && !platform && !has_exports {
                 bail!("{what}: no #[native_module(\"...\")] at the crate's root: is this an nshm?");
             }
             let req = match nsh_core_requirement(&text, "dependencies") {
@@ -190,12 +197,16 @@ impl Manifest {
         if module.is_none() && exports.is_empty() && platform.is_none() {
             bail!("{what}: nsh.json has no \"exports\": a TSX nshm names its entry files there");
         }
+        let slash_name = name.replace('_', "/");
         for (specifier, file) in &exports {
-            if specifier != &name && !specifier.starts_with(&format!("{name}/")) {
+            let matches_name = specifier == &name || specifier.starts_with(&format!("{name}/"));
+            let matches_slash =
+                specifier == &slash_name || specifier.starts_with(&format!("{slash_name}/"));
+            let matches_module = module
+                .as_deref()
+                .is_some_and(|m| specifier == m || specifier.starts_with(&format!("{m}/")));
+            if !matches_name && !matches_slash && !matches_module {
                 bail!("{what}: exports: {specifier:?} is not {name:?} or below it ({name}/...)");
-            }
-            if Some(specifier) == module.as_ref() {
-                bail!("{what}: exports: {specifier:?} is its Rust module's specifier too");
             }
             if Path::new(file).is_absolute() || file.split(['/', '\\']).any(|p| p == "..") {
                 bail!("{what}: exports: {file:?} is not a file inside the nshm");
@@ -671,6 +682,39 @@ mod tests {
             .unwrap();
             assert!(Manifest::read(&d, "acme-ui").is_err(), "{bad}");
         }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn hybrid_native_and_tsx_same_specifier_and_slash_name_are_permitted() {
+        let d = dir("hybrid");
+        fs::write(
+            d.join("Cargo.toml"),
+            "[package]\nname = \"foo_bar\"\nversion = \"0.2.0\"\n\n[dependencies]\nnsh-core = \">=0.1\"\n",
+        )
+        .unwrap();
+        fs::write(
+            d.join("src/lib.rs"),
+            "#[native_module(\"foo/bar\")]\nfn native(r: &mut Registry) {}\n",
+        )
+        .unwrap();
+        fs::write(d.join("src/index.tsx"), "export const x = 1;").unwrap();
+        fs::write(
+            d.join("nsh.json"),
+            r#"{ "exports": { "foo/bar": "src/index.tsx" } }"#,
+        )
+        .unwrap();
+        let m = Manifest::read(&d, "foo_bar").unwrap();
+        assert_eq!(m.module.as_deref(), Some("foo/bar"));
+        assert_eq!(m.exports["foo/bar"], "src/index.tsx");
+
+        // A Cargo crate with TSX exports (no root `#[native_module]`) using its
+        // underscore-to-slash specifier (`foo_bar` -> `foo/bar`) is also accepted.
+        fs::write(d.join("src/lib.rs"), "pub fn set() {}\n").unwrap();
+        let m2 = Manifest::read(&d, "foo_bar").unwrap();
+        assert_eq!(m2.module, None);
+        assert_eq!(m2.exports["foo/bar"], "src/index.tsx");
+
         fs::remove_dir_all(&d).unwrap();
     }
 }

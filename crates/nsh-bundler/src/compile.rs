@@ -19,12 +19,17 @@ use oxc_sourcemap::SourceMap;
 
 /// What the bundler knows of the native modules a host serves: nsh's own,
 /// the runtime's registries and the UI sets (`BundleOptions::ui_sets`).
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct NativeModules {
     specifiers: std::collections::BTreeSet<String>,
     /// The names each module exports, to check named imports against
     /// (empty without feature `bundle`: nothing is checked).
     exports: std::collections::BTreeMap<String, Vec<String>>,
+    /// Specifiers that are hybrid native+TSX modules (present in both
+    /// `ui_sets` and TSX `nshm` exports): TSX exports extend the native set,
+    /// so `check_named_imports` defers to Rolldown and HMR tracks bindings.
+    #[cfg(feature = "bundle")]
+    hybrids: std::collections::BTreeSet<String>,
     /// The runtime's and the UI sets' components (export, module), for
     /// hints about tags.
     pub(crate) components: Vec<(String, String)>,
@@ -106,6 +111,26 @@ impl NativeModules {
     #[cfg(feature = "bundle")]
     pub(crate) fn contains(&self, spec: &str) -> bool {
         self.specifiers.contains(spec)
+    }
+
+    /// Returns a clone of `self` with `hybrids` marked as hybrid native+TSX specifiers.
+    #[cfg(feature = "bundle")]
+    pub(crate) fn with_hybrids(&self, hybrids: impl IntoIterator<Item = String>) -> Self {
+        let mut out = self.clone();
+        out.hybrids = hybrids.into_iter().collect();
+        out
+    }
+
+    /// Whether `spec` is a hybrid native+TSX module.
+    #[cfg(feature = "bundle")]
+    pub(crate) fn is_hybrid(&self, spec: &str) -> bool {
+        self.hybrids.contains(spec)
+    }
+
+    /// The native runtime export names of `spec` (empty if unknown or none).
+    #[cfg(feature = "bundle")]
+    pub(crate) fn native_exports(&self, spec: &str) -> &[String] {
+        self.exports.get(spec).map_or(&[], Vec::as_slice)
     }
 
     /// nsh's modules apps import (`nsh`, `nsh/base`, ...), sorted: the
@@ -329,7 +354,7 @@ fn extract_module_signature(
                     // Only track per-binding imports for bundled modules whose unused exports
                     // Rolldown may omit from their chunk.
                     #[cfg(feature = "bundle")]
-                    let track_bindings = !modules.contains(source);
+                    let track_bindings = !modules.contains(source) || modules.is_hybrid(source);
                     #[cfg(not(feature = "bundle"))]
                     let track_bindings = {
                         let _ = modules;
@@ -508,6 +533,10 @@ fn check_named_imports(
         match statement {
             Statement::ImportDeclaration(import) => {
                 let module = import.source.value.as_str();
+                #[cfg(feature = "bundle")]
+                if modules.is_hybrid(module) {
+                    continue;
+                }
                 let (true, Some(exports), Some(specifiers)) = (
                     !import.import_kind.is_type(),
                     modules.exports.get(module),
@@ -535,6 +564,10 @@ fn check_named_imports(
             }
             Statement::ExportFromDeclaration(export) => {
                 let module = export.source.value.as_str();
+                #[cfg(feature = "bundle")]
+                if modules.is_hybrid(module) {
+                    continue;
+                }
                 let (true, Some(exports)) =
                     (!export.export_kind.is_type(), modules.exports.get(module))
                 else {
