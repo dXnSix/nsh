@@ -1004,6 +1004,7 @@ mod tests {
             module: Some(name.into()),
             exports: Default::default(),
             tokens: None,
+            side_effects: None,
             platform: None,
             dependencies: dependencies.iter().map(|d| (*d).to_owned()).collect(),
         };

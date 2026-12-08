@@ -92,6 +92,23 @@ impl Lock {
     }
 }
 
+/// Serialized `"sideEffects"` entry in `nsh.lock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum LockedSideEffects {
+    Bool(bool),
+    Paths(Vec<String>),
+}
+
+impl From<nsh_bundler::nshm::SideEffects> for LockedSideEffects {
+    fn from(value: nsh_bundler::nshm::SideEffects) -> Self {
+        match value {
+            nsh_bundler::nshm::SideEffects::Bool(b) => Self::Bool(b),
+            nsh_bundler::nshm::SideEffects::Paths(p) => Self::Paths(p),
+        }
+    }
+}
+
 /// A package in `nsh.lock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -120,6 +137,13 @@ pub(crate) struct Locked {
     /// Its default theme document path, relative to its directory (`nsh_bundler::nshm::tokens`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<String>,
+    /// Optional `"sideEffects"` declaration for TSX tree-shaking (`nsh_bundler::nshm::side_effects`).
+    #[serde(
+        rename = "sideEffects",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub side_effects: Option<LockedSideEffects>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
     /// The packages it depends on.
@@ -681,6 +705,7 @@ fn finish(
             module: manifest.module.clone(),
             exports: manifest.exports.clone(),
             tokens: manifest.tokens.clone(),
+            side_effects: manifest.side_effects.clone().map(Into::into),
             platform: manifest.platform.clone(),
             dependencies,
         },
@@ -841,6 +866,7 @@ mod tests {
             module: None,
             exports: BTreeMap::new(),
             tokens: None,
+            side_effects: None,
             platform: None,
             dependencies: deps.iter().map(|d| (*d).to_owned()).collect(),
         }
@@ -1347,6 +1373,58 @@ mod tests {
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].0, "design-kit");
         assert!(discovered[0].1.ends_with("assets/themes/tokens.json"));
+        fs::remove_dir_all(&f.root).unwrap();
+    }
+
+    #[test]
+    fn side_effects_persists_into_lock_and_reads_via_bundler() {
+        let mut f = fake("side-effects-lock");
+        let app = f.root.join("app");
+        let pkg = f.root.join("ui-kit");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::write(pkg.join("src/index.tsx"), "export const x = 1;").unwrap();
+        fs::write(
+            pkg.join("nsh.json"),
+            r#"{
+                "name": "ui-kit",
+                "version": "0.1.0",
+                "sideEffects": false,
+                "exports": { "ui-kit": "src/index.tsx" }
+            }"#,
+        )
+        .unwrap();
+
+        let dep_kit = Dep {
+            name: "ui-kit".to_owned(),
+            origin: Origin::Path("../ui-kit".to_owned()),
+            req: None,
+            features: Vec::new(),
+            targets: Vec::new(),
+        };
+        let never = || -> anyhow::Result<Nsh> { panic!("asked for the nsh") };
+        let resolved = resolve(
+            &app,
+            &[dep_kit],
+            &Lock::default(),
+            &|_| false,
+            &never,
+            &mut f,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved[0].locked.side_effects,
+            Some(LockedSideEffects::Bool(false))
+        );
+
+        let lock = Lock::of(&resolved);
+        lock.write(&app).unwrap();
+        let reread = Lock::read(&app).unwrap();
+        assert_eq!(reread, lock);
+
+        let found = nsh_bundler::nshm::side_effects(&app).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, nsh_bundler::nshm::SideEffects::Bool(false));
         fs::remove_dir_all(&f.root).unwrap();
     }
 }

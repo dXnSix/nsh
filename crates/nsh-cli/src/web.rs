@@ -1404,6 +1404,12 @@ pub(crate) struct SetSplit {
     /// dependency), not one of the app's own: what makes it whole is the
     /// library's to change.
     pub(crate) foreign: bool,
+    /// For a split-capable served UI set (`Registry::split_parts`), the Cargo
+    /// package name exposing `set_of` and `parts::<name>`.
+    pub(crate) split_package: Option<String>,
+    /// For a split-capable served UI set, the specifier of the parent set that
+    /// served it.
+    pub(crate) served_by: Option<String>,
 }
 
 /// One of the app's own UI sets, as the gates of its runtime see it.
@@ -1424,6 +1430,14 @@ pub(crate) struct AppSet {
     pub(crate) split_changes: bool,
     /// [`SetSplit::foreign`].
     pub(crate) foreign: bool,
+    /// [`SetSplit::split_package`].
+    pub(crate) split_package: Option<String>,
+    /// [`SetSplit::served_by`].
+    pub(crate) served_by: Option<String>,
+    /// Split-capable served sets that were isolated out of this crate's own
+    /// parts: `(served_specifier, parent_part_name)` for fallback if the served
+    /// crate cannot be resolved directly in `Cargo.toml`.
+    pub(crate) split_served_parts: Vec<(String, String)>,
 }
 
 impl AppSet {
@@ -1443,7 +1457,7 @@ impl AppSet {
 
     /// The gates of the parts `keep` selects, in order, or the set's one
     /// gate when it has no parts.
-    fn gates(&self, keep: impl Fn(&PartDescription) -> bool) -> Vec<String> {
+    pub(crate) fn gates(&self, keep: impl Fn(&PartDescription) -> bool) -> Vec<String> {
         if self.parts.is_empty() {
             return vec![ui_set_gate(&self.specifier)];
         }
@@ -1486,12 +1500,27 @@ impl AppSet {
             return self.every_gate();
         };
         if module != self.specifier {
-            return self.gates(|p| p.set_level);
+            return self.gates(|p| {
+                p.set_level
+                    || p.submodules.iter().any(|sub| {
+                        module == sub
+                            || module
+                                .strip_prefix(sub.as_str())
+                                .is_some_and(|rest| rest.starts_with('/'))
+                    })
+            });
         }
         if self.unexported(names).next().is_some() {
             return self.every_gate();
         }
-        self.gates(|p| p.set_level || names.iter().any(|name| p.exports.contains(name)))
+        let gates =
+            self.gates(|p| p.set_level || names.iter().any(|name| p.exports.contains(name)));
+        // A side-effect import (`import "acme/ui"`) of a split-capable served
+        // set with no `set_level` part still keeps its base `set_of([])` call.
+        if gates.is_empty() && self.split_package.is_some() {
+            return vec![ui_set_gate(&self.specifier)];
+        }
+        gates
     }
 }
 
@@ -1530,23 +1559,53 @@ pub(crate) fn app_sets_of<'a>(
     splits: &[SetSplit],
 ) -> Vec<AppSet> {
     let all: Vec<&SetDescription> = described.collect();
+    let split_served_specs: Vec<&str> = splits
+        .iter()
+        .filter(|s| s.split_package.is_some() && !s.parts.is_empty())
+        .map(|s| s.specifier.as_str())
+        .collect();
+    let is_split_served = |spec: &str| split_served_specs.contains(&spec);
     let sets: Vec<AppSet> = all
         .iter()
         .enumerate()
         .filter(|(i, set)| {
-            // Only each crate entry's own set (the first of its sets) has a
-            // gate; the sets it serves (`Registry::serve`, submodules) belong
-            // to it (`AppSet::served`).
-            all[..*i].iter().all(|prev| prev.entry != set.entry)
+            // Each crate entry's own set (the first of its sets) has gates, and
+            // each split-capable served set (`Registry::split_parts`) gets its
+            // own top-level `AppSet` so its parts can be stripped individually.
+            let is_own = all[..*i].iter().all(|prev| prev.entry != set.entry);
+            is_own || is_split_served(&set.specifier)
         })
         .map(|(_, set)| {
-            let served: Vec<String> = all
-                .iter()
-                .filter(|other| other.entry == set.entry && other.specifier != set.specifier)
-                .map(|other| other.specifier.clone())
-                .collect();
             let split = splits.iter().find(|s| s.specifier == set.specifier);
-            let parts = split.map(|s| s.parts.clone()).unwrap_or_default();
+            let split_package = split.and_then(|s| s.split_package.clone());
+            let served_by = split.and_then(|s| s.served_by.clone());
+            let served: Vec<String> = if split_package.is_some() {
+                Vec::new()
+            } else {
+                all.iter()
+                    .filter(|other| {
+                        other.entry == set.entry
+                            && other.specifier != set.specifier
+                            && !is_split_served(&other.specifier)
+                    })
+                    .map(|other| other.specifier.clone())
+                    .collect()
+            };
+            let raw_parts = split.map(|s| s.parts.clone()).unwrap_or_default();
+            let mut parts = Vec::with_capacity(raw_parts.len());
+            let mut split_served_parts = Vec::new();
+            for p in raw_parts {
+                if split_package.is_none()
+                    && !p.set_level
+                    && p.exports.is_empty()
+                    && p.submodules.len() == 1
+                    && is_split_served(&p.submodules[0])
+                {
+                    split_served_parts.push((p.submodules[0].clone(), p.name));
+                } else {
+                    parts.push(p);
+                }
+            }
             let components = set.exports_of(ExportKind::Component);
             let linked_with_set = if parts.is_empty() {
                 components.map(str::to_owned).collect()
@@ -1567,14 +1626,18 @@ pub(crate) fn app_sets_of<'a>(
                 linked_with_set,
                 split_changes: split.is_some_and(|s| s.split_changes),
                 foreign: split.is_some_and(|s| s.foreign),
+                split_package,
+                served_by,
+                split_served_parts,
             }
         })
         .collect();
     sets.iter()
         .filter(|set| {
-            !sets
-                .iter()
-                .any(|other| other.specifier != set.specifier && other.serves(&set.specifier))
+            set.split_package.is_some()
+                || !sets
+                    .iter()
+                    .any(|other| other.specifier != set.specifier && other.serves(&set.specifier))
         })
         .cloned()
         .collect()
@@ -1583,7 +1646,10 @@ pub(crate) fn app_sets_of<'a>(
 /// [`linked_gates`] for an app whose own UI sets are `app_sets`: each one
 /// it imports keeps its gate, or the gates of the parts it imports from
 /// ([`AppSet::gates_of`]), and keeping everything keeps all of them.
-fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -> Vec<String> {
+pub(crate) fn linked_gates_of(
+    uses: Option<&nsh_bundler::NativeUse>,
+    app_sets: &[AppSet],
+) -> Vec<String> {
     let all = || {
         let mut gates: Vec<String> = nsh_base::parts::ALL
             .iter()
@@ -1644,8 +1710,20 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
             }
             module => {
                 if let Some(set) = app_sets.iter().find(|s| s.serves(module)) {
-                    for gate in set.gates_of(module, imported) {
+                    let set_gates = set.gates_of(module, imported);
+                    let had_any = !set_gates.is_empty();
+                    for gate in set_gates {
                         add(gate);
+                    }
+                    // When a split-capable served set is used, keep the serving
+                    // parent set's set-level (`__set`) part so shared setup runs.
+                    if had_any
+                        && let Some(parent_spec) = set.served_by.as_deref()
+                        && let Some(parent) = app_sets.iter().find(|s| s.specifier == parent_spec)
+                    {
+                        for gate in parent.gates(|p| p.set_level) {
+                            add(gate);
+                        }
                     }
                 }
             }
@@ -3255,6 +3333,67 @@ mod tests {
         ] {
             assert_eq!(ui_gates(&gates), every);
         }
+    }
+
+    #[test]
+    fn split_capable_served_set_strips_to_only_imported_parts_and_keeps_parent_set_level() {
+        use nsh_core::element::Registry;
+        let mut parent = Registry::ui_set("app/main");
+        parent.serve(Registry::ui_set("acme/ui"));
+        let described = nsh_core::element::description::Description::of(&[parent]).sets;
+        let mut serve_part = part("__serve_0", &[]);
+        serve_part.submodules = vec!["acme/ui".into()];
+        let splits = vec![
+            SetSplit {
+                specifier: "app/main".into(),
+                parts: vec![
+                    set_level_part("__set", &[]),
+                    serve_part,
+                    part("OwnWidget", &["OwnWidget"]),
+                ],
+                ..SetSplit::default()
+            },
+            SetSplit {
+                specifier: "acme/ui".into(),
+                parts: vec![part("button", &["Button"]), part("select", &["Select"])],
+                split_package: Some("acme-ui".into()),
+                served_by: Some("app/main".into()),
+                ..SetSplit::default()
+            },
+        ];
+        let app_sets = app_sets_of(described.iter(), &splits);
+        assert_eq!(app_sets.len(), 2, "{app_sets:?}");
+        assert_eq!(app_sets[0].specifier, "app/main");
+        assert_eq!(
+            app_sets[0].split_served_parts,
+            vec![("acme/ui".into(), "__serve_0".into())]
+        );
+        assert_eq!(app_sets[1].specifier, "acme/ui");
+        assert_eq!(app_sets[1].split_package.as_deref(), Some("acme-ui"));
+
+        // Importing ONLY `Button` from `acme/ui` keeps `acme_ui__button` and
+        // parent's `__set`, dropping `acme_ui__select` and `OwnWidget`.
+        let gates = linked_gates_of(Some(&uses(&[("acme/ui", Some(&["Button"]))])), &app_sets);
+        assert!(
+            gates.contains(&"nsh_ui_set_acme_ui__button".to_owned()),
+            "{gates:?}"
+        );
+        assert!(
+            gates.contains(&"nsh_ui_set_app_main____set".to_owned()),
+            "{gates:?}"
+        );
+        assert!(
+            !gates.contains(&"nsh_ui_set_acme_ui__select".to_owned()),
+            "{gates:?}"
+        );
+        assert!(
+            !gates.contains(&"nsh_ui_set_app_main__OwnWidget".to_owned()),
+            "{gates:?}"
+        );
+        assert!(
+            !gates.contains(&"nsh_ui_set_app_main____serve_0".to_owned()),
+            "{gates:?}"
+        );
     }
 
     /// A submodule of a set registered in parts is the part's that

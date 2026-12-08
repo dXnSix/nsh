@@ -922,6 +922,13 @@ pub struct SetParts {
     /// do not register what the function does as written: they are
     /// dropped, and the set is linked whole.
     pub split_changes: bool,
+    /// For a split-capable served UI set ([`Registry::split_parts`]), the Cargo
+    /// package name exposing `set_of` and `parts::<name>`. `None` for a crate's
+    /// own `#[native_module]` split.
+    pub split_package: Option<String>,
+    /// For a split-capable served UI set, the specifier of the parent set that
+    /// served it.
+    pub served_by: Option<String>,
 }
 
 /// What an app's describe program prints: [`Description::to_json`] of the
@@ -970,6 +977,7 @@ fn describe_with(
         .iter()
         .map(SetDescription::to_value)
         .collect();
+    let mut own_parts: Vec<Option<Vec<PartDescription>>> = vec![None; built.len()];
     for (i, set) in built.iter().enumerate() {
         let Some(split) = split.get(i).and_then(|split| split()) else {
             continue;
@@ -979,12 +987,85 @@ fn describe_with(
         };
         let own_described = Description::of(std::slice::from_ref(set)).sets;
         if parted(i).is_some_and(|parted| parted == compared(set)) {
-            written[first]["parts"] = parts_of(split, &own_described)
-                .iter()
-                .map(PartDescription::to_value)
-                .collect();
+            let parts = parts_of(split, &own_described);
+            written[first]["parts"] = parts.iter().map(PartDescription::to_value).collect();
+            own_parts[i] = Some(parts);
         } else {
             written[first]["split_changes"] = Value::Bool(true);
+        }
+    }
+    // Split-capable served/submodule sets (`Registry::split_parts`): promote
+    // each one whose serving call is isolated in its own non-set-level part in
+    // every crate entry that serves it.
+    let mut described_served: Vec<&str> = Vec::new();
+    for (entry, root) in built.iter().enumerate() {
+        for sub in root.sets().into_iter().skip(1) {
+            let Some((package, sub_parts)) = sub.split_parts_info() else {
+                continue;
+            };
+            let Some(sub_specifier) = sub.specifier() else {
+                continue;
+            };
+            if sub_parts.is_empty() || described_served.contains(&sub_specifier) {
+                continue;
+            }
+            described_served.push(sub_specifier);
+            let isolated_everywhere = built.iter().enumerate().all(|(j, other)| {
+                let serves_it = other
+                    .sets()
+                    .iter()
+                    .skip(1)
+                    .any(|s| s.specifier() == Some(sub_specifier));
+                if !serves_it {
+                    return true;
+                }
+                let Some(parts_j) = own_parts[j].as_deref() else {
+                    return false;
+                };
+                let has_isolated = parts_j.iter().any(|p| {
+                    !p.set_level
+                        && p.exports.is_empty()
+                        && p.submodules.len() == 1
+                        && p.submodules[0] == sub_specifier
+                });
+                let leaks_elsewhere = parts_j.iter().any(|p| {
+                    (p.set_level || !p.exports.is_empty() || p.submodules.len() != 1)
+                        && p.submodules.iter().any(|s| s == sub_specifier)
+                });
+                has_isolated && !leaks_elsewhere
+            });
+            if !isolated_everywhere {
+                continue;
+            }
+            let Some(sub_idx) = description
+                .sets
+                .iter()
+                .position(|s| s.specifier == sub_specifier)
+            else {
+                continue;
+            };
+            let sub_described = Description::of(std::slice::from_ref(sub)).sets;
+            let Some((sub_desc, nested_subs)) = sub_described.split_first() else {
+                continue;
+            };
+            let parts = served_parts_of(sub_specifier, sub_parts, sub_desc, nested_subs);
+            // Only promote if every nested set served by `sub` is accounted for
+            // by one of its parts.
+            let all_nested_covered = nested_subs
+                .iter()
+                .all(|ns| parts.iter().any(|p| p.submodules.contains(&ns.specifier)));
+            if !all_nested_covered {
+                continue;
+            }
+            let owner_specifier = built[description.sets[sub_idx].entry]
+                .specifier()
+                .or_else(|| built[entry].specifier())
+                .unwrap_or_default();
+            written[sub_idx]["parts"] = parts.iter().map(PartDescription::to_value).collect();
+            written[sub_idx]["split_package"] = Value::String(package.to_owned());
+            if !owner_specifier.is_empty() {
+                written[sub_idx]["served_by"] = Value::String(owner_specifier.to_owned());
+            }
         }
     }
     description.to_doc_value(written).to_string()
@@ -1014,7 +1095,8 @@ fn made_of_parts((specifier, parts): Split) -> Registry {
 
 /// The parts `split` lists of the set `described` (its description, then
 /// its submodules'): a component's part exports what it registers into a
-/// set alone; `__set` the rest, with the submodules.
+/// set alone, and a served-set part records the sets it serves/submodules;
+/// `__set` keeps the remaining exports and remaining submodules.
 fn parts_of((specifier, parts): Split, described: &[SetDescription]) -> Vec<PartDescription> {
     let Some((set, submodules)) = described.split_first() else {
         return Vec::new();
@@ -1028,18 +1110,24 @@ fn parts_of((specifier, parts): Split, described: &[SetDescription]) -> Vec<Part
             };
             if name == "__set" {
                 part.set_level = true;
-                part.submodules = submodules.iter().map(|s| s.specifier.clone()).collect();
             } else {
                 let mut alone = Registry::ui_set(specifier);
                 register(&mut alone);
                 part.exports = SetDescription::of(&alone)
                     .map(|s| s.exports.into_iter().map(|e| e.name).collect())
                     .unwrap_or_default();
+                part.submodules = alone
+                    .sets()
+                    .into_iter()
+                    .skip(1)
+                    .filter_map(|s| s.specifier().map(str::to_owned))
+                    .collect();
             }
             part
         })
         .collect();
     let taken: Vec<String> = out.iter().flat_map(|p| p.exports.clone()).collect();
+    let taken_subs: Vec<String> = out.iter().flat_map(|p| p.submodules.clone()).collect();
     if let Some(rest) = out.iter_mut().find(|p| p.set_level) {
         rest.exports = set
             .exports
@@ -1047,6 +1135,68 @@ fn parts_of((specifier, parts): Split, described: &[SetDescription]) -> Vec<Part
             .map(|e| e.name.clone())
             .filter(|e| !taken.contains(e))
             .collect();
+        rest.submodules = submodules
+            .iter()
+            .map(|s| s.specifier.clone())
+            .filter(|s| !taken_subs.contains(s))
+            .collect();
+    }
+    out
+}
+
+/// The parts of a split-capable served UI set ([`Registry::split_parts`]):
+/// each part records the exports and submodules it registers into a fresh set;
+/// `"core"` or `"__set"` (when present) is marked `set_level` and absorbs any
+/// remaining set-level exports and submodules.
+fn served_parts_of(
+    specifier: &'static str,
+    parts: &[super::component::SplitPart],
+    set: &SetDescription,
+    submodules: &[SetDescription],
+) -> Vec<PartDescription> {
+    let mut out: Vec<PartDescription> = parts
+        .iter()
+        .map(|&(name, register)| {
+            let mut alone = Registry::ui_set(specifier);
+            register(&mut alone);
+            let exports = SetDescription::of(&alone)
+                .map(|s| s.exports.into_iter().map(|e| e.name).collect())
+                .unwrap_or_default();
+            let subs = alone
+                .sets()
+                .into_iter()
+                .skip(1)
+                .filter_map(|s| s.specifier().map(str::to_owned))
+                .collect();
+            PartDescription {
+                name: name.to_owned(),
+                exports,
+                set_level: name == "core" || name == "__set",
+                submodules: subs,
+            }
+        })
+        .collect();
+    let taken: Vec<String> = out
+        .iter()
+        .filter(|p| !p.set_level)
+        .flat_map(|p| p.exports.clone())
+        .collect();
+    let taken_subs: Vec<String> = out
+        .iter()
+        .filter(|p| !p.set_level)
+        .flat_map(|p| p.submodules.clone())
+        .collect();
+    if let Some(rest) = out.iter_mut().find(|p| p.set_level) {
+        for e in &set.exports {
+            if !taken.contains(&e.name) && !rest.exports.contains(&e.name) {
+                rest.exports.push(e.name.clone());
+            }
+        }
+        for s in submodules {
+            if !taken_subs.contains(&s.specifier) && !rest.submodules.contains(&s.specifier) {
+                rest.submodules.push(s.specifier.clone());
+            }
+        }
     }
     out
 }
@@ -1077,13 +1227,31 @@ pub fn parts_from_json(text: &str) -> Result<Vec<SetParts>, String> {
                 .map(|(i, p)| PartDescription::from_value(p, &format!("{at}.parts[{i}]")))
                 .collect::<Result<Vec<_>, String>>()?,
         };
-        if parts.is_empty() && !split_changes {
+        let split_package = match set.get("split_package") {
+            None => None,
+            Some(v) => Some(
+                v.as_str()
+                    .ok_or_else(|| format!("{at}.split_package is not a string"))?
+                    .to_owned(),
+            ),
+        };
+        let served_by = match set.get("served_by") {
+            None => None,
+            Some(v) => Some(
+                v.as_str()
+                    .ok_or_else(|| format!("{at}.served_by is not a string"))?
+                    .to_owned(),
+            ),
+        };
+        if parts.is_empty() && !split_changes && split_package.is_none() {
             continue;
         }
         out.push(SetParts {
             specifier: string(set, "specifier", &at)?,
             parts,
             split_changes,
+            split_package,
+            served_by,
         });
     }
     Ok(out)
@@ -1464,12 +1632,14 @@ mod tests {
                     part("Badge", &["Badge"], false, &[]),
                 ],
                 split_changes: false,
+                ..SetParts::default()
             }]
         );
         let changes = SetParts {
             specifier: "test/split".into(),
             parts: Vec::new(),
             split_changes: true,
+            ..SetParts::default()
         };
         for bad in [other as fn() -> Option<Split>, fails, setup] {
             let json = describe(&[whole], &[bad]);
@@ -1607,6 +1777,83 @@ mod tests {
 
         let parsed = Description::from_json(&json).unwrap();
         assert_eq!(parsed, description);
+    }
+
+    /// A served UI set declaring `Registry::split_parts` is promoted with its
+    /// own parts and `split_package` when its `serve(...)` call is isolated in
+    /// its own non-set-level part, and left folded when called inside `__set`.
+    #[test]
+    fn a_split_capable_served_set_is_described_when_isolated_and_folded_when_in_set() {
+        fn acme_badge(r: &mut Registry) {
+            r.register::<Badge>();
+        }
+        fn acme_plain(r: &mut Registry) {
+            r.register::<Plain>();
+        }
+        const ACME_PARTS: &[(&str, fn(&mut Registry))] =
+            &[("badge", acme_badge), ("plain", acme_plain)];
+        fn acme_set() -> Registry {
+            let mut r = Registry::ui_set("acme/ui");
+            acme_badge(&mut r);
+            acme_plain(&mut r);
+            r.split_parts("acme-ui", ACME_PARTS);
+            r
+        }
+        fn parent_core(r: &mut Registry) {
+            r.native_values(&["Host"]);
+        }
+        fn parent_serve_acme(r: &mut Registry) {
+            r.serve(acme_set());
+        }
+        fn parent_whole() -> Registry {
+            let mut r = Registry::ui_set("test/parent");
+            parent_core(&mut r);
+            parent_serve_acme(&mut r);
+            r
+        }
+        fn parent_split_isolated() -> Option<Split> {
+            Some((
+                "test/parent",
+                &[("__set", parent_core), ("__serve_0", parent_serve_acme)],
+            ))
+        }
+        let json = describe(&[parent_whole], &[parent_split_isolated]);
+        let parts = parts_from_json(&json).unwrap();
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[0].specifier, "test/parent");
+        assert_eq!(parts[0].split_package, None);
+        assert_eq!(
+            parts[0].parts,
+            vec![
+                part("__set", &["Host"], true, &[]),
+                part("__serve_0", &[], false, &["acme/ui"]),
+            ]
+        );
+        assert_eq!(parts[1].specifier, "acme/ui");
+        assert_eq!(parts[1].split_package.as_deref(), Some("acme-ui"));
+        assert_eq!(parts[1].served_by.as_deref(), Some("test/parent"));
+        assert_eq!(
+            parts[1].parts,
+            vec![
+                part("badge", &["Badge"], false, &[]),
+                part("plain", &["Plain"], false, &[]),
+            ]
+        );
+
+        // When `serve(acme_set())` is NOT isolated (runs inside `__set`),
+        // `acme/ui` must NOT be promoted with `split_package`.
+        fn parent_set_with_serve(r: &mut Registry) {
+            parent_core(r);
+            parent_serve_acme(r);
+        }
+        fn parent_split_unisolated() -> Option<Split> {
+            Some(("test/parent", &[("__set", parent_set_with_serve)]))
+        }
+        let unisolated =
+            parts_from_json(&describe(&[parent_whole], &[parent_split_unisolated])).unwrap();
+        assert_eq!(unisolated.len(), 1, "{unisolated:?}");
+        assert_eq!(unisolated[0].specifier, "test/parent");
+        assert_eq!(unisolated[0].split_package, None);
     }
 }
 
