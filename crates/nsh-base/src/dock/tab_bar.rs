@@ -171,6 +171,11 @@ fn resolve_dock_id(
     SharedString::new_static(DEFAULT_DOCK_ID)
 }
 
+/// Returns the enclosing [`DockScope`]'s default `dockId` signal, if any.
+pub(crate) fn current_scope_default_id() -> Option<Signal<SharedString>> {
+    use_context::<DockScopeContext>().map(|scope| scope.default_id)
+}
+
 /// Registers `area` in the enclosing [`DockScope`]'s registry (if any) under
 /// its `dockId` (or the scope's default id), returning the [`DockSlotEntry`]
 /// so `DockArea` can reactively check which groups are hosted externally.

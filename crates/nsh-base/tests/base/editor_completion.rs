@@ -9,8 +9,8 @@ use std::time::Duration;
 use nsh_base::editor::{
     Editor, EditorApi, EditorCommand, EditorCompletionAcceptEvent, EditorCompletionItem,
     EditorCompletionKind, EditorCompletionRequest, EditorCompletionTrigger, EditorDecoration,
-    EditorEdit, EditorInlineCompletionRequest, EditorPosition, EditorRange, EditorSelection,
-    EditorToken, editor,
+    EditorEdit, EditorInlineCompletionRequest, EditorInsertTextFormat, EditorPosition, EditorRange,
+    EditorSelection, EditorToken, editor,
 };
 use nsh_core::{
     PayloadValue, Size,
@@ -770,4 +770,50 @@ fn edit_replaces_ranges_in_one_undo_step_and_carries_the_carets() {
     // One step takes every replacement back.
     app.press_key("ctrl+z").unwrap();
     see(&mut app, &value("hello world!"));
+}
+
+#[test]
+fn insert_text_format_snippet_expands_for_function_kind_and_undoes_in_one_step() {
+    let mut item = EditorCompletionItem::new("Button");
+    item.kind = Some(EditorCompletionKind::Function);
+    item.insert_text = Some("<Button>$0</Button>".into());
+    item.insert_text_format = Some(EditorInsertTextFormat::Snippet);
+
+    let mut app = start(HarnessProps {
+        items: Some(vec![item]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .<Button></Button>"));
+    // Caret sits between `<Button>` (col 11) and `</Button>`.
+    see(&mut app, "Selected 0:11");
+    // Single undo step reverts the entire snippet expansion cleanly.
+    app.press_key("ctrl+z").unwrap();
+    see(&mut app, &value("x ."));
+
+    // Accept again and type between the tags to confirm caret placement.
+    app.press("id:show").unwrap();
+    app.wait_for("Button").unwrap();
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .<Button></Button>"));
+    see(&mut app, "Selected 0:11");
+    typed(&mut app, "Go");
+    see(&mut app, &value("x .<Button>Go</Button>"));
+}
+
+#[test]
+fn insert_text_format_plain_text_overrides_snippet_kind() {
+    let mut item = EditorCompletionItem::new("literal");
+    item.kind = Some(EditorCompletionKind::Snippet);
+    item.insert_text = Some("<Button>$0</Button>".into());
+    item.insert_text_format = Some(EditorInsertTextFormat::PlainText);
+
+    let mut app = start(HarnessProps {
+        items: Some(vec![item]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .<Button>$0</Button>"));
 }

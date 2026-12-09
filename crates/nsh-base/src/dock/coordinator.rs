@@ -1954,6 +1954,13 @@ fn surface_covers_point(surface: &MeasuredSurface, at: Point<Points>) -> bool {
         .any(|z| z.bar.is_some_and(|bar| bar.contains(&at)))
 }
 
+fn panel_allows_dock_surface(source_area: AreaCx, target_area: AreaCx, panel: &PanelId) -> bool {
+    let target_dock_id = target_area.dock_id();
+    source_area.allows_dock_id(panel, target_dock_id.as_str())
+        && (source_area.id == target_area.id
+            || target_area.allows_dock_id(panel, target_dock_id.as_str()))
+}
+
 fn resolve_on_surface(
     kind: &ActiveDragKind,
     surface: &MeasuredSurface,
@@ -1963,10 +1970,17 @@ fn resolve_on_surface(
     match kind {
         ActiveDragKind::Tab {
             source_area,
+            source_surface,
             panel,
             source_group,
             ..
         } => {
+            let same_floating = is_floating_surface && *source_surface == surface.surface_id;
+            if !same_floating
+                && !untracked(|| panel_allows_dock_surface(*source_area, surface.area, panel))
+            {
+                return None;
+            }
             let source = if source_area.id == surface.area.id {
                 *source_group
             } else {
@@ -1989,8 +2003,19 @@ fn resolve_on_surface(
                 )
             })
         }
-        ActiveDragKind::WindowHeader { panels, .. } => {
+        ActiveDragKind::WindowHeader {
+            source_area,
+            panels,
+            ..
+        } => {
             let first = panels.first()?;
+            if !untracked(|| {
+                panels
+                    .iter()
+                    .all(|panel| panel_allows_dock_surface(*source_area, surface.area, panel))
+            }) {
+                return None;
+            }
             let drag = TabDrag {
                 panel: first.clone(),
                 source: None,

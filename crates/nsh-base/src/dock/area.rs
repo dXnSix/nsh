@@ -785,7 +785,7 @@ impl Area {
         }
     }
 
-    fn resolve_anchor_target(
+    pub(crate) fn resolve_anchor_target(
         &self,
         anchor: Option<DockAnchor>,
         exclude_window: Option<&str>,

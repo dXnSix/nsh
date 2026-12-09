@@ -257,6 +257,15 @@ pub struct DockPanelOptions {
     /// keymap editors.
     #[prop(skip_none)]
     pub persist: Option<bool>,
+    /// Whether this panel may dock into any `DockArea` (default `true`). When
+    /// `false`, the panel is floating-only and rejects all docked placements,
+    /// drag-over highlights, and programmatic docking.
+    #[prop(skip_none)]
+    pub dockable: Option<bool>,
+    /// Optional allow-list of `DockArea` `dockId`s this panel may dock into
+    /// (default: any `DockArea` in its group).
+    #[prop(skip_none)]
+    pub allowed_docks: Option<Vec<SharedString>>,
 }
 
 impl DockPanelOptions {
@@ -286,6 +295,22 @@ impl DockPanelOptions {
         self
     }
 
+    /// Sets whether this panel may dock into any `DockArea`.
+    pub fn with_dockable(mut self, dockable: bool) -> Self {
+        self.dockable = Some(dockable);
+        self
+    }
+
+    /// Restricts docking of this panel to `DockArea`s whose `dockId` is in
+    /// `docks`.
+    pub fn with_allowed_docks(
+        mut self,
+        docks: impl IntoIterator<Item = impl Into<SharedString>>,
+    ) -> Self {
+        self.allowed_docks = Some(docks.into_iter().map(Into::into).collect());
+        self
+    }
+
     /// Whether the panel may be dropped in or moved to region `placement`.
     pub fn allows(&self, placement: DockPlacement) -> bool {
         self.placements
@@ -301,6 +326,21 @@ impl DockPanelOptions {
     /// Whether the panel should be persisted across sessions (default `true`).
     pub fn is_persistent(&self) -> bool {
         self.persist.unwrap_or(true)
+    }
+
+    /// Whether the panel may dock into any `DockArea` (default `true`).
+    pub fn is_dockable(&self) -> bool {
+        self.dockable.unwrap_or(true)
+    }
+
+    /// Whether the panel may dock into a `DockArea` with `dock_id`.
+    pub fn allows_dock(&self, dock_id: &str) -> bool {
+        if !self.is_dockable() {
+            return false;
+        }
+        self.allowed_docks
+            .as_ref()
+            .is_none_or(|docks| docks.iter().any(|id| id.as_str() == dock_id))
     }
 }
 
@@ -1037,6 +1077,8 @@ pub(crate) struct AreaCx {
     pending: Stored<Option<Area>>,
     /// Scope slot entry when mounted inside a `<DockScope>`.
     pub(crate) scope_entry: Option<Signal<Option<DockSlotEntry>>>,
+    /// Enclosing `<DockScope>` default `dockId`, when mounted inside one.
+    scope_default_id: Option<Signal<SharedString>>,
     /// External `<DockTabBar>`s mounted inside this area's floating headers.
     pub(crate) floating_bars: Signal<Vec<ExternalBarReg>>,
     /// Live content `ElementRef` per tab group (for `<DockTabBar>`'s `accessibility_controls`).
@@ -1113,6 +1155,7 @@ impl AreaCx {
             indicator_shown: signal(0),
             pending: stored(None),
             scope_entry: None,
+            scope_default_id: super::tab_bar::current_scope_default_id(),
             floating_bars: signal(Vec::new()),
             content_refs: signal(HashMap::new()),
             compact_content_ref: element_ref(),
@@ -1189,6 +1232,18 @@ impl AreaCx {
         let Some(placement) = placement else {
             return true;
         };
+        if !untracked(|| self.is_dockable(panel)) {
+            log::warn!("DockArea.{method}: panel `{panel}` is not dockable");
+            return false;
+        }
+        let dock_id = untracked(|| self.dock_id());
+        if !untracked(|| self.allows_dock_id(panel, dock_id.as_str())) {
+            log::warn!(
+                "DockArea.{method}: panel `{panel}` may not dock into `{}`",
+                dock_id.as_str()
+            );
+            return false;
+        }
         let allowed = untracked(|| self.allows(panel, placement));
         if !allowed {
             log::warn!("DockArea.{method}: panel `{panel}` may not go to {placement:?}");
@@ -1265,15 +1320,60 @@ impl AreaCx {
         self.options(panel).visible.unwrap_or(true)
     }
 
-    /// Whether panel `panel` may be dropped in or moved to region
-    /// `placement` (tracked).
-    pub(crate) fn allows(self, panel: &PanelId, placement: DockPlacement) -> bool {
+    /// Effective `dockId` of this `DockArea` (its own `dock_id` prop, else its
+    /// enclosing `<DockScope>` default id, else `"default"`).
+    pub(crate) fn dock_id(self) -> SharedString {
+        if let Some(id) = self.props.dock_id.get()
+            && !id.is_empty()
+        {
+            return id;
+        }
+        if let Some(default_id) = self.scope_default_id
+            && let Some(id) = default_id.try_get()
+            && !id.is_empty()
+        {
+            return id;
+        }
+        SharedString::new_static(super::tab_bar::DEFAULT_DOCK_ID)
+    }
+
+    /// Whether panel `panel` may dock into any `DockArea` (tracked).
+    pub(crate) fn is_dockable(self, panel: &PanelId) -> bool {
         self.props.panels.with(|panels| {
             panels
                 .iter()
                 .find(|options| options.id == *panel)
-                .is_none_or(|options| options.allows(placement))
+                .is_none_or(DockPanelOptions::is_dockable)
         })
+    }
+
+    /// Whether panel `panel` may dock into a `DockArea` with `dock_id`
+    /// according to this area's `panels` options (tracked).
+    pub(crate) fn allows_dock_id(self, panel: &PanelId, dock_id: &str) -> bool {
+        self.props.panels.with(|panels| {
+            panels
+                .iter()
+                .find(|options| options.id == *panel)
+                .is_none_or(|options| options.allows_dock(dock_id))
+        })
+    }
+
+    /// Whether panel `panel` may dock into this `DockArea` (tracked).
+    pub(crate) fn allows_dock_here(self, panel: &PanelId) -> bool {
+        let dock_id = self.dock_id();
+        self.allows_dock_id(panel, dock_id.as_str())
+    }
+
+    /// Whether panel `panel` may be dropped in or moved to region
+    /// `placement` (tracked).
+    pub(crate) fn allows(self, panel: &PanelId, placement: DockPlacement) -> bool {
+        self.allows_dock_here(panel)
+            && self.props.panels.with(|panels| {
+                panels
+                    .iter()
+                    .find(|options| options.id == *panel)
+                    .is_none_or(|options| options.allows(placement))
+            })
     }
 
     /// Whether panel `panel` may be torn off into a floating window (tracked).
@@ -1397,11 +1497,39 @@ impl AreaCx {
             .with_untracked(|order| order.iter().position(|x| x.as_str() == id).unwrap_or(0))
     }
 
+    fn may_dock_to_target(self, method: &str, panel: &PanelId, target: AreaDockTarget) -> bool {
+        if !untracked(|| self.is_dockable(panel)) {
+            log::warn!("DockArea.{method}: panel `{panel}` is not dockable");
+            return false;
+        }
+        match target {
+            AreaDockTarget::Placement(placement) => self.may_enter(method, panel, Some(placement)),
+            AreaDockTarget::Insert(InsertTarget::Tabs { node, .. })
+            | AreaDockTarget::Insert(InsertTarget::Split { node, .. }) => {
+                self.may_enter_node(method, panel, node)
+            }
+        }
+    }
+
     pub(crate) fn dock_window(self, window_id: &str, target: Option<DockBackTarget>) {
         let area_target = target.map(|t| match t {
             DockBackTarget::Target(dt) => AreaDockTarget::Insert(dt.insert_target()),
             DockBackTarget::Placement(p) => AreaDockTarget::Placement(p),
         });
+        let check = self.latest(|area| {
+            let win = area.floating(window_id)?;
+            let panels: Vec<PanelId> = win.tree.panels().collect();
+            let resolved = area_target
+                .unwrap_or_else(|| area.resolve_anchor_target(win.last_docked, Some(window_id)));
+            Some((panels, resolved))
+        });
+        if let Some((panels, resolved)) = check {
+            for panel in &panels {
+                if !self.may_dock_to_target("dockWindow", panel, resolved) {
+                    return;
+                }
+            }
+        }
         self.edit(|area| area.dock_window(window_id, area_target));
     }
 
@@ -1410,6 +1538,22 @@ impl AreaCx {
             DockBackTarget::Target(dt) => AreaDockTarget::Insert(dt.insert_target()),
             DockBackTarget::Placement(p) => AreaDockTarget::Placement(p),
         });
+        let resolved = self.latest(|area| {
+            let region = area.region_of_panel(panel.as_str())?;
+            let (last_docked, source_win) = match &region {
+                AreaRegion::Floating(id) => (
+                    area.floating(id.as_str()).and_then(|w| w.last_docked),
+                    Some(id.as_str()),
+                ),
+                AreaRegion::Docked(_) => (None, None),
+            };
+            Some(area_target.unwrap_or_else(|| area.resolve_anchor_target(last_docked, source_win)))
+        });
+        if let Some(resolved) = resolved
+            && !self.may_dock_to_target("dockPanel", panel, resolved)
+        {
+            return;
+        }
         self.edit(|area| area.dock_panel_back(panel.as_str(), area_target));
     }
 
@@ -2343,5 +2487,46 @@ mod tests {
         let explicit_true = transient.clone().with_persist(true);
         assert_eq!(explicit_true.persist, Some(true));
         assert!(explicit_true.is_persistent());
+    }
+
+    #[test]
+    fn panel_options_dockable_and_allowed_docks_control_targets() {
+        let default_opts = DockPanelOptions::new("tool");
+        assert_eq!(default_opts.dockable, None);
+        assert_eq!(default_opts.allowed_docks, None);
+        assert!(default_opts.is_dockable());
+        assert!(default_opts.allows_dock("default"));
+        assert!(default_opts.allows_dock("dock-a"));
+
+        let floating_only = DockPanelOptions::new("tool")
+            .with_dockable(false)
+            .with_allowed_docks(["dock-a"]);
+        assert_eq!(floating_only.dockable, Some(false));
+        assert!(!floating_only.is_dockable());
+        assert!(!floating_only.allows_dock("dock-a"));
+        assert!(!floating_only.allows_dock("default"));
+
+        let scoped = DockPanelOptions::new("tool").with_allowed_docks(["dock-a"]);
+        assert!(scoped.is_dockable());
+        assert!(scoped.allows_dock("dock-a"));
+        assert!(!scoped.allows_dock("dock-b"));
+        assert!(!scoped.allows_dock("default"));
+    }
+
+    #[test]
+    fn dock_panel_options_declares_dockable_and_allowed_docks_in_ts() {
+        let declarations = nsh_core::element::declarations(&crate::registry(), &[]);
+        let iface = declarations
+            .split_once("export interface DockPanelOptions")
+            .expect("DockPanelOptions interface must be declared")
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(iface.contains("dockable?: boolean | null;"), "{iface}");
+        assert!(
+            iface.contains("allowedDocks?: (string)[] | null;"),
+            "{iface}"
+        );
     }
 }
