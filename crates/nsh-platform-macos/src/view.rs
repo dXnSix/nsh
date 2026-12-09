@@ -514,7 +514,8 @@ impl NshView {
                     }
                     _ => normal,
                 };
-                if (layer.contentsScale() - desired).abs() > 1e-3 {
+                let current_scale = layer.contentsScale();
+                if (current_scale - desired).abs() > 1e-3 {
                     if i == 0 {
                         self.clear_canvas_painted();
                         if self.ivars().rastered.replace(false) {
@@ -526,6 +527,13 @@ impl NshView {
                                 layer.setContentsRect(crate::text::UNIT_RECT);
                             }
                         }
+                    }
+                    if desired < current_scale {
+                        // SAFETY: drop oversized zoomed backing store immediately when
+                        // lowering density or leaving live mode (before `orderOut(None)`),
+                        // so Core Animation does not retain multi-100 MB high-scale buffers
+                        // while the design window stays passively mounted offscreen.
+                        unsafe { layer.setContents(None) };
                     }
                     layer.setContentsScale(desired);
                     layer.setNeedsDisplay();

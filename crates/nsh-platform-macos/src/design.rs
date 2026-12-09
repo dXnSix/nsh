@@ -27,7 +27,6 @@ use std::{
         Mutex,
         atomic::{AtomicBool, AtomicPtr, Ordering},
     },
-    time::Duration,
 };
 
 use nsh_core::runtime::design::{self as core, DesignWindow};
@@ -340,12 +339,16 @@ fn unseen(window: &NSWindow) {
     window.setHasShadow(false);
     // NSFloatingWindowLevel (3): sits above Studio's normal window so macOS
     // keeps its display link ticking while Studio is active, without claiming
-    // system-wide NSStatusWindowLevel (25) or CanJoinAllSpaces / FullScreenAuxiliary
-    // across every other Space and full-screen app.
+    // system-wide NSStatusWindowLevel (25) or CanJoinAllSpaces across every
+    // other Space. `MoveToActiveSpace | FullScreenAuxiliary` keeps `"mounted"`
+    // on the single active Space — including macOS Fullscreen Spaces — when
+    // ordered front, and `orderOut(None)` removes it when passive.
     window.setLevel(3);
     window.setCollectionBehavior(
-        objc2_app_kit::NSWindowCollectionBehavior::Transient
-            | objc2_app_kit::NSWindowCollectionBehavior::IgnoresCycle,
+        objc2_app_kit::NSWindowCollectionBehavior::MoveToActiveSpace
+            | objc2_app_kit::NSWindowCollectionBehavior::Transient
+            | objc2_app_kit::NSWindowCollectionBehavior::IgnoresCycle
+            | objc2_app_kit::NSWindowCollectionBehavior::FullScreenAuxiliary,
     );
     window.orderFrontRegardless();
 }
@@ -639,6 +642,7 @@ fn set_window_live(mtm: MainThreadMarker, id: &str, active: bool) {
                 }
             }
             window.orderOut(None);
+            objc2_quartz_core::CATransaction::flush();
             crate::sight::moved();
             if let Some(surface) = surface {
                 surface.follow_windows();
