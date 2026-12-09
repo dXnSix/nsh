@@ -62,6 +62,9 @@ pub(crate) struct NshPlugin {
     pub(crate) preloads: Option<Arc<Mutex<std::collections::BTreeSet<String>>>>,
     /// The native modules there are.
     pub(crate) modules: Arc<NativeModules>,
+    /// Hybrid native+TSX modules: specifiers served by both a native Rust UI set
+    /// and a TSX `nshm` entry file, merged under one specifier via `\0hybrid:<spec>`.
+    pub(crate) hybrids: Arc<std::collections::BTreeMap<String, HybridModule>>,
     /// The Rust modules of the app's nshm its target leaves out, by
     /// specifier, with their package: a static import of one is refused.
     pub(crate) left_out: Arc<std::collections::BTreeMap<String, String>>,
@@ -149,6 +152,58 @@ pub(crate) struct ThemeSetup {
     /// of its own the entry imports first ([`APP_MODULE`]).
     pub(crate) app: String,
 }
+
+/// Metadata for one hybrid native+TSX module sharing a single specifier.
+#[derive(Debug, Clone)]
+pub(crate) struct HybridModule {
+    /// Canonical path to the TSX entry file.
+    pub(crate) entry: PathBuf,
+    /// Bundler-formatted path string to the TSX entry file (used in `export * from ...`).
+    pub(crate) entry_specifier: String,
+    /// Normalized source directory (`entry.parent()`, slash-separated, no trailing slash).
+    /// Imports of the hybrid specifier originating from inside this directory resolve directly
+    /// to the external native module so internal TSX files can import native siblings (e.g.
+    /// `Slot`) without circular re-export cycles.
+    pub(crate) source_dir: String,
+    /// All native runtime export names of the specifier from `SetDescription`.
+    pub(crate) native_exports: Vec<String>,
+}
+
+impl HybridModule {
+    /// Whether `importer` is a file inside this hybrid package's own source directory.
+    pub(crate) fn contains_importer(&self, importer: &Path) -> bool {
+        let raw = importer.to_string_lossy();
+        if raw.starts_with('\0') {
+            return false;
+        }
+        let canon = dunce::canonicalize(importer).unwrap_or_else(|_| importer.to_path_buf());
+        let norm = normalize_hybrid_path(&canon.to_string_lossy());
+        strip_hybrid_prefix(&norm, &self.source_dir).is_some()
+    }
+}
+
+pub(crate) fn normalize_hybrid_path(path: &str) -> String {
+    let trimmed = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let no_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let slashed = no_query.replace('\\', "/");
+    slashed.trim_end_matches('/').to_owned()
+}
+
+fn strip_hybrid_prefix<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    let rest = if cfg!(windows) {
+        let prefix = path.get(..root.len())?;
+        if !prefix.eq_ignore_ascii_case(root) {
+            return None;
+        }
+        &path[root.len()..]
+    } else {
+        path.strip_prefix(root)?
+    };
+    rest.strip_prefix('/')
+}
+
+const HYBRID_PREFIX: &str = "\0hybrid:";
+const NATIVE_PREFIX: &str = "\0native:";
 
 /// The module that hands the runtime the app's information (`appInfo()`),
 /// Tailwind theme, appearance and status bar (`setup`), imported first by
@@ -672,6 +727,52 @@ impl Plugin for NshPlugin {
         {
             return Ok(Some(HookResolveIdOutput::from_id(format!("\0{spec}"))));
         }
+        if let Some(native_spec) = spec.strip_prefix(NATIVE_PREFIX)
+            && self.modules.contains(native_spec)
+        {
+            self.natives
+                .lock()
+                .expect("natives lock")
+                .insert(native_spec.to_owned());
+            if !args.kind.is_dynamic()
+                && let Some(preloads) = &self.preloads
+            {
+                preloads
+                    .lock()
+                    .expect("preloads lock")
+                    .insert(native_spec.to_owned());
+            }
+            return Ok(Some(HookResolveIdOutput {
+                external: Some(true.into()),
+                ..HookResolveIdOutput::from_id(native_spec)
+            }));
+        }
+        if let Some(hybrid) = self.hybrids.get(spec) {
+            let internal = args
+                .importer
+                .is_some_and(|imp| hybrid.contains_importer(Path::new(imp)));
+            if internal {
+                self.natives
+                    .lock()
+                    .expect("natives lock")
+                    .insert(spec.to_owned());
+                if !args.kind.is_dynamic()
+                    && let Some(preloads) = &self.preloads
+                {
+                    preloads
+                        .lock()
+                        .expect("preloads lock")
+                        .insert(spec.to_owned());
+                }
+                return Ok(Some(HookResolveIdOutput {
+                    external: Some(true.into()),
+                    ..HookResolveIdOutput::from_id(spec)
+                }));
+            }
+            return Ok(Some(HookResolveIdOutput::from_id(format!(
+                "{HYBRID_PREFIX}{spec}"
+            ))));
+        }
         if self.modules.contains(spec) {
             // Hot factories keep external import() expressions. Preloading
             // their namespaces would turn an optional native API into an
@@ -804,6 +905,36 @@ impl Plugin for NshPlugin {
             let clean = strip_query_and_hash(args.id);
             let target = self.rel(Path::new(clean));
             return Err(self.refuse_design_module(None, &target));
+        }
+        if let Some(spec) = args.id.strip_prefix(HYBRID_PREFIX)
+            && let Some(hybrid) = self.hybrids.get(spec)
+        {
+            let tsx = crate::nshm::tsx_exports(&hybrid.entry);
+            let entry = serde_json::to_string(&hybrid.entry_specifier)
+                .expect("hybrid entry path is JSON");
+            let mut code = format!("export * from {entry};\n");
+            if tsx.has_default {
+                code.push_str(&format!("export {{ default }} from {entry};\n"));
+            }
+            let remaining: Vec<&str> = hybrid
+                .native_exports
+                .iter()
+                .map(String::as_str)
+                .filter(|name| *name != "default" && !tsx.values.contains(*name))
+                .collect();
+            if !remaining.is_empty() {
+                let native = serde_json::to_string(&format!("{NATIVE_PREFIX}{spec}"))
+                    .expect("native specifier is JSON");
+                code.push_str(&format!(
+                    "export {{ {} }} from {native};\n",
+                    remaining.join(", ")
+                ));
+            }
+            return Ok(Some(HookLoadOutput {
+                code: code.into(),
+                module_type: Some(ModuleType::Js),
+                ..Default::default()
+            }));
         }
         if let Some(coverage) = &self.coverage
             && let Some(spec) = args.id.strip_prefix('\0')

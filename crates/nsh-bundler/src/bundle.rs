@@ -381,6 +381,9 @@ struct ResolveSetup {
     /// The `"sideEffects"` rules of the app's TSX nshm (`nsh.lock` / `nsh.json`,
     /// [`crate::nshm::side_effects`]): normalized root directory and setting.
     nshm_side_effects: Vec<(String, crate::nshm::SideEffects)>,
+    /// Hybrid native+TSX modules: specifiers served by both a native UI set
+    /// (`modules`) and a TSX `nshm` export entry.
+    hybrids: std::collections::BTreeMap<String, plugin::HybridModule>,
 }
 
 impl ResolveSetup {
@@ -445,12 +448,36 @@ impl ResolveSetup {
         Ok(setup)
     }
 
-    /// The TSX the app's nshm export (`nsh.lock`, [`crate::nshm`]),
-    /// imported by their specifiers as the app's own modules are; an alias
-    /// of `nsh.json` `"resolve"` wins.
-    fn with_nshm(mut self, dir: &std::path::Path) -> Result<Self, BundleError> {
+    /// The TSX the app's nshm export (`nsh.lock` and Cargo-linked nshm crates,
+    /// [`crate::nshm`]), imported by their specifiers as the app's own modules
+    /// are; an alias of `nsh.json` `"resolve"` wins. When a specifier also
+    /// matches a native UI set in `modules`, it is registered in `self.hybrids`
+    /// instead of `self.alias` so `NshPlugin` merges both under one specifier.
+    fn with_nshm(
+        mut self,
+        dir: &std::path::Path,
+        modules: &compile::NativeModules,
+    ) -> Result<Self, BundleError> {
         for (specifier, file) in crate::nshm::exports(dir).map_err(BundleError::other)? {
             if self.alias.iter().any(|(from, _)| *from == specifier) {
+                continue;
+            }
+            if modules.contains(&specifier) {
+                let entry = dunce::canonicalize(&file).unwrap_or(file);
+                let entry_specifier = bundler_path(&entry).to_string_lossy().into_owned();
+                let source_dir = plugin::normalize_hybrid_path(
+                    &entry.parent().unwrap_or(&entry).to_string_lossy(),
+                );
+                let native_exports = modules.native_exports(&specifier).to_vec();
+                self.hybrids.insert(
+                    specifier,
+                    plugin::HybridModule {
+                        entry,
+                        entry_specifier,
+                        source_dir,
+                        native_exports,
+                    },
+                );
                 continue;
             }
             self.alias.push((
@@ -957,9 +984,15 @@ async fn bundle_impl(
     };
     let main_window = main_window(&config_dir)?;
     let application = application(&config_dir)?;
-    let resolve = ResolveSetup::read(&app)?.with_nshm(&app)?;
+    let base_modules = compile::NativeModules::new(&options.ui_sets);
+    let resolve = ResolveSetup::read(&app)?.with_nshm(&app, &base_modules)?;
     let build = BuildSetup::read(&app)?;
-    let modules = Arc::new(compile::NativeModules::new(&options.ui_sets));
+    let modules = Arc::new(if resolve.hybrids.is_empty() {
+        base_modules
+    } else {
+        base_modules.with_hybrids(resolve.hybrids.keys().cloned())
+    });
+    let hybrids = Arc::new(resolve.hybrids.clone());
     let asset_root = match &options.asset_root_from {
         Some(file) => {
             let file = dunce::canonicalize(file).map_err(|e| {
@@ -1059,6 +1092,7 @@ async fn bundle_impl(
             preloads: None,
             left_out: Arc::new(resolve.left_out(&modules)),
             modules,
+            hybrids,
             names: Default::default(),
             globs: globs.clone(),
             set_assets,
@@ -1668,6 +1702,8 @@ struct CachedAppSetup {
     capabilities: Option<nsh_core::access::Capabilities>,
     links: nsh_core::url_scheme::AppLinks,
     resolve: ResolveSetup,
+    modules: Arc<compile::NativeModules>,
+    hybrids: Arc<std::collections::BTreeMap<String, plugin::HybridModule>>,
     build: BuildSetup,
     set_assets: Arc<plugin::set_assets::SetAssets>,
 }
@@ -1819,7 +1855,6 @@ impl HotCache {
             && let Some(fast) = self.try_single_module_fast_path(
                 &entry_canon,
                 &cwd_root,
-                &modules,
                 context,
                 changed_files,
                 start,
@@ -1839,7 +1874,13 @@ impl HotCache {
             let tailwind = tailwind_setup(&app, true, &AppInfo::default(), ui_sets)?;
             let capabilities = capabilities(&app)?;
             let links = app_links(&app)?;
-            let resolve = ResolveSetup::read(&app)?.with_nshm(&app)?;
+            let resolve = ResolveSetup::read(&app)?.with_nshm(&app, &modules)?;
+            let effective_modules = if resolve.hybrids.is_empty() {
+                modules.clone()
+            } else {
+                Arc::new(modules.with_hybrids(resolve.hybrids.keys().cloned()))
+            };
+            let hybrids = Arc::new(resolve.hybrids.clone());
             let build = BuildSetup::read(&app)?;
             let set_assets = Arc::new(
                 plugin::set_assets::SetAssets::new_with_context(ui_sets, context)
@@ -1850,6 +1891,8 @@ impl HotCache {
                 capabilities,
                 links,
                 resolve,
+                modules: effective_modules,
+                hybrids,
                 build,
                 set_assets,
             });
@@ -1862,7 +1905,7 @@ impl HotCache {
             ui_sets,
             context,
             allow_design_modules,
-            Some(modules),
+            Some(setup.modules.clone()),
             Some(setup),
             Some(self.transform_cache.clone()),
             Some(start),
@@ -1892,7 +1935,6 @@ impl HotCache {
         &mut self,
         entry: &std::path::Path,
         cwd_root: &std::path::Path,
-        modules: &Arc<compile::NativeModules>,
         context: Option<&nsh_core::element::BuildContext>,
         changed_files: &[PathBuf],
         start: Instant,
@@ -1903,6 +1945,7 @@ impl HotCache {
         let Some(setup) = self.app_setup.as_ref() else {
             return Ok(None);
         };
+        let modules = &setup.modules;
         if changed_files.is_empty() {
             return Ok(None);
         }
@@ -2049,7 +2092,13 @@ impl HotCache {
             std::collections::HashMap::new();
         let importer_dir = changed_path.parent().unwrap_or(cwd_root);
         for spec in &compiled.signature.imports {
-            if modules.contains(spec) {
+            if let Some(hybrid) = setup.resolve.hybrids.get(spec) {
+                if hybrid.contains_importer(changed_path) {
+                    external_map.insert(spec.clone(), spec.clone());
+                } else {
+                    return Ok(None);
+                }
+            } else if modules.contains(spec) {
                 external_map.insert(spec.clone(), spec.clone());
             } else if spec.starts_with("./") || spec.starts_with("../") {
                 let Some(target_chunk) =
@@ -2303,11 +2352,23 @@ async fn bundle_hot_internal(
     // entry is its own (hot updates find them by name).
     let cwd = if app_dir.is_some() { app.clone() } else { cwd };
     let owned_setup = if cached_setup.is_none() {
+        let base_modules = cached_modules
+            .clone()
+            .unwrap_or_else(|| Arc::new(compile::NativeModules::new(ui_sets)));
+        let resolve = ResolveSetup::read(&app)?.with_nshm(&app, &base_modules)?;
+        let effective_modules = if resolve.hybrids.is_empty() {
+            base_modules
+        } else {
+            Arc::new(base_modules.with_hybrids(resolve.hybrids.keys().cloned()))
+        };
+        let hybrids = Arc::new(resolve.hybrids.clone());
         Some(CachedAppSetup {
             tailwind: tailwind_setup(&app, true, &AppInfo::default(), ui_sets)?,
             capabilities: capabilities(&app)?,
             links: app_links(&app)?,
-            resolve: ResolveSetup::read(&app)?.with_nshm(&app)?,
+            resolve,
+            modules: effective_modules,
+            hybrids,
             build: BuildSetup::read(&app)?,
             set_assets: Arc::new(
                 plugin::set_assets::SetAssets::new_with_context(ui_sets, context)
@@ -2322,7 +2383,8 @@ async fn bundle_hot_internal(
     let capabilities = setup.capabilities.clone();
     let links = setup.links.clone();
     let set_assets = setup.set_assets.clone();
-    let modules = cached_modules.unwrap_or_else(|| Arc::new(compile::NativeModules::new(ui_sets)));
+    let modules = setup.modules.clone();
+    let hybrids = setup.hybrids.clone();
     let entry_import = bundler_path(&entry);
     let bundler_cwd = bundler_path(&cwd);
     let mut bundler_options = BundlerOptions {
@@ -2399,6 +2461,7 @@ async fn bundle_hot_internal(
             preloads: Some(preloads.clone()),
             left_out: Arc::new(setup.resolve.left_out(&modules)),
             modules,
+            hybrids,
             split: false,
             names: Default::default(),
             globs: globs.clone(),

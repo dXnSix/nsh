@@ -732,7 +732,9 @@ fn check_specifiers(resolved: &[Resolved]) -> anyhow::Result<()> {
             if s == "nsh" || s.starts_with("nsh/") || s.starts_with("nsh:") {
                 bail!("{name} exports {s:?}, a specifier of NSH's own modules");
             }
-            if let Some(other) = seen.insert(s, name) {
+            if let Some(other) = seen.insert(s, name)
+                && other != name
+            {
                 bail!("{other} and {name} both export {s:?}: an import can take only one");
             }
         }

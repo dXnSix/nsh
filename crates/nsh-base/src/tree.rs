@@ -457,6 +457,14 @@ pub struct TreeProps {
     /// each is dimmed; it shows what `expanded` and `selected` say.
     #[prop(default)]
     pub disabled: Prop<bool>,
+    /// Whether pressing a folder row expands or collapses it (default `true`).
+    /// When `false`, pressing a row selects it without toggling its expanded
+    /// state; a disclosure control inside `renderItem` can call
+    /// `TreeRef.toggleItem(id)` independently.
+    #[prop(default = true)]
+    pub expand_on_press: Prop<bool>,
+    /// Prefix for each row's `testID` (`"{prefix}{item.id}"`), for UI tests.
+    pub item_test_id_prefix: Prop<Option<SharedString>>,
     /// Expanding and collapsing move the rows after the item to their new
     /// places with a spring, critically damped (`Collapsible`'s `reveal`),
     /// run natively; the rows that come show at once and the rows that go
@@ -527,12 +535,16 @@ pub enum TreeEvent {
     /// report it. `gpui-base` has none (`docs/dev/api-naming.md`).
     #[args(id)]
     Action(SharedString),
+    /// The user pressed the empty space of the tree outside any row (never
+    /// emitted when pressing a row or when the tree is disabled).
+    PressEmpty,
 }
 
 /// The methods of a [`Tree`]'s ref.
 pub struct TreeApi {
     focus: ElementRef,
     reveal: Rc<dyn Fn(&str) -> bool>,
+    toggle: Rc<dyn Fn(&str) -> bool>,
 }
 
 #[methods]
@@ -551,6 +563,16 @@ impl TreeApi {
     pub fn reveal_item(&self, id: String) {
         if !(self.reveal)(&id) {
             log::warn!("Tree.revealItem: no item `{id}`");
+        }
+    }
+
+    /// Toggles the expanded state of the folder item of `id`, firing
+    /// `onExpandedChange` and `onExpand`/`onCollapse` identically to a
+    /// keyboard toggle. A leaf, a disabled item, a disabled tree, or an
+    /// unknown id does nothing (an unknown id is logged).
+    pub fn toggle_item(&self, id: String) {
+        if !(self.toggle)(&id) {
+            log::warn!("Tree.toggleItem: no item `{id}`");
         }
     }
 }
@@ -679,6 +701,7 @@ struct TreeModel {
     a11y: Signal<Option<usize>>,
     item_class: Prop<Option<SharedString>>,
     item_style: Prop<TextPartStyle>,
+    item_test_id_prefix: Prop<Option<SharedString>>,
     render_item: Prop<Option<Renderer<TreeEntry>>>,
     /// A press on the row of a node, with its click count.
     press: Rc<dyn Fn(usize, u32)>,
@@ -970,7 +993,9 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
             return;
         }
         select_node(node, false);
-        set_open(node, !is_open(node));
+        if props.expand_on_press.get_untracked() {
+            set_open(node, !is_open(node));
+        }
         // The keys go on from the row pressed.
         if desktop && !focused.get_untracked() {
             root.focus();
@@ -1016,6 +1041,15 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
             }
             true
         }),
+        toggle: Rc::new(move |id| {
+            let Some(node) = flat.with_untracked(|f| f.0.find(id)) else {
+                return false;
+            };
+            if !props.disabled.get_untracked() && flat.with_untracked(|f| f.0.enabled(node)) {
+                set_open(node, !is_open(node));
+            }
+            true
+        }),
     });
 
     let model = TreeModel {
@@ -1029,6 +1063,7 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
         a11y,
         item_class: props.item_class,
         item_style: props.item_style,
+        item_test_id_prefix: props.item_test_id_prefix,
         render_item: props.render_item,
         press,
     };
@@ -1081,6 +1116,12 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
                 .flex_grow(1.0)
                 .flex_shrink(1.0)
                 .min_h(px(0.0))
+                .focusable(false)
+                .on_press(move || {
+                    if !props.disabled.get_untracked() {
+                        cx.emit(TreeEvent::PressEmpty);
+                    }
+                })
                 .app_class(props.list_class)
                 .inline_style(props.list_style)
                 .child(rows),
@@ -1129,8 +1170,16 @@ fn row(m: TreeModel, at: Position) -> AnyElement {
     let render_item = m.render_item;
     let custom = computed(move || render_item.with(Option::is_some));
     let label = move || entry.with(|e| e.as_ref().map(|e| e.label.clone()).unwrap_or_default());
+    let row_test_id = m.item_test_id_prefix.get_untracked().and_then(|prefix| {
+        if prefix.is_empty() {
+            return None;
+        }
+        let id = entry.with_untracked(|e| e.as_ref().map(|e| e.id.clone()))?;
+        Some(format!("{prefix}{id}"))
+    });
     let terminal = is_terminal();
     view()
+        .when_some(row_test_id, |v, id| v.test_id(&id))
         .role(AccessibilityRole::TreeItem)
         .focusable(false)
         .disabled(disabled)

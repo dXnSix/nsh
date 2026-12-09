@@ -1431,3 +1431,150 @@ fn swapping_loading_children_while_expanding_and_collapsing_reads_no_disposed_ro
         "a row read its state after it was disposed"
     );
 }
+
+#[test]
+fn expand_on_press_false_selects_without_toggling_and_toggle_item_toggles() {
+    #[component]
+    fn HooksHarness() -> impl IntoElement {
+        let log = signal(Vec::<String>::new());
+        let push = move |s: String| log.update(|l| l.push(s));
+        let r = component_ref::<nsh_base::Tree>();
+        on_key("f5", move |_| {
+            if let Some(api) = r.api::<TreeApi>() {
+                api.toggle_item("src".into());
+            }
+        });
+        on_key("f6", move |_| {
+            if let Some(api) = r.api::<TreeApi>() {
+                api.toggle_item("vendor".into());
+            }
+        });
+        on_key("f7", move |_| {
+            if let Some(api) = r.api::<TreeApi>() {
+                api.toggle_item("nope".into());
+            }
+        });
+        view()
+            .child(
+                tree()
+                    .items(files())
+                    .expand_on_press(false)
+                    .item_test_id_prefix("tree-row-")
+                    .on_expanded_change(move |ids: &Vec<SharedString>| {
+                        push(format!("expanded={}", ids.join(",")));
+                    })
+                    .on_selected_change(move |id: &SharedString| {
+                        push(format!("selected={id}"));
+                    })
+                    .on_expand(move |id: &SharedString| push(format!("expand={id}")))
+                    .on_collapse(move |id: &SharedString| push(format!("collapse={id}")))
+                    .on_press_empty(move || push("empty".into()))
+                    .component_ref(&r)
+                    .w(px(300.0))
+                    .h(px(400.0)),
+            )
+            .child(text(move || format!("log:{}", log.get().join(" "))))
+    }
+
+    let mut app = launch(nsh_testing::windowed_root::<HooksHarness>());
+    app.wait_for("id:tree-row-src").unwrap();
+    app.wait_for("id:tree-row-docs").unwrap();
+    app.wait_for("id:tree-row-README.md").unwrap();
+    assert_eq!(rows(&app), 4);
+
+    // Pressing folder `src` via its prefixed testID selects it without expanding,
+    // and does NOT emit `onPressEmpty`.
+    app.press("id:tree-row-src").unwrap();
+    app.wait_for("text:log:selected=src").unwrap();
+    assert_eq!(rows(&app), 4);
+    assert_eq!(
+        app.screen().accessibility_state("id:tree-row-src").unwrap().expanded,
+        Some(false)
+    );
+
+    // `TreeApi::toggle_item("src")` expands `src` and fires `onExpandedChange` + `onExpand`.
+    key(&mut app, "f5");
+    app.wait_for("id:tree-row-src/lib.rs").unwrap();
+    app.wait_for("text:log:selected=src expanded=src expand=src")
+        .unwrap();
+    assert_eq!(
+        app.screen().accessibility_state("id:tree-row-src").unwrap().expanded,
+        Some(true)
+    );
+
+    // Toggling again collapses `src` and fires `onExpandedChange` + `onCollapse`.
+    key(&mut app, "f5");
+    app.wait_for_gone("id:tree-row-src/lib.rs", Duration::from_secs(5))
+        .unwrap();
+    app.wait_for("text:log:selected=src expanded=src expand=src expanded= collapse=src")
+        .unwrap();
+
+    // Disabled folder (`vendor`) and unknown id (`nope`) do nothing.
+    key(&mut app, "f6");
+    key(&mut app, "f7");
+    app.wait_for("text:log:selected=src expanded=src expand=src expanded= collapse=src")
+        .unwrap();
+    assert_eq!(rows(&app), 4);
+
+    // Pressing empty space below the rows inside the tree's scroll view emits `onPressEmpty`.
+    let scroll_id = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.kind == ViewKind::Scroll)
+        .expect("tree scroll view")
+        .id;
+    app.press_at(
+        &format!("view:{scroll_id}"),
+        nsh_core::Point::new(px(20.0), px(380.0)),
+    )
+    .unwrap();
+    app.wait_for("text:log:selected=src expanded=src expand=src expanded= collapse=src empty")
+        .unwrap();
+}
+
+#[test]
+fn on_press_empty_is_suppressed_when_disabled_and_expand_on_press_defaults_true() {
+    #[component]
+    fn DisabledEmptyHarness() -> impl IntoElement {
+        let empty_count = signal(0usize);
+        let disabled = signal(false);
+        on_key("f5", move |_| disabled.set(true));
+        view()
+            .child(
+                tree()
+                    .items(files())
+                    .disabled(disabled)
+                    .on_press_empty(move || empty_count.update(|c| *c += 1))
+                    .w(px(300.0))
+                    .h(px(400.0)),
+            )
+            .child(text(move || format!("empty:{}", empty_count.get())))
+    }
+
+    let mut app = launch(nsh_testing::windowed_root::<DisabledEmptyHarness>());
+    app.wait_for("role:treeitem[src]").unwrap();
+
+    // Default `expand_on_press` is `true`: pressing `src` expands it and does not fire empty.
+    app.press("role:treeitem[src]").unwrap();
+    app.wait_for("role:treeitem[lib.rs]").unwrap();
+    app.wait_for("text:empty:0").unwrap();
+
+    // Pressing empty area while enabled fires `on_press_empty`.
+    let scroll_id = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.kind == ViewKind::Scroll)
+        .expect("tree scroll view")
+        .id;
+    let scroll_sel = format!("view:{scroll_id}");
+    let empty_point = nsh_core::Point::new(px(20.0), px(380.0));
+    app.press_at(&scroll_sel, empty_point).unwrap();
+    app.wait_for("text:empty:1").unwrap();
+
+    // Once disabled, pressing empty area does NOT fire `on_press_empty`.
+    key(&mut app, "f5");
+    app.press_at(&scroll_sel, empty_point).unwrap();
+    app.wait_for("text:empty:1").unwrap();
+}

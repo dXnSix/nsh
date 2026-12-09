@@ -7,7 +7,13 @@
 //! app's own modules are: it ships in the app's bytecode and its signed
 //! packages, never loaded from the installation at run time.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Mutex, OnceLock},
+    time::SystemTime,
+};
 
 /// `nsh.lock`, beside the app's `nsh.json`.
 pub const LOCK: &str = "nsh.lock";
@@ -32,11 +38,24 @@ pub fn installed_dir() -> Option<PathBuf> {
     home().map(|h| h.join("nshms"))
 }
 
-/// The TSX exports of the nshm the lock in `app` (the directory of
-/// `nsh.json`) holds: each specifier with its entry file. Empty without a
-/// lock; an error for a lock this NSH cannot read or an export whose file
-/// is not installed (`nsh` installs what the lock names before it builds).
+/// The TSX exports of the nshm the app uses — from `nsh.lock` and from
+/// Cargo-linked `nshm` crates (normal transitive dependencies of `nsh.json`
+/// `"rust"` crates and Rust packages in `nsh.lock`): each specifier with its
+/// entry file. `nsh.lock` wins on duplicate specifiers.
 pub fn exports(app: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut out = lock_exports(app)?;
+    let mut seen: BTreeSet<String> = out.iter().map(|(s, _)| s.clone()).collect();
+    for pkg in cargo_nshm_packages(app)? {
+        for (specifier, path) in pkg.exports {
+            if seen.insert(specifier.clone()) {
+                out.push((specifier, path));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn lock_exports(app: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let Ok(text) = std::fs::read_to_string(app.join(LOCK)) else {
         return Ok(Vec::new());
     };
@@ -99,11 +118,28 @@ pub fn modules(app: &Path) -> Result<Vec<(String, String)>, String> {
         .collect())
 }
 
-/// The default theme documents of the nshm the lock in `app` (the directory
-/// of `nsh.json`) holds: each package name with its resolved token file path.
-/// Empty without a lock; an error for a lock this NSH cannot read or a token
-/// file that is not installed.
+/// The default theme documents of the nshm the app uses — from `nsh.lock` and
+/// from Cargo-linked `nshm` crates: each package name with its resolved token
+/// file path. `nsh.lock` wins on duplicate packages or token files.
 pub fn tokens(app: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut out = lock_tokens(app)?;
+    let mut seen_names: BTreeSet<String> = out.iter().map(|(n, _)| n.clone()).collect();
+    let mut seen_paths: BTreeSet<PathBuf> = out
+        .iter()
+        .map(|(_, p)| dunce::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    for pkg in cargo_nshm_packages(app)? {
+        if let Some(path) = pkg.tokens {
+            let canon = dunce::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen_names.insert(pkg.name.clone()) && seen_paths.insert(canon) {
+                out.push((pkg.name, path));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn lock_tokens(app: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let Ok(text) = std::fs::read_to_string(app.join(LOCK)) else {
         return Ok(Vec::new());
     };
@@ -274,12 +310,31 @@ fn glob_match_bytes(pat: &[u8], text: &[u8]) -> bool {
     pi == pat.len()
 }
 
-/// The `"sideEffects"` declarations of the nshm the lock in `app` holds:
-/// each package's root directory with its [`SideEffects`] setting (skipping
-/// packages with no declaration or `"sideEffects": true`). Reads `"sideEffects"`
-/// from the lock entry first, falling back to `<package_dir>/nsh.json` when
-/// absent from the lock.
+/// The `"sideEffects"` declarations of the nshm the app uses — from `nsh.lock`
+/// and from Cargo-linked `nshm` crates: each package's root directory with its
+/// [`SideEffects`] setting (skipping packages with no declaration or
+/// `"sideEffects": true`). Reads `"sideEffects"` from the lock entry first,
+/// falling back to `<package_dir>/nsh.json` when absent from the lock.
 pub fn side_effects(app: &Path) -> Result<Vec<(PathBuf, SideEffects)>, String> {
+    let mut out = lock_side_effects(app)?;
+    let mut seen_dirs: BTreeSet<PathBuf> = out
+        .iter()
+        .map(|(d, _)| dunce::canonicalize(d).unwrap_or_else(|_| d.clone()))
+        .collect();
+    for pkg in cargo_nshm_packages(app)? {
+        if let Some(se) = pkg.side_effects
+            && se != SideEffects::Bool(true)
+        {
+            let canon = dunce::canonicalize(&pkg.dir).unwrap_or_else(|_| pkg.dir.clone());
+            if seen_dirs.insert(canon) {
+                out.push((pkg.dir, se));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn lock_side_effects(app: &Path) -> Result<Vec<(PathBuf, SideEffects)>, String> {
     let Ok(text) = std::fs::read_to_string(app.join(LOCK)) else {
         return Ok(Vec::new());
     };
@@ -318,6 +373,488 @@ pub fn side_effects(app: &Path) -> Result<Vec<(PathBuf, SideEffects)>, String> {
         }
     }
     Ok(out)
+}
+
+/// One Cargo-linked `nshm` package discovered via `cargo metadata` whose crate
+/// directory carries an `nsh.json` manifest with `"exports"`, `"tokens"`, or
+/// `"sideEffects"`.
+#[derive(Debug, Clone)]
+struct CargoNshmPackage {
+    name: String,
+    dir: PathBuf,
+    exports: BTreeMap<String, PathBuf>,
+    tokens: Option<PathBuf>,
+    side_effects: Option<SideEffects>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedCargoNshm {
+    stamp: Vec<(PathBuf, Option<SystemTime>)>,
+    packages: Vec<CargoNshmPackage>,
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn cargo_roots(app: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        let manifest = dir.join("Cargo.toml");
+        if !manifest.is_file() {
+            return;
+        }
+        let canon = dunce::canonicalize(&dir).unwrap_or(dir);
+        if !roots.contains(&canon) {
+            roots.push(canon);
+        }
+    };
+    if let Ok(text) = crate::app_dir::read(&app.join("nsh.json"))
+        && let Ok(config) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(rust) = config.get("rust")
+    {
+        match rust {
+            serde_json::Value::String(rel) => push_unique(app.join(rel)),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    if let Some(rel) = item.as_str() {
+                        push_unique(app.join(rel));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(app.join(LOCK))
+        && let Ok(lock) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(packages) = lock.get("packages").and_then(|p| p.as_array())
+    {
+        for package in packages {
+            let dir = match (package["path"].as_str(), package["dir"].as_str()) {
+                (Some(path), _) => Some(app.join(path)),
+                (None, Some(dir)) => installed_dir().map(|h| h.join(dir)),
+                (None, None) => None,
+            };
+            if let Some(dir) = dir {
+                push_unique(dir);
+            }
+        }
+    }
+    roots
+}
+
+fn cargo_nshm_packages(app: &Path) -> Result<Vec<CargoNshmPackage>, String> {
+    let roots = cargo_roots(app);
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key = dunce::canonicalize(app).unwrap_or_else(|_| app.to_path_buf());
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedCargoNshm>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.get(&key)
+        && entry
+            .stamp
+            .iter()
+            .all(|(path, mtime)| file_mtime(path) == *mtime)
+    {
+        return Ok(entry.packages.clone());
+    }
+
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut stamp_paths = BTreeSet::new();
+    stamp_paths.insert(app.join("nsh.json"));
+    stamp_paths.insert(app.join(LOCK));
+
+    let mut found: Vec<(String, CargoNshmPackage)> = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    for root_dir in &roots {
+        let manifest = root_dir.join("Cargo.toml");
+        stamp_paths.insert(manifest.clone());
+        let output = Command::new(&cargo)
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--offline",
+                "--manifest-path",
+            ])
+            .arg(&manifest)
+            .output();
+        let Ok(output) = output else {
+            continue;
+        };
+        if !output.status.success() {
+            log::debug!(
+                target: "nsh::nshm",
+                "skipping Cargo nshm discovery for {}: {}",
+                manifest.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            continue;
+        }
+        let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+            continue;
+        };
+        if let Some(ws_root) = metadata["workspace_root"].as_str() {
+            stamp_paths.insert(Path::new(ws_root).join("Cargo.lock"));
+            stamp_paths.insert(Path::new(ws_root).join("Cargo.toml"));
+        }
+        let Some(packages) = metadata["packages"].as_array() else {
+            continue;
+        };
+        let Some(nodes) = metadata["resolve"]["nodes"].as_array() else {
+            continue;
+        };
+        let canon_manifest = dunce::canonicalize(&manifest).unwrap_or(manifest.clone());
+        let Some(root_pkg) = packages.iter().find(|p| {
+            p["manifest_path"]
+                .as_str()
+                .and_then(|m| dunce::canonicalize(m).ok())
+                .is_some_and(|m| m == canon_manifest)
+        }) else {
+            continue;
+        };
+        let Some(root_id) = root_pkg["id"].as_str() else {
+            continue;
+        };
+
+        // BFS normal dependencies (not dev or build dependencies).
+        let mut reached = vec![root_id];
+        let mut next = 0;
+        while let Some(id) = reached.get(next).copied() {
+            next += 1;
+            let deps = nodes
+                .iter()
+                .find(|n| n["id"] == id)
+                .and_then(|n| n["deps"].as_array())
+                .into_iter()
+                .flatten();
+            for dep in deps {
+                let normal = dep["dep_kinds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|k| k["kind"].is_null());
+                if let Some(pkg_id) = dep["pkg"].as_str()
+                    && normal
+                    && !reached.contains(&pkg_id)
+                {
+                    reached.push(pkg_id);
+                }
+            }
+        }
+
+        for id in &reached[1..] {
+            if !seen_ids.insert((*id).to_owned()) {
+                continue;
+            }
+            let Some(p) = packages.iter().find(|p| p["id"] == *id) else {
+                continue;
+            };
+            let Some(manifest_str) = p["manifest_path"].as_str() else {
+                continue;
+            };
+            let Some(pkg_dir) = Path::new(manifest_str).parent() else {
+                continue;
+            };
+            let nsh_json = pkg_dir.join("nsh.json");
+            if !nsh_json.is_file() {
+                continue;
+            }
+            stamp_paths.insert(nsh_json.clone());
+            let pkg_dir = dunce::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf());
+            let name = p["name"].as_str().unwrap_or_default().to_owned();
+            let text = std::fs::read_to_string(&nsh_json)
+                .map_err(|e| format!("{name}: cannot read {}: {e}", nsh_json.display()))?;
+            let config: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| format!("{name}: nsh.json is not JSON: {e}"))?;
+            let is_nshm = config.get("exports").is_some()
+                || config.get("tokens").is_some()
+                || config.get("sideEffects").is_some();
+            if !is_nshm {
+                continue;
+            }
+
+            let mut pkg_exports = BTreeMap::new();
+            if let Some(exports_val) = config.get("exports") {
+                let Some(map) = exports_val.as_object() else {
+                    return Err(format!("{name}: nsh.json: \"exports\" must be an object"));
+                };
+                for (specifier, file_val) in map {
+                    let Some(file) = file_val.as_str() else {
+                        return Err(format!(
+                            "{name}: nsh.json: exports: {specifier} is not a path"
+                        ));
+                    };
+                    if file.is_empty()
+                        || Path::new(file).is_absolute()
+                        || file.split(['/', '\\']).any(|seg| seg == "..")
+                    {
+                        return Err(format!(
+                            "{name}: nsh.json: exports: {file:?} is not a relative file inside the nshm"
+                        ));
+                    }
+                    let path = pkg_dir.join(file);
+                    if !path.is_file() {
+                        return Err(format!(
+                            "{name}: nsh.json: exports: {specifier}: no file {file}"
+                        ));
+                    }
+                    pkg_exports.insert(specifier.clone(), path);
+                }
+            }
+
+            let pkg_tokens = match config.get("tokens") {
+                None => None,
+                Some(v) => {
+                    let Some(file) = v.as_str() else {
+                        return Err(format!("{name}: nsh.json: \"tokens\" must be a path"));
+                    };
+                    if file.is_empty()
+                        || Path::new(file).is_absolute()
+                        || file.split(['/', '\\']).any(|seg| seg == "..")
+                    {
+                        return Err(format!(
+                            "{name}: nsh.json: tokens: {file:?} is not a relative file inside the nshm"
+                        ));
+                    }
+                    let path = pkg_dir.join(file);
+                    if !path.is_file() {
+                        return Err(format!("{name}: nsh.json: tokens: no file {file}"));
+                    }
+                    Some(path)
+                }
+            };
+
+            let pkg_side_effects = match config.get("sideEffects") {
+                None => None,
+                Some(v) => Some(SideEffects::parse(v, &format!("{name}: nsh.json"))?),
+            };
+
+            if !pkg_exports.is_empty() || pkg_tokens.is_some() || pkg_side_effects.is_some() {
+                found.push((
+                    (*id).to_owned(),
+                    CargoNshmPackage {
+                        name,
+                        dir: pkg_dir,
+                        exports: pkg_exports,
+                        tokens: pkg_tokens,
+                        side_effects: pkg_side_effects,
+                    },
+                ));
+            }
+        }
+    }
+
+    found.sort_by(|(a_id, a), (b_id, b)| (&a.name, a_id).cmp(&(&b.name, b_id)));
+    let packages: Vec<CargoNshmPackage> = found.into_iter().map(|(_, p)| p).collect();
+    let stamp: Vec<(PathBuf, Option<SystemTime>)> = stamp_paths
+        .into_iter()
+        .map(|p| {
+            let m = file_mtime(&p);
+            (p, m)
+        })
+        .collect();
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(
+            key,
+            CachedCargoNshm {
+                stamp,
+                packages: packages.clone(),
+            },
+        );
+    }
+    Ok(packages)
+}
+
+/// Exported names discovered from a TSX/TS/JS nshm entry file (following
+/// relative `export * from "./..."` re-exports).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TsxExports {
+    /// Named runtime value exports (functions, consts, classes, enums, value re-exports).
+    pub values: BTreeSet<String>,
+    /// All named exports including type-only (`export type`, `export interface`).
+    pub all: BTreeSet<String>,
+    /// Whether the entry exports a `default` export.
+    pub has_default: bool,
+}
+
+/// Scans `entry` (and any relative `export * from "./..."` re-exports) with
+/// `oxc` to determine which symbols a TSX nshm exports, so hybrid native+TSX
+/// modules avoid re-exporting or re-declaring shadowed native symbols.
+pub fn tsx_exports(entry: &Path) -> TsxExports {
+    let mut out = TsxExports::default();
+    let mut visited = BTreeSet::new();
+    collect_tsx_exports(entry, &mut visited, &mut out);
+    out
+}
+
+fn collect_tsx_exports(file: &Path, visited: &mut BTreeSet<PathBuf>, out: &mut TsxExports) {
+    use oxc::{
+        allocator::Allocator,
+        ast::ast::{BindingPattern, Declaration, Statement},
+        parser::Parser,
+        span::SourceType,
+    };
+
+    fn collect_binding(pat: &BindingPattern<'_>, values: &mut BTreeSet<String>, all: &mut BTreeSet<String>) {
+        match pat {
+            BindingPattern::BindingIdentifier(id) => {
+                let name = id.name.to_string();
+                values.insert(name.clone());
+                all.insert(name);
+            }
+            BindingPattern::ObjectPattern(obj) => {
+                for prop in &obj.properties {
+                    collect_binding(&prop.value, values, all);
+                }
+                if let Some(rest) = &obj.rest {
+                    collect_binding(&rest.argument, values, all);
+                }
+            }
+            BindingPattern::ArrayPattern(arr) => {
+                for elem in arr.elements.iter().flatten() {
+                    collect_binding(elem, values, all);
+                }
+                if let Some(rest) = &arr.rest {
+                    collect_binding(&rest.argument, values, all);
+                }
+            }
+            BindingPattern::AssignmentPattern(assign) => collect_binding(&assign.left, values, all),
+        }
+    }
+
+    let canon = dunce::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    if !visited.insert(canon.clone()) {
+        return;
+    }
+    let Ok(source) = std::fs::read_to_string(&canon) else {
+        return;
+    };
+    let source_type = SourceType::from_path(&canon).unwrap_or_else(|_| SourceType::tsx());
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &source, source_type).parse();
+    for stmt in &parsed.program.body {
+        match stmt {
+            Statement::ExportDeclaration(export) => match &export.declaration {
+                Declaration::VariableDeclaration(vars) => {
+                    for d in &vars.declarations {
+                        collect_binding(&d.id, &mut out.values, &mut out.all);
+                    }
+                }
+                Declaration::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        let name = id.name.to_string();
+                        out.values.insert(name.clone());
+                        out.all.insert(name);
+                    }
+                }
+                Declaration::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        let name = id.name.to_string();
+                        out.values.insert(name.clone());
+                        out.all.insert(name);
+                    }
+                }
+                Declaration::TSEnumDeclaration(e) => {
+                    let name = e.id.name.to_string();
+                    out.values.insert(name.clone());
+                    out.all.insert(name);
+                }
+                Declaration::TSTypeAliasDeclaration(t) => {
+                    out.all.insert(t.id.name.to_string());
+                }
+                Declaration::TSInterfaceDeclaration(i) => {
+                    out.all.insert(i.id.name.to_string());
+                }
+                Declaration::TSNamespaceDeclaration(ns) => {
+                    let name = ns.id.name.to_string();
+                    out.values.insert(name.clone());
+                    out.all.insert(name);
+                }
+                _ => {}
+            },
+            Statement::ExportNamedDeclaration(export) => {
+                let is_type_decl = export.export_kind.is_type();
+                for spec in &export.specifiers {
+                    let name = spec.exported.name().to_string();
+                    if name == "default" {
+                        out.has_default = true;
+                        out.all.insert(name);
+                        continue;
+                    }
+                    if !is_type_decl && !spec.export_kind.is_type() {
+                        out.values.insert(name.clone());
+                    }
+                    out.all.insert(name);
+                }
+            }
+            Statement::ExportFromDeclaration(export) => {
+                let is_type_decl = export.export_kind.is_type();
+                for spec in &export.specifiers {
+                    let name = spec.exported.name().to_string();
+                    if name == "default" {
+                        out.has_default = true;
+                        out.all.insert(name);
+                        continue;
+                    }
+                    if !is_type_decl && !spec.export_kind.is_type() {
+                        out.values.insert(name.clone());
+                    }
+                    out.all.insert(name);
+                }
+            }
+            Statement::ExportDefaultDeclaration(_) => {
+                out.has_default = true;
+                out.all.insert("default".to_owned());
+            }
+            Statement::ExportAllDeclaration(all_decl) => {
+                if let Some(exported) = &all_decl.exported {
+                    let name = exported.name().to_string();
+                    if !all_decl.export_kind.is_type() {
+                        out.values.insert(name.clone());
+                    }
+                    out.all.insert(name);
+                } else {
+                    let spec = all_decl.source.value.as_str();
+                    if (spec.starts_with("./") || spec.starts_with("../"))
+                        && let Some(parent) = canon.parent()
+                        && let Some(target) = resolve_relative_ts(parent, spec)
+                    {
+                        collect_tsx_exports(&target, visited, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn resolve_relative_ts(base_dir: &Path, spec: &str) -> Option<PathBuf> {
+    let raw = base_dir.join(spec);
+    if raw.is_file() {
+        return Some(raw);
+    }
+    for ext in ["tsx", "ts", "jsx", "js", "mts", "mjs"] {
+        let mut candidate = raw.as_os_str().to_os_string();
+        candidate.push(".");
+        candidate.push(ext);
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if raw.is_dir() {
+        for index in ["index.tsx", "index.ts", "index.jsx", "index.js"] {
+            let p = raw.join(index);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
