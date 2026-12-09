@@ -7,7 +7,9 @@ use std::{
 
 use anyhow::Context as _;
 use nsh_bundler::{AppInfo, BundleError, BundleOptions};
-use nsh_core::element::{AssetFilterManifest, BuildContext, resolve_package_assets};
+use nsh_core::element::{
+    AssetFilterManifest, BuildContext, ResolvedAsset, asset_context, resolve_package_assets,
+};
 
 use crate::ui;
 
@@ -85,6 +87,17 @@ pub(crate) struct Built {
 }
 
 /// What a Rust app (`nsh.json` `"root"`) ships besides its runner: the
+/// files its crates and locked `nshm` asset packages register (no bundle: the
+/// runner mounts the root).
+pub(crate) fn rust_root_for(entry: &Path) -> anyhow::Result<Built> {
+    let app_dir = crate::entry::app_dir(entry);
+    Ok(Built {
+        assets: package_assets(&app_dir)?,
+        ..rust_root()
+    })
+}
+
+/// What a Rust app (`nsh.json` `"root"`) ships besides its runner: the
 /// files its crates register (no bundle: the runner mounts the root).
 pub(crate) fn rust_root() -> Built {
     Built {
@@ -135,6 +148,10 @@ pub(crate) struct Asset {
     /// The targets it is for; none: every target
     /// (`Registry::assets_for`).
     pub(crate) targets: Vec<nsh_core::platform::Os>,
+    /// Whether this asset comes from a non-Rust `nshm` package (not compiled
+    /// into `Registry::assets` / `served_asset_files()`), so its emitted
+    /// `assets.toml` expands globs into concrete entries for runtime discovery.
+    pub(crate) from_nshm: bool,
 }
 
 /// The files the UI sets' crates ship (`Registry::assets`), published
@@ -147,9 +164,35 @@ pub(crate) fn crate_assets() -> impl Iterator<Item = Asset> {
             path: file.path.clone(),
             source: PathBuf::from(&file.source),
             targets: file.targets.clone(),
+            from_nshm: false,
         })
         .collect();
     assets.into_iter()
+}
+
+/// The files locked `nshm` asset packages in `app_dir` ship (`nsh.json`
+/// `"assets"` or implicit `assets/assets.toml`), published under `@<package>/`.
+pub(crate) fn nshm_assets(app_dir: &Path) -> anyhow::Result<Vec<Asset>> {
+    let files = nsh_bundler::nshm::assets(app_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(files
+        .into_iter()
+        .map(|file| Asset {
+            path: file.path,
+            source: file.source,
+            targets: Vec::new(),
+            from_nshm: true,
+        })
+        .collect())
+}
+
+/// All package-scoped assets for the app in `app_dir`: UI sets' crates
+/// ([`crate_assets`]) plus locked `nshm` asset packages ([`nshm_assets`]),
+/// deduplicated with Rust UI-set crate entries taking precedence.
+pub(crate) fn package_assets(app_dir: &Path) -> anyhow::Result<Vec<Asset>> {
+    let mut out: Vec<Asset> = crate_assets().chain(nshm_assets(app_dir)?).collect();
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out.dedup_by(|a, b| a.path == b.path);
+    Ok(out)
 }
 
 /// The native modules of `natives` that are UI sets (`nsh/base`, an
@@ -164,8 +207,9 @@ fn imported_sets(natives: &[String]) -> Vec<String> {
 }
 
 /// The app's assets: `imported` (relative to the app's directory `root`,
-/// the bundle's `asset_root`) and the UI sets' ([`crate_assets`]).
-fn assets(root: &Path, imported: &[PathBuf]) -> Vec<Asset> {
+/// the bundle's `asset_root`), the UI sets' ([`crate_assets`]), and locked
+/// `nshm` asset packages ([`nshm_assets`]).
+fn assets(root: &Path, imported: &[PathBuf]) -> anyhow::Result<Vec<Asset>> {
     let mut assets: Vec<Asset> = imported
         .iter()
         .map(|rel| Asset {
@@ -176,12 +220,14 @@ fn assets(root: &Path, imported: &[PathBuf]) -> Vec<Asset> {
                 .join("/"),
             source: root.join(rel),
             targets: Vec::new(),
+            from_nshm: false,
         })
         .chain(crate_assets())
+        .chain(nshm_assets(root)?)
         .collect();
     assets.sort_by(|a, b| a.path.cmp(&b.path));
     assets.dedup_by(|a, b| a.path == b.path);
-    assets
+    Ok(assets)
 }
 
 /// A file to ship in a packaged app or serve from the dev server: either
@@ -241,13 +287,16 @@ fn split_package_asset_path(path: &str) -> Option<(&str, &str)> {
 }
 
 /// Filters and alias-resolves `assets` for `ctx`, emitting pruned `assets.toml`
-/// manifests for packages that declare one.
+/// manifests for packages that declare one (and expanding globs into concrete
+/// paths for non-Rust `nshm` asset packages so runtime `AssetService` catalogs
+/// every file without `served_asset_files()`).
 pub(crate) fn resolve_assets_for_context(
     assets: &[Asset],
     ctx: &BuildContext,
 ) -> anyhow::Result<Vec<PackagedAsset>> {
     let target = ctx.target_os();
     let mut by_package: BTreeMap<String, BTreeMap<String, PathBuf>> = BTreeMap::new();
+    let mut pkg_all_nshm: BTreeMap<String, bool> = BTreeMap::new();
     let mut out: Vec<PackagedAsset> = Vec::new();
 
     for asset in assets {
@@ -259,6 +308,10 @@ pub(crate) fn resolve_assets_for_context(
                 .entry(pkg.to_owned())
                 .or_default()
                 .insert(rel.to_owned(), asset.source.clone());
+            pkg_all_nshm
+                .entry(pkg.to_owned())
+                .and_modify(|all| *all &= asset.from_nshm)
+                .or_insert(asset.from_nshm);
         } else {
             out.push(PackagedAsset {
                 path: asset.path.clone(),
@@ -268,6 +321,7 @@ pub(crate) fn resolve_assets_for_context(
     }
 
     for (pkg, pkg_files) in by_package {
+        let expand_for_nshm = pkg_all_nshm.get(&pkg).copied().unwrap_or(false);
         let manifest = match pkg_files.get("assets.toml") {
             Some(source) => match fs::read_to_string(source) {
                 Ok(text) => Some(
@@ -283,7 +337,7 @@ pub(crate) fn resolve_assets_for_context(
             let rel_list: Vec<String> = pkg_files.keys().cloned().collect();
             let resolved = resolve_package_assets(&pkg, &rel_list, &manifest, ctx)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            for item in resolved.included {
+            for item in &resolved.included {
                 if let Some(source) = pkg_files.get(&item.physical_path) {
                     out.push(PackagedAsset {
                         path: format!("@{pkg}/{}", item.logical_path),
@@ -291,15 +345,28 @@ pub(crate) fn resolve_assets_for_context(
                     });
                 }
             }
+            let manifest_toml = if expand_for_nshm {
+                expand_manifest_for_nshm(&resolved.pruned_manifest, &resolved.included)
+            } else {
+                resolved.pruned_manifest
+            };
             out.push(PackagedAsset {
                 path: format!("@{pkg}/assets.toml"),
-                content: PackagedAssetContent::Bytes(resolved.pruned_manifest.into_bytes()),
+                content: PackagedAssetContent::Bytes(manifest_toml.into_bytes()),
             });
         } else {
+            let concrete_paths: Vec<String> = pkg_files.keys().cloned().collect();
             for (rel, source) in pkg_files {
                 out.push(PackagedAsset {
                     path: format!("@{pkg}/{rel}"),
                     content: PackagedAssetContent::File(source),
+                });
+            }
+            if expand_for_nshm && !concrete_paths.is_empty() {
+                let synthesized = format_files_toml(&concrete_paths);
+                out.push(PackagedAsset {
+                    path: format!("@{pkg}/assets.toml"),
+                    content: PackagedAssetContent::Bytes(synthesized.into_bytes()),
                 });
             }
         }
@@ -308,6 +375,275 @@ pub(crate) fn resolve_assets_for_context(
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out.dedup_by(|a, b| a.path == b.path);
     Ok(out)
+}
+
+fn format_files_toml(paths: &[String]) -> String {
+    let mut out = String::from("files = [\n");
+    for path in paths {
+        if let Ok(quoted) = serde_json::to_string(path) {
+            out.push_str("  ");
+            out.push_str(&quoted);
+            out.push_str(",\n");
+        }
+    }
+    out.push_str("]\n");
+    out
+}
+
+/// Expands glob rules in a pruned `assets.toml` into concrete per-file entries
+/// for non-Rust `nshm` asset packages, preserving metadata (`kind`, `namespace`,
+/// `tags`, etc.) and avoiding duplicate exact entries.
+fn expand_manifest_for_nshm(pruned_toml: &str, included: &[ResolvedAsset]) -> String {
+    let (top_level, raw_blocks) = split_manifest_sections(pruned_toml);
+    let mut blocks: Vec<(nsh_core::element::AssetFilterEntry, String)> = Vec::new();
+    for raw in raw_blocks {
+        if let Ok(parsed) = AssetFilterManifest::parse(&raw)
+            && let Some(entry) = parsed.entries.into_iter().next()
+        {
+            blocks.push((entry, raw));
+        }
+    }
+
+    let mut concrete_blocks: Vec<String> = Vec::new();
+    let mut unmatched_files: Vec<String> = Vec::new();
+
+    for item in included {
+        let mut matches: Vec<(usize, (u8, usize, usize))> = blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, (entry, _))| {
+                entry.matches_path(&item.physical_path)
+                    && entry.excluded_by(&item.physical_path).is_none()
+            })
+            .map(|(idx, (entry, _))| (idx, rule_specificity(&entry.path)))
+            .collect();
+
+        if matches.is_empty() {
+            unmatched_files.push(item.logical_path.clone());
+            continue;
+        }
+        matches.sort_by_key(|(idx, spec)| (*spec, *idx));
+        let (winner_idx, _) = matches.last().copied().expect("non-empty matches");
+        let (winner_entry, winner_raw) = &blocks[winner_idx];
+        let rewritten = rewrite_asset_block(
+            winner_raw,
+            &winner_entry.path,
+            &item.physical_path,
+            &item.logical_path,
+            item.alias.is_some(),
+        );
+        concrete_blocks.push(rewritten);
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    let cleaned_top = strip_top_level_files(&top_level);
+    if !cleaned_top.trim().is_empty() {
+        parts.push(cleaned_top.trim().to_owned());
+    }
+    if !unmatched_files.is_empty() {
+        parts.push(format_files_toml(&unmatched_files).trim_end().to_owned());
+    }
+    for block in concrete_blocks {
+        let trimmed = block.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_owned());
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        let mut out = parts.join("\n\n");
+        out.push('\n');
+        out
+    }
+}
+
+fn rule_specificity(path: &str) -> (u8, usize, usize) {
+    let norm = asset_context::normalize_rel_path(path);
+    if !asset_context::is_glob(&norm) {
+        return (3, usize::MAX, norm.len());
+    }
+    let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    let has_double_star = segments.contains(&"**");
+    let literal_segments = segments
+        .iter()
+        .filter(|s| !asset_context::is_glob(s))
+        .count();
+    let tier = if has_double_star { 1 } else { 2 };
+    (tier, literal_segments, norm.len())
+}
+
+fn split_manifest_sections(toml: &str) -> (String, Vec<String>) {
+    let mut top = String::new();
+    let mut blocks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_asset = false;
+
+    for line in toml.split_inclusive('\n') {
+        let trimmed = line.trim();
+        let header = trimmed.split('#').next().unwrap_or("").trim();
+        if header == "[[asset]]" {
+            if !current.is_empty() {
+                if in_asset {
+                    blocks.push(std::mem::take(&mut current));
+                } else {
+                    top.push_str(&std::mem::take(&mut current));
+                }
+            }
+            in_asset = true;
+            current.push_str(line);
+        } else if in_asset
+            && header.starts_with('[')
+            && !header.starts_with("[[")
+            && header.ends_with(']')
+            && header[1..header.len() - 1].trim().starts_with("asset.")
+        {
+            current.push_str(line);
+        } else if header.starts_with('[') && header.ends_with(']') {
+            if in_asset && !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+                in_asset = false;
+            }
+            current.push_str(line);
+        } else {
+            current.push_str(line);
+        }
+    }
+    if !current.is_empty() {
+        if in_asset {
+            blocks.push(current);
+        } else {
+            top.push_str(&current);
+        }
+    }
+    (top, blocks)
+}
+
+fn bracket_delta(s: &str) -> i32 {
+    let mut delta = 0i32;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(b'"') => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    quote = None;
+                }
+            }
+            Some(b'\'') => {
+                if b == b'\'' {
+                    quote = None;
+                }
+            }
+            _ => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'#' => break,
+                b'[' => delta += 1,
+                b']' => delta -= 1,
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    delta
+}
+
+fn strip_top_level_files(top: &str) -> String {
+    let mut out = String::new();
+    let mut skip_depth = 0i32;
+    for line in top.split_inclusive('\n') {
+        if skip_depth > 0 {
+            skip_depth += bracket_delta(line);
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=')
+            && key.trim() == "files"
+        {
+            skip_depth = bracket_delta(val).max(0);
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn capture_subdir(pattern: &str, physical_path: &str) -> String {
+    let pat_norm = asset_context::normalize_rel_path(pattern);
+    let pat_segs: Vec<&str> = pat_norm.split('/').filter(|s| !s.is_empty()).collect();
+    let literal_prefix = pat_segs
+        .iter()
+        .take_while(|s| !asset_context::is_glob(s))
+        .count();
+    let file_norm = asset_context::normalize_rel_path(physical_path);
+    let file_segs: Vec<&str> = file_norm.split('/').filter(|s| !s.is_empty()).collect();
+    if file_segs.len() <= literal_prefix + 1 {
+        return String::new();
+    }
+    file_segs[literal_prefix..file_segs.len() - 1].join("/")
+}
+
+fn rewrite_asset_block(
+    raw: &str,
+    pattern: &str,
+    physical_path: &str,
+    logical_path: &str,
+    drop_alias: bool,
+) -> String {
+    let quoted_path =
+        serde_json::to_string(logical_path).unwrap_or_else(|_| format!("{logical_path:?}"));
+    let subdir = capture_subdir(pattern, physical_path);
+    let mut out = String::new();
+    let mut in_subtable = false;
+    let mut skip_depth = 0i32;
+
+    for line in raw.split_inclusive('\n') {
+        if skip_depth > 0 {
+            skip_depth += bracket_delta(line);
+            continue;
+        }
+        let trimmed = line.trim();
+        let header = trimmed.split('#').next().unwrap_or("").trim();
+        if header.starts_with('[') && !header.starts_with("[[") && header.ends_with(']') {
+            in_subtable = true;
+        }
+        if !in_subtable && let Some((key, val)) = line.split_once('=') {
+            match key.trim() {
+                "path" => {
+                    out.push_str("path = ");
+                    out.push_str(&quoted_path);
+                    out.push('\n');
+                    continue;
+                }
+                "exclude" => {
+                    skip_depth = bracket_delta(val).max(0);
+                    continue;
+                }
+                "alias" if drop_alias => {
+                    continue;
+                }
+                "namespace" if line.contains("{subdir}") => {
+                    let replaced = if subdir.is_empty() {
+                        line.replace("/{subdir}", "")
+                            .replace("{subdir}/", "")
+                            .replace("{subdir}", "")
+                    } else {
+                        line.replace("{subdir}", &subdir)
+                    };
+                    out.push_str(&replaced);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 impl Built {
@@ -600,7 +936,10 @@ fn compile_with(
         source_map: bundle.source_map,
         chunks,
         entry_imports: bundle.entry_imports,
-        assets: assets(&bundle.asset_root, &bundle.assets),
+        assets: assets(&bundle.asset_root, &bundle.assets).map_err(|e| BuildError {
+            colored: format!("{e:#}"),
+            plain: format!("{e:#}"),
+        })?,
         asset_root: Some(bundle.asset_root),
         watch_files: bundle.watch_files,
         glob_dirs: bundle.glob_dirs,
@@ -674,7 +1013,10 @@ fn finish_hot_build(
         source_map,
         chunks: Vec::new(),
         entry_imports: Vec::new(),
-        assets: assets(&hot.asset_root, &hot.assets),
+        assets: assets(&hot.asset_root, &hot.assets).map_err(|e| BuildError {
+            colored: format!("{e:#}"),
+            plain: format!("{e:#}"),
+        })?,
         asset_root: Some(hot.asset_root.clone()),
         watch_files: hot.watch_files.clone(),
         glob_dirs: hot.glob_dirs.clone(),
@@ -704,7 +1046,7 @@ pub(crate) fn build(
     context: &BuildContext,
 ) -> anyhow::Result<()> {
     let built = if crate::rust_app::is_root(entry) {
-        rust_root()
+        rust_root_for(entry)?
     } else {
         compile_with_context(entry, release, split, None, Some(context))
             .map_err(|e| e.into_error(entry))?
@@ -843,7 +1185,8 @@ mod tests {
         let assets = super::assets(
             Path::new("/app"),
             &[PathBuf::from("img/a.png"), PathBuf::from("b.ttf")],
-        );
+        )
+        .unwrap();
         let paths: Vec<_> = assets
             .iter()
             .map(|a| (a.path.as_str(), a.source.clone()))
@@ -864,6 +1207,7 @@ mod tests {
             path: path.to_owned(),
             source: PathBuf::from(path),
             targets: targets.to_vec(),
+            from_nshm: false,
         };
         let built = crate::build::Built {
             assets: vec![
@@ -1010,6 +1354,7 @@ when = { platform = "android" }
             path: format!("@acme-ui/{rel}"),
             source: pkg_dir.join(rel),
             targets: Vec::new(),
+            from_nshm: false,
         };
         let built = crate::build::Built {
             assets: vec![
@@ -1189,5 +1534,223 @@ mount(() => <Text>{String(typeof load)}</Text>);
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pure_asset_nshm_builds_expands_manifest_and_serves_in_dev() {
+        use nsh_core::element::BuildContext;
+
+        let root =
+            std::env::temp_dir().join(format!("nsh-cli-pure-asset-nshm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = root.join("app");
+        let theme = root.join("tinto-theme");
+        let out = root.join("out");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(theme.join("assets/themes/tinto/bindings")).unwrap();
+        std::fs::create_dir_all(theme.join("assets/themes/tinto/draft")).unwrap();
+
+        std::fs::write(
+            theme.join("nsh.json"),
+            r#"{
+                "name": "tinto-theme",
+                "version": "0.13.1",
+                "nsh": ">=0.1",
+                "sideEffects": false,
+                "assets": "assets"
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            theme.join("assets/assets.toml"),
+            r#"
+namespaces = ["themes"]
+
+[[asset]]
+path = "themes/tinto/tinto.resolver.json"
+kind = "theme"
+namespace = "themes"
+tags = ["theme", "tinto", "resolver"]
+
+[[asset]]
+path = "themes/tinto/**/*.tokens.json"
+exclude = ["themes/tinto/draft/**"]
+kind = "theme"
+namespace = "themes"
+tags = ["theme", "tinto"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            theme.join("assets/themes/tinto/tinto.resolver.json"),
+            r#"{"name":"tinto","version":"2025.10"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            theme.join("assets/themes/tinto/primitives.dimensions.tokens.json"),
+            r#"{"primitives":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            theme.join("assets/themes/tinto/bindings/tinto.components.tokens.json"),
+            r#"{"tinto":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            theme.join("assets/themes/tinto/draft/unused.tokens.json"),
+            r#"{"draft":{}}"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            app.join("nsh.json"),
+            r#"{
+                "name": "Preview",
+                "id": "dev.tinto.preview",
+                "dependencies": {
+                    "tinto-theme": { "path": "../tinto-theme" }
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("nsh.lock"),
+            r#"{
+                "version": 2,
+                "packages": [
+                    {
+                        "name": "tinto-theme",
+                        "version": "0.13.1",
+                        "path": "../tinto-theme",
+                        "assets": "assets",
+                        "sideEffects": false
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let entry = app.join("App.tsx");
+        std::fs::write(
+            &entry,
+            "import { mount, Text } from \"nsh\";\nmount(() => <Text>hi</Text>);\n",
+        )
+        .unwrap();
+
+        // 1. `build::build` writes `@tinto-theme/...` files and expanded concrete `assets.toml`.
+        super::build(&entry, &out, false, false, &BuildContext::new()).unwrap();
+        assert!(
+            out.join("assets/@tinto-theme/themes/tinto/tinto.resolver.json")
+                .is_file()
+        );
+        assert!(
+            out.join("assets/@tinto-theme/themes/tinto/primitives.dimensions.tokens.json")
+                .is_file()
+        );
+        assert!(
+            out.join("assets/@tinto-theme/themes/tinto/bindings/tinto.components.tokens.json")
+                .is_file()
+        );
+        assert!(
+            !out.join("assets/@tinto-theme/themes/tinto/draft/unused.tokens.json")
+                .exists(),
+            "excluded glob files must not ship"
+        );
+
+        let expanded_toml =
+            std::fs::read_to_string(out.join("assets/@tinto-theme/assets.toml")).unwrap();
+        assert!(
+            !expanded_toml.contains("**"),
+            "globs must be expanded to concrete paths: {expanded_toml}"
+        );
+        assert!(
+            !expanded_toml.contains("draft/unused"),
+            "excluded files must not appear in expanded manifest: {expanded_toml}"
+        );
+        assert!(
+            expanded_toml.contains("path = \"themes/tinto/tinto.resolver.json\""),
+            "{expanded_toml}"
+        );
+        assert!(
+            expanded_toml.contains("tags = [\"theme\", \"tinto\", \"resolver\"]"),
+            "exact entry metadata preserved: {expanded_toml}"
+        );
+        assert!(
+            expanded_toml.contains("path = \"themes/tinto/primitives.dimensions.tokens.json\""),
+            "{expanded_toml}"
+        );
+        assert!(
+            expanded_toml.contains("path = \"themes/tinto/bindings/tinto.components.tokens.json\""),
+            "{expanded_toml}"
+        );
+        // Each concrete path appears exactly once.
+        assert_eq!(
+            expanded_toml
+                .matches("path = \"themes/tinto/tinto.resolver.json\"")
+                .count(),
+            1
+        );
+
+        // 2. `compile_hot` collects the same pure-asset nshm files.
+        let (hot_built, _) = super::compile_hot(&entry).unwrap();
+        assert!(
+            hot_built
+                .assets
+                .iter()
+                .any(|a| a.path == "@tinto-theme/themes/tinto/tinto.resolver.json")
+        );
+
+        // 3. `DevSession` serves `@tinto-theme/assets.toml`, resolver, and nested `$ref` files.
+        let session = crate::dev::DevSession::start(
+            &entry,
+            crate::dev::Listen::new(0, false),
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let port = session.port();
+        for (url_path, expected) in [
+            (
+                "@tinto-theme/assets.toml",
+                "themes/tinto/bindings/tinto.components.tokens.json",
+            ),
+            (
+                "@tinto-theme/themes/tinto/tinto.resolver.json",
+                "\"2025.10\"",
+            ),
+            (
+                "@tinto-theme/themes/tinto/bindings/tinto.components.tokens.json",
+                "\"tinto\"",
+            ),
+        ] {
+            let url = format!("http://127.0.0.1:{port}/assets/{url_path}");
+            let body = ureq::get(&url)
+                .call()
+                .unwrap_or_else(|e| panic!("GET {url}: {e}"))
+                .into_body()
+                .read_to_string()
+                .unwrap();
+            assert!(body.contains(expected), "{url}: {body}");
+        }
+        drop(session);
+
+        // 4. Pure-asset nshm WITHOUT `assets.toml` synthesizes concrete `files = [...]`.
+        std::fs::remove_file(theme.join("assets/assets.toml")).unwrap();
+        let synthesized = super::resolve_assets_for_context(
+            &super::nshm_assets(&app).unwrap(),
+            &BuildContext::new(),
+        )
+        .unwrap();
+        let manifest_asset = synthesized
+            .iter()
+            .find(|a| a.path == "@tinto-theme/assets.toml")
+            .expect("synthesized manifest emitted");
+        let manifest_text = String::from_utf8(manifest_asset.read_bytes().unwrap()).unwrap();
+        assert!(
+            manifest_text.contains("\"themes/tinto/tinto.resolver.json\""),
+            "{manifest_text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

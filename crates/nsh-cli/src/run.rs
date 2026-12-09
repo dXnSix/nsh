@@ -712,7 +712,7 @@ fn run_rust_app(
     let entry = dunce::canonicalize(entry)?;
     let config = crate::package::read_config(&entry)?;
     let (name, id) = crate::package::name_and_id(&entry, &config);
-    let built = crate::build::rust_root();
+    let built = crate::build::rust_root_for(&entry)?;
     // The package's `nsh` directory for the runners that run in place:
     // the crates' assets and the window's name, id, appearance and
     // activation policy.

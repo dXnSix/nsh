@@ -1067,9 +1067,14 @@ async fn bundle_impl(
                 .extend(defines);
         }
     }
+    let nshm_assets = crate::nshm::assets(&watch_root).map_err(BundleError::other)?;
     let set_assets = Arc::new(
-        plugin::set_assets::SetAssets::new_with_context(&options.ui_sets, options.context.as_ref())
-            .map_err(BundleError::other)?,
+        plugin::set_assets::SetAssets::new_with_nshm(
+            &options.ui_sets,
+            &nshm_assets,
+            options.context.as_ref(),
+        )
+        .map_err(BundleError::other)?,
     );
     let mut bundler = Bundler::with_plugins(
         bundler_options,
@@ -1882,8 +1887,9 @@ impl HotCache {
             };
             let hybrids = Arc::new(resolve.hybrids.clone());
             let build = BuildSetup::read(&app)?;
+            let nshm_assets = crate::nshm::assets(&app).map_err(BundleError::other)?;
             let set_assets = Arc::new(
-                plugin::set_assets::SetAssets::new_with_context(ui_sets, context)
+                plugin::set_assets::SetAssets::new_with_nshm(ui_sets, &nshm_assets, context)
                     .map_err(BundleError::other)?,
             );
             self.app_setup = Some(CachedAppSetup {
@@ -2370,10 +2376,11 @@ async fn bundle_hot_internal(
             modules: effective_modules,
             hybrids,
             build: BuildSetup::read(&app)?,
-            set_assets: Arc::new(
-                plugin::set_assets::SetAssets::new_with_context(ui_sets, context)
-                    .map_err(BundleError::other)?,
-            ),
+            set_assets: Arc::new({
+                let nshm_assets = crate::nshm::assets(&app).map_err(BundleError::other)?;
+                plugin::set_assets::SetAssets::new_with_nshm(ui_sets, &nshm_assets, context)
+                    .map_err(BundleError::other)?
+            }),
         })
     } else {
         None

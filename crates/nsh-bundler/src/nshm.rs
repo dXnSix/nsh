@@ -184,6 +184,175 @@ fn lock_tokens(app: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     Ok(out)
 }
 
+/// One asset file shipped by an nshm package (`@<package>/<rel>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageAsset {
+    /// Package name (without leading `@`).
+    pub package: String,
+    /// Logical path among the app's assets: `@<package>/<rel>` (`/`-separated).
+    pub path: String,
+    /// Physical file on disk.
+    pub source: PathBuf,
+}
+
+fn validate_assets_dir(dir: &str, what: &str) -> Result<(), String> {
+    let bad = dir.is_empty()
+        || Path::new(dir).is_absolute()
+        || dir.split(['/', '\\']).any(|p| p == "..")
+        || Path::new(dir).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        });
+    if bad {
+        return Err(format!(
+            "{what}: assets: {dir:?} is not a relative directory inside the nshm"
+        ));
+    }
+    Ok(())
+}
+
+/// The asset directories of the nshm packages locked in `app`'s `nsh.lock`:
+/// each package name with its resolved assets directory on disk.
+///
+/// Reads `"assets"` from each `nsh.lock` entry first; for non-Rust packages
+/// whose lock entry omits `"assets"`, falls back to `<pkg>/nsh.json` `"assets"`
+/// or an implicit `<pkg>/assets/` directory containing `assets.toml` when no
+/// `Cargo.toml` is present.
+pub fn asset_dirs(app: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let Ok(text) = std::fs::read_to_string(app.join(LOCK)) else {
+        return Ok(Vec::new());
+    };
+    let lock: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{LOCK} is not JSON: {e}"))?;
+    let Some(packages) = lock.get("packages").and_then(|p| p.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for package in packages {
+        let name = package["name"].as_str().unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let has_locked_assets = package.get("assets").is_some();
+        let pkg_dir = match (package["path"].as_str(), package["dir"].as_str()) {
+            (Some(path), _) => app.join(path),
+            (None, Some(dir)) => installed_dir()
+                .ok_or("no home directory to find nshm in: set NSH_HOME")?
+                .join(dir),
+            (None, None) => {
+                if has_locked_assets {
+                    return Err(format!("{LOCK}: {name} has no \"dir\""));
+                }
+                continue;
+            }
+        };
+        let rel = if let Some(assets_val) = package.get("assets") {
+            let Some(rel) = assets_val.as_str() else {
+                return Err(format!("{LOCK}: {name}: \"assets\" is not a path"));
+            };
+            validate_assets_dir(rel, &format!("{LOCK}: {name}"))?;
+            Some((rel.to_owned(), true))
+        } else if package.get("module").is_none() {
+            let from_manifest = std::fs::read_to_string(pkg_dir.join("nsh.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| v.get("assets").cloned());
+            if let Some(assets_val) = from_manifest {
+                let Some(rel) = assets_val.as_str() else {
+                    return Err(format!("{name}: nsh.json: \"assets\" is not a path"));
+                };
+                validate_assets_dir(rel, &format!("{name}: nsh.json"))?;
+                Some((rel.to_owned(), true))
+            } else if !pkg_dir.join("Cargo.toml").is_file()
+                && pkg_dir.join("assets").join("assets.toml").is_file()
+            {
+                Some(("assets".to_owned(), false))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some((rel, required)) = rel else {
+            continue;
+        };
+        let dir = pkg_dir.join(&rel);
+        if !dir.is_dir() {
+            if required {
+                return Err(format!(
+                    "{name}: {} is not installed (run an nsh command in the app to install what {LOCK} names)",
+                    dir.display()
+                ));
+            }
+            continue;
+        }
+        out.push((name.to_owned(), dir));
+    }
+    Ok(out)
+}
+
+fn collect_asset_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| format!("read {}: {e}", dir.display()))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("read {}: {e}", dir.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if file_type.is_dir() {
+            collect_asset_files(root, &path, out)?;
+        } else if file_type.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| format!("asset path {}: {e}", path.display()))?;
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if !rel_str.is_empty() {
+                out.push((rel_str, path));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// All asset files shipped by nshm packages locked in `app`'s `nsh.lock`,
+/// published under `@<package>/<rel>`. Hidden files (starting with `.`) are
+/// skipped, matching `assets!()`.
+pub fn assets(app: &Path) -> Result<Vec<PackageAsset>, String> {
+    let mut out = Vec::new();
+    for (package, dir) in asset_dirs(app)? {
+        let mut files = Vec::new();
+        collect_asset_files(&dir, &dir, &mut files)?;
+        for (rel, source) in files {
+            out.push(PackageAsset {
+                path: format!("@{package}/{rel}"),
+                package: package.clone(),
+                source,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out.dedup_by(|a, b| a.path == b.path);
+    Ok(out)
+}
+
 /// Optional `"sideEffects"` declaration of a TSX nshm (`nsh.json` and `nsh.lock`):
 /// `false` means no module in the nshm has top-level side effects; `true` preserves
 /// default Rolldown analysis; a list of relative paths or globs names the files
@@ -982,5 +1151,84 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&app);
         let _ = std::fs::remove_dir_all(&ui);
+    }
+
+    #[test]
+    fn pure_asset_nshm_assets_are_read_from_lock_and_fallback() {
+        let root =
+            std::env::temp_dir().join(format!("nsh-nshm-pure-assets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = root.join("app");
+        let pkg = root.join("tinto-theme");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(pkg.join("assets/themes/tinto/bindings")).unwrap();
+        std::fs::write(
+            pkg.join("assets/assets.toml"),
+            "[[asset]]\npath = \"themes/tinto/**/*.json\"\n",
+        )
+        .unwrap();
+        std::fs::write(pkg.join("assets/themes/tinto/tinto.resolver.json"), "{}").unwrap();
+        std::fs::write(
+            pkg.join("assets/themes/tinto/bindings/tinto.components.tokens.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(pkg.join("assets/.DS_Store"), "ignore").unwrap();
+
+        // Explicit `"assets"` in `nsh.lock`.
+        std::fs::write(
+            app.join(LOCK),
+            r#"{ "version": 2, "packages": [
+                { "name": "tinto-theme", "version": "0.13.1", "path": "../tinto-theme", "assets": "assets" }
+            ] }"#,
+        )
+        .unwrap();
+        let found = assets(&app).unwrap();
+        let paths: Vec<&str> = found.iter().map(|a| a.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "@tinto-theme/assets.toml",
+                "@tinto-theme/themes/tinto/bindings/tinto.components.tokens.json",
+                "@tinto-theme/themes/tinto/tinto.resolver.json",
+            ]
+        );
+
+        // Fallback to implicit `assets/assets.toml` when lock omits `"assets"` and no Cargo.toml exists.
+        std::fs::write(
+            app.join(LOCK),
+            r#"{ "version": 2, "packages": [
+                { "name": "tinto-theme", "version": "0.13.1", "path": "../tinto-theme" }
+            ] }"#,
+        )
+        .unwrap();
+        let implicit = assets(&app).unwrap();
+        assert_eq!(implicit.len(), 3);
+
+        // Path traversal rejected.
+        std::fs::write(
+            app.join(LOCK),
+            r#"{ "version": 2, "packages": [
+                { "name": "tinto-theme", "version": "0.13.1", "path": "../tinto-theme", "assets": "../escape" }
+            ] }"#,
+        )
+        .unwrap();
+        assert!(
+            assets(&app)
+                .unwrap_err()
+                .contains("not a relative directory")
+        );
+
+        // Missing directory rejected.
+        std::fs::write(
+            app.join(LOCK),
+            r#"{ "version": 2, "packages": [
+                { "name": "tinto-theme", "version": "0.13.1", "path": "../tinto-theme", "assets": "no-such-dir" }
+            ] }"#,
+        )
+        .unwrap();
+        assert!(assets(&app).unwrap_err().contains("not installed"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
