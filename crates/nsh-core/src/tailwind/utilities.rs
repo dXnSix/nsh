@@ -1832,6 +1832,37 @@ define_keywords! {
         "text-justify" => sets(K::TextAlign, "justify"),
         "text-start" => sets(K::TextAlign, "start"),
         "text-end" => sets(K::TextAlign, "end"),
+        // NSH extensions: vertical placement within a `<Text>` box and text
+        // base writing direction (distinct from CSS `align-*` / `vertical-align`).
+        "text-valign-auto" => sets(K::TextAlignVertical, "auto"),
+        "text-valign-top" => sets(K::TextAlignVertical, "top"),
+        "text-valign-center" => sets(K::TextAlignVertical, "center"),
+        "text-valign-bottom" => sets(K::TextAlignVertical, "bottom"),
+        "writing-auto" => sets(K::WritingDirection, "auto"),
+        "writing-ltr" => sets(K::WritingDirection, "ltr"),
+        "writing-rtl" => sets(K::WritingDirection, "rtl"),
+        // CSS Inline L3 `text-box-trim` / `text-box-edge` + clip-safe optical centering.
+        "text-box-trim-none" => sets(K::TextBoxTrim, "none"),
+        "text-box-trim-start" => sets(K::TextBoxTrim, "trim-start"),
+        "text-box-trim-end" => sets(K::TextBoxTrim, "trim-end"),
+        "text-box-trim-both" => sets(K::TextBoxTrim, "trim-both"),
+        "text-box-optical" => sets(K::TextBoxTrim, "optical"),
+        "text-box-edge-auto" => sets(K::TextBoxEdge, "auto"),
+        "text-box-edge-cap-alphabetic" => sets(K::TextBoxEdge, "cap alphabetic"),
+        "text-box-edge-ex-alphabetic" => sets(K::TextBoxEdge, "ex alphabetic"),
+        "text-box-edge-text" => sets(K::TextBoxEdge, "text"),
+        "text-box-normal" => {
+            return Some(vec![
+                sets(K::TextBoxTrim, "none"),
+                sets(K::TextBoxEdge, "auto"),
+            ]);
+        }
+        "text-box-cap" => {
+            return Some(vec![
+                sets(K::TextBoxTrim, "trim-both"),
+                sets(K::TextBoxEdge, "cap alphabetic"),
+            ]);
+        }
         // `vertical-align` of views and images inside a text (`align-top`,
         // `align-bottom`, `align-sub` and `align-super` are the line box's
         // or the baseline's, which NSH does not place by).

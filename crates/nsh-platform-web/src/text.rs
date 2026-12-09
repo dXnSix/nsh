@@ -19,7 +19,8 @@ use std::{
 
 use nsh_core::{
     AttributedText, Bounds, EllipsizeMode, Point, Points, ResolvedTextStyle, Size, TextAlign,
-    TextEngine, TextLayout, TextLine, TextPosition, text_edit::next_cluster,
+    TextBoxEdge, TextBoxTrim, TextEngine, TextLayout, TextLine, TextOptions, TextPosition,
+    text_edit::next_cluster,
 };
 use rustc_hash::FxHashMap;
 
@@ -218,6 +219,8 @@ pub(crate) struct RunStyle {
     numeric: Option<Arc<str>>,
     pub(crate) ascent: f32,
     pub(crate) descent: f32,
+    pub(crate) cap: f32,
+    pub(crate) x: f32,
 }
 
 impl RunStyle {
@@ -231,6 +234,37 @@ impl RunStyle {
         } else {
             (natural, 0.0)
         }
+    }
+
+    /// Above- and below-baseline extents applying `textBoxTrim` and `textBoxEdge`.
+    fn extents(
+        &self,
+        trim: TextBoxTrim,
+        edge: TextBoxEdge,
+        is_first: bool,
+        is_last: bool,
+    ) -> (f32, f32) {
+        let (mut up, mut down) = if trim == TextBoxTrim::Optical {
+            let (u, d) = TextBoxTrim::optical_extents(
+                Points(self.ascent),
+                Points(self.descent),
+                Points(self.cap),
+                self.style.line_height,
+            );
+            (u.0, d.0)
+        } else {
+            let (h, lead) = self.line();
+            (lead + self.ascent, h - lead - self.ascent)
+        };
+        if is_first && trim.trims_start() {
+            up = edge
+                .over(Points(self.ascent), Points(self.cap), Points(self.x))
+                .0;
+        }
+        if is_last && trim.trims_end() {
+            down = edge.under(Points(self.descent)).0;
+        }
+        (up, down)
     }
 }
 
@@ -281,6 +315,10 @@ pub(crate) struct Prepared {
     rtl: bool,
     /// `textIndent`: how far the first line of each paragraph starts in.
     indent: f32,
+    /// `textBoxTrim`.
+    text_box_trim: TextBoxTrim,
+    /// `textBoxEdge`.
+    text_box_edge: TextBoxEdge,
     /// The UTF-16 ranges of the text's links (`AttributedText::links`), in
     /// their order.
     links: Box<[(u32, u32)]>,
@@ -542,6 +580,8 @@ struct Recent {
     atoms: Rc<[Atom]>,
     lines: LinesCache,
     indent: f32,
+    text_box_trim: TextBoxTrim,
+    text_box_edge: TextBoxEdge,
 }
 
 /// An attachment's width, top above the baseline and extent above and
@@ -818,8 +858,11 @@ impl WebTextEngine {
         attachments: &[(u32, AttachmentBox)],
         styles: &[RunStyle],
         indent: f32,
+        text_box_trim: TextBoxTrim,
+        text_box_edge: TextBoxEdge,
     ) -> Option<(Rc<[Atom]>, Option<Base>)> {
         if units.len() < RECENT_MIN_UNITS
+            || text_box_trim != TextBoxTrim::None
             || !text
                 .spans
                 .windows(2)
@@ -832,7 +875,11 @@ impl WebTextEngine {
         let (index, prefix, suffix) = recent
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.indent == indent)
+            .filter(|(_, r)| {
+                r.indent == indent
+                    && r.text_box_trim == text_box_trim
+                    && r.text_box_edge == text_box_edge
+            })
             .map(|(i, r)| {
                 let (p, s) = common_ends(&r.units, units);
                 (i, p, s)
@@ -1079,11 +1126,17 @@ impl WebTextEngine {
     /// metrics of the styles on each (of the previous atom's style for an
     /// empty line).
     fn line_boxes(p: &Prepared, atoms: &[Atom], filled: &wrap::Filled) -> Vec<LineBox> {
+        let count = filled.lines.len();
+        let (trim, edge) = (p.text_box_trim, p.text_box_edge);
         filled
             .lines
             .iter()
             .zip(&filled.next)
-            .map(|(line, &next)| {
+            .enumerate()
+            .map(|(idx, (line, &next))| {
+                let is_first = idx == 0;
+                let is_last =
+                    idx + 1 == count || (p.max_lines > 0 && idx + 1 == p.max_lines as usize);
                 let end = line.end;
                 let mut height = 0.0f32;
                 let mut above = 0.0f32;
@@ -1102,11 +1155,12 @@ impl WebTextEngine {
                 };
                 for atom in &atoms[range] {
                     let s = &p.styles[atom.style as usize];
-                    let (h, lead) = s.line();
+                    let (up, down) = s.extents(trim, edge, is_first, is_last);
+                    let h = up + down;
                     height = height.max(h);
-                    above = above.max(lead + s.ascent);
-                    text_above = text_above.max(lead + s.ascent);
-                    below = below.max(h - lead - s.ascent);
+                    above = above.max(up);
+                    text_above = text_above.max(up);
+                    below = below.max(down);
                     if let AtomKind::Attachment(_, _, up, down) = atom.kind {
                         above = above.max(up);
                         attachment_above = attachment_above.max(up);
@@ -1120,9 +1174,9 @@ impl WebTextEngine {
                 }
                 if height == 0.0 && !p.styles.is_empty() {
                     let s = &p.styles[0];
-                    let (h, lead) = s.line();
-                    height = h;
-                    above = lead + s.ascent;
+                    let (up, down) = s.extents(trim, edge, is_first, is_last);
+                    height = up + down;
+                    above = up;
                 }
                 LineBox {
                     start: line.start,
@@ -1139,14 +1193,16 @@ impl WebTextEngine {
 }
 
 impl WebTextEngine {
-    /// The text as `prepare`, with the first line of each paragraph
-    /// `indent` in from its leading edge (`textIndent`).
+    /// The text as `prepare`, with block [`TextOptions`].
     fn prepare_options(
         &self,
         text: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
-        indent: f32,
+        options: &TextOptions,
     ) -> Prepared {
+        let indent = options.indent.map_or(0.0, |indent| indent.0);
+        let text_box_trim = options.text_box_trim;
+        let text_box_edge = options.text_box_edge;
         let mut styles: Vec<RunStyle> = Vec::with_capacity(text.spans.len());
         // UTF-16 offset -> attachment: width, top above the baseline,
         // extent above and below it.
@@ -1184,15 +1240,30 @@ impl WebTextEngine {
             let numeric: Option<Arc<str>> =
                 font_variant_numeric(style.font_variant).map(Into::into);
             let (ascent, descent) = self.metrics(&font, style.font_size.0);
+            let x = if text_box_trim != TextBoxTrim::None {
+                self.x_height(&font, style.font_size.0)
+            } else {
+                style.font_size.0 * 0.5
+            };
             styles.push(RunStyle {
                 style,
                 font,
                 numeric,
                 ascent,
                 descent,
+                cap: style.font_size.0 * 0.7,
+                x,
             });
         }
-        let edit = self.edit_of_recent(&units, text, &attachments, &styles, indent);
+        let edit = self.edit_of_recent(
+            &units,
+            text,
+            &attachments,
+            &styles,
+            indent,
+            text_box_trim,
+            text_box_edge,
+        );
         let (atoms, base) = match edit {
             Some(edit) => edit,
             None => {
@@ -1226,6 +1297,8 @@ impl WebTextEngine {
                 atoms: Rc::clone(&atoms),
                 lines: Rc::clone(&lines),
                 indent,
+                text_box_trim,
+                text_box_edge,
             });
         }
         if styles.is_empty() {
@@ -1238,6 +1311,8 @@ impl WebTextEngine {
                 numeric: None,
                 ascent,
                 descent,
+                cap: style.font_size.0 * 0.7,
+                x: style.font_size.0 * 0.5,
             });
         }
         Prepared {
@@ -1251,6 +1326,8 @@ impl WebTextEngine {
             no_wrap: text.no_wrap,
             rtl: text.writing_direction.unwrap_or(text.rtl),
             indent,
+            text_box_trim,
+            text_box_edge,
             links: text.links.iter().map(|l| (l.start, l.end)).collect(),
         }
     }
@@ -1260,7 +1337,11 @@ impl TextEngine for WebTextEngine {
     type Prepared = Prepared;
 
     fn prepare(&self, text: &AttributedText) -> Prepared {
-        self.prepare_options(text, &nsh_core::AttachmentAlignments::default(), 0.0)
+        self.prepare_options(
+            text,
+            &nsh_core::AttachmentAlignments::default(),
+            &TextOptions::default(),
+        )
     }
 
     fn prepare_aligned(
@@ -1268,7 +1349,7 @@ impl TextEngine for WebTextEngine {
         text: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
     ) -> Prepared {
-        self.prepare_options(text, alignments, 0.0)
+        self.prepare_options(text, alignments, &TextOptions::default())
     }
 
     fn prepare_with(
@@ -1277,11 +1358,7 @@ impl TextEngine for WebTextEngine {
         alignments: &nsh_core::AttachmentAlignments,
         options: &nsh_core::TextOptions,
     ) -> Prepared {
-        self.prepare_options(
-            text,
-            alignments,
-            options.indent.map_or(0.0, |indent| indent.0),
-        )
+        self.prepare_options(text, alignments, options)
     }
 
     fn measure(&self, prepared: &Prepared, max_width: Option<Points>) -> Size<Points> {

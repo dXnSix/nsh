@@ -1396,6 +1396,20 @@ pub enum WritingDirection {
     Rtl,
 }
 
+/// Where text shorter than its `<Text>` box sits (`textAlignVertical`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TextAlignVertical {
+    /// Default alignment (top / 0%).
+    #[default]
+    Auto,
+    /// Top of the box (0%).
+    Top,
+    /// Vertically centered in the box (50%).
+    Center,
+    /// Bottom of the box (100%).
+    Bottom,
+}
+
 /// The layout direction of a view and its subtree (`direction`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LayoutDirection {
@@ -4514,6 +4528,76 @@ pub trait Styled: Sized {
             }),
         );
         self
+    }
+
+    /// Where text shorter than its `<Text>` box sits (`textAlignVertical`;
+    /// classes `text-valign-*`).
+    fn text_align_vertical(mut self, align: TextAlignVertical) -> Self {
+        self.style().value(
+            StyleKey::TextAlignVertical,
+            PropertyValue::AlignVertical(Some(match align {
+                TextAlignVertical::Auto | TextAlignVertical::Top => {
+                    crate::geometry::percentage(0.0)
+                }
+                TextAlignVertical::Center => crate::geometry::percentage(0.5),
+                TextAlignVertical::Bottom => crate::geometry::percentage(1.0),
+            })),
+        );
+        self
+    }
+
+    /// Aligns text to the top of its `<Text>` box (`text-valign-top`).
+    fn text_valign_top(self) -> Self {
+        self.text_align_vertical(TextAlignVertical::Top)
+    }
+
+    /// Vertically centers text within its `<Text>` box (`text-valign-center`).
+    fn text_valign_center(self) -> Self {
+        self.text_align_vertical(TextAlignVertical::Center)
+    }
+
+    /// Aligns text to the bottom of its `<Text>` box (`text-valign-bottom`).
+    fn text_valign_bottom(self) -> Self {
+        self.text_align_vertical(TextAlignVertical::Bottom)
+    }
+
+    /// Trims leading over/under the first/last line, or optically centers
+    /// cap-to-baseline ink inside the full line height (`textBoxTrim`;
+    /// classes `text-box-trim-*`, `text-box-optical`).
+    fn text_box_trim(mut self, trim: crate::TextBoxTrim) -> Self {
+        self.style().value(
+            StyleKey::TextBoxTrim,
+            PropertyValue::TextBoxTrim(Some(trim)),
+        );
+        self
+    }
+
+    /// Which font metric edges [`Styled::text_box_trim`] trims to
+    /// (`textBoxEdge`; classes `text-box-edge-*`).
+    fn text_box_edge(mut self, edge: crate::TextBoxEdge) -> Self {
+        self.style().value(
+            StyleKey::TextBoxEdge,
+            PropertyValue::TextBoxEdge(Some(edge)),
+        );
+        self
+    }
+
+    /// Clip-safe optical cap-height centering (`text-box-optical`).
+    fn text_box_optical(self) -> Self {
+        self.text_box_trim(crate::TextBoxTrim::Optical)
+    }
+
+    /// Trims both start and end to cap-height / alphabetic baseline
+    /// (`text-box-cap`).
+    fn text_box_cap(self) -> Self {
+        self.text_box_trim(crate::TextBoxTrim::TrimBoth)
+            .text_box_edge(crate::TextBoxEdge::CapAlphabetic)
+    }
+
+    /// Resets text-box trimming and edge to normal (`text-box-normal`).
+    fn text_box_normal(self) -> Self {
+        self.text_box_trim(crate::TextBoxTrim::None)
+            .text_box_edge(crate::TextBoxEdge::Auto)
     }
 
     /// Lines stretched to both edges.

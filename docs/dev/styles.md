@@ -32,8 +32,13 @@
   `borderCurve` (`continuous` corners, class `corner-squircle`; the web draws them with CSS `corner-shape: superellipse()` fitted to the native curve, where the browser has it), `glassEffect` (Apple's
   Liquid Glass on iOS 26 / macOS 26, the `backdropFilter` elsewhere; classes `glass`, `glass-clear`, `glass-none`), `glassTintColor` (the tint of that
   glass on iOS 26 and macOS 26), `writingDirection` (a text's base direction, from
-  its content by default as the platforms' text views do, beside `direction`, the layout's), `textAlignVertical` (where
-  text shorter than its `<Text>` box sits); value forms past CSS's:
+  its content by default as the platforms' text views do, beside `direction`, the layout's; classes `writing-auto`,
+  `writing-ltr`, `writing-rtl`), `textAlignVertical` (where
+  text shorter than its `<Text>` box sits; classes `text-valign-auto`, `text-valign-top`, `text-valign-center`,
+  `text-valign-bottom`, kept distinct from CSS `align-*` / `vertical-align`), `textBoxTrim` (`"none" | "trim-start" |
+  "trim-end" | "trim-both" | "optical"`, CSS Inline L3 `text-box-trim` plus NSH's clip-safe `optical` cap-height
+  centering; classes `text-box-trim-*`, `text-box-optical`, shorthands `text-box-normal`, `text-box-cap`),
+  `textBoxEdge` (`"auto" | "cap alphabetic" | "ex alphabetic" | "text"`, classes `text-box-edge-*`); value forms past CSS's:
   `transform` lists, `translate` / `scale` pairs, shadows' layers (`{ x, y, blur, spread, color, inset }`),
   `pointerEvents`' `box-none` / `box-only` (React Native's, for the view alone), `textOverflow`'s `ellipsis-start` /
   `ellipsis-middle` (where a clamped text is cut), `textAlign`'s `auto` (React Native's: the text's natural side, by its

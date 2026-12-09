@@ -1398,6 +1398,8 @@ struct Inherited {
     align: Option<(TextAlign, bool)>,
     /// The indent in effect ([`Core::inherited_text_indent`]).
     indent: Option<Points>,
+    /// The `textBoxEdge` in effect (CSS Inline L3: inherited).
+    text_box_edge: Option<crate::TextBoxEdge>,
     /// The paint properties ([`Core::resolved_paint`]).
     paint: PaintStyle,
 }
@@ -10931,6 +10933,7 @@ impl<M: TextEngine> Core<M> {
             wrap: wrap_over(node, inherited.wrap),
             align: align.or(inherited.align),
             indent: self.own_indent(key).or(inherited.indent),
+            text_box_edge: node.text_style.text_box_edge.or(inherited.text_box_edge),
             paint: match node.rare().paint.as_deref() {
                 Some(own) => own.inherit(&inherited.paint),
                 None => inherited.paint.clone(),
@@ -10955,12 +10958,13 @@ impl<M: TextEngine> Core<M> {
         if style.is_default() {
             return false;
         }
-        // A text passes on its color, alignment and indent.
+        // A text passes on its color, alignment, indent and text-box-edge.
         node.kind != Kind::Text
             || style.color.is_some()
             || style.text_align.is_some()
             || style.text_indent.is_some()
             || style.text_indent_em.is_some()
+            || style.text_box_edge.is_some()
     }
 
     /// `key` takes what `parent` passes on ([`Core::inherit`]).
@@ -11036,7 +11040,8 @@ impl<M: TextEngine> Core<M> {
             let text = old.style != new.style
                 || old.wrap != new.wrap
                 || old.align != new.align
-                || old.indent != new.indent;
+                || old.indent != new.indent
+                || old.text_box_edge != new.text_box_edge;
             // A drawing reads the paint and the text color
             // ([`Core::resolved_paint`]), not the font or the wrapping.
             let paint = old.paint != new.paint || old.style.color != new.style.color;
@@ -11231,10 +11236,18 @@ impl<M: TextEngine> Core<M> {
             ..AttributedText::default()
         };
         let multiplier = node.rare().paragraph.font_multiplier(self.font_scale);
-        let options = crate::TextOptions::default().indent(
-            self.inherited_text_indent(key)
-                .map(|indent| indent * multiplier),
-        );
+        let options = crate::TextOptions::default()
+            .indent(
+                self.inherited_text_indent(key)
+                    .map(|indent| indent * multiplier),
+            )
+            .text_box_trim(node.text_style.text_box_trim.unwrap_or_default())
+            .text_box_edge(
+                node.text_style
+                    .text_box_edge
+                    .or(node.inherits.text_box_edge)
+                    .unwrap_or_default(),
+            );
         let inserted = self.update_attachments(key);
         let baselines = self.attachment_baselines(key);
         let mut parts = TextAttachments {
@@ -15381,6 +15394,7 @@ fn text_layout_hash(
     let mut h = std::collections::hash_map::DefaultHasher::new();
     alignments.layout_hash(text).hash(&mut h);
     options.indent.map(|indent| indent.0.to_bits()).hash(&mut h);
+    (options.text_box_trim, options.text_box_edge).hash(&mut h);
     h.finish()
 }
 

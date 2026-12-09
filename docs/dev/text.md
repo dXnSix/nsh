@@ -14,7 +14,9 @@
   `slant_fallbacks` also sets on the upright fonts CoreText falls back to, such as CJK in the system font's italic),
   `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform`, `lineHeight`, `textAlign`,
   `textIndent` (CSS's `text-indent`: the first line of every paragraph starts in from the leading edge, by points or
-  `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down), and `fontSmoothing`.
+  `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down; classes
+  `text-valign-*`), `textBoxTrim` / `textBoxEdge` (CSS Inline L3 half-leading trim on first/last lines plus clip-safe
+  `optical` cap-height centering; see below), and `fontSmoothing`.
   `fontSmoothing` defaults to `auto`, using platform rendering. On the web, an unset value follows CSS inheritance.
   Choose `antialiased` for grayscale antialiasing, or set `auto` explicitly to reset an inherited value.
   The setting affects drawing only and stays out of
@@ -78,6 +80,16 @@
   first line into the margin, which the engines cannot do the same way (Windows has no inline object width to give it,
   Android's `LeadingMarginSpan` has no negative margin, Pango's negative indent hangs the lines after the first, and a
   terminal has no margin), so `TextOptions` drops it.
+- **Text-box trimming & optical centering**: `textBoxTrim` (`TextBoxTrim`, non-inherited block option) and
+  `textBoxEdge` (`TextBoxEdge`, inherited) reach the engines through `TextOptions` (`TextEngine::prepare_with`),
+  keeping `AttributedText` source compatible and invalidating measurement caches via `text_layout_hash`:
+  - `optical` (`TextBoxTrim::Optical`) preserves the full line box height `h` (`lineHeight` or natural `ascent + descent`,
+    preventing descender/diacritic clipping under `overflow-hidden line-clamp-1`) while shifting the baseline to
+    `optical = (h + cap) * 0.5`, clamped to `[cap, h - descent]` when `h >= cap + descent` (`TextBoxTrim::optical_extents`).
+  - `trim-start` / `trim-end` / `trim-both` trim the first line's above-baseline extent to `TextBoxEdge::over` (`cap` for
+    `auto`/`cap alphabetic`, `x` for `ex alphabetic`, `ascent` for `text`) and the last line's below-baseline extent to
+    `TextBoxEdge::under` (`0` for `auto`/`cap alphabetic`/`ex alphabetic`, `descent` for `text`), keeping inter-line
+    baseline spacing unchanged.
 - A text laid out gives Taffy its first line's baseline, below its top through its padding and border
   (`TextEngine::first_baseline`: every built-in engine, CoreText on macOS and iOS, Android, Pango, DirectWrite, GPUI,
   the web, Cells and the headless one; `measure_leaf`, cached per width in `TextContext::baseline`), so a flex row
