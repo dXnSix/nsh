@@ -25,7 +25,8 @@ use std::{
 use gtk4::{self as gtk, gio, glib, glib::translate::ToGlibPtr, graphene, gsk, prelude::*};
 use nsh_core::{
     Affinity, AttributedText, Bounds, Color, DecorationStyle, EllipsizeMode, EventKind, Points,
-    ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextLine, TextPosition, TextSpan,
+    ResolvedTextStyle, Size, TextAlign, TextBoxEdge, TextBoxTrim, TextEngine, TextLayout, TextLine,
+    TextPosition, TextSpan,
 };
 use rustc_hash::FxHashMap;
 
@@ -468,6 +469,13 @@ pub(crate) struct Prepared {
     /// Where the layout goes when this text is dropped, for the next text
     /// prepared in the same direction to reuse.
     pool: Rc<LayoutPool>,
+    /// `textBoxTrim`.
+    text_box_trim: TextBoxTrim,
+    /// `textBoxEdge`.
+    text_box_edge: TextBoxEdge,
+    /// Root font metrics `(ascent, descent, cap, x_height, line_height)` in
+    /// points, used by `measure` when `textBoxTrim` trims start/end edges.
+    root_metrics: (f32, f32, f32, f32, f32),
 }
 
 /// No run of whitespace: Pango hangs (does not count) only one space a
@@ -1347,7 +1355,7 @@ impl TextEngine for PangoTextEngine {
         alignments: &nsh_core::AttachmentAlignments,
         options: &nsh_core::TextOptions,
     ) -> Prepared {
-        let prepared = self.prepare_aligned(text, alignments);
+        let mut prepared = self.prepare_aligned(text, alignments);
         // CSS's `text-indent`: Pango starts the first line of each paragraph
         // (each line break of the text) `indent` in from the layout's edge.
         // `TextOptions` has dropped a value that is not positive: Pango's
@@ -1356,6 +1364,11 @@ impl TextEngine for PangoTextEngine {
         // outdented into the margin.
         if let Some(indent) = options.indent {
             prepared.layout.set_indent(to_pango(indent.0));
+        }
+        prepared.text_box_trim = options.text_box_trim;
+        prepared.text_box_edge = options.text_box_edge;
+        if options.text_box_trim != TextBoxTrim::None {
+            let _ = prepared.reflow.set(None);
         }
         prepared
     }
@@ -1600,6 +1613,15 @@ impl TextEngine for PangoTextEngine {
             pango::Alignment::Right => 1.0,
             _ => 0.0,
         };
+        let root_desc = font_description(&root_strut, &self.ui_family);
+        let (root_ascent_p, root_descent_p) = self.natural_metrics(context, &root_desc);
+        let root_metrics = (
+            from_pango(root_ascent_p),
+            from_pango(root_descent_p),
+            root_strut.font_size.0 * CAP_HEIGHT,
+            root_strut.font_size.0 * X_HEIGHT,
+            root_strut.line_height.0,
+        );
         Prepared {
             layout,
             utf16: utf16_offsets(s),
@@ -1633,6 +1655,9 @@ impl TextEngine for PangoTextEngine {
                 .unwrap_or(0),
             flush,
             pool: pool.clone(),
+            text_box_trim: TextBoxTrim::None,
+            text_box_edge: TextBoxEdge::Auto,
+            root_metrics,
         }
     }
 
@@ -1667,7 +1692,30 @@ impl TextEngine for PangoTextEngine {
         {
             width = width.min(max.max(0.0));
         }
-        Size::new(Points(width), Points(from_pango(bottom)))
+        let mut height = from_pango(bottom);
+        if shown > 0 && (prepared.text_box_trim.trims_start() || prepared.text_box_trim.trims_end())
+        {
+            let (ascent, descent, cap, x, line_h) = prepared.root_metrics;
+            let (normal_up, normal_down) = if line_h > 0.0 {
+                let half = (line_h - ascent - descent) / 2.0;
+                (ascent + half, descent + half)
+            } else {
+                (ascent, descent)
+            };
+            if prepared.text_box_trim.trims_start() {
+                let over = prepared
+                    .text_box_edge
+                    .over(Points(ascent), Points(cap), Points(x))
+                    .0;
+                height -= (normal_up - over).max(0.0);
+            }
+            if prepared.text_box_trim.trims_end() {
+                let under = prepared.text_box_edge.under(Points(descent)).0;
+                height -= (normal_down - under).max(0.0);
+            }
+            height = height.max(0.0);
+        }
+        Size::new(Points(width), Points(height))
     }
 
     fn draws_colors_from_text(&self) -> bool {
@@ -1904,6 +1952,74 @@ impl TextEngine for PangoTextEngine {
                 line.info.descender = Points((line.info.descender.0 - delta).max(0.0));
                 for run in &mut out.runs[line.runs.clone()] {
                     run.baseline += delta;
+                }
+            }
+        }
+        match prepared.text_box_trim {
+            TextBoxTrim::None => {}
+            TextBoxTrim::Optical => {
+                for line in &mut out.lines {
+                    let h = line.info.height.0;
+                    let current = line.baseline - line.info.y.0;
+                    let (opt_up, opt_down) = TextBoxTrim::optical_extents(
+                        line.info.ascender,
+                        line.info.descender,
+                        line.info.cap_height,
+                        Points(h),
+                    );
+                    let delta = opt_up.0 - current;
+                    if delta.abs() > 1e-4 {
+                        line.baseline += delta;
+                        line.info.ascender = opt_up;
+                        line.info.descender = opt_down;
+                        for run in &mut out.runs[line.runs.clone()] {
+                            run.baseline += delta;
+                        }
+                    }
+                }
+            }
+            trim => {
+                if trim.trims_start()
+                    && let Some(first) = out.lines.first()
+                {
+                    let over = prepared
+                        .text_box_edge
+                        .over(
+                            first.info.ascender,
+                            first.info.cap_height,
+                            first.info.x_height,
+                        )
+                        .0;
+                    let current = first.baseline - first.info.y.0;
+                    let shift = (current - over).max(0.0);
+                    if shift > 0.0 {
+                        for (idx, line) in out.lines.iter_mut().enumerate() {
+                            line.baseline -= shift;
+                            if idx == 0 {
+                                line.info.ascender = Points(over);
+                                line.info.height = Points((line.info.height.0 - shift).max(0.0));
+                            } else {
+                                line.info.y -= Points(shift);
+                            }
+                            for run in &mut out.runs[line.runs.clone()] {
+                                run.baseline -= shift;
+                            }
+                        }
+                        for att in out.attachments.iter_mut().flatten() {
+                            att.1 -= shift;
+                        }
+                    }
+                }
+                if trim.trims_end()
+                    && let Some(last) = out.lines.last_mut()
+                {
+                    let under = prepared.text_box_edge.under(last.info.descender).0;
+                    let current_down = last.info.y.0 + last.info.height.0 - last.baseline;
+                    let trim_down = (current_down - under).max(0.0);
+                    if trim_down > 0.0 {
+                        last.info.descender = Points(under);
+                        last.info.height = Points((last.info.height.0 - trim_down).max(0.0));
+                    }
                 }
             }
         }

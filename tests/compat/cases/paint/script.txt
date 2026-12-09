@@ -486,6 +486,20 @@ frame id:indent-em 0 80.8 108 24
 # A box 100 wide leaves the first line 80 for its 107.8 of text: two lines.
 frame id:indent-wrap 0 105 100 33
 covers [styles] textIndent
+# paint-text-box-trim
+tap id:case-paint-text-box-trim
+expect Cap
+frame id:normal 0 64 33 28
+frame id:optical 0 92 33 28
+frame id:trim-cap 0 120 33 14
+frame id:trim-ex 0 134 33 10
+frame id:trim-start 0 144 33 16
+frame id:trim-end 0 160 33 26
+frame id:tw-cap 0 186 33 14
+frame id:tw-optical 0 200 33 28
+style id:tw-valign writingDirection rtl
+covers [styles] textBoxTrim
+covers [styles] textBoxEdge
 # state-styles
 tap id:case-state-styles
 expect Presses: 0

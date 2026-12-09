@@ -241,7 +241,7 @@ pub use self::{
     services::{Fetch, HttpResponse, Prefetch},
     style::{
         AdaptiveColor, AdaptiveGradient, AdaptiveShadow, BorderCurve, FontWeight, LayoutDirection,
-        StyleRefinement, Styled, WritingDirection,
+        StyleRefinement, Styled, TextAlignVertical, WritingDirection,
     },
     system::{
         CallCx, Cleanup, ErrorClass, ErrorFields, Held, IntoThrown, JsError, Later, Local, Locals,
@@ -288,8 +288,8 @@ pub use crate::{
     PasteBehavior, PasteEvent, PastedFile, PinchEvent, PinchPhase, PointerEvents, PointerType,
     PressEvent, ResizeMode, ReturnKeyType, RevealOptions, ScreenAnimation, ScrollAlignment,
     ScrollEdge, SheetDetent, SnapAlignment, StatusBarConfig, StatusBarSetting, StatusBarStyle,
-    SubmitBehavior, TextShadow, TouchEvent, TransformKind, TransformOrigin, Viewability,
-    WheelDelta, WheelEvent,
+    SubmitBehavior, TextBoxEdge, TextBoxTrim, TextShadow, TouchEvent, TransformKind,
+    TransformOrigin, Viewability, WheelDelta, WheelEvent,
     animation::{
         Curve, EaseMode, Easing, Extrapolate, Keyframe, KeyframeTiming, MotionChannel, MotionKind,
         MotionPreset, MotionSpec, Output as AnimationOutput, PlaybackDirection, StaggerFrom,

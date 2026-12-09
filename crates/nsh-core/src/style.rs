@@ -700,6 +700,96 @@ pub enum FontSmoothing {
     Antialiased,
 }
 
+/// CSS's `text-box-trim` (`textBoxTrim`), plus NSH's clip-safe `Optical` mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TextBoxTrim {
+    /// No trimming (`none`, the default).
+    #[default]
+    None,
+    /// Trim the over (top) half-leading of the first line (`trim-start`).
+    TrimStart,
+    /// Trim the under (bottom) half-leading of the last line (`trim-end`).
+    TrimEnd,
+    /// Trim both first-line over and last-line under half-leading (`trim-both`).
+    TrimBoth,
+    /// Clip-safe optical cap-height centering (`optical`): preserves full line
+    /// height while centering the cap-to-baseline ink band inside the line box.
+    Optical,
+}
+
+impl TextBoxTrim {
+    /// Whether this mode trims the over (top) edge of the first line.
+    #[inline]
+    pub fn trims_start(self) -> bool {
+        matches!(self, Self::TrimStart | Self::TrimBoth)
+    }
+
+    /// Whether this mode trims the under (bottom) edge of the last line.
+    #[inline]
+    pub fn trims_end(self) -> bool {
+        matches!(self, Self::TrimEnd | Self::TrimBoth)
+    }
+
+    /// Clip-safe optical cap-height centering extents `(above, below)` around
+    /// the baseline for a font's `(ascent, descent, cap)` and target
+    /// `line_height` (`Points::ZERO` means natural `ascent + descent`).
+    #[inline]
+    pub fn optical_extents(
+        ascent: Points,
+        descent: Points,
+        cap: Points,
+        line_height: Points,
+    ) -> (Points, Points) {
+        let h = if line_height > Points::ZERO {
+            line_height
+        } else {
+            ascent + descent
+        };
+        let optical = (h + cap) * 0.5;
+        let baseline = if h >= cap + descent {
+            optical.min(h - descent).max(cap)
+        } else {
+            optical
+        };
+        (baseline, h - baseline)
+    }
+}
+
+/// CSS's `text-box-edge` (`textBoxEdge`): which font metrics [`TextBoxTrim`] trims to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TextBoxEdge {
+    /// Resolves to `cap alphabetic` when trimmed (`auto`, the default).
+    #[default]
+    Auto,
+    /// Cap height over, alphabetic baseline under (`cap alphabetic`).
+    CapAlphabetic,
+    /// x-height over, alphabetic baseline under (`ex alphabetic`).
+    ExAlphabetic,
+    /// Font ascent over, font descent under (`text`).
+    Text,
+}
+
+impl TextBoxEdge {
+    /// Distance above the baseline kept when the over edge is trimmed.
+    #[inline]
+    pub fn over(self, ascent: Points, cap: Points, x_height: Points) -> Points {
+        match self {
+            Self::Auto | Self::CapAlphabetic => cap,
+            Self::ExAlphabetic => x_height,
+            Self::Text => ascent,
+        }
+    }
+
+    /// Distance below the baseline kept when the under edge is trimmed.
+    #[inline]
+    pub fn under(self, descent: Points) -> Points {
+        match self {
+            Self::Auto | Self::CapAlphabetic | Self::ExAlphabetic => Points::ZERO,
+            Self::Text => descent,
+        }
+    }
+}
+
 /// Case changes applied to text (`textTransform`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TextTransform {
@@ -1456,6 +1546,11 @@ pub struct TextStyle {
     /// `textAlignVertical`: where text shorter than its box sits, 0% top
     /// (`auto`, `top`), 50% `center`, 100% `bottom`.
     pub align_vertical: Option<Percentage>,
+    /// `textBoxTrim`: trims leading over/under the first/last line, or
+    /// optically centers cap-to-baseline ink inside the full line height.
+    pub text_box_trim: Option<TextBoxTrim>,
+    /// `textBoxEdge`: which font metrics `textBoxTrim` trims to.
+    pub text_box_edge: Option<TextBoxEdge>,
     /// `placeholderColor`: an input's placeholder (not inherited).
     pub placeholder_color: Option<Color>,
     /// `selectionColor`: an input's or a selectable text's selection
@@ -1496,6 +1591,8 @@ impl TextStyle {
         font_smoothing: None,
         writing_direction: None,
         align_vertical: None,
+        text_box_trim: None,
+        text_box_edge: None,
         placeholder_color: None,
         selection_color: None,
         caret_color: None,
@@ -2237,6 +2334,8 @@ style_keys! {
     TextDecorationColor = "textDecorationColor": Text "ColorValue",
     WritingDirection = "writingDirection": Text "\"auto\" | \"ltr\" | \"rtl\"" "Base direction of the text; `auto` takes it from the content.",
     TextAlignVertical = "textAlignVertical": Text "\"auto\" | \"top\" | \"center\" | \"bottom\"" "Where text shorter than its box sits (`<Text>` with a height).",
+    TextBoxTrim = "textBoxTrim": Text "\"none\" | \"trim-start\" | \"trim-end\" | \"trim-both\" | \"optical\"" "CSS's `text-box-trim`, plus `\"optical\"` for clip-safe cap-height centering within the full line height.",
+    TextBoxEdge = "textBoxEdge": Text "\"auto\" | \"cap alphabetic\" | \"ex alphabetic\" | \"text\"" "CSS's `text-box-edge`: the over/under font metric edges used by `textBoxTrim` (`\"auto\"` resolves to `\"cap alphabetic\"` when trimmed).",
     FontVariant = "fontVariant": Text "FontVariantName[] | (string & {})" "OpenType number and letter forms: a list (`[\"tabular-nums\"]`), or CSS's names separated by spaces (`\"tabular-nums small-caps\"`).",
     TextShadow = "textShadow": Text "string | TextShadowLayer[]" "CSS's `text-shadow`: offsets, blur and color (`\"0 1px 2px rgb(0 0 0 / 0.3)\"`), several separated by commas, drawn as the widest one; or its layers (`[{ x: 0, y: 1, blur: 2, color: \"#0000004d\" }]`); a layer without a color is the text color; `\"none\"`.",
     TextTransform = "textTransform": Text "\"none\" | \"uppercase\" | \"lowercase\" | \"capitalize\"",
@@ -2433,6 +2532,10 @@ pub enum PropertyValue {
     EnvLength(Points, EnvVar),
     /// `textAlignVertical`: 0% the top, 50% the middle, 100% the bottom.
     AlignVertical(Option<Percentage>),
+    /// `textBoxTrim`.
+    TextBoxTrim(Option<TextBoxTrim>),
+    /// `textBoxEdge`.
+    TextBoxEdge(Option<TextBoxEdge>),
     /// `numberOfLines` (`Some(0)`: no clamp).
     NumberOfLines(Option<u32>),
     /// `textOverflow`.
@@ -2557,6 +2660,8 @@ impl std::hash::Hash for PropertyValue {
             V::Dashes(d) => d.as_deref().hash(state),
             V::EnvLength(p, var) => (p, discriminant(var)).hash(state),
             V::AlignVertical(p) => p.hash(state),
+            V::TextBoxTrim(t) => t.hash(state),
+            V::TextBoxEdge(e) => e.hash(state),
             V::TextOverflow(m) => m.hash(state),
             V::PointerEvents(p) => p.as_ref().map(discriminant).hash(state),
             V::DecorationStyle(s) => s.hash(state),
@@ -3867,6 +3972,28 @@ impl StyleKey {
                 Some("bottom") => Some(percentage(1.0)),
                 Some(_) => return Err(StyleError::InvalidValue),
             }),
+            K::TextBoxTrim => PropertyValue::TextBoxTrim(match keyword(value)? {
+                None => None,
+                Some("none") => Some(TextBoxTrim::None),
+                Some("trim-start") => Some(TextBoxTrim::TrimStart),
+                Some("trim-end") => Some(TextBoxTrim::TrimEnd),
+                Some("trim-both") => Some(TextBoxTrim::TrimBoth),
+                Some("optical") => Some(TextBoxTrim::Optical),
+                Some(_) => return Err(StyleError::InvalidValue),
+            }),
+            K::TextBoxEdge => PropertyValue::TextBoxEdge(match keyword(value)? {
+                None => None,
+                Some("auto") => Some(TextBoxEdge::Auto),
+                Some("text") => Some(TextBoxEdge::Text),
+                Some(s) => {
+                    let mut parts = s.split_whitespace();
+                    match (parts.next(), parts.next(), parts.next()) {
+                        (Some("cap"), Some("alphabetic"), None) => Some(TextBoxEdge::CapAlphabetic),
+                        (Some("ex"), Some("alphabetic"), None) => Some(TextBoxEdge::ExAlphabetic),
+                        _ => return Err(StyleError::InvalidValue),
+                    }
+                }
+            }),
             K::TextTransform => PropertyValue::TextTransform(match keyword(value)? {
                 None => None,
                 Some("none") => Some(TextTransform::None),
@@ -4595,6 +4722,8 @@ impl Style {
             (K::CaretColor, V::Color(c)) => self.text.caret_color = *c,
             (K::WritingDirection, V::OptBool(v)) => self.text.writing_direction = *v,
             (K::TextAlignVertical, V::AlignVertical(v)) => self.text.align_vertical = *v,
+            (K::TextBoxTrim, V::TextBoxTrim(v)) => self.text.text_box_trim = *v,
+            (K::TextBoxEdge, V::TextBoxEdge(v)) => self.text.text_box_edge = *v,
             (K::NumberOfLines, V::NumberOfLines(v)) => self.pending.number_of_lines = *v,
             (K::TextOverflow, V::TextOverflow(v)) => self.pending.text_overflow = *v,
             (K::UserSelect, V::OptBool(v)) => self.pending.user_select = *v,

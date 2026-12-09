@@ -38,8 +38,8 @@ use std::{
 
 use nsh_core::{
     Affinity, AttributedText, Bounds, Color, DecorationStyle, EllipsizeMode, EventKind, FontFamily,
-    Points, ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextLine, TextPosition,
-    TextSpan, geometry::px,
+    Points, ResolvedTextStyle, Size, TextAlign, TextBoxEdge, TextBoxTrim, TextEngine, TextLayout,
+    TextLine, TextOptions, TextPosition, TextSpan, geometry::px,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use windows::{
@@ -985,7 +985,7 @@ impl IDWriteInlineObject_Impl for Placeholder_Impl {
 
 // --- The engine ---------------------------------------------------------------------------
 
-/// A span's line box: its primary font's ascent and descent (points) and
+/// A span's line box: its primary font's vertical metrics (points) and
 /// its `lineHeight` (0: the font's).
 #[derive(Debug, Clone, Copy)]
 struct SpanBox {
@@ -993,20 +993,45 @@ struct SpanBox {
     end: u32,
     ascent: f32,
     descent: f32,
+    cap: f32,
+    x: f32,
     line_height: f32,
 }
 
 impl SpanBox {
-    /// Its extent above and below the baseline: the font's, with an
-    /// explicit line height spread evenly above and below (as Pango and
-    /// CSS do).
-    fn extents(&self) -> (f32, f32) {
-        if self.line_height > 0.0 {
+    /// Its extent above and below the baseline, applying `textBoxTrim` and
+    /// `textBoxEdge` (`is_first` / `is_last` mark the block's first and last
+    /// lines).
+    fn extents(
+        &self,
+        trim: TextBoxTrim,
+        edge: TextBoxEdge,
+        is_first: bool,
+        is_last: bool,
+    ) -> (f32, f32) {
+        let (mut up, mut down) = if trim == TextBoxTrim::Optical {
+            let (u, d) = TextBoxTrim::optical_extents(
+                Points(self.ascent),
+                Points(self.descent),
+                Points(self.cap),
+                Points(self.line_height),
+            );
+            (u.0, d.0)
+        } else if self.line_height > 0.0 {
             let half = (self.line_height - self.ascent - self.descent) / 2.0;
             (self.ascent + half, self.descent + half)
         } else {
             (self.ascent, self.descent)
+        };
+        if is_first && trim.trims_start() {
+            up = edge
+                .over(Points(self.ascent), Points(self.cap), Points(self.x))
+                .0;
         }
+        if is_last && trim.trims_end() {
+            down = edge.under(Points(self.descent)).0;
+        }
+        (up, down)
     }
 }
 
@@ -1402,12 +1427,16 @@ pub struct Prepared {
     /// intrinsic width stays constant while the container width changes).
     last_layout_key: Cell<Option<(u32, Option<u32>)>>,
     spans: Vec<SpanBox>,
-    /// The line box empty text falls back to: the root font's natural box,
-    /// or its strut box with a fixed `lineHeight`.
-    base: (f32, f32),
-    /// The root paragraph's fixed strut box (`lineHeight`; `None`: none),
-    /// the minimum of every line.
-    strut: Option<(f32, f32)>,
+    /// The root font's line box (used as fallback for empty text and as the
+    /// paragraph strut when `has_strut` is set).
+    base: SpanBox,
+    /// Whether the root paragraph sets an explicit `lineHeight` strut, the
+    /// minimum of every line.
+    has_strut: bool,
+    /// `textBoxTrim`.
+    text_box_trim: TextBoxTrim,
+    /// `textBoxEdge`.
+    text_box_edge: TextBoxEdge,
     /// The attachments, in order.
     attachments: Vec<AttachmentBox>,
     no_wrap: bool,
@@ -1961,8 +1990,13 @@ impl DWriteTextEngine {
     /// The extents above and below the baseline of the line of `p` from
     /// `start` to `end` (UTF-16): those of the spans in it (spans that only
     /// hold attachments there aside) and of its attachments.
-    fn line_box(p: &Prepared, start: u32, end: u32) -> (f32, f32) {
-        let (mut ascent, mut descent) = p.strut.unwrap_or((f32::NEG_INFINITY, f32::NEG_INFINITY));
+    fn line_box(p: &Prepared, start: u32, end: u32, is_first: bool, is_last: bool) -> (f32, f32) {
+        let (trim, edge) = (p.text_box_trim, p.text_box_edge);
+        let (mut ascent, mut descent) = if p.has_strut {
+            p.base.extents(trim, edge, is_first, is_last)
+        } else {
+            (f32::NEG_INFINITY, f32::NEG_INFINITY)
+        };
         let placeholders = |a: u32, b: u32| {
             p.attachments
                 .iter()
@@ -1977,7 +2011,7 @@ impl DWriteTextEngine {
                     .partition_point(|s| s.end < start)
                     .min(p.spans.len().saturating_sub(1)),
             ) {
-                let (up, down) = s.extents();
+                let (up, down) = s.extents(trim, edge, is_first, is_last);
                 ascent = ascent.max(up);
                 descent = descent.max(down);
             }
@@ -1988,7 +2022,7 @@ impl DWriteTextEngine {
                 if s.line_height <= 0.0 && placeholders(a, b) >= b - a {
                     continue;
                 }
-                let (up, down) = s.extents();
+                let (up, down) = s.extents(trim, edge, is_first, is_last);
                 ascent = ascent.max(up);
                 descent = descent.max(down);
             }
@@ -2000,7 +2034,7 @@ impl DWriteTextEngine {
             }
         }
         if ascent == f32::NEG_INFINITY {
-            return p.base;
+            return p.base.extents(trim, edge, is_first, is_last);
         }
         (ascent, descent)
     }
@@ -2434,11 +2468,11 @@ impl DWriteTextEngine {
             let mut origins = Vec::with_capacity(shown);
             let mut y = 0.0;
             let mut start = 0;
-            for l in &metrics {
+            for (k, l) in metrics.iter().enumerate() {
                 let end = start + l.length;
                 // The line's range in the original text: its layout offsets
                 // leave out the margins a cut may have removed.
-                let (a, d) = Self::line_box(p, p.orig(start), p.orig(end));
+                let (a, d) = Self::line_box(p, p.orig(start), p.orig(end), k == 0, k + 1 == shown);
                 // A line ends before its line break, as Pango's.
                 tops.push((start, end - l.newlineLength, y, a, d));
                 origins.push((p.orig(start), p.orig(end - l.newlineLength)));
@@ -2634,13 +2668,13 @@ impl Default for DWriteTextEngine {
 }
 
 impl DWriteTextEngine {
-    /// The text as `prepare`, with the first line of every paragraph
-    /// `indent` in from its leading edge (`textIndent`).
+    /// The text as `prepare`, with block [`TextOptions`] (`textIndent`,
+    /// `textBoxTrim`, `textBoxEdge`).
     fn prepare_options(
         &self,
         t: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
-        indent: Option<Points>,
+        options: &TextOptions,
     ) -> Prepared {
         let text: Vec<u16> = t.text.encode_utf16().collect();
         let rtl = t
@@ -2657,6 +2691,8 @@ impl DWriteTextEngine {
                     end: s.end,
                     ascent: m.ascent * size,
                     descent: m.descent * size,
+                    cap: m.cap * size,
+                    x: m.x * size,
                     line_height: s.style.line_height.0,
                 }
             })
@@ -2665,19 +2701,21 @@ impl DWriteTextEngine {
         let base = {
             let m = self.face(&root_strut).metrics;
             let size = root_strut.font_size.0;
-            let (ascent, descent) = (m.ascent * size, m.descent * size);
-            if root_strut.line_height.0 > 0.0 {
-                let half = (root_strut.line_height.0 - ascent - descent) / 2.0;
-                (ascent + half, descent + half)
-            } else {
-                (ascent, descent)
+            SpanBox {
+                start: 0,
+                end: 0,
+                ascent: m.ascent * size,
+                descent: m.descent * size,
+                cap: m.cap * size,
+                x: m.x * size,
+                line_height: root_strut.line_height.0,
             }
         };
-        let strut = (root_strut.line_height.0 > 0.0).then_some(base);
+        let has_strut = root_strut.line_height.0 > 0.0;
         let len = text.len() as u32;
         // `textIndent`: a leading margin before every non-empty paragraph,
         // which DirectWrite breaks and justifies the first line within.
-        let indent = indent.map_or(0.0, |indent| indent.0);
+        let indent = options.indent.map_or(0.0, |indent| indent.0);
         let margin = indent > 0.0 && !text.is_empty();
         let indented = if margin {
             indented(&text, indent)
@@ -2702,7 +2740,9 @@ impl DWriteTextEngine {
             last_layout_key: Cell::new(None),
             spans,
             base,
-            strut,
+            has_strut,
+            text_box_trim: options.text_box_trim,
+            text_box_edge: options.text_box_edge,
             attachments: t
                 .attachments
                 .iter()
@@ -2750,7 +2790,11 @@ impl TextEngine for DWriteTextEngine {
     }
 
     fn prepare(&self, t: &AttributedText) -> Prepared {
-        self.prepare_options(t, &nsh_core::AttachmentAlignments::default(), None)
+        self.prepare_options(
+            t,
+            &nsh_core::AttachmentAlignments::default(),
+            &TextOptions::default(),
+        )
     }
 
     fn prepare_aligned(
@@ -2758,7 +2802,7 @@ impl TextEngine for DWriteTextEngine {
         t: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
     ) -> Prepared {
-        self.prepare_options(t, alignments, None)
+        self.prepare_options(t, alignments, &TextOptions::default())
     }
 
     fn prepare_with(
@@ -2767,7 +2811,7 @@ impl TextEngine for DWriteTextEngine {
         alignments: &nsh_core::AttachmentAlignments,
         options: &nsh_core::TextOptions,
     ) -> Prepared {
-        self.prepare_options(t, alignments, options.indent)
+        self.prepare_options(t, alignments, options)
     }
 
     fn measure(&self, p: &Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -2786,9 +2830,9 @@ impl TextEngine for DWriteTextEngine {
         let mut start = 0;
         let total = {
             let lines = p.transient.lines.borrow();
-            for l in &lines[..shown] {
+            for (k, l) in lines[..shown].iter().enumerate() {
                 let end = start + l.length;
-                let (a, d) = Self::line_box(p, p.orig(start), p.orig(end));
+                let (a, d) = Self::line_box(p, p.orig(start), p.orig(end), k == 0, k + 1 == shown);
                 height += a + d;
                 start = end;
             }
@@ -6117,5 +6161,184 @@ mod tests {
         })
         .join()
         .expect("isolated text selection teardown thread panicked");
+    }
+
+    mod text_box_trim_tests {
+        use super::*;
+
+        fn styled_14_18(family: &str) -> ResolvedTextStyle {
+            ResolvedTextStyle {
+                font_size: px(14.0),
+                line_height: px(18.0),
+                font_family: Some(FontFamily::new(family)),
+                ..ResolvedTextStyle::default()
+            }
+        }
+
+        #[test]
+        fn segoe_ui_14_18_none_vs_optical_vs_trim_both() {
+            let engine = engine();
+            let style = styled_14_18("Segoe UI");
+            let face_metrics = engine.face(&style).metrics;
+            let cap = face_metrics.cap * 14.0;
+            let descent = face_metrics.descent * 14.0;
+            let x_height = face_metrics.x * 14.0;
+
+            let mut t = text(&[("Hpgy", style)]);
+            t.paragraph_strut = Some(style);
+
+            let run = |opts: TextOptions| {
+                let p = engine.prepare_with(&t, &Default::default(), &opts);
+                let measured = engine.measure(&p, None);
+                let layout = engine.layout(&p, measured);
+                let lines = engine.lines(&layout);
+                let first_baseline = engine.first_baseline(&p, measured.width).unwrap();
+                (measured, lines, first_baseline)
+            };
+
+            // 1. Default (`None`): 18pt height, Segoe UI baseline ~14.80pt (bottom-heavy).
+            let (m_none, l_none, bl_none) = run(TextOptions::default());
+            assert!(
+                (m_none.height.0 - 18.0).abs() < 0.01,
+                "none h={}",
+                m_none.height.0
+            );
+            let none_baseline = l_none[0].y.0 + l_none[0].ascender.0;
+            assert!((none_baseline - bl_none.0).abs() < 0.01);
+            assert!(
+                none_baseline > 14.4 && none_baseline < 15.2,
+                "expected Segoe UI 14/18 untrimmed baseline ~14.80pt, got {none_baseline}"
+            );
+
+            // 2. `Optical`: keeps full 18pt height, shifts baseline to ~13.90pt (symmetric
+            //    above cap and below baseline), and keeps descenders inside 18pt (zero clipping).
+            let (m_opt, l_opt, bl_opt) =
+                run(TextOptions::default().text_box_trim(TextBoxTrim::Optical));
+            assert!(
+                (m_opt.height.0 - 18.0).abs() < 0.01,
+                "optical h={}",
+                m_opt.height.0
+            );
+            let opt_baseline = l_opt[0].y.0 + l_opt[0].ascender.0;
+            assert!((opt_baseline - bl_opt.0).abs() < 0.01);
+            let expected_opt = (18.0 + cap) * 0.5;
+            assert!(
+                (opt_baseline - expected_opt).abs() < 0.02,
+                "expected optical baseline ~{expected_opt} (~13.90pt), got {opt_baseline}"
+            );
+            assert!(
+                (opt_baseline - 13.90).abs() < 0.15,
+                "Segoe UI 14/18 optical baseline {opt_baseline} not near 13.90pt"
+            );
+            let space_above_cap = opt_baseline - cap;
+            let space_below_baseline = m_opt.height.0 - opt_baseline;
+            assert!(
+                (space_above_cap - space_below_baseline).abs() < 0.02,
+                "cap symmetry broken: above_cap={space_above_cap}, below_baseline={space_below_baseline}"
+            );
+            assert!(
+                opt_baseline + descent <= m_opt.height.0 + 0.01,
+                "descender clipped: baseline({opt_baseline}) + descent({descent}) > {}",
+                m_opt.height.0
+            );
+
+            // 3. `TrimBoth + CapAlphabetic`: single-line height & baseline trim to cap (~9.80pt).
+            let (m_cap, l_cap, bl_cap) = run(TextOptions::default()
+                .text_box_trim(TextBoxTrim::TrimBoth)
+                .text_box_edge(TextBoxEdge::CapAlphabetic));
+            assert!(
+                (m_cap.height.0 - cap).abs() < 0.02,
+                "expected cap height {cap}, got {}",
+                m_cap.height.0
+            );
+            assert!(
+                (bl_cap.0 - cap).abs() < 0.02,
+                "expected cap baseline {cap}, got {}",
+                bl_cap.0
+            );
+            assert!((l_cap[0].height.0 - cap).abs() < 0.02);
+
+            // 4. `TrimBoth + ExAlphabetic`: single-line trims to x-height.
+            let (m_ex, _, bl_ex) = run(TextOptions::default()
+                .text_box_trim(TextBoxTrim::TrimBoth)
+                .text_box_edge(TextBoxEdge::ExAlphabetic));
+            assert!((m_ex.height.0 - x_height).abs() < 0.02);
+            assert!((bl_ex.0 - x_height).abs() < 0.02);
+
+            // 5. `TrimStart` vs `TrimEnd` on single line.
+            let (m_start, _, bl_start) = run(TextOptions::default()
+                .text_box_trim(TextBoxTrim::TrimStart)
+                .text_box_edge(TextBoxEdge::CapAlphabetic));
+            assert!((bl_start.0 - cap).abs() < 0.02);
+            assert!(m_start.height.0 > cap && m_start.height.0 < 18.0);
+
+            let (m_end, _, bl_end) = run(TextOptions::default()
+                .text_box_trim(TextBoxTrim::TrimEnd)
+                .text_box_edge(TextBoxEdge::CapAlphabetic));
+            assert!((bl_end.0 - none_baseline).abs() < 0.02);
+            assert!((m_end.height.0 - none_baseline).abs() < 0.02);
+        }
+
+        #[test]
+        fn multiline_trim_both_preserves_line_spacing() {
+            let engine = engine();
+            let style = styled_14_18("Segoe UI");
+            let cap = engine.face(&style).metrics.cap * 14.0;
+            let mut t = text(&[("First line\nSecond line\nThird line", style)]);
+            t.paragraph_strut = Some(style);
+
+            let opts = TextOptions::default()
+                .text_box_trim(TextBoxTrim::TrimBoth)
+                .text_box_edge(TextBoxEdge::CapAlphabetic);
+            let p = engine.prepare_with(&t, &Default::default(), &opts);
+            let measured = engine.measure(&p, None);
+            let layout = engine.layout(&p, measured);
+            let lines = engine.lines(&layout);
+            assert_eq!(lines.len(), 3);
+            // Total height = cap + 2 * line_height (18pt between baselines).
+            let expected_h = cap + 2.0 * 18.0;
+            assert!(
+                (measured.height.0 - expected_h).abs() < 0.05,
+                "expected 3-line trimmed height {expected_h}, got {}",
+                measured.height.0
+            );
+            let b0 = lines[0].y.0 + lines[0].ascender.0;
+            let b1 = lines[1].y.0 + lines[1].ascender.0;
+            let b2 = lines[2].y.0 + lines[2].ascender.0;
+            assert!((b0 - cap).abs() < 0.02, "b0={b0}, cap={cap}");
+            assert!((b1 - b0 - 18.0).abs() < 0.02, "b1-b0={}", b1 - b0);
+            assert!((b2 - b1 - 18.0).abs() < 0.02, "b2-b1={}", b2 - b1);
+            assert!((b2 - measured.height.0).abs() < 0.02);
+        }
+
+        #[test]
+        fn inter_14_18_optical_matches_standard_half_leading() {
+            // Inter metrics (USE_TYPO_METRICS = true, exact 1:1 cap/descent symmetry):
+            // ascent = 0.96875em, descent = 0.24121em, cap = 0.72754em, x = 0.54541em.
+            let inter = SpanBox {
+                start: 0,
+                end: 4,
+                ascent: 0.96875 * 14.0,
+                descent: 0.24121 * 14.0,
+                cap: 0.72754 * 14.0,
+                x: 0.54541 * 14.0,
+                line_height: 18.0,
+            };
+            let (none_up, none_down) =
+                inter.extents(TextBoxTrim::None, TextBoxEdge::Auto, true, true);
+            let (opt_up, opt_down) =
+                inter.extents(TextBoxTrim::Optical, TextBoxEdge::Auto, true, true);
+            assert!((none_up + none_down - 18.0).abs() < 0.001);
+            assert!((opt_up + opt_down - 18.0).abs() < 0.001);
+            assert!(
+                (opt_up - 14.093).abs() < 0.01,
+                "Inter 14/18 optical baseline {opt_up}"
+            );
+            assert!(
+                (opt_up - none_up).abs() < 0.01,
+                "Inter optical ({opt_up}) should match standard half-leading ({none_up})"
+            );
+            assert!(opt_up + inter.descent <= 18.0);
+        }
     }
 }

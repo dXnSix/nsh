@@ -5,7 +5,8 @@ use std::{cell::RefCell, ffi::c_void, ops::Range, ptr::NonNull, sync::Arc};
 
 use nsh_core::{
     Affinity, AttributedText, Color, EllipsizeMode, FamilyName, FontFamily, Point, Points,
-    ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextPosition,
+    ResolvedTextStyle, Size, TextAlign, TextBoxEdge, TextBoxTrim, TextEngine, TextLayout,
+    TextOptions, TextPosition,
 };
 use nsh_platform_apple::core_text::{
     background_key, decoration_key, ellipsis_key, italic, italic_face, paragraph_is_rtl,
@@ -335,6 +336,13 @@ pub struct Prepared {
     attachments: Vec<(CFIndex, CGFloat)>,
     /// The hard line breaks: UTF-16 offset and length (2 for CRLF), in order.
     breaks: Vec<(CFIndex, CFIndex)>,
+    /// `textBoxTrim`.
+    text_box_trim: TextBoxTrim,
+    /// `textBoxEdge`.
+    text_box_edge: TextBoxEdge,
+    /// Root font `(trim_top, trim_bottom)` in points when `text_box_trim`
+    /// trims start/end edges (`(0.0, 0.0)` otherwise).
+    trim_insets: (CGFloat, CGFloat),
 }
 
 /// A finished line and its origin (CoreText's y-up space, from the bottom of
@@ -1327,17 +1335,70 @@ fn reaches_past_strut(line: &CTLine, strut_size: CGFloat) -> bool {
     false
 }
 
-/// The prepared text with an optional first-line indent.
+/// The prepared text with block [`TextOptions`].
 fn prepare_options(
     engine: &CoreTextEngine,
     text: &AttributedText,
     alignments: &nsh_core::AttachmentAlignments,
-    indent: Option<Points>,
+    options: &TextOptions,
 ) -> Prepared {
+    let indent = options.indent;
     let string = engine.attributed_string(text, alignments, indent);
     let attributed: &CFAttributedString = &string;
     // SAFETY: a valid attributed string.
     let framesetter = unsafe { CTFramesetter::with_attributed_string(attributed) };
+    let root_style = text.paragraph_strut_or_first();
+    let lh = line_height(text);
+    let (strut_up, trim_insets) = {
+        let font = engine.fonts.get(&root_style);
+        // SAFETY: a valid font.
+        let (ascent, descent, leading, cap, x_height) = unsafe {
+            (
+                font.ascent(),
+                font.descent(),
+                font.leading(),
+                font.cap_height(),
+                font.x_height(),
+            )
+        };
+        let strut_up = if lh > 0.0 {
+            Some((ascent + (lh - (ascent + descent + leading)) / 2.0).round())
+        } else {
+            None
+        };
+        let trim_insets =
+            if options.text_box_trim.trims_start() || options.text_box_trim.trims_end() {
+                let (normal_up, normal_down) = if lh > 0.0 {
+                    let up = strut_up.unwrap_or(ascent);
+                    (up, (lh - up).max(0.0))
+                } else {
+                    (ascent, descent + leading)
+                };
+                let trim_top = if options.text_box_trim.trims_start() {
+                    let over = options
+                        .text_box_edge
+                        .over(
+                            Points(ascent as f32),
+                            Points(cap as f32),
+                            Points(x_height as f32),
+                        )
+                        .0 as CGFloat;
+                    (normal_up - over).max(0.0)
+                } else {
+                    0.0
+                };
+                let trim_bottom = if options.text_box_trim.trims_end() {
+                    let under = options.text_box_edge.under(Points(descent as f32)).0 as CGFloat;
+                    (normal_down - under).max(0.0)
+                } else {
+                    0.0
+                };
+                (trim_top, trim_bottom)
+            } else {
+                (0.0, 0.0)
+            };
+        (strut_up, trim_insets)
+    };
     Prepared {
         framesetter,
         length: text.text.encode_utf16().count() as CFIndex,
@@ -1348,20 +1409,8 @@ fn prepare_options(
         rtl: text.rtl,
         writing_direction: text.writing_direction,
         text: Arc::from(text.text.as_str()),
-        strut_size: text.paragraph_strut_or_first().font_size.0 as CGFloat,
-        strut_up: if line_height(text) > 0.0 {
-            let style = text.paragraph_strut_or_first();
-            let font = engine.fonts.get(&style);
-            // SAFETY: a valid font.
-            let (ascent, descent, leading) =
-                unsafe { (font.ascent(), font.descent(), font.leading()) };
-            // CoreText reports fixed-height line ascents in whole
-            // points; quantize the strut the same way so a line of only
-            // smaller spans lands exactly on a root-font line's baseline.
-            Some((ascent + (line_height(text) - (ascent + descent + leading)) / 2.0).round())
-        } else {
-            None
-        },
+        strut_size: root_style.font_size.0 as CGFloat,
+        strut_up,
         attachments: text
             .attachments
             .iter()
@@ -1373,6 +1422,9 @@ fn prepare_options(
             })
             .collect(),
         breaks: hard_breaks(&text.text),
+        text_box_trim: options.text_box_trim,
+        text_box_edge: options.text_box_edge,
+        trim_insets,
     }
 }
 
@@ -1380,7 +1432,12 @@ impl TextEngine for CoreTextEngine {
     type Prepared = Prepared;
 
     fn prepare(&self, text: &AttributedText) -> Prepared {
-        prepare_options(self, text, &nsh_core::AttachmentAlignments::default(), None)
+        prepare_options(
+            self,
+            text,
+            &nsh_core::AttachmentAlignments::default(),
+            &TextOptions::default(),
+        )
     }
 
     fn prepare_aligned(
@@ -1388,7 +1445,7 @@ impl TextEngine for CoreTextEngine {
         text: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
     ) -> Prepared {
-        prepare_options(self, text, alignments, None)
+        prepare_options(self, text, alignments, &TextOptions::default())
     }
 
     fn prepare_with(
@@ -1397,7 +1454,7 @@ impl TextEngine for CoreTextEngine {
         alignments: &nsh_core::AttachmentAlignments,
         options: &nsh_core::TextOptions,
     ) -> Prepared {
-        prepare_options(self, text, alignments, options.indent)
+        prepare_options(self, text, alignments, options)
     }
 
     fn measure(&self, prepared: &Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -1423,7 +1480,9 @@ impl TextEngine for CoreTextEngine {
         let (up, down) = last.map_or((0.0, 0.0), |last| {
             prepared.truncation_growth(last, size.width.0 as CGFloat)
         });
-        Size::new(size.width, Points(size.height.0 + (up + down) as f32))
+        let (trim_top, trim_bottom) = prepared.trim_insets;
+        let trimmed = (size.height.0 + (up + down - trim_top - trim_bottom) as f32).max(0.0);
+        Size::new(size.width, Points(trimmed))
     }
 
     fn first_baseline(&self, prepared: &Prepared, width: Points) -> Option<Points> {
@@ -1437,14 +1496,16 @@ impl TextEngine for CoreTextEngine {
     }
 
     fn layout(&self, prepared: &Prepared, size: Size<Points>) -> TextLayout {
+        let (trim_top, trim_bottom) = prepared.trim_insets;
         let (width, height) = (size.width.0 as CGFloat, size.height.0 as CGFloat);
-        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, height));
+        let untrimmed_height = height + trim_top + trim_bottom;
+        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, untrimmed_height));
         // SAFETY: a valid rectangle path and whole-string range.
         let mut frame: CFRetained<CTFrame> = unsafe {
             let path = CGPath::with_rect(rect, std::ptr::null());
             prepared.framesetter.frame(WHOLE, &path, None)
         };
-        let mut frame_height = height;
+        let mut frame_height = untrimmed_height;
         // CoreText drops the first line when its scaled metrics exceed an
         // explicit box height. Keep that line at its normal top position;
         // the view's bounds still control drawing and clipping.
@@ -1560,6 +1621,66 @@ impl TextEngine for CoreTextEngine {
                 {
                     line.origin.y -= strut_up - ascent;
                     line.strut_ascent = Some(strut_up);
+                }
+            }
+        }
+        match prepared.text_box_trim {
+            TextBoxTrim::None => {}
+            TextBoxTrim::Optical => {
+                for line in &mut lines {
+                    let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
+                    // SAFETY: a valid line and out pointers.
+                    unsafe {
+                        line.line
+                            .typographic_bounds(&mut ascent, &mut descent, &mut leading)
+                    };
+                    let total = ascent + descent + leading;
+                    let current_up = line.strut_ascent.unwrap_or(ascent);
+                    let cap = line_font(&line.line).map_or(ascent * 0.7, |f| {
+                        // SAFETY: a valid font.
+                        unsafe { f.cap_height() }
+                    });
+                    let (opt_up, _) = TextBoxTrim::optical_extents(
+                        Points(ascent as f32),
+                        Points(descent as f32),
+                        Points(cap as f32),
+                        Points(total as f32),
+                    );
+                    let delta = opt_up.0 as CGFloat - current_up;
+                    line.origin.y -= delta;
+                    line.strut_ascent = Some(opt_up.0 as CGFloat);
+                }
+            }
+            trim => {
+                if trim_top > 0.0 {
+                    for line in &mut lines {
+                        line.origin.y += trim_top;
+                    }
+                }
+                if trim.trims_start()
+                    && let Some(first) = lines.first_mut()
+                {
+                    let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
+                    // SAFETY: a valid line and out pointers.
+                    unsafe {
+                        first
+                            .line
+                            .typographic_bounds(&mut ascent, &mut descent, &mut leading)
+                    };
+                    let (cap, x_height) =
+                        line_font(&first.line).map_or((ascent * 0.7, ascent * 0.5), |f| {
+                            // SAFETY: a valid font.
+                            unsafe { (f.cap_height(), f.x_height()) }
+                        });
+                    let over = prepared
+                        .text_box_edge
+                        .over(
+                            Points(ascent as f32),
+                            Points(cap as f32),
+                            Points(x_height as f32),
+                        )
+                        .0 as CGFloat;
+                    first.strut_ascent = Some(over);
                 }
             }
         }

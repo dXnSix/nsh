@@ -19,8 +19,8 @@ use jni::{
     sys::jvalue,
 };
 use nsh_core::{
-    Affinity, AttributedText, Bounds, EllipsizeMode, Point, Points, Size, TextAlign, TextEngine,
-    TextLayout, TextPosition,
+    Affinity, AttributedText, Bounds, EllipsizeMode, Point, Points, Size, TextAlign, TextBoxEdge,
+    TextBoxTrim, TextEngine, TextLayout, TextOptions, TextPosition,
     geometry::{point, px},
 };
 
@@ -100,7 +100,7 @@ fn prepare_options(
     engine: &AndroidTextEngine,
     text: &AttributedText,
     alignments: &nsh_core::AttachmentAlignments,
-    indent: Option<Points>,
+    options: &TextOptions,
 ) -> Prepared {
     let mut ints = Vec::with_capacity(text.spans.len() * SPAN_INTS);
     let mut floats = Vec::with_capacity(text.spans.len() * SPAN_FLOATS);
@@ -167,14 +167,28 @@ fn prepare_options(
         ]);
     }
     // Alignment, writing direction (0 from the content, 1 left to
-    // right, 2 right to left) << 4, layout right to left << 8.
+    // right, 2 right to left) << 4, layout right to left << 8,
+    // textBoxTrim << 9, textBoxEdge << 12.
     let align = encode_align(text.align)
         | match text.writing_direction {
             None => 0,
             Some(false) => 1,
             Some(true) => 2,
         } << 4
-        | (text.rtl as i32) << 8;
+        | (text.rtl as i32) << 8
+        | match options.text_box_trim {
+            TextBoxTrim::None => 0,
+            TextBoxTrim::TrimStart => 1,
+            TextBoxTrim::TrimEnd => 2,
+            TextBoxTrim::TrimBoth => 3,
+            TextBoxTrim::Optical => 4,
+        } << 9
+        | match options.text_box_edge {
+            TextBoxEdge::Auto => 0,
+            TextBoxEdge::CapAlphabetic => 1,
+            TextBoxEdge::ExAlphabetic => 2,
+            TextBoxEdge::Text => 3,
+        } << 12;
     let ellipsize = match text.ellipsize {
         EllipsizeMode::Tail => 0,
         EllipsizeMode::Head => 1,
@@ -232,7 +246,7 @@ fn prepare_options(
             JValue::Int(ellipsize).as_jni(),
             JValue::Float(density).as_jni(),
             // The first line's indent (`textIndent`) in points.
-            JValue::Float(indent.map_or(0.0, |indent| indent.0)).as_jni(),
+            JValue::Float(options.indent.map_or(0.0, |indent| indent.0)).as_jni(),
             // Shadow behind the block: color 0 means none.
             JValue::Int(shadow.map_or(0, |s| argb(s.color))).as_jni(),
             JValue::Float(shadow.map_or(0.0, |s| s.offset_x.0)).as_jni(),
@@ -266,7 +280,12 @@ impl TextEngine for AndroidTextEngine {
     type Prepared = Prepared;
 
     fn prepare(&self, text: &AttributedText) -> Prepared {
-        prepare_options(self, text, &nsh_core::AttachmentAlignments::default(), None)
+        prepare_options(
+            self,
+            text,
+            &nsh_core::AttachmentAlignments::default(),
+            &TextOptions::default(),
+        )
     }
 
     fn prepare_aligned(
@@ -274,7 +293,7 @@ impl TextEngine for AndroidTextEngine {
         text: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
     ) -> Prepared {
-        prepare_options(self, text, alignments, None)
+        prepare_options(self, text, alignments, &TextOptions::default())
     }
 
     fn prepare_with(
@@ -283,7 +302,7 @@ impl TextEngine for AndroidTextEngine {
         alignments: &nsh_core::AttachmentAlignments,
         options: &nsh_core::TextOptions,
     ) -> Prepared {
-        prepare_options(self, text, alignments, options.indent)
+        prepare_options(self, text, alignments, options)
     }
 
     fn measure(&self, prepared: &Prepared, max_width: Option<Points>) -> Size<Points> {

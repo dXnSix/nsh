@@ -49,8 +49,8 @@ use gpui::{
 };
 use nsh_core::{
     ATTACHMENT_CHAR, Affinity, AttributedText, Bounds, Color, DecorationStyle, EllipsizeMode,
-    EventKind, FontFamily, Point, Points, ResolvedTextStyle, Size, TextAlign, TextEngine,
-    TextLayout, TextLine, TextPosition, TextSpan,
+    EventKind, FontFamily, Point, Points, ResolvedTextStyle, Size, TextAlign, TextBoxEdge,
+    TextBoxTrim, TextEngine, TextLayout, TextLine, TextPosition, TextSpan,
     geometry::{point, size},
 };
 use rustc_hash::FxHashMap;
@@ -939,16 +939,39 @@ struct SpanBox {
 }
 
 impl SpanBox {
-    /// Its extent above and below the baseline: the font's, with an
-    /// explicit line height spread evenly above and below (as Pango and
-    /// CSS do).
-    fn extents(&self) -> (f32, f32) {
-        if self.line_height > 0.0 {
+    /// Its extent above and below the baseline, applying `textBoxTrim` and
+    /// `textBoxEdge` (`is_first` / `is_last` mark the block's first and last
+    /// lines).
+    fn extents(
+        &self,
+        trim: TextBoxTrim,
+        edge: TextBoxEdge,
+        is_first: bool,
+        is_last: bool,
+    ) -> (f32, f32) {
+        let (mut up, mut down) = if trim == TextBoxTrim::Optical {
+            let (u, d) = TextBoxTrim::optical_extents(
+                Points(self.ascent),
+                Points(self.descent),
+                Points(self.cap),
+                Points(self.line_height),
+            );
+            (u.0, d.0)
+        } else if self.line_height > 0.0 {
             let half = (self.line_height - self.ascent - self.descent) / 2.0;
             (self.ascent + half, self.descent + half)
         } else {
             (self.ascent, self.descent)
+        };
+        if is_first && trim.trims_start() {
+            up = edge
+                .over(Points(self.ascent), Points(self.cap), Points(self.x))
+                .0;
         }
+        if is_last && trim.trims_end() {
+            down = edge.under(Points(self.descent)).0;
+        }
+        (up, down)
     }
 }
 
@@ -969,12 +992,15 @@ pub(crate) struct Prepared {
     paragraphs: Vec<Paragraph>,
     /// One per style run (one for text without spans).
     spans: Vec<SpanBox>,
-    /// The line box empty text falls back to: the root font's natural box,
-    /// or its strut box with a fixed `lineHeight`.
-    base: (f32, f32),
-    /// The root paragraph's fixed strut box (`lineHeight`; `None`: none),
-    /// the minimum of every line.
-    strut: Option<(f32, f32)>,
+    /// The root font's line box (fallback for empty text and paragraph strut
+    /// when `has_strut` is set).
+    base: SpanBox,
+    /// Whether the root paragraph sets an explicit `lineHeight` strut.
+    has_strut: bool,
+    /// `textBoxTrim`.
+    text_box_trim: TextBoxTrim,
+    /// `textBoxEdge`.
+    text_box_edge: TextBoxEdge,
     /// The fonts of the style runs and their sizes.
     fonts: Vec<(Font, f32)>,
     /// Ellipses shaped so far, by span.
@@ -1102,9 +1128,13 @@ impl Prepared {
     /// The extents above and below the baseline of the line from `start`
     /// to `end` (UTF-16): those of the spans in it (spans that only hold
     /// attachments there aside) and of its attachments.
-    fn line_box(&self, start: u32, end: u32) -> (f32, f32) {
-        let (mut ascent, mut descent) =
-            self.strut.unwrap_or((f32::NEG_INFINITY, f32::NEG_INFINITY));
+    fn line_box(&self, start: u32, end: u32, is_first: bool, is_last: bool) -> (f32, f32) {
+        let (trim, edge) = (self.text_box_trim, self.text_box_edge);
+        let (mut ascent, mut descent) = if self.has_strut {
+            self.base.extents(trim, edge, is_first, is_last)
+        } else {
+            (f32::NEG_INFINITY, f32::NEG_INFINITY)
+        };
         let attachments = &self.text.attachments;
         let placeholders = |a: u32, b: u32| {
             attachments
@@ -1118,7 +1148,7 @@ impl Prepared {
                 .spans
                 .partition_point(|s| s.end < start)
                 .min(self.spans.len() - 1);
-            let (up, down) = self.spans[i].extents();
+            let (up, down) = self.spans[i].extents(trim, edge, is_first, is_last);
             ascent = ascent.max(up);
             descent = descent.max(down);
         } else {
@@ -1128,7 +1158,7 @@ impl Prepared {
                 if s.line_height <= 0.0 && placeholders(a, b) >= b - a {
                     continue;
                 }
-                let (up, down) = s.extents();
+                let (up, down) = s.extents(trim, edge, is_first, is_last);
                 ascent = ascent.max(up);
                 descent = descent.max(down);
             }
@@ -1141,7 +1171,7 @@ impl Prepared {
             }
         }
         if ascent == f32::NEG_INFINITY {
-            return self.base;
+            return self.base.extents(trim, edge, is_first, is_last);
         }
         (ascent, descent)
     }
@@ -1475,19 +1505,22 @@ impl TextEngine for GpuiTextEngine {
             fonts.push((face.font.clone(), size));
         }
         let root_style = t.paragraph_strut_or_first();
-        let (base, strut) = {
+        let base = {
             let face = self.face(&root_style);
             let size = root_style.font_size.0;
             let m = face.metrics;
-            let (ascent, descent) = (m.ascent * size, m.descent * size);
-            if root_style.line_height.0 > 0.0 {
-                let half = (root_style.line_height.0 - ascent - descent) / 2.0;
-                let strut = (ascent + half, descent + half);
-                (strut, Some(strut))
-            } else {
-                ((ascent, descent), None)
+            SpanBox {
+                start: 0,
+                end: 0,
+                ascent: m.ascent * size,
+                descent: m.descent * size,
+                line_height: root_style.line_height.0,
+                size,
+                cap: m.cap * size,
+                x: m.x * size,
             }
         };
+        let has_strut = root_style.line_height.0 > 0.0;
         let mut allowed = vec![false; s.len() + 1];
         for (i, op) in unicode_linebreak::linebreaks(s) {
             if op == unicode_linebreak::BreakOpportunity::Allowed {
@@ -1556,7 +1589,9 @@ impl TextEngine for GpuiTextEngine {
             paragraphs,
             spans,
             base,
-            strut,
+            has_strut,
+            text_box_trim: TextBoxTrim::None,
+            text_box_edge: TextBoxEdge::Auto,
             fonts: b.fonts,
             ellipses: RefCell::default(),
             indent: 0.0,
@@ -1577,6 +1612,8 @@ impl TextEngine for GpuiTextEngine {
         } else {
             options.indent.map_or(0.0, |indent| indent.0)
         };
+        prepared.text_box_trim = options.text_box_trim;
+        prepared.text_box_edge = options.text_box_edge;
         prepared
     }
 
@@ -1593,22 +1630,24 @@ impl TextEngine for GpuiTextEngine {
         };
         let limit = p.text.max_lines as usize;
         let (mut width, mut height) = (0.0f32, 0.0f32);
-        let mut count = 0;
-        let mut last: Option<Broken> = None;
+        let mut broken: Vec<Broken> = Vec::new();
         let mut more = false;
         p.break_lines(max, |line| {
-            if limit > 0 && count == limit {
+            if limit > 0 && broken.len() == limit {
                 more = true;
                 return false;
             }
-            count += 1;
-            let (start, end) = p.line_range(&line);
-            let (a, d) = p.line_box(start, end);
-            height += a + d;
-            width = width.max(line.width + line.indent);
-            last = Some(line);
+            broken.push(line);
             true
         });
+        let count = broken.len();
+        for (k, line) in broken.iter().enumerate() {
+            let (start, end) = p.line_range(line);
+            let (a, d) = p.line_box(start, end, k == 0, k + 1 == count);
+            height += a + d;
+            width = width.max(line.width + line.indent);
+        }
+        let last = broken.last().copied();
         // A last line ending its paragraph gets the ellipsis after it; one
         // inside it holds the rest of the paragraph, cut at the box
         // (`layout`).
@@ -1730,8 +1769,9 @@ impl TextEngine for GpuiTextEngine {
             ..GpuiLayout::default()
         };
         let mut y = 0.0;
-        for row in &rows {
-            y += self.place(p, row, avail.0, y, &mut out);
+        let row_count = rows.len();
+        for (k, row) in rows.iter().enumerate() {
+            y += self.place(p, row, avail.0, y, k == 0, k + 1 == row_count, &mut out);
         }
         TextLayout(Arc::new(out))
     }
@@ -1936,7 +1976,17 @@ impl GpuiTextEngine {
     }
 
     /// Places `row` at `y` in a box `avail` wide; returns its height.
-    fn place(&self, p: &Prepared, row: &Row, avail: f32, y: f32, out: &mut GpuiLayout) -> f32 {
+    #[allow(clippy::too_many_arguments)]
+    fn place(
+        &self,
+        p: &Prepared,
+        row: &Row,
+        avail: f32,
+        y: f32,
+        is_first: bool,
+        is_last: bool,
+        out: &mut GpuiLayout,
+    ) -> f32 {
         let t = &p.text;
         // `textIndent` insets the first line at its leading edge: the left
         // for left-to-right text, the right for right-to-left, where the
@@ -2110,7 +2160,7 @@ impl GpuiTextEngine {
         }) + start_inset;
         let shift = x0 - left;
         let (start, end) = row.range;
-        let (ascent, descent) = p.line_box(start, end);
+        let (ascent, descent) = p.line_box(start, end, is_first, is_last);
         let baseline = y + ascent;
         for b in &mut out.boxes[first_box..] {
             b.x += shift;

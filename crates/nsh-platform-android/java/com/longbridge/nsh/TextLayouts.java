@@ -658,10 +658,27 @@ final class TextLayouts {
                     (int) attachments[i + 3], baseline < 0 ? -1 : Math.round(baseline * density)), at, at + 1,
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
-        // `encode` packs the writing direction and the layout direction in.
+        // `encode` packs the writing direction, layout direction, textBoxTrim
+        // and textBoxEdge in.
         int writing = (align >> 4) & 3;
         boolean rtlLayout = (align & 0x100) != 0;
+        int textBoxTrim = (align >> 9) & 7;
+        int textBoxEdge = (align >> 12) & 3;
         align &= 15;
+        if (textBoxTrim != 0 && text.length() > 0) {
+            int strutPx = Math.round(strutSize * density);
+            measure.setTypeface(typeface(strutFamily, strutWeight, strutItalic));
+            measure.setTextSize(strutPx > 0 ? strutPx : paint.getTextSize());
+            Paint.FontMetricsInt font = measure.getFontMetricsInt();
+            android.graphics.Rect bounds = new android.graphics.Rect();
+            measure.getTextBounds("H", 0, 1, bounds);
+            float capPx = bounds.height() > 0 ? bounds.height() : measure.getTextSize() * 0.7f;
+            measure.getTextBounds("x", 0, 1, bounds);
+            float xPx = bounds.height() > 0 ? bounds.height() : measure.getTextSize() * 0.5f;
+            s.setSpan(new TextBoxTrimSpan(textBoxTrim, textBoxEdge, -font.ascent, font.descent,
+                    capPx, xPx, strutHeight, text.length()),
+                    0, text.length(), Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+        }
         TextDirectionHeuristic direction = writing == 1 ? TextDirectionHeuristics.LTR
                 : writing == 2 ? TextDirectionHeuristics.RTL
                 : rtlLayout ? TextDirectionHeuristics.FIRSTSTRONG_RTL : TextDirectionHeuristics.FIRSTSTRONG_LTR;
@@ -730,7 +747,11 @@ final class TextLayouts {
         Prepared prepared = new Prepared(measured, paint, alignment, align == ALIGN_JUSTIFY, endAligned, maxLines,
                 truncate, density, Math.max(0.0f, indent) * density, direction);
         if (owner != null) owner.prepared = prepared;
-        if (text.length() > 0) prepared.lineHeightPx = Math.max(0, strutLineHeight * density);
+        if (text.length() > 0) {
+            prepared.lineHeightPx = (textBoxTrim == 0 || textBoxTrim == 4)
+                    ? Math.max(0, strutLineHeight * density)
+                    : 0;
+        }
         return prepared;
     }
 
@@ -1452,6 +1473,57 @@ final class TextLayouts {
             fm.top = fm.ascent;
             fm.descent += extra - top;
             fm.bottom = fm.descent;
+        }
+    }
+
+    /** `textBoxTrim` / `textBoxEdge` (including clip-safe optical cap centering). */
+    private static final class TextBoxTrimSpan implements LineHeightSpan {
+        private static final int TRIM_START = 1, TRIM_END = 2, TRIM_BOTH = 3, OPTICAL = 4;
+        private static final int EDGE_EX = 2, EDGE_TEXT = 3;
+        private final int trim, edge, totalLen;
+        private final float ascentPx, descentPx, capPx, xPx, lineHeightPx;
+
+        TextBoxTrimSpan(int trim, int edge, float ascentPx, float descentPx, float capPx,
+                        float xPx, float lineHeightPx, int totalLen) {
+            this.trim = trim;
+            this.edge = edge;
+            this.ascentPx = ascentPx;
+            this.descentPx = descentPx;
+            this.capPx = capPx;
+            this.xPx = xPx;
+            this.lineHeightPx = lineHeightPx;
+            this.totalLen = totalLen;
+        }
+
+        @Override
+        public void chooseHeight(CharSequence text, int start, int end, int spanstartv, int v,
+                                 Paint.FontMetricsInt fm) {
+            int current = fm.descent - fm.ascent;
+            if (current <= 0) return;
+            if (trim == OPTICAL) {
+                float h = lineHeightPx > 0 ? linePixels(lineHeightPx, v) : (ascentPx + descentPx);
+                float optical = (h + capPx) * 0.5f;
+                float baseline = (h >= capPx + descentPx)
+                        ? Math.max(capPx, Math.min(h - descentPx, optical))
+                        : optical;
+                int up = Math.round(baseline);
+                int down = Math.round(h) - up;
+                fm.ascent = -up;
+                fm.top = fm.ascent;
+                fm.descent = down;
+                fm.bottom = fm.descent;
+                return;
+            }
+            if (start == 0 && (trim == TRIM_START || trim == TRIM_BOTH)) {
+                float over = edge == EDGE_EX ? xPx : (edge == EDGE_TEXT ? ascentPx : capPx);
+                fm.ascent = -Math.round(over);
+                fm.top = fm.ascent;
+            }
+            if (end >= totalLen && (trim == TRIM_END || trim == TRIM_BOTH)) {
+                float under = edge == EDGE_TEXT ? descentPx : 0.0f;
+                fm.descent = Math.round(under);
+                fm.bottom = fm.descent;
+            }
         }
     }
 }

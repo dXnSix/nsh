@@ -13,7 +13,8 @@ use crate::{
     ops::{EventMask, NodeId},
     style::{
         Color, DecorationStyle, EllipsizeMode, FontFamily, FontSmoothing, FontVariant, TextAlign,
-        TextDecoration, TextShadow, TextStyle, TextTransform, VerticalAlign,
+        TextBoxEdge, TextBoxTrim, TextDecoration, TextShadow, TextStyle, TextTransform,
+        VerticalAlign,
     },
 };
 
@@ -1398,6 +1399,11 @@ pub struct TextOptions {
     /// margin), so a value that is not positive is no indent, as
     /// [`Self::indent`] keeps it.
     pub indent: Option<Points>,
+    /// `textBoxTrim`: trims leading over/under the first/last line, or
+    /// optically centers cap-to-baseline ink inside the full line height.
+    pub text_box_trim: TextBoxTrim,
+    /// `textBoxEdge`: which font metric edges `text_box_trim` trims to.
+    pub text_box_edge: TextBoxEdge,
 }
 
 impl TextOptions {
@@ -1409,6 +1415,20 @@ impl TextOptions {
         self.indent = indent
             .into()
             .filter(|indent| indent.0.is_finite() && indent.0 > 0.0);
+        self
+    }
+
+    /// Sets [`Self::text_box_trim`].
+    #[must_use]
+    pub fn text_box_trim(mut self, trim: TextBoxTrim) -> Self {
+        self.text_box_trim = trim;
+        self
+    }
+
+    /// Sets [`Self::text_box_edge`].
+    #[must_use]
+    pub fn text_box_edge(mut self, edge: TextBoxEdge) -> Self {
+        self.text_box_edge = edge;
         self
     }
 }
@@ -1784,6 +1804,34 @@ mod estimate {
     }
 }
 
+/// Computes `(first_above, last_below)` for [`ApproxTextEngine`] given the
+/// prepared text's `textBoxTrim` and `textBoxEdge`.
+fn approx_vertical_metrics(prepared: &ApproxPrepared) -> (Points, Points) {
+    let natural = prepared.strut_font * 1.2;
+    let cap = prepared.strut_font * 0.7;
+    let x_height = prepared.strut_font * 0.5;
+    let line = prepared.line;
+    let normal_baseline = natural + (line - natural) * 0.5;
+    let normal_below = (line - normal_baseline).max(Points::ZERO);
+    match prepared.text_box_trim {
+        TextBoxTrim::None => (normal_baseline, normal_below),
+        TextBoxTrim::Optical => TextBoxTrim::optical_extents(natural, Points::ZERO, cap, line),
+        trim => {
+            let above = if trim.trims_start() {
+                prepared.text_box_edge.over(natural, cap, x_height)
+            } else {
+                normal_baseline
+            };
+            let below = if trim.trims_end() {
+                prepared.text_box_edge.under(Points::ZERO)
+            } else {
+                normal_below
+            };
+            (above, below)
+        }
+    }
+}
+
 /// Prepared typesetting state for [`ApproxTextEngine`].
 #[doc(hidden)]
 #[derive(Debug, Clone)]
@@ -1799,6 +1847,10 @@ pub struct ApproxPrepared {
     /// `textIndent`: how far each paragraph's first line starts in, in
     /// points (0 by default).
     indent: Points,
+    /// `textBoxTrim`.
+    text_box_trim: TextBoxTrim,
+    /// `textBoxEdge`.
+    text_box_edge: TextBoxEdge,
     attachments: Vec<TextAttachment>,
     astral: Vec<u32>,
     breaks: Vec<usize>,
@@ -1822,6 +1874,8 @@ impl Default for ApproxPrepared {
             line: font * 1.2,
             max_lines: 0,
             indent: Points::ZERO,
+            text_box_trim: TextBoxTrim::None,
+            text_box_edge: TextBoxEdge::Auto,
             attachments: Vec::new(),
             astral: Vec::new(),
             breaks: Vec::new(),
@@ -1881,6 +1935,8 @@ impl TextEngine for ApproxTextEngine {
             line,
             max_lines: text.max_lines,
             indent: Points::ZERO,
+            text_box_trim: TextBoxTrim::None,
+            text_box_edge: TextBoxEdge::Auto,
             attachments: text
                 .attachments
                 .iter()
@@ -1903,14 +1959,15 @@ impl TextEngine for ApproxTextEngine {
         let mut prepared = self.prepare_aligned(text, alignments);
         // `TextOptions` keeps an indent that is not positive out.
         prepared.indent = options.indent.unwrap_or(Points::ZERO);
+        prepared.text_box_trim = options.text_box_trim;
+        prepared.text_box_edge = options.text_box_edge;
         prepared
     }
 
     /// The first line's baseline from the top of the box (natural ascent plus
-    /// half-leading).
+    /// half-leading, adjusted by `textBoxTrim` / `textBoxEdge`).
     fn first_baseline(&self, prepared: &Self::Prepared, _: Points) -> Option<Points> {
-        let natural = prepared.strut_font * 1.2;
-        Some(natural + (prepared.line - natural) * 0.5)
+        Some(approx_vertical_metrics(prepared).0)
     }
 
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -1955,15 +2012,35 @@ impl TextEngine for ApproxTextEngine {
         if prepared.max_lines > 0 {
             lines = lines.min(prepared.max_lines as f32);
         }
-        size(width, prepared.line * lines)
+        let height = if matches!(
+            prepared.text_box_trim,
+            TextBoxTrim::None | TextBoxTrim::Optical
+        ) {
+            prepared.line * lines
+        } else {
+            let (first_above, last_below) = approx_vertical_metrics(prepared);
+            if lines <= 1.0 {
+                (first_above + last_below) * lines
+            } else {
+                prepared.line * (lines - 1.0) + first_above + last_below
+            }
+        };
+        size(width, height)
     }
 
     fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
         // Each character as wide as the others, reported as one line.
         let line = prepared.line;
         let font = prepared.font;
-        let natural = prepared.strut_font * 1.2;
-        let baseline = natural + (line - natural) * 0.5;
+        let (baseline, descender) = approx_vertical_metrics(prepared);
+        let line_height = if matches!(
+            prepared.text_box_trim,
+            TextBoxTrim::None | TextBoxTrim::Optical
+        ) {
+            line
+        } else {
+            baseline + descender
+        };
         let advance = font * 0.55;
         let units = prepared.chars.saturating_add(prepared.astral.len());
         let mut layout = ApproxLayout {
@@ -1972,9 +2049,10 @@ impl TextEngine for ApproxTextEngine {
             line: TextLine {
                 end: u32::try_from(units).unwrap_or(u32::MAX),
                 width: size.width,
-                height: line,
+                height: line_height,
                 ascender: baseline,
-                descender: (line - baseline).max(Points::ZERO),
+                descender,
+                cap_height: font * 0.7,
                 x_height: font * 0.5,
                 ..TextLine::default()
             },
