@@ -746,6 +746,8 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
             resize(&surface, &view, width, height);
             pass_pointer(&surface, id);
             state_changed(&surface, id);
+            #[cfg(feature = "dev")]
+            crate::design::report_now();
         }
     });
     let changed = move |surface: &Rc<Surface>| {
@@ -780,6 +782,8 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
     });
     let weak = Rc::downgrade(surface);
     window.connect_realize(move |window| {
+        #[cfg(feature = "dev")]
+        crate::design::report_now();
         let Some(gdk_surface) = window.surface() else {
             return;
         };
@@ -808,6 +812,8 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         // The host's window never shows: the app's own windows tell whether
         // it is in the background (`lifecycle()`).
         crate::system::lifecycle_changed();
+        #[cfg(feature = "dev")]
+        crate::design::report_now();
         let weak = weak.clone();
         // After GTK set the surface's own input region.
         glib::idle_add_local_once(move || {
@@ -816,7 +822,11 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
             }
         });
     });
-    window.connect_unmap(|_| crate::system::lifecycle_changed());
+    window.connect_unmap(|_| {
+        crate::system::lifecycle_changed();
+        #[cfg(feature = "dev")]
+        crate::design::report_now();
+    });
     let weak = Rc::downgrade(surface);
     window.connect_close_request(move |_| {
         let Some(surface) = weak.upgrade() else {
@@ -1024,11 +1034,22 @@ fn show(surface: &Rc<Surface>, id: NodeId) {
     }) else {
         return;
     };
+    // In design mode, only Studio stage windows (`picture:*` and `"mounted"`)
+    // map onto Studio's embedded Wayland compositor (so GTK 4 can snapshot
+    // child widgets offscreen); non-stage app windows (e.g. `"main"`) stay
+    // unmapped.
+    #[cfg(feature = "dev")]
+    if crate::design::active() && !crate::design::is_stage_node(id) {
+        crate::design::report_now();
+        return;
+    }
     if activates {
         activate(surface, &window);
     } else {
         show_inactive(&window);
     }
+    #[cfg(feature = "dev")]
+    crate::design::report_now();
 }
 
 /// Hides window `id`.
@@ -1041,6 +1062,8 @@ fn hide(surface: &Surface, id: NodeId) {
         return;
     };
     window.set_visible(false);
+    #[cfg(feature = "dev")]
+    crate::design::report_now();
 }
 
 // --- Attributes -------------------------------------------------------------------------
@@ -2569,6 +2592,8 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) -> bool {
     w.window.destroy();
     // Another window may be the primary one now.
     crate::system::window_environment(surface);
+    #[cfg(feature = "dev")]
+    crate::design::report_now();
     true
 }
 
@@ -2625,6 +2650,8 @@ pub(crate) fn clear(surface: &Surface) {
     }
     crate::system::window_environment(surface);
     surface.fps_follow(None);
+    #[cfg(feature = "dev")]
+    crate::design::report_now();
     // In the background the main window is the one that would be active
     // for the next app (a development host's reload).
     if in_background() {

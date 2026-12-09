@@ -15,12 +15,56 @@
 //!   row padding. Outer box shadows are drawn directly by `decor` in GSK, and
 //!   endless animations stand at their first frame while the picture is taken.
 
-use std::time::{Duration, Instant};
+use std::{
+    cell::RefCell,
+    time::{Duration, Instant},
+};
 
 use gtk4::{self as gtk, gdk, glib, graphene, gsk, prelude::*};
 use nsh_core::runtime::design::{self as core, Failure, codes};
 
 use crate::{surface::Surface, view::NshView};
+
+thread_local! {
+    /// Cached offscreen Cairo `GskRenderer` reused across picture captures of
+    /// unmapped design windows (unrealized cleanly on app shutdown via
+    /// [`release_renderer`]).
+    static OFFSCREEN_RENDERER: RefCell<Option<gsk::Renderer>> = const { RefCell::new(None) };
+}
+
+/// Unrealizes and drops the cached offscreen picture renderer on shutdown.
+pub(crate) fn release_renderer() {
+    if let Some(renderer) = OFFSCREEN_RENDERER.take() {
+        renderer.unrealize();
+    }
+}
+
+/// Returns the window's realized renderer, or the shared offscreen Cairo
+/// renderer realized once for the window's display.
+fn renderer_for(window: &gtk::Window) -> Result<gsk::Renderer, Failure> {
+    if let Some(r) = window.renderer() {
+        return Ok(r);
+    }
+    OFFSCREEN_RENDERER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(existing) = slot.as_ref()
+            && existing.is_realized()
+        {
+            return Ok(existing.clone());
+        }
+        let cairo: gsk::Renderer = gsk::CairoRenderer::new().upcast();
+        cairo
+            .realize_for_display(&WidgetExt::display(window))
+            .map_err(|err| {
+                Failure::new(
+                    codes::NO_WINDOW,
+                    format!("the window has no renderer: {err}"),
+                )
+            })?;
+        *slot = Some(cairo.clone());
+        Ok(cairo)
+    })
+}
 
 /// About a display frame, in milliseconds: how long a picture waits after
 /// pending batches are drained.
@@ -303,6 +347,9 @@ fn draw_batch(
     let mut keyframes = Vec::new();
     stand_keyframes(root, &mut keyframes);
 
+    if !window.is_realized() {
+        WidgetExt::realize(window);
+    }
     let alloc_w = window.width().max(width.ceil() as i32).max(1);
     let alloc_h = window.height().max(height.ceil() as i32).max(1);
     window.allocate(alloc_w, alloc_h, -1, None);
@@ -339,28 +386,12 @@ fn draw_batch(
         .upcast()
     });
 
-    let fallback_renderer;
-    let renderer: &gsk::Renderer = if let Some(r) = window.renderer() {
-        fallback_renderer = Some(r);
-        fallback_renderer.as_ref().unwrap()
-    } else {
-        let cairo: gsk::Renderer = gsk::CairoRenderer::new().upcast();
-        cairo
-            .realize_for_display(&WidgetExt::display(window))
-            .map_err(|err| {
-                Failure::new(
-                    codes::NO_WINDOW,
-                    format!("the window has no renderer: {err}"),
-                )
-            })?;
-        fallback_renderer = Some(cairo);
-        fallback_renderer.as_ref().unwrap()
-    };
+    let renderer = renderer_for(window)?;
 
     let mut captured = Vec::with_capacity(chunks.len());
     for chunk in chunks {
         let pixels = render_region(
-            renderer,
+            &renderer,
             &node,
             chunk.px_origin.0 as f32,
             chunk.px_origin.1 as f32,
@@ -420,9 +451,12 @@ fn draw(
     let mut keyframes = Vec::new();
     stand_keyframes(root, &mut keyframes);
 
-    // Ensure every widget in the window has a current allocation before
-    // snapshotting (a queued resize leaves widgets unallocated until the next
-    // frame).
+    // Ensure every widget in the window is realized and has a current
+    // allocation before snapshotting (unmapped design windows or queued
+    // resizes otherwise leave widgets unallocated).
+    if !window.is_realized() {
+        WidgetExt::realize(window);
+    }
     let alloc_w = window.width().max(width.ceil() as i32).max(1);
     let alloc_h = window.height().max(height.ceil() as i32).max(1);
     window.allocate(alloc_w, alloc_h, -1, None);
@@ -454,28 +488,12 @@ fn draw(
         .upcast()
     });
 
-    // Prefer the window's realized renderer; fall back to an offscreen Cairo
-    // renderer if the window has none yet.
-    let fallback_renderer;
-    let renderer: &gsk::Renderer = if let Some(r) = window.renderer() {
-        fallback_renderer = Some(r);
-        fallback_renderer.as_ref().unwrap()
-    } else {
-        let cairo: gsk::Renderer = gsk::CairoRenderer::new().upcast();
-        cairo
-            .realize_for_display(&WidgetExt::display(window))
-            .map_err(|err| {
-                Failure::new(
-                    codes::NO_WINDOW,
-                    format!("the window has no renderer: {err}"),
-                )
-            })?;
-        fallback_renderer = Some(cairo);
-        fallback_renderer.as_ref().unwrap()
-    };
+    // Prefer the window's realized renderer; fall back to the shared offscreen
+    // Cairo renderer for unmapped design windows.
+    let renderer = renderer_for(window)?;
 
     let pixels = if pw <= TILE_MAX && ph <= TILE_MAX {
-        render_rgba(renderer, &node, 0.0, 0.0, pw, ph)
+        render_rgba(&renderer, &node, 0.0, 0.0, pw, ph)
     } else {
         let full_stride = (pw as usize) * 4;
         let mut pixels = vec![0u8; full_stride * (ph as usize)];
@@ -485,7 +503,7 @@ fn draw(
             let mut tx = 0u32;
             while tx < pw {
                 let tw = (pw - tx).min(TILE_MAX);
-                let tile = render_rgba(renderer, &node, tx as f32, ty as f32, tw, th);
+                let tile = render_rgba(&renderer, &node, tx as f32, ty as f32, tw, th);
                 let tile_stride = (tw as usize) * 4;
                 for row in 0..(th as usize) {
                     let dst_y = (ty as usize) + row;

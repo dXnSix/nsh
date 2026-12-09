@@ -911,6 +911,8 @@ fn prepare_renderer() {
 /// open, as the app shuts down.
 fn release_renderer() {
     use gtk::prelude::*;
+    #[cfg(feature = "dev")]
+    crate::picture::release_renderer();
     if let Some(renderer) = PREPARED.take() {
         renderer.unrealize();
     }

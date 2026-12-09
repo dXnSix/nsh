@@ -6,12 +6,21 @@
 //! against it with `NSH_DESIGN_WAYLAND=1`, `GDK_BACKEND=wayland` and
 //! `WAYLAND_DISPLAY` set. Each window of the app's own (`Window.open`) gets a
 //! monotonic number `n` (`1, 2, …`), sets its toplevel title to
-//! `"nsh-design:<n>"` (kept across attribute updates), stays undecorated and
-//! shadowless so its toplevel geometry matches its content size, and is
-//! reported with handle `("wayland", n)`. The app's windows are neither moved
-//! nor hidden (the tool's compositor owns their display), and pointer, wheel
-//! and keyboard input arrive over Wayland directly rather than through the
-//! design socket. The main window stays hidden.
+//! `"nsh-design:<n>"` (kept across attribute updates), and stays undecorated
+//! and shadowless so its toplevel geometry matches its content size.
+//!
+//! Offscreen picture-pool windows (`picture:*`) and passive `"mounted"` stay
+//! mapped on Studio's embedded compositor with title `"nsh-design-offscreen:<n>"`
+//! so GTK 4's `gtk_widget_snapshot_child` can capture child widgets offscreen,
+//! while Studio's compositor releases their buffers immediately (`0` retained
+//! texture/SHM bytes) and reports them absent (`[]`); non-stage app windows
+//! (such as `"main"`) stay completely unmapped (`set_visible(false)`).
+//! Only a non-pool window explicitly activated via `{ live: { id, active: true } }`
+//! flips its title to `"nsh-design:<n>"` and is reported with handle
+//! `("wayland", n)`. Window reporting is 100% event-driven (`report_now()`)
+//! with zero background polling when idle. Pointer, wheel and keyboard input
+//! arrive over Wayland directly rather than through the design socket. The
+//! main window stays hidden.
 //!
 //! Without `NSH_DESIGN_WAYLAND=1` (or without a Wayland display), Linux design
 //! mode logs once and reports no windows.
@@ -22,9 +31,8 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::Rc,
-    time::Duration,
 };
 
 use gtk4::{self as gtk, glib, prelude::*};
@@ -40,9 +48,14 @@ use crate::{surface::Surface, view::NshView};
 /// compositor (`"1"`).
 const WAYLAND: &str = "NSH_DESIGN_WAYLAND";
 
-/// The prefix on each design window's Wayland toplevel title
+/// The prefix on each live design window's Wayland toplevel title
 /// (`"nsh-design:<n>"`).
 const TITLE_PREFIX: &str = "nsh-design:";
+
+/// The prefix on offscreen/passive design windows' Wayland toplevel titles
+/// (`"nsh-design-offscreen:<n>"`), telling Studio's embedded compositor to
+/// discard their buffers and withhold frame callbacks until activated live.
+const OFFSCREEN_TITLE_PREFIX: &str = "nsh-design-offscreen:";
 
 unsafe extern "C" {
     fn kill(pid: i32, signal: i32) -> i32;
@@ -56,6 +69,11 @@ thread_local! {
     /// The app's own windows by the id they opened with: their root node and
     /// Wayland window number.
     static NAMED: RefCell<HashMap<String, (NodeId, u64)>> = RefCell::new(HashMap::new());
+    /// Design windows currently mapped for live interactive compositing
+    /// (`"mounted"` only; starts empty so `"mounted"` opens unmapped).
+    static LIVE_WINDOWS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// Coalesces event-driven `report_now()` calls into a single GLib idle turn.
+    static REPORT_PENDING: Cell<bool> = const { Cell::new(false) };
     /// Missing `NSH_DESIGN_WAYLAND=1` or non-Wayland display: logged once.
     static NOT_WAYLAND: Cell<bool> = const { Cell::new(false) };
 }
@@ -65,9 +83,60 @@ pub(crate) fn active() -> bool {
     ACTIVE.get()
 }
 
-/// The toplevel title identifying design window `tag`.
+/// Whether design window `id` is an offscreen picture-pool window (`picture:*`)
+/// that must never enter [`LIVE_WINDOWS`].
+pub(crate) fn is_pool_window(id: &str) -> bool {
+    id.starts_with("picture:")
+}
+
+/// Whether design window `id` belongs to Studio's stage (`picture:*` or
+/// `"mounted"`), which maps onto Studio's embedded Wayland compositor so
+/// GTK 4 can snapshot all child widgets offscreen (while non-stage app windows
+/// such as `"main"` stay completely unmapped).
+pub(crate) fn is_stage_window(id: &str) -> bool {
+    is_pool_window(id) || id == "mounted"
+}
+
+/// Whether dialog root `node` belongs to a Studio stage window (`picture:*` or
+/// `"mounted"`).
+pub(crate) fn is_stage_node(node: NodeId) -> bool {
+    NAMED.with_borrow(|named| {
+        named
+            .iter()
+            .any(|(id, &(n, _))| n == node && is_stage_window(id))
+    })
+}
+
+/// Whether design window `id` is currently active for live Wayland compositing.
+pub(crate) fn is_window_live(id: &str) -> bool {
+    LIVE_WINDOWS.with_borrow(|live| live.contains(id))
+}
+
+/// Schedules a single coalesced window-state report on the GLib main loop
+/// (100% event-driven, zero idle polling).
+pub(crate) fn report_now() {
+    if !active() || REPORT_PENDING.replace(true) {
+        return;
+    }
+    glib::idle_add_local_once(|| {
+        REPORT_PENDING.set(false);
+        tick();
+    });
+}
+
+/// The toplevel title identifying live design window `tag`.
 fn title_for(tag: u64) -> String {
     format!("{TITLE_PREFIX}{tag}")
+}
+
+/// The toplevel title for design window `tag` in live (`"nsh-design:<n>"`) or
+/// offscreen/passive (`"nsh-design-offscreen:<n>"`) state.
+fn title_for_state(tag: u64, live: bool) -> String {
+    if live {
+        title_for(tag)
+    } else {
+        format!("{OFFSCREEN_TITLE_PREFIX}{tag}")
+    }
 }
 
 /// Whether Wayland design mode is enabled by the environment
@@ -89,9 +158,9 @@ fn warn_not_wayland_once(reason: &str) {
 }
 
 /// Window `root` opened as `id`, by which the tool names it: assigns its
-/// Wayland tag, sets its toplevel title to `"nsh-design:<n>"`, and strips
-/// client-side decorations and shadow margins so toplevel pixels match the
-/// window's content.
+/// Wayland tag, sets its toplevel title to `"nsh-design:<n>"` (live) or
+/// `"nsh-design-offscreen:<n>"` (pool / passive), and strips client-side
+/// decorations and shadow margins so toplevel pixels match content size.
 pub(crate) fn name_window(id: &str, root: NodeId, window: &gtk::Window) {
     let tag = NEXT_TAG.with(|n| {
         let current = n.get();
@@ -99,14 +168,48 @@ pub(crate) fn name_window(id: &str, root: NodeId, window: &gtk::Window) {
         current
     });
     NAMED.with_borrow_mut(|named| named.insert(id.to_owned(), (root, tag)));
-    window.set_title(Some(&title_for(tag)));
+    let live = !is_pool_window(id) && is_window_live(id);
+    window.set_title(Some(&title_for_state(tag, live)));
     window.set_decorated(false);
     window.add_css_class("nsh-no-shadow");
+    if !is_stage_window(id) {
+        window.set_visible(false);
+    }
+    report_now();
+}
+
+/// Activates (`active = true`) or deactivates (`active = false`) live Wayland
+/// toplevel presentation for non-pool design window `id`.
+pub(crate) fn set_window_live(id: &str, active: bool) {
+    if id.is_empty() || is_pool_window(id) {
+        return;
+    }
+    LIVE_WINDOWS.with_borrow_mut(|live| {
+        if active {
+            live.insert(id.to_owned());
+        } else {
+            live.remove(id);
+        }
+    });
+    let tag = NAMED.with_borrow(|named| named.get(id).map(|&(_, tag)| tag));
+    if let (Some(tag), Some((_, _, win))) = (tag, window(id)) {
+        win.set_title(Some(&title_for_state(tag, active)));
+        if active {
+            // Re-mapping forces GTK 4's Wayland backend to attach a fresh
+            // full-frame buffer immediately even when the passive mounted view's
+            // content did not change since offscreen capture.
+            if win.is_visible() {
+                win.set_visible(false);
+            }
+            win.set_visible(true);
+        }
+    }
+    report_now();
 }
 
 /// Starts design mode when a tool started the app (`NSH_DESIGN_SOCKET`):
-/// the connection, pictures, and the windows' watch. Called once on the main
-/// thread before the app runs.
+/// the connection, pictures, and initial event-driven window report. Called
+/// once on the main thread before the app runs.
 pub(crate) fn start() {
     let Some(endpoint) = core::endpoint() else {
         return;
@@ -129,10 +232,9 @@ pub(crate) fn start() {
     }
     ACTIVE.set(true);
     crate::picture::install();
-    glib::timeout_add_local(Duration::from_millis(50), || {
-        tick();
-        glib::ControlFlow::Continue
-    });
+    // Initial report; all subsequent updates are event-driven via `report_now()`
+    // (zero idle wakeups).
+    report_now();
 }
 
 /// The app's surfaces, by the windows it has.
@@ -151,8 +253,8 @@ pub(crate) fn window(id: &str) -> Option<(Rc<Surface>, NshView, gtk::Window)> {
     })
 }
 
-/// Keeps the main window hidden and tells the tool what visible Wayland
-/// design windows exist.
+/// Keeps the main window and non-live/pool windows unmapped, and tells the
+/// tool which live Wayland design windows are currently mapped.
 fn tick() {
     let surfaces = surfaces();
     for surface in &surfaces {
@@ -177,8 +279,17 @@ fn tick() {
             let Some(window) = crate::window::window_of(surface, *root) else {
                 continue;
             };
-            if !window.is_visible() {
+            if !is_stage_window(id) {
+                if window.is_visible() {
+                    window.set_visible(false);
+                }
                 continue;
+            }
+            if is_pool_window(id) || !is_window_live(id) {
+                continue;
+            }
+            if !window.is_visible() {
+                window.set_visible(true);
             }
             let Some(gdk_surface) = window.surface() else {
                 continue;
@@ -232,9 +343,14 @@ fn input(message: &Value) {
     else {
         return;
     };
+    if kind == "live" {
+        let id = body["id"].as_str().unwrap_or("");
+        let active = body["active"].as_bool().unwrap_or(false);
+        set_window_live(id, active);
+        return;
+    }
     // Under Wayland design mode, pointer, wheel and keyboard input arrive
-    // through the tool's Wayland seat; viewport sharpening and `"live"`
-    // compositor attachment toggles are clean no-ops here.
+    // through the tool's Wayland seat; viewport sharpening is a clean no-op.
     if kind != "resize" {
         return;
     }
@@ -253,6 +369,7 @@ fn input(message: &Value) {
         width.round().max(1.0) as i32,
         height.round().max(1.0) as i32,
     );
+    report_now();
 }
 
 #[cfg(test)]
@@ -276,8 +393,15 @@ mod tests {
     }
 
     #[test]
-    fn live_input_is_ignored_cleanly_as_noop() {
+    fn live_input_toggles_non_pool_windows_and_ignores_pool_windows() {
+        assert!(is_pool_window("picture:0"));
+        assert!(!is_pool_window("mounted"));
+        input(&serde_json::json!({ "live": { "id": "picture:0", "active": true } }));
+        assert!(!is_window_live("picture:0"));
+
         input(&serde_json::json!({ "live": { "id": "mounted", "active": true } }));
+        assert!(is_window_live("mounted"));
         input(&serde_json::json!({ "live": { "id": "mounted", "active": false } }));
+        assert!(!is_window_live("mounted"));
     }
 }
