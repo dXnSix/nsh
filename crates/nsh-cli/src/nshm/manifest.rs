@@ -43,6 +43,8 @@ pub(crate) struct Manifest {
     /// Optional `"sideEffects"` declaration for TSX tree-shaking (`false`, `true`,
     /// or a list of relative file paths / globs with side effects).
     pub side_effects: Option<nsh_bundler::nshm::SideEffects>,
+    /// Optional assets directory path, relative to its directory (`"assets"`).
+    pub assets: Option<String>,
 }
 
 impl Manifest {
@@ -65,6 +67,7 @@ impl Manifest {
                 || c.get("platform").is_some()
                 || c.get("tokens").is_some()
                 || c.get("sideEffects").is_some()
+                || c.get("assets").is_some()
         });
         let (mut name, mut version, mut module) = (None, None, None);
         if let Some(cargo) = &cargo {
@@ -85,8 +88,13 @@ impl Manifest {
                 .and_then(|c| c.get("exports"))
                 .and_then(|v| v.as_object())
                 .is_some_and(|m| !m.is_empty());
+            let has_assets = config
+                .as_ref()
+                .and_then(|c| c.get("assets"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty());
             module = rust_app::specifier_of(dir);
-            if module.is_none() && !platform && !has_exports {
+            if module.is_none() && !platform && !has_exports && !has_assets {
                 bail!("{what}: no #[native_module(\"...\")] at the crate's root: is this an nshm?");
             }
             let req = match nsh_core_requirement(&text, "dependencies") {
@@ -111,6 +119,7 @@ impl Manifest {
                 Vec::new(),
                 None,
                 module,
+                None,
                 None,
                 None,
             );
@@ -160,6 +169,21 @@ impl Manifest {
                     .map_err(|e| anyhow::anyhow!("{e}"))?,
             ),
         };
+        let assets = match config.get("assets") {
+            None => {
+                // Pure-asset / TSX nshm packages without a Rust crate may omit
+                // `"assets"` when they ship an `assets/assets.toml` directory.
+                if cargo.is_none() && dir.join("assets").join("assets.toml").is_file() {
+                    Some("assets".to_owned())
+                } else {
+                    None
+                }
+            }
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                bail!("{what}: nsh.json: \"assets\" must be a relative directory path string")
+            }
+        };
         Self::finish(
             dir,
             what,
@@ -171,6 +195,7 @@ impl Manifest {
             module,
             tokens,
             side_effects,
+            assets,
         )
     }
 
@@ -186,6 +211,7 @@ impl Manifest {
         module: Option<String>,
         tokens: Option<String>,
         side_effects: Option<nsh_bundler::nshm::SideEffects>,
+        assets: Option<String>,
     ) -> anyhow::Result<Self> {
         let name = name.with_context(|| format!("{what}: nsh.json has no \"name\""))?;
         if !is_package_name(&name) {
@@ -194,8 +220,10 @@ impl Manifest {
         let version = version.with_context(|| format!("{what}: nsh.json has no \"version\""))?;
         let version = semver::Version::parse(&version)
             .with_context(|| format!("{what}: version {version:?} is not a semver version"))?;
-        if module.is_none() && exports.is_empty() && platform.is_none() {
-            bail!("{what}: nsh.json has no \"exports\": a TSX nshm names its entry files there");
+        if module.is_none() && exports.is_empty() && platform.is_none() && assets.is_none() {
+            bail!(
+                "{what}: nsh.json has no \"exports\" or \"assets\": an nshm names its entry files or assets directory there"
+            );
         }
         let slash_name = name.replace('_', "/");
         for (specifier, file) in &exports {
@@ -226,6 +254,25 @@ impl Manifest {
                 bail!("{what}: tokens: no file {tokens_file}");
             }
         }
+        if let Some(assets_dir) = &assets {
+            let is_bad_rel = assets_dir.is_empty()
+                || Path::new(assets_dir).is_absolute()
+                || assets_dir.split(['/', '\\']).any(|p| p == "..")
+                || Path::new(assets_dir).components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )
+                });
+            if is_bad_rel {
+                bail!("{what}: assets: {assets_dir:?} is not a relative directory inside the nshm");
+            }
+            if !dir.join(assets_dir).is_dir() {
+                bail!("{what}: assets: no directory {assets_dir}");
+            }
+        }
         if let Some(p) = &platform {
             if !dir.join("Cargo.toml").is_file() {
                 bail!("{what}: \"platform\" is for an nshm with Rust (it builds the platform)");
@@ -243,6 +290,7 @@ impl Manifest {
             module,
             tokens,
             side_effects,
+            assets,
         })
     }
 }
@@ -714,6 +762,65 @@ mod tests {
         let m2 = Manifest::read(&d, "foo_bar").unwrap();
         assert_eq!(m2.module, None);
         assert_eq!(m2.exports["foo/bar"], "src/index.tsx");
+
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn pure_asset_nshm_manifest_is_read_and_validated() {
+        let d = dir("pure-assets");
+        fs::create_dir_all(d.join("assets/themes/tinto")).unwrap();
+        fs::write(
+            d.join("assets/assets.toml"),
+            "[[asset]]\npath = \"themes/tinto/**/*.json\"\nkind = \"theme\"\n",
+        )
+        .unwrap();
+        fs::write(d.join("assets/themes/tinto/tinto.resolver.json"), "{}").unwrap();
+
+        // Explicit `"assets": "assets"`, zero Rust, zero TSX `"exports"`.
+        fs::write(
+            d.join("nsh.json"),
+            r#"{
+                "name": "tinto-theme",
+                "version": "0.13.1",
+                "nsh": ">=0.1",
+                "sideEffects": false,
+                "assets": "assets"
+            }"#,
+        )
+        .unwrap();
+        let m = Manifest::read(&d, "tinto-theme").unwrap();
+        assert_eq!(m.name, "tinto-theme");
+        assert_eq!(m.version.to_string(), "0.13.1");
+        assert!(m.module.is_none());
+        assert!(m.exports.is_empty());
+        assert_eq!(m.assets.as_deref(), Some("assets"));
+
+        // Implicit `assets/` containing `assets.toml` when no Rust crate exists.
+        fs::write(
+            d.join("nsh.json"),
+            r#"{ "name": "tinto-theme", "version": "0.13.1" }"#,
+        )
+        .unwrap();
+        let implicit = Manifest::read(&d, "tinto-theme").unwrap();
+        assert_eq!(implicit.assets.as_deref(), Some("assets"));
+
+        // Invalid `"assets"` values (traversal, absolute, empty, non-string, missing dir) rejected.
+        for bad in [
+            r#""../escape""#,
+            r#""assets/../../escape""#,
+            r#""/abs/assets""#,
+            r#""""#,
+            r#""missing-dir""#,
+            r#"123"#,
+        ] {
+            fs::write(
+                d.join("nsh.json"),
+                format!(r#"{{ "name": "tinto-theme", "version": "0.13.1", "assets": {bad} }}"#),
+            )
+            .unwrap();
+            assert!(Manifest::read(&d, "tinto-theme").is_err(), "{bad}");
+        }
 
         fs::remove_dir_all(&d).unwrap();
     }

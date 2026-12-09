@@ -494,6 +494,13 @@ pub(crate) fn serve(
         .and_then(|built| built.asset_root.clone())
         .unwrap_or_else(|| nsh_bundler::app_dir::app_dir_of(entry));
     let trace = options.trace.clone();
+    let context_assets_dir = dir.join(".nsh").join("context-assets");
+    let initial_assets = build::package_assets(&dir).map_err(|e| format!("{e:#}"))?;
+    let initial_served =
+        build::resolve_assets_for_context(&initial_assets, &nsh_core::element::BuildContext::new())
+            .map_err(|e| format!("{e:#}"))?;
+    let initial_files = crate::dev::materialize_dev_assets(&initial_served, &context_assets_dir)
+        .map_err(|e| format!("{e:#}"))?;
     let server = DevServer::start(
         "127.0.0.1:0".parse().expect("an address"),
         nsh_js::BYTECODE_VERSION,
@@ -521,7 +528,7 @@ pub(crate) fn serve(
         },
     )
     .map_err(|e| format!("cannot start a dev server: {e}"))?;
-    server.serve_files(build::crate_assets().map(|a| (a.path, a.source)));
+    server.serve_files(initial_files);
     server.test_session();
     // What the app starts with and what answers its requests: the test's.
     server.set_test_storage(options.storage.clone());
@@ -534,12 +541,12 @@ pub(crate) fn serve(
         server.publish_root();
         return Ok(server);
     };
-    server.serve_files(
-        built
-            .assets
-            .iter()
-            .map(|a| (a.path.clone(), a.source.clone())),
-    );
+    let resolved_assets = built
+        .assets_for_context(&nsh_core::element::BuildContext::new())
+        .map_err(|e| format!("{e:#}"))?;
+    let served_files = crate::dev::materialize_dev_assets(&resolved_assets, &context_assets_dir)
+        .map_err(|e| format!("{e:#}"))?;
+    server.serve_files(served_files);
     let capabilities = built.capabilities_json();
     server.publish(
         built.bytecode,

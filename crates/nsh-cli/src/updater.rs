@@ -106,6 +106,7 @@ pub(crate) fn add_config(
         path: CONFIG_ASSET.to_owned(),
         source,
         targets: Vec::new(),
+        from_nshm: false,
     });
     Ok(())
 }

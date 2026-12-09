@@ -50,17 +50,31 @@ pub(crate) struct SetAssets {
 impl SetAssets {
     /// The files `ui_sets` ship, filtered and alias-resolved under `context`
     /// when provided.
+    #[allow(dead_code)]
     pub(crate) fn new_with_context(
         ui_sets: &[SetDescription],
         context: Option<&BuildContext>,
     ) -> Result<Self, String> {
+        Self::new_with_nshm(ui_sets, &[], context)
+    }
+
+    /// The files `ui_sets` and locked `nshm` asset packages ship, filtered and
+    /// alias-resolved under `context` when provided.
+    pub(crate) fn new_with_nshm(
+        ui_sets: &[SetDescription],
+        nshm_assets: &[crate::nshm::PackageAsset],
+        context: Option<&BuildContext>,
+    ) -> Result<Self, String> {
         let Some(ctx) = context else {
+            let mut files: BTreeMap<String, PathBuf> = nshm_assets
+                .iter()
+                .map(|file| (file.path.clone(), file.source.clone()))
+                .collect();
+            for file in ui_sets.iter().flat_map(|set| &set.assets) {
+                files.insert(file.path.clone(), PathBuf::from(&file.source));
+            }
             return Ok(Self {
-                files: ui_sets
-                    .iter()
-                    .flat_map(|set| &set.assets)
-                    .map(|file| (file.path.clone(), PathBuf::from(&file.source)))
-                    .collect(),
+                files,
                 excluded: BTreeMap::new(),
                 context: None,
             });
@@ -71,6 +85,17 @@ impl SetAssets {
         let mut by_package: BTreeMap<String, BTreeMap<String, PathBuf>> = BTreeMap::new();
         let mut files = BTreeMap::new();
         let mut excluded = BTreeMap::new();
+
+        for file in nshm_assets {
+            if let Some((pkg, rel)) = split_package_path(&file.path) {
+                by_package
+                    .entry(pkg.to_owned())
+                    .or_default()
+                    .insert(rel.to_owned(), file.source.clone());
+            } else {
+                files.insert(file.path.clone(), file.source.clone());
+            }
+        }
 
         for file in ui_sets.iter().flat_map(|set| &set.assets) {
             if !file.targets.is_empty()
@@ -587,6 +612,42 @@ when = { platform = ["ios", "macos"] }
         assert!(
             error.contains("platform = \"android\""),
             "names active build context: {error}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pure_asset_nshm_files_resolve_in_set_asset_imports() {
+        let dir = app("pure-asset-nshm");
+        let theme = dir.join("tinto-theme");
+        std::fs::create_dir_all(theme.join("assets/themes/tinto")).unwrap();
+        std::fs::write(
+            theme.join("assets/themes/tinto/tinto.resolver.json"),
+            r#"{"version":"2025.10"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("app/nsh.json"), r#"{"name":"demo"}"#).unwrap();
+        std::fs::write(
+            dir.join("app/nsh.lock"),
+            r#"{ "version": 2, "packages": [
+                { "name": "tinto-theme", "version": "0.13.1", "path": "../tinto-theme", "assets": "assets" }
+            ] }"#,
+        )
+        .unwrap();
+        write_app(
+            &dir,
+            &[(
+                "resolverUrl",
+                "asset:/@tinto-theme/themes/tinto/tinto.resolver.json?url",
+            )],
+        );
+        let built = try_bundle(&dir, Vec::new()).unwrap();
+        assert!(
+            built
+                .code
+                .contains("\"asset:/@tinto-theme/themes/tinto/tinto.resolver.json\""),
+            "{}",
+            built.code
         );
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -137,6 +137,9 @@ pub(crate) struct Locked {
     /// Its default theme document path, relative to its directory (`nsh_bundler::nshm::tokens`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<String>,
+    /// Its assets directory, relative to its directory (`nsh_bundler::nshm::assets`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assets: Option<String>,
     /// Optional `"sideEffects"` declaration for TSX tree-shaking (`nsh_bundler::nshm::side_effects`).
     #[serde(
         rename = "sideEffects",
@@ -705,6 +708,7 @@ fn finish(
             module: manifest.module.clone(),
             exports: manifest.exports.clone(),
             tokens: manifest.tokens.clone(),
+            assets: manifest.assets.clone(),
             side_effects: manifest.side_effects.clone().map(Into::into),
             platform: manifest.platform.clone(),
             dependencies,
@@ -868,6 +872,7 @@ mod tests {
             module: None,
             exports: BTreeMap::new(),
             tokens: None,
+            assets: None,
             side_effects: None,
             platform: None,
             dependencies: deps.iter().map(|d| (*d).to_owned()).collect(),
@@ -1427,6 +1432,80 @@ mod tests {
         let found = nsh_bundler::nshm::side_effects(&app).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].1, nsh_bundler::nshm::SideEffects::Bool(false));
+        fs::remove_dir_all(&f.root).unwrap();
+    }
+
+    #[test]
+    fn pure_asset_nshm_persists_into_lock_and_reads_via_bundler() {
+        let mut f = fake("pure-assets-lock");
+        let app = f.root.join("app");
+        let pkg = f.root.join("tinto-theme");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(pkg.join("assets/themes/tinto/bindings")).unwrap();
+        fs::write(
+            pkg.join("assets/assets.toml"),
+            "[[asset]]\npath = \"themes/tinto/**/*.json\"\nkind = \"theme\"\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("assets/themes/tinto/tinto.resolver.json"),
+            r#"{"version":"2025.10"}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("assets/themes/tinto/bindings/tinto.components.tokens.json"),
+            r#"{}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("nsh.json"),
+            r#"{
+                "name": "tinto-theme",
+                "version": "0.13.1",
+                "nsh": ">=0.1",
+                "sideEffects": false,
+                "assets": "assets"
+            }"#,
+        )
+        .unwrap();
+
+        let dep_theme = Dep {
+            name: "tinto-theme".to_owned(),
+            origin: Origin::Path("../tinto-theme".to_owned()),
+            req: None,
+            features: Vec::new(),
+            targets: Vec::new(),
+        };
+        let never = || -> anyhow::Result<Nsh> { panic!("asked for the nsh") };
+        let resolved = resolve(
+            &app,
+            &[dep_theme],
+            &Lock::default(),
+            &|_| false,
+            &never,
+            &mut f,
+        )
+        .unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].locked.assets.as_deref(), Some("assets"));
+        assert!(resolved[0].locked.module.is_none());
+        assert!(resolved[0].locked.exports.is_empty());
+
+        let lock = Lock::of(&resolved);
+        lock.write(&app).unwrap();
+        let reread = Lock::read(&app).unwrap();
+        assert_eq!(reread, lock);
+
+        let discovered = nsh_bundler::nshm::assets(&app).unwrap();
+        let paths: Vec<&str> = discovered.iter().map(|a| a.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "@tinto-theme/assets.toml",
+                "@tinto-theme/themes/tinto/bindings/tinto.components.tokens.json",
+                "@tinto-theme/themes/tinto/tinto.resolver.json",
+            ]
+        );
         fs::remove_dir_all(&f.root).unwrap();
     }
 }

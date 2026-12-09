@@ -2760,6 +2760,7 @@ mod tests {
             path: path.to_owned(),
             source: source.to_owned(),
             targets: Vec::new(),
+            from_nshm: false,
         };
         let wasm = prune::tests::module_named(WOFF_GATE, "nsh_core::text::woff::decode");
         let exports = prune::exports(&wasm).unwrap();
