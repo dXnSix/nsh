@@ -3740,14 +3740,14 @@ mod tests {
             parse(&theme, "bg-[rgb(0_0_0/0.5)]"),
             Some(vec![setc(
                 K::BackgroundColor,
-                Color::from_srgb_u32(0x0000_0080)
+                Color::from_srgb_u32(0x0000_00ff).with_alpha(0.5)
             )])
         );
         assert_eq!(
             parse(&theme, "bg-[rgb(0_0_0/0.5)]/50"),
             Some(vec![setc(
                 K::BackgroundColor,
-                mixed(Color::from_srgb_u32(0x0000_0080), 0.5)
+                mixed(Color::from_srgb_u32(0x0000_00ff).with_alpha(0.5), 0.5)
             )])
         );
         assert_eq!(
@@ -3812,7 +3812,7 @@ mod tests {
         assert_eq!(
             parse(&theme, "shadow-[0_4px_8px_rgb(0_0_0/0.5)]"),
             Some(vec![Decl::Part(Part::Shadow(Arc::from([shadow(
-                Color::from_srgb_u32(0x0000_0080),
+                Color::from_srgb_u32(0x0000_00ff).with_alpha(0.5),
                 false
             )])))])
         );
@@ -3820,7 +3820,7 @@ mod tests {
             parse(&theme, "shadow-[0_4px_8px_rgb(0_0_0/0.5)]/20"),
             Some(vec![
                 Decl::Part(Part::Shadow(Arc::from([shadow(
-                    alpha_of(Color::from_srgb_u32(0x0000_0080), 0.2),
+                    alpha_of(Color::from_srgb_u32(0x0000_00ff).with_alpha(0.5), 0.2),
                     false
                 )]))),
                 Decl::Part(Part::ShadowAlpha(0.2)),

@@ -2254,6 +2254,8 @@ mod tests {
         let start = objc2_quartz_core::CACurrentMediaTime();
         surface.frame(start + 0.05, 1.0 / 60.0, true);
         assert!(view.has_parent(), "the view leaves before its fade ends");
+        surface.frame(start + 0.066, 1.0 / 60.0, true);
+        assert!(view.has_parent(), "the view leaves before its fade ends");
         surface.frame(start + 0.20, 1.0 / 60.0, true);
         assert!(!view.has_parent(), "the finished delete did not unparent");
     }

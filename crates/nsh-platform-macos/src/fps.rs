@@ -762,7 +762,7 @@ mod tests {
         assert!(text.starts_with("   0 FPS   max 0 · -"));
         assert!(text.contains("CPU -  GPU -  MEM -"));
         assert!(text.contains("HEAP -\n"));
-        assert!(text.ends_with("GC   0 in 10s  longest 0.0"));
+        assert!(text.ends_with("GC   0 in 10s  longest 0.0  auto 0/0.0"));
     }
 
     #[test]
@@ -796,7 +796,7 @@ mod tests {
             },
             ..PerfSnapshot::default()
         };
-        assert!(readings(&snapshot).ends_with("GC   2 in 10s  longest 94.2"));
+        assert!(readings(&snapshot).ends_with("GC   2 in 10s  longest 94.2  auto 0/0.0"));
         assert!(log_line(&snapshot, &Default::default()).ends_with(" gc 2/94.2 auto 0/0.0"));
     }
 }
