@@ -615,7 +615,12 @@ impl State {
                 }
                 self.folds_edited(span.first, span.old_count, span.new_count);
             }
-            None => self.relayout(),
+            None => {
+                self.relayout();
+                if let Some(h) = &mut self.highlighter {
+                    h.reset(&self.buffer);
+                }
+            }
         }
         self.tag_reach = diagnostics::adjust(&mut self.diagnostics, self.tag_reach, changes);
         if let Some(scope) = &mut self.search_scope {
@@ -628,8 +633,10 @@ impl State {
         self.sync_labels();
     }
 
-    /// Lays everything out and highlights again (a new text, font or
-    /// language).
+    /// Lays everything out again (a new text, font, tab size, or fold setting).
+    /// Does not discard cached syntax highlighting tokens because layout-only
+    /// changes never alter the text or language; callers whose buffer text
+    /// changed reset the highlighter and schedule a re-highlight.
     pub(crate) fn relayout(&mut self) {
         // The folds past the text's lines (a new text) go.
         let lines = self.buffer.line_count();
@@ -651,9 +658,6 @@ impl State {
         self.label_widths.clear();
         self.labels_dirty = true;
         self.sync_labels();
-        if let Some(h) = &mut self.highlighter {
-            h.reset(&self.buffer);
-        }
         self.fold_candidates = None;
     }
 
@@ -3590,5 +3594,43 @@ mod tests {
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].block.id.as_ref(), "after");
         assert_eq!(st.content_size().height, px(100.0));
+    }
+
+    #[cfg(feature = "highlight")]
+    #[test]
+    fn relayout_preserves_syntax_highlighting() {
+        let mut st = state("const value = \"hello\";\nreturn value;\n");
+        let (lang, syntax) = super::super::languages::resolve("tsx");
+        st.set_language(lang, syntax);
+        let rope = st.buffer.rope().clone();
+        if let Some(h) = &mut st.highlighter {
+            h.highlight(&rope, 1, std::time::Duration::from_secs(5));
+        }
+        let before: Vec<_> = st
+            .row_content(0, None)
+            .spans
+            .into_iter()
+            .filter_map(|s| s.token)
+            .collect();
+        assert!(
+            !before.is_empty(),
+            "initial syntax highlighting should produce colored tokens"
+        );
+
+        // Changing font size / line height triggers `relayout()` without changing text.
+        st.font.size = px(16.0);
+        st.font.line_height = px(27.0);
+        st.relayout();
+
+        let after: Vec<_> = st
+            .row_content(0, None)
+            .spans
+            .into_iter()
+            .filter_map(|s| s.token)
+            .collect();
+        assert_eq!(
+            after, before,
+            "font/layout relayout must preserve cached syntax highlighting tokens"
+        );
     }
 }
