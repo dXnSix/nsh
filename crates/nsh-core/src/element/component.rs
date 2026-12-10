@@ -173,9 +173,25 @@ fn specs_of<A: Api>(types: &mut TsTypes) -> Vec<MethodSpec> {
             params: m
                 .params
                 .iter()
-                .map(|(n, ts, optional)| (*n, ts(types), *optional))
+                .map(|(n, ts, optional)| {
+                    (
+                        *n,
+                        if super::DECLARATIONS {
+                            ts(types)
+                        } else {
+                            String::new()
+                        },
+                        *optional,
+                    )
+                })
                 .collect(),
-            returns: m.returns.map(|ts| ts(types)),
+            returns: m.returns.map(|ts| {
+                if super::DECLARATIONS {
+                    ts(types)
+                } else {
+                    String::new()
+                }
+            }),
             call: m.call,
         })
         .collect()
@@ -407,8 +423,8 @@ pub struct ComponentSpec {
 /// The props JS sets on a component's host as on a view (TSX's
 /// `ComponentHostProps` but `ref`): the app's classes and styles, its test
 /// id, its accessibility, its tooltip, whether it is a stop of Tab, layout,
-/// file drop, mouse and context menu events, and the actions assistive
-/// technologies perform.
+/// file drop, mouse and context menu events, the actions assistive
+/// technologies perform, and the platform-only props (`android={{ ripple }}`).
 pub const HOST_PROPS: &[&str] = &[
     "class",
     "classList",
@@ -447,6 +463,12 @@ pub const HOST_PROPS: &[&str] = &[
     "onMouseUp",
     "onContextMenu",
     "onAccessibilityAction",
+    "ios",
+    "android",
+    "macos",
+    "windows",
+    "desktop",
+    "web",
 ];
 
 /// What makes a component's props', events' and methods' specs.
@@ -2224,6 +2246,9 @@ impl Registry {
     /// component or function, or its functions). A method the set's class
     /// extensions add is listed under its class (`Builder.addI18n`).
     pub fn undocumented(&self) -> Vec<String> {
+        if !super::DECLARATIONS {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let specs = self.specs();
         for c in &specs {
@@ -2396,6 +2421,9 @@ fn sort_extensions(defs: &mut [&'static ClassExtensionDef]) {
 /// declares them, building on the module (`BackHandlerModule & ...`), as
 /// it declares the re-exports and native values it makes.
 pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
+    if !super::DECLARATIONS {
+        return String::new();
+    }
     let specs = registry.specs();
     let modules = registry.module_specs();
     let classes = registry.class_specs();

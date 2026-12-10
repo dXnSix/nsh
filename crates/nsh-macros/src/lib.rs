@@ -714,7 +714,11 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                 specs.push(quote! {
                     #ui::PropSpec {
                         name: #js,
-                        ts: ::std::format!("({}) => JSX.Element", #ui::render_params_of::<#t>()(types)),
+                        ts: if #ui::DECLARATIONS {
+                            ::std::format!("({}) => JSX.Element", #ui::render_params_of::<#t>()(types))
+                        } else {
+                            ::std::string::String::new()
+                        },
                         optional: true,
                         doc: #field_doc,
                         kind: #ui::PropKind::Renderer,
@@ -735,7 +739,11 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                 specs.push(quote! {
                     #ui::PropSpec {
                         name: #js,
-                        ts: ::std::string::String::from("JSX.Element"),
+                        ts: if #ui::DECLARATIONS {
+                            ::std::string::String::from("JSX.Element")
+                        } else {
+                            ::std::string::String::new()
+                        },
                         optional: true,
                         doc: #field_doc,
                         kind: #ui::PropKind::Slot,
@@ -777,7 +785,11 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                 specs.push(quote! {
                     #ui::PropSpec {
                         name: "children",
-                        ts: ::std::string::String::from("JSX.Element"),
+                        ts: if #ui::DECLARATIONS {
+                            ::std::string::String::from("JSX.Element")
+                        } else {
+                            ::std::string::String::new()
+                        },
                         optional: true,
                         doc: #field_doc,
                         kind: #ui::PropKind::Children,
@@ -999,7 +1011,11 @@ fn prop_enum(input: DeriveInput) -> syn::Result<TokenStream2> {
     Ok(quote! {
         impl #ui::JsValue for #name {
             fn ts_type(types: &mut #ui::TsTypes) -> ::std::string::String {
-                types.declare(#type_name, |_| ::std::string::String::from(#declaration))
+                if #ui::DECLARATIONS {
+                    types.declare(#type_name, |_| ::std::string::String::from(#declaration))
+                } else {
+                    ::std::string::String::new()
+                }
             }
 
             fn from_js(value: #ui::JsIn<'_>) -> ::core::result::Result<Self, #ui::PropError> {
@@ -1169,8 +1185,18 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
         });
         match &v.fields {
             Fields::Unit => {
+                let arg = decl(&arg);
                 specs.push(quote! {
-                    #ui::EventSpec { name: #js, arg: #arg, data: ::std::string::String::from("void"), doc: #doc }
+                    #ui::EventSpec {
+                        name: #js,
+                        arg: #arg,
+                        data: if #ui::DECLARATIONS {
+                            ::std::string::String::from("void")
+                        } else {
+                            ::std::string::String::new()
+                        },
+                        doc: #doc,
+                    }
                 });
                 name_arms.push(quote!(Self::#ident => #js));
                 data_arms.push(quote!(Self::#ident => ::core::result::Result::Ok(#ui::JsOwned::new(host, host.undefined()))));
@@ -1235,6 +1261,7 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                     .collect();
                 let keys: Vec<_> = idents.iter().map(|i| camel(&i.to_string())).collect();
                 let tys: Vec<_> = f.named.iter().map(|f| &f.ty).collect();
+                let arg = decl(&arg);
                 specs.push(quote! {
                     #ui::EventSpec {
                         name: #js,
@@ -2113,10 +2140,14 @@ fn js_object(input: DeriveInput) -> syn::Result<TokenStream2> {
     Ok(quote! {
         impl #impl_generics #ui::JsValue for #name #ty_generics #where_clause {
             fn ts_type(types: &mut #ui::TsTypes) -> ::std::string::String {
-                types.declare(#type_name, |types| {
-                    let fields: ::std::vec::Vec<::std::string::String> = ::std::vec![#(#ts),*];
-                    ::std::format!("{}\n{}\n}}", #head, fields.join("\n"))
-                })
+                if #ui::DECLARATIONS {
+                    types.declare(#type_name, |types| {
+                        let fields: ::std::vec::Vec<::std::string::String> = ::std::vec![#(#ts),*];
+                        ::std::format!("{}\n{}\n}}", #head, fields.join("\n"))
+                    })
+                } else {
+                    ::std::string::String::new()
+                }
             }
 
             fn from_js(value: #ui::JsIn<'_>) -> ::core::result::Result<Self, #ui::PropError> {
@@ -2825,7 +2856,11 @@ fn module_impl(mut item: ItemImpl, options: ModuleOptions) -> syn::Result<TokenS
                 },
                 call: #call,
                 getter: #getter,
-                overloads: &[#(#overloads),*],
+                overloads: if #ui::DECLARATIONS {
+                    &[#(#overloads),*]
+                } else {
+                    &[]
+                },
             }
         });
     }

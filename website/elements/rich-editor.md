@@ -61,6 +61,12 @@ observes the session's updated `composing` value and any committed text, so an a
 while composition is active and release it when it ends. Starting or canceling composition can keep the document
 and its revision unchanged; `onChange` reports document edits.
 
+When the app changes the text an input method composes into while it composes in a view (`clearContent()` or
+`setContent()` from a chat composer's Send button, a `dispatch` that replaces the text around the caret), the composition ends
+there, as the platform's text views end it when their text is set: `onCompositionChange` reports `false`, and the text
+being composed is dropped rather than typed into the new content later. Text the input method already committed is in
+the document as usual, and a change elsewhere in the document leaves the composition going.
+
 `onReadonlyInput()` fires when someone types into an editor that cannot be edited (`editable={false}`,
 the editor's `editable: false` / `setEditable(false)`, or a plugin's `editable`), which stays out of the document: a hardware keyboard's characters, a software keyboard's
 typing and an input method's commit, once per change. An app can use it to offer editing, as a
@@ -118,6 +124,21 @@ document scrolls in. A chat composer is an editor with a `maxHeight` and no heig
 `Input`'s does, at most once per frame. `contentSize` is its full flow size in points, including blocks outside
 the viewport and excluding the `content` part's padding. It stays independent of a fixed viewport height.
 Scrolling does not report a change; use `onScroll` for the offset.
+
+### Scrolling
+
+Use `onScroll={({ offset, contentSize, size }) => …}` to follow the reading position. It reports after the first
+layout and whenever the offset, scrollable content size, or viewport size changes. All three are in points.
+`offset.x` is zero. `contentSize` includes the `content` padding and spans at least the viewport.
+
+| Ref method | Description |
+| --- | --- |
+| `scrollOffset()` | Resolves to the current offset. Save it to restore the reading position later. |
+| `setScrollOffset(offset)` | Scrolls immediately to the `y` coordinate of the offset, within the scrollable range. |
+| `scrollToPosition(pos, options?)` | Scrolls to a ProseMirror document position without changing the selection. Align the block or line with `block: "start"`, `"center"`, `"end"`, or `"nearest"` (the default). |
+
+`scrollToPosition` animates by default. Set `animated: false` in its options to move immediately. A position in a
+long document can be revealed before its block has been laid out.
 
 ### Touch selection
 
@@ -217,8 +238,10 @@ A copy or cut puts the selection on the clipboard in two forms at once, as Prose
 `markdown` extension's `copyAsMarkdown`) and as HTML written by the schema's `renderHTML`, which mail, documents and
 other editors paste with its formatting. The HTML marks the copied slice (`data-pm-slice`), so a paste into a
 `RichEditor` gets the same nodes back, mentions and other inline nodes included, a part of a list item stays a part of
-one, and spaces are kept. Pasted HTML from elsewhere is read by the schema's parse rules. A Rust plugin changes what
-is copied with `transform_copied`.
+one, and spaces are kept. Pasted HTML from elsewhere is read by the schema's parse rules. Text pasted without
+formatting (a clipboard with text alone) takes a format turned on or off with nothing selected (a toolbar's Bold just
+before the paste), as typed text does, and otherwise the format where it goes in; a paste with formatting keeps its
+own. A Rust plugin changes what is copied with `transform_copied`.
 
 ### Pasted and dropped files
 
@@ -277,7 +300,8 @@ A `RichSchema` reads and writes documents: `parse(content, format?)` (plain text
 `parseMarkdown(markdown)`, `serialize(doc, format?)` (Markdown by default, `"text"`, `"html"`, `"json"`) and `check(doc)`, which
 returns the document with its attribute defaults filled in. `nodes`, `marks` and `topNode` name its types. Markdown
 maps to the starter schema's names (`paragraph`, `heading`, `blockquote`, `codeBlock`, `bulletList`,
-`orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`).
+`orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`). Reference links and images can use a
+definition anywhere in the document. Export writes their destinations and optional titles inline.
 
 ## Commands
 
@@ -309,6 +333,8 @@ const canIndent = editor.can(sinkListItem("listItem"));
 
 ## The session
 
+`createRichEditor(options)` returns a `RichEditorSession`, the object a `RichEditor` shows (`editor={…}`):
+
 | Member | What it is |
 | --- | --- |
 | `state`, `doc`, `selection` | The state, the document and the selection as JSON, made when read |
@@ -325,7 +351,9 @@ const canIndent = editor.can(sinkListItem("listItem"));
 When `insertContent` receives text, Markdown or JSON, the content opens at its edges and fits where it goes: at a
 caret in text, one paragraph joins the text around it, while lists, tables and other blocks that cannot fit inline
 remain blocks. An HTML string follows Tiptap's `insertContent`: bare text or inline markup joins the text, and
-explicit block elements insert as blocks.
+explicit block elements insert as blocks. A block put where only inline content fits, inside a node that cannot be
+split without making up the content its halves require (`details`, whose summary line holds text alone), goes after
+that node instead: the fold stays one fold and the block is placed next to it.
 
 Positions count as ProseMirror's do: a text counts its UTF-16 code units, a leaf node one, a node with content its
 two boundaries. Anything that must outlive edits keeps an id in a node's attributes or a mark. A position query
@@ -653,6 +681,45 @@ editor.run(insertMention(editor.suggestion("mention")!.range, "u1", "Joan"));
 
 The popup is the app's: it reads the suggestion's state, places itself at `coordsAtPos(range.from)` and draws the
 items its own way.
+
+## Find and replace
+
+The `search` plugin is ProseMirror's [`prosemirror-search`](https://github.com/ProseMirror/prosemirror-search), with
+its names: set a query, every match is highlighted, and commands step through the matches and replace them.
+
+```tsx
+import { createRichEditor, findNext, findPrev, replaceAll, replaceNext, search, setSearchState, starterKit } from "nsh/base";
+
+const editor = createRichEditor({ plugins: [starterKit(), search()] });
+
+// The find bar's fields changed:
+editor.run(setSearchState({ search: "colour", replace: "color", caseSensitive: false, wholeWord: true }));
+const count = editor.getMatchHighlights().length;
+
+editor.run(findNext()); // select the next match (Enter), wrapping
+editor.run(findPrev()); // the one before (Shift-Enter)
+editor.run(replaceNext()); // replace the selected match, select the next
+editor.run(replaceAll()); // every match, one undo step
+```
+
+- `setSearchState(query, range?)` sets the query: `search` (text, or a regular expression with `regexp: true`),
+  `caseSensitive`, `wholeWord`, `replace`, and `literal`, without which `\n`, `\t` and `\\` in `search` and
+  `replace` are a line break, a tab and a backslash. In `replace`, `$&` is the whole match and `$1`..`$9` a regular
+  expression's groups. `range` (`{ from, to }`) searches only that part of the document. An empty query, or
+  a regular expression that is not valid, finds nothing.
+- A match stays in one paragraph (or other block) and goes across bold, links and other marks, but not across an
+  image or a mention.
+- `findNext()` / `findPrev()` select the next / previous match, wrapping around; `findNextNoWrap()` /
+  `findPrevNoWrap()` stop at the end. `replaceNext()` replaces the selected match and selects the next
+  (`replaceNextNoWrap()` without wrapping); `replaceCurrent()` replaces it and keeps the new text selected;
+  `replaceAll()` replaces every match as one change. Each returns `false` when it does nothing.
+- `editor.getSearchState()` gives `{ query, range }` (`null` without the plugin); `editor.getMatchHighlights()` the
+  matches' ranges, in order, so "3 of 12" is the index of the selection among them. Read them on `transaction`.
+- Matches are drawn in `matchClass` (`bg-amber-400/30`) and the selected one in `activeMatchClass`
+  (`bg-amber-400/70`): `search({ matchClass, activeMatchClass })`. `search({ initialQuery, initialRange })` starts
+  with a query.
+
+The find bar is the app's: its fields, keys (Mod-f, Enter, Escape) and where it shows.
 
 ## A block editor
 

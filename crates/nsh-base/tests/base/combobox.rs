@@ -157,6 +157,9 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(
             view()
                 .test_id("elsewhere")
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
                 .w(px(40.0))
                 .h(px(40.0))
                 .on_press(|| {}),
@@ -463,6 +466,10 @@ fn the_input_names_the_highlighted_row_as_its_active_descendant() {
     );
     app.key("down");
     app.see_row(">Ruby");
+    for key in ["home", "end"] {
+        app.key(key);
+        app.see_row(">Ruby");
+    }
     let ruby = app.screen().id("role:option[Ruby]").unwrap();
     app.wait_until("the input naming Ruby", Duration::from_secs(5), |s| {
         s.active_descendant("role:combobox") == Ok(Some(ruby))
@@ -816,6 +823,9 @@ fn NonBmpTitles() -> impl IntoElement {
         .child(
             view()
                 .test_id("elsewhere")
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
                 .w(px(40.0))
                 .h(px(40.0))
                 .on_press(|| {}),

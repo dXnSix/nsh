@@ -773,6 +773,10 @@ impl<'a> Tracer<'a> {
     pub(super) fn report(&mut self, handle: &dyn CallbackHandle) {
         (self.mark)(handle);
     }
+
+    pub(crate) fn mark(&mut self, handle: &dyn CallbackHandle) {
+        (self.mark)(handle);
+    }
 }
 
 impl fmt::Debug for Tracer<'_> {

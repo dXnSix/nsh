@@ -68,6 +68,9 @@ pub(crate) struct NshPlugin {
     /// The Rust modules of the app's nshm its target leaves out, by
     /// specifier, with their package: a static import of one is refused.
     pub(crate) left_out: Arc<std::collections::BTreeMap<String, String>>,
+    /// The specifiers `nsh.json` `"resolve"` `"alias"` replaces: Rolldown's
+    /// resolver applies them, so the builtins below are not refused first.
+    pub(crate) aliased: Arc<std::collections::BTreeSet<String>>,
     /// A split bundle: dynamic imports of chunks call the runtime's chunk
     /// loader (`split.rs`).
     pub(crate) split: bool,
@@ -391,19 +394,31 @@ fn css_animates(css: &str) -> bool {
         }
         piece.split_once(':').is_some_and(|(property, value)| {
             let property = property.trim().trim_start_matches("-webkit-");
-            matches!(property, "animation" | "animation-name") && value.trim() != "none"
+            // `none !important` (a reduced-motion rule) still plays nothing.
+            let value = match value.rsplit_once('!') {
+                Some((value, flag)) if flag.trim() == "important" => value,
+                _ => value,
+            }
+            .trim();
+            matches!(property, "animation" | "animation-name") && value != "none"
         })
     })
 }
 
-/// `logo@2x.png` -> 2.0: the pixel density encoded in the file name.
+/// `logo@2x.png` -> 2.0: the pixel density encoded in the file name; 1
+/// unless it is positive and finite, as `nsh_core::image::density` reads it
+/// (a size divided by 0 is infinite).
 fn density(path: &Path) -> f64 {
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
     match stem.rsplit_once('@').and_then(|(_, d)| d.strip_suffix('x')) {
-        Some(d) => d.parse().unwrap_or(1.0),
+        Some(d) => d
+            .parse()
+            .ok()
+            .filter(|d: &f64| d.is_finite() && *d > 0.0)
+            .unwrap_or(1.0),
         None => 1.0,
     }
 }
@@ -864,15 +879,18 @@ impl Plugin for NshPlugin {
             ))));
         }
         // Rolldown may otherwise replace unsupported Node builtins with browser
-        // shims. These are absent from the reference runtime catalog.
-        if ["events", "assert", "util", "string_decoder", "fs"].contains(&spec)
-            || spec.starts_with("node:")
+        // shims. These are absent from the reference runtime catalog, unless
+        // the app gives one a stand-in with an alias.
+        if !self.aliased.contains(spec)
+            && (["events", "assert", "util", "string_decoder", "fs"].contains(&spec)
+                || spec.starts_with("node:"))
             || spec.starts_with("@nsh/llrt-types/")
             || spec.starts_with("nsh:")
         {
             return Err(self.refuse(format!("{from}nsh has no module `{spec}`")));
         }
-        if self.enforce_design_isolation() && has_extensionless_design_stem(spec)
+        if self.enforce_design_isolation()
+            && has_extensionless_design_stem(spec)
             && let Ok(Ok(resolved)) = cx
                 .resolve(
                     spec,
@@ -910,8 +928,8 @@ impl Plugin for NshPlugin {
             && let Some(hybrid) = self.hybrids.get(spec)
         {
             let tsx = crate::nshm::tsx_exports(&hybrid.entry);
-            let entry = serde_json::to_string(&hybrid.entry_specifier)
-                .expect("hybrid entry path is JSON");
+            let entry =
+                serde_json::to_string(&hybrid.entry_specifier).expect("hybrid entry path is JSON");
             let mut code = format!("export * from {entry};\n");
             if tsx.has_default {
                 code.push_str(&format!("export {{ default }} from {entry};\n"));
@@ -1128,12 +1146,6 @@ impl Plugin for NshPlugin {
                 }));
             }
         }
-        if jsx_module {
-            let rel = self.rel(path);
-            for u in crate::classes::check(args.code, source_type, &self.tailwind.theme) {
-                log::warn!(target: "nsh::build", "{rel}:{}:{}: unknown class `{}`", u.line, u.column, u.class);
-            }
-        }
         // `import.meta.glob` calls become literal imports first.
         let mut searched = Vec::new();
         let globbed = crate::glob::expand(
@@ -1147,7 +1159,6 @@ impl Plugin for NshPlugin {
         let uses_glob = !searched.is_empty();
         self.globs.lock().expect("globs lock").extend(searched);
         let rel = self.rel(path);
-        let prologue = if entry { self.prologue() } else { None };
         let mut points = Vec::new();
         let specifier = covered
             .as_ref()
@@ -1171,10 +1182,17 @@ impl Plugin for NshPlugin {
             instrumentation,
             Some(&rel),
             &self.modules,
+            // A JSX module's classes, checked on its one parse.
+            jsx_module.then_some(&self.tailwind.theme),
         )
         .map_err(|detail| self.fail(path, &detail))?;
         if let (Some((coverage, path)), Some(specifier)) = (covered, specifier) {
             coverage.add(specifier, &path, &points);
+        }
+        if !compiled.unknown_classes.is_empty() {
+            for u in &compiled.unknown_classes {
+                log::warn!(target: "nsh::build", "{rel}:{}:{}: unknown class `{}`", u.line, u.column, u.class);
+            }
         }
         if !compiled.destructured.is_empty() {
             for d in &compiled.destructured {
@@ -1596,6 +1614,25 @@ mod tests {
         );
     }
 
+    /// A file name's `@<n>x` is a density only when positive and finite, as
+    /// the core reads it; else the image is sized at its pixels. Dividing
+    /// by 0 wrote `width: inf` into the image module.
+    #[test]
+    fn a_density_suffix_that_is_not_positive_leaves_the_size_in_pixels() {
+        for suffix in ["0", "-2", "inf", "nan"] {
+            let file = format!("flag@{suffix}x.png");
+            let dir = app("badscale", &file, &[(&file, (40, 30))]);
+            let bundle = bundled(&dir);
+            let code = bundle.code.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                code.contains("size: { width: 40, height: 30 }"),
+                "{file}: {}",
+                bundle.code
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn variant_probe_leaves_an_nx_import_as_it_was() {
         let dir = app(
@@ -1774,6 +1811,8 @@ mod tests {
             r#"<rect class="animation" width="5" height="5" style="fill: red"/>"#,
             r#"<rect id="animate" width="5" height="5"/>"#,
             r#"<rect width="5" height="5" style="animation: none"/>"#,
+            "<style>@media (prefers-reduced-motion: reduce) { rect { animation: none !important } }</style>",
+            r#"<rect width="5" height="5" style="animation-name: NONE ! important"/>"#,
         ] {
             assert!(warnings(still).is_empty(), "{still}");
         }

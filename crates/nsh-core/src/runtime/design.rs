@@ -3582,7 +3582,10 @@ mod format_tests {
             hit_width: 120.0,
             hit_height: 140.0,
         };
-        let lines = collect_report_lines(&mut told, &[(&window, &extra, None, &[popup.clone()])]);
+        let lines = collect_report_lines(
+            &mut told,
+            &[(&window, &extra, None, std::slice::from_ref(&popup))],
+        );
         assert_eq!(lines.len(), 1);
         let popups = lines[0]["surface"]["popups"]
             .as_array()
@@ -3601,8 +3604,11 @@ mod format_tests {
 
         // Identical popup emits nothing.
         assert!(
-            collect_report_lines(&mut told, &[(&window, &extra, None, &[popup.clone()])])
-                .is_empty()
+            collect_report_lines(
+                &mut told,
+                &[(&window, &extra, None, std::slice::from_ref(&popup))]
+            )
+            .is_empty()
         );
 
         // Changing hit rect emits a fresh surface line.

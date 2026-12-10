@@ -89,6 +89,20 @@ written for it. Updating TypeScript is a change of the version
 and the integrities (`npm view @typescript/typescript-<os>-<arch>@<version> dist.integrity`). The distribution
 (`cargo xtask dist`) does not ship the compiler: it is 24 MB per platform and most runs of `nsh` never check types.
 
+### `nsh check --format json`
+
+`main.rs` turns collecting on before `run` (`check::collect`) and prints the report after it (`check::finish`), so whatever
+stops the check, a manifest `read_config` refuses or a crate Cargo cannot build, still ends as one JSON document on
+stdout (`nsh-error`, with `ui::with_details`: Cargo's output). While collecting, `ui::warn` keeps its lines
+(`ui::capture_warnings`) instead of printing them: the warnings no check names itself (the manifest's) become
+`nsh-warning`. The source checks report through `check::warning`, which builds a diagnostic with its own code and
+position in a report and prints the same line otherwise; unknown classes come from `nsh_bundler::unknown_classes`
+(file, line, column, class), which `unknown_class_warnings` formats for builds. `tsc` runs in the app's directory
+(`-p . --noEmit --pretty false`, its output captured, not shown) so its files are relative to the same root as the other
+diagnostics; `check::tsc_diagnostics` reads its `file(line,col): error TS1234: message` lines and their indented
+continuation lines. A `tsc` that fails with no line of its own becomes one `tsc` diagnostic with its output. The codes
+are part of the command's contract (`website/docs/cli.md`): add codes, never rename one.
+
 ### `nsh theme`
 
 `crates/nsh-cli/src/theme.rs` (user docs: `website/docs/cli.md`, "nsh theme") calls the theme format's one
@@ -216,7 +230,10 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   imported and the UI sets' crates ship (`DevServer::serve_files`, by name, any type), and from the app's directory only
   media files (images, fonts, audio, video by extension) outside hidden directories, `.nsh`, `node_modules` and
   `target`, also after following links (`asset_in_root`); sources, `nsh.json`, `.env`, JSON and other files return
-  404. `/ws` takes native hosts (no `Origin`) and the dev server's own web page: a browser's `Origin` must be
+  404. Files go out as they are read from disk (`crates/nsh-dev/src/range.rs`, 64 KiB at a time), whole or by one
+  byte range (`Range: bytes=…`, 206), as media players (AVFoundation's) read them; `SiteServer` answers with the same
+  reader, and sends a precompressed copy (`.br`, `.gz`) only for a whole file.
+  `/ws` takes native hosts (no `Origin`) and the dev server's own web page: a browser's `Origin` must be
   `http(s)://` plus the request's `Host`, an IP address or `localhost` (`allowed_origin`), so another page open in a
   browser, even on loopback or under a name rebound to this machine, gets 403. Every other path (`/bundle.js`,
   `/assets/…`, the web host's page and files) takes only a `Host` that is an IP address or `localhost`
@@ -304,9 +321,13 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   it). The script is an ES module importing `nsh:hot` and the namespaces of the native modules the app imports statically, for the
   factories' `require`. Native `import()` expressions load on demand, so a platform branch can select its host's APIs;
   the full import catalog still checks that the host serves every required UI set. An edit importing a native module the running script did not makes the host reload. After a
-  rebuild the CLI compares the chunks with the last good build and publishes a patch (`ServerMessage::Patch`, protocol
-  v2) before the full bundle; hosts running the patch's base apply it in place (`EngineControl::hot_update`,
-  ~0.2–0.5ms) and otherwise load the bundle. The runtime runs the changed modules again, plus the importers of modules
+  rebuild the CLI compares the chunks with the last build whose update went out and publishes a patch
+  (`ServerMessage::Patch`, protocol v2) before it compiles the full bundle's bytecode (`DevServer::publish_hot`): hosts
+  running the patch's base apply it in place (`EngineControl::hot_update`, ~0.2–0.5ms) while it compiles, and the others
+  load the bundle that follows. A build whose script is the same as the last one's (a save that changes nothing, a
+  fix undoing a broken edit) keeps that bytecode; its patch (`true`) still clears the hosts' build error. When the
+  bytecode does not compile, the patch went out already: the build's error is shown and the next build's patch
+  applies to it. The runtime runs the changed modules again, plus the importers of modules
   that do not accept their own updates, up to the entry. The bundler's hot transform (`crates/nsh-bundler/src/hot.rs`,
   before the JSX is compiled) wraps top-level components (capitalized functions whose body has JSX) in stable proxies
   keyed by module and name, with a signature of their code plus the module's other code: a proxy is a memo over a
@@ -434,7 +455,7 @@ the span around them), found by their characters (`text:`, a bare string) and pr
 the events go to the span's node; they are not texts of their own (`texts()` lists the text view's).
 `Screen::span_style` reads the resolved style of characters a selector names (`id:<testID>` a nested text's test id,
 `text:<text>` where the text reads it), the first character's, including a nested text's background, its resolved line height and letter spacing (points) and the `fontFamily` it was given. `app.spanStyle`
-returns that style; on a real host the agent's model answers it (`TestStep::SpanStyle`, a `protocol::SpanStyle`). `Screen::view_style` reads a view's last `ViewStyle` mount item: `backgroundColor` (absent when transparent), its own `opacity`, and `effectiveOpacity` (multiplied through its ancestors); `app.viewStyle` returns it, or null when nothing matches (`TestStep::ViewStyle`). `Screen::layout` and `Screen::accessibility` read `layout_nodes()` (bounds, hidden, clipped by an ancestor that clips) and the role, label and state the screen keeps for each view; `app.layout` and `app.accessibility` return them (`TestStep::Layout`, `TestStep::Accessibility`). It is the value the app set, so an animation reads as its end value, and backgrounds a platform paints itself are not in it. A span's test id is listed on its block's text (`AttributedText::test_ids`). Setting the id
+returns that style; on a real host the agent's model answers it (`TestStep::SpanStyle`, a `protocol::SpanStyle`). `Screen::view_style` reads a view's last `ViewStyle` mount item: `backgroundColor` (absent when transparent), its own `opacity`, `effectiveOpacity` (multiplied through its ancestors), `cornerRadii`, and `borderWidths` with `borderColors` (each absent when the view has none); `app.viewStyle` returns it, or null when nothing matches (`TestStep::ViewStyle`). `Screen::layout` and `Screen::accessibility` read `layout_nodes()` (bounds, hidden, clipped by an ancestor that clips) and the role, label and state the screen keeps for each view; `app.layout` and `app.accessibility` return them (`TestStep::Layout`, `TestStep::Accessibility`). It is the value the app set, so an animation reads as its end value, and backgrounds a platform paints itself are not in it. A span's test id is listed on its block's text (`AttributedText::test_ids`). Setting the id
 later updates the block's metadata and remounts its existing final layout, including fitted font sizes, without
 preparing or laying out the text again or reporting `onTextLayout`. Empty spans have no first character:
 queries report an error, including bare selectors whose test id matches an empty span. Steps acting on a view are strict, as Playwright's: the matches
@@ -490,7 +511,13 @@ views that report it:
   a `MouseLeave` or `Blur` (`Screen::taken_out`), as a removed DOM element: JS may keep a removed view alive
   (a cycle through its ref) after its component is gone;
 - `right_click`, `choose_menu_item`, `close_menu` (`headless/menus.rs`): on a desktop environment the match, or the
-  nearest view around it listening, hears `ContextMenu`; the menu the app then shows (`Menu.popup`,
+  nearest view around it listening, hears `ContextMenu`, picked as the platform picks it. macOS, Windows and Linux
+  walk up to the root of the match's window only (`Screen::right_click_target`, with
+  `nsh_core::input::context_menu_target`): outside the overlays watching presses shown in that window, the root hears
+  it whether it listens or not, and the click only closes them (`ContextMenuTarget::Dismiss`). The web and a terminal
+  send it to the nearest view listening (`Screen::context_menu_listener`, as `nsh.js`'s `contextMenu`), whose
+  `onContextMenu` the core skips when the click closes an overlay. The context menu the keyboard asks for (Shift+F10
+  on the web and Linux) goes to that view too, as on every platform. The menu the app then shows (`Menu.popup`,
   `DesktopCommand::PopupMenu`) is the model's (`Screen::menu`, read through `menu.rs`: its actions by label, a
   submenu's as `"Share > Mail"`) until it is chosen from (the root hears `Menu` with the action's id, then
   `Menu { closed }`) or closed;
@@ -660,7 +687,8 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
   before are handled (`EngineControl::work_counts`): ops applied, commits and their mount items (`Core::commit`),
   layouts computed rather than taken from a cache (`LayoutTree::computed`) and texts the text engine measured
   (`MeasureCache::measures`, which no clearing resets). They are always counted, an add each, so a test reads them
-  without turning anything on; a driver on a real platform does not have them (`headless_only`);
+  without turning anything on. The Rust `WorkCounts` also counts the layout, text and class style cache hits and the
+  list cells handed out to bind (`app.workCounts()` does not carry these yet); a driver on a real platform does not have them (`headless_only`);
 - the platform has no eyedropper (`Environment::screen_color` false) until a Rust test calls
   `Headless::on_screen_color(color)`: then `Command::PickScreenColor` is answered with `onScreenColor`, that color (or
   none, a cancel);
@@ -870,8 +898,8 @@ development session the engine keeps its content culling (`Model::engine_started
 setup). So the steps see the views the app made, and a row far down a long list is found after a `scroll`. A model
 in a development session sees reloads: `Model::engine_started` gives a restarted engine a fresh `Screen` that keeps
 the viewport and system bar (`Screen::restarted`). It keeps the latest 64 errors for the next step (`KEPT_ERRORS`),
-since no step may look for hours. The macOS (AppKit), Linux (GTK), Windows and GPUI hosts take attached steps. The others
-say `attach: false` and are listed as taking none; the web page's hello has no `attach`. The cost is the model's: each
+since no step may look for hours. The macOS (AppKit), Linux (GTK), Windows, GPUI and iOS hosts take attached steps. The
+others say `attach: false` and are listed as taking none; the web page's hello has no `attach`. The cost is the model's: each
 batch applied to a `Screen` once more on the main thread, in development hosts only.
 
 The host's side is `nsh_testing::agent` (feature `agent`: no QuickJS, no network; the dev hosts link it). Its
@@ -927,9 +955,11 @@ finite transition rather than its first frames. Screenshots come back as base64 
 on graphical targets, versioned UTF-8 Cell JSON on `tui`. The test's side saves them, as the host may run on another machine. `app.window(id)`'s steps (`TestStep::WindowState`, `PressWindowClose`, `WindowScreenshot`) name a window of the app by its id; the agent finds its root node in the model (`Scene::window_root`) and asks the platform (`Native::window_state`, `press_window_close`, `window_screenshot`), and `Native::target_window` names the window each step on a view acts in. Their defaults name the first app window (or no window), so a platform starts with the app's declared windows and adds `Window.open`'s. `open`'s manual clock reaches the host in the
 test's setup (`TestEnvironment::clock`, its start in Unix milliseconds): `Model::set_up_engine` starts the engine on
 `Clock::manual(start).with_frames()`, and the host hands the started engine back (`Model::engine_started`). The
-test's `clock` steps are `TestStep::Clock` (`ClockChange::RunFor`, `FastForward`, `SetSystemTime`; the web's
-`SceneQuery::Clock`, after which the page pumps its engine), which `Model::move_clock` takes as the headless driver
-does, through `EngineControl::advance_clock`; `wait` moves the clock by its time too (`driver.rs`'s `Remote`), and
+test's `clock` steps are `TestStep::Clock` (`ClockChange::RunFor`, `FastForward`, `SetSystemTime`, `Pause`, `Resume`;
+the web's `SceneQuery::Clock`, after which the page pumps its engine), which `Model::move_clock` takes as the headless
+driver does, through `EngineControl::advance_clock` (`Pause` and `Resume` through `EngineControl::hold_clock`: held, the
+display's frames no longer move the clock, and a frame the app asks for waits for the test's next move of it); `wait`
+moves the clock by its time too (`driver.rs`'s `Remote`), not while held, and
 the agent's waits move it as the headless driver's do: `TestStep::WaitFor` a frame (16 ms) at a time between its
 looks (`Agent::next_frame`: `Scene::move_clock`, then `FRAME_LOOK`, 2 ms, for a batch), by its timeout at most,
 failing once as much real time passed too, and `waitUntil` takes `TestStep::NextFrame` between calls of its
@@ -939,7 +969,9 @@ clock that moves with frames (`Clock::moves_with_frames`) is the display's pace 
 platform shows moves it to a frame after the last (`nsh_core::time::FRAME`, 1/60 s) before it runs, and while the
 engine moves it (`Driver::advance` with `frames`) the frames the app waits for run on the way, a frame apart, as a
 headless display's do; the platform's own animations run in real time, as do stubbed responses' delays (the test's
-side holds them, outside the app's clock). `open`'s locale, reduced motion and safe area, when it gives them (a
+side holds them, outside the app's clock). While a test holds the clock (`Scene::clock_held`) the agent's waits move it no more, and settling does not wait for the animations, which stand: on Windows the
+surface times them by the engine's clock meanwhile (`Surface::clock`), and lets them go on from where they stood once
+the hold ends (`Model::take_release`); the other platforms answer `clock.pause` with an error. `open`'s locale, reduced motion and safe area, when it gives them (a
 default value too: `Launch` keeps them optional, so a test's `reducedMotion: false` or zero insets hold on a device
 set otherwise), reach the
 host in the test's setup (`TestEnvironment`, `DevServer::set_test_environment`) and its engine pins them
@@ -1404,11 +1436,32 @@ for the release runner in both. The test runner links QuickJS, so the first `nsh
 
 Builds that link nothing of the app's own (`rust_app.rs`):
 
+- An app with no `"rust"` whose Rust nshm are all ones the prebuilt macOS development host serves (`runtime_nshm.rs`:
+  nsh's own `nsh-extra`, and `nsh-icon` from crates.io at the major version the host links) builds nothing for
+  `nsh run` / `nsh dev --target macos`: the distribution's host is built with its `nshm` feature (`nsh-extra` with
+  every module, `nsh-icon`'s `<Icon>`), and `nsh` asks it for their sets (`nsh-macos-host --describe-nshm`), keeping
+  only the `nsh-extra` modules of the features the app turns on. `nsh package --target macos` on Apple silicon takes
+  the same path when the prebuilt release runner has them as parts: `nsh-macos-app`'s `nshm` feature reaches each
+  `nsh-extra` module through a gate (`nsh_part_extra_<module>`) and `nsh-icon` through `nsh_part_icon`, the link kit
+  relinks the runner with only the modules the app turns on (and `<Icon>` when it has `nsh-icon` or an icon set), and
+  the kit's `nshm.json` (`nsh-extra`'s `[package.metadata.nsh]`, written by `cargo xtask dist`) gives the
+  `Info.plist` keys and entitlements of those features, merged as Cargo's metadata would be. A host or runner of
+  another nsh version, a fork of either nshm, any other Rust nshm, the other targets and `--arch x86_64|universal` take
+  the builds below. A CLI run from a checkout builds its own host (with `nshm`) unless `NSH_RUNTIME` points at a
+  prebuilt one.
 - An app whose Rust is installed nshm only (no `"rust"`, a released nsh) builds in a workspace shared by every app with
   the same nshm, `~/.nsh/builds/<fingerprint>` (`shared_workspace`: this nsh, the nshm with their features, `unify`, the
   Apple minimums). Its dev profile is a release build (`opt-level = 3`, no debug assertions or overflow checks,
   line tables, not incremental), and `nsh run --release` uses that development host too: one build of an nshm. A build no app used for 30 days is removed when a new one starts; the app's
-  own old `.nsh/rust` is removed.
+  own old `.nsh/rust` is removed. All of them build in one target directory (`~/.nsh/target`, `RustApp::target_dir`),
+  so a new fingerprint reuses the third-party units it shares with an earlier one; what a new nsh rebuilds is
+  `nsh-core`'s dependents and the nshm. Each build keeps `inputs.json` (`SharedInputs`), and a new one says which
+  input changed since the closest earlier build of the same nshm (nsh, an nshm's version or features, the Apple
+  minimums). `nsh add`, `nsh update` and `nsh upgrade` (a released or nightly nsh, not on CI, not with
+  `NSH_PREBUILD=0`) start `nsh prebuild` in the background for the app in the current directory (log:
+  `~/.nsh/builds/prebuild.log`): the describing program and this machine's development host, holding
+  `.prebuild.lock` in the build; `nsh run` waits on that lock instead of building beside it. Design and the longer-term
+  options (prebuilt SDK, native-module ABI): nsh-docs `dev/nshm-builds.md`.
 - Every generated workspace builds the crates the app does not write (`[profile.dev.package."*"]`) optimized; the
   app's crates and nsh's crates from a checkout stay at `opt-level = 0` with full debug info.
 - When a command builds no `dev` host, runner or headless runner for this machine to share a build with (packages for

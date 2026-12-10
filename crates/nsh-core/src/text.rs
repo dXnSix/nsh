@@ -12,9 +12,9 @@ use crate::{
     geometry::{Bounds, Point, Points, Size, point, px, size},
     ops::{EventMask, NodeId},
     style::{
-        Color, DecorationStyle, EllipsizeMode, FontFamily, FontSmoothing, FontVariant, TextAlign,
-        TextBoxEdge, TextBoxTrim, TextDecoration, TextShadow, TextStyle, TextTransform,
-        VerticalAlign,
+        Color, DecorationStyle, EllipsizeMode, FontFamily, FontFeatureSettings, FontSmoothing,
+        FontVariant, TextAlign, TextBoxEdge, TextBoxTrim, TextDecoration, TextShadow, TextStyle,
+        TextTransform, VerticalAlign,
     },
 };
 
@@ -54,6 +54,8 @@ pub struct ResolvedTextStyle {
     pub transform: TextTransform,
     /// OpenType features (`fontVariant`).
     pub font_variant: FontVariant,
+    /// Explicit OpenType features, overriding variant tags.
+    pub font_feature_settings: FontFeatureSettings,
     /// How glyph edges are smoothed. `None` leaves the rendering context's default in place.
     pub font_smoothing: Option<FontSmoothing>,
     /// The background of the nested text this run is in (drawing only).
@@ -202,6 +204,7 @@ impl Default for ResolvedTextStyle {
             line_height_multiple: 0.0,
             transform: TextTransform::None,
             font_variant: FontVariant(0),
+            font_feature_settings: FontFeatureSettings::default(),
             font_smoothing: None,
             background: None,
             hidden: false,
@@ -254,6 +257,9 @@ impl ResolvedTextStyle {
             underline_offset: style.underline_offset.or(self.underline_offset),
             transform: style.transform.unwrap_or(self.transform),
             font_variant: style.font_variant.unwrap_or(self.font_variant),
+            font_feature_settings: style
+                .font_feature_settings
+                .unwrap_or(self.font_feature_settings),
             font_smoothing: style.font_smoothing.or(self.font_smoothing),
             background: self.background,
             hidden: self.hidden,
@@ -300,6 +306,7 @@ impl ResolvedTextStyle {
             && self.italic == other.italic
             && self.letter_spacing == other.letter_spacing
             && self.font_variant == other.font_variant
+            && self.font_feature_settings == other.font_feature_settings
     }
 }
 
@@ -632,6 +639,9 @@ fn is_emoji_presentation(c: &str) -> bool {
 
 /// The length of `s` in UTF-16 units.
 fn utf16_len(s: &str) -> u32 {
+    if s.is_ascii() {
+        return s.len() as u32;
+    }
     s.chars().map(|c| c.len_utf16() as u32).sum()
 }
 
@@ -786,6 +796,7 @@ impl AttributedText {
             && a.font_family == b.font_family
             && a.italic == b.italic
             && a.font_variant == b.font_variant
+            && a.font_feature_settings == b.font_feature_settings
     }
 
     /// The largest clamped font size across spans (`14 pt` when empty) and
@@ -888,6 +899,65 @@ impl AttributedText {
             }
         });
         out
+    }
+
+    /// The UTF-16 length of [`Self::copied_text`] for `range`, without
+    /// allocating an intermediate `String`.
+    pub(crate) fn copied_utf16_len(&self, range: Range<u32>) -> u32 {
+        if range.start >= range.end {
+            return 0;
+        }
+        if !self.has_hidden() && self.copy_texts.is_empty() {
+            if self.text.is_ascii() {
+                let len = self.text.len() as u32;
+                let end = range.end.min(len);
+                let start = range.start.min(end);
+                return end - start;
+            }
+            let mut total = 0u32;
+            let mut at = 0u32;
+            for c in self.text.chars() {
+                let width = c.len_utf16() as u32;
+                let next = at + width;
+                if next > range.end {
+                    break;
+                }
+                if next > range.start && c != ATTACHMENT_CHAR {
+                    total += width;
+                }
+                at = next;
+            }
+            return total;
+        }
+        let mut total = 0u32;
+        if self.copy_texts.is_empty() {
+            self.each_shown(range, |s, _| {
+                total += if s.is_ascii() {
+                    s.len() as u32
+                } else {
+                    s.chars()
+                        .filter(|&c| c != ATTACHMENT_CHAR)
+                        .map(|c| c.len_utf16() as u32)
+                        .sum::<u32>()
+                };
+            });
+            return total;
+        }
+        let mut copies = self.copy_texts.iter().peekable();
+        self.each_shown(range, |s, mut at| {
+            for c in s.chars() {
+                if c == ATTACHMENT_CHAR {
+                    while copies.next_if(|t| t.index < at).is_some() {}
+                    if let Some(copy) = copies.next_if(|t| t.index == at) {
+                        total += utf16_len(&copy.text);
+                    }
+                } else {
+                    total += c.len_utf16() as u32;
+                }
+                at += c.len_utf16() as u32;
+            }
+        });
+        total
     }
 
     /// The characters of the UTF-16 range `range` as an HTML fragment, for
@@ -1338,6 +1408,7 @@ impl AttributedText {
             strut.font_family,
             strut.italic,
             strut.font_variant,
+            strut.font_feature_settings,
         )
             .hash(&mut h);
         (
@@ -1350,7 +1421,13 @@ impl AttributedText {
         (self.max_lines, self.ellipsize, self.no_wrap).hash(&mut h);
         for s in &self.spans {
             (s.start, s.end, s.style.font_weight).hash(&mut h);
-            (s.style.font_family, s.style.italic, s.style.font_variant).hash(&mut h);
+            (
+                s.style.font_family,
+                s.style.italic,
+                s.style.font_variant,
+                s.style.font_feature_settings,
+            )
+                .hash(&mut h);
             s.style.font_size.0.to_bits().hash(&mut h);
             s.style.line_height.0.to_bits().hash(&mut h);
             s.style.letter_spacing.0.to_bits().hash(&mut h);
@@ -1433,6 +1510,18 @@ impl TextOptions {
     }
 }
 
+/// One text of a [`TextEngine::prepare_batch`]: what
+/// [`TextEngine::prepare_with`] takes.
+#[derive(Clone, Copy)]
+pub struct PrepareRequest<'a> {
+    /// The text.
+    pub text: &'a AttributedText,
+    /// How its attachments align.
+    pub alignments: &'a AttachmentAlignments,
+    /// The block's options.
+    pub options: &'a TextOptions,
+}
+
 /// The platform text engine (CoreText, Android `StaticLayout`, ...).
 ///
 /// All methods run on the engine thread, so implementations must not touch
@@ -1470,6 +1559,25 @@ pub trait TextEngine {
         self.prepare_aligned(text, alignments)
     }
 
+    /// Prepares several texts, in order ([`Self::prepare_with`] each): the
+    /// new texts of a layout, before it measures any, when the engine
+    /// [`prepares_in_batches`](Self::prepares_in_batches). An engine whose
+    /// preparation can run on several threads at once overrides it.
+    fn prepare_batch(&self, texts: &[PrepareRequest<'_>]) -> Vec<Self::Prepared> {
+        texts
+            .iter()
+            .map(|t| self.prepare_with(t.text, t.alignments, t.options))
+            .collect()
+    }
+
+    /// Whether a layout prepares the texts it has never laid out all at
+    /// once with [`Self::prepare_batch`] before measuring, rather than each
+    /// on its first measurement. Worth it where preparing (shaping) is the
+    /// bulk of a text's cost and can run in parallel.
+    fn prepares_in_batches(&self) -> bool {
+        false
+    }
+
     /// Size of the prepared text with an optional maximum width.
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points>;
 
@@ -1487,6 +1595,14 @@ pub trait TextEngine {
     /// text style, including when a glyph comes from a fallback font.
     fn uniform_input_line_height(&self) -> bool {
         false
+    }
+
+    /// Whether the editable input's native text honors explicit OpenType
+    /// feature settings. If not, the core measures its value and field
+    /// sample without them, while still allowing them on the placeholder.
+    #[doc(hidden)]
+    fn supports_input_font_features(&self) -> bool {
+        true
     }
 
     /// Whether each line takes all that fits and [`TextEngine::measure`]'s
@@ -1600,6 +1716,14 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
         (**self).prepare_with(text, alignments, options)
     }
 
+    fn prepare_batch(&self, texts: &[PrepareRequest<'_>]) -> Vec<Self::Prepared> {
+        (**self).prepare_batch(texts)
+    }
+
+    fn prepares_in_batches(&self) -> bool {
+        (**self).prepares_in_batches()
+    }
+
     fn breaks_lines_greedily(&self) -> bool {
         (**self).breaks_lines_greedily()
     }
@@ -1610,6 +1734,10 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
 
     fn uniform_input_line_height(&self) -> bool {
         (**self).uniform_input_line_height()
+    }
+
+    fn supports_input_font_features(&self) -> bool {
+        (**self).supports_input_font_features()
     }
 
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -2309,6 +2437,18 @@ pub(crate) struct MeasureCache {
     /// How many times the text engine measured a text, which no clearing
     /// resets ([`crate::WorkCounts::text_measures`]).
     pub(crate) measures: u64,
+    /// How many text measurements the node or this cache held
+    /// ([`crate::WorkCounts::text_cache_hits`]).
+    pub(crate) hits: u64,
+    /// Whether the text engine's work is timed (`Core::set_phase_timing`).
+    pub(crate) timing: bool,
+    /// The text engine's time since the last commit phase took it, while
+    /// [`MeasureCache::timing`] (`core/phases.rs`).
+    pub(crate) typeset: std::time::Duration,
+    /// Layout nodes whose `TextContext::prepared` was populated during this
+    /// commit and should be released once `flush_text` finishes laying out
+    /// (unless a live resize is under way).
+    pub(crate) prepared_layouts: Vec<taffy::NodeId>,
 }
 
 impl Default for MeasureCache {
@@ -2321,6 +2461,10 @@ impl Default for MeasureCache {
             resizing: None,
             lines: Vec::new(),
             measures: 0,
+            hits: 0,
+            timing: false,
+            typeset: std::time::Duration::ZERO,
+            prepared_layouts: Vec::new(),
         }
     }
 }
@@ -2330,6 +2474,26 @@ impl MeasureCache {
     /// The most line heights [`MeasureCache::learn_line`] keeps; a text in
     /// another style is estimated as before.
     const LINES: usize = 32;
+    /// Retained capacity ceiling for [`Self::prepared_layouts`] between
+    /// commits so a large initial mount does not keep a large scratch buffer.
+    pub(crate) const PREPARED_SCRATCH_CAP: usize = 256;
+
+    /// Records a layout node whose `TextContext::prepared` was created during
+    /// this commit, so `Core::flush_text` can release it once layout finishes.
+    #[inline]
+    pub(crate) fn record_prepared(&mut self, layout: taffy::NodeId) {
+        if self.resizing.is_none() {
+            self.prepared_layouts.push(layout);
+        }
+    }
+
+    /// Clears [`Self::prepared_layouts`] and trims oversized scratch capacity.
+    pub(crate) fn clear_prepared(&mut self) {
+        self.prepared_layouts.clear();
+        if self.prepared_layouts.capacity() > Self::PREPARED_SCRATCH_CAP {
+            self.prepared_layouts.shrink_to(Self::PREPARED_SCRATCH_CAP);
+        }
+    }
 
     /// The device pixels per point the measurements are rounded to.
     pub(crate) fn pixel_ratio(&self) -> f32 {
@@ -2600,6 +2764,30 @@ mod tests {
         assert_ne!(a.layout_hash(), c.layout_hash());
         assert!(!a.rendering_eq(&c));
         assert!(!a.same_but_colors(&c));
+    }
+
+    #[test]
+    fn font_features_are_part_of_text_measurement_identity() {
+        let style = ResolvedTextStyle {
+            font_feature_settings: FontFeatureSettings::new(&[(*b"tnum", 1), (*b"liga", 0)])
+                .unwrap(),
+            ..Default::default()
+        };
+        let mut a = AttributedText::default();
+        a.push("123", style);
+        a.paragraph_strut = Some(style);
+        let mut b = a.clone();
+        b.spans[0].style.font_feature_settings =
+            FontFeatureSettings::parse("'liga' off, 'tnum'").unwrap();
+        assert!(a.layout_eq(&b));
+        assert_eq!(a.layout_hash(), b.layout_hash());
+        b.spans[0].style.font_feature_settings = FontFeatureSettings::default();
+        assert!(!a.layout_eq(&b));
+        assert_ne!(a.layout_hash(), b.layout_hash());
+        b = a.clone();
+        b.paragraph_strut.as_mut().unwrap().font_feature_settings = FontFeatureSettings::default();
+        assert!(!a.layout_eq(&b));
+        assert_ne!(a.layout_hash(), b.layout_hash());
     }
 
     #[test]

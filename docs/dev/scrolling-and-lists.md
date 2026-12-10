@@ -40,7 +40,8 @@
   the content is a touchscreen's way to scroll): it scrolls with the wheel, the touchpad, the keyboard and the
   indicator (a scroll bar), and its drags are the app's (pans, responders, text selection). On Linux, Windows and desktop Web, the indicator shows while scrolling or when the pointer reaches its draggable thumb;
   moving over content leaves its visibility and fade timer unchanged. macOS follows the system's scroll-bar
-  visibility preference (`WhenScrolling` suppresses content-hover reveal). `scrollbar={false}` hides the
+  visibility preference (`WhenScrolling` suppresses content-hover reveal, and a press grabs the overlay thumb only
+  while it shows, so a hidden one never takes clicks from the content under it, #5209). `scrollbar={false}` hides the
   indicator on either axis (the platforms' `scroll::config`; on the web `barShown`, in the desktop idiom): a mouse
   without a horizontal wheel moves a horizontal view with Shift + wheel, with the vertical wheel where nothing
   around it scrolls vertically (`scroll_target`), and with the keys. A notched wheel moves as the platform's (at once
@@ -95,7 +96,7 @@
   below the viewport moves nothing; Rust components: `ListLayout::follow_end`, on their own lists and the lists they place; with
   `animated` (`ListLayout::follow_end_animated`), a step of the end of a quarter viewport or more at once is left to an
   animated scroll to the end, pinned like `scrollToEnd({ animated: true })` so `follow_pin` retargets it as the content
-  goes on growing and the user's drag ends it; smaller steps, and every step while that scroll is in flight, are not
+  goes on growing and the user's drag ends it; smaller steps, a step of the list's own resize (`ListState::resized`: its cells' cross size or its viewport changed, rows reflowing), and every step while that scroll is in flight, are not
   `anchor_end`'s, `ListState::take_animated_end`), `alignment` (`bottom`, GPUI's `ListAlignment::Bottom`: rows in reading order, opens at the end with no scroll command to pin, follows it within `follow_end` or a point's rounding, `ListState::anchor_end`; it waits for an appended last row's measurement the window will reach, so one scroll lands on its real size; short content lies at the bottom, `ListState::leading`), `stickyHeaderIndices` (one column, not inverted) + `stickyHeaderOffset` (where they stick: the core subtracts a number from the sticky ranges, so platforms pin as they do without one; an animated node rides along in `StickyCell::offset`, `ListState::sticky_node`, and the platforms add its value as they pin), `header` /
   `footer` / `empty` / `separator` (a component, called once and untracked, or an element; a signal or memo, as `<If>` and `<Each>` are, is the slot's insert's to track: `slot` in `nsh-js` `list.rs`, `web/browser/list.js`), `contentStyle`
   (padding and gaps, numbers; `alignItems`: `stretch` (default), `flex-start`, `center` or `flex-end` on the cross axis) /
@@ -139,6 +140,12 @@
   in one cell at most, so its elements exist once: a cell whose row went shows the row now at its old index, unless
   that row came there with its own cell; then a component's list lets its content go before it reads there, and it is
   the first cell a new row takes.
+- **Hidden lists**: a list under `display: none`, on it or on any view above it, is not updated (`Core::update_list`
+  returns at `Core::displays_none`): it keeps its window, its bound cells and its rows' sizes until it shows again.
+  `displays_none` looks across layout roots, as a page of a navigation stack is one: tabs that keep their stacks
+  mounted hide the stack, and its pages are laid out at the hidden stack's size of none. Updated there, a list would
+  take that for its viewport and width, let its cells go and measure its rows at no width (a row as tall as a share
+  of its width, a picture's, at none), and keep those sizes once the tab shows again.
 - **Kept rows**: a row holding the keyboard focus, an open overlay (a row's menu or popover; not a hint) or an end of
   a text selection stays bound wherever the list scrolls, so the field keeps the focus and the menu stays open
   (`Core::sync_kept`, each commit before the lists update). Once none is left in it, the row is recycled as any other.

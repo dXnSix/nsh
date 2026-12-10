@@ -2932,10 +2932,7 @@ fn lerp(a: Color, b: Color, t: f32) -> Color {
     let (a, b) = (a.to_srgb_u32(), b.to_srgb_u32());
     let mut out = 0u32;
     for shift in [24, 16, 8, 0] {
-        let (x, y) = (
-            ((a >> shift) & 0xff) as f32,
-            ((b >> shift) & 0xff) as f32,
-        );
+        let (x, y) = (((a >> shift) & 0xff) as f32, ((b >> shift) & 0xff) as f32);
         out |= ((x + (y - x) * t).round() as u32 & 0xff) << shift;
     }
     Color::from_srgb_u32(out)
@@ -3805,10 +3802,16 @@ mod tests {
             let whole = record(&gfx, &ops, 0, &args, &images, &mut text).unwrap();
             let head = record(&gfx, &ops[..at], 0, &args, &images, &mut text).unwrap();
             let tail = record(&gfx, &ops, at, &args, &images, &mut text).unwrap();
-            assert_eq!(
-                pixels(&gfx, &[&head, &tail]),
-                pixels(&gfx, &[&whole]),
-                "alpha {alpha}, color {color:#010x}"
+            // The tail's clip is a layer: its pixels are rounded to 8 bits
+            // before they blend over the head's, where the whole drawing
+            // blends first. A half-covered pixel is then a step apart on a
+            // hardware device (127 and 128), and the same on WARP.
+            let (halves, whole) = (pixels(&gfx, &[&head, &tail]), pixels(&gfx, &[&whole]));
+            let apart = halves.iter().zip(&whole).map(|(a, b)| a.abs_diff(*b));
+            let apart = apart.max().unwrap_or(0);
+            assert!(
+                apart <= 1,
+                "alpha {alpha}, color {color:#010x}: {apart} apart"
             );
         }
         // At zero the transparent stroke paints nothing; the later stroke
@@ -4301,7 +4304,9 @@ mod tests {
         for i in 0..48u16 {
             let y = 2.0 + f32::from(i);
             only_trail.push(CanvasOp::GlobalAlpha(Num::Slot(i)));
-            only_trail.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))));
+            only_trail.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(
+                0xff0000ff,
+            ))));
             only_trail.push(CanvasOp::FillRect([c(0.0), c(y), c(20.0), c(1.0)]));
         }
         let mut index = DamageIndex::new(&only_trail);

@@ -354,6 +354,12 @@ For that, two choices of the first version change:
   it. TS: `Function`, since TypeScript assigns a class declared with `private constructor()` to no `new (...) => …`
   type. A `JsHandle` tells the same of the object it keeps (`handle.constructor()`), for a token that is a Rust
   class or anything else.
+- **Animated values** (`AnimatedRef`, `AnimatedValue`): a parameter `AnimatedRef` accepts a settable JS
+  `AnimatedValue` (derived `AnimatedNode`s are refused with a `TypeError`) and retains it across calls (`Trace`
+  reports it to QuickJS's collector when unshared); `set` and `stop` queue `AnimationOp`s directly on the core
+  without crossing back into JS, and returning an `AnimatedRef` yields the original JS object. Returning a Rust
+  `AnimatedValue` from a `ModuleCx` or `async` call wraps its native node as a JS `AnimatedValue` whose finalizer
+  drops the Rust handle. TS declares both as `import("nsh").AnimatedValue`.
 - **JS functions** (callbacks), below.
 - **JS objects** Rust keeps (`JsHandle`), below, and **objects implementing a Rust trait** (`#[interface]`), below.
 - **Not in the first version:** events emitted by an instance (`EventTarget`) and iterators. Constructors honor

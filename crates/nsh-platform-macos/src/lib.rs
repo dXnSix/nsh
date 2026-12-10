@@ -33,11 +33,11 @@ mod canvas;
 mod capture;
 mod chrome;
 mod decor;
-mod edit_menu;
 #[cfg(feature = "dev")]
 mod design;
 #[cfg(feature = "dev")]
 pub mod dev;
+mod edit_menu;
 mod file_drop;
 mod file_requests;
 mod focus;

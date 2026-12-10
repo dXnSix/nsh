@@ -452,12 +452,12 @@ pub struct ScreenConfig {
     /// ignores this).
     pub title_align: HeaderTitleAlign,
     /// A transparent header shows its background once the content scrolls
-    /// under it (iOS).
+    /// under it (iOS and Android).
     pub header_background_on_scroll: bool,
     /// The system tab bar leaves while this page is on top.
     pub hides_bottom_bar_when_pushed: bool,
     /// The opaque background in the window's color under the page's content
-    /// (the desktops; on by default).
+    /// (the desktops and the web; on by default).
     pub content_background: bool,
     /// Color of the back button and bar buttons.
     pub tint_color: Option<Color>,
@@ -1366,9 +1366,11 @@ mod tests {
 
     #[test]
     fn coalesce_content_size_requests_keeps_only_latest_per_window_across_batches() {
-        use crate::ROOT_ID;
-        use crate::desktop::{DesktopCommand, WindowRequest};
-        use crate::geometry::Points;
+        use crate::{
+            ROOT_ID,
+            desktop::{DesktopCommand, WindowRequest},
+            geometry::Points,
+        };
 
         let make_batch = |id: NodeId, w: Option<f32>, h: Option<f32>| MountBatch {
             items: vec![MountItem::Command {

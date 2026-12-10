@@ -2,9 +2,13 @@
 #[cfg(unix)]
 mod check;
 #[cfg(unix)]
+mod check_json;
+#[cfg(unix)]
 mod design_builds;
 #[cfg(unix)]
 mod dev_idiom;
+#[cfg(unix)]
+mod nshm;
 #[cfg(unix)]
 mod runtime;
 #[cfg(unix)]

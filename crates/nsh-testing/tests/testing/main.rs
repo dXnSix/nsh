@@ -171,7 +171,7 @@ fn selectors_find_one_view_and_steps_act_on_it() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 10);
+    assert_eq!(results.len(), 11);
 }
 
 #[test]
@@ -185,7 +185,7 @@ fn open_sets_the_environment_and_routes_answer_requests() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 16);
+    assert_eq!(results.len(), 17);
 }
 
 #[test]
@@ -390,7 +390,7 @@ fn a_press_fails_on_a_view_another_covers() {
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 5);
+    assert_eq!(results.len(), 9);
 }
 
 #[test]
@@ -399,7 +399,7 @@ fn a_press_tells_an_overlay_where_it_went_down_outside() {
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 7);
 }
 
 #[test]
@@ -447,6 +447,20 @@ fn a_press_reaches_a_view_across_a_scroll_view_s_fold() {
 fn measure_takes_in_the_scrolls_that_keep_a_list_s_rows_in_place() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/scroll-by");
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 1);
+}
+
+#[test]
+fn a_list_in_a_page_of_a_hidden_tab_shows_its_rows_where_they_were() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/hidden-tab-list");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 1);
@@ -611,6 +625,23 @@ fn steps_on_a_manual_clock_return_once_the_app_is_idle() {
     assert_eq!(results.len(), 5);
 }
 
+/// The file `nsh test` runs on the web too (`.github/workflows/rust-app.yml`):
+/// there the wait's clock step runs the engine on the page.
+#[test]
+fn a_navigation_that_lands_while_a_wait_moves_the_clock_reaches_the_wait() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/clock-navigation");
+    // The app's stack is `nsh/base`'s.
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: nsh_testing::compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 8);
+}
+
 #[test]
 fn the_page_s_host_answers_the_apps_tests_open() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/host");
@@ -721,6 +752,15 @@ fn apps_run_under_the_capabilities_their_nsh_json_declares() {
 }
 
 #[test]
+fn download_update_reads_an_abort_signal() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/updater-abort");
+    let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 1);
+}
+
+#[test]
 fn a_stubbed_body_comes_in_parts_on_the_clock_and_stays_open_until_aborted() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/stream");
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
@@ -763,6 +803,17 @@ fn span_styles_follow_id_updates_and_reject_empty_spans() {
 #[test]
 fn view_styles_read_background_and_opacity() {
     let file = todo().parent().unwrap().join("queries/ViewStyles.test.tsx");
+    let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
+fn view_styles_read_corner_radii_and_borders() {
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/ViewStyleBorders.test.tsx");
     let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
     assert_eq!(results.len(), 1);
     assert!(results[0].failure.is_none(), "{:?}", results[0]);
@@ -825,3 +876,36 @@ fn input_targets_report_document_values_and_do_not_edit_covering_fields() {
 }
 
 mod drag;
+
+/// #5306: a child JS moves into a new view inside a `Button` leaves the
+/// button's own children.
+#[test]
+fn a_child_moved_into_a_wrapper_in_a_button_is_laid_out_in_it() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/ReparentInButton.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
+fn data_table_rows_follow_new_arrays_of_kept_and_new_rows() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/DataTableRows.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}

@@ -1018,13 +1018,21 @@ mod tests {
     fn slots_and_gradients_resolve_to_one_color() {
         let mut canvas = CanvasView::new(Arc::default());
         canvas.args = vec![None, Some(AnimationValue::Color(0x11223344))];
-        assert_eq!(canvas.color(&Paint::Slot(1)), nsh_core::Color::from_srgb_u32(0x11223344));
+        assert_eq!(
+            canvas.color(&Paint::Slot(1)),
+            nsh_core::Color::from_srgb_u32(0x11223344)
+        );
         assert_eq!(canvas.color(&Paint::Slot(0)), nsh_core::Color::TRANSPARENT);
         let mut gradient = CanvasGradient::linear(Default::default(), Default::default());
         gradient.stops = [0xff0000ff, 0x00ff00ff, 0x0000ffff]
             .into_iter()
             .enumerate()
-            .map(|(i, color)| (Percentage(i as f32 / 2.0), nsh_core::Color::from_srgb_u32(color)))
+            .map(|(i, color)| {
+                (
+                    Percentage(i as f32 / 2.0),
+                    nsh_core::Color::from_srgb_u32(color),
+                )
+            })
             .collect();
         assert_eq!(
             canvas.color(&Paint::Gradient(Arc::new(gradient))),

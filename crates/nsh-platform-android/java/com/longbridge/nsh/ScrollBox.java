@@ -131,6 +131,8 @@ final class ScrollBox extends FrameLayout implements Node {
     boolean unmounted;
     /** Hear every offset and content size change. */
     final java.util.List<NshScrollListener> hostListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+    /** A transparent navigation header following this scroll view (`headerBackgroundOnScroll`). */
+    java.util.function.IntConsumer headerScrollListener;
     /** A smooth scroll of the host's may still be running. */
     private boolean hostAnimating;
 
@@ -226,6 +228,7 @@ final class ScrollBox extends FrameLayout implements Node {
             removeCallbacks(settled);
             postDelayed(settled, 120);
             if (x != ox || y != oy) for (NshScrollListener l : hostListeners) l.onScroll(x, y, x - ox, y - oy);
+            if (y != oy && headerScrollListener != null) headerScrollListener.accept(y);
         });
         addView(scroller, 0, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         // Built again after this view was placed (its axis changed): Box.place
@@ -274,6 +277,8 @@ final class ScrollBox extends FrameLayout implements Node {
     /** Sticky cells: node ids and their travel (px), from `StickyCells`. */
     private int[] stickyCells = new int[0];
     private float[] stickyStart = new float[0], stickyEnd = new float[0];
+    /** Marked by {@link Mounter} during a batch so {@link #frontSticky} runs once at its end. */
+    boolean stickyDirty;
 
     void setSticky(int[] cells, float[] start, float[] end) {
         for (int old : stickyCells) {
@@ -297,17 +302,31 @@ final class ScrollBox extends FrameLayout implements Node {
         stickyCells = cells;
         stickyStart = start;
         stickyEnd = end;
-        frontSticky();
         pinSticky();
     }
 
     /** Keeps sticky cells above the others (also after new cells arrive). */
     void frontSticky() {
+        stickyDirty = false;
+        int n = stickyCells.length;
+        if (n == 0) return;
+        int count = content.getChildCount();
+        if (count <= 1) return;
+        View[] direct = new View[n];
+        int directCount = 0;
         for (int c : stickyCells) {
             View v = mounter.view(c);
-            if (v != null && v.getParent() == content && content.indexOfChild(v) != content.getChildCount() - 1) {
-                v.bringToFront();
-            }
+            if (v != null && v.getParent() == content) direct[directCount++] = v;
+        }
+        if (directCount == 0) return;
+        int start = count - directCount;
+        boolean alreadyAtEnd = start >= 0;
+        for (int i = 0; alreadyAtEnd && i < directCount; i++) {
+            if (content.getChildAt(start + i) != direct[i]) alreadyAtEnd = false;
+        }
+        if (alreadyAtEnd) return;
+        for (int i = 0; i < directCount; i++) {
+            direct[i].bringToFront();
         }
     }
 

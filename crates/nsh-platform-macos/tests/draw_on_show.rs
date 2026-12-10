@@ -276,9 +276,9 @@ mod macos {
         view.subviews().iter().find_map(|c| find(&c, id))
     }
 
-    /// What clients read of the text in `view`: its value. The text is its
-    /// first accessibility child, which for a plain text drawn as a layer
-    /// (a leaf, in no view hierarchy) is not among its subviews.
+    /// What clients read of the text in `view`: its value (reading through
+    /// `accessibilityChildren` so plain text leaf layers are reached alongside
+    /// child views).
     fn value(view: &NSView) -> Option<String> {
         view.accessibilityChildren()?
             .firstObject()?

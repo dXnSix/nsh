@@ -647,6 +647,23 @@ struct BuildSetup {
     strict_design_isolation: bool,
 }
 
+/// The Tailwind theme classes are checked against: `nsh.json`'s `"tailwind"`
+/// (the default without one), as [`tailwind_setup`] reads it, without its
+/// warnings.
+pub(crate) fn class_theme(dir: &std::path::Path) -> Result<nsh_core::tailwind::Theme, BundleError> {
+    let mut theme = nsh_core::tailwind::Theme::default();
+    if let Ok(text) = crate::app_dir::read(&dir.join("nsh.json")) {
+        let config: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| BundleError::other(format!("nsh.json: {e}")))?;
+        if let Some(tailwind) = config.get("tailwind") {
+            theme = nsh_core::tailwind::Theme::from_json_lenient(&tailwind.to_string())
+                .map_err(|e| BundleError::other(format!("nsh.json: tailwind: {e}")))?
+                .0;
+        }
+    }
+    Ok(theme)
+}
+
 impl Default for BuildSetup {
     fn default() -> Self {
         Self {
@@ -1096,6 +1113,7 @@ async fn bundle_impl(
             natives: natives.clone(),
             preloads: None,
             left_out: Arc::new(resolve.left_out(&modules)),
+            aliased: Arc::new(resolve.alias.iter().map(|(from, _)| from.clone()).collect()),
             modules,
             hybrids,
             names: Default::default(),
@@ -1385,6 +1403,41 @@ impl HotModule {
             "function (module, exports, require) {"
         }
     }
+}
+
+/// A hot module's CommonJS interop with the native modules it imports,
+/// as an ES module's: their default import is the module's own default
+/// object (`process.env` reads its getter).
+///
+/// Rolldown wraps `require` of a module in a `"type": "module"` package in
+/// node mode (`__toESM(x, 1)`), whose default is the whole namespace: the
+/// natives are real ES modules (`HotBundle::script` marks them
+/// `__esModule`), so the flag goes, padded to the same length so that the
+/// module's source map still holds.
+fn native_default_interop(code: &str, native: impl Fn(&str) -> bool) -> String {
+    let mut out = code.to_owned();
+    for line in code.lines() {
+        let line = line.trim_start();
+        let Some(rest) = ["let ", "var ", "const "]
+            .iter()
+            .find_map(|k| line.strip_prefix(k))
+        else {
+            continue;
+        };
+        let Some((name, rest)) = rest.split_once(" = require(\"") else {
+            continue;
+        };
+        let Some(spec) = rest.strip_suffix("\");") else {
+            continue;
+        };
+        if native(spec) {
+            out = out.replace(
+                &format!("__toESM({name}, 1)"),
+                &format!("__toESM({name})   "),
+            );
+        }
+    }
+    out
 }
 
 /// What a rebuild means for a running development bundle.
@@ -1835,13 +1888,8 @@ impl HotCache {
             built
         };
 
-        let stamp = compute_config_stamp(
-            &entry_canon,
-            &app,
-            ui_sets,
-            context,
-            allow_design_modules,
-        );
+        let stamp =
+            compute_config_stamp(&entry_canon, &app, ui_sets, context, allow_design_modules);
         let config_changed = self.config_stamp.as_ref() != Some(&stamp);
         if config_changed {
             self.transform_cache
@@ -2016,21 +2064,10 @@ impl HotCache {
             rolldown::ModuleType::Ts => oxc::span::SourceType::ts(),
             _ => oxc::span::SourceType::mjs(),
         };
-        if matches!(
+        let jsx_module = matches!(
             prev_cached.module_type,
             rolldown::ModuleType::Tsx | rolldown::ModuleType::Jsx
-        ) {
-            for u in crate::classes::check(&source, source_type, &setup.tailwind.theme) {
-                log::warn!(
-                    target: "nsh::build",
-                    "{}:{}:{}: unknown class `{}`",
-                    prev_cached.rel,
-                    u.line,
-                    u.column,
-                    u.class
-                );
-            }
-        }
+        );
         let mut searched = Vec::new();
         let globbed = crate::glob::expand(
             &source,
@@ -2053,8 +2090,19 @@ impl HotCache {
             },
             Some(&prev_cached.rel),
             modules,
+            jsx_module.then_some(&setup.tailwind.theme),
         )
         .map_err(|detail| BundleError::other(format!("{}\n{detail}", prev_cached.rel)))?;
+        for u in &compiled.unknown_classes {
+            log::warn!(
+                target: "nsh::build",
+                "{}:{}:{}: unknown class `{}`",
+                prev_cached.rel,
+                u.line,
+                u.column,
+                u.class
+            );
+        }
         for d in &compiled.destructured {
             log::warn!(
                 target: "nsh::build",
@@ -2467,6 +2515,14 @@ async fn bundle_hot_internal(
             natives: natives.clone(),
             preloads: Some(preloads.clone()),
             left_out: Arc::new(setup.resolve.left_out(&modules)),
+            aliased: Arc::new(
+                setup
+                    .resolve
+                    .alias
+                    .iter()
+                    .map(|(from, _)| from.clone())
+                    .collect(),
+            ),
             modules,
             hybrids,
             split: false,
@@ -2509,6 +2565,10 @@ async fn bundle_hot_internal(
             entry_id = Some(id.clone());
         }
         let (code, awaits) = restore_awaits(&id, &chunk.code)?;
+        let code = {
+            let natives = natives.lock().expect("natives lock");
+            native_default_interop(&code, |spec| natives.contains(spec))
+        };
         let deps = chunk.imports.iter().map(|i| i.to_string());
         imports.insert(
             id.clone(),
@@ -2853,6 +2913,41 @@ mod tests {
         let eager = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
         assert!(matches!(eager.patch(&bundle), HotPatch::Reload));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hot_bundles_give_native_default_imports_in_esm_packages() {
+        let dir = app("hot-esm-package");
+        std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).unwrap();
+        std::fs::write(
+            dir.join("App.tsx"),
+            "import process, { platform } from 'process';\n\
+             import { Buffer } from 'buffer';\n\
+             console.log(process.env, platform, () => import('buffer'), Buffer);",
+        )
+        .unwrap();
+        let bundle = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
+        let (code, _) = bundle.script();
+        assert!(
+            code.contains("let process = require(\"process\")"),
+            "{code}"
+        );
+        assert!(!code.contains(", 1)"), "{code}");
+        assert!(code.contains("__toESM(process)   "), "{code}");
+        assert!(code.contains("import(\"buffer\")"), "{code}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_default_interop_leaves_app_modules_in_node_mode() {
+        let code = "let process = require(\"process\");\n\
+                    process = require_runtime.__toESM(process, 1);\n\
+                    let lib = require(\"./lib.js\");\n\
+                    lib = require_runtime.__toESM(lib, 1);\n";
+        let out = native_default_interop(code, |spec| spec == "process");
+        assert_eq!(out.len(), code.len());
+        assert!(out.contains("__toESM(process)   ;"), "{out}");
+        assert!(out.contains("__toESM(lib, 1);"), "{out}");
     }
 
     #[test]
@@ -3445,6 +3540,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Node's builtins are no modules of nsh; an alias gives one a stand-in.
+    #[test]
+    fn a_node_builtin_takes_its_stand_in_from_an_alias() {
+        let dir = single(
+            "alias-builtin",
+            "import { readFileSync } from \"node:fs\";\n\
+             import { mount, Text } from \"nsh\";\n\
+             mount(() => <Text>{String(readFileSync)}</Text>);\n",
+        );
+        std::fs::write(dir.join("fs-shim.ts"), "export const readFileSync = 1;\n").unwrap();
+        let build = |alias: bool| {
+            let nsh_json = if alias {
+                r#"{ "resolve": { "alias": { "node:fs": "./fs-shim.ts" } } }"#
+            } else {
+                "{}"
+            };
+            std::fs::write(dir.join("nsh.json"), nsh_json).unwrap();
+            bundle(&BundleOptions {
+                entry: dir.join("App.tsx"),
+                ..Default::default()
+            })
+        };
+        let error = build(false).unwrap_err().plain;
+        assert!(error.contains("nsh has no module `node:fs`"), "{error}");
+        build(true).unwrap();
+    }
+
     /// An nshm's Rust module, which `nsh.lock` names: imported natively
     /// where the build's hosts serve it, refused where its target leaves
     /// it out (`nsh.json` `"dependencies"` `"targets"`), unless an alias
@@ -3571,7 +3693,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            crate::classes::check(code, oxc::span::SourceType::tsx(), &setup.theme),
+            crate::classes::check_source(code, oxc::span::SourceType::tsx(), &setup.theme),
             []
         );
         // An app of its own in a directory of another keeps its own.
@@ -4425,7 +4547,7 @@ mod token_variable_classes {
         tokens.insert("theme.radius.card", Token::Number(6.0));
         let mut theme = nsh_core::tailwind::Theme::default();
         theme.set_tokens(&tokens);
-        let unknown: Vec<String> = crate::classes::check(
+        let unknown: Vec<String> = crate::classes::check_source(
             r#"const a = <View class="bg-(--theme.colors.bg.surface) rounded-(--theme.radius.card) text-(--theme.colors.missing)" />;"#,
             SourceType::tsx(),
             &theme,
@@ -5300,10 +5422,8 @@ mod design_isolation_and_build_config {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "nsh-design-guard-{name}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nsh-design-guard-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -5325,11 +5445,31 @@ mod design_isolation_and_build_config {
         .unwrap();
 
         for (label, import_stmt, expected_file) in [
-            ("explicit design.ts", r#"import { DESIGN_SECRET } from "./Foo.design.ts"; console.log(DESIGN_SECRET);"#, "Foo.design.ts"),
-            ("extensionless design", r#"import { DESIGN_SECRET } from "./Foo.design"; console.log(DESIGN_SECRET);"#, "Foo.design.ts"),
-            ("explicit meta.tsx", r#"import meta from "./Card.meta.tsx"; console.log(meta);"#, "Card.meta.tsx"),
-            ("extensionless meta", r#"import meta from "./Card.meta"; console.log(meta);"#, "Card.meta.tsx"),
-            ("uppercase extension", r#"import { DESIGN_SECRET } from "./Foo.DESIGN.TS"; console.log(DESIGN_SECRET);"#, "DESIGN.TS"),
+            (
+                "explicit design.ts",
+                r#"import { DESIGN_SECRET } from "./Foo.design.ts"; console.log(DESIGN_SECRET);"#,
+                "Foo.design.ts",
+            ),
+            (
+                "extensionless design",
+                r#"import { DESIGN_SECRET } from "./Foo.design"; console.log(DESIGN_SECRET);"#,
+                "Foo.design.ts",
+            ),
+            (
+                "explicit meta.tsx",
+                r#"import meta from "./Card.meta.tsx"; console.log(meta);"#,
+                "Card.meta.tsx",
+            ),
+            (
+                "extensionless meta",
+                r#"import meta from "./Card.meta"; console.log(meta);"#,
+                "Card.meta.tsx",
+            ),
+            (
+                "uppercase extension",
+                r#"import { DESIGN_SECRET } from "./Foo.DESIGN.TS"; console.log(DESIGN_SECRET);"#,
+                "DESIGN.TS",
+            ),
         ] {
             let entry = dir.join("App.ts");
             std::fs::write(&entry, format!("{import_stmt}\n")).unwrap();
@@ -5341,7 +5481,9 @@ mod design_isolation_and_build_config {
             .unwrap_err()
             .plain;
             assert!(
-                err.contains("App.ts") && err.contains(expected_file) && err.contains("App.design.ts"),
+                err.contains("App.ts")
+                    && err.contains(expected_file)
+                    && err.contains("App.design.ts"),
                 "{label}: bundle() error should name importer, file, and App.design.ts:\n{err}"
             );
 
@@ -5418,7 +5560,12 @@ mod design_isolation_and_build_config {
             ..Default::default()
         })
         .unwrap();
-        assert!(hot_allowed.modules.iter().any(|m| m.id.contains("Foo.design")));
+        assert!(
+            hot_allowed
+                .modules
+                .iter()
+                .any(|m| m.id.contains("Foo.design"))
+        );
 
         // 2. Succeeds when nsh.json sets strictDesignIsolation: false even with allow_design_modules = false.
         std::fs::write(
@@ -5434,7 +5581,12 @@ mod design_isolation_and_build_config {
         .unwrap();
         assert!(prod_relaxed.code.contains("design-ok"));
         let hot_relaxed = bundle_hot(&entry, &[]).unwrap();
-        assert!(hot_relaxed.modules.iter().any(|m| m.id.contains("Foo.design")));
+        assert!(
+            hot_relaxed
+                .modules
+                .iter()
+                .any(|m| m.id.contains("Foo.design"))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5526,7 +5678,10 @@ mod design_isolation_and_build_config {
             r#"{ "build": { "treeshake": true } }"#,
         )
         .unwrap();
-        assert_eq!(BuildSetup::read(&dir).unwrap().treeshake, TreeshakeMode::Recommended);
+        assert_eq!(
+            BuildSetup::read(&dir).unwrap().treeshake,
+            TreeshakeMode::Recommended
+        );
 
         // 3. `treeshake: "off"` retains unused exports; `minify: false` prevents minification even when options.minify is true.
         std::fs::write(
@@ -5569,7 +5724,9 @@ mod design_isolation_and_build_config {
             recommended.code
         );
         assert!(
-            !recommended.code.contains("verboseFunctionNameForMinifyCheck"),
+            !recommended
+                .code
+                .contains("verboseFunctionNameForMinifyCheck"),
             "minify: true should mangle long function name:\n{}",
             recommended.code
         );

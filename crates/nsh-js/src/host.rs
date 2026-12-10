@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    ffi::CStr,
     rc::Rc,
     sync::{
         Arc,
@@ -216,6 +217,13 @@ pub struct Host {
     evaluations: RefCell<Vec<Persistent<Promise<'static>>>>,
     entry_depth: Cell<usize>,
     coverage: RefCell<Option<crate::CoverageSink>>,
+    /// The runtime, for its collection threshold (`JS_GetGCThreshold`).
+    raw_rt: *mut qjs::JSRuntime,
+    /// Calls into JS during which QuickJS collected by itself (its
+    /// allocation threshold was crossed; one per call, however many it
+    /// held) since [`Host::take_auto_gcs`], and the longest such call (an
+    /// upper bound of the pause).
+    auto_gcs: Cell<(u32, Duration)>,
 }
 
 /// How a VM is set up.
@@ -308,7 +316,11 @@ impl Host {
             Ok(())
         })
         .map_err(|e| cx.with(|cx| JsError::from_engine(&cx, e)))?;
+        // SAFETY: the context is live; its runtime outlives it.
+        let raw_rt = cx.with(|cx| unsafe { qjs::JS_GetRuntime(cx.as_raw().as_ptr()) });
         Ok(Host {
+            raw_rt,
+            auto_gcs: Cell::new((0, Duration::ZERO)),
             cx,
             rt: RefCell::new(Some(rt)),
             scheduler,
@@ -363,7 +375,27 @@ impl Host {
         self.entry_depth.set(self.entry_depth.get() + 1);
         let entered = Entered::new();
         let running = self.budget.run(phase);
+        let outer = self.entry_depth.get() == 1;
+        let watch = (outer && self.rt.borrow().is_some()).then(|| {
+            // SAFETY: the live runtime of this host.
+            (
+                unsafe { qjs::JS_GetGCThreshold(self.raw_rt) },
+                Instant::now(),
+            )
+        });
         let result = f();
+        if let Some((before, start)) = watch {
+            // QuickJS resets the threshold after each collection it starts
+            // by itself (to 1.5 times the live heap); nothing else in a call
+            // into JS sets it.
+            // SAFETY: as above.
+            if self.rt.borrow().is_some()
+                && unsafe { qjs::JS_GetGCThreshold(self.raw_rt) } != before
+            {
+                let (count, longest) = self.auto_gcs.get();
+                self.auto_gcs.set((count + 1, longest.max(start.elapsed())));
+            }
+        }
         drop(running);
         drop(entered);
         // The app may have caught running out (it is an `InternalError`):
@@ -690,6 +722,17 @@ impl Host {
                     crate::window::platform_event(cx.as_raw().as_ptr(), id, window);
                     return;
                 }
+                let raw = cx.as_raw().as_ptr();
+                // Nodes hold their handlers natively: check before allocating
+                // JS payload objects for unhandled events.
+                let Some(handler) = crate::dom::handler(raw, id, event) else {
+                    return;
+                };
+                // SAFETY: an owned function value of this context.
+                let handler = unsafe { Value::from_raw(cx.clone(), handler) };
+                let Some(f) = handler.into_function() else {
+                    return;
+                };
                 let payload = match (event, payload) {
                     // `onChange({ value })`: the text, in one object as every
                     // event (`api-naming.md` "Payloads").
@@ -703,10 +746,7 @@ impl Host {
                     // `onContentSizeChange({ size })`.
                     (EventKind::ContentSizeChange, EventPayload::Map(fields)) => {
                         rquickjs::Object::new(cx.clone()).and_then(|o| {
-                            o.set(
-                                "size",
-                                payload_object(&cx, &EventPayload::Map(fields.clone()))?,
-                            )?;
+                            o.set("size", map_object(&cx, fields)?)?;
                             Ok(o.into_value())
                         })
                     }
@@ -737,19 +777,9 @@ impl Host {
                     }
                     _ => payload_object(&cx, payload),
                 };
-                let raw = cx.as_raw().as_ptr();
                 let result = payload.and_then(|payload| {
-                    // Nodes hold their handlers natively.
-                    let Some(handler) = crate::dom::handler(raw, id, event) else {
-                        return Ok(());
-                    };
                     grant_user_files(raw, event, payload_in);
-                    // SAFETY: an owned function value of this context.
-                    let handler = unsafe { Value::from_raw(cx.clone(), handler) };
-                    match handler.into_function() {
-                        Some(f) => f.call::<_, ()>((payload,)),
-                        None => Ok(()),
-                    }
+                    f.call::<_, ()>((payload,))
                 });
                 // A listener made under an error boundary fails into it.
                 let result = match result {
@@ -1463,6 +1493,12 @@ impl Host {
         })
     }
 
+    /// The collections QuickJS ran by itself since the last call, and the
+    /// longest call into JS that held one (the pause is inside it).
+    pub fn take_auto_gcs(&self) -> (u32, Duration) {
+        self.auto_gcs.take()
+    }
+
     /// Runs the cycle collector. Call when idle so released nodes are
     /// reported promptly.
     pub fn collect_garbage(&self) {
@@ -1577,15 +1613,24 @@ fn text_selection<'js>(
 
 /// The JS object handed to event handlers.
 fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Result<Value<'js>> {
-    let obj = rquickjs::Object::new(cx.clone())?;
-    match payload {
+    // Payloads that are not an object of their own fields return before
+    // one is made, rather than allocating one to drop.
+    let obj = match payload {
         EventPayload::None => return Ok(Value::new_undefined(cx.clone())),
         EventPayload::Value(value) => return payload_value(cx, value),
-        EventPayload::Map(fields) => {
-            for (key, value) in fields {
-                obj.set(*key, payload_value(cx, value)?)?;
-            }
-        }
+        EventPayload::Map(fields) => return map_object(cx, fields),
+        // Handled natively (`crate::window`).
+        EventPayload::Window(_) => return Ok(Value::new_undefined(cx.clone())),
+        EventPayload::Json(value) => return json_value(cx, value),
+        _ => rquickjs::Object::new(cx.clone())?,
+    };
+    match payload {
+        // Returned above.
+        EventPayload::None
+        | EventPayload::Value(_)
+        | EventPayload::Map(_)
+        | EventPayload::Window(_)
+        | EventPayload::Json(_) => {}
         EventPayload::Press(nsh_core::PressEvent {
             position,
             page_position,
@@ -1625,6 +1670,8 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("repeat", event.repeat)?;
             obj.set("defaultPrevented", event.default_prevented)?;
             obj.set("timestamp", event.timestamp)?;
+            obj.set("cancelled", event.cancelled)?;
+            obj.set("isComposing", event.is_composing)?;
         }
         EventPayload::Wheel(e) => {
             obj.set("position", point_object(cx, e.position)?)?;
@@ -1769,13 +1816,10 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
         EventPayload::CanvasImage { id, .. } => obj.set("id", *id)?,
         // And sounds' and players' events (their objects' listeners).
         EventPayload::Audio { id, .. } => obj.set("id", *id)?,
-        // Handled natively (`crate::window`).
-        EventPayload::Window(_) => return Ok(Value::new_undefined(cx.clone())),
         EventPayload::Native { name, data } => {
             obj.set("name", &**name)?;
             obj.set("data", json_value(cx, data)?)?;
         }
-        EventPayload::Json(value) => return json_value(cx, value),
         EventPayload::TextLayout(lines) => {
             let list = rquickjs::Array::new(cx.clone())?;
             for (i, l) in lines.iter().enumerate() {
@@ -1908,6 +1952,18 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
     Ok(obj.into_value())
 }
 
+/// A map payload's fields as one object, in their order.
+fn map_object<'js>(
+    cx: &Ctx<'js>,
+    fields: &[(&'static str, PayloadValue)],
+) -> rquickjs::Result<Value<'js>> {
+    let obj = rquickjs::Object::new(cx.clone())?;
+    for (key, value) in fields {
+        obj.set(*key, payload_value(cx, value)?)?;
+    }
+    Ok(obj.into_value())
+}
+
 /// JSON as a JS value (owned), for natives.
 pub(crate) fn json_to_js(raw: *mut qjs::JSContext, json: &nsh_core::JsonValue) -> qjs::JSValue {
     // SAFETY: a context reference; the value's ownership moves out.
@@ -1977,17 +2033,29 @@ fn bounds_object<'js>(
     Ok(obj)
 }
 
+/// The fields of a JS `Modifiers` object (GPUI's names) with their values
+/// in `m`: the one mapping for every event that carries modifiers, the
+/// rquickjs builder here and the raw one of touch events.
+pub(crate) fn modifier_fields(m: &nsh_core::keymap::Modifiers) -> [(&'static CStr, bool); 5] {
+    [
+        (c"control", m.ctrl),
+        (c"alt", m.alt),
+        (c"shift", m.shift),
+        (c"platform", m.cmd),
+        (c"altGraph", m.alt_graph),
+    ]
+}
+
 /// `Modifiers` (`{ control, alt, shift, platform, altGraph }`, GPUI's names).
 fn modifiers_object<'js>(
     cx: &Ctx<'js>,
     m: &nsh_core::keymap::Modifiers,
 ) -> rquickjs::Result<rquickjs::Object<'js>> {
     let obj = rquickjs::Object::new(cx.clone())?;
-    obj.set("control", m.ctrl)?;
-    obj.set("alt", m.alt)?;
-    obj.set("shift", m.shift)?;
-    obj.set("platform", m.cmd)?;
-    obj.set("altGraph", m.alt_graph)?;
+    for (key, value) in modifier_fields(m) {
+        // The keys are ASCII literals: borrowed, never replaced.
+        obj.set(&*key.to_string_lossy(), value)?;
+    }
     Ok(obj)
 }
 
@@ -2092,6 +2160,16 @@ declare class DOMException extends Error {
 }
 "#;
 
+/// Converts a JS timer delay in milliseconds into a `Duration`; returns
+/// `None` when a finite positive value overflows `Duration` so callers can
+/// skip scheduling an unreachable deadline without panicking.
+fn timer_delay(ms: f64) -> Option<Duration> {
+    if !ms.is_finite() || ms <= 0.0 {
+        return Some(Duration::ZERO);
+    }
+    Duration::try_from_secs_f64(ms / 1000.0).ok()
+}
+
 fn install(cx: &Ctx<'_>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
     let globals = cx.globals();
     console::install(cx)?;
@@ -2106,14 +2184,13 @@ fn install(cx: &Ctx<'_>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
             Function::new(
                 cx.clone(),
                 move |callback: Function<'_>, delay: Opt<f64>| -> u32 {
-                    let ms = delay.0.unwrap_or(0.0);
-                    let delay = Duration::from_secs_f64(if ms.is_finite() && ms > 0.0 {
-                        ms / 1000.0
-                    } else {
-                        0.0
-                    });
-                    let callback = Persistent::save(&callback.ctx().clone(), callback);
-                    s.timers.borrow_mut().add(callback, delay, repeat)
+                    match timer_delay(delay.0.unwrap_or(0.0)) {
+                        Some(delay) => {
+                            let callback = Persistent::save(&callback.ctx().clone(), callback);
+                            s.timers.borrow_mut().add(callback, delay, repeat)
+                        }
+                        None => s.timers.borrow_mut().next_id(),
+                    }
                 },
             )?,
         )?;
@@ -2182,6 +2259,24 @@ mod tests {
     };
 
     use super::*;
+
+    /// Cyclic garbage made in one call into JS crosses QuickJS's own
+    /// threshold, and the host counts that collection.
+    #[test]
+    fn records_collections_quickjs_runs_by_itself() {
+        let host = Host::new().unwrap();
+        assert_eq!(host.take_auto_gcs().0, 0);
+        host.eval_script(
+            "cycles.js",
+            "for (let i = 0; i < 50000; i++) { const a = {}; const b = { a }; a.b = b; }",
+        )
+        .unwrap();
+        let (count, longest) = host.take_auto_gcs();
+        assert!(count > 0, "no collection recorded");
+        assert!(longest > Duration::ZERO);
+        // Taken: the next call starts from zero.
+        assert_eq!(host.take_auto_gcs().0, 0);
+    }
 
     /// A bundle names the release it is built for; one that names none, or
     /// one the runtime cannot read, is the first compatible release's.
@@ -3874,6 +3969,51 @@ const report = (v) => text(String(v));
         assert_eq!(reported(&host), ["frame,timeout,interval"]);
     }
 
+    #[test]
+    fn large_and_non_finite_timer_delays_do_not_panic() {
+        let host = Host::new().unwrap();
+        let start = Instant::now();
+        host.eval_source(
+            r#"
+            globalThis.log = [];
+            globalThis.huge = [
+                setTimeout(() => log.push("huge1"), 1e308),
+                setTimeout(() => log.push("huge2"), Number.MAX_VALUE),
+                setTimeout(() => log.push("huge3"), 1e22),
+                setInterval(() => log.push("huge4"), 1e308),
+            ];
+            if (!huge.every((id) => id > 0)) throw new Error("expected positive ids");
+            "#,
+        )
+        .unwrap();
+        // `1e22` ms fits a `Duration`, and the time it is due fits an `Instant`
+        // only where the clock holds one that far: Windows does, Linux and
+        // macOS do not. Where it fits, the timer is queued for that time, and
+        // cancelled here: the loop below waits for every timer left.
+        if let Some(far) = start.checked_add(Duration::from_secs_f64(1e22 / 1000.0)) {
+            assert!(host.next_timer().is_some_and(|at| at >= far));
+            host.eval_source("clearTimeout(huge[2]);").unwrap();
+        }
+        // Unrepresentable delays are skipped instead of panicking or waking the loop.
+        assert!(host.next_timer().is_none());
+        host.eval_source(
+            r#"
+            setTimeout(() => log.push("nan"), NaN);
+            setTimeout(() => log.push("inf"), Infinity);
+            setTimeout(() => log.push("ninf"), -Infinity);
+            setTimeout(() => log.push("neg"), -5);
+            "#,
+        )
+        .unwrap();
+        while let Some(next) = host.next_timer() {
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            host.run_timers(Instant::now());
+        }
+        host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
+            .unwrap();
+        assert_eq!(reported(&host), ["nan,inf,ninf,neg"]);
+    }
+
     fn sandboxed(limits: Limits) -> Host {
         Host::with_options(HostOptions {
             limits,
@@ -4095,6 +4235,19 @@ const report = (v) => text(String(v));
             .is_err()
         );
         assert!(host.fatal().unwrap().contains("more than 1000 changes"));
+    }
+
+    #[test]
+    fn running_out_of_node_ids_stops_the_vm() {
+        let host = sandboxed(Limits::default());
+        host.with_raw(|cx| crate::dom::set_next_id(cx, u32::MAX - 3));
+        // Two ids are left (MAX - 3, MAX - 1); the third element stops it
+        // with an error instead of a panic across the FFI entry point.
+        let result = host.eval_source(
+            r#"import { element } from "nsh:rt"; for (let i = 0; i < 3; i++) element("view");"#,
+        );
+        assert!(result.is_err());
+        assert!(host.fatal().unwrap().contains("NSH node ids ran out"));
     }
 
     #[test]
@@ -4458,5 +4611,229 @@ const report = (v) => text(String(v));
         assert_eq!(errors.borrow().len(), 1, "{:?}", errors.borrow());
         assert!(errors.borrow()[0].contains("limited to 16 MB"));
         assert_eq!(rejections(&logs::take()), Vec::<&String>::new());
+    }
+
+    #[test]
+    fn dispatch_event_without_handler_allocates_no_payload_objects() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element } from "nsh:rt";
+            globalThis.node = element("view");
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+
+        let mouse = EventPayload::Mouse(nsh_core::MouseEvent::new(
+            point(px(10.0), px(20.0)),
+            point(px(110.0), px(120.0)),
+            nsh_core::keymap::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            Some(nsh_core::MouseButton::Left),
+        ));
+        let scroll = EventPayload::Scroll(point(px(0.0), px(42.0)));
+
+        let (bytes_before, objs_before) = host.heap_usage();
+        for _ in 0..1_000 {
+            host.dispatch_event(id, EventKind::MouseMove, &mouse);
+            host.dispatch_event(id, EventKind::Scroll, &scroll);
+            host.dispatch_event(999_998, EventKind::MouseMove, &mouse);
+        }
+        let (bytes_after, objs_after) = host.heap_usage();
+        assert_eq!(
+            objs_after, objs_before,
+            "unhandled events must not allocate JS objects"
+        );
+        assert_eq!(
+            bytes_after, bytes_before,
+            "unhandled events must not grow the JS heap"
+        );
+
+        // Once a handler is attached, the event payload is constructed and delivered.
+        host.eval_source(
+            r#"
+            import { prop } from "nsh:rt";
+            globalThis.seen = "";
+            prop(globalThis.node, "onMouseMove", (e) => {
+                globalThis.seen = `${e.position.x},${e.pagePosition.y},${e.modifiers.shift}`;
+            });
+            "#,
+        )
+        .unwrap();
+        host.dispatch_event(id, EventKind::MouseMove, &mouse);
+        let seen: String = host.cx.with(|cx| cx.eval("globalThis.seen").unwrap());
+        assert_eq!(seen, "10,120,true");
+    }
+
+    #[test]
+    fn payloads_without_their_own_fields_convert_without_an_object() {
+        let host = Host::new().unwrap();
+        host.cx.with(|cx| {
+            let json = |payload: &EventPayload| -> String {
+                let value = payload_object(&cx, payload).unwrap();
+                cx.globals().set("payload", value).unwrap();
+                cx.eval("payload === undefined ? 'undefined' : JSON.stringify(payload)")
+                    .unwrap()
+            };
+            assert_eq!(json(&EventPayload::None), "undefined");
+            assert_eq!(json(&EventPayload::Value(PayloadValue::Number(7.5))), "7.5");
+            assert_eq!(
+                json(&EventPayload::Value(PayloadValue::Str("ok".into()))),
+                r#""ok""#
+            );
+            assert_eq!(
+                json(&EventPayload::Map(vec![
+                    ("width", PayloadValue::Number(320.0)),
+                    ("height", PayloadValue::Number(48.5)),
+                    ("label", PayloadValue::Str("x".into())),
+                ])),
+                r#"{"width":320,"height":48.5,"label":"x"}"#
+            );
+            assert_eq!(
+                json(&EventPayload::Json(
+                    serde_json::json!({ "detent": "large", "n": [1, 2] })
+                )),
+                r#"{"detent":"large","n":[1,2]}"#
+            );
+            assert_eq!(
+                json(&EventPayload::Window(Box::new(
+                    nsh_core::desktop::WindowEvent::TitleBar(nsh_core::geometry::Edges::default())
+                ))),
+                "undefined"
+            );
+        });
+    }
+
+    #[test]
+    fn handled_events_get_undefined_json_and_a_nested_content_size() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            const node = element("view");
+            globalThis.node = node;
+            globalThis.seen = [];
+            prop(node, "onFocus", (...args) => {
+                globalThis.seen.push(`focus:${args.length}:${typeof args[0]}`);
+            });
+            prop(node, "onDetentChange", (e) => {
+                globalThis.seen.push(`detent:${e.detent}`);
+            });
+            prop(node, "onContentSizeChange", (e) => {
+                globalThis.seen.push(
+                    `size:${Object.keys(e)}:${Object.keys(e.size)}:${e.size.width}x${e.size.height}`,
+                );
+            });
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+
+        host.dispatch_event(id, EventKind::Focus, &EventPayload::None);
+        host.dispatch_event(
+            id,
+            EventKind::DetentChange,
+            &EventPayload::Json(serde_json::json!({ "detent": "large" })),
+        );
+        host.dispatch_event(
+            id,
+            EventKind::ContentSizeChange,
+            &EventPayload::Map(vec![
+                ("width", PayloadValue::Number(320.0)),
+                ("height", PayloadValue::Number(48.5)),
+            ]),
+        );
+        let seen: String = host
+            .cx
+            .with(|cx| cx.eval("globalThis.seen.join('|')").unwrap());
+        assert_eq!(
+            seen,
+            "focus:1:undefined|detent:large|size:size:width,height:320x48.5"
+        );
+    }
+
+    /// Micro-benchmark for handled events whose payload is no object of its
+    /// own fields, or a size map nested in one (`cargo test --release -p nsh-js
+    /// --lib bench_handled_event_payloads -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn bench_handled_event_payloads() {
+        use std::time::Instant;
+
+        const N: usize = 100_000;
+        const WARM: usize = 1_000;
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            const node = element("view");
+            globalThis.node = node;
+            globalThis.count = 0;
+            const count = () => {
+                globalThis.count += 1;
+            };
+            for (const name of ["onFocus", "onDetentChange", "onContentSizeChange"]) {
+                prop(node, name, count);
+            }
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+
+        let none = EventPayload::None;
+        let json = EventPayload::Json(serde_json::json!({ "detent": "large" }));
+        let size = EventPayload::Map(vec![
+            ("width", PayloadValue::Number(320.0)),
+            ("height", PayloadValue::Number(48.5)),
+        ]);
+        let cases = [
+            ("focus (none)", EventKind::Focus, &none),
+            ("detentChange (json)", EventKind::DetentChange, &json),
+            (
+                "contentSizeChange (map)",
+                EventKind::ContentSizeChange,
+                &size,
+            ),
+        ];
+        for (name, kind, payload) in cases {
+            for _ in 0..WARM {
+                host.dispatch_event(id, kind, payload);
+            }
+            let t0 = Instant::now();
+            for _ in 0..N {
+                host.dispatch_event(id, kind, payload);
+            }
+            let ns = t0.elapsed().as_nanos() as f64 / N as f64;
+            println!("{N} handled {name}: {ns:.1} ns/event");
+        }
+        let count: f64 = host.cx.with(|cx| cx.eval("globalThis.count").unwrap());
+        assert_eq!(count, (cases.len() * (N + WARM)) as f64);
     }
 }

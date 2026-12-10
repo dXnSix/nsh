@@ -283,6 +283,12 @@ pub enum ClockChange {
         #[serde(deserialize_with = "float::f64")]
         unix_ms: f64,
     },
+    /// A test holds it from now on: only the test's explicit steps move it
+    /// (`clock.pause`). The app's platform decides whether it can: one that
+    /// cannot answers with an error.
+    Pause,
+    /// Lets the steps and the waits move it again (`clock.resume`).
+    Resume,
 }
 
 /// Messages from the server to dev hosts.
@@ -484,6 +490,16 @@ pub struct ViewStyle {
     pub opacity: f32,
     /// The opacity it shows with: its own times every view's around it.
     pub effective_opacity: f32,
+    /// The radii of its corners: top left, top right, bottom right,
+    /// bottom left.
+    #[serde(default)]
+    pub corner_radii: [f32; 4],
+    /// Its border widths: top, right, bottom, left.
+    #[serde(default)]
+    pub border_widths: [f32; 4],
+    /// Its border colors, `0xRRGGBBAA`: top, right, bottom, left.
+    #[serde(default)]
+    pub border_colors: [u32; 4],
 }
 
 impl Default for ViewStyle {
@@ -492,6 +508,9 @@ impl Default for ViewStyle {
             background_color: None,
             opacity: 1.0,
             effective_opacity: 1.0,
+            corner_radii: [0.0; 4],
+            border_widths: [0.0; 4],
+            border_colors: [0; 4],
         }
     }
 }
@@ -538,6 +557,9 @@ pub struct AccessibilityNode {
     /// A toggle button's toggle state (`accessibilityState.pressed`):
     /// `"true"`, `"false"` or `"mixed"`; absent when it is unset.
     pub pressed: Option<String>,
+    /// The ARIA token for `accessibilityState.current`, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
     /// Its `accessibilityState.busy`.
     #[serde(default)]
     pub busy: bool,
@@ -1507,6 +1529,23 @@ mod tests {
         assert_eq!(older.platform, Some(Older::Other));
         let tui: OlderHello = serde_json::from_str(r#"{"platform":"tui"}"#).unwrap();
         assert_eq!(tui.platform, Some(Older::Tui));
+    }
+
+    #[test]
+    fn clock_pause_and_resume_travel_as_their_own_changes() {
+        for (change, wire) in [
+            (ClockChange::Pause, r#"{"change":"pause"}"#),
+            (ClockChange::Resume, r#"{"change":"resume"}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&change).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<ClockChange>(wire).unwrap(), change);
+            // As the clock step's change, where a host reads it.
+            let step = serde_json::to_value(TestStep::Clock { change }).unwrap();
+            assert_eq!(
+                step["change"],
+                serde_json::from_str::<serde_json::Value>(wire).unwrap()
+            );
+        }
     }
 
     #[test]

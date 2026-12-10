@@ -1,6 +1,7 @@
 //! Effects beyond classic view styles, as Core Animation layers of a view:
 //! layered and inset box shadows, gradient backgrounds, outlines, a
-//! brightness veil, element-level `blur()` and multi-`drop-shadow()` Core Image
+//! brightness veil below 1 under an opaque background and the color matrix
+//! otherwise, element-level `blur()` and multi-`drop-shadow()` Core Image
 //! filters, `mixBlendMode` and a backdrop (an `NSVisualEffectView`
 //! blurring what the window shows behind the view: Core Animation's
 //! `backgroundFilters` do nothing in AppKit windows): its material from
@@ -53,7 +54,7 @@ use objc2_quartz_core::{
 
 use crate::{
     decor::{cg_color, inset, rounded},
-    view::NshView,
+    view::{Container, NshView, ViewState},
 };
 
 /// Backdrop blurs sit below the background.
@@ -116,18 +117,22 @@ pub(crate) struct Visual {
     insets: Option<(Retained<CALayer>, Vec<Retained<CAShapeLayer>>)>,
     gradients: Vec<Retained<CAGradientLayer>>,
     outline: Option<Retained<CAShapeLayer>>,
+    /// The black veil `brightness()` below 1 draws.
     veil: Option<Retained<CALayer>>,
-    /// Named `"nshForegroundBlur"` `CIGaussianBlur` filter for the blur-only
-    /// fast path (upstream #4148), updated in place via KVC on radius edits.
-    foreground_blur: Option<(Retained<AnyObject>, Points)>,
+    /// The `brightness()` the layer's color matrix last drew.
+    brightness: Option<f32>,
+    /// The radius the layer's `"nshForegroundBlur"` `CIGaussianBlur` last drew
+    /// (for the blur-only fast path, updated in place via KVC on radius edits).
+    foreground_blur: Option<Points>,
     backdrop: Option<Backdrop>,
     /// `maskImage`'s layer, held so it is not rebuilt every frame.
     mask_image: Option<Retained<CAGradientLayer>>,
     /// `clipPath`'s shape layer.
     clip: Option<Retained<CAShapeLayer>>,
-    /// Whether Core Image `filters` are currently attached to the view's own
-    /// layer (multi-`drop-shadow()` or element-level `blur()`).
-    has_layer_filters: bool,
+    /// Active Core Image `LayerFilterStep` chain attached to the view's own
+    /// layer (multiple `drop-shadow()`s or a combination of `blur()` and
+    /// `drop-shadow()`), kept so `sync_filters` can combine it with brightness.
+    ci_steps: Vec<LayerFilterStep>,
 }
 
 /// What draws a view's backdrop.
@@ -135,6 +140,8 @@ pub(crate) struct Visual {
 enum BackdropKind {
     /// `NSGlassEffectView`, where AppKit has it (macOS 26 and later).
     Glass,
+    /// A glass surface that clips and hosts the element content.
+    ClippedGlass,
     /// `NSVisualEffectView`: an explicit macOS material, or a blur the
     /// material tints.
     Material,
@@ -156,15 +163,17 @@ struct Backdrop {
     glass_style: GlassEffect,
     /// The tint `glass` was given.
     tint: Option<Color>,
+    /// Whether `glass` currently has `effectIsInteractive` enabled.
+    interactive: bool,
     /// The size `glass` was given: the box's, or larger while the box's
     /// frame animates ([`glass_size`]).
     glass_size: CGSize,
     /// The material, blending and state `view` was given (material only).
     material: MacOsBackdrop,
-    /// The frame and corners `view` (and its layer) were last shaped to:
+    /// The frame, corners and bounds clipping last applied to the host:
     /// writing the same frame or corner radius again is not free, since
     /// `NSGlassEffectView` lays its SwiftUI content out again for each.
-    shape: Option<(CGRect, CornerRadii)>,
+    shape: Option<(CGRect, CornerRadii, bool)>,
 }
 
 define_class!(
@@ -266,29 +275,61 @@ impl MaterialBackdrop {
     }
 }
 
+/// Ivars of [`GlassBackdrop`].
+struct GlassBackdropIvars {
+    content: Option<Retained<Container>>,
+    interactive: Cell<bool>,
+}
+
 define_class!(
-    /// Holds a glass view (looked up at run time) and never takes input:
-    /// the app's views above it take the event.
+    /// Clips the possibly oversized glass at the current animated box.
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
+    #[ivars = GlassBackdropIvars]
     #[name = "NshGlassBackdrop"]
     struct GlassBackdrop;
 
     unsafe impl NSObjectProtocol for GlassBackdrop {}
 
     impl GlassBackdrop {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            // The content uses NSH's top-left coordinates, including while
+            // the native glass is taller than its animated host.
+            self.ivars().content.is_some()
+        }
+
         #[unsafe(method_id(hitTest:))]
-        fn hit_test(&self, _point: NSPoint) -> Option<Retained<NSView>> {
-            None
+        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            self.ivars().content.as_ref().and_then(|content| {
+                // SAFETY: NSView's hit test on the main thread.
+                let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: point] };
+                let interactive = self.ivars().interactive.get();
+                hit.filter(|v| {
+                    v.isDescendantOf(content)
+                        && (interactive || v.downcast_ref::<Container>().is_none())
+                })
+            })
         }
     }
 );
 
 impl GlassBackdrop {
-    fn new(frame: CGRect, mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(());
-        // SAFETY: NSView's `initWithFrame:`, on an allocated view.
+    fn new(
+        frame: CGRect,
+        content: Option<Retained<Container>>,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(GlassBackdropIvars {
+            content,
+            interactive: Cell::new(false),
+        });
+        // SAFETY: NSView's designated initializer on the main thread.
         unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    fn set_interactive(&self, interactive: bool) {
+        self.ivars().interactive.set(interactive);
     }
 }
 
@@ -450,6 +491,50 @@ fn glass_class() -> Option<&'static AnyClass> {
     AnyClass::get(c"NSGlassEffectView")
 }
 
+/// Whether AppKit's `NSGlassEffectView` exposes `effectIsInteractive`
+/// (macOS 27 and later). Cached once per process.
+pub(crate) fn glass_interactive_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        glass_class().is_some_and(|class| {
+            // SAFETY: `instancesRespondToSelector:` is an NSObject class method
+            // returning BOOL on a valid runtime class.
+            unsafe {
+                msg_send![
+                    class,
+                    instancesRespondToSelector: objc2::sel!(setEffectIsInteractive:)
+                ]
+            }
+        })
+    })
+}
+
+fn uses_glass_content_with(
+    has_glass: bool,
+    clips: bool,
+    interactive: bool,
+    supported: impl FnOnce() -> bool,
+) -> bool {
+    has_glass && (clips || (interactive && supported()))
+}
+
+/// Whether a glass view mounts its content inside `NSGlassEffectView.contentView`:
+/// clipped views always do, and interactive glass does where AppKit supports
+/// `effectIsInteractive` (macOS 27+) so presses hit inside the glass.
+///
+/// Short-circuits on `glass_effect == None` / `macos_backdrop.is_some()` and
+/// `!glass_interactive` so ordinary views never query Objective-C runtime
+/// classes or selectors.
+pub(crate) fn uses_glass_content(state: &ViewState) -> bool {
+    let style = state.style();
+    uses_glass_content_with(
+        style.glass_effect != GlassEffect::None && style.macos_backdrop.is_none(),
+        state.clips(),
+        style.glass_interactive,
+        glass_interactive_supported,
+    )
+}
+
 /// A glass view of `style` at `frame`, where AppKit has one.
 fn new_glass(style: GlassEffect, frame: CGRect) -> Option<Retained<NSView>> {
     if style == GlassEffect::None {
@@ -562,6 +647,61 @@ pub(crate) fn drop_shadow_sigma(blur: f32) -> f64 {
 
 fn sanitize_coord(v: f32) -> f64 {
     if v.is_finite() { f64::from(v) } else { 0.0 }
+}
+
+/// Whether a view draws an opaque background over its whole box: the
+/// background color at full alpha, or (where the view draws gradient
+/// backgrounds, unlike text) a gradient whose every stop is opaque. A
+/// brightness veil would darken nothing that shows through such a
+/// background; a transparent or partly transparent one keeps the color
+/// matrix, so empty areas stay transparent as CSS keeps them.
+pub(crate) fn opaque_background(background: Color, style: &ViewStyle, text: bool) -> bool {
+    let opaque = |color: Color| color.alpha() >= 1.0;
+    opaque(background)
+        || (!text
+            && style.effects.as_ref().is_some_and(|e| {
+                e.background_images
+                    .iter()
+                    .any(|g| g.stops.iter().all(|stop| opaque(stop.color)))
+            }))
+}
+
+/// The `brightness()` a view's layer draws. An image bakes its filters into
+/// its pixels (`image.rs`), so its layer draws none.
+fn layer_brightness(style: &ViewStyle, kind: crate::decor::Kind) -> f32 {
+    if kind == crate::decor::Kind::Image {
+        return 1.0;
+    }
+    style.effects.as_ref().map_or(1.0, |e| {
+        e.filters
+            .iter()
+            .map(|f| match *f {
+                Filter::Brightness(b) => b,
+                _ => 1.0,
+            })
+            .product()
+    })
+}
+
+/// Whether `brightness()` draws as the Core Image color matrix: always
+/// above 1, and below 1 unless the view's background is opaque, where the
+/// veil is exact and in-process pictures, which ignore layer filters, draw
+/// it too. Exactly 1 draws nothing.
+fn brightness_matrix(brightness: f32, opaque: bool) -> bool {
+    brightness > 1.0 || (brightness < 1.0 && !opaque)
+}
+
+/// Sets a glass view's interactivity (`effectIsInteractive`, macOS 27+).
+/// Returns whether interactive glass is now active on `view`.
+fn set_glass_interactive(view: &NSView, interactive: bool) -> bool {
+    if !view.respondsToSelector(objc2::sel!(setEffectIsInteractive:)) {
+        return false;
+    }
+    // SAFETY: NSGlassEffectView's `setEffectIsInteractive:` takes a BOOL on
+    // the main thread (guarded by `respondsToSelector:` above).
+    let _: () =
+        unsafe { msg_send![view, setEffectIsInteractive: objc2::runtime::Bool::new(interactive)] };
+    interactive
 }
 
 /// Whether `style` has effects that draw outside the box (they need an
@@ -710,6 +850,44 @@ fn clip_outline(clip: &ClipInset, size: CGSize) -> CFRetained<CGMutablePath> {
 }
 
 impl Visual {
+    /// The flipped NSH content container, only for glass with hosted children.
+    pub(crate) fn glass_content(&self) -> Option<&NSView> {
+        let backdrop = self.backdrop.as_ref()?;
+        if backdrop.kind != BackdropKind::ClippedGlass {
+            return None;
+        }
+        Some(
+            backdrop
+                .view
+                .downcast_ref::<GlassBackdrop>()?
+                .ivars()
+                .content
+                .as_deref()?,
+        )
+    }
+
+    /// The flipped NSH content container when this view hosts active
+    /// interactive Liquid Glass (macOS 27+).
+    pub(crate) fn interactive_glass_content(&self) -> Option<&NSView> {
+        let backdrop = self.backdrop.as_ref()?;
+        if backdrop.kind != BackdropKind::ClippedGlass || !backdrop.interactive {
+            return None;
+        }
+        Some(
+            backdrop
+                .view
+                .downcast_ref::<GlassBackdrop>()?
+                .ivars()
+                .content
+                .as_deref()?,
+        )
+    }
+
+    /// Whether any Core Image filter is currently attached to the view's layer.
+    fn has_ci_filters(&self) -> bool {
+        self.brightness.is_some() || self.foreground_blur.is_some() || !self.ci_steps.is_empty()
+    }
+
     /// It holds no layer, as a new one.
     pub(crate) fn is_empty(&self) -> bool {
         let Self {
@@ -718,27 +896,31 @@ impl Visual {
             gradients,
             outline,
             veil,
+            brightness,
             foreground_blur,
             backdrop,
             mask_image,
             clip,
-            has_layer_filters,
+            ci_steps,
         } = self;
         shadows.is_none()
             && insets.is_none()
             && gradients.is_empty()
             && outline.is_none()
             && veil.is_none()
+            && brightness.is_none()
             && foreground_blur.is_none()
             && backdrop.is_none()
             && mask_image.is_none()
             && clip.is_none()
-            && !*has_layer_filters
+            && ci_steps.is_empty()
     }
 
     /// Shapes the effect layers of `view` (in its own `layer`) after
-    /// `style`; `image`: an `<Image>` view whose `Filter::Blur` is already
-    /// baked into its pixels; `filled`: an opaque fill layer covers the box;
+    /// `style`; `kind` identifies `<Text>` and `<Image>` views (an `<Image>`
+    /// bakes `Filter::Blur` and `Filter::Brightness` into its pixels);
+    /// `filled`: an opaque fill layer covers the box; `opaque`: the view's own
+    /// background covers the whole box, so a brightness veil hides nothing;
     /// `corner`: the decoration's corner mask when it is on `layer` (see
     /// [`Self::set_masks`]); `heading`: the size a running layout animation
     /// takes the box to.
@@ -747,14 +929,16 @@ impl Visual {
         &mut self,
         view: &NshView,
         layer: &CALayer,
-        style: &ViewStyle,
+        state: &ViewState,
         local: CGRect,
         radii: CornerRadii,
         kind: crate::decor::Kind,
         filled: bool,
+        opaque: bool,
         corner: Option<&CALayer>,
         heading: Option<CGSize>,
     ) {
+        let style = state.style();
         let text = kind == crate::decor::Kind::Text;
         let image = kind == crate::decor::Kind::Image;
         let effects = style.effects.as_deref();
@@ -781,25 +965,33 @@ impl Visual {
         // effects inside the box would cover it.
         let inner: &[&BoxShadow] = if text { &[] } else { &inner };
         let border = style.borders.uniform().map_or(0.0, |(w, _)| w.0);
-        self.set_insets(layer, inner, local, radii, border);
+        let glass_layer = view.glass_layer();
+        let paint = glass_layer.as_deref().unwrap_or(layer);
+        self.set_insets(paint, inner, local, radii, border);
         let gradients = if text {
             &[][..]
         } else {
             effects.map_or(&[][..], |e| &e.background_images[..])
         };
-        self.set_gradients(layer, gradients, local, radii);
+        self.set_gradients(paint, gradients, local, radii);
         self.set_outline(layer, style, local, radii);
-        let brightness = effects.map_or(1.0, |e| {
-            e.filters
-                .iter()
-                .map(|f| match *f {
-                    Filter::Brightness(b) => b,
-                    _ => 1.0,
-                })
-                .product::<f32>()
-        });
-        self.set_veil(layer, brightness, local, radii);
+        let brightness = layer_brightness(style, kind);
+        // AppKit applies a layer's Core Image filters only when its view
+        // asks it to, before they are attached; a view that never had
+        // Core Image filters keeps the default.
+        if brightness_matrix(brightness, opaque) && !view.ns().layerUsesCoreImageFilters() {
+            set_uses_core_image_filters(view.ns(), true);
+        }
+        self.set_brightness(layer, brightness, opaque);
+        self.set_veil(layer, brightness, opaque, local, radii);
         self.set_layer_filters(view, layer, style, image);
+        // Brightness, foreground blur, and multi-drop-shadow/blur chains share
+        // the layer's filter list; keep Core Image filters enabled while any
+        // of them is on the layer.
+        let uses_ci = self.has_ci_filters();
+        if view.ns().layerUsesCoreImageFilters() != uses_ci {
+            set_uses_core_image_filters(view.ns(), uses_ci);
+        }
         let blur = effects.map_or(0.0, |e| {
             e.backdrop_filters
                 .iter()
@@ -810,7 +1002,11 @@ impl Visual {
                 .sum::<f32>()
         });
         let masked = effects.is_some_and(|e| !e.mask_images.is_empty());
-        self.set_backdrop(view, style, blur, masked, local, radii, heading);
+        let mut backdrop = backdrop_kind(style, blur, masked, glass_class().is_some());
+        if backdrop == Some(BackdropKind::Glass) && uses_glass_content(state) {
+            backdrop = Some(BackdropKind::ClippedGlass);
+        }
+        self.set_backdrop(view, style, blur, backdrop, local, radii, heading);
         // Last: the masks cover everything above, the backdrop's view
         // included.
         self.set_masks(
@@ -849,57 +1045,63 @@ impl Visual {
         scale: CGFloat,
         mut set_uses_ci: impl FnMut(bool),
     ) {
+        let was_ci = self.has_ci_filters();
         match plan {
             LayerFilterPlan::None => {
                 clear_native_drop_shadow(layer);
-                let had_ci = self.has_layer_filters || self.foreground_blur.take().is_some();
-                if had_ci {
-                    // SAFETY: clearing `CALayer.filters` before turning off
-                    // `layerUsesCoreImageFilters`.
-                    unsafe { layer.setFilters(None) };
-                    set_uses_ci(false);
-                    self.has_layer_filters = false;
+                let changed = self.foreground_blur.take().is_some() || !self.ci_steps.is_empty();
+                self.ci_steps.clear();
+                if changed {
+                    self.sync_filters(layer);
+                    if was_ci && !self.has_ci_filters() {
+                        set_uses_ci(false);
+                    }
                 }
             }
             LayerFilterPlan::NativeShadow(spec) => {
-                let had_ci = self.has_layer_filters || self.foreground_blur.take().is_some();
-                if had_ci {
-                    // SAFETY: clearing `CALayer.filters` before turning off
-                    // `layerUsesCoreImageFilters`.
-                    unsafe { layer.setFilters(None) };
-                    set_uses_ci(false);
-                    self.has_layer_filters = false;
+                let changed = self.foreground_blur.take().is_some() || !self.ci_steps.is_empty();
+                self.ci_steps.clear();
+                if changed {
+                    self.sync_filters(layer);
+                    if was_ci && !self.has_ci_filters() {
+                        set_uses_ci(false);
+                    }
                 }
                 apply_native_drop_shadow(layer, *spec);
             }
             LayerFilterPlan::ForegroundBlur(radius) => {
                 clear_native_drop_shadow(layer);
-                if self.has_layer_filters {
-                    self.has_layer_filters = false;
+                let had_steps = !self.ci_steps.is_empty();
+                if had_steps {
+                    self.ci_steps.clear();
                     self.foreground_blur = None;
                 }
-                self.apply_foreground_blur(layer, *radius, scale, set_uses_ci);
+                self.apply_foreground_blur(layer, *radius, scale, was_ci, had_steps, set_uses_ci);
             }
             LayerFilterPlan::CoreImage(steps) => {
+                if self.foreground_blur.is_none() && self.ci_steps == *steps {
+                    return;
+                }
                 let had_blur = self.foreground_blur.take().is_some();
                 let filters = build_core_image_filters(steps);
                 if !filters.is_empty() {
                     clear_native_drop_shadow(layer);
+                    self.ci_steps = steps.clone();
                     // AppKit requires `layerUsesCoreImageFilters = true` before
                     // `CALayer.filters` is set on a layer-backed `NSView`.
-                    if !self.has_layer_filters && !had_blur {
+                    if !was_ci {
                         set_uses_ci(true);
                     }
                     layer.setContentsScale(scale.max(1.0));
-                    // SAFETY: every element is a public `CIFilter` instance.
-                    unsafe { layer.setFilters(Some(&NSArray::from_retained_slice(&filters))) };
-                    self.has_layer_filters = true;
+                    self.sync_filters_with(layer, filters);
                 } else {
-                    if self.has_layer_filters || had_blur {
-                        // SAFETY: clearing `CALayer.filters`.
-                        unsafe { layer.setFilters(None) };
-                        set_uses_ci(false);
-                        self.has_layer_filters = false;
+                    let had_steps = !self.ci_steps.is_empty();
+                    self.ci_steps.clear();
+                    if had_steps || had_blur {
+                        self.sync_filters(layer);
+                        if was_ci && !self.has_ci_filters() {
+                            set_uses_ci(false);
+                        }
                     }
                     // Defensive fallback if Core Image were unavailable at runtime.
                     if let Some(spec) = steps.iter().rev().find_map(|s| match *s {
@@ -917,62 +1119,43 @@ impl Visual {
 
     /// Named `"nshForegroundBlur"` `CIGaussianBlur` fast path (upstream #4148):
     /// attaches the filter on first non-zero radius and updates
-    /// `filters.nshForegroundBlur.inputRadius` in place via KVC on radius edits.
+    /// `filters.nshForegroundBlur.inputRadius` in place via KVC on radius edits,
+    /// sharing `CALayer.filters` with brightness.
     fn apply_foreground_blur(
         &mut self,
         layer: &CALayer,
         radius: Points,
         scale: CGFloat,
+        was_ci: bool,
+        had_steps: bool,
         mut set_uses_ci: impl FnMut(bool),
     ) {
         if radius <= Points::ZERO {
-            if self.foreground_blur.take().is_some() {
-                // SAFETY: this Visual is the sole owner of the view layer's
-                // Core Image filter list.
-                unsafe { layer.setFilters(None) };
-                set_uses_ci(false);
+            if self.foreground_blur.take().is_some() || had_steps {
+                self.sync_filters(layer);
+                if was_ci && !self.has_ci_filters() {
+                    set_uses_ci(false);
+                }
             }
             return;
         }
-        if self
-            .foreground_blur
-            .as_ref()
-            .is_some_and(|(_, old)| *old == radius)
-        {
-            return;
-        }
-        // SAFETY: QuartzCore registers Core Image's CIFilter class; CIFilter's
-        // documented factory and inputRadius KVC take NSString and NSNumber.
-        // CALayer supplies inputImage from its composited content.
-        unsafe {
-            if self.foreground_blur.is_none() {
-                let Some(class) = AnyClass::get(c"CIFilter") else {
-                    return;
+        match self.foreground_blur.replace(radius) {
+            Some(old) if old == radius && !had_steps => {}
+            Some(_) if !had_steps => {
+                // SAFETY: the named filter's documented numeric inputRadius.
+                let _: () = unsafe {
+                    msg_send![layer,
+                        setValue: &*NSNumber::new_f64(radius.0 as f64),
+                        forKeyPath: ns_string!("filters.nshForegroundBlur.inputRadius")]
                 };
-                let filter: Option<Retained<AnyObject>> =
-                    msg_send![class, filterWithName: ns_string!("CIGaussianBlur")];
-                let Some(filter) = filter else {
-                    return;
-                };
-                let _: () = msg_send![&*filter, setName: ns_string!("nshForegroundBlur")];
-                self.foreground_blur = Some((filter, Points::ZERO));
             }
-            let Some(filter) = self.foreground_blur.as_mut() else {
-                return;
-            };
-            if filter.1 == Points::ZERO {
-                set_uses_ci(true);
+            _ => {
+                if !was_ci {
+                    set_uses_ci(true);
+                }
                 layer.setContentsScale(scale.max(1.0));
-                let _: () = msg_send![&*filter.0,
-                    setValue: &*NSNumber::new_f64(radius.0 as f64),
-                    forKey: ns_string!("inputRadius")];
-                layer.setFilters(Some(&NSArray::from_slice(&[&*filter.0])));
-            } else {
-                let _: () = msg_send![layer,
-                    setValue: &*NSNumber::new_f64(radius.0 as f64),
-                    forKeyPath: ns_string!("filters.nshForegroundBlur.inputRadius")];
+                self.sync_filters(layer);
             }
-            filter.1 = radius;
         }
     }
 
@@ -993,7 +1176,8 @@ impl Visual {
             })
         };
         let scale = view.map_or(1.0, |v| crate::view::backing_scale_of(v).max(1.0));
-        self.apply_foreground_blur(layer, radius, scale, |enabled| {
+        let was_ci = self.has_ci_filters();
+        self.apply_foreground_blur(layer, radius, scale, was_ci, false, |enabled| {
             if let Some(view) = view {
                 view.setLayerUsesCoreImageFilters(enabled);
             }
@@ -1332,10 +1516,84 @@ impl Visual {
         });
     }
 
-    /// `brightness()` below 1: a black veil over the view (exact for opaque
-    /// content). Brighter values are not drawn.
-    fn set_veil(&mut self, layer: &CALayer, brightness: f32, local: CGRect, radii: CornerRadii) {
-        if brightness >= 1.0 {
+    /// Attaches the layer's Core Image filters: the active drop-shadow /
+    /// element-blur chain (or the `"nshForegroundBlur"` fast path) and the
+    /// brightness matrix, whichever this `Visual` draws. All are made anew:
+    /// changing the inputs of a filter a layer holds is undefined, and the
+    /// blur's radius may have changed on the layer since.
+    fn sync_filters(&self, layer: &CALayer) {
+        let base: Vec<Retained<AnyObject>> = if !self.ci_steps.is_empty() {
+            build_core_image_filters(&self.ci_steps)
+        } else {
+            self.foreground_blur
+                .and_then(Self::blur_filter)
+                .into_iter()
+                .collect()
+        };
+        self.sync_filters_with(layer, base);
+    }
+
+    /// Combines `filters` with the active brightness matrix (if any) and sets
+    /// `layer.filters`.
+    fn sync_filters_with(&self, layer: &CALayer, mut filters: Vec<Retained<AnyObject>>) {
+        if let Some(brightness) = self.brightness {
+            match Self::brightness_filters(brightness) {
+                Some(brightness) => filters.extend(brightness),
+                None => log::error!("cannot make Core Image filters: brightness is not drawn"),
+            }
+        }
+        let filters = (!filters.is_empty()).then(|| NSArray::from_retained_slice(&filters));
+        // SAFETY: this Visual is the sole owner of the view layer's Core
+        // Image filter list.
+        unsafe { layer.setFilters(filters.as_deref()) };
+    }
+
+    /// The named `CIGaussianBlur` of `radius`; the layer supplies inputImage
+    /// from its composited content.
+    fn blur_filter(radius: Points) -> Option<Retained<AnyObject>> {
+        let class = AnyClass::get(c"CIFilter")?;
+        // SAFETY: QuartzCore registers Core Image's CIFilter class; CIFilter's
+        // documented factory and inputRadius KVC take NSString and NSNumber.
+        unsafe {
+            let filter: Option<Retained<AnyObject>> =
+                msg_send![class, filterWithName: ns_string!("CIGaussianBlur")];
+            let filter = filter?;
+            let _: () = msg_send![&*filter, setName: ns_string!("nshForegroundBlur")];
+            let _: () = msg_send![&*filter,
+                setValue: &*NSNumber::new_f64(radius.0 as f64),
+                forKey: ns_string!("inputRadius")];
+            Some(filter)
+        }
+    }
+
+    /// `brightness()` as CSS multiplies it: a Core Image color matrix on the
+    /// view's layer scales each color channel by `brightness` and leaves
+    /// alpha alone. Black stays black at any factor, unlike a veil, which
+    /// lifts it to grey above 1 and lowers contrast. Above 1 it always
+    /// draws the matrix, and below 1 when the background is transparent or
+    /// partly transparent, so empty areas stay clear; below 1 on an opaque
+    /// background [`Self::set_veil`] draws instead.
+    fn set_brightness(&mut self, layer: &CALayer, brightness: f32, opaque: bool) {
+        let brightness = brightness_matrix(brightness, opaque).then_some(brightness);
+        if self.brightness != brightness {
+            self.brightness = brightness;
+            self.sync_filters(layer);
+        }
+    }
+
+    /// `brightness()` below 1 on an opaque background: a black veil over the
+    /// view (exact where nothing beneath shows through). A transparent
+    /// background keeps the color matrix instead, so its empty areas stay
+    /// transparent as CSS keeps them.
+    fn set_veil(
+        &mut self,
+        layer: &CALayer,
+        brightness: f32,
+        opaque: bool,
+        local: CGRect,
+        radii: CornerRadii,
+    ) {
+        if !(brightness < 1.0 && opaque) {
             if let Some(v) = self.veil.take() {
                 v.removeFromSuperlayer();
             }
@@ -1355,6 +1613,45 @@ impl Visual {
         mask.setPath(Some(&rounded(local, radii)));
     }
 
+    /// The filters that draw `brightness`: the `CIColorMatrix` named
+    /// `nshBrightness` scaling RGB by it (`CIColorControls` adds a bias
+    /// instead, leaving black grey as a veil does), between tone curves.
+    /// Core Animation runs layer filters in Core Image's linear working
+    /// space, where scaling is not CSS's: on a window, 50% grey at 2 drew
+    /// 176, not 255, and at 1.25 drew 142, not 160. The curves make the
+    /// matrix scale sRGB-encoded values, as CSS does (both then drew
+    /// exactly, opaque or half transparent).
+    fn brightness_filters(brightness: f32) -> Option<[Retained<AnyObject>; 3]> {
+        let filter_class = AnyClass::get(c"CIFilter")?;
+        let vector_class = AnyClass::get(c"CIVector")?;
+        // SAFETY: Core Image's class methods and key-value setters; the
+        // filters and the vectors are the objects they return.
+        unsafe {
+            let named = |name: &NSString| -> Option<Retained<AnyObject>> {
+                msg_send![filter_class, filterWithName: name]
+            };
+            let to_srgb = named(ns_string!("CILinearToSRGBToneCurve"))?;
+            let to_linear = named(ns_string!("CISRGBToneCurveToLinear"))?;
+            let filter = named(ns_string!("CIColorMatrix"))?;
+            let _: () = msg_send![&*filter, setName: ns_string!("nshBrightness")];
+            let vector = |x: f64, y: f64, z: f64, w: f64| -> Retained<AnyObject> {
+                msg_send![vector_class, vectorWithX: x, Y: y, Z: z, W: w]
+            };
+            let scale = brightness as f64;
+            let zero = vector(0.0, 0.0, 0.0, 0.0);
+            let alpha = vector(0.0, 0.0, 0.0, 1.0);
+            let set = |value: &AnyObject, key: &NSString| {
+                let _: () = msg_send![&*filter, setValue: value, forKey: key];
+            };
+            set(&vector(scale, 0.0, 0.0, 0.0), ns_string!("inputRVector"));
+            set(&vector(0.0, scale, 0.0, 0.0), ns_string!("inputGVector"));
+            set(&vector(0.0, 0.0, scale, 0.0), ns_string!("inputBVector"));
+            set(&alpha, ns_string!("inputAVector"));
+            set(&zero, ns_string!("inputBiasVector"));
+            Some([to_srgb, filter, to_linear])
+        }
+    }
+
     /// Draws what the view asked behind it below everything the view draws
     /// (the view's background moves to a fill layer above it: `decor`):
     /// `macos={{ backdrop }}`'s material on an `NSVisualEffectView`, glass
@@ -1372,12 +1669,11 @@ impl Visual {
         view: &NshView,
         style: &ViewStyle,
         radius: f32,
-        masked: bool,
+        kind: Option<BackdropKind>,
         local: CGRect,
         radii: CornerRadii,
         heading: Option<CGSize>,
     ) {
-        let kind = backdrop_kind(style, radius, masked, glass_class().is_some());
         if self.backdrop.as_ref().is_some_and(|b| Some(b.kind) != kind) {
             self.backdrop = None;
         }
@@ -1393,9 +1689,8 @@ impl Visual {
             self.backdrop = Some(backdrop);
         }
         let b = self.backdrop.as_mut().expect("just inserted");
-        let shape = (local, radii);
-        let reshape = b.shape != Some(shape);
-        if b.shape.is_none_or(|(frame, _)| frame != local) {
+        let shared_radius = crate::decor::shared(&radii);
+        if b.shape.is_none_or(|(frame, _, _)| frame != local) {
             b.view.setFrame(local);
         }
         match kind {
@@ -1415,7 +1710,7 @@ impl Visual {
                     b.material = material;
                 }
             }
-            BackdropKind::Glass => {
+            BackdropKind::Glass | BackdropKind::ClippedGlass => {
                 if let Some(glass) = &b.glass {
                     if b.glass_style != style.glass_effect {
                         set_glass_style(glass, style.glass_effect);
@@ -1424,6 +1719,15 @@ impl Visual {
                     if b.tint != style.glass_tint_color {
                         set_glass_tint(glass, style.glass_tint_color);
                         b.tint = style.glass_tint_color;
+                    }
+                    let want_interactive = kind == BackdropKind::ClippedGlass
+                        && style.glass_interactive
+                        && glass_interactive_supported();
+                    if b.interactive != want_interactive {
+                        b.interactive = set_glass_interactive(glass, want_interactive);
+                        if let Some(host) = b.view.downcast_ref::<GlassBackdrop>() {
+                            host.set_interactive(b.interactive);
+                        }
                     }
                     // The glass lays its SwiftUI content out again for every
                     // size it is given, which made up most of a layout
@@ -1439,8 +1743,8 @@ impl Visual {
                         b.glass_size = size;
                     }
                     // The glass draws its own rounded shape.
-                    if b.shape.is_none_or(|(_, old)| old != radii) {
-                        let r = crate::decor::shared(&radii).unwrap_or(0.0) as CGFloat;
+                    if b.shape.is_none_or(|(_, old, _)| old != radii) {
+                        let r = shared_radius.unwrap_or(0.0) as CGFloat;
                         // SAFETY: NSGlassEffectView's `setCornerRadius:`, a
                         // CGFloat, on the main thread.
                         let _: () = unsafe { msg_send![&**glass, setCornerRadius: r] };
@@ -1448,7 +1752,12 @@ impl Visual {
                 }
             }
         }
-        if !reshape {
+        // Native glass clips its content and swells beyond its resting frame on a press.
+        // The host still crops an oversized glass during layout animation and masks asymmetric corners below.
+        let clip_bounds = shared_radius.is_some()
+            && (!b.interactive || heading.is_some() || b.glass_size != local.size);
+        let shape = (local, radii, clip_bounds);
+        if b.shape == Some(shape) {
             return;
         }
         let Some(layer) = b.view.layer() else {
@@ -1457,10 +1766,10 @@ impl Visual {
         b.shape = Some(shape);
         // Below the background's fill layer and every effect.
         layer.setZPosition(BACKDROP_Z);
-        match crate::decor::shared(&radii) {
+        match shared_radius {
             Some(r) => {
                 crate::decor::set_corners(&layer, r as CGFloat, radii.continuous);
-                layer.setMasksToBounds(true);
+                layer.setMasksToBounds(clip_bounds);
                 // SAFETY: clearing the mask.
                 unsafe { layer.setMask(None) };
             }
@@ -1468,7 +1777,14 @@ impl Visual {
                 layer.setMasksToBounds(false);
                 let mask = mask_layer(&layer);
                 mask.setFrame(local);
-                mask.setPath(Some(&rounded(local, radii)));
+                // rounded() places the top corners at minY. For the unflipped
+                // glass host, minY is the visual bottom.
+                let mut mask_radii = radii;
+                if kind == BackdropKind::Glass {
+                    std::mem::swap(&mut mask_radii.top_left, &mut mask_radii.bottom_left);
+                    std::mem::swap(&mut mask_radii.top_right, &mut mask_radii.bottom_right);
+                }
+                mask.setPath(Some(&rounded(local, mask_radii)));
             }
         }
     }
@@ -1496,6 +1812,7 @@ fn new_backdrop(
                 glass: None,
                 glass_style: GlassEffect::None,
                 tint: None,
+                interactive: false,
                 glass_size: CGSize::ZERO,
                 material,
                 shape: None,
@@ -1513,15 +1830,24 @@ fn new_backdrop(
                 glass: None,
                 glass_style: GlassEffect::None,
                 tint: None,
+                interactive: false,
                 glass_size: CGSize::ZERO,
                 material,
                 shape: None,
             }
         }
-        BackdropKind::Glass => {
+        BackdropKind::Glass | BackdropKind::ClippedGlass => {
             // Sized by `set_backdrop`, not by its host's autoresizing.
             let glass = new_glass(style.glass_effect, CGRect::new(CGPoint::ZERO, local.size))?;
-            let host = GlassBackdrop::new(local, view.mtm());
+            let content = (kind == BackdropKind::ClippedGlass).then(|| {
+                let content = Container::new_glass_content(view.mtm(), local);
+                content.setWantsLayer(true);
+                // SAFETY: new_glass returned an NSGlassEffectView. AppKit clips
+                // contentView in the render server even when its own flags are off.
+                let _: () = unsafe { msg_send![&*glass, setContentView: &*content] };
+                content
+            });
+            let host = GlassBackdrop::new(local, content, view.mtm());
             host.setAutoresizesSubviews(false);
             host.addSubview(&glass);
             Backdrop {
@@ -1530,6 +1856,7 @@ fn new_backdrop(
                 glass: Some(glass),
                 glass_style: style.glass_effect,
                 tint: None,
+                interactive: false,
                 glass_size: local.size,
                 material: MacOsBackdrop::default(),
                 shape: None,
@@ -2165,6 +2492,12 @@ mod tests {
 
     use super::*;
 
+    /// How many sublayers `layer` has.
+    fn sublayer_count(layer: &CALayer) -> usize {
+        // SAFETY: reading the layer's sublayers, which this test owns.
+        unsafe { layer.sublayers() }.map_or(0, |s| s.count())
+    }
+
     #[test]
     fn foreground_blur_updates_and_removes_the_layer_filter() {
         let style = |filter: &str| {
@@ -2198,6 +2531,307 @@ mod tests {
         );
         assert!(layer.filters().is_none());
         assert!(visual.is_empty());
+    }
+
+    /// `brightness()` above 1 is a Core Image color matrix between tone
+    /// curves (it scales sRGB-encoded values, as CSS does): every RGB
+    /// channel is scaled, alpha is untouched (so black stays black), and
+    /// exactly 1 leaves no filter. The layer carries it without a window.
+    #[test]
+    fn brightness_is_a_core_image_color_matrix() {
+        let layer = CALayer::new();
+        let mut visual = Visual::default();
+
+        let matrix = |layer: &CALayer| {
+            let filters = layer.filters().expect("a filter");
+            // SAFETY: the filters in the layer's array are CIFilters.
+            let names: Vec<String> = filters
+                .iter()
+                .map(|f| unsafe { msg_send![&*f, name] })
+                .map(|name: Retained<NSString>| name.to_string())
+                .collect();
+            assert_eq!(
+                names,
+                [
+                    "CILinearToSRGBToneCurve",
+                    "nshBrightness",
+                    "CISRGBToneCurveToLinear"
+                ]
+            );
+            let filter = filters.objectAtIndex(1);
+            let row = |key: &NSString| -> [f64; 4] {
+                // SAFETY: CIFilter's value for the vector keys is a CIVector.
+                let v: Retained<AnyObject> = unsafe { msg_send![&*filter, valueForKey: key] };
+                unsafe {
+                    [
+                        msg_send![&*v, X],
+                        msg_send![&*v, Y],
+                        msg_send![&*v, Z],
+                        msg_send![&*v, W],
+                    ]
+                }
+            };
+            [
+                row(ns_string!("inputRVector")),
+                row(ns_string!("inputGVector")),
+                row(ns_string!("inputBVector")),
+                row(ns_string!("inputAVector")),
+                row(ns_string!("inputBiasVector")),
+            ]
+        };
+        let scaled = |s: f64| {
+            [
+                [s, 0.0, 0.0, 0.0],
+                [0.0, s, 0.0, 0.0],
+                [0.0, 0.0, s, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [0.0; 4],
+            ]
+        };
+
+        visual.set_brightness(&layer, 2.0, true);
+        assert_eq!(matrix(&layer), scaled(2.0));
+        assert_eq!(visual.brightness, Some(2.0));
+        // What the matrix does to two colors CSS's brightness(2) multiplies:
+        // black stays black, and 50% grey clips to white.
+        let m = matrix(&layer);
+        let output = |c: f64| (m[0][0] * c + m[4][0]).clamp(0.0, 1.0);
+        assert_eq!(output(0.0), 0.0, "black stays black");
+        assert_eq!(output(0.5), 1.0, "50% grey clips to white");
+
+        // Above 1 the filter is replaced, then exactly 1 removes it.
+        visual.set_brightness(&layer, 1.5, true);
+        assert_eq!(matrix(&layer), scaled(1.5));
+        visual.set_brightness(&layer, 1.0, true);
+        assert!(layer.filters().is_none(), "exactly 1 leaves no filter");
+        assert_eq!(visual.brightness, None);
+    }
+
+    /// Blur and brightness share the layer's filter list: changing one keeps
+    /// the other as it was last drawn, and removing one leaves the other.
+    #[test]
+    fn blur_and_brightness_share_the_layer_filters() {
+        let style = |filter: &str| {
+            let mut style = nsh_core::Style::default();
+            style
+                .set("filter", nsh_core::StyleValue::Str(filter))
+                .unwrap();
+            style.view
+        };
+        let layer = CALayer::new();
+        let mut visual = Visual::default();
+        let count = || layer.filters().map_or(0, |f| f.count());
+        let blur = |visual: &mut Visual, filter: &str| {
+            visual.set_foreground_blur(None, &layer, &style(filter), crate::decor::Kind::View);
+        };
+        let radius = || {
+            // SAFETY: this named CIFilter's documented numeric inputRadius.
+            let radius: Retained<NSNumber> = unsafe {
+                msg_send![&layer, valueForKeyPath: ns_string!("filters.nshForegroundBlur.inputRadius")]
+            };
+            radius.doubleValue()
+        };
+
+        blur(&mut visual, "blur(18px)");
+        visual.set_brightness(&layer, 2.0, true);
+        assert_eq!((count(), radius()), (4, 18.0));
+        blur(&mut visual, "blur(9px)");
+        visual.set_brightness(&layer, 1.5, true);
+        assert_eq!((count(), radius()), (4, 9.0), "the radius drawn last");
+        visual.set_brightness(&layer, 1.0, true);
+        assert_eq!((count(), radius()), (1, 9.0));
+        visual.set_brightness(&layer, 2.0, true);
+        blur(&mut visual, "none");
+        assert_eq!(count(), 3, "the matrix stays");
+        visual.set_brightness(&layer, 1.0, true);
+        assert!(layer.filters().is_none());
+        assert!(visual.is_empty());
+    }
+
+    /// An image bakes `brightness()` into its pixels; its layer must not
+    /// draw it a second time.
+    #[test]
+    fn an_image_layer_draws_no_brightness() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set("filter", nsh_core::StyleValue::Str("brightness(1.5)"))
+            .unwrap();
+        assert_eq!(layer_brightness(&style.view, crate::decor::Kind::View), 1.5);
+        assert_eq!(
+            layer_brightness(&style.view, crate::decor::Kind::Image),
+            1.0
+        );
+    }
+
+    /// `brightness()` below 1 on an opaque background is the black sublayer
+    /// veil main drew: opacity `1 - brightness`, and no Core Image filter.
+    #[test]
+    fn brightness_below_one_on_an_opaque_background_is_the_veil() {
+        let layer = CALayer::new();
+        let mut visual = Visual::default();
+        let local = CGRect::new(CGPoint::ZERO, CGSize::new(80.0, 40.0));
+        let radii = CornerRadii::all(px(6.0));
+
+        visual.set_veil(&layer, 0.5, true, local, radii);
+        let veil = visual.veil.as_ref().expect("a veil");
+        assert_eq!(veil.opacity(), 0.5);
+        assert_eq!(veil.frame(), local);
+        assert!(veil.superlayer().is_some());
+        assert!(layer.filters().is_none(), "no filter below 1");
+        assert_eq!(sublayer_count(&layer), 1);
+
+        visual.set_veil(&layer, 1.0, true, local, radii);
+        assert!(visual.veil.is_none());
+        assert_eq!(sublayer_count(&layer), 0, "the veil left the layer");
+    }
+
+    /// Crossing 1 in either direction removes the other mechanism: below 1
+    /// on an opaque background only the veil, above 1 only the filter, at
+    /// exactly 1 neither.
+    #[test]
+    fn brightness_crossings_keep_one_mechanism() {
+        let layer = CALayer::new();
+        let mut visual = Visual::default();
+        let local = CGRect::new(CGPoint::ZERO, CGSize::new(80.0, 40.0));
+        let radii = CornerRadii::all(px(6.0));
+        let draw = |visual: &mut Visual, brightness: f32| {
+            visual.set_brightness(&layer, brightness, true);
+            visual.set_veil(&layer, brightness, true, local, radii);
+        };
+        let veil = |visual: &Visual| visual.veil.as_ref().map(|v| v.opacity());
+        let has_filter = || layer.filters().is_some();
+
+        draw(&mut visual, 0.5);
+        assert_eq!(veil(&visual), Some(0.5));
+        assert!(!has_filter());
+
+        draw(&mut visual, 2.0);
+        assert_eq!(veil(&visual), None);
+        assert!(has_filter());
+        assert_eq!(sublayer_count(&layer), 0, "the veil left the layer");
+
+        draw(&mut visual, 0.5);
+        assert_eq!(veil(&visual), Some(0.5));
+        assert!(!has_filter());
+
+        draw(&mut visual, 1.0);
+        assert_eq!(veil(&visual), None);
+        assert!(!has_filter());
+
+        draw(&mut visual, 2.0);
+        draw(&mut visual, 1.0);
+        assert_eq!(veil(&visual), None);
+        assert!(!has_filter());
+
+        draw(&mut visual, 0.5);
+        assert_eq!(veil(&visual), Some(0.5));
+        assert!(!has_filter());
+
+        draw(&mut visual, 2.0);
+        assert_eq!(veil(&visual), None);
+        assert!(has_filter());
+
+        draw(&mut visual, 1.0);
+        assert_eq!(veil(&visual), None);
+        assert!(!has_filter());
+    }
+
+    /// Below 1 a transparent or partly transparent background keeps the
+    /// color matrix, so empty areas stay clear; only an opaque one draws
+    /// the veil. A background that changes between the two at the same
+    /// brightness switches mechanism.
+    #[test]
+    fn brightness_below_one_veils_only_an_opaque_background() {
+        let layer = CALayer::new();
+        let mut visual = Visual::default();
+        let local = CGRect::new(CGPoint::ZERO, CGSize::new(80.0, 40.0));
+        let radii = CornerRadii::all(px(6.0));
+        let draw = |visual: &mut Visual, brightness: f32, opaque: bool| {
+            visual.set_brightness(&layer, brightness, opaque);
+            visual.set_veil(&layer, brightness, opaque, local, radii);
+        };
+        let veil = |visual: &Visual| visual.veil.as_ref().map(|v| v.opacity());
+        let has_filter = || layer.filters().is_some();
+
+        draw(&mut visual, 0.5, false);
+        assert_eq!(veil(&visual), None, "a transparent background: no veil");
+        assert!(has_filter(), "a transparent background: the color matrix");
+        assert_eq!(sublayer_count(&layer), 0);
+
+        draw(&mut visual, 0.5, true);
+        assert_eq!(veil(&visual), Some(0.5), "an opaque background: the veil");
+        assert!(!has_filter(), "the matrix left the layer");
+        assert_eq!(sublayer_count(&layer), 1);
+
+        // The same brightness, the background transparent again.
+        draw(&mut visual, 0.5, false);
+        assert_eq!(veil(&visual), None);
+        assert!(has_filter());
+        assert_eq!(sublayer_count(&layer), 0, "the veil left the layer");
+
+        // Exactly 1 draws neither, opaque or not.
+        draw(&mut visual, 1.0, false);
+        assert_eq!(veil(&visual), None);
+        assert!(!has_filter());
+        draw(&mut visual, 1.0, true);
+        assert_eq!(veil(&visual), None);
+        assert!(!has_filter());
+    }
+
+    /// The veil needs an opaque background: a background color at full
+    /// alpha, or a gradient (which a view, unlike text, draws) whose every
+    /// stop is opaque.
+    #[test]
+    fn only_a_fully_opaque_background_allows_the_veil() {
+        let gradient = |alphas: &[u8]| Gradient {
+            kind: GradientKind::LinearCorner {
+                right: false,
+                bottom: true,
+            },
+            stops: alphas
+                .iter()
+                .map(|&a| nsh_core::ColorStop {
+                    color: Color::rgba(0, 0, 0, a),
+                    position: None,
+                })
+                .collect(),
+            repeating: false,
+        };
+        let with_gradients = |gradients: Vec<Gradient>| ViewStyle {
+            effects: Some(Arc::new(nsh_core::Effects {
+                background_images: gradients,
+                ..nsh_core::Effects::default()
+            })),
+            ..ViewStyle::default()
+        };
+        let none = ViewStyle::default();
+        assert!(!opaque_background(Color::TRANSPARENT, &none, false));
+        assert!(opaque_background(Color::BLACK, &none, false));
+        assert!(!opaque_background(Color::rgba(0, 0, 0, 254), &none, false));
+
+        assert!(opaque_background(
+            Color::TRANSPARENT,
+            &with_gradients(vec![gradient(&[255, 255])]),
+            false
+        ));
+        assert!(!opaque_background(
+            Color::TRANSPARENT,
+            &with_gradients(vec![gradient(&[255, 0])]),
+            false
+        ));
+        assert!(
+            !opaque_background(
+                Color::TRANSPARENT,
+                &with_gradients(vec![gradient(&[255, 255])]),
+                true
+            ),
+            "text draws no gradient background"
+        );
+        assert!(opaque_background(
+            Color::BLACK,
+            &with_gradients(vec![gradient(&[255, 0])]),
+            false
+        ));
     }
 
     /// A glass keeps the box's size, except while the box's frame animates:
@@ -2350,6 +2984,55 @@ mod tests {
             backdrop_kind(&tinted, 0.0, false, true),
             Some(BackdropKind::Glass)
         );
+
+        let interactive_only = ViewStyle {
+            glass_interactive: true,
+            ..ViewStyle::default()
+        };
+        assert_eq!(
+            backdrop_kind(&interactive_only, 0.0, false, true),
+            None,
+            "interactive glass needs glassEffect"
+        );
+        assert!(!has_backdrop(&interactive_only));
+    }
+
+    #[test]
+    fn interactive_glass_hosts_content_only_when_supported() {
+        let mut probed = false;
+        assert!(!uses_glass_content_with(false, false, false, || {
+            probed = true;
+            true
+        }));
+        assert!(
+            !probed,
+            "ordinary views without glass must never probe selector support"
+        );
+        assert!(!uses_glass_content_with(true, false, false, || {
+            probed = true;
+            true
+        }));
+        assert!(
+            !probed,
+            "static glass views must never probe selector support"
+        );
+        assert!(uses_glass_content_with(true, true, false, || {
+            probed = true;
+            true
+        }));
+        assert!(
+            !probed,
+            "clipped static glass views must never probe selector support"
+        );
+        assert!(
+            !uses_glass_content_with(true, false, true, || false),
+            "older macOS without effectIsInteractive keeps overflow: visible glass unclipped"
+        );
+        assert!(
+            uses_glass_content_with(true, false, true, || true),
+            "supported interactive glass hosts overflow: visible content inside contentView"
+        );
+        assert!(uses_glass_content_with(true, true, true, || true));
     }
 
     fn style_with_filters(filters: Vec<Filter>) -> ViewStyle {

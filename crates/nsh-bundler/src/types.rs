@@ -616,8 +616,9 @@ mod tests {
 /// array of layers.
 #[cfg(test)]
 mod shadow_tokens {
-    use nsh_core::element::{ResolvedTokens, Token};
     use std::sync::Arc;
+
+    use nsh_core::element::{ResolvedTokens, Token};
 
     #[test]
     fn shadow_tokens_are_arrays_of_layers() {

@@ -270,7 +270,7 @@ events! {
     MouseUp = "onMouseUp": "A mouse button was released over the view or a view inside it (payload: [`EventPayload::Mouse`], its `button` naming the released one, with where and the modifiers). The primary button's release also reports `onPressUp`.",
     CanvasImage = "onCanvasImage": "A [`Command::RenderCanvas`] request finished (root only; payload: [`EventPayload::CanvasImage`]).",
     KeyDown = "onKeyDown": "A hardware key went down on the focused view or a view inside it (payload: [`EventPayload::Key`]). Notifications bubble to enabled listening ancestors within the same native window; returning from the listener cannot change handling, and `default_prevented` reports the mounted capture policy's decision for this transition. A focused native input reports none: it keeps the keys that edit it.",
-    KeyUp = "onKeyUp": "A hardware key came up on the focused view (payload: [`EventPayload::Key`]), with `default_prevented` as the capture policy decided for this transition. It bubbles to enabled ancestors as `onKeyDown` does. Not every key down gets its up: when `lifecycle()` leaves `Active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released. A focused native input reports none.",
+    KeyUp = "onKeyUp": "A hardware key came up on the focused view (payload: [`EventPayload::Key`]), with `default_prevented` as the capture policy decided for this transition and `cancelled` when the platform cancelled the release (for example Android's `FLAG_CANCELED`). It bubbles to enabled ancestors as `onKeyDown` does. Not every key down gets its up: when `lifecycle()` leaves `Active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released. A focused native input reports none.",
     WebViewReply = "onWebViewReply" as "": "A [`Command::WebViewRequest`] was carried out (the web view it was sent to; payload: [`EventPayload::Json`], `{ id, ok, value }` or `{ id, ok, error }`; the core answers the request's typed result and it reaches no listener).",
     DownloadPending = "onDownloadPending" as "": "A web view's page asked to download a file and waits for the app's destination (payload: [`EventPayload::Json`]; handed to Rust's `WebView::on_download_pending`, not to a JS listener).",
     DownloadOffer = "onDownloadOffer" as "": "A platform holds a download for the core (payload: [`EventPayload::Json`], [`crate::webview::DownloadOffer`]; never reaches a listener).",
@@ -283,6 +283,7 @@ events! {
     OpenAppSettings = "onOpenAppSettings" as "": "A [`Command::OpenAppSettings`] request finished (root only; payload: `id`, `opened`: whether the system opened the app's page in its settings; [`crate::mobile::open_app_settings`]; never reaches a listener).",
     BackProgress = "onBackProgress" as "": "A step of the system's back gesture that no modal takes, while the app listens (root only; Android 14 and later; payload: [`BackProgressEvent::payload`], `phase`, `progress` and `edge`).",
     FloatingCursor = "onFloatingCursor" as "": "The keyboard's trackpad (UIKit's floating cursor: the space bar held, two fingers on an iPad's keyboard) started, moved or ended on an input that listens, and leaves the input's own caret where it is: a Rust component that draws the caret itself, such as `RichEditor`, moves it (iOS 17 and later; payload: `phase`, `\"start\"`, `\"move\"` or `\"end\"`; `position`, but at the end, the trackpad's point in the input, which moves as the finger does).",
+    Ready = "onReady": "A shader fill or effect drew its first frame for the current source (no payload; reported by the backend, once per source).",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -527,7 +528,8 @@ pub struct MouseEvent {
     /// The button that changed at this event: the released one on
     /// [`EventKind::MouseUp`], none on a move.
     pub button: Option<MouseButton>,
-    /// What the pointer is: the mouse, or a pen over a tablet.
+    /// What the pointer is: the mouse, or a pen over a tablet (on Android
+    /// also a finger, for a hover the system reports with one).
     pub pointer_type: PointerType,
     /// How hard the pointer presses, from 0 to 1, as the DOM's
     /// `PointerEvent.pressure`: 0.5 with a button down and 0 without on a
@@ -1935,6 +1937,14 @@ pub struct HeaderItem {
     /// (`UIBarButtonItem.sharesBackground`). Earlier iOS versions draw no
     /// such background and ignore it.
     pub shares_background: bool,
+    /// Its badge, on the button's corner: a text (`"3"`, `"New"`), or `""`
+    /// for a badge with no text, a dot. `None` shows none. iOS 26 and
+    /// later draw the system's badge (`UIBarButtonItemBadge`). Earlier
+    /// versions have no badge on bar buttons: a symbol button shows the
+    /// symbol's badge variant instead (`bell` → `bell.badge`, its badge in
+    /// red) where SF Symbols has one, a dot for a text too; other buttons
+    /// show none.
+    pub badge: Option<Arc<str>>,
 }
 
 impl HeaderItem {
@@ -1958,6 +1968,7 @@ impl HeaderItem {
             press_id,
             menu,
             shares_background: true,
+            badge: None,
         }
     }
 
@@ -1966,6 +1977,13 @@ impl HeaderItem {
     #[doc(hidden)]
     pub fn with_shares_background(mut self, shares: bool) -> Self {
         self.shares_background = shares;
+        self
+    }
+
+    /// Sets [`Self::badge`] on a button made by [`Self::from_parts`].
+    #[doc(hidden)]
+    pub fn with_badge(mut self, badge: Option<Arc<str>>) -> Self {
+        self.badge = badge;
         self
     }
 }
@@ -2363,7 +2381,7 @@ pub enum ScreenProp {
     /// is on top, moving with the transition (iOS and Android).
     #[prop(js = "hidesBottomBarWhenPushed", on = SCREEN)]
     HidesBottomBarWhenPushed(bool),
-    /// `contentBackground` (the desktops: macOS, Windows, Linux and GPUI; ignored
+    /// `contentBackground` (the desktops: macOS, Windows, Linux and GPUI, and the web; ignored
     /// elsewhere): the opaque background in the window's color under the
     /// page's content, which hides the page below it. Off, the page has no
     /// background but its own, so what is under the stack (a window's glass
@@ -2390,10 +2408,10 @@ pub enum ScreenProp {
     /// draw no native header.
     #[prop(js = "headerTitleAlign", on = SCREEN)]
     HeaderTitleAlign(HeaderTitleAlign),
-    /// `headerBackgroundOnScroll` (iOS: the system header; ignored
-    /// elsewhere): with `headerTransparent`, the header stays clear while
-    /// the content rests at its top and shows its background once the
-    /// content scrolls under it, as UIKit's own bars do.
+    /// `headerBackgroundOnScroll` (iOS and Android: the system header;
+    /// ignored elsewhere): with `headerTransparent`, the header stays clear
+    /// while the content rests at its top and shows its background once the
+    /// content scrolls under it.
     #[prop(js = "headerBackgroundOnScroll", on = SCREEN)]
     HeaderBackgroundOnScroll(bool),
     /// `headerBackTitle` (iOS: the system header; ignored elsewhere): the
@@ -2766,8 +2784,8 @@ pub enum OverlayProp {
     #[prop(reset = OverlayProp::Passive(false))]
     Passive(bool),
     /// Internal (components): it is on its way out (`nsh-base`'s popups
-    /// while their exit transitions run), so it takes no Escape or back:
-    /// they go to what is under it.
+    /// while their exit transitions run), so it takes no Escape, back or
+    /// presses outside: they go to what is under it.
     #[doc(hidden)]
     #[prop(reset = OverlayProp::Closing(false))]
     Closing(bool),
@@ -4549,8 +4567,9 @@ pub enum Op {
     Draw {
         /// The canvas.
         id: NodeId,
-        /// The recorded operations.
-        drawing: Box<crate::canvas::Drawing>,
+        /// The recorded operations, shared with whoever recorded them: the
+        /// core keeps this drawing as it is, without copying it.
+        drawing: std::sync::Arc<crate::canvas::Drawing>,
     },
     /// Creates a detached element node.
     Create {
