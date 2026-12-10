@@ -485,6 +485,9 @@ fn tick() {
             // SAFETY: plain call.
             let _ = unsafe { GetClientRect(hwnd, &mut rect) };
             let s = scale(hwnd);
+            let reported_scale = crate::app_window::presented_scale_of(&surface, *root)
+                .map(f64::from)
+                .unwrap_or(s);
             let extra = match crate::app_window::shared_surface_of(&surface, *root) {
                 Some(h) => vec![("surface", h.0 as usize as u64), ("pid", pid)],
                 None => Vec::new(),
@@ -498,6 +501,7 @@ fn tick() {
                         nsh_core::geometry::Points((f64::from(rect.right - rect.left) / s) as f32),
                         nsh_core::geometry::Points((f64::from(rect.bottom - rect.top) / s) as f32),
                     ),
+                    scale: reported_scale,
                 },
                 extra,
                 viewport,
@@ -663,11 +667,12 @@ fn parse_viewport(body: &Value) -> Option<core::DesignViewport> {
 fn resize(hwnd: HWND, w: f32, h: f32) {
     let dpi = crate::window::dpi(hwnd);
     let s = dpi as f32 / 96.0;
+    let (pw, ph) = crate::window_state::content_pixels(w, h, s);
     let mut rect = RECT {
         left: 0,
         top: 0,
-        right: (w * s).round() as i32,
-        bottom: (h * s).round() as i32,
+        right: pw,
+        bottom: ph,
     };
     // SAFETY: plain calls on a window of this thread.
     unsafe {
@@ -953,6 +958,11 @@ mod tests {
             crate::app_window::shared_surface_of(&surface, mount_id).is_some(),
             "shared DirectComposition surface handle must exist synchronously after live: true"
         );
+        assert!(
+            crate::app_window::presented_scale_of(&surface, mount_id)
+                .is_some_and(|s| s > 0.0 && s.is_finite()),
+            "presented_scale_of must reflect the presented backing scale after live: true"
+        );
 
         // Apply a cropped live viewport while live, then transition to `active: false`.
         input(&serde_json::json!({
@@ -967,6 +977,11 @@ mod tests {
             LPARAM(0),
         );
         assert!(crate::app_window::presented_viewport_of(&surface, mount_id).is_some());
+        assert_eq!(
+            crate::app_window::presented_scale_of(&surface, mount_id),
+            Some(2.0),
+            "presented_scale_of must track the viewport rasterization scale"
+        );
 
         input(&serde_json::json!({ "live": { "id": "mounted", "active": false } }));
         assert!(!is_window_live(core::MOUNT_WINDOW));
@@ -987,6 +1002,10 @@ mod tests {
         assert!(
             crate::app_window::presented_viewport_of(&surface, mount_id).is_none(),
             "cropped design viewport must clear on live: false"
+        );
+        assert!(
+            crate::app_window::presented_scale_of(&surface, mount_id).is_none(),
+            "presented scale must clear on live: false"
         );
 
         crate::app_window::close_all(&surface);

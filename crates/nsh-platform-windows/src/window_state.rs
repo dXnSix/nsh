@@ -768,15 +768,22 @@ pub(crate) fn open_at(
     }
 }
 
+/// Converts logical content dimensions in points to physical pixels at `scale`,
+/// rounding up so fractional DPIs (e.g. 125%, 150%, 175%, 225%) never under-size
+/// the client area below the requested logical size.
+pub(crate) fn content_pixels(width: f32, height: f32, scale: f32) -> (i32, i32) {
+    (
+        (width * scale).ceil() as i32,
+        (height * scale).ceil() as i32,
+    )
+}
+
 /// Sizes `hwnd` to a content of `content` points where it is.
 pub(crate) fn size_content(hwnd: HWND, content: nsh_core::geometry::Size<Points>) {
     let scale = window::dpi(hwnd) as f32 / 96.0;
     window::fit_content(
         hwnd,
-        (
-            (content.width.0 * scale).round() as i32,
-            (content.height.0 * scale).round() as i32,
-        ),
+        content_pixels(content.width.0, content.height.0, scale),
     );
 }
 
@@ -935,5 +942,43 @@ mod tests {
         assert!((state.placement.bounds.origin.x.0 - 120.0).abs() < 1.0);
         // SAFETY: the test's own window.
         let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    /// Point-to-pixel client sizing rounds up so fractional DPIs (125%, 150%,
+    /// 175%, 225%) never produce a physical client area whose logical size
+    /// under-shoots the requested dimensions (which would trip `picture.rs`'s
+    /// `SLACK = 0.01` bounds check).
+    #[test]
+    fn content_pixels_never_undershoots_at_fractional_dpi() {
+        let scales = [1.25_f32, 1.5, 1.75, 2.25];
+        let requested_sizes = [
+            1.0_f32, 13.0, 33.0, 99.1, 100.2, 127.33, 250.5, 393.15, 512.7, 852.9, 1024.01,
+        ];
+        for scale in scales {
+            for &w in &requested_sizes {
+                for &h in &requested_sizes {
+                    let (pw, ph) = content_pixels(w, h, scale);
+                    assert!(
+                        pw as f32 / scale >= w,
+                        "width undershot at scale {scale}: requested {w}, got {pw}px ({}pt)",
+                        pw as f32 / scale
+                    );
+                    assert!(
+                        ph as f32 / scale >= h,
+                        "height undershot at scale {scale}: requested {h}, got {ph}px ({}pt)",
+                        ph as f32 / scale
+                    );
+                    // Must not over-allocate by a full extra pixel.
+                    assert!(
+                        (pw as f32 - w * scale) < 1.0,
+                        "width over-allocated by >= 1px at scale {scale}: requested {w}, got {pw}px"
+                    );
+                    assert!(
+                        (ph as f32 - h * scale) < 1.0,
+                        "height over-allocated by >= 1px at scale {scale}: requested {h}, got {ph}px"
+                    );
+                }
+            }
+        }
     }
 }
