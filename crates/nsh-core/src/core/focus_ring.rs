@@ -101,6 +101,10 @@ impl<M: TextEngine> Core<M> {
         let mut at = node.parent;
         while at != NO_KEY {
             let a = &self.nodes[at as usize];
+            if a.contents_active {
+                at = a.parent;
+                continue;
+            }
             let af = a.frame;
             if af.size.width.0.is_nan() {
                 return false;

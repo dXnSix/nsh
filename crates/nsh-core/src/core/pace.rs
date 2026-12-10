@@ -225,6 +225,10 @@ impl<M: TextEngine> Core<M> {
         let mut k = node.parent;
         while k != NO_KEY {
             let n = &self.nodes[k as usize];
+            if n.contents_active {
+                k = n.parent;
+                continue;
+            }
             let f = n.frame;
             let moves = self.reach_of(k);
             if !n.created
@@ -300,9 +304,8 @@ impl<M: TextEngine> Core<M> {
                     || !node.culled
                     || node.layout.is_none()
                     || !self
-                        .nodes
-                        .get(node.parent as usize)
-                        .is_some_and(|parent| parent.created)
+                        .mount_parent(key)
+                        .is_some_and(|mp| self.nodes[mp as usize].created)
                     || !self.in_tree(key)
                 {
                     continue;

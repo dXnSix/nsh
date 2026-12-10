@@ -290,7 +290,7 @@ fn place_beside(screen: RECT, size: (i32, i32)) -> (i32, i32) {
 
 /// Keeps `hwnd`, a window of the app's own not shown yet, out of sight: its
 /// styles now, and its place from its next position change on.
-fn keep(hwnd: HWND) {
+pub(crate) fn keep(hwnd: HWND) {
     let key = hwnd.0 as isize;
     KEPT.with_borrow_mut(|kept| {
         if !kept.contains(&key) {
@@ -451,18 +451,20 @@ fn run_retired_swap_gc() {
     }
 }
 
-/// A window [`tick`] reports: what it shows, its extra handles, and the
-/// live viewport it presents.
+/// A window [`tick`] reports: what it shows, its extra handles, the
+/// live viewport it presents, and any open `beyond_root` overlay popups.
 type Shown = (
     DesignWindow,
     Vec<(&'static str, u64)>,
     Option<core::DesignViewport>,
+    Vec<core::DesignPopup>,
 );
 
 /// Tells the tool what the app's windows show: those visible, with their
 /// handles (including their shared DirectComposition surface handle and
-/// owning process id once their swap chain exists), content sizes, and any
-/// cropped/scaled live viewport currently presented.
+/// owning process id once their swap chain exists), content sizes, any
+/// cropped/scaled live viewport currently presented, and any open
+/// `beyond_root` overlay popups.
 fn tick() {
     let mut shown: Vec<Shown> = Vec::new();
     let named: Vec<(String, NodeId)> =
@@ -490,6 +492,7 @@ fn tick() {
                 None => Vec::new(),
             };
             let viewport = crate::app_window::presented_viewport_of(&surface, *root);
+            let popups = crate::popup::design_popups_of(&surface, *root);
             shown.push((
                 DesignWindow {
                     id: id.clone(),
@@ -501,6 +504,7 @@ fn tick() {
                 },
                 extra,
                 viewport,
+                popups,
             ));
         }
     }
@@ -525,11 +529,11 @@ fn tick() {
         // SAFETY: a plain query; a handle that is no window answers false.
         set.retain(|&h| unsafe { IsWindow(Some(HWND(h as *mut _))) }.as_bool());
     }
-    let entries: Vec<core::ReportedWindow<'_>> = shown
+    let entries: Vec<core::ReportedWindowWithPopups<'_>> = shown
         .iter()
-        .map(|(w, extra, vp)| (w, extra.as_slice(), *vp))
+        .map(|(w, extra, vp, popups)| (w, extra.as_slice(), *vp, popups.as_slice()))
         .collect();
-    core::report_with_viewport(&entries);
+    core::report_with_viewport_and_popups(&entries);
 }
 
 fn set_window_live(id: &str, active: bool) {
@@ -565,7 +569,7 @@ fn set_window_live(id: &str, active: bool) {
     tick();
 }
 
-fn input(message: &Value) {
+pub(crate) fn input(message: &Value) {
     let Some((kind, body)) = core::INPUT
         .into_iter()
         .find_map(|kind| message.get(kind).map(|body| (kind, body)))

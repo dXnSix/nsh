@@ -148,7 +148,7 @@ mod tests {
             ("glassTintColor", "ColorValue"),
             (
                 "display",
-                "\"flex\" | \"grid\" | \"block\" | \"flow-root\" | \"none\"",
+                "\"flex\" | \"grid\" | \"block\" | \"flow-root\" | \"none\" | \"contents\"",
             ),
         ] {
             assert!(style.contains(&format!("  {name}?: {ts};")), "{name}");

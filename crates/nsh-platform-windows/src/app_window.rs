@@ -1505,6 +1505,9 @@ pub(crate) fn activate_design_live(surface: &Rc<Surface>, id: NodeId) {
     // Show the HWND (`SW_SHOWNOACTIVATE`) strictly while live and uncloak it.
     crate::window::show(window.hwnd);
     crate::gfx::set_cloaked(window.hwnd, false);
+    // Tell the core the live design window's virtual overlay room at once so
+    // anchored overlays (`<Select>`, popovers, menus) may open beyond its bounds.
+    crate::popup::window_moved(surface);
     if let Ok(swap) = window.swap.try_borrow()
         && let Some(chain) = swap.as_ref()
     {
@@ -1533,6 +1536,8 @@ pub(crate) fn deactivate_design_live(surface: &Rc<Surface>, id: NodeId) {
     // SAFETY: plain hide on a window of this thread; clears `WS_VISIBLE` so
     // DWM drops the window from active visible desktop tracking while idle.
     let _ = unsafe { ShowWindow(window.hwnd, SW_HIDE) };
+    // Close any open `beyond_root` popups and clear this root's overlay area.
+    crate::popup::window_moved(surface);
     let _ = window.viewport.take();
     let _ = window.presented_viewport.take();
     if let Ok(mut swap) = window.swap.try_borrow_mut()
