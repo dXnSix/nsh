@@ -1819,7 +1819,11 @@ impl Surface {
         model: Option<std::sync::Arc<nsh_testing::agent::Model>>,
         testing: bool,
     ) {
-        self.testing.set(testing && model.is_some());
+        let is_testing = testing && model.is_some();
+        self.testing.set(is_testing);
+        if let Some(t) = &*self.ticker.borrow() {
+            t.set_testing(is_testing);
+        }
         *self.test_model.borrow_mut() = model;
     }
 
@@ -1909,7 +1913,7 @@ impl Surface {
         let mut ticker = self.ticker.borrow_mut();
         match &*ticker {
             Some(t) => t.resume(),
-            None => *ticker = crate::window::Ticker::start(self.hwnd()),
+            None => *ticker = crate::window::Ticker::start(self.hwnd(), self.testing()),
         }
     }
 
@@ -2991,7 +2995,7 @@ mod tests {
             crate::window::create(&surface, "NSH tick re-entry", (320, 240), None, false).unwrap(),
         );
         pump();
-        let ticker = crate::window::Ticker::start(window.0).unwrap();
+        let ticker = crate::window::Ticker::start(window.0, false).unwrap();
         // Paused, it posts nothing of its own; a tick is in the queue.
         ticker.pause();
         ticker.posted_for_test();

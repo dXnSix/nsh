@@ -3085,6 +3085,7 @@ struct TickerShared {
     hwnd: isize,
     background: bool,
     design: bool,
+    testing: AtomicBool,
     /// Frames are wanted.
     running: AtomicBool,
     /// A tick is posted and not handled yet.
@@ -3108,7 +3109,7 @@ pub(crate) struct Ticker {
 
 impl Ticker {
     /// A running ticker for `hwnd` (`None` without a window).
-    pub(crate) fn start(hwnd: HWND) -> Option<Ticker> {
+    pub(crate) fn start(hwnd: HWND, testing: bool) -> Option<Ticker> {
         if hwnd.is_invalid() {
             return None;
         }
@@ -3122,6 +3123,7 @@ impl Ticker {
             hwnd: host,
             background,
             design,
+            testing: AtomicBool::new(testing),
             running: AtomicBool::new(true),
             pending: AtomicBool::new(false),
             quit: AtomicBool::new(false),
@@ -3135,9 +3137,12 @@ impl Ticker {
                         std::thread::park();
                         continue;
                     }
-                    if !surface_drives_vsync(s.hwnd, s.background, s.design) {
+                    // `nsh test --target windows` passes `--background` only to
+                    // avoid stealing focus; its test windows still drive vsync.
+                    let background = s.background && !s.testing.load(Ordering::Acquire);
+                    if !surface_drives_vsync(s.hwnd, background, s.design) {
                         s.pending.store(false, Ordering::Release);
-                        if s.design || s.background {
+                        if s.design || background {
                             std::thread::park();
                         } else {
                             std::thread::park_timeout(COMPOSITION_RETRY);
@@ -3207,6 +3212,19 @@ impl Ticker {
     pub(crate) fn pause(&self) {
         self.shared.pending.store(false, Ordering::Release);
         self.shared.running.store(false, Ordering::Release);
+    }
+
+    /// Updates whether automated tests drive this surface's window (so
+    /// `--background` does not park vsync during `nsh test --target windows`).
+    #[cfg(feature = "dev")]
+    pub(crate) fn set_testing(&self, testing: bool) {
+        let was = self.shared.testing.swap(testing, Ordering::AcqRel);
+        if testing
+            && !was
+            && let Some(t) = &self.thread
+        {
+            t.thread().unpark();
+        }
     }
 
     /// Frames are wanted again.
