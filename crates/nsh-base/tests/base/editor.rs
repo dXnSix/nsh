@@ -2069,3 +2069,176 @@ fn a_reveal_asked_before_the_first_layout_applies_once_laid_out() {
         );
     }
 }
+
+/// `line_number_padding_left` and `line_number_padding_right` default to 4 px,
+/// shift line numbers and content layout, collapse when `line_numbers` is false,
+/// and keep line-number and fold-marker hit targets aligned.
+#[test]
+fn line_number_padding_updates_layout_and_gutter_hit_testing() {
+    use nsh_base::editor::{EditorDecoration, EditorGutterMark, EditorPosition, EditorRange};
+
+    #[component]
+    fn PaddedGutter() -> impl IntoElement {
+        let mode = signal(0u8); // 0 = defaults (4, 4), 1 = zero (0, 0), 2 = custom (12, 10)
+        let show_numbers = signal(true);
+        let pressed_line = signal(String::from("none"));
+        let fold_count = signal(0usize);
+
+        let mut deco = EditorDecoration::default();
+        deco.range = EditorRange::new(EditorPosition::new(0, 0), EditorPosition::new(0, 2));
+        deco.gutter = Some(EditorGutterMark::default());
+
+        let btn =
+            |id: &str, f: Box<dyn Fn()>| view().test_id(id).w(px(20.0)).h(px(20.0)).on_press(f);
+
+        view()
+            .w(px(640.0))
+            .h(px(300.0))
+            .child(view().flex_row().child(text(move || {
+                format!("Line {} Folds {}", pressed_line.get(), fold_count.get())
+            })))
+            .child(
+                view()
+                    .flex_row()
+                    .child(btn("mode-zero", Box::new(move || mode.set(1))))
+                    .child(btn("mode-custom", Box::new(move || mode.set(2))))
+                    .child(btn(
+                        "hide-numbers",
+                        Box::new(move || show_numbers.set(false)),
+                    )),
+            )
+            .child(
+                view()
+                    .test_id("editor-wrap")
+                    .w(px(600.0))
+                    .h(px(200.0))
+                    .child(dynamic(move || {
+                        let m = mode.get();
+                        let base = editor()
+                            .default_value("block {\n  inner\n}\n")
+                            .line_numbers(move || show_numbers.get())
+                            .folding(true)
+                            .gutter_decorations_width(px(6.0))
+                            .decorations(vec![deco.clone()])
+                            .on_line_number_press(move |line: &u32| {
+                                pressed_line.set(format!("L{line}"));
+                            })
+                            .on_fold_change(move |folds: &Vec<nsh_base::EditorFoldRange>| {
+                                fold_count.set(folds.len());
+                            })
+                            .size_full();
+                        match m {
+                            1 => base
+                                .line_number_padding_left(px(0.0))
+                                .line_number_padding_right(px(0.0)),
+                            2 => base
+                                .line_number_padding_left(px(12.0))
+                                .line_number_padding_right(px(10.0)),
+                            _ => base,
+                        }
+                    })),
+            )
+    }
+
+    let mut app = start_component::<PaddedGutter>("Line none Folds 0");
+    app.wait(Duration::from_millis(50)).unwrap();
+
+    let box_of = |app: &Headless, sel: &str| {
+        app.screen()
+            .layout(sel)
+            .unwrap()
+            .unwrap_or_else(|| panic!("no layout for {sel}"))
+            .bounds
+    };
+
+    let num_default = box_of(&app, "id:editor-wrap >> text:1");
+    let code_default = box_of(&app, "id:editor-wrap >> text:block {");
+
+    // Switch to 0px left/right padding: line number shifts left by 4px, code shifts left by 8px.
+    app.press("id:mode-zero").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    let num_zero = box_of(&app, "id:editor-wrap >> text:1");
+    let code_zero = box_of(&app, "id:editor-wrap >> text:block {");
+
+    assert!(
+        (num_default.origin.x.0 - num_zero.origin.x.0 - 4.0).abs() < 0.5,
+        "default left padding should be 4px: default={}, zero={}",
+        num_default.origin.x.0,
+        num_zero.origin.x.0
+    );
+    assert!(
+        (code_default.origin.x.0 - code_zero.origin.x.0 - 8.0).abs() < 0.5,
+        "default total padding should be 8px: default={}, zero={}",
+        code_default.origin.x.0,
+        code_zero.origin.x.0
+    );
+
+    // Switch to custom 12px left, 10px right padding.
+    app.press("id:mode-custom").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    let num_custom = box_of(&app, "id:editor-wrap >> text:1");
+    let code_custom = box_of(&app, "id:editor-wrap >> text:block {");
+
+    assert!(
+        (num_custom.origin.x.0 - num_zero.origin.x.0 - 12.0).abs() < 0.5,
+        "custom left padding should be 12px: custom={}, zero={}",
+        num_custom.origin.x.0,
+        num_zero.origin.x.0
+    );
+    assert!(
+        (code_custom.origin.x.0 - code_zero.origin.x.0 - 22.0).abs() < 0.5,
+        "custom total padding should be 22px: custom={}, zero={}",
+        code_custom.origin.x.0,
+        code_zero.origin.x.0
+    );
+
+    // Verify `inner` and `fold_hit` geometry align with strip (6) + pad_left (12) + digits + pad_right (10).
+    let expected_slot = 12.0 + num_custom.size.width.0 + 10.0;
+    let expected_fold_x = num_custom.origin.x.0 + num_custom.size.width.0 + 10.0;
+    let expected_inner_w = 6.0 + expected_slot + 20.0;
+    let nodes = app.screen().layout_nodes();
+    assert!(
+        nodes.iter().any(|n| {
+            (n.bounds.origin.y.0 - num_custom.origin.y.0).abs() < 1.0
+                && (n.bounds.size.width.0 - expected_inner_w).abs() < 1.0
+                && n.bounds.size.height.0 >= 60.0
+        }),
+        "gutter inner width should equal strip + padded number slot + fold ({expected_inner_w})"
+    );
+    assert!(
+        nodes.iter().any(|n| {
+            (n.bounds.origin.x.0 - expected_fold_x).abs() < 1.0
+                && (n.bounds.origin.y.0 - num_custom.origin.y.0).abs() < 1.0
+                && (n.bounds.size.width.0 - 20.0).abs() < 1.0
+                && (n.bounds.size.height.0 - 20.0).abs() < 1.0
+        }),
+        "fold hit box should sit right after padded number slot at x={expected_fold_x}"
+    );
+
+    // Pressing line number 1 fires `on_line_number_press(0)`.
+    app.press("id:editor-wrap >> text:1").unwrap();
+    see(&mut app, "Line L0 Folds 0");
+
+    // Hiding line numbers collapses the entire line-number slot (digits + left/right padding)
+    // and moves the fold hit box left by the same amount.
+    app.press("id:hide-numbers").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    let code_hidden = box_of(&app, "id:editor-wrap >> text:block {");
+    assert!(
+        (code_custom.origin.x.0 - code_hidden.origin.x.0 - expected_slot).abs() < 1.0,
+        "hiding line numbers should collapse padded slot ({expected_slot}): custom={}, hidden={}",
+        code_custom.origin.x.0,
+        code_hidden.origin.x.0
+    );
+    let hidden_nodes = app.screen().layout_nodes();
+    let expected_hidden_fold_x = expected_fold_x - expected_slot;
+    assert!(
+        hidden_nodes.iter().any(|n| {
+            (n.bounds.origin.x.0 - expected_hidden_fold_x).abs() < 1.0
+                && (n.bounds.origin.y.0 - num_custom.origin.y.0).abs() < 1.0
+                && (n.bounds.size.width.0 - 20.0).abs() < 1.0
+                && (n.bounds.size.height.0 - 20.0).abs() < 1.0
+        }),
+        "fold hit box should shift left to x={expected_hidden_fold_x} when line_numbers=false"
+    );
+}

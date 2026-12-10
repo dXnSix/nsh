@@ -3624,16 +3624,19 @@ impl Screen {
         id: NodeId,
         delta: Point<Points>,
         control: bool,
+        mod_held: bool,
     ) -> Option<(NodeId, bool)> {
         let window = self.window_of(id);
         let (view, takes) = nsh_core::input::wheel_listener(
             self.window_chain(id),
             |&id| self.hears(id, EventKind::Wheel) && !self.disabled_from(id, Some(window)),
             |&id| self.kind(id) == Some(ViewKind::Scroll),
+            |&id| self.scroll(id).is_some_and(|s| s.behavior.zooms()),
+            mod_held,
         )?;
         let activation = self.nodes.get(&view).and_then(|v| v.pan_activation);
         let horizontal = delta.x.0.abs() > delta.y.0.abs();
-        let along = nsh_core::input::wheel_along(activation, horizontal, control);
+        let along = nsh_core::input::wheel_along(activation, horizontal, control || mod_held);
         Some((view, takes && along))
     }
 

@@ -3574,6 +3574,7 @@ fn pinch_event(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32) -> bool {
         step,
         true,
         false,
+        false,
         |view| view.ns().window().is_some() && view.state().events.contains(EventKind::Pinch),
         || {
             let hit = pick(&event_root(surface), x, y)?;
@@ -3588,6 +3589,8 @@ fn pinch_event(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32) -> bool {
                     transforms(&gesture_values(surface, v, id), events).0
                         || crate::scroll::pinches(v)
                 },
+                |_| false,
+                false,
             )
         },
     );
@@ -4163,11 +4166,14 @@ fn wheel_event(
             });
     // Whether a listener had this scroll before (a new gesture has none
     // yet, whatever the last one left).
+    let flags = event.modifierFlags();
+    let mod_held = flags.contains(NSEventModifierFlags::Command);
     let took = step != WheelStep::Begin && input.wheel_listener.borrow().taker().is_some();
     let routed = input.wheel_listener.borrow_mut().route(
         step,
         moved,
         scrolling,
+        mod_held,
         |view| view.ns().window().is_some() && view.state().events.contains(EventKind::Wheel),
         || {
             let hit = pick(&event_root(surface), x, y)?;
@@ -4175,13 +4181,13 @@ fn wheel_event(
                 chain(&hit.view),
                 |v| v.state().events.contains(EventKind::Wheel),
                 |v| v.kind() == ViewKind::Scroll,
+                |v| crate::scroll::pinches(v),
+                mod_held,
             )?;
             let along = input::wheel_along(
                 view.state().props.pan_activation,
                 dx.abs() > dy.abs(),
-                event
-                    .modifierFlags()
-                    .contains(NSEventModifierFlags::Control),
+                mod_held || flags.contains(NSEventModifierFlags::Control),
             );
             Some((view, takes && along && hit.native.is_none()))
         },
@@ -4189,6 +4195,9 @@ fn wheel_event(
     let Some((view, takes)) = routed else {
         return false;
     };
+    if takes && mod_held {
+        *input.latch.borrow_mut() = None;
+    }
     if takes && !took && !phase.is_empty() {
         // The scroll views held this gesture for the resting fingers, or
         // began it before it moved: they let go.

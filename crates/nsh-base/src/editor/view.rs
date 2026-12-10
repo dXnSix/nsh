@@ -212,6 +212,15 @@ fn gutter(ed: Ed, pointer: GutterPointer) -> impl IntoElement {
         });
         move || width.get()
     };
+    let number_slot_width = move || {
+        if props.line_numbers.get() {
+            props.line_number_padding_left.get().max(px(0.0))
+                + number_width()
+                + props.line_number_padding_right.get().max(px(0.0))
+        } else {
+            px(0.0)
+        }
+    };
     let fold_width = {
         let ed = ed.clone();
         let width = computed(move || {
@@ -258,13 +267,13 @@ fn gutter(ed: Ed, pointer: GutterPointer) -> impl IntoElement {
         let inner = view()
             .relative()
             .mt(move || Length::from(top.get()))
-            .w(move || Length::from(strip_width() + number_width() + fold_width()))
+            .w(move || Length::from(strip_width() + number_slot_width() + fold_width()))
             .h(move || Length::from(height()))
             .focusable(false)
             .on(EventKind::Press, move |p: &EventPayload| {
                 let EventPayload::Press(e) = p else { return };
                 let x = e.position.x - strip_width();
-                if !props.line_numbers.get_untracked() || x < px(0.0) || x >= number_width() {
+                if !props.line_numbers.get_untracked() || x < px(0.0) || x >= number_slot_width() {
                     return;
                 }
                 let row = {
@@ -287,7 +296,7 @@ fn gutter(ed: Ed, pointer: GutterPointer) -> impl IntoElement {
                         row_ed.clone(),
                         slot,
                         strip_width,
-                        number_width,
+                        number_slot_width,
                         fold_width,
                         pointer,
                     )
@@ -492,7 +501,7 @@ fn fold_hit(
     ed: Ed,
     slot: ReadSignal<(usize, usize)>,
     strip_width: impl Fn() -> Points + Clone + 'static,
-    number_width: impl Fn() -> Points + Clone + 'static,
+    number_slot_width: impl Fn() -> Points + Clone + 'static,
     fold_width: impl Fn() -> Points + Clone + 'static,
     pointer: GutterPointer,
 ) -> impl IntoElement {
@@ -511,9 +520,9 @@ fn fold_hit(
         move || folds.get(),
         move || {
             let ed = ed.clone();
-            let (strip_width, number_width, fold_width) = (
+            let (strip_width, number_slot_width, fold_width) = (
                 strip_width.clone(),
-                number_width.clone(),
+                number_slot_width.clone(),
                 fold_width.clone(),
             );
             let place = {
@@ -522,14 +531,7 @@ fn fold_hit(
             };
             view()
                 .absolute()
-                .left(move || {
-                    let numbers = if props.line_numbers.get() {
-                        number_width()
-                    } else {
-                        px(0.0)
-                    };
-                    Length::from(strip_width() + numbers)
-                })
+                .left(move || Length::from(strip_width() + number_slot_width()))
                 .top(move || Length::from(place.get().0))
                 .w(move || Length::from(fold_width()))
                 .h(move || Length::from(place.get().1))
@@ -606,33 +608,37 @@ fn gutter_row(
                 // text follows it, the element is made again only for
                 // another part.
                 let active = computed(move || info.get().active);
-                dynamic(move || {
-                    let active = active.get();
-                    let el = text(number)
-                        .w(Length::from(number_width()))
-                        .text_right()
-                        .text_color(move || {
-                            if active {
-                                theme().foreground
-                            } else {
-                                theme().muted_foreground
-                            }
-                        })
-                        .on_press({
-                            let ed = ed.clone();
-                            move || ed.line_number_press(row())
-                        })
-                        .focusable(false);
-                    if active {
-                        parts(
-                            el,
-                            props,
-                            &[EditorPart::LineNumber, EditorPart::ActiveLineNumber],
-                        )
-                    } else {
-                        part(el, props, EditorPart::LineNumber)
-                    }
-                })
+                view()
+                    .flex_none()
+                    .pl(move || Length::from(props.line_number_padding_left.get().max(px(0.0))))
+                    .pr(move || Length::from(props.line_number_padding_right.get().max(px(0.0))))
+                    .child(dynamic(move || {
+                        let active = active.get();
+                        let el = text(number)
+                            .w(Length::from(number_width()))
+                            .text_right()
+                            .text_color(move || {
+                                if active {
+                                    theme().foreground
+                                } else {
+                                    theme().muted_foreground
+                                }
+                            })
+                            .on_press({
+                                let ed = ed.clone();
+                                move || ed.line_number_press(row())
+                            })
+                            .focusable(false);
+                        if active {
+                            parts(
+                                el,
+                                props,
+                                &[EditorPart::LineNumber, EditorPart::ActiveLineNumber],
+                            )
+                        } else {
+                            part(el, props, EditorPart::LineNumber)
+                        }
+                    }))
             },
         ))
         .child(when(

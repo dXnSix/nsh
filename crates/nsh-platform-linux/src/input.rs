@@ -1031,10 +1031,12 @@ fn wheel_event(
                 }),
             _ => false,
         };
+    let mod_held = state.contains(gdk::ModifierType::CONTROL_MASK);
     let routed = input.wheel_listener.borrow_mut().route(
         step,
         moved,
         scrolling,
+        mod_held,
         |view| view.is_mapped() && view.state().events.contains(EventKind::Wheel),
         || {
             let hit = pick(&event_root(surface), x, y)?;
@@ -1045,11 +1047,13 @@ fn wheel_event(
                 chain(&hit.view),
                 |v| v.state().events.contains(EventKind::Wheel),
                 |v| v.kind() == ViewKind::Scroll,
+                |_| false,
+                mod_held,
             )?;
             let along = input::wheel_along(
                 view.state().props.pan_activation,
                 dx.abs() > dy.abs(),
-                state.contains(gdk::ModifierType::CONTROL_MASK),
+                mod_held,
             );
             Some((view, takes && along && !native_scrolls))
         },
@@ -1057,10 +1061,13 @@ fn wheel_event(
     let Some((view, takes)) = routed else {
         return false;
     };
+    if takes && mod_held {
+        *input.latch.borrow_mut() = None;
+    }
     // Resting fingers held a scroll view without scrolling it: it lets go.
     let held = input.wheel.borrow().as_ref().is_some_and(|w| w.held);
     if takes
-        && held
+        && (held || mod_held)
         && let Some(w) = input.wheel.borrow_mut().take()
     {
         crate::scroll::wheel_end(surface, &w.view, 0.0, 0.0);
@@ -3029,6 +3036,7 @@ fn pinch_event(surface: &Rc<Surface>, event: &gdk::TouchpadEvent, x: f32, y: f32
         step,
         true,
         false,
+        false,
         |view| view.is_mapped() && view.state().events.contains(EventKind::Pinch),
         || {
             let hit = pick(&event_root(surface), x, y)?;
@@ -3042,6 +3050,8 @@ fn pinch_event(surface: &Rc<Surface>, event: &gdk::TouchpadEvent, x: f32, y: f32
                     };
                     transforms(&gesture_values(surface, v, id), events).0
                 },
+                |_| false,
+                false,
             )
         },
     );

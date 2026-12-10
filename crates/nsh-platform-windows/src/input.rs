@@ -1803,6 +1803,7 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
         precise: event.precise,
         time,
     };
+    let mod_held = event.modifiers.ctrl;
     let scrolling = input.wheel.borrow().is_some()
         || input
             .latch
@@ -1813,6 +1814,7 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
         step,
         true,
         scrolling,
+        mod_held,
         |v| shown(v) && v.state().events.contains(EventKind::Wheel),
         || {
             let hit = pick(&surface.input_root(), x, y, true)?;
@@ -1821,6 +1823,8 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
                 |v| v.state().events.contains(EventKind::Wheel),
                 // A multiline field scrolls its own lines.
                 |v| matches!(v.kind(), ViewKind::Scroll | ViewKind::Input),
+                |v| crate::scroll::pinches(surface, v),
+                mod_held,
             )?;
             let along = input::wheel_along(
                 view.state().props.pan_activation,
@@ -1833,6 +1837,9 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
     let Some((view, takes)) = routed else {
         return false;
     };
+    if takes && mod_held {
+        *input.latch.borrow_mut() = None;
+    }
     let delta = if event.precise {
         nsh_core::WheelDelta::Points(nsh_core::geometry::point(
             Points(event.dx),
@@ -4690,6 +4697,7 @@ mod tests {
         let latched = surface.input.wheel_listener.borrow_mut().route(
             WheelStep::Begin,
             true,
+            false,
             false,
             |_| true,
             || Some((child.clone(), true)),
