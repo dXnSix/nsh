@@ -4652,9 +4652,10 @@ expect alpha
 # The app's fold ranges (the outer one shorter than the indentation's):
 # level 2 folds the inner block alone.
 # The gutter's strip of decorations' marks is `gutterDecorationsWidth`
-# wide, before the line numbers and the fold markers: the gutter is
-# 12 + 4 + 15 + 20 + 4 wide, before the text's horizontal scroll view.
-frame below:scroll:span:c(); 0 0 55 200
+# wide, before the line numbers (with 4pt left/right padding by default)
+# and the fold markers: the gutter is 12 + 4 + 4 + 15 + 4 + 20 + 4 wide,
+# before the text's horizontal scroll view.
+frame below:scroll:span:c(); 0 0 63 200
 # Its vertical scroll view, around the horizontal one, keeps its bar
 # within `scrollbarInset`.
 prop scroll:scroll:span:c(); scrollbarInset top=6 right=2 bottom=6

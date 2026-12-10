@@ -2932,10 +2932,7 @@ fn lerp(a: Color, b: Color, t: f32) -> Color {
     let (a, b) = (a.to_srgb_u32(), b.to_srgb_u32());
     let mut out = 0u32;
     for shift in [24, 16, 8, 0] {
-        let (x, y) = (
-            ((a >> shift) & 0xff) as f32,
-            ((b >> shift) & 0xff) as f32,
-        );
+        let (x, y) = (((a >> shift) & 0xff) as f32, ((b >> shift) & 0xff) as f32);
         out |= ((x + (y - x) * t).round() as u32 & 0xff) << shift;
     }
     Color::from_srgb_u32(out)
@@ -4307,7 +4304,9 @@ mod tests {
         for i in 0..48u16 {
             let y = 2.0 + f32::from(i);
             only_trail.push(CanvasOp::GlobalAlpha(Num::Slot(i)));
-            only_trail.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff0000ff))));
+            only_trail.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(
+                0xff0000ff,
+            ))));
             only_trail.push(CanvasOp::FillRect([c(0.0), c(y), c(20.0), c(1.0)]));
         }
         let mut index = DamageIndex::new(&only_trail);

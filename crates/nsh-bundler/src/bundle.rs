@@ -1888,13 +1888,8 @@ impl HotCache {
             built
         };
 
-        let stamp = compute_config_stamp(
-            &entry_canon,
-            &app,
-            ui_sets,
-            context,
-            allow_design_modules,
-        );
+        let stamp =
+            compute_config_stamp(&entry_canon, &app, ui_sets, context, allow_design_modules);
         let config_changed = self.config_stamp.as_ref() != Some(&stamp);
         if config_changed {
             self.transform_cache
@@ -5427,10 +5422,8 @@ mod design_isolation_and_build_config {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "nsh-design-guard-{name}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nsh-design-guard-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -5452,11 +5445,31 @@ mod design_isolation_and_build_config {
         .unwrap();
 
         for (label, import_stmt, expected_file) in [
-            ("explicit design.ts", r#"import { DESIGN_SECRET } from "./Foo.design.ts"; console.log(DESIGN_SECRET);"#, "Foo.design.ts"),
-            ("extensionless design", r#"import { DESIGN_SECRET } from "./Foo.design"; console.log(DESIGN_SECRET);"#, "Foo.design.ts"),
-            ("explicit meta.tsx", r#"import meta from "./Card.meta.tsx"; console.log(meta);"#, "Card.meta.tsx"),
-            ("extensionless meta", r#"import meta from "./Card.meta"; console.log(meta);"#, "Card.meta.tsx"),
-            ("uppercase extension", r#"import { DESIGN_SECRET } from "./Foo.DESIGN.TS"; console.log(DESIGN_SECRET);"#, "DESIGN.TS"),
+            (
+                "explicit design.ts",
+                r#"import { DESIGN_SECRET } from "./Foo.design.ts"; console.log(DESIGN_SECRET);"#,
+                "Foo.design.ts",
+            ),
+            (
+                "extensionless design",
+                r#"import { DESIGN_SECRET } from "./Foo.design"; console.log(DESIGN_SECRET);"#,
+                "Foo.design.ts",
+            ),
+            (
+                "explicit meta.tsx",
+                r#"import meta from "./Card.meta.tsx"; console.log(meta);"#,
+                "Card.meta.tsx",
+            ),
+            (
+                "extensionless meta",
+                r#"import meta from "./Card.meta"; console.log(meta);"#,
+                "Card.meta.tsx",
+            ),
+            (
+                "uppercase extension",
+                r#"import { DESIGN_SECRET } from "./Foo.DESIGN.TS"; console.log(DESIGN_SECRET);"#,
+                "DESIGN.TS",
+            ),
         ] {
             let entry = dir.join("App.ts");
             std::fs::write(&entry, format!("{import_stmt}\n")).unwrap();
@@ -5468,7 +5481,9 @@ mod design_isolation_and_build_config {
             .unwrap_err()
             .plain;
             assert!(
-                err.contains("App.ts") && err.contains(expected_file) && err.contains("App.design.ts"),
+                err.contains("App.ts")
+                    && err.contains(expected_file)
+                    && err.contains("App.design.ts"),
                 "{label}: bundle() error should name importer, file, and App.design.ts:\n{err}"
             );
 
@@ -5545,7 +5560,12 @@ mod design_isolation_and_build_config {
             ..Default::default()
         })
         .unwrap();
-        assert!(hot_allowed.modules.iter().any(|m| m.id.contains("Foo.design")));
+        assert!(
+            hot_allowed
+                .modules
+                .iter()
+                .any(|m| m.id.contains("Foo.design"))
+        );
 
         // 2. Succeeds when nsh.json sets strictDesignIsolation: false even with allow_design_modules = false.
         std::fs::write(
@@ -5561,7 +5581,12 @@ mod design_isolation_and_build_config {
         .unwrap();
         assert!(prod_relaxed.code.contains("design-ok"));
         let hot_relaxed = bundle_hot(&entry, &[]).unwrap();
-        assert!(hot_relaxed.modules.iter().any(|m| m.id.contains("Foo.design")));
+        assert!(
+            hot_relaxed
+                .modules
+                .iter()
+                .any(|m| m.id.contains("Foo.design"))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5653,7 +5678,10 @@ mod design_isolation_and_build_config {
             r#"{ "build": { "treeshake": true } }"#,
         )
         .unwrap();
-        assert_eq!(BuildSetup::read(&dir).unwrap().treeshake, TreeshakeMode::Recommended);
+        assert_eq!(
+            BuildSetup::read(&dir).unwrap().treeshake,
+            TreeshakeMode::Recommended
+        );
 
         // 3. `treeshake: "off"` retains unused exports; `minify: false` prevents minification even when options.minify is true.
         std::fs::write(
@@ -5696,7 +5724,9 @@ mod design_isolation_and_build_config {
             recommended.code
         );
         assert!(
-            !recommended.code.contains("verboseFunctionNameForMinifyCheck"),
+            !recommended
+                .code
+                .contains("verboseFunctionNameForMinifyCheck"),
             "minify: true should mangle long function name:\n{}",
             recommended.code
         );

@@ -64,10 +64,10 @@ use objc2_app_kit::{
     NSColor, NSEvent, NSEventType, NSFloatingWindowLevel, NSModalPanelWindowLevel,
     NSNormalWindowLevel, NSPanel, NSProgressIndicator, NSProgressIndicatorStyle,
     NSRequestUserAttentionType, NSResponder, NSRunningApplication, NSScreen,
-    NSScreenSaverWindowLevel, NSStatusWindowLevel, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow, NSWindowButton, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowOcclusionState,
-    NSWindowOrderingMode, NSWindowStyleMask,
+    NSScreenSaverWindowLevel, NSStatusWindowLevel, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton,
+    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowOcclusionState, NSWindowOrderingMode,
+    NSWindowStyleMask,
 };
 use objc2_core_graphics::kCGDesktopIconWindowLevel;
 use objc2_foundation::{NSInteger, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
@@ -4366,7 +4366,12 @@ mod tests {
                     ns_level(WindowLevel::DesktopIcon)
                 );
                 assert_eq!(
-                    effective_level(WindowLevel::ScreenSaver, WindowKind::Overlay, parent, active),
+                    effective_level(
+                        WindowLevel::ScreenSaver,
+                        WindowKind::Overlay,
+                        parent,
+                        active
+                    ),
                     ns_level(WindowLevel::ScreenSaver)
                 );
             }

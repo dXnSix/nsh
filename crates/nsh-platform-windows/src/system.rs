@@ -733,7 +733,10 @@ fn accent(dark: bool) -> Color {
     let (light, dark_shade) = ACCENT
         .with(Cell::get)
         // Windows 11's default blue.
-        .unwrap_or((Color::from_srgb_u32(0x005f_b8ff), Color::from_srgb_u32(0x60cd_ffff)));
+        .unwrap_or((
+            Color::from_srgb_u32(0x005f_b8ff),
+            Color::from_srgb_u32(0x60cd_ffff),
+        ));
     if dark { dark_shade } else { light }
 }
 
@@ -2019,12 +2022,7 @@ impl Hosted for DialogItem {
                 if is_hover || is_pressed {
                     let a = if is_pressed { 2.0 } else { 1.0 };
                     let c = p.row_hover;
-                    fill_rounded(
-                        cx,
-                        *r,
-                        BUTTON_RADIUS,
-                        c.with_alpha(a),
-                    );
+                    fill_rounded(cx, *r, BUTTON_RADIUS, c.with_alpha(a));
                 }
                 match style {
                     DialogButtonStyle::Destructive => p.critical,
@@ -2033,7 +2031,9 @@ impl Hosted for DialogItem {
             } else {
                 let accent = Some(i) == self.default;
                 let (fill, text) = match style {
-                    DialogButtonStyle::Destructive => (p.critical, Color::from_srgb_u32(0xffff_ffff)),
+                    DialogButtonStyle::Destructive => {
+                        (p.critical, Color::from_srgb_u32(0xffff_ffff))
+                    }
                     _ if accent => (p.accent, p.accent_text),
                     _ => (p.button, p.text),
                 };
@@ -2947,9 +2947,16 @@ mod tests {
 
     #[test]
     fn colors() {
-        assert_eq!(with_alpha(Color::from_srgb_u32(0x1020_30ff), 0.0), Color::from_srgb_u32(0x1020_3000));
         assert_eq!(
-            mix(Color::from_srgb_u32(0x0000_00ff), Color::from_srgb_u32(0xffff_ffff), 0.5),
+            with_alpha(Color::from_srgb_u32(0x1020_30ff), 0.0),
+            Color::from_srgb_u32(0x1020_3000)
+        );
+        assert_eq!(
+            mix(
+                Color::from_srgb_u32(0x0000_00ff),
+                Color::from_srgb_u32(0xffff_ffff),
+                0.5
+            ),
             Color::from_srgb_u32(0x8080_80ff)
         );
     }

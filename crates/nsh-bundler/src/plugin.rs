@@ -889,7 +889,8 @@ impl Plugin for NshPlugin {
         {
             return Err(self.refuse(format!("{from}nsh has no module `{spec}`")));
         }
-        if self.enforce_design_isolation() && has_extensionless_design_stem(spec)
+        if self.enforce_design_isolation()
+            && has_extensionless_design_stem(spec)
             && let Ok(Ok(resolved)) = cx
                 .resolve(
                     spec,
@@ -927,8 +928,8 @@ impl Plugin for NshPlugin {
             && let Some(hybrid) = self.hybrids.get(spec)
         {
             let tsx = crate::nshm::tsx_exports(&hybrid.entry);
-            let entry = serde_json::to_string(&hybrid.entry_specifier)
-                .expect("hybrid entry path is JSON");
+            let entry =
+                serde_json::to_string(&hybrid.entry_specifier).expect("hybrid entry path is JSON");
             let mut code = format!("export * from {entry};\n");
             if tsx.has_default {
                 code.push_str(&format!("export {{ default }} from {entry};\n"));

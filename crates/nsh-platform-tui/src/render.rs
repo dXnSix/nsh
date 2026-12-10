@@ -2176,8 +2176,9 @@ fn text(
     // A text on a fill of its own in a color beyond it (a code block's
     // language, ` ts ` in the page's color on the line color) is a label
     // in reverse: drawn as one, never as a fade on a faint band.
-    let own_fill =
-        view.kind == ViewKind::Text && !control(view) && !view.style.background_color.is_transparent();
+    let own_fill = view.kind == ViewKind::Text
+        && !control(view)
+        && !view.style.background_color.is_transparent();
     // The end of the last row drawn: where a text cut below ends in `…`.
     let mut last_row = None;
     for (row_index, row) in layout.rows.iter().enumerate() {

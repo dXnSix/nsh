@@ -166,8 +166,7 @@ mount(App);
     );
 
     // 2. Hot CJS bundle (preserve_modules).
-    let hot = bundle_hot(&app.join("App.tsx"), &ui_sets)
-        .expect("hybrid hot bundle should succeed");
+    let hot = bundle_hot(&app.join("App.tsx"), &ui_sets).expect("hybrid hot bundle should succeed");
 
     assert!(
         hot.natives().contains(&"foo/bar".to_owned()),
@@ -284,7 +283,9 @@ export function TsxBadge(props: { text: string }) {
     assert_eq!(found_tokens[0].0, "foo_lib");
     assert!(
         found_tokens[0].1.ends_with("assets/themes/foo.tokens.json")
-            || found_tokens[0].1.ends_with("assets\\themes\\foo.tokens.json"),
+            || found_tokens[0]
+                .1
+                .ends_with("assets\\themes\\foo.tokens.json"),
         "{:?}",
         found_tokens[0].1
     );

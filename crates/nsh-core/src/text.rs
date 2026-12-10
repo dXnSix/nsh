@@ -14,8 +14,7 @@ use crate::{
     style::{
         Color, DecorationStyle, EllipsizeMode, FontFamily, FontFeatureSettings, FontSmoothing,
         FontVariant, TextAlign, TextBoxEdge, TextBoxTrim, TextDecoration, TextShadow, TextStyle,
-        TextTransform,
-        VerticalAlign,
+        TextTransform, VerticalAlign,
     },
 };
 

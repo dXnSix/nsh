@@ -193,7 +193,7 @@ impl<M: TextEngine> Core<M> {
                 id: w.id,
                 target: w.target.clone(),
                 handler: w.handler.clone(),
-                last: w.last.clone(),
+                last: w.last,
             })
             .collect();
         let _entered = self.components.runtime.enter();
@@ -395,7 +395,7 @@ impl<M: TextEngine> Core<M> {
                 id: w.id,
                 target: w.target.clone(),
                 handler: w.handler.clone(),
-                last: w.last.clone(),
+                last: w.last,
             })
             .collect();
         if seen.is_empty() {

@@ -71,7 +71,10 @@ mod tests {
 
     #[test]
     fn each_color_a_drawing_names_is_made_once() {
-        let (red, blue) = (Color::from_srgb_u32(0xff00_00ff), Color::from_srgb_u32(0x0000_ff80));
+        let (red, blue) = (
+            Color::from_srgb_u32(0xff00_00ff),
+            Color::from_srgb_u32(0x0000_ff80),
+        );
         let mut ops = Vec::new();
         for _ in 0..1000 {
             ops.push(CanvasOp::FillStyle(Paint::Color(red)));

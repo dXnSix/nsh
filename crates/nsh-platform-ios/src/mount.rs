@@ -8142,9 +8142,10 @@ mod tests {
     #[allow(clippy::field_reassign_with_default)]
     fn a_sink_answers_accessibility_from_its_editors_text() {
         use dispatch2::MainThreadBound;
-        use nsh_core::geometry::{point, px, size};
         use nsh_core::{
-            AccessibilityValue, InputConfig, MountBatch, ViewProps, geometry::Bounds, prelude::*,
+            AccessibilityValue, InputConfig, MountBatch, ViewProps,
+            geometry::{Bounds, point, px, size},
+            prelude::*,
         };
         use objc2::{msg_send, runtime::AnyObject};
         use objc2_foundation::{NSArray, NSRange, NSString};

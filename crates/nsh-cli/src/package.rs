@@ -1684,7 +1684,10 @@ where
                 .map_err(|_| E::invalid_value(serde::de::Unexpected::Unsigned(v), &self))
         }
 
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
             while let Some((_, _)) = map.next_entry::<String, serde_json::Value>()? {}
             Ok(None)
         }
@@ -5407,8 +5410,7 @@ mod tests {
         // links to `UrlScheme.on("open", ...)` only when app.json has them
         // (#5217).
         let config: AppConfig =
-            serde_json::from_str(r#"{ "schemes": ["nshrepro"], "singleInstance": true }"#)
-                .unwrap();
+            serde_json::from_str(r#"{ "schemes": ["nshrepro"], "singleInstance": true }"#).unwrap();
         let info = desktop_app_json(&config, "Repro", "com.example.repro", "1.0.0");
         assert_eq!(info["schemes"], serde_json::json!(["nshrepro"]));
         assert_eq!(info["singleInstance"], serde_json::json!(true));

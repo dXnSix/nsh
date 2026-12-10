@@ -4244,7 +4244,7 @@ fn wheel_event(
                 chain(&hit.view),
                 |v| v.state().events.contains(EventKind::Wheel),
                 |v| v.kind() == ViewKind::Scroll,
-                |v| crate::scroll::pinches(v),
+                crate::scroll::pinches,
                 mod_held,
             )?;
             let along = input::wheel_along(

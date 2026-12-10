@@ -1366,9 +1366,11 @@ mod tests {
 
     #[test]
     fn coalesce_content_size_requests_keeps_only_latest_per_window_across_batches() {
-        use crate::ROOT_ID;
-        use crate::desktop::{DesktopCommand, WindowRequest};
-        use crate::geometry::Points;
+        use crate::{
+            ROOT_ID,
+            desktop::{DesktopCommand, WindowRequest},
+            geometry::Points,
+        };
 
         let make_batch = |id: NodeId, w: Option<f32>, h: Option<f32>| MountBatch {
             items: vec![MountItem::Command {

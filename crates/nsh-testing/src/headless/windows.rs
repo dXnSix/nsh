@@ -1170,8 +1170,14 @@ mod tests {
             alt: true,
             ..Default::default()
         };
-        w.move_drag(NOTES, DragPhase::Move, point(px(180.0), px(210.0)), next, alt)
-            .unwrap();
+        w.move_drag(
+            NOTES,
+            DragPhase::Move,
+            point(px(180.0), px(210.0)),
+            next,
+            alt,
+        )
+        .unwrap();
         let reports = w.take_reports();
         assert!(reports.contains(&Report::Window(
             NOTES,
@@ -1182,8 +1188,14 @@ mod tests {
                 modifiers: alt,
             }
         )));
-        w.move_drag(NOTES, DragPhase::End, point(px(180.0), px(210.0)), next, alt)
-            .unwrap();
+        w.move_drag(
+            NOTES,
+            DragPhase::End,
+            point(px(180.0), px(210.0)),
+            next,
+            alt,
+        )
+        .unwrap();
         assert_eq!(w.state(NOTES).unwrap().bounds, next);
     }
 
