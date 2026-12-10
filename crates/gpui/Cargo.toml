@@ -52,8 +52,8 @@ nsh-platform-gpui = { version = "0.9.0", path = "nsh-platform-gpui", default-fea
 # `rev` and takes it from there, so dXn.GpuiTizen is published before an NSH
 # release with a crate that depends on it. TV builds take gpui-fast and wgpu
 # from their forks (`[patch.crates-io]` below).
-dxn_gpui_tizen = { version = "0.1.0", git = "https://github.com/dXnSix/dXn.GpuiTizen", rev = "7ac6b53a596e6c535cc6ad7af9d103d2ed1f3745" }
-dxn_gpui_tizen_sys = { version = "0.1.0", git = "https://github.com/dXnSix/dXn.GpuiTizen", rev = "7ac6b53a596e6c535cc6ad7af9d103d2ed1f3745" }
+dxn_gpui_tizen = { version = "0.1.0", git = "https://github.com/dXnSix/dXn.GpuiTizen", rev = "784f813fd8cc0b7319d754d7f13a08f71aa8d3c7" }
+dxn_gpui_tizen_sys = { version = "0.1.0", git = "https://github.com/dXnSix/dXn.GpuiTizen", rev = "784f813fd8cc0b7319d754d7f13a08f71aa8d3c7" }
 # Freeing the C strings the Tizen APIs return.
 libc = "0.2"
 
