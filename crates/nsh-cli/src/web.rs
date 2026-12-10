@@ -3024,10 +3024,14 @@ mod tests {
         // Importing an app UI set keeps `imagesize`.
         let set = AppSet {
             specifier: "app/media".into(),
+            served: Vec::new(),
             parts: Vec::new(),
             linked_with_set: Vec::new(),
             split_changes: false,
             foreign: false,
+            split_package: None,
+            served_by: None,
+            split_served_parts: Vec::new(),
         };
         let gates = linked_gates_of(Some(&uses(&[("app/media", Some(&["PhotoCard"]))])), &[set]);
         assert!(gates.iter().any(|g| g == IMAGESIZE_GATE));

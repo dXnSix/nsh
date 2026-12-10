@@ -1638,6 +1638,7 @@ fn collect_tab_stops(view: &NshView, out: &mut Vec<Retained<objc2_app_kit::NSVie
             .state()
             .natives
             .iter()
+            .flat_map(|list| list.iter())
             .map(|n| n.view.clone())
             .collect();
         out.extend(

@@ -8778,11 +8778,13 @@ mod tests {
                     timestamp: t,
                     modifiers: Default::default(),
                     activated: None,
+                    window_id: None,
                     points: vec![TouchPoint {
                         id: 1,
                         target: id,
                         path: vec![id],
                         page: point(px(x), px(20.0)),
+                        screen: None,
                         location: point(px(x), px(20.0)),
                         changed: true,
                         pointer_type: PointerType::Touch,

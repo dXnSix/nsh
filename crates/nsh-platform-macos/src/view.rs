@@ -546,11 +546,21 @@ impl NshView {
         if self.ns().isHidden() {
             return;
         }
-        for (i, surface) in [&self.ivars().content, &self.ivars().overlay]
-            .into_iter()
-            .enumerate()
-        {
-            if let Some((layer, _)) = &*surface.borrow() {
+        let content = self
+            .ivars()
+            .content
+            .borrow()
+            .as_deref()
+            .map(|(l, _)| l.clone());
+        let overlay = self
+            .ivars()
+            .canvas_layers
+            .borrow()
+            .as_deref()
+            .and_then(|c| c.overlay.as_ref())
+            .map(|(l, _)| l.clone());
+        for (i, surface) in [content, overlay].into_iter().enumerate() {
+            if let Some(layer) = surface {
                 let in_root = layer.convertRect_toLayer(layer.bounds(), Some(root_layer));
                 if !rects_overlap(in_root, root_rect) {
                     continue;
@@ -603,11 +613,21 @@ impl NshView {
         viewport: Option<(CGRect, CGFloat)>,
     ) {
         let backing = self.backing_scale();
-        for (i, surface) in [&self.ivars().content, &self.ivars().overlay]
-            .into_iter()
-            .enumerate()
-        {
-            if let Some((layer, _)) = &*surface.borrow() {
+        let content = self
+            .ivars()
+            .content
+            .borrow()
+            .as_deref()
+            .map(|(l, _)| l.clone());
+        let overlay = self
+            .ivars()
+            .canvas_layers
+            .borrow()
+            .as_deref()
+            .and_then(|c| c.overlay.as_ref())
+            .map(|(l, _)| l.clone());
+        for (i, surface) in [content, overlay].into_iter().enumerate() {
+            if let Some(layer) = surface {
                 let normal = self.content_scale(layer.bounds().size);
                 let desired = match viewport {
                     Some((vp_rect, vp_scale)) if vp_scale > backing => {
@@ -3429,7 +3449,7 @@ impl NshView {
         if self.state().text.is_none() {
             return;
         }
-        if let Some((layer, _)) = &*self.ivars().content.borrow() {
+        if let Some((layer, _)) = self.ivars().content.borrow().as_deref() {
             crate::surface::quiet(|| {
                 // SAFETY: `setContents(None)` clears any retained `IOSurface`
                 // or backing store on the main thread.

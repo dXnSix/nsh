@@ -1460,7 +1460,7 @@ fn shown_dark(surface: &Surface, view: &NshView, own: nsh_core::platform::Appear
         };
         appearance = parent
             .try_state()
-            .map_or(Appearance::System, |state| state.props.appearance);
+            .map_or(Appearance::System, |state| state.props().appearance);
         around = parent.parent_view();
     }
     appearance == Appearance::Dark
@@ -1479,7 +1479,7 @@ fn moved_to(surface: &Rc<Surface>, view: &NshView, to: Offset) {
 fn shown_at(surface: &Rc<Surface>, view: &NshView, to: Offset) {
     let (id, x, y, pulled) = {
         let mut state = view.state_mut();
-        let own = state.props.appearance;
+        let own = state.props().appearance;
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
@@ -3143,7 +3143,7 @@ pub(crate) fn hovered(surface: &Rc<Surface>, view: &NshView) {
     {
         let mut state = view.state_mut();
         let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
-        let own = state.props.appearance;
+        let own = state.props().appearance;
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
@@ -3166,7 +3166,7 @@ pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
     interrupt(surface, view);
     {
         let mut state = view.state_mut();
-        let own = state.props.appearance;
+        let own = state.props().appearance;
         let Some(s) = state.scroll.as_ref() else {
             return;
         };

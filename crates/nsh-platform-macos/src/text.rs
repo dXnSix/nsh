@@ -6899,7 +6899,9 @@ mod frame_measure {
                                             },
                                         );
                                     }
-                                    let p = prepare_options(&engine, &t, &a, indent);
+                                    let mut opts = TextOptions::default();
+                                    opts.indent = indent;
+                                    let p = prepare_options(&engine, &t, &a, &opts);
                                     for width in
                                         [None, Some(37.0), Some(80.5), Some(150.0), Some(333.0)]
                                     {
@@ -7047,7 +7049,7 @@ mod frame_measure {
             style,
         );
         t.push(" after", style);
-        let p = prepare_options(&engine, &t, &a, None);
+        let p = prepare_options(&engine, &t, &a, &TextOptions::default());
         let layout = engine.layout(&p, engine.measure(&p, None));
         let laid = layout.downcast::<CoreTextLayout>().unwrap();
         assert!(laid.source.lock().unwrap().is_none());

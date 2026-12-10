@@ -2262,21 +2262,23 @@ impl Graph {
     /// as it is.
     pub fn at_loop_starts(&self, now: f64) -> Graph {
         let mut g = self.clone();
-        let mut programs = std::mem::take(&mut g.programs);
-        for p in &mut programs {
-            if !p.root.endless() {
-                continue;
-            }
-            if let Some(start) = p.root.loop_start() {
-                let by = now - start;
-                if by > 0.0 {
-                    p.at = p.at.map(|at| at + by);
-                    p.root.shift(&mut g, by);
+        let mut idx = g.programs.head;
+        while idx != NONE_SLOT {
+            let next = g.programs.next_of(idx);
+            if let Some(mut p) = g.programs.take_program(idx) {
+                if p.root.endless()
+                    && let Some(start) = p.root.loop_start()
+                {
+                    let by = now - start;
+                    if by > 0.0 {
+                        p.at = p.at.map(|at| at + by);
+                        p.root.shift(&mut g, by);
+                    }
                 }
+                g.programs.put_program(idx, p);
             }
+            idx = next;
         }
-        programs.append(&mut g.programs);
-        g.programs = programs;
         let mut finished = Vec::new();
         g.tick(now, &mut finished);
         g

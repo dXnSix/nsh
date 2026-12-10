@@ -1377,8 +1377,9 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
             target == Some(nsh_core::platform::Os::MacOs) && runtime_nshm::available()
         }
         Command::Package(args) => {
-            args.target == package::PackageTarget::Macos
-                && args.arch.is_none_or(|a| a == package::Arch::Arm64)
+            args.target == Some(package::PackageTarget::Macos)
+                && (args.arch.is_empty()
+                    || (args.arch.len() == 1 && args.arch[0].eq_ignore_ascii_case("arm64")))
                 && runtime_nshm::runner_serves().is_some()
         }
         _ => false,

@@ -26,7 +26,7 @@ fn line(n: usize, shift: f32, painted: bool) -> Drawing {
             .fill_style_from_view(SvgPaint::CurrentColor)
             .stroke_style_from_view(SvgPaint::None)
     } else {
-        Painter::new().stroke_style(crate::style::Color(0x3366_ffff))
+        Painter::new().stroke_style(crate::style::Color::from_srgb_u32(0x3366_ffff))
     }
     .begin_path()
     .move_to(0.0, 100.0);
@@ -180,12 +180,12 @@ fn view_paints_resolve_in_place_of_their_placeholders() {
         .stroke_style_from_view(SvgPaint::CurrentColor)
         .finish();
     let paint = crate::style::PaintStyle {
-        fill: Some(SvgPaint::Color(crate::style::Color(0x00ff_00ff))),
+        fill: Some(SvgPaint::Color(crate::style::Color::from_srgb_u32(0x00ff_00ff))),
         stroke_width: Some(px(2.0)),
         ..Default::default()
     };
-    let current = crate::style::Color(0xff00_00ff);
-    let background = crate::style::Color(0x0000_ffff);
+    let current = crate::style::Color::from_srgb_u32(0xff00_00ff);
+    let background = crate::style::Color::from_srgb_u32(0x0000_ffff);
     let painted = drawing.painted(&paint, current, background, &[], Size::default());
     let rect = drawing.ops[0].clone();
     assert_eq!(
@@ -193,7 +193,7 @@ fn view_paints_resolve_in_place_of_their_placeholders() {
         Drawing {
             ops: vec![
                 rect.clone(),
-                CanvasOp::FillStyle(Paint::Color(crate::style::Color(0x00ff_00ff))),
+                CanvasOp::FillStyle(Paint::Color(crate::style::Color::from_srgb_u32(0x00ff_00ff))),
                 CanvasOp::Save,
                 CanvasOp::FillStyle(Paint::Color(background)),
                 CanvasOp::Fill(None, FillRule::NonZero),

@@ -3160,8 +3160,9 @@ mod tests {
         let rect = CGRect::new(CGPoint::ZERO, CGSize::new(16.0, 16.0));
         let tint_layer = CALayer::new();
         tint_layer.setFrame(rect);
-        tint_layer
-            .setBackgroundColor(crate::decor::cg_color(nsh_core::Color(0x00ff_00ff)).as_deref());
+        tint_layer.setBackgroundColor(
+            crate::decor::cg_color(nsh_core::Color::from_srgb_u32(0x00ff_00ff)).as_deref(),
+        );
         let mask = CALayer::new();
         mask.setFrame(rect);
         assert!(picture.is_surface());

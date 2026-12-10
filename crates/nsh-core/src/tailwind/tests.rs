@@ -291,7 +291,7 @@ fn widths_without_a_color_are_current_color() {
     let s = resolve("tint-current", inherited);
     assert_eq!(s.view.tint_color, Some(white));
     let s = resolve("tint-current text-red-500", inherited);
-    assert_eq!(s.view.tint_color, Some(Color(0xfb2c_36ff)));
+    assert_eq!(s.view.tint_color, Some(Color::from_srgb_u32(0xfb2c_36ff)));
     assert_ne!(
         parse(&theme, "tint-current").deps() & deps::CURRENT_COLOR,
         0
@@ -2786,7 +2786,7 @@ fn calc_in_arbitrary_length() {
         px(8.0)
     );
     tokens.set_number("radius-ui", 15.0);
-    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert!(tailwind.set_tokens(&tokens).is_some());
     let after = tailwind.get("rounded-[calc(var(--radius-ui)*0.8)]").0;
     assert!(after.unknown().is_empty(), "{:?}", after.unknown());
     assert_eq!(

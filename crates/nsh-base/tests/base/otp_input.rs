@@ -667,7 +667,7 @@ fn its_help_line_is_read_on_the_field() {
 }
 
 /// The color disabled-guard tests give the caret view via `caretClass`.
-const CARET: Color = Color(0x0202_02ff);
+const CARET: Color = Color::from_srgb_u32(0x0202_02ff);
 
 /// What [`start_tracking`] observes on a single `OtpInput`.
 #[derive(Default)]

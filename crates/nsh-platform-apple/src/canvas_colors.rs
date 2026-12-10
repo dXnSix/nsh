@@ -20,7 +20,7 @@ use rustc_hash::FxHashMap;
 /// The colors a drawing names, by value.
 #[derive(Default)]
 pub struct DrawingColors {
-    colors: FxHashMap<u32, CFRetained<CGColor>>,
+    colors: FxHashMap<Color, CFRetained<CGColor>>,
 }
 
 impl DrawingColors {
@@ -34,18 +34,18 @@ impl DrawingColors {
                 | CanvasOp::ShadowColor(c) => *c,
                 _ => continue,
             };
-            colors.entry(color.0).or_insert_with(|| srgb(color));
+            colors.entry(color).or_insert_with(|| srgb(color));
         }
         // A canvas's state starts with black fills and strokes.
         colors
-            .entry(Color::BLACK.0)
+            .entry(Color::BLACK)
             .or_insert_with(|| srgb(Color::BLACK));
         Self { colors }
     }
 
     /// `color`, when the drawing names it.
     pub fn get(&self, color: Color) -> Option<CFRetained<CGColor>> {
-        self.colors.get(&color.0).cloned()
+        self.colors.get(&color).cloned()
     }
 
     /// How many colors it holds.
@@ -71,7 +71,7 @@ mod tests {
 
     #[test]
     fn each_color_a_drawing_names_is_made_once() {
-        let (red, blue) = (Color(0xff00_00ff), Color(0x0000_ff80));
+        let (red, blue) = (Color::from_srgb_u32(0xff00_00ff), Color::from_srgb_u32(0x0000_ff80));
         let mut ops = Vec::new();
         for _ in 0..1000 {
             ops.push(CanvasOp::FillStyle(Paint::Color(red)));
@@ -85,6 +85,6 @@ mod tests {
         let b = colors.get(red).unwrap();
         assert!(std::ptr::eq::<CGColor>(&*a, &*b), "the same object");
         assert!(CGColor::equal_to_color(Some(&a), Some(&srgb(red))));
-        assert!(colors.get(Color(0x00ff_00ff)).is_none());
+        assert!(colors.get(Color::from_srgb_u32(0x00ff_00ff)).is_none());
     }
 }

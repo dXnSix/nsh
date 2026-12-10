@@ -861,6 +861,10 @@ mod tests {
         drop(TestHost {
             server,
             child,
+            #[cfg(windows)]
+            job: None,
+            #[cfg(unix)]
+            pgid: None,
             data,
         });
         assert!(!path.exists());

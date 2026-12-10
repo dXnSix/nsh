@@ -4536,9 +4536,11 @@ impl<M: TextEngine> Core<M> {
         if !self.places_children_only(id) {
             return None;
         }
-        let [child] = self.components.instances[&id].js_children[..] else {
+        let children = &self.components.instances[&id].js_children;
+        if children.len() != 1 {
             return None;
-        };
+        }
+        let child = children[0];
         let key = self.key(id).ok()?;
         match self.nodes[key as usize].children[..] {
             [only] if self.nodes[only as usize].id == child => Some(child),

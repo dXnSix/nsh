@@ -158,7 +158,7 @@ impl Walk {
         }
         let order = self.order;
         self.order += 1;
-        let popup = popup || view.state().props.overlay_anchor.is_some();
+        let popup = popup || view.state().props().overlay_anchor.is_some();
         let own = edges(view);
         let candidate = |editable: bool, frame: Edges| {
             let mut node = Candidate::default();
@@ -255,7 +255,7 @@ fn contains(ancestor: &NshView, view: &NshView) -> bool {
 fn anchored_overlay(view: &NshView) -> Option<NshView> {
     let mut at = Some(view.clone());
     while let Some(v) = at {
-        if v.state().props.overlay_anchor.is_some() {
+        if v.state().props().overlay_anchor.is_some() {
             return Some(v);
         }
         at = v.parent_view();
@@ -268,7 +268,7 @@ fn anchored_overlay(view: &NshView) -> Option<NshView> {
 fn triggered(surface: &Surface, popup: &NshView, stops: &[Stop]) -> bool {
     let anchor = popup
         .state()
-        .props
+        .props()
         .overlay_anchor
         .as_ref()
         .and_then(|anchor| anchor.node);
@@ -286,7 +286,7 @@ fn triggered(surface: &Surface, popup: &NshView, stops: &[Stop]) -> bool {
 /// `view` is a menu's item.
 fn in_menu(view: &NshView) -> bool {
     matches!(
-        view.state().props.accessibility.role,
+        view.state().props().accessibility.role,
         AccessibilityRole::Menuitem
             | AccessibilityRole::MenuItemCheckbox
             | AccessibilityRole::MenuItemRadio

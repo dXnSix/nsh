@@ -1279,7 +1279,7 @@ mod tests {
         let mut s = search("url");
         s.preserve_case = true;
         let mut compiled = Compiled::default();
-        let matches = find_all(&buffer, &s, &mut compiled, 10).unwrap();
+        let matches = find_all(&buffer, &s, &mut compiled, 10).unwrap().to_vec();
         assert_eq!(matches, vec![0..3, 4..7, 8..11]);
         assert_eq!(
             replacement(&buffer, matches[0].clone(), &s, &mut compiled, "uri"),
@@ -1306,7 +1306,9 @@ mod tests {
         // preserve_case = true on camelCase / PascalCase
         let mut camel = search("foobar");
         camel.preserve_case = true;
-        let camel_matches = find_all(&buffer, &camel, &mut compiled, 10).unwrap();
+        let camel_matches = find_all(&buffer, &camel, &mut compiled, 10)
+            .unwrap()
+            .to_vec();
         let camel_edits = replace_all(&buffer, &camel_matches, &camel, &mut compiled, "BazQux");
         assert_eq!(
             camel_edits,
@@ -1333,7 +1335,7 @@ mod tests {
         re.regex = true;
         re.preserve_case = true;
         let mut compiled = Compiled::default();
-        let matches = find_all(&buffer, &re, &mut compiled, 10).unwrap();
+        let matches = find_all(&buffer, &re, &mut compiled, 10).unwrap().to_vec();
         assert_eq!(matches.len(), 3);
 
         // Single replacement applies preserve_case after capture expansion

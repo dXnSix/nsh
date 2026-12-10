@@ -2384,6 +2384,7 @@ mod stamp_tests {
             },
             Some("App.tsx"),
             &crate::compile::NativeModules::new(&[nsh_base::registry().into()]),
+            None,
         )
         .map(|c| c.code)
         .unwrap()
@@ -2615,6 +2616,7 @@ mod set_primitives_tests {
             crate::compile::Instrumentation::Build { hot_key: None },
             Some("App.tsx"),
             &crate::compile::NativeModules::new(&sets),
+            None,
         )
         .map(|c| c.code)
     }

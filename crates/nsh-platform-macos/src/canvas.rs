@@ -3237,14 +3237,14 @@ mod tests {
             Point::new(Points(0.0), Points(0.0)),
             Point::new(Points(20.0), Points(10.0)),
         )
-        .add_color_stop(Percentage(0.0), Color(0xe5484dff))
-        .add_color_stop(Percentage(1.0), Color(0x0090ff80));
+        .add_color_stop(Percentage(0.0), Color::from_srgb_u32(0xe5484dff))
+        .add_color_stop(Percentage(1.0), Color::from_srgb_u32(0x0090ff80));
         let mut ops = Vec::new();
         for stroke in [false, true] {
             ops.extend([
                 CanvasOp::Save,
-                CanvasOp::FillStyle(Paint::Color(Color(0x30a46cff))),
-                CanvasOp::StrokeStyle(Paint::Color(Color(0x6e56cfff))),
+                CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x30a46cff))),
+                CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(0x6e56cfff))),
                 CanvasOp::LineWidth(c(3.0)),
                 rect(4.0, 4.0, 12.0, 8.0, stroke),
                 // Rotated and skewed.
@@ -3267,19 +3267,19 @@ mod tests {
                 rect(0.0, 0.0, 20.0, 10.0, stroke),
                 // Shadows: an offset one, then a blurred one (drawn from
                 // the cached image of a fill's path).
-                CanvasOp::ShadowColor(Color(0x000000aa)),
+                CanvasOp::ShadowColor(Color::from_srgb_u32(0x000000aa)),
                 CanvasOp::ShadowOffset(Point::new(Points(2.0), Points(3.0))),
                 rect(0.0, 14.0, 10.0, 8.0, stroke),
-                CanvasOp::FillStyle(Paint::Color(Color(0xffb224ff))),
-                CanvasOp::StrokeStyle(Paint::Color(Color(0xffb224ff))),
+                CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xffb224ff))),
+                CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(0xffb224ff))),
                 CanvasOp::ShadowBlur(Points(4.0)),
                 rect(14.0, 14.0, 10.0, 8.0, stroke),
                 CanvasOp::Restore,
                 CanvasOp::Save,
                 CanvasOp::GlobalAlpha(c(0.5)),
                 CanvasOp::Composite(Composite::Xor),
-                CanvasOp::FillStyle(Paint::Color(Color(0x0090ffff))),
-                CanvasOp::StrokeStyle(Paint::Color(Color(0x0090ffff))),
+                CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x0090ffff))),
+                CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(0x0090ffff))),
                 rect(84.0, 4.0, 12.0, 30.0, stroke),
                 CanvasOp::Restore,
             ]);
@@ -3323,14 +3323,14 @@ mod tests {
             let color = if i % 2 == 0 { 0xe5484dff } else { 0x30a46cff };
             let (x, y) = ((i % 25) as f32 * 4.0, (i / 25) as f32 * 2.0);
             ops.extend([
-                CanvasOp::FillStyle(Paint::Color(Color(color))),
-                CanvasOp::StrokeStyle(Paint::Color(Color(color))),
+                CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(color))),
+                CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(color))),
                 CanvasOp::FillRect([c(x), c(y), c(3.0), c(1.5)]),
                 CanvasOp::StrokeRect([c(x), c(y), c(3.0), c(1.5)]),
             ]);
         }
         ops.extend([
-            CanvasOp::ShadowColor(Color(0x00000080)),
+            CanvasOp::ShadowColor(Color::from_srgb_u32(0x00000080)),
             CanvasOp::ShadowOffset(Point::new(Points(1.0), Points(1.0))),
             CanvasOp::FillText {
                 text: "42".into(),
@@ -3375,8 +3375,8 @@ mod tests {
             let color = [0xe5484dff, 0x30a46cff, 0x0090ffff][i % 3];
             let (x, y) = ((i % 100) as f32, (i / 100) as f32 * 0.8);
             ops.extend([
-                CanvasOp::FillStyle(Paint::Color(Color(color))),
-                CanvasOp::StrokeStyle(Paint::Color(Color(color))),
+                CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(color))),
+                CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(color))),
                 if i % 2 == 0 {
                     CanvasOp::FillRect([c(x), c(y), c(0.8), c(0.6)])
                 } else {

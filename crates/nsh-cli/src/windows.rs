@@ -79,7 +79,7 @@ fn shader_compiler(
     let rust = crate::rust_app::current()
         .map(|app| crate::rust_app::rust_code_use(&app))
         .unwrap_or_default();
-    let shader = crate::native_features::choose(built.native_use.as_ref(), &config.features, rust)
+    let shader = crate::native_features::choose(built.native_use.as_ref(), &config.features, &rust)
         .into_iter()
         .any(|c| c.feature == "shader" && c.keep);
     if !shader {

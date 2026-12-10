@@ -3887,7 +3887,7 @@ mount(App);"#;
             .unwrap_or_else(|| panic!("missing ViewProps for {name}"))
     };
     let (tx, rx) = crossbeam_channel::unbounded();
-    let mut cfg = app_config(src, Environment::default(), None, None);
+    let mut cfg = app_config(src, Environment::default(), None, None, &[]);
     cfg.content_culling = true;
     let engine = Engine::start(cfg, || ApproxTextEngine, ChannelSink(tx)).unwrap();
     let mut batches = vec![

@@ -682,7 +682,7 @@ fn ClosingContextMenusScreen() -> impl IntoElement {
             .child(
                 menu_item()
                     .accessibility_label(item_label)
-                    .on_select(move || chose.update(|c| c.push(item_label)))
+                    .on_select(move |_: &_| chose.update(|c| c.push(item_label)))
                     .child(text(item_label)),
             )
     };
@@ -750,7 +750,7 @@ fn ContextMenuInPopoverScreen() -> impl IntoElement {
             .child(
                 menu_item()
                     .accessibility_label(item_label)
-                    .on_select(move || chose.update(|c| c.push(item_label)))
+                    .on_select(move |_: &_| chose.update(|c| c.push(item_label)))
                     .child(text(item_label)),
             )
     };

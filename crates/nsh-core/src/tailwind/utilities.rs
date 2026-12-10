@@ -3716,31 +3716,31 @@ mod tests {
 
         assert_eq!(
             parse(&theme, "bg-[#fff]"),
-            Some(vec![setc(K::BackgroundColor, Color(0xffff_ffff))])
+            Some(vec![setc(K::BackgroundColor, Color::from_srgb_u32(0xffff_ffff))])
         );
         assert_eq!(
             parse(&theme, "bg-[#fff]/50"),
             Some(vec![setc(
                 K::BackgroundColor,
-                mixed(Color(0xffff_ffff), 0.5)
+                mixed(Color::from_srgb_u32(0xffff_ffff), 0.5)
             )])
         );
         assert_eq!(
             parse(&theme, "bg-[#fff]/[0.5]"),
             Some(vec![setc(
                 K::BackgroundColor,
-                mixed(Color(0xffff_ffff), 0.5)
+                mixed(Color::from_srgb_u32(0xffff_ffff), 0.5)
             )])
         );
         assert_eq!(
             parse(&theme, "bg-[rgb(0_0_0/0.5)]"),
-            Some(vec![setc(K::BackgroundColor, Color(0x0000_0080))])
+            Some(vec![setc(K::BackgroundColor, Color::from_srgb_u32(0x0000_0080))])
         );
         assert_eq!(
             parse(&theme, "bg-[rgb(0_0_0/0.5)]/50"),
             Some(vec![setc(
                 K::BackgroundColor,
-                mixed(Color(0x0000_0080), 0.5)
+                mixed(Color::from_srgb_u32(0x0000_0080), 0.5)
             )])
         );
         assert_eq!(
@@ -3753,7 +3753,7 @@ mod tests {
         );
         assert_eq!(
             parse(&theme, "text-[#fff]/50"),
-            Some(vec![setc(K::Color, mixed(Color(0xffff_ffff), 0.5))])
+            Some(vec![setc(K::Color, mixed(Color::from_srgb_u32(0xffff_ffff), 0.5))])
         );
         assert_eq!(
             parse(&theme, "text-[14px]/6"),
@@ -3764,10 +3764,10 @@ mod tests {
         );
         assert_eq!(
             parse(&theme, "border-[#123]/50"),
-            Some(vec![setc(K::BorderColor, mixed(Color(0x1122_33ff), 0.5))])
+            Some(vec![setc(K::BorderColor, mixed(Color::from_srgb_u32(0x1122_33ff), 0.5))])
         );
 
-        let red = Color(0xff00_00ff);
+        let red = Color::from_srgb_u32(0xff00_00ff);
         let shadow = |color: Color, inset: bool| BoxShadow {
             offset_x: px(0.0),
             offset_y: px(4.0),
@@ -3799,7 +3799,7 @@ mod tests {
         assert_eq!(
             parse(&theme, "shadow-[0_4px_8px_rgb(0_0_0/0.5)]"),
             Some(vec![Decl::Part(Part::Shadow(Arc::from([shadow(
-                Color(0x0000_0080),
+                Color::from_srgb_u32(0x0000_0080),
                 false
             )])))])
         );
@@ -3807,7 +3807,7 @@ mod tests {
             parse(&theme, "shadow-[0_4px_8px_rgb(0_0_0/0.5)]/20"),
             Some(vec![
                 Decl::Part(Part::Shadow(Arc::from([shadow(
-                    alpha_of(Color(0x0000_0080), 0.2),
+                    alpha_of(Color::from_srgb_u32(0x0000_0080), 0.2),
                     false
                 )]))),
                 Decl::Part(Part::ShadowAlpha(0.2)),

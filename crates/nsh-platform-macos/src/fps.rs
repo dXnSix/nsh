@@ -790,6 +790,7 @@ mod tests {
             gc: nsh_engine::perf::GcSample {
                 count: 2,
                 longest: Duration::from_micros(94_150),
+                ..nsh_engine::perf::GcSample::default()
             },
             ..PerfSnapshot::default()
         };

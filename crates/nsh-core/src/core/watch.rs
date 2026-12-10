@@ -87,7 +87,7 @@ impl<M: TextEngine> Core<M> {
             id: w.id,
             target: w.target.clone(),
             handler: w.handler.clone(),
-            last: w.last,
+            last: w.last.clone(),
         }));
         let _entered = self.components.runtime.enter();
         let mut ran = false;
@@ -108,7 +108,7 @@ impl<M: TextEngine> Core<M> {
                 .iter_mut()
                 .find(|k| k.id == w.id)
             {
-                kept.last = now;
+                kept.last = now.clone();
             }
             // Gone or not laid out: nothing to place, and the next element
             // found is heard.
@@ -166,7 +166,7 @@ impl<M: TextEngine> Core<M> {
                 .iter_mut()
                 .find(|k| k.id == id)
             {
-                kept.last = now;
+                kept.last = now.clone();
             }
         }
         log::warn!(
@@ -193,7 +193,7 @@ impl<M: TextEngine> Core<M> {
                 id: w.id,
                 target: w.target.clone(),
                 handler: w.handler.clone(),
-                last: w.last,
+                last: w.last.clone(),
             })
             .collect();
         let _entered = self.components.runtime.enter();
@@ -395,7 +395,7 @@ impl<M: TextEngine> Core<M> {
                 id: w.id,
                 target: w.target.clone(),
                 handler: w.handler.clone(),
-                last: w.last,
+                last: w.last.clone(),
             })
             .collect();
         if seen.is_empty() {
