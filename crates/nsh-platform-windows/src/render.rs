@@ -1834,7 +1834,6 @@ fn bitmap(
 }
 
 /// The whole of a bitmap of `size` pixels.
-#[cfg(feature = "dev")]
 pub(crate) fn whole_rect((width, height): (u32, u32)) -> D2D_RECT_U {
     D2D_RECT_U {
         left: 0,
@@ -3168,8 +3167,8 @@ fn draw_into_at(
     cx.opaque_target = opaque_target;
     cx.surface_key = surface.key();
     cx.whole_change = surface.whole_change();
-    cx.window_background =
-        (opaque_target && (background_color.0 & 0xff) == 0xff).then_some(background_color);
+    cx.window_background = (opaque_target && (background_color.to_srgb_u32() & 0xff) == 0xff)
+        .then_some(background_color);
     // Views record where the window's frame painted them (a window of the
     // app's own draws its root alone, whose views are its own; offscreen
     // renders and cropped live viewports pass `records = false`).

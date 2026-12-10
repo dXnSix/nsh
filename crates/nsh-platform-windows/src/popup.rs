@@ -153,7 +153,6 @@ pub(crate) fn any_open() -> bool {
 /// on the screen (pixels). For a picture of the window ([`crate::synth`]):
 /// the system composes these over what lies under them, the window among
 /// it, and what it composes of the window alone leaves them out.
-#[cfg(feature = "dev")]
 pub(crate) fn shown_past(surface: &Rc<Surface>, hwnd: HWND) -> Vec<(crate::render::Pixels, RECT)> {
     surface
         .popups
@@ -169,7 +168,6 @@ pub(crate) fn shown_past(surface: &Rc<Surface>, hwnd: HWND) -> Vec<(crate::rende
 /// picture as large as its window that keeps what shows through it (BGRA,
 /// premultiplied), instead of into the window: for a test's screenshot of
 /// the window the overlay shows over. `None` without a device.
-#[cfg(feature = "dev")]
 fn snapshot(surface: &Rc<Surface>, popup: &Popup) -> Option<crate::render::Pixels> {
     let gfx = crate::gfx::get().ok()?;
     let rect = popup.rect.get();

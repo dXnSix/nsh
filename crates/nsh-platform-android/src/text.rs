@@ -393,14 +393,13 @@ impl TextEngine for AndroidTextEngine {
             engine: &AndroidTextEngine,
             text: &AttributedText,
             alignments: &nsh_core::AttachmentAlignments,
-            indent: Option<Points>,
+            options: &TextOptions,
         ) -> Prepared {
-            let prepared = prepare_options(engine, text, alignments, indent);
+            let prepared = prepare_options(engine, text, alignments, options);
             engine.measure(&prepared, None);
             prepared
         }
-        let here =
-            |t: &nsh_core::PrepareRequest<'_>| warm(self, t.text, t.alignments, t.options.indent);
+        let here = |t: &nsh_core::PrepareRequest<'_>| warm(self, t.text, t.alignments, &t.options);
         if self.workers.is_empty() || texts.len() < MIN_PARALLEL_BATCH {
             return texts.iter().map(here).collect();
         }
@@ -416,13 +415,13 @@ impl TextEngine for AndroidTextEngine {
             .map(|(i, (c, worker))| {
                 let owned: Vec<_> = c
                     .iter()
-                    .map(|t| (t.text.clone(), t.alignments.clone(), t.options.indent))
+                    .map(|t| (t.text.clone(), t.alignments.clone(), t.options.clone()))
                     .collect();
                 let done = done.clone();
                 let _ = worker.send(Box::new(move |engine: &AndroidTextEngine| {
                     let prepared = owned
                         .iter()
-                        .map(|(text, alignments, indent)| warm(engine, text, alignments, *indent))
+                        .map(|(text, alignments, options)| warm(engine, text, alignments, options))
                         .collect();
                     let _ = done.send((i, prepared));
                 }));

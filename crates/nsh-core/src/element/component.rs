@@ -1953,6 +1953,11 @@ impl Registry {
                 match listed {
                     None => out.push((entry, set)),
                     Some((_, listed)) if listed.same_exports(set) => {}
+                    Some((_, listed))
+                        if listed.namespace().is_some() && set.namespace().is_some() =>
+                    {
+                        out.push((entry, set));
+                    }
                     Some((first, _)) => {
                         let specifier = set.specifier().unwrap_or_default();
                         let by = |root: &Registry| match root.specifier() {
@@ -2465,22 +2470,32 @@ pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
     // A function's signatures: its own, or its overloads (type
     // parameters, parameters, result).
     let signatures = |f: &FunctionSpec| {
-        let one = |generics: &'static str,
-                   params: &[(&str, String, bool)],
-                   returns: &Option<String>| {
-            let params = params
-                .iter()
-                .map(|(n, ts, optional)| format!("{n}{}: {ts}", if *optional { "?" } else { "" }))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let value = returns.clone().unwrap_or_else(|| "void".to_owned());
-            let returns = if f.promises() {
-                format!("Promise<{value}>")
-            } else {
-                value
+        let one =
+            |generics: &'static str, params: &[(&str, String, bool)], returns: &Option<String>| {
+                let params = params
+                    .iter()
+                    .map(|(n, ts, optional)| {
+                        let name = match *n {
+                            "break" | "case" | "catch" | "class" | "const" | "continue"
+                            | "debugger" | "default" | "delete" | "do" | "else" | "enum"
+                            | "export" | "extends" | "false" | "finally" | "for" | "function"
+                            | "if" | "import" | "in" | "instanceof" | "new" | "null" | "return"
+                            | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof"
+                            | "var" | "void" | "while" | "with" => format!("{n}_"),
+                            _ => (*n).to_owned(),
+                        };
+                        format!("{name}{}: {ts}", if *optional { "?" } else { "" })
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let value = returns.clone().unwrap_or_else(|| "void".to_owned());
+                let returns = if f.promises() {
+                    format!("Promise<{value}>")
+                } else {
+                    value
+                };
+                (generics, params, returns)
             };
-            (generics, params, returns)
-        };
         if f.overloads.is_empty() {
             vec![one("", &f.params, &f.returns)]
         } else {
@@ -2790,7 +2805,18 @@ fn member_signatures(m: &MemberSpec) -> Vec<(&'static str, String, String)> {
         |generics: &'static str, params: &[(&str, String, bool)], returns: &Option<String>| {
             let params = params
                 .iter()
-                .map(|(n, ts, optional)| format!("{n}{}: {ts}", if *optional { "?" } else { "" }))
+                .map(|(n, ts, optional)| {
+                    let name = match *n {
+                        "break" | "case" | "catch" | "class" | "const" | "continue"
+                        | "debugger" | "default" | "delete" | "do" | "else" | "enum" | "export"
+                        | "extends" | "false" | "finally" | "for" | "function" | "if"
+                        | "import" | "in" | "instanceof" | "new" | "null" | "return" | "super"
+                        | "switch" | "this" | "throw" | "true" | "try" | "typeof" | "var"
+                        | "void" | "while" | "with" => format!("{n}_"),
+                        _ => (*n).to_owned(),
+                    };
+                    format!("{name}{}: {ts}", if *optional { "?" } else { "" })
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             let value = returns.clone().unwrap_or_else(|| "void".to_owned());

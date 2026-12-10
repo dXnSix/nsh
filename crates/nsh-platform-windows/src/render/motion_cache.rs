@@ -509,7 +509,7 @@ fn has_solid_opaque_bg(state: &ViewState) -> Option<Color> {
         .effects
         .as_deref()
         .is_some_and(|e| !e.background_images.is_empty());
-    ((bg.0 & 0xff) == 0xff && !has_gradients).then_some(bg)
+    ((bg.to_srgb_u32() & 0xff) == 0xff && !has_gradients).then_some(bg)
 }
 
 /// Resolves a uniform opaque ground color behind `view` for ClearType-preserving
@@ -658,7 +658,7 @@ fn resolve_opaque_ground(
         }
 
         let p_bg = p_state.background();
-        let p_alpha = p_bg.0 & 0xff;
+        let p_alpha = p_bg.to_srgb_u32() & 0xff;
         if p_alpha == 0xff {
             let (pw, ph) = (p_state.frame.size.width.0, p_state.frame.size.height.0);
             let covers = bounds_in_parent.left >= 0.0
