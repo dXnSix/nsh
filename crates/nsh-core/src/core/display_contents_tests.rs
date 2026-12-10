@@ -590,3 +590,124 @@ fn rust_component_slot_builder_contents_and_display_enum_preserve_dev_place() {
         assert_eq!(place.name.as_ref(), "items");
     }
 }
+
+#[test]
+fn overlay_inside_display_contents_resolves_host_positions_and_tab_order() {
+    let mut c = core();
+    let mut native = NativeTree::new();
+
+    // Outer container 2 (e.g. Collapsible) -> Display::Contents slot 4 ->
+    // trigger button 6 (80x24 at (10, 20)) and anchored Popover overlay 8
+    // containing content box 10 (120x60).
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(
+            2,
+            &[
+                ("paddingLeft", StyleValue::Number(10.0)),
+                ("paddingTop", StyleValue::Number(20.0)),
+            ],
+        ),
+        insert(ROOT_ID, 2),
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        style_op(4, &[("display", StyleValue::Str("contents"))]),
+        insert(2, 4),
+    ];
+    ops.extend(make_box(6, 80.0, 24.0));
+    ops.push(insert(4, 6));
+
+    // Nested Display::Contents wrapper 12 holding the overlay 8 (tests recursive
+    // contents ancestors for `overlay_host`, `overlay_in_view_live`, and
+    // `last_native_in`).
+    ops.extend([
+        Op::Create {
+            id: 12,
+            tag: Tag::View,
+        },
+        style_op(12, &[("display", StyleValue::Str("contents"))]),
+        insert(4, 12),
+        Op::Create {
+            id: 8,
+            tag: Tag::Overlay,
+        },
+        overlay_prop(
+            8,
+            crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(6)),
+        ),
+        overlay_prop(
+            8,
+            crate::OverlayProp::Placement(crate::overlay::Placement::Bottom),
+        ),
+        insert(12, 8),
+    ]);
+    ops.extend(make_box(10, 120.0, 60.0));
+    ops.push(insert(8, 10));
+
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    native.apply(&batch);
+
+    // Contents nodes never mount natively; overlay 8 resolves ROOT_ID as host,
+    // mounts in ROOT_ID, is live in view, and positions below trigger 6 (y = 20 + 24 = 44).
+    assert!(!native.created.contains(&4));
+    assert!(!native.created.contains(&12));
+    assert!(native.created.contains(&8), "overlay must be created");
+    assert!(
+        native.children_of(ROOT_ID).contains(&8),
+        "overlay must mount in ROOT_ID: {:?}",
+        native.children_of(ROOT_ID)
+    );
+    let overlay_key = c.key(8).unwrap();
+    let overlay_state = c.overlay(overlay_key).expect("overlay state");
+    assert_eq!(overlay_state.host, Some(ROOT_ID));
+    assert!(
+        overlay_state.in_view,
+        "overlay must stay in_view under Display::Contents"
+    );
+    // `last_native_in` must descend through Display::Contents to find trigger 6 as tab predecessor.
+    assert_eq!(overlay_state.tab_after, Some(6));
+    let overlay_frame = native.frames.get(&8).expect("overlay frame emitted");
+    assert_eq!(overlay_frame.size, size_pt(120.0, 60.0));
+    assert!(
+        (overlay_frame.origin.y.0 - 44.0).abs() < 1.0,
+        "overlay should sit directly below trigger at y=44, got {:?}",
+        overlay_frame
+    );
+
+    // Hiding the outer container 2 (`display: none`) must still take the overlay out of view.
+    apply(
+        &mut c,
+        vec![style_op(2, &[("display", StyleValue::Str("none"))])],
+    );
+    let batch = c.commit().unwrap();
+    native.apply(&batch);
+    let overlay_state = c.overlay(overlay_key).expect("overlay state");
+    assert_eq!(overlay_state.host, None);
+    assert!(!overlay_state.in_view);
+    assert!(!native.children_of(ROOT_ID).contains(&8));
+
+    // Restoring container 2 brings the overlay back with host = ROOT_ID and valid position.
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("display", StyleValue::Str("flex")),
+                ("paddingLeft", StyleValue::Number(10.0)),
+                ("paddingTop", StyleValue::Number(20.0)),
+            ],
+        )],
+    );
+    let batch = c.commit().unwrap();
+    native.apply(&batch);
+    let overlay_state = c.overlay(overlay_key).expect("overlay state");
+    assert_eq!(overlay_state.host, Some(ROOT_ID));
+    assert!(overlay_state.in_view);
+    assert!(native.children_of(ROOT_ID).contains(&8));
+}

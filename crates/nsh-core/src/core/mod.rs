@@ -12061,7 +12061,10 @@ impl<M: TextEngine> Core<M> {
         for id in old {
             let Ok(k) = self.key(id) else { continue };
             let n = &self.nodes[k as usize];
-            let moved = n.parent != NO_KEY && !n.inline && self.nodes[n.parent as usize].created;
+            let moved = !n.inline
+                && self
+                    .mount_parent(k)
+                    .is_some_and(|mp| self.nodes[mp as usize].created);
             if n.created && !moved && self.attachment_block(k).is_none() {
                 self.mount.push(MountItem::Remove { id });
             }
@@ -12356,7 +12359,7 @@ impl<M: TextEngine> Core<M> {
                 };
                 return (inset - y).max(0.0);
             }
-            if !n.frame.origin.y.0.is_nan() {
+            if !n.contents_active && !n.frame.origin.y.0.is_nan() {
                 y += n.frame.origin.y.0;
             }
             if n.parent == NO_KEY {
@@ -14285,9 +14288,14 @@ impl<M: TextEngine> Core<M> {
                 let children = std::mem::take(&mut this.nodes[cell as usize].children);
                 for &child in &children {
                     if waits {
-                        let node = &mut this.nodes[child as usize];
-                        if !node.created && !node.is_layout_root() {
-                            node.culled = true;
+                        let mut stack = vec![child];
+                        while let Some(c) = stack.pop() {
+                            let node = &mut this.nodes[c as usize];
+                            if node.contents_active {
+                                stack.extend_from_slice(&node.children);
+                            } else if !node.created && !node.is_layout_root() {
+                                node.culled = true;
+                            }
                         }
                     }
                     this.emit_frames(child);

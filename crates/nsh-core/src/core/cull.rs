@@ -906,6 +906,10 @@ impl<M: TextEngine> Core<M> {
         let mut stack = vec![key];
         while let Some(k) = stack.pop() {
             let node = &self.nodes[k as usize];
+            if node.contents_active {
+                stack.extend(node.children.iter().copied());
+                continue;
+            }
             if !node.created {
                 continue;
             }

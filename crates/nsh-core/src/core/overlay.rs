@@ -553,7 +553,7 @@ impl<M: TextEngine> Core<M> {
             }
             let n = &self.nodes[k as usize];
             if let Some(layout) = n.layout {
-                if !n.created {
+                if !n.created && !n.contents_active {
                     return None;
                 }
                 let hidden = self.layout.displays_none(layout);
@@ -597,7 +597,8 @@ impl<M: TextEngine> Core<M> {
             }
             let n = &self.nodes[k as usize];
             if let Some(layout) = n.layout
-                && (!n.created || (self.layout.displays_none(layout) && !n.is_overlay()))
+                && ((!n.created && !n.contents_active)
+                    || (self.layout.displays_none(layout) && !n.is_overlay()))
             {
                 return false;
             }
@@ -2807,17 +2808,18 @@ impl<M: TextEngine> Core<M> {
 
     /// The last native view in `key`'s subtree, depth first, overlays
     /// passed over. A view without one has none below it either (a culled
-    /// one, a span).
+    /// one, a span), except `display: contents` nodes whose children mount
+    /// directly in their nearest non-contents ancestor.
     fn last_native_in(&self, key: Key) -> Option<NodeId> {
         let node = &self.nodes[key as usize];
-        if node.is_overlay() || !node.created {
+        if node.is_overlay() || (!node.created && !node.contents_active) {
             return None;
         }
         node.children
             .iter()
             .rev()
             .find_map(|&c| self.last_native_in(c))
-            .or(Some(node.id))
+            .or_else(|| node.created.then_some(node.id))
     }
 
     fn set_native_overlay_anchor(
