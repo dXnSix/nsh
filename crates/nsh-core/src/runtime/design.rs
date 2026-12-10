@@ -431,10 +431,37 @@ pub struct DesignViewport {
     pub scale: f64,
 }
 
+/// An open `beyond_root` overlay popup of a live design window, backed by its
+/// own shared composition surface handle (Windows DirectComposition).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DesignPopup {
+    /// Shared DirectComposition surface handle in the design host process.
+    pub surface: u64,
+    /// Popup surface rectangle left edge in host window points.
+    pub x: f32,
+    /// Popup surface rectangle top edge in host window points.
+    pub y: f32,
+    /// Popup surface width in host window points.
+    pub width: f32,
+    /// Popup surface height in host window points.
+    pub height: f32,
+    /// Rasterization scale (pixels per point) of the popup swap chain.
+    pub scale: f32,
+    /// Overlay interactive hit rectangle left edge in host window points.
+    pub hit_x: f32,
+    /// Overlay interactive hit rectangle top edge in host window points.
+    pub hit_y: f32,
+    /// Overlay interactive hit rectangle width in host window points.
+    pub hit_width: f32,
+    /// Overlay interactive hit rectangle height in host window points.
+    pub hit_height: f32,
+}
+
 type ToldEntry = (
     DesignWindow,
     Vec<(&'static str, u64)>,
     Option<DesignViewport>,
+    Vec<DesignPopup>,
 );
 
 static TOLD: Mutex<Option<HashMap<String, ToldEntry>>> = Mutex::new(None);
@@ -443,6 +470,7 @@ fn surface_line(
     window: &DesignWindow,
     extra: &[(&'static str, u64)],
     viewport: Option<DesignViewport>,
+    popups: &[DesignPopup],
 ) -> JsonValue {
     let mut surface = serde_json::json!({
         "id": window.id,
@@ -461,6 +489,27 @@ fn surface_line(
             "height": vp.height,
             "scale": vp.scale,
         });
+    }
+    if !popups.is_empty() {
+        surface["popups"] = JsonValue::Array(
+            popups
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "surface": p.surface,
+                        "x": f64::from(p.x),
+                        "y": f64::from(p.y),
+                        "width": f64::from(p.width),
+                        "height": f64::from(p.height),
+                        "scale": f64::from(p.scale),
+                        "hitX": f64::from(p.hit_x),
+                        "hitY": f64::from(p.hit_y),
+                        "hitWidth": f64::from(p.hit_width),
+                        "hitHeight": f64::from(p.hit_height),
+                    })
+                })
+                .collect(),
+        );
     }
     serde_json::json!({ "surface": surface })
 }
@@ -493,37 +542,69 @@ pub type ReportedWindow<'a> = (
     Option<DesignViewport>,
 );
 
+/// A window [`report_with_viewport_and_popups`] tells the tool of: the window,
+/// the extra numeric fields of its `surface` line, the cropped/scaled live
+/// [`DesignViewport`] its surface presents (if any), and its open
+/// [`DesignPopup`] overlay surfaces.
+pub type ReportedWindowWithPopups<'a> = (
+    &'a DesignWindow,
+    &'a [(&'static str, u64)],
+    Option<DesignViewport>,
+    &'a [DesignPopup],
+);
+
 /// Like [`report_extra`], also carrying the optional cropped/scaled live
 /// [`DesignViewport`] each window's surface currently presents.
 pub fn report_with_viewport(windows: &[ReportedWindow<'_>]) {
+    let entries: Vec<ReportedWindowWithPopups<'_>> = windows
+        .iter()
+        .map(|&(w, extra, viewport)| (w, extra, viewport, &[][..]))
+        .collect();
+    report_with_viewport_and_popups(&entries);
+}
+
+fn collect_report_lines(
+    told: &mut HashMap<String, ToldEntry>,
+    windows: &[ReportedWindowWithPopups<'_>],
+) -> Vec<JsonValue> {
     let mut lines = Vec::new();
-    {
-        let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
-        let told = told.get_or_insert_with(HashMap::new);
-        for &(window, extra, viewport) in windows {
-            let changed = told
-                .get(&window.id)
-                .is_none_or(|(prev, prev_extra, prev_viewport)| {
-                    prev != window || prev_extra.as_slice() != extra || *prev_viewport != viewport
+    for &(window, extra, viewport, popups) in windows {
+        let changed =
+            told.get(&window.id)
+                .is_none_or(|(prev, prev_extra, prev_viewport, prev_popups)| {
+                    prev != window
+                        || prev_extra.as_slice() != extra
+                        || *prev_viewport != viewport
+                        || prev_popups.as_slice() != popups
                 });
-            if changed {
-                told.insert(
-                    window.id.clone(),
-                    (window.clone(), extra.to_vec(), viewport),
-                );
-                lines.push(surface_line(window, extra, viewport));
-            }
-        }
-        let gone: Vec<String> = told
-            .keys()
-            .filter(|id| !windows.iter().any(|(w, _, _)| &w.id == *id))
-            .cloned()
-            .collect();
-        for id in gone {
-            told.remove(&id);
-            lines.push(serde_json::json!({ "surface": { "id": id, "gone": true } }));
+        if changed {
+            told.insert(
+                window.id.clone(),
+                (window.clone(), extra.to_vec(), viewport, popups.to_vec()),
+            );
+            lines.push(surface_line(window, extra, viewport, popups));
         }
     }
+    let gone: Vec<String> = told
+        .keys()
+        .filter(|id| !windows.iter().any(|(w, _, _, _)| &w.id == *id))
+        .cloned()
+        .collect();
+    for id in gone {
+        told.remove(&id);
+        lines.push(serde_json::json!({ "surface": { "id": id, "gone": true } }));
+    }
+    lines
+}
+
+/// Like [`report_with_viewport`], also carrying any open [`DesignPopup`]
+/// overlay surfaces anchored to each window.
+pub fn report_with_viewport_and_popups(windows: &[ReportedWindowWithPopups<'_>]) {
+    let lines = {
+        let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+        let told = told.get_or_insert_with(HashMap::new);
+        collect_report_lines(told, windows)
+    };
     for line in &lines {
         send_line(line);
     }
@@ -2955,11 +3036,11 @@ mod format_tests {
             ),
         };
         assert_eq!(
-            surface_line(&window, &[], None),
+            surface_line(&window, &[], None, &[]),
             json!({ "surface": { "id": "a", "hwnd": 0x1234, "width": 393.0, "height": 852.0 } })
         );
         assert_eq!(
-            surface_line(&window, &[("surface", 0x99), ("pid", 4242)], None),
+            surface_line(&window, &[("surface", 0x99), ("pid", 4242)], None, &[]),
             json!({ "surface": { "id": "a", "hwnd": 0x1234, "width": 393.0, "height": 852.0, "surface": 0x99, "pid": 4242 } })
         );
         assert_eq!(
@@ -2973,6 +3054,7 @@ mod format_tests {
                     height: 150.0,
                     scale: 4.0,
                 }),
+                &[],
             ),
             json!({
                 "surface": {
@@ -3399,5 +3481,72 @@ mod format_tests {
             "closed hook fired too early: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn surface_report_tracks_design_popups_open_update_and_close() {
+        let mut told: HashMap<String, ToldEntry> = HashMap::new();
+        let window = DesignWindow {
+            id: MOUNT_WINDOW.into(),
+            handle: ("hwnd", 101),
+            size: crate::geometry::size(Points(89.0), Points(32.0)),
+        };
+        let extra = [("surface", 555u64), ("pid", 42u64)];
+
+        // Initial report with no popups omits `"popups"`.
+        let lines = collect_report_lines(&mut told, &[(&window, &extra, None, &[])]);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0]["surface"].get("popups").is_none());
+
+        // Identical report emits nothing.
+        assert!(collect_report_lines(&mut told, &[(&window, &extra, None, &[])]).is_empty());
+
+        // Opening a popup emits `"popups"` with exact camelCase keys.
+        let popup = DesignPopup {
+            surface: 999,
+            x: -12.0,
+            y: 24.0,
+            width: 144.0,
+            height: 164.0,
+            scale: 1.5,
+            hit_x: 0.0,
+            hit_y: 36.0,
+            hit_width: 120.0,
+            hit_height: 140.0,
+        };
+        let lines = collect_report_lines(&mut told, &[(&window, &extra, None, &[popup.clone()])]);
+        assert_eq!(lines.len(), 1);
+        let popups = lines[0]["surface"]["popups"]
+            .as_array()
+            .expect("popups array");
+        assert_eq!(popups.len(), 1);
+        assert_eq!(popups[0]["surface"], 999);
+        assert_eq!(popups[0]["x"], -12.0);
+        assert_eq!(popups[0]["y"], 24.0);
+        assert_eq!(popups[0]["width"], 144.0);
+        assert_eq!(popups[0]["height"], 164.0);
+        assert_eq!(popups[0]["scale"], 1.5);
+        assert_eq!(popups[0]["hitX"], 0.0);
+        assert_eq!(popups[0]["hitY"], 36.0);
+        assert_eq!(popups[0]["hitWidth"], 120.0);
+        assert_eq!(popups[0]["hitHeight"], 140.0);
+
+        // Identical popup emits nothing.
+        assert!(
+            collect_report_lines(&mut told, &[(&window, &extra, None, &[popup.clone()])])
+                .is_empty()
+        );
+
+        // Changing hit rect emits a fresh surface line.
+        let mut resized = popup.clone();
+        resized.hit_height = 180.0;
+        let lines = collect_report_lines(&mut told, &[(&window, &extra, None, &[resized])]);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["surface"]["popups"][0]["hitHeight"], 180.0);
+
+        // Closing popup back to empty emits a fresh surface line omitting `"popups"`.
+        let lines = collect_report_lines(&mut told, &[(&window, &extra, None, &[])]);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0]["surface"].get("popups").is_none());
     }
 }
