@@ -443,6 +443,7 @@ impl HostValue for AccessibilityValue {
             max: number(input, "max"),
             now: number(input, "now"),
             text: field(input, "text", cx),
+            ..AccessibilityValue::default()
         })
     }
 
@@ -631,6 +632,18 @@ impl HostValue for HeaderItem {
                     .collect::<Vec<_>>(),
             )
         });
+        // A text (`""`: a dot); left out, none. Anything else is a wrong
+        // use, and the item is dropped as for a wrong content.
+        let badge = match input.field("badge") {
+            Some(badge) if !badge.is_nullish() => match badge.as_string() {
+                Some(text) => Some(std::sync::Arc::from(text)),
+                None => {
+                    cx.warn("a header item's badge is a string (`\"\"`: a dot)");
+                    return None;
+                }
+            },
+            _ => None,
+        };
         Some(HeaderItem {
             key: field(input, "key", cx),
             content,
@@ -642,6 +655,7 @@ impl HostValue for HeaderItem {
                 .field("sharesBackground")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true),
+            badge,
         })
     }
 
@@ -655,9 +669,12 @@ impl HostValue for HeaderItem {
                  * `menu` takes `nsh/desktop`'s `MenuItem` items (`onSelect` per\n\
                  * item; `destructive`, `inline`, `symbol` as documented there).\n\
                  * `onPress` runs when the button has no menu. `sharesBackground:\n\
-                 * false` gives the button its own glass capsule on iOS 26+. */\n\
+                 * false` gives the button its own glass capsule on iOS 26+.\n\
+                 * `badge` is its badge: a text (`\"3\"`, `\"New\"`), or `\"\"` for a badge\n\
+                 * with no text, a dot (iOS 26+; earlier versions show a symbol's\n\
+                 * badge variant, such as `bell.badge`, where SF Symbols has one). */\n\
                  export type HeaderItem = {{\n  key?: string;\n  disabled?: boolean;\n  \
-                 sharesBackground?: boolean;\n  \
+                 sharesBackground?: boolean;\n  badge?: string;\n  \
                  onPress?: () => void;\n  menu?: import(\"nsh/desktop\").MenuItem[];\n}} & (\n  \
                  {{ systemItem: {system}; symbol?: never; title?: never; label?: string }} \
                  | {{ symbol: string; title?: string; systemItem?: never; label?: string }} \
@@ -861,14 +878,27 @@ pub(crate) fn active_descendant<I: HostInput>(
     ))
 }
 
-/// `accessibilityControls`: an element (a ref), or nothing.
+/// `accessibilityControls`: a ref, an ordered list of refs, or nothing.
 pub(crate) fn accessibility_controls<I: HostInput>(
     input: &I,
-    _: &mut HostCx,
+    cx: &mut HostCx,
 ) -> Option<AccessibilityProp> {
-    Some(AccessibilityProp::Controls(
-        input.node().map(ElementTarget::of_node),
-    ))
+    let mut targets = Vec::new();
+    if let Some(list) = input.as_list() {
+        let len = list.len();
+        targets.reserve(len.min(64));
+        for i in 0..len {
+            match list.item(i).and_then(|value| value.node()) {
+                Some(id) => targets.push(ElementTarget::of_node(id)),
+                None => cx.warn(format!("accessibilityControls[{i}]: expected a view ref")),
+            }
+        }
+    } else if let Some(id) = input.node() {
+        targets.push(ElementTarget::of_node(id));
+    } else if !input.is_nullish() {
+        cx.warn("accessibilityControls: expected a view ref or an array of view refs");
+    }
+    Some(AccessibilityProp::Controls(targets))
 }
 
 /// `accessibilityDescribedBy`: an element (a ref), or nothing.

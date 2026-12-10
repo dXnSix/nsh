@@ -31,7 +31,7 @@
     },
     "primary": {
       "kind": "color",
-      "value": "#c6ef6a"
+      "value": "#b4e04a"
     },
     "primary-foreground": {
       "kind": "color",
@@ -139,7 +139,7 @@
     },
     "brand-fill": {
       "kind": "color",
-      "value": "#c6ef6a"
+      "value": "#b4e04a"
     },
     "on-brand": {
       "kind": "color",
@@ -227,11 +227,11 @@
     },
     "up": {
       "kind": "color",
-      "value": "#138a5a"
+      "value": "#4f8f1a"
     },
     "down": {
       "kind": "color",
-      "value": "{destructive}"
+      "value": "#d9482b"
     },
     "brand-tint": {
       "kind": "color",
@@ -251,11 +251,11 @@
     },
     "up-tint": {
       "kind": "color",
-      "value": "#138a5a1a"
+      "value": "#4f8f1a1a"
     },
     "down-tint": {
       "kind": "color",
-      "value": "#d43a4a1a"
+      "value": "#d9482b1a"
     },
     "violet": {
       "kind": "color",
@@ -306,13 +306,14 @@
           "code": "#d9dde3",
           "info": "#7ea8ff",
           "warn": "#ffb547",
-          "up": "#45d49a",
+          "up": "#9fd94c",
+          "down": "#ff6b4a",
           "brand-tint": "#c8f26d24",
           "info-tint": "#7ea8ff29",
           "warn-tint": "#ffb54729",
           "destructive-tint": "#ff617029",
-          "up-tint": "#45d49a29",
-          "down-tint": "#ff617029",
+          "up-tint": "#9fd94c29",
+          "down-tint": "#ff6b4a29",
           "violet": "#b9a2ff",
           "window-control-off": "#45484e"
         }

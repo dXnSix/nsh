@@ -1,7 +1,7 @@
 //! `process`: desktop subprocesses owned by one VM, and the VM's process
-//! metadata (`platform`, `arch`, `env`, `dataDir`, `exit`). `nsh-js` makes
-//! the module's default object the global `process` and adds `nextTick`
-//! (a JS job).
+//! metadata (`platform`, `arch`, `env`, `dataDir`, `cacheDir`, `exit`).
+//! `nsh-js` makes the module's default object the global `process` and
+//! adds `nextTick` (a JS job).
 //!
 //! A child runs under a supervisor thread with a reader per pipe and a
 //! writer for stdin; they never touch the VM. Output goes through a channel
@@ -41,7 +41,8 @@ impl Process {
     /// Runs `command` (granted by capabilities.process.execute; no shell)
     /// and captures up to 8 MiB per stream, with a default 30-second
     /// deadline. A child's environment is PATH, HOME, USERPROFILE,
-    /// SystemRoot, TEMP, TMP, TMPDIR, LANG and LC_* from the host, plus the
+    /// SystemRoot, TEMP, TMP, TMPDIR, LANG, LC_*, APPDATA, LOCALAPPDATA,
+    /// PATHEXT, ComSpec and ProgramFiles from the host, plus the
     /// names capabilities.process.env grants; never the whole host
     /// environment. Every failure rejects: a command
     /// capabilities.process.execute does not grant (or a `cwd` outside
@@ -158,6 +159,13 @@ impl Process {
     #[getter]
     pub(crate) fn data_dir(sys: System) -> Option<String> {
         sys.data_dir.map(|dir| dir.to_string_lossy().into_owned())
+    }
+
+    /// The app's own cache directory, `null` when the host has none (the
+    /// web, disk caching off).
+    #[getter]
+    pub(crate) fn cache_dir() -> Option<String> {
+        crate::app_dirs::cache_dir().map(|dir| dir.to_string_lossy().into_owned())
     }
 
     /// The file the app's log lines are written to (a packaged desktop
@@ -450,7 +458,10 @@ mod native {
     const MAX_STDIN: usize = 1024 * 1024;
     /// Host variables every child gets; others only when
     /// `capabilities.process.env` grants them. Names match regardless of
-    /// case; `LC_*` are included too.
+    /// case; `LC_*` are included too. The Windows names are system folders
+    /// and lookup settings, not user secrets: without `APPDATA` and
+    /// `LOCALAPPDATA`, CLIs installed by npm or mise lose their config and
+    /// data directories and fail as if they were not installed.
     const CHILD_ENV: &[&str] = &[
         "PATH",
         "HOME",
@@ -460,6 +471,11 @@ mod native {
         "TMP",
         "TMPDIR",
         "LANG",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PATHEXT",
+        "COMSPEC",
+        "PROGRAMFILES",
     ];
 
     pub(super) enum Input {
@@ -707,12 +723,15 @@ mod native {
             .with("path", command)
     }
 
-    fn resolve_executable(command: &str) -> Result<PathBuf, JsError> {
+    pub(super) fn resolve_executable(command: &str) -> Result<PathBuf, JsError> {
         let path = Path::new(command);
         if path.is_absolute() {
             return executable(path);
         }
-        if command.contains('/') || command.contains('\\') {
+        // On Windows `:` names a drive (`C:tool.exe` is relative to that
+        // drive's current directory, and joined to a PATH directory it
+        // replaces it) or a stream: neither is a bare name.
+        if command.contains(['/', '\\']) || (cfg!(windows) && command.contains(':')) {
             return Err(JsError::Type(
                 "use a bare executable name or an absolute path".into(),
             ));
@@ -1734,6 +1753,7 @@ mod tests {
             "export declare const platform: string;",
             "  readonly env: Record<string, string>;",
             "  readonly dataDir: string | null;",
+            "  readonly cacheDir: string | null;",
             "  readonly logFile: string | null;",
             "} & { nextTick: typeof nextTick };",
             "  on(event: ExitEvent, handler: (result: ExitResult) => void): ChildProcess;",
@@ -1999,5 +2019,23 @@ mod tests {
         assert!(only_npm.is_err(), "{only_npm:?}");
         let found = found.unwrap();
         assert!(found.ends_with("tool.exe"), "{}", found.display());
+    }
+
+    /// A drive-relative name (`C:tool.exe`) is no bare name: joined to a PATH
+    /// directory it would replace it and run what the process's current
+    /// directory holds.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_drive_relative_name_is_not_a_bare_name() {
+        let cwd = std::env::current_dir().unwrap();
+        let file = cwd.join(format!("nsh-drive-relative-{}.exe", std::process::id()));
+        std::fs::write(&file, b"").unwrap();
+        let drive = cwd.to_string_lossy()[..2].to_owned();
+        let name = format!("{drive}{}", file.file_name().unwrap().to_string_lossy());
+        let found = super::native::resolve_executable(&name);
+        let _ = std::fs::remove_file(&file);
+        let message = format!("{found:?}");
+        assert!(found.is_err(), "{message}");
+        assert!(message.contains("bare executable name"), "{message}");
     }
 }

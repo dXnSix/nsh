@@ -37,7 +37,7 @@ use crate::{
     link_hint::{HintAt, link_hint},
     rich_editor::{
         model::{DomOutputSpec, Mark, Node, utf16_len},
-        state::{Decoration, DecorationKind},
+        state::{Affinity, Decoration, DecorationKind},
         tables::{TableRole, table_role},
     },
     syntax::Token,
@@ -97,6 +97,11 @@ fn rect(b: Bounds<Points>) -> View {
 /// The editor.
 pub(crate) fn render(rv: Rv) -> impl IntoElement {
     let (scroll_rv, layout_rv) = (rv.clone(), rv.clone());
+    let scroll_ref = rv.scroll;
+    watch_scroll(
+        move || scroll_ref.node(),
+        move |e| scroll_rv.scroll_reported(e),
+    );
     let desktop = is_desktop();
     // On a touch screen the selection's handles hang their knobs past the
     // text, above the first line and below the last: the root does not
@@ -128,11 +133,6 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
                 // The editor's own taps keep its keyboard (Android's scroll
                 // views dismiss it on a tap otherwise).
                 .keyboard_taps(KeyboardTaps::Always)
-                .on_scroll(move |e: &ScrollEvent| {
-                    scroll_rv.scroll_y.set(e.offset.y);
-                    scroll_rv.scrolled.set(e.offset.y);
-                    scroll_rv.viewport.set(e.size);
-                })
                 .on_layout(move |b: &Bounds<Points>| {
                     layout_rv.viewport.set(b.size);
                     // The viewport moving moves the content on the page
@@ -489,8 +489,15 @@ fn details_block(rv: Rv, item: ReadSignal<BlockItem>, id: u64) -> impl IntoEleme
     let state_open = open;
     let mark_open = open;
     let content_rv = rv.clone();
+    // The summary line and the content sit in views of this block's own
+    // (the marker's row, then the content), so their frames do not tell
+    // where the block's box starts: the card's padding and borders are
+    // noted here (`Geometry::insets`), or the caret, a selection's boxes
+    // and hit testing inside a padded card sit its padding off.
+    let inset_rv = rv.clone();
     view()
         .flex_col()
+        .on_layout(move |b: &Bounds<Points>| inset_rv.set_inset(id, b.origin))
         .child(
             view()
                 .flex_row()
@@ -598,7 +605,7 @@ fn details_label(node: &Node) -> String {
 /// Documents with more top-level blocks than this mount only those near
 /// the viewport (the code `Editor` and `List` do the same); shorter ones
 /// mount every block.
-const WINDOWED_BLOCKS: usize = 300;
+pub(super) const WINDOWED_BLOCKS: usize = 300;
 
 /// The viewport heights mounted above and below the visible part.
 const OVERSCAN: f32 = 1.5;
@@ -617,11 +624,13 @@ struct Window {
     below: f32,
 }
 
-/// Where the top-level blocks are, from their last measured frames
-/// (estimated from the measured ones where never mounted): the window of
-/// those within [`OVERSCAN`] viewports of the visible part, and the
-/// selection's blocks, so the caret's geometry is always there.
-fn block_pitches(geo: &super::geometry::Geometry, items: &[BlockItem]) -> Vec<f32> {
+/// Top-level block heights plus the estimated gap between blocks. Blocks
+/// without frames use the average height of measured blocks.
+fn block_pitches(
+    geo: &super::geometry::Geometry,
+    items: &[BlockItem],
+    mounted: (usize, usize),
+) -> (Vec<f32>, f32) {
     // Each block's frame, looked up once.
     let frames: Vec<Option<&Bounds<Points>>> = items
         .iter()
@@ -632,14 +641,17 @@ fn block_pitches(geo: &super::geometry::Geometry, items: &[BlockItem]) -> Vec<f3
                 .map(|(_, b)| b)
         })
         .collect();
-    // The gap between blocks (their margins, the box's gap), from
-    // neighbours measured in one layout.
+    // Sample gaps only between mounted neighbours. Cached frames still give
+    // heights, but their origins come from different spacer heights.
+    let pairs = mounted.0..mounted.1.saturating_sub(1);
     let (mut sum, mut count, mut gaps, mut gap_count) = (0.0f32, 0usize, 0.0f32, 0usize);
     for (i, frame) in frames.iter().enumerate() {
         if let Some(b) = frame {
             sum += b.size.height.0;
             count += 1;
-            if let Some(next) = frames.get(i + 1).copied().flatten() {
+            if pairs.contains(&i)
+                && let Some(next) = frames.get(i + 1).copied().flatten()
+            {
                 let gap = next.origin.y.0 - (b.origin.y.0 + b.size.height.0);
                 if (0.0..200.0).contains(&gap) {
                     gaps += gap;
@@ -654,26 +666,31 @@ fn block_pitches(geo: &super::geometry::Geometry, items: &[BlockItem]) -> Vec<f3
     } else {
         0.0
     };
-    frames
+    let pitches = frames
         .iter()
         .map(|frame| frame.map_or(average, |b| b.size.height.0) + gap)
-        .collect()
+        .collect();
+    (pitches, gap)
 }
 
 fn block_index_at(
     tree: &super::controller::Tree,
     items: &[BlockItem],
     pos: usize,
+    affinity: Affinity,
 ) -> Option<usize> {
-    let holds = |i: usize| {
-        let it: &BlockItem = &items[i];
-        tree.pos(it.id)
-            .is_some_and(|p| p <= pos && pos <= p + it.node.node_size())
+    let contains = |i: usize| {
+        let item = &items[i];
+        tree.pos(item.id)
+            .is_some_and(|p| p <= pos && pos <= p + item.node.node_size())
     };
-    let next = items.partition_point(|it| tree.pos(it.id).is_some_and(|p| p < pos));
+    let next = items.partition_point(|it| {
+        tree.pos(it.id)
+            .is_some_and(|p| p < pos || (p == pos && affinity == Affinity::Downstream))
+    });
     next.checked_sub(1)
-        .filter(|&i| holds(i))
-        .or_else(|| (next < items.len() && holds(next)).then_some(next))
+        .filter(|&i| contains(i))
+        .or_else(|| (next < items.len() && contains(next)).then_some(next))
 }
 
 fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
@@ -687,9 +704,11 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
             below: 0.0,
         };
     }
-    let pitches = {
+    let (pitches, inset) = {
         let geo = rv.geo.borrow();
-        block_pitches(&geo, items)
+        let (pitches, _) = block_pitches(&geo, items, rv.mounted_window.get());
+        let inset = geo.insets.get(&DOC).copied().unwrap_or_default();
+        (pitches, inset)
     };
     let size = rv.viewport.get();
     let resizing = rv.window_resizing(size);
@@ -698,7 +717,7 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     } else {
         1000.0
     };
-    let scroll_y = rv.scroll_y.get().0;
+    let scroll_y = (rv.scroll_y.get() - inset.y).0;
     let top = scroll_y - viewport * OVERSCAN;
     let bottom = scroll_y + viewport * (1.0 + OVERSCAN);
     let (mut y, mut start, mut end) = (0.0f32, n, n);
@@ -739,7 +758,7 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     let selection = rv.st.borrow().selection().clone();
     let tree = rv.tree.borrow();
     for pos in [selection.from(), selection.to()] {
-        if let Some(i) = block_index_at(&tree, items, pos)
+        if let Some(i) = block_index_at(&tree, items, pos, Affinity::Upstream)
             && i + WINDOW_STEP * 4 >= start
             && i <= end + WINDOW_STEP * 4
         {
@@ -759,24 +778,35 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     }
 }
 
-/// Estimated `(y, height)` of the top-level block containing `pos` when a
-/// windowed document has not mounted that block yet. Checks the renderer's
-/// cached window range in O(log N) and only computes pitches when outside it.
-pub(super) fn unmounted_block_span(rv: &Rv, pos: usize) -> Option<(Points, Points)> {
+/// Index of the top-level block containing `pos` when it is outside the window.
+/// Cached frames of such blocks can supply heights but their origins are stale.
+pub(super) fn unmounted_block_index(rv: &Rv, pos: usize, affinity: Affinity) -> Option<usize> {
     let tree = rv.tree.borrow();
     let items = tree.children.get(&DOC)?;
     if items.len() <= WINDOWED_BLOCKS {
         return None;
     }
-    let idx = block_index_at(&tree, items, pos)?;
+    let idx = block_index_at(&tree, items, pos, affinity)?;
     let (start, end) = rv.mounted_window.get();
-    if idx >= start && idx < end {
-        return None;
-    }
+    (!(start..end).contains(&idx)).then_some(idx)
+}
+
+/// Estimated bounds of an unmounted top-level block, in the content box.
+/// The space between blocks counts toward the origin but not the height.
+pub(super) fn estimate_block_rect(rv: &Rv, index: usize) -> Bounds<Points> {
+    let tree = rv.tree.borrow();
+    let items = &tree.children[&DOC];
     let geo = rv.geo.borrow();
-    let pitches = block_pitches(&geo, items);
-    let y: f32 = pitches[..idx].iter().sum();
-    Some((px(y), px(pitches[idx])))
+    let (pitches, gap) = block_pitches(&geo, items, rv.mounted_window.get());
+    let inset = geo.insets.get(&DOC).copied().unwrap_or_default();
+    let y: f32 = pitches[..index].iter().sum();
+    Bounds::new(
+        Point::new(inset.x, inset.y + px(y)),
+        Size::new(
+            rv.document_size.get_untracked().width,
+            px(pitches[index] - gap),
+        ),
+    )
 }
 
 /// The document's blocks: every one, or, in a long document, those near
@@ -920,6 +950,14 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
         true => wrapper.relative().child(marker(rv.clone(), item, false)),
         false => wrapper,
     };
+    // A table's data (map, widths, cell rects and placements) is memoized
+    // per table block id for its cells, grid tracks and controls to share.
+    if table_role(first.node.ty()) == Some(TableRole::Table) {
+        match &kind {
+            Kind::View(v) if !v.editable_content_slot() => {}
+            _ => rv.track_table(id, item),
+        }
+    }
     // Tables are grids of their cells (`table.rs`).
     let wrapper = match (table_role(first.node.ty()), &kind) {
         (_, Kind::View(_)) => wrapper,
@@ -2642,6 +2680,27 @@ fn caret(rv: Rv) -> impl IntoElement {
     })
 }
 
+/// Where the sink is in the content box, before the scroll and the
+/// viewport's bounds place it.
+fn sink_anchor(rv: &Rv) -> Point<Points> {
+    // A selected block atom has no caret: the sink is at its box, or the
+    // platform would scroll the page to the editor's top as it focuses the
+    // sink.
+    let caret = rv
+        .caret_rect()
+        .or_else(|| rv.node_selection_box())
+        .unwrap_or_default();
+    // At the bottom of the caret's line: input methods open their
+    // candidates under the field's line, which would cover the lower part
+    // of a taller line (a heading's). A terminal's line is one row: the
+    // sink on the caret's own cell, where the terminal draws its cursor.
+    let bottom = match crate::terminal::is_terminal() {
+        true => px(0.0),
+        false => (caret.size.height - px(SINK_HEIGHT)).max(px(0.0)),
+    };
+    Point::new(caret.origin.x, caret.origin.y + bottom)
+}
+
 /// The native input that takes typed text and input methods, kept at the
 /// caret (where the input method's candidates open), invisible. It lies
 /// over the scroll view, not in it: the platforms scroll a focused field
@@ -2652,28 +2711,34 @@ fn sink(rv: Rv) -> impl IntoElement {
         computed(move || {
             rv.sel_rev.get();
             rv.layout_rev.get();
-            // A selected block atom has no caret: the sink is at its box, or
-            // the platform would scroll the page to the editor's top as
-            // it focuses the sink.
-            let caret = rv
-                .caret_rect()
-                .or_else(|| rv.node_selection_box())
-                .unwrap_or_default();
+            let anchor = sink_anchor(&rv);
             let size = rv.viewport.get();
-            // At the bottom of the caret's line: input methods open their
-            // candidates under the field's line, which would cover the
-            // lower part of a taller line (a heading's).
-            // A terminal's line is one row: the sink on the caret's own
-            // Cell, where the terminal draws its cursor.
-            let bottom = match crate::terminal::is_terminal() {
-                true => px(0.0),
-                false => (caret.size.height - px(SINK_HEIGHT)).max(px(0.0)),
-            };
-            let y = caret.origin.y + bottom - rv.scroll_y.get();
+            let y = anchor.y - rv.scroll_y.get();
             Point::new(
-                caret.origin.x.min(size.width - px(1.0)).max(px(0.0)),
+                anchor.x.min(size.width - px(1.0)).max(px(0.0)),
                 y.min(size.height - px(1.0)).max(px(0.0)),
             )
+        })
+    };
+    // Relative to the sink, which moves with the caret and the scroll: a
+    // scroll moves both alike, so it changes neither the rects nor the
+    // value (the platform places them by the sink's frame).
+    let text_selection_rects = {
+        let rv = rv.clone();
+        computed(move || {
+            rv.sel_rev.get();
+            rv.layout_rev.get();
+            let origin = sink_anchor(&rv);
+            let rects: Vec<Bounds<Points>> = rv
+                .accessible_selection_rects()
+                .into_iter()
+                .map(|mut b| {
+                    b.origin.x -= origin.x;
+                    b.origin.y -= origin.y;
+                    b
+                })
+                .collect();
+            Arc::<[Bounds<Points>]>::from(rects)
         })
     };
     let props = rv.props;
@@ -2716,6 +2781,23 @@ fn sink(rv: Rv) -> impl IntoElement {
     let text = rv.clone();
     let value = rv.sink_value;
     let doc_text = Rc::new(RefCell::new(DocText::default()));
+    // What screen readers and other accessibility clients read of the
+    // text: the sink's own text and selection are the keyboard's context,
+    // so the editor gives the platform the selection in the document's
+    // text and where it is drawn, in the viewport (the sink's parent),
+    // scroll applied (nsh#5292).
+    let text_selection = {
+        let (rv, doc_text) = (rv.clone(), doc_text.clone());
+        computed(move || {
+            rv.doc_rev.get();
+            rv.sel_rev.get();
+            let state = rv.session.state();
+            let sel = state.selection();
+            let mut text = doc_text.borrow_mut();
+            text.of(state.doc());
+            Some((text.offset(sel.from()), text.offset(sel.to())))
+        })
+    };
     input()
         .element_ref(&rv.input)
         .focusable(true)
@@ -2757,6 +2839,8 @@ fn sink(rv: Rv) -> impl IntoElement {
             let doc = text.session.state().doc().clone();
             Some(AccessibilityValue {
                 text: Some(doc_text.borrow_mut().of(&doc)),
+                text_selection: text_selection.get(),
+                text_selection_rects: text_selection_rects.get(),
                 ..Default::default()
             })
         })
@@ -2822,7 +2906,7 @@ impl Rv {
         let was = geo.frames.insert(id, (parent, frame));
         drop(geo);
         if parent == Some(DOC) || was.is_some_and(|(p, _)| p == Some(DOC)) {
-            self.doc_frames_rev.update(|r| *r += 1);
+            self.document_frames_changed();
         }
         self.table_moved(id, parent);
         self.layout_rev.update(|r| *r += 1);
@@ -2837,6 +2921,9 @@ impl Rv {
         }
         geo.insets.insert(id, origin);
         drop(geo);
+        if id == DOC {
+            self.document_frames_changed();
+        }
         self.table_moved(id, None);
         self.layout_rev.update(|r| *r += 1);
     }
@@ -2955,6 +3042,47 @@ mod tests {
     use crate::rich_editor::extensions::starter;
 
     #[test]
+    fn a_shared_block_boundary_uses_the_side_of_the_scroll_target() {
+        use super::super::controller::Tree;
+        use crate::rich_editor::tables::test_util::p;
+
+        let before = p("before");
+        let after = p("after");
+        let boundary = before.node_size();
+        let end = boundary + after.node_size();
+        let mut tree = Tree::default();
+        tree.positions.extend([(1, (0, 0)), (2, (boundary, 0))]);
+        let items = [
+            BlockItem {
+                id: 1,
+                node: before,
+                parent: DOC,
+            },
+            BlockItem {
+                id: 2,
+                node: after,
+                parent: DOC,
+            },
+        ];
+
+        // Selection reveal uses the block ending here. A position jump
+        // targets the start of the next block.
+        assert_eq!(
+            block_index_at(&tree, &items, boundary, Affinity::Upstream),
+            Some(0)
+        );
+        assert_eq!(
+            block_index_at(&tree, &items, boundary, Affinity::Downstream),
+            Some(1)
+        );
+        for affinity in [Affinity::Upstream, Affinity::Downstream] {
+            assert_eq!(block_index_at(&tree, &items, 0, affinity), Some(0));
+            assert_eq!(block_index_at(&tree, &items, end, affinity), Some(1));
+            assert_eq!(block_index_at(&tree, &items, end + 1, affinity), None);
+        }
+    }
+
+    #[test]
     fn the_documents_text_is_made_again_from_the_changed_blocks() {
         use crate::rich_editor::tables::test_util::{doc, p};
         let mut cache = DocText::default();
@@ -2969,6 +3097,21 @@ mod tests {
         for d in [doc(edited.clone()), doc(blocks), doc(vec![]), doc(edited)] {
             assert_eq!(&*cache.of(&d), d.text_content());
         }
+    }
+
+    #[test]
+    fn a_position_maps_to_its_utf16_offset_in_the_documents_text() {
+        use crate::rich_editor::tables::test_util::{doc, p};
+        let mut cache = DocText::default();
+        // "ab" at 1..3, "cdé😀" at 5..10 (the emoji two units, one
+        // position each per UTF-16 unit).
+        let d = doc(vec![p("ab"), p("cdé😀")]);
+        assert_eq!(&*cache.of(&d), "abcdé😀");
+        let offsets: Vec<u32> = [0, 1, 2, 3, 4, 5, 6, 8, 10, 11, 99]
+            .into_iter()
+            .map(|pos| cache.offset(pos))
+            .collect();
+        assert_eq!(offsets, [0, 0, 1, 2, 2, 2, 3, 5, 7, 7, 7]);
     }
 
     #[test]
@@ -3445,5 +3588,26 @@ impl DocText {
         self.doc = Some(doc.clone());
         self.text = Some(text.clone());
         text
+    }
+
+    /// The UTF-16 offset in the text ([`DocText::of`]) of document
+    /// position `pos`: the top-level blocks before it whole, and the text
+    /// of the one it is in up to it. Read after [`DocText::of`] for the
+    /// same document.
+    fn offset(&self, pos: usize) -> u32 {
+        let mut offset = 0;
+        let mut start = 0;
+        for (block, text) in &self.blocks {
+            let end = start + block.node_size();
+            if pos < end {
+                // Inside the block: past its opening token.
+                let inner = pos.saturating_sub(start + 1).min(block.content().size());
+                let before = block.text_between(0, inner, Some(""), None);
+                return (offset + utf16_len(&before)) as u32;
+            }
+            offset += utf16_len(text);
+            start = end;
+        }
+        offset as u32
     }
 }

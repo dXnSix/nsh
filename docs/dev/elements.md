@@ -520,11 +520,19 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   field), macOS answers them as `AXSelectedChildren` / `AXLinkedUIElements` and tells VoiceOver when the active item
   changes (an input that is a combo box is its field's `AXComboBox`). `Environment::reads_active_descendants` says
   the platform reads them; elsewhere `nsh-base`'s `Select`, `Combobox` and `Command` announce the highlighted item
-  themselves. `accessibilityDescribedBy` (`aria-describedby`) names the element whose text describes this one (a
+  themselves. `accessibilityControls` also accepts an ordered array of refs (`AccessibilityProp::Controls` holds a
+  `Vec<ElementTarget>`, resolved into `Accessibility::controls: Vec<NodeId>` in declaration order without duplicates).
+  The Web encoder retains the scalar form for one id and uses an array for multiple ids. AppKit returns linked UI
+  elements, UIA returns ControllerFor providers and GTK sets the `CONTROLS` relation in `access::end_batch` once the
+  batch's widgets and input editors exist. UIKit and Android have no mapping in NSH.
+  `accessibilityDescribedBy` (`aria-describedby`) names the element whose text describes this one (a
   field's error line), looked up the same way into `Accessibility::described_by`; while that element is there, its
   text (its labels and texts, the hidden ones left out) is also `Accessibility::description`, in the place of the
   element's own `accessibilityDescription`, so every platform reads it where it reads a description; the web also
-  sets `aria-describedby` on the focused element. Views without a label read their texts. The props go as one `MountItem::ViewProps`, except
+  sets `aria-describedby` on the focused element. Views without a label read their texts. An element with a `tooltip`
+  and no name of its own (no `accessibilityLabel`, no labels or texts inside it: an icon-only button) takes the
+  tooltip's text as its `Accessibility::label` while the tooltip is plain text (texts in views only), as the web's
+  `title` does; the element's own label is kept apart and wins (`core/relations.rs`). The props go as one `MountItem::ViewProps`, except
   a label changing alone on mounted props (one that follows app state: a count, a price), which goes as
   `MountItem::AccessibilityLabel`. Android tells TalkBack when new props change what a mounted view's node says,
   as its own widgets do (`A11y.changed`, the choice in `A11yChanges`): a new state description (mixed, expanded,
@@ -585,7 +593,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (`SharedString`: the DOM's spelling for named keys, else the character the layout reports, its case kept), the
   physical `code` in the DOM's spelling (`"KeyA"`, `"ArrowLeft"`, `"NumpadEnter"`, `"ShiftLeft"`; `""` when the
   source has no genuine physical identity — GPUI's logical events, synthetic input — and never inferred from
-  `key`), modifiers, repeat and `default_prevented`. `default_prevented` is DOM-shaped observable state: the
+  `key`), modifiers, repeat, `default_prevented` and `cancelled` (set on `KeyUp` when the platform cancelled the
+  release, such as Android's `FLAG_CANCELED` or `onBackCancelled`). `default_prevented` is DOM-shaped observable state: the
   mounted capture rule's decision for that one transition, computed before the platform runs a default. It is not
   a veto a listener can cast: the UI thread never waits for JS or Rust callbacks, which are told afterwards, so
   GTK's propagation loop, AppKit's default handling and beep, Win32's `TranslateMessage` and `DefWindowProc`, and
@@ -616,7 +625,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   unknown code is never derived from the key code; `repeat` is `getRepeatCount() > 0`; and `default_prevented` is
   the rule `KeyCaptures.java` matched before Android's defaults. A system key (Back, Home, volume, media, camera,
   call) is never captured, not even by `all`, and is still notified; a `KeyUp` is notified at the focus that has it
-  now, even when the app's shortcuts owned the press.
+  now, even when the app's shortcuts owned the press or Android cancelled the release (`FLAG_CANCELED` / `onBackCancelled`,
+  which reports `cancelled: true` with `default_prevented: false`).
   The generated props are common host props, as `focusable` is: a `Scroll`, `List` or `Overlay` can listen or
   capture for a focused descendant with the same typed Rust and TSX interface as `View`.
 - **System UI**: the status bar follows UIKit, where the topmost view controller's `preferredStatusBarStyle` decides
@@ -830,15 +840,19 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   and the view its place in its parent (`Core::covering`, `OverlayState::covered`), so the overlay stays put while
   its rows scroll; without the view (not rendered, nothing selected) the overlay is placed on its side as usual.
 - **Dismissal is reported, never decided**: `onPressOutside` (a finger or button went down outside the overlay, its
-  anchor and the overlays inside it: while an overlay listens, the shown overlays, its anchor and root view listen to
-  touches, and the core reads each touch's path, `overlay_touches`); `onCancel` (Escape, the Android back button or
+  anchor and the overlays inside it, skipping overlays on their way out (`OverlayProp::Closing`, which `nsh-base`'s
+  popups set through `PopupPresence::part`): while an open overlay listens, the shown overlays, its anchor and root
+  view listen to touches, the root view gets `onPressOutside` for secondary-click dismiss, and the core reads each
+  touch's path, `overlay_touches`); `onCancel` (Escape, the Android back button or
   VoiceOver's escape gesture on iOS (`RootView`'s `accessibilityPerformEscape`, as the back button), to the top
   overlay listening only, not one on its way out (`OverlayProp::Closing`, which `nsh-base`'s popups set through
   `PopupPresence::part`), for the back button and the escape gesture, not one that hears only Escape
   (`OverlayProp::EscapeOnly`, `nsh-base`'s toast stack, for which the root does not listen to back), and only
   while no dialog is shown above its root view, whose own close takes the key first (`Core::under_dialog`): the
-  core binds Escape in the root's table, `overlay::ESCAPE_BINDING`, and takes the back button before the views' and
-  JS's listeners). Whether to close is the app's or `nsh/base`'s.
+  core binds Escape in the root's table, one binding in each window showing such an overlay, scoped to that window
+  like a view's `on_key` (`KeyBinding::window`), its id derived from the window (`overlay::escape_binding`), so
+  Escape goes to the top overlay of the window it is pressed in; the back button, which only the main window sends, goes to the main window's, before
+  the views' and JS's listeners). Whether to close is the app's or `nsh/base`'s.
 - **Shown beyond the root view**: a platform that shows a root view's anchored overlays outside it gives the core
   the area they may take, in that root view's coordinates (`Core::set_overlay_area` for the surface's root view,
   `Core::set_root_overlay_area` for any; `None` takes it back, and a window root forgets its area as it goes). The

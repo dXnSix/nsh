@@ -5,12 +5,12 @@
 
 use std::rc::Rc;
 
-use objc2::{MainThreadMarker, rc::Retained};
+use objc2::{MainThreadMarker, Message, rc::Retained};
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSWindow,
+    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSView, NSWindow,
 };
 use objc2_core_foundation::CGFloat;
-use objc2_foundation::{NSPoint, NSString};
+use objc2_foundation::{NSPoint, NSRect, NSString};
 
 use crate::surface::Surface;
 

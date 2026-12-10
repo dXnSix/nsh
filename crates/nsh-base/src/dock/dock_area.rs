@@ -114,8 +114,9 @@ use nsh_core::{
     element::{
         Renderer, Style,
         desktop::{self, WindowRef},
+        watch_measure,
     },
-    geometry::{Axis, Bounds, Point, Points, Size},
+    geometry::{Axis, Bounds, Edges, Point, Points, Size},
     prelude::*,
 };
 
@@ -938,6 +939,19 @@ pub(crate) fn area_view(a: AreaCx) -> View {
         surface_size: a.size,
         options: main_title_bar,
     });
+    // Where it is in its root view, in the batch that moves it (also when
+    // a container around it moved it without changing its frame).
+    watch_measure(
+        move || a.root.node(),
+        move |m: &Measurement, root: Size<Points>| {
+            a.insets.set(Edges {
+                top: m.page.y,
+                right: root.width - (m.page.x + m.frame.size.width),
+                bottom: root.height - (m.page.y + m.frame.size.height),
+                left: m.page.x,
+            });
+        },
+    );
     // Its size is its parent's: what it holds never makes it bigger (no
     // minimum from its content), and what does not fit is clipped.
     view()
@@ -1068,6 +1082,11 @@ pub(crate) struct AreaCx {
     pub(crate) presented: Signal<Option<DockPlacement>>,
     /// The area's size.
     pub(crate) size: Signal<Size<Points>>,
+    /// How far the area's edges are from those of its root view (the
+    /// window's content, a modal, the surface): what the compact
+    /// presentation's drawers and backdrops, laid out against the root
+    /// view, keep inside the area by. Zero until it is laid out.
+    pub(crate) insets: Signal<Edges<Points>>,
     pub(crate) dock_drag: Signal<Option<DockDrag>>,
     /// Bumped each time the drop indicator's or the insertion line's
     /// overlay is first laid out (a commit after it opened): the key of the
@@ -1113,8 +1132,20 @@ impl AreaCx {
         let own = signal(untracked(|| {
             Area::from_layout(&props.default_layout.get().unwrap_or_default())
         }));
+        // The last layout the app passed, as the area read it: ids and all.
+        let passed = stored(None::<DockAreaLayout>);
         let area = computed(move || match props.layout.get() {
-            Some(layout) => Area::from_layout(&layout),
+            Some(layout) => {
+                // A layout written without ids keeps the identity of the
+                // containers it continues, not a new one on every pass.
+                let layout = match passed.with(|prior| prior.clone()) {
+                    Some(prior) => layout.keeping_ids_of(&prior),
+                    None => layout,
+                };
+                let area = Area::from_layout(&layout);
+                passed.replace(Some(area.to_layout()));
+                area
+            }
             None => own.get(),
         });
         let size = signal(Size::<Points>::default());
@@ -1151,6 +1182,7 @@ impl AreaCx {
             current: signal(None),
             presented: signal(None),
             size,
+            insets: signal(Edges::default()),
             dock_drag: signal(None),
             indicator_shown: signal(0),
             pending: stored(None),
@@ -1304,20 +1336,26 @@ impl AreaCx {
         true
     }
 
-    /// The options of panel `panel` (tracked).
-    pub(crate) fn options(self, panel: &PanelId) -> DockPanelOptions {
+    /// Panel `panel`'s flag `flag` (tracked): on unless `panels` lists the
+    /// panel with it off. Read in place, so the checks (several per panel
+    /// whenever a group renders) clone nothing.
+    fn panel_flag(
+        self,
+        panel: &PanelId,
+        flag: impl FnOnce(&DockPanelOptions) -> Option<bool>,
+    ) -> bool {
         self.props.panels.with(|panels| {
             panels
                 .iter()
                 .find(|options| options.id == *panel)
-                .cloned()
-                .unwrap_or_else(|| DockPanelOptions::new(panel.clone()))
+                .and_then(flag)
+                .unwrap_or(true)
         })
     }
 
     /// Whether panel `panel` shows (tracked).
     pub(crate) fn visible(self, panel: &PanelId) -> bool {
-        self.options(panel).visible.unwrap_or(true)
+        self.panel_flag(panel, |options| options.visible)
     }
 
     /// Effective `dockId` of this `DockArea` (its own `dock_id` prop, else its
@@ -1630,7 +1668,7 @@ impl AreaCx {
             return false;
         };
         let locked = self.props.locked.get();
-        self.options(panel).closable.unwrap_or(true)
+        self.panel_flag(panel, |options| options.closable)
             && !locked
             && self.area.with(|area| {
                 area.rules_with_floating(node, locked, false, |p| self.visible(p), |_| false)
@@ -1703,8 +1741,11 @@ impl AreaCx {
         let zoomable = untracked(|| {
             self.area
                 .with(|area| area.group(node))
-                .and_then(|group| group.active().cloned())
-                .is_some_and(|panel| self.options(&panel).zoomable.unwrap_or(true))
+                .is_some_and(|group| {
+                    group
+                        .active()
+                        .is_some_and(|panel| self.panel_flag(panel, |options| options.zoomable))
+                })
         });
         if zoomable {
             self.set_zoom(Some(node));

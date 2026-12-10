@@ -305,7 +305,7 @@ VoiceOver 和 UI 自动化工具将 `Table` 和 `Grid` 读取为 `AXTable`，将
 | Return | 在 `Input` 中按 `submitBehavior` 的设定：提交（`onSubmit`）、提交并离开输入框，或换行（多行输入框） |
 | Shift+Return、Option+Return、Ctrl+Return | 在 Return 用于提交的多行输入框中换行 |
 | Tab、Shift+Tab（加 Ctrl 亦可） | 按视图树的顺序切换到下一个 / 上一个输入框或可按压视图，限于最新的对话框内；Option+Tab 在多行输入框中输入制表符 |
-| Escape | 先取消正在进行的输入法组合；否则在聚焦输入框中，若窗口开启 `closeOnEscape` 则直接返回或关闭窗口，其余窗口仅离开输入框；无聚焦输入框时清除文本选区，再关闭最新的对话框或返回 |
+| Escape | 先取消正在进行的输入法组合；否则在聚焦输入框中，若输入框在对话框内则关闭该对话框，若窗口开启 `closeOnEscape` 则直接返回或关闭窗口，其余情况仅离开输入框；无聚焦输入框时清除文本选区，再关闭最新的对话框或返回 |
 | Option+Left、Cmd+[、鼠标后退键 | 返回（输入框有焦点时不会：此时 Option+Left 移动光标） |
 | Option / Cmd + 方向键（可加 Shift）；Option+Delete、Cmd+Delete；Ctrl+A / E / K | 在输入框中按词和按行移动、选择和删除，与所有 Mac 应用一致 |
 | Cmd+Z、Shift+Cmd+Z、Cmd+X / C / V / A | 撤销、重做、剪切、复制、粘贴、全选（`masked` 输入框拒绝剪切和复制）；Cmd+A / Cmd+C 选择并复制 可选择的文本 |
@@ -325,10 +325,12 @@ Return 不会提交。`onKeyPress` 报告的内容与 React Native 一致：输�
 
 不支持或有所不同：
 
-- **`brightness()`** 大于 1 不绘制。**`mixBlendMode`** 和**背景材质**由 Core Animation 绘制：
+- **`brightness()`** 大于 1，或视图背景并非完全不透明时小于 1，由 Core Animation 像 CSS 一样按颜色相乘绘制；截图回退、
+  着色器输入图片和页面转场中看不到这种效果。
+- **`mixBlendMode`** 和**背景材质**由 Core Animation 绘制：
   `mixBlendMode` 是视图图层的合成滤镜，`macos={{ backdrop: { material, blending, state } }}` 是视图下方的
   `NSVisualEffectView`（任意 AppKit 材质和状态，无论是否设置了 `backdropFilter`），`glassTintColor` 是 macOS 26 上
-  `glassEffect` 的着色；macOS 26 之前由模糊代替玻璃。测试代理的合成器截图可以显示这些效果，进程内截图回退则不能。
+  `glassEffect` 的着色，`glassEffect: "regular interactive"` 在 macOS 27 及更高版本上启用互动 Liquid Glass（`NSGlassEffectView.effectIsInteractive`，并按玻璃形状裁剪内容）；macOS 26 之前由模糊代替玻璃。测试代理的合成器截图可以显示这些效果，进程内截图回退则不能。
   窗口属性或自定义宿主的 `AppOptions::transparent` 可以请求透明窗口；视图的 `behindWindow` 材质只有在窗口透明时才能显示桌面，本身不会改变窗口透明度。
 - **输入框**：内容类型与自动填充、键盘类型、自动大写；输入辅助视图从不显示（没有软键盘），`keyboardShouldPersistTaps` 被忽略。
 - **`WebView` 的 `scrollable={false}`** 让鼠标滚轮和触控板不再滚动页面，而是像 iOS 上一样滚动它外面的应用滚动视图。

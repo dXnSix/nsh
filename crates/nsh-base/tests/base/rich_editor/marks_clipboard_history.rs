@@ -24,24 +24,6 @@ fn start_any(doc: Value) -> Headless {
     app
 }
 
-/// [`start`] on a manual clock, which moves only as the test moves it.
-fn start_manual(doc: Value) -> Headless {
-    let mut config = EngineConfig {
-        viewport: Size::new(px(800.0), px(900.0)),
-        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
-        ..EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
-            HarnessProps {
-                session: Some(session(doc.clone())),
-            }
-        }))
-    };
-    config.environment.os = Os::Linux;
-    config.environment.idiom = Idiom::Desktop;
-    let mut app = Headless::start(config).expect("the engine starts");
-    app.wait_for("text:Ready").unwrap();
-    app
-}
-
 /// Focuses the editor, the caret at the document's first position.
 fn focus(app: &mut Headless) {
     app.type_text("id:editor", "").unwrap();
@@ -482,6 +464,67 @@ fn a_paste_replaces_the_selection() {
     see(&mut app, "Sel 4-4");
 }
 
+/// A paragraph of bold "ab".
+fn bold_ab() -> Value {
+    json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+        {"type": "text", "text": "ab", "marks": [{"type": "bold"}]}
+    ]}]})
+}
+
+#[test]
+fn pasted_text_takes_the_marks_around_it() {
+    let mut app = start_any(bold_ab());
+    focus(&mut app);
+    keys(&mut app, &["right"]);
+    see(&mut app, "Sel 2-2");
+    paste(&mut app, "x");
+    tree(&mut app, r#"doc(paragraph(bold("axb")))"#);
+}
+
+#[test]
+fn pasted_text_takes_a_mark_chosen_for_the_next_text() {
+    let mut app = start(paragraphs(&["ab"]));
+    focus(&mut app);
+    keys(&mut app, &["end", "mod+b"]);
+    paste(&mut app, "cd");
+    // Not ProseMirror's, which takes only the marks at the selection: the
+    // bold shown on is the next text's, typed or pasted.
+    tree(&mut app, r#"doc(paragraph("ab", bold("cd")))"#);
+    see(&mut app, "Sel 5-5");
+    typed(&mut app, "e");
+    tree(&mut app, r#"doc(paragraph("ab", bold("cde")))"#);
+}
+
+#[test]
+fn pasted_text_leaves_off_a_mark_turned_off_for_the_next_text() {
+    let mut app = start_any(bold_ab());
+    focus(&mut app);
+    keys(&mut app, &["end", "mod+b"]);
+    paste(&mut app, "cd");
+    tree(&mut app, r#"doc(paragraph(bold("ab"), "cd"))"#);
+}
+
+#[test]
+fn pasted_lines_take_a_mark_chosen_for_the_next_text() {
+    let mut app = start(paragraphs(&[""]));
+    focus(&mut app);
+    keys(&mut app, &["mod+i"]);
+    paste(&mut app, "one\ntwo");
+    tree(
+        &mut app,
+        r#"doc(paragraph(italic("one")), paragraph(italic("two")))"#,
+    );
+}
+
+#[test]
+fn pasted_html_keeps_its_own_marks_over_a_chosen_one() {
+    let mut app = start(paragraphs(&[""]));
+    focus(&mut app);
+    keys(&mut app, &["mod+b"]);
+    paste_html(&mut app, "plain", "<p>plain</p>");
+    tree(&mut app, r#"doc(paragraph("plain"))"#);
+}
+
 #[test]
 fn copy_writes_markdown() {
     let mut app = start_any(json!({"type": "doc", "content": [
@@ -696,7 +739,7 @@ fn typing_elsewhere_starts_a_new_undo_group() {
 
 #[test]
 fn a_pause_starts_a_new_undo_group() {
-    let mut app = start_manual(paragraphs(&[""]));
+    let mut app = start(paragraphs(&[""]));
     typed(&mut app, "ab");
     // Past the history's delay (500 ms) on the engine's clock, which
     // transactions take their time from (`Date.now()` on the web).

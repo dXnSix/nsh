@@ -104,7 +104,9 @@ module:
   what to write.
 - **Components** that take their props apart in their first parameter (`function Title({ text })`) get a build
   warning naming the props to read instead (`props.rs`, target `nsh::build`): each would be read once. Taking them
-  apart in the body (`const { id } = props;`) is left alone.
+  apart in the body (`const { id } = props;`) is left alone. This check and the unknown-class one (`classes.rs`) read
+  the program `compile_native` parsed, before the hot transform and the JSX compiler change it: each module is parsed
+  once.
 - **Text** follows Babel's algorithm (what React renders): lines are trimmed except at the text's ends, whitespace-only
   lines dropped, the rest joined with a space; whitespace on one line is kept (`{a} {b}` keeps its space).
 - The app's expressions keep their spans, so the source map points at the app.
@@ -130,8 +132,11 @@ module:
   `<If>`, `<Each>` or expression among siblings re-runs only that part (an input beside it keeps its text and focus).
 - `each` keys rows (`key(item, index)`, the index for `key="index"`, else the item; objects by identity, primitives by
   value) and updates the item and index of kept rows (rows get accessors: `item()`, `index()`); each row has its own
-  owner. `cond` renders a branch per change of truthiness; an `<If>` whose child is a function gets an accessor of
-  `when`'s value (Solid's `<Show>`).
+  owner, and a function the row renders (an `<If>` whose branch is an expression, each one in a fragment) gets a memo
+  under it (`own_row_output`; the browser host's `each` does the same), which the list's parent reads as it is: the
+  row keeps what that function made while other rows come and go and its siblings change, and a change of rows makes
+  no memo per row. `cond` renders a branch per change of truthiness; an `<If>` whose child is a function gets an
+  accessor of `when`'s value (Solid's `<Show>`).
 - Errors: a computation that throws is thrown out of the native that ended the round (the first wins), unless an
   `ErrorBoundary` is above it, which then shows `fallback(error, reset)`; what fails in the fallback goes to the
   boundary above. A handler's exception goes to the boundary of the owner its node was made under
@@ -168,9 +173,11 @@ events are the runtime's: they keep the stack in step and call the app's props (
 ## Runtime modules
 
 - `PanResponder` (`nsh`): the responder system and `PanResponder` (`touch.rs`), in Rust as it runs on every touch move.
-- Animation (`nsh`, `animated.rs`): operations are encoded as a few values (`ANIMATION_*`) and decoded into `AnimationOp`s
-  (`protocol::decode_animation_op`); nodes and composites are released by their finalizers; a started animation's promise
-  settles when the core reports its end (`Host::animations_finished`).
+- Animation (`nsh`, `animated.rs`): a value's own operations (`set`, `stop`, reads, offsets, a driver's start) and a
+  composite's or motion's stop and reset are made as `AnimationOp`s directly, with no JS array between; those carrying
+  the app's ranges and trees (derived nodes, a composite's start) are encoded as a few values (`ANIMATION_*`) and
+  decoded (`protocol::decode_animation_op`); nodes and composites are released by their finalizers; a started
+  animation's promise settles when the core reports its end (`Host::animations_finished`).
 - `WebView`, `Video`, `nativeComponent`, `nativeModule` (`nsh`) and the hand-written part of `nsh/mobile` (`isAvailable`, `InputAccessoryView`,
   `BackHandler`'s listeners): `platform_modules.rs`.
 - `Canvas` (`nsh`, `canvas.rs`): a drawing makes thousands of calls, so the context records into a Rust list instead of a

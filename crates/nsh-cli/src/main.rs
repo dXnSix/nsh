@@ -33,6 +33,7 @@ mod publish_windows;
 mod run;
 mod runner_link;
 mod runtime;
+mod runtime_nshm;
 mod rust_app;
 mod self_update;
 mod sign;
@@ -320,6 +321,11 @@ enum Command {
         /// The `tsc` to run instead of the pinned TypeScript 7.
         #[arg(long, env = "NSH_TSC")]
         tsc: Option<PathBuf>,
+        /// `json`: print every diagnostic (type errors, the source checks'
+        /// warnings, what stopped the check) as one JSON document on
+        /// stdout, with stable codes and positions, for agents and CI.
+        #[arg(long, value_enum, default_value_t)]
+        format: check::Format,
         /// Further arguments for `tsc` (after `--`).
         #[arg(last = true)]
         args: Vec<String>,
@@ -522,6 +528,15 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         features: Vec<String>,
     },
+    /// Build, for `nsh run` on this machine, the app whose Rust is
+    /// installed nshm only (what `nsh add` and `nsh upgrade` start in the
+    /// background).
+    #[command(hide = true)]
+    Prebuild {
+        /// The app's directory.
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
     /// Remove nshm from the app in this directory (or the nearest one above
     /// it): from `nsh.json` `"dependencies"`, `nsh.lock` and its crate's
     /// `[dependencies]`. Their installed copies stay in `~/.nsh/nshms`.
@@ -534,7 +549,9 @@ enum Command {
     /// `nsh.json` accept, and lock them in `nsh.lock` (all of them, or
     /// those named), as `cargo update` does. A requirement on nsh's own
     /// nshm (such as nsh-extra) that this nsh has outgrown is first raised
-    /// to this nsh's version, as that is the only one to take.
+    /// to this nsh's version, as that is the only one to take; so are the
+    /// app's own crates' requirements on nsh's crates (`nsh-core = "0.8"`
+    /// becomes `"0.9"` with nsh 0.9) when no nshm are named.
     Update {
         /// The nshm to update, by package name (default: all).
         names: Vec<String>,
@@ -952,6 +969,7 @@ impl Command {
             | Command::Update { .. }
             | Command::Component { .. }
             | Command::Add { .. }
+            | Command::Prebuild { .. }
             | Command::Remove { .. }
             | Command::UpdateManifest { .. }
             | Command::Certify { .. }
@@ -987,7 +1005,21 @@ fn main() -> ExitCode {
     let cli = Cli::parse_from(args);
     ui::init(cli.verbose);
     logger::init();
+    let json_check = matches!(
+        cli.command,
+        Command::Check {
+            format: check::Format::Json,
+            ..
+        }
+    );
+    if json_check {
+        check::collect();
+    }
     let result = run(cli.command);
+    if json_check {
+        ui::exit_if_stopped();
+        return check::finish(&result);
+    }
     // A signal stopped the command (`ui::Stoppable`): it ends as the signal
     // would have, and what failed as it stopped (a tool it interrupted) is
     // no news.
@@ -1270,6 +1302,8 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
             package::read_config(entry)?;
         }
         check::warn_locales(entry);
+        check::warn_fs_roots(entry);
+        check::warn_classes(entry);
     }
     if let Some(entry) = command.entry_mut()
         && rust_app::is_root(entry)
@@ -1334,9 +1368,32 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         Command::Package(args) => args.target.and_then(package::PackageTarget::asset_target),
         _ => None,
     };
-    let app = match command.entry_mut() {
-        Some(entry) => rust_app::of(entry, unify, target)?,
-        None => None,
+    // A TSX app whose Rust nshm the development host serves runs on it
+    // as is, with no Rust to build, and packages for macOS on Apple
+    // silicon by relinking the prebuilt runner that has them as parts
+    // (`runtime_nshm`).
+    let on_host = match &command {
+        Command::Run { .. } | Command::Dev { .. } => {
+            target == Some(nsh_core::platform::Os::MacOs) && runtime_nshm::available()
+        }
+        Command::Package(args) => {
+            args.target == package::PackageTarget::Macos
+                && args.arch.is_none_or(|a| a == package::Arch::Arm64)
+                && runtime_nshm::runner_serves().is_some()
+        }
+        _ => false,
+    };
+    let served = match command.entry_mut() {
+        Some(entry) if on_host => runtime_nshm::app_nshm(entry, target)?,
+        _ => None,
+    };
+    let app = match (served, command.entry_mut()) {
+        (Some(sets), _) => {
+            set_app_sets(sets, Vec::new());
+            None
+        }
+        (None, Some(entry)) => rust_app::of(entry, unify, target)?,
+        (None, None) => None,
     };
     // `.nsh/types` declare the app's modules as every target has them: a
     // command that leaves some out keeps the ones written before.
@@ -1479,7 +1536,9 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             )?;
             build::build(&entry, &out, release, split, &build_context)
         }
-        Command::Check { entry, tsc, args } => check::check(&entry, tsc.as_deref(), &args),
+        Command::Check {
+            entry, tsc, args, ..
+        } => check::check(&entry, tsc.as_deref(), &args),
         Command::Test {
             path,
             entry,
@@ -1726,6 +1785,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             &std::env::current_dir()?,
             nshm::Added::parse(source, path, tag, rev, features)?,
         ),
+        Command::Prebuild { dir } => rust_app::prebuild_shared(&dir),
         Command::Remove { names } => nshm::remove(&std::env::current_dir()?, &names),
         Command::Update { names } => nshm::update(&std::env::current_dir()?, &names),
         Command::Component { action } => match action {

@@ -150,9 +150,9 @@ pub(crate) use self::{
 pub use self::{
     ambient::*,
     animated::{
-        Animated, AnimatedNode, AnimatedValue, Animation, AnimationEnd, AnimationOperand,
-        DiffClamp, Interpolation, Motion, Spring, Timing, sample_decay, sample_decay_within,
-        sample_spring,
+        Animated, AnimatedNode, AnimatedRef, AnimatedValue, Animation, AnimationEnd,
+        AnimationOperand, DiffClamp, Interpolation, Motion, Spring, Timing, sample_decay,
+        sample_decay_within, sample_spring,
     },
     asset::{AssetFile, AssetKind, FileAsset, FontAsset, ImageAsset, ImageSrc},
     asset_context::{
@@ -191,8 +191,8 @@ pub use self::{
         ScrollbarThemeValue, SplitPart, declarations,
     },
     element_ref::{
-        ComponentRef, ElementRef, ElementTarget, EvaluateOptions, Evaluation, FocusGroupTargets,
-        FocusTarget, FollowTarget, ScrollEdgeTarget,
+        ComponentRef, ElementRef, ElementTarget, ElementTargets, EvaluateOptions, Evaluation,
+        FocusGroupTargets, FocusTarget, FollowTarget, ScrollEdgeTarget,
     },
     engine_context::{EngineContext, EngineContextGuard, engine_context},
     engine_thread::{CallTasks, NotStarted, register_call_tasks, runtime_entered, start_task},
@@ -213,9 +213,9 @@ pub use self::{
         shader_transition, svg, video, web_view, web_view_html,
     },
     interface::{Interface, InterfaceDef, InterfaceMember, InterfaceRet},
-    js::{JsClass, JsHost, JsIn, JsKind, JsOwned, JsPrimitive, JsRaw},
+    js::{JsClass, JsHost, JsIn, JsKind, JsOwned, JsPrimitive, JsRaw, RowField},
     js_signal::JsSignal,
-    json_host::from_json,
+    json_host::{from_json, to_json},
     keyboard::Keyboard,
     look::{
         CoreLook, CoreLookProvider, clear_look_provider, core_look, core_look_for,

@@ -36,6 +36,8 @@ mod types;
 #[cfg(feature = "bundle")]
 pub use bundle::*;
 #[cfg(feature = "bundle")]
+pub use classes::{UnknownClassAt, unknown_class_warnings, unknown_classes};
+#[cfg(feature = "bundle")]
 pub use glob::GlobDir;
 #[cfg(feature = "bundle")]
 pub use link::rewrite_imports;
@@ -71,6 +73,7 @@ pub fn compile_module(
         compile::Instrumentation::Build { hot_key: None },
         Some(name),
         &modules,
+        None,
     )
     .map_err(|e| compile::strip_ansi(&e))?;
     for d in &compiled.destructured {

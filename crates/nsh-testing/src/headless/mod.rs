@@ -691,6 +691,8 @@ impl Headless {
         screen.set_viewport(viewport);
         if let Some(bar) = system_bar {
             screen.set_system_bar(bar);
+        } else {
+            screen.set_native_header(false);
         }
         if windows.is_some() {
             // The app host's root is not a user window.
@@ -5729,6 +5731,59 @@ mod tests {
                 // closed.
                 assert_eq!(app.screen().key_focus(), Some(opener), "{os:?} {close}");
             }
+        }
+    }
+
+    /// A button that opens a dialog with a field, which takes the focus as
+    /// the dialog opens; the dialog closes on its close attempt.
+    #[component]
+    fn DialogWithField() -> impl IntoElement {
+        let open = signal(false);
+        view()
+            .flex_1()
+            .child(
+                view()
+                    .test_id("open")
+                    .on_press(move || open.set(true))
+                    .child(text("Open")),
+            )
+            .child(dynamic(move || {
+                open.get().then(|| {
+                    nsh_base::dialog()
+                        .on_close(move || open.set(false))
+                        .child(input().test_id("field").auto_focus(true))
+                })
+            }))
+    }
+
+    /// One Escape in a dialog's focused field closes the dialog on macOS,
+    /// Linux and the web, as native dialogs do; on Windows it only leaves
+    /// the field, and the next one closes the dialog.
+    #[test]
+    fn escape_in_a_dialogs_field_closes_the_dialog() {
+        for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+            let mut config = EngineConfig::new(crate::windowed_root::<DialogWithField>());
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            app.press("id:open").unwrap();
+            app.wait_for("id:field").unwrap();
+            let crate::screen::Pick::One(field) =
+                app.screen().view(&Selector::parse("id:field").unwrap())
+            else {
+                panic!("one field");
+            };
+            assert_eq!(app.screen().focused(), Some(field), "{os:?}");
+            app.press_key("escape").unwrap();
+            if os == Os::Windows {
+                app.wait(Duration::from_millis(100)).unwrap();
+                assert_eq!(app.screen().focused(), None, "{os:?}: the field is left");
+                assert_eq!(app.screen().count("id:field"), Ok(1), "{os:?}");
+                app.press_key("escape").unwrap();
+            }
+            app.wait_for_gone("id:field", Duration::from_secs(2))
+                .unwrap_or_else(|e| panic!("{os:?}: {e}"));
         }
     }
 

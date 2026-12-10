@@ -1037,8 +1037,10 @@ pub(crate) fn app_json(
 
 /// The `app.json` of a desktop package (Linux, Windows), which its runner
 /// reads before the app runs: the app's name (the window's title), id and
-/// version, the appearance its window opens in, and `nsh.json` `"window"`,
-/// the main window's options (`Bundle::read_trusted`).
+/// version, the appearance its window opens in, `nsh.json` `"window"`,
+/// the main window's options (`Bundle::read_trusted`), and the links it
+/// claims (`"schemes"`, `"links"`), which the runner registers and hands
+/// `UrlScheme.on("open", ...)`.
 pub(crate) fn desktop_app_json(
     config: &AppConfig,
     name: &str,
@@ -1055,14 +1057,14 @@ pub(crate) fn desktop_app_json(
     if let Some(application) = &config.application {
         info["application"] = application.clone();
     }
-    if !config.schemes.is_empty() {
-        info["schemes"] = serde_json::json!(config.schemes);
-    }
     if config.single_instance {
         info["singleInstance"] = true.into();
     }
     config.add_file_types_to_app_json(&mut info);
     config.add_data_dir_to_app_json(&mut info);
+    if let Some(object) = info.as_object_mut() {
+        config.app_links().add_to_json(object);
+    }
     info
 }
 
@@ -1831,6 +1833,9 @@ pub(crate) fn name_and_id(entry: &Path, config: &AppConfig) -> (String, String) 
             .filter(|c| c.is_ascii_alphanumeric())
             .collect::<String>()
             .to_lowercase();
+        // A name without ASCII letters or digits would leave an empty,
+        // invalid last segment.
+        let slug = if slug.is_empty() { "app" } else { &slug };
         format!("com.example.{slug}")
     });
     (name, id)
@@ -2048,6 +2053,16 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             crate::module_meta::Platform::Android => {}
         }
     }
+    // An app whose nshm the prebuilt runner has as parts
+    // (`runtime_nshm`): what they declare comes with the runner's kit.
+    else if options.target == PackageTarget::Macos
+        && crate::rust_app::current().is_none()
+        && let Some(kit) = crate::runtime_nshm::runner_serves()
+        && let Some(meta) = crate::runtime_nshm::package_meta(&kit)?
+    {
+        meta.apply(&mut options.config, crate::module_meta::Platform::Macos)?;
+        options.config.macos.check()?;
+    }
     // After the merge: a crate may declare the sandbox or the category.
     if options.format == crate::android::Format::Pkg {
         check_mac_app_store_app(&options)?;
@@ -2110,8 +2125,8 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     // Release runners (pure-TSX and mixed-Rust alike) register only the parts
     // of `nsh/base`, the app's crates, and split-capable served UI sets that
     // the bundle or Rust code reaches (plus `nsh.json` `"features"`): set
-    // before `trimmed_runner` writes the pure-TSX workspace or `runtime`
-    // refreshes a mixed-Rust app's release runner.
+    // before `trimmed_runner` writes the pure-TSX workspace or
+    // `write_release_runners` refreshes a mixed-Rust app's release runners.
     let rust_use = crate::rust_app::current()
         .map(|app| crate::rust_app::rust_code_use(&app))
         .unwrap_or_default();
@@ -2123,6 +2138,9 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             &config.features,
             &rust_use,
         ));
+        if let Some(app) = crate::rust_app::current() {
+            app.write_release_runners()?;
+        }
     }
     if options.target == PackageTarget::Tui {
         return package_tui(&options, config, &name, &id, &built);
@@ -2130,7 +2148,10 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     let mut own_runner = false;
     if options.target != PackageTarget::Web
         && !crate::rust_app::is_root(&entry)
-        && (has_crates || trimmed_runner(&entry, options.target))
+        // An app whose nshm the prebuilt runner has as parts relinks it
+        // (`runtime_nshm`): a runner trimmed by Cargo would have none.
+        && (has_crates
+            || (!crate::runtime_nshm::served() && trimmed_runner(&entry, options.target)))
     {
         own_runner = !has_crates;
         let choices =
@@ -2457,13 +2478,13 @@ fn package_android(
     // A TSX app's own library is a saving, never a requirement
     // (`trimmed_runner`): a failure (no NDK, a Rust target, crates.io)
     // leaves it the prebuilt library, with every native feature.
-    let runtime = match runtime::android(false, &abis) {
+    let runtime = match runtime::android(false, options.development, &abis) {
         Err(e) if own_runner => {
             crate::rust_app::clear_current();
             ui::warn(format!(
                 "the app's own library did not build, so it has the prebuilt one, with every native feature: {e:#}"
             ));
-            runtime::android(false, &abis)?
+            runtime::android(false, options.development, &abis)?
         }
         runtime => runtime?,
     };
@@ -3364,8 +3385,11 @@ fn link_macos_runner(
     }
     let uses = built.native_use.as_ref()?;
     let kit = crate::runner_link::kit_for(&runner.path)?;
-    let gates =
+    let mut gates =
         crate::native_features::part_gates(Some(uses), &config.features, &Default::default());
+    // The official nshm the app has, when the runner has them as parts
+    // (`runtime_nshm`); none otherwise.
+    gates.extend(crate::runtime_nshm::runner_gates());
     if let Err(e) = crate::runner_link::ensure_linker(Os::Macos, &kit) {
         ui::warn(format!("could not add the runner's linker: {e:#}"));
     }
@@ -5378,6 +5402,19 @@ mod tests {
     }
 
     #[test]
+    fn desktop_packages_carry_their_url_schemes() {
+        // The Windows and Linux runners register the schemes and hand their
+        // links to `UrlScheme.on("open", ...)` only when app.json has them
+        // (#5217).
+        let config: AppConfig =
+            serde_json::from_str(r#"{ "schemes": ["nshrepro"], "singleInstance": true }"#)
+                .unwrap();
+        let info = desktop_app_json(&config, "Repro", "com.example.repro", "1.0.0");
+        assert_eq!(info["schemes"], serde_json::json!(["nshrepro"]));
+        assert_eq!(info["singleInstance"], serde_json::json!(true));
+    }
+
+    #[test]
     fn apps_claim_their_url_schemes_in_the_package() {
         let config: AppConfig =
             serde_json::from_str(r#"{ "schemes": ["MyApp", "myapp-dev"] }"#).unwrap();
@@ -5626,16 +5663,6 @@ mod tests {
         assert_eq!(info["singleInstance"], serde_json::json!(true));
         let info = desktop_app_json(&AppConfig::default(), "A", "com.a", "1.0.0");
         assert!(info.get("singleInstance").is_none());
-    }
-
-    #[test]
-    fn desktop_app_json_includes_schemes_when_configured() {
-        let config: AppConfig =
-            serde_json::from_str(r#"{ "schemes": ["myapp", "myapp-dev"] }"#).unwrap();
-        let info = desktop_app_json(&config, "A", "com.a", "1.0.0");
-        assert_eq!(info["schemes"], serde_json::json!(["myapp", "myapp-dev"]));
-        let empty = desktop_app_json(&AppConfig::default(), "A", "com.a", "1.0.0");
-        assert!(empty.get("schemes").is_none());
     }
 
     #[test]
@@ -6087,6 +6114,15 @@ mod tests {
     }
 
     #[test]
+    fn a_name_without_ascii_letters_still_makes_an_id() {
+        let config = AppConfig::default();
+        for dir in ["apps/应用/App.tsx", "apps/---/App.tsx"] {
+            let id = name_and_id(Path::new(dir), &config).1;
+            assert_eq!(id, "com.example.app", "{dir}");
+        }
+    }
+
+    #[test]
     fn the_web_host_module_stays_in_the_app_directory() {
         let root = std::env::temp_dir().join(format!("nsh-web-host-{}", std::process::id()));
         let app = root.join("app");
@@ -6333,6 +6369,7 @@ mod tests {
         assert_eq!(app["fileTypes"].as_array().unwrap().len(), 2);
         assert!(nsh_core::file_type::declares_file_types(&app));
         let none = desktop_app_json(&AppConfig::default(), "A", "com.a", "1.0.0");
+        assert!(none.get("schemes").is_none());
         assert!(none.get("fileTypes").is_none());
     }
 

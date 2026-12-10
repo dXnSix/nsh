@@ -36,7 +36,9 @@ pub enum WindowKind {
     Panel,
     /// A launcher, a tray popover, a command palette: no frame, floats on
     /// every workspace, closed by Escape and when it loses the focus, not
-    /// in the taskbar.
+    /// in the taskbar. On macOS it takes the focus without activating the
+    /// app, as Spotlight does, so it also shows over another app's full
+    /// screen space.
     Popup,
     /// A HUD, captions, annotations: transparent, lets the pointer through,
     /// never takes the focus, above everything on every workspace. Needs
@@ -182,7 +184,10 @@ pub struct TitleBarOptions {
     #[prop(default)]
     pub style: TitleBarStyle,
     /// The app's bar's height in points, the system's window controls
-    /// centered in it; the platform's own without it.
+    /// centered in it; the platform's own without it. The height moves the
+    /// controls, not their size: macOS's traffic lights and Linux's GTK
+    /// window buttons keep the size and spacing the system and its theme
+    /// give them, however tall the bar is.
     pub height: Option<Points>,
     /// Where the system's window controls go in a hidden title bar, from the
     /// window's top left corner (macOS's traffic lights). On Windows the
@@ -859,6 +864,9 @@ pub trait WindowBackend: Send + Sync {
 /// window handle and the component around them.
 #[doc(hidden)]
 pub fn declarations() -> String {
+    if !crate::element::DECLARATIONS {
+        return String::new();
+    }
     use std::fmt::Write as _;
     let mut types = TsTypes::default();
     let mut out = String::new();

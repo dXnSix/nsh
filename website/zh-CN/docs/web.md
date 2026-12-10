@@ -57,10 +57,10 @@ frame.src = "https://apps.example.com/player.html"; // 播放器设置 dialogs: 
 发布出去的应用，在桌面浏览器里表现得像桌面应用，在手机浏览器里表现得像手机应用：
 
 - **滚轮和触控板**滚动沿其方向、还能继续滚动的最内层滚动视图（没有可滚动的纵向视图时，纵向滚轮也会滚动横向列表），并且直到这次滚动结束都停留在这个视图上；浏览器本来就会滚动同一个视图时交给浏览器去滚，用它自己的平滑滚轮和触控板惯性，鼠标手感和普通网页一样；分页和吸附的视图每次滚动移动一页。Ctrl + 滚轮和触控板捏合会捏合带原生捏合值的视图，而不是缩放页面。和桌面平台一样，用鼠标拖动不会滚动：鼠标拖动交给拖拽手势、响应者系统和文字选择。滚动视图像桌面平台一样上报 `onScrollDragStart` / `onScrollDragEnd`、`onMomentumStart` / `End` 和 `onScrollEnd`，在每种浏览器里都是如此：引擎不发送 `scrollend` 时（Chromium 114 之前的版本，比如 2024 年的三星电视），滚动在最后一次移动 150 ms 后结束。
-- **键盘**：Tab 和 Shift+Tab 在可按压的视图和输入框之间移动（应用的 `focus-visible:` 样式标出键盘焦点）；方向键把焦点移到该方向上最近的控件，限于打开的对话框和面板遮罩之上的部分，并把它滚动到可见处，与终端一致（获得焦点的输入框保留自己的方向键，绑定了方向键的组件如 `Tabs`、`RadioGroup` 也一样）；电视遥控器需要的那些在这里同样有效，电视上的 Web 应用和任何浏览器都一样：视图的 `autoFocus`、`preferredFocus`、`nextFocusUp` / `Down` / `Left` / `Right` 路线以及 `FocusGroup` 的 `destinations` 和 `trap`，焦点所在的滚动视图或长 `List` 会先继续滚动再让焦点离开，列表滚到下一行（见[方向键与电视](../elements/index.md#方向键与电视)）；回车按下获得焦点的视图，空格在松开时按下；该方向上没有控件时的方向键、Page Up / Page Down、空格、Home 和 End 滚动焦点所在或鼠标下方的滚动视图；Escape 先离开输入框、关闭对话框，再返回。`keymap` 的快捷键在浏览器里同样有效，当场匹配（Mac 上的 Safari 和 Chrome 里 `mod` 是 Command，其他地方是 Control）。
+- **键盘**：Tab 和 Shift+Tab 在可按压的视图和输入框之间移动（应用的 `focus-visible:` 样式标出键盘焦点）；方向键把焦点移到该方向上最近的控件，限于打开的对话框和面板遮罩之上的部分，并把它滚动到可见处，与终端一致（获得焦点的输入框保留自己的方向键，绑定了方向键的组件如 `Tabs`、`RadioGroup` 也一样）；电视遥控器需要的那些在这里同样有效，电视上的 Web 应用和任何浏览器都一样：视图的 `autoFocus`、`preferredFocus`、`nextFocusUp` / `Down` / `Left` / `Right` 路线以及 `FocusGroup` 的 `destinations` 和 `trap`，焦点所在的滚动视图或长 `List` 会先继续滚动再让焦点离开，列表滚到下一行（见[方向键与电视](../elements/index.md#方向键与电视)）；回车按下获得焦点的视图，空格在松开时按下；该方向上没有控件时的方向键、Page Up / Page Down、空格、Home 和 End 滚动焦点所在或鼠标下方的滚动视图；对话框中的输入框里按 Escape 会关闭对话框，其他输入框里则离开输入框；不在输入框中时，Escape 先关闭对话框，再返回。`keymap` 的快捷键在浏览器里同样有效，当场匹配（Mac 上的 Safari 和 Chrome 里 `mod` 是 Command，其他地方是 Control）。
 - **返回**：Escape、Alt+左方向键（Mac 上是 Cmd+[ 或 Cmd+左方向键）和鼠标的后退键会关闭最上层的对话框或弹出当前显示的最内层的栈（未选中的 tab 里的栈保留它的页面），和 Android 返回键一样；`popOnBack` 和 `onBackPress` 也照常生效。应用占据整个页面时，正在显示的栈里压入的每个页面和打开的每个对话框都是一条浏览器历史记录，浏览器的后退按钮会在应用内返回。`nsh.json` 的 `web.history` 为打包的页面和开发服务器的页面决定这一点：`false` 让浏览器历史只保留页面自己的记录，`true` 在 iframe 里也加入应用的记录。
 - **地址**：应用占据整个页面时，[`UrlScheme.setUrl(url)`](../modules/nsh.md#urlscheme) 设置当前历史记录的地址，相对于页面地址（或站点的 `web.base`）解析，`UrlScheme.url()` 读取它。浏览器的后退按钮在应用内后退：栈的页面返回，地址变为那条记录的地址。用户输入的地址（`#fragment`）是应用在当前页面上的一条记录，后退或前进到页面相同的记录时，[`UrlScheme.on("change")`](../modules/nsh.md#urlschemeonchange) 把那条记录的地址告诉应用。`setUrl(url, { history: "push" })` 为应用自己的地址（标签页、筛选）新建这样一条记录。
-- **触摸**：只有滚动视图可以平移；应用下面的页面本身不会滚动、缩放或下拉刷新，点按没有延迟。嵌在 iframe 里时，应用不处理的滑动会滚动外层页面。在带原生平移、捏合的视图和响应者系统上的拖动都交给应用处理。
+- **触摸**：只有滚动视图可以平移；应用下面的页面本身不会滚动、缩放或下拉刷新，点按没有延迟。嵌在 iframe 里，或页面创建播放器时设置了 `embedded: true`（[嵌入到页面](#嵌入到页面)）时，应用不处理的滑动会滚动外层页面。在带原生平移、捏合的视图和响应者系统上的拖动都交给应用处理。
 - **无障碍**：`role`、`accessibilityLabel`、`accessibilityHint`、`accessibilityDescription`、`accessibilityState`、`accessibilityValue`、`accessibilityLiveRegion` 和 `accessibilityElementsHidden` 会转成 ARIA；`announce` 通过实时区域朗读，`setAccessibilityFocus` 把焦点移过去（输入框则移到它的输入区）；用户正在某个输入框里打字时，它改为朗读该视图，焦点留在输入框里。对话框或提示框下面的视图不可交互。
 - **选择和菜单**：在桌面浏览器中，文字默认可以选择，和网页一样，但交互元素里的文字（带按压或触摸处理的视图：按钮、可按压的列表行、标签栏）以及设置了 `userSelect: "none"` 或 `select-none` 的文字除外；在上面拖动鼠标会选择文字，Ctrl/Cmd+C 按行复制，Ctrl/Cmd+A 全选选区所在的这段文字。在手机和平板浏览器中，只有设置了 `userSelect: "text"` 的文字可以选择，和原生应用一样。右键默认打开浏览器菜单。视图可以通过 `onContextMenu` 显示自己的菜单。
 
@@ -402,6 +402,7 @@ const player = await createPlayer(document.querySelector("#phone"), {
   // history: false,        // 页面和对话框是否作为浏览器历史记录；默认只在应用占据整个页面时开启，iframe 里不开启
   // dialogs: "viewport",   // Dialog 和 AlertDialog 覆盖整个浏览器窗口；默认覆盖容器
   // overlays: "viewport",  // Popover、菜单、提示等锚定浮层显示在整个浏览器窗口之上；默认在容器内
+  // embedded: true,        // 应用不处理的滑动会滚动页面；默认只在 iframe 里开启
 });
 await player.runModule(new URL("./bundle.js", location.href).href);
 ```
@@ -422,6 +423,8 @@ await player.runModule(new URL("./bundle.js", location.href).href);
 Dialog、Sheet 和 AlertDialog 默认覆盖容器。设置 `dialogs: "viewport"` 后，它们像页面自己的模态对话框一样覆盖整个浏览器窗口，应用的窗口仍是容器：`Dialog` 按窗口的尺寸和安全区域布局，从窗口底边滑入，背景覆盖整个页面，在它上面滚动鼠标滚轮时页面保持不动。对话框显示在浏览器的顶层（Chrome 114、Safari 17、Firefox 125 及更新版本），所以无论容器在页面的什么位置，它都在页面其他内容之上；更早的浏览器里它覆盖容器。
 
 Popover、菜单、提示、`Select` 和 `Combobox` 的列表、编辑器的联想列表，以及其他所有锚定在元素上的浮层（`<Overlay anchor>`）默认显示在容器内。页面只给应用布局中的一小块时，比如 250 像素高的短评发布框里有一个 360 像素高的话题选择层，可以设置 `overlays: "viewport"`：浮层改为显示在整个浏览器窗口之上，不再被容器裁掉。它们按窗口（而不是容器）的边缘和安全区域定位和翻转，页面滚动或容器移动时跟随锚点，点击页面上浮层之外的任何地方会像在应用里点击一样关闭它们。在浮层上的点击、键盘焦点和 Escape 行为不变，覆盖窗口的对话框仍在它们之上，所以设置 `overlays: "viewport"` 的页面也要设置 `dialogs: "viewport"`。浮层显示在浏览器的顶层（Chrome 114、Safari 17、Firefox 125 及更新版本）；更早的浏览器里它们留在容器内。没有锚点的浮层（`fixed` 视图、底部面板的背景等）留在容器内。
+
+应用占据整个页面时，只有它的滚动视图可以平移，下面的页面不会滚动、缩放或下拉刷新。页面只把一部分区域留给应用时（比如文章里的一张卡片），设置 `embedded: true`。iframe 里的播放器默认就是这样。这时在按钮等不滚动的视图上，应用不处理的滑动会滚动页面，页面也保留自己的回弹和下拉刷新。点按和应用自己的滚动视图不受影响。设置 `embedded: false` 时，iframe 里的播放器会像应用占据整个页面时一样，自己处理所有滑动。`embedded` 不改变 `history`，所以只把一部分区域留给应用的页面通常也设置 `history: false`。
 
 ## 宿主的函数
 

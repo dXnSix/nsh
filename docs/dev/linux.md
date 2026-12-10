@@ -17,7 +17,9 @@ packages (`libgtk-4-dev` on Debian / Ubuntu, `gtk4` on Arch, `gtk4-devel` on Fed
 and, for QuickJS, clang. GStreamer needs no development package: sounds (`sound.rs`, the feature `sound`) load
 `libgstreamer-1.0.so.0` and `libgstapp-1.0.so.0` at run time (`gst.rs`), so an app starts without GStreamer and a
 sound's load then fails naming the library missing; without the feature `sound_off.rs` fails every load as
-`not-supported`. Running the sound tests needs GStreamer and its base plug-ins installed. Off Linux the crates are empty (like the other platform crates off their targets), so check them on
+`not-supported`. Running the sound tests needs GStreamer and its base plug-ins installed. Running the widget tests
+on a virtual display (`xvfb-run`) needs Xvfb (`xvfb` and `xauth` on Debian / Ubuntu, `xorg-server-xvfb` on Arch,
+`xorg-x11-server-Xvfb` on Fedora). Off Linux the crates are empty (like the other platform crates off their targets), so check them on
 Linux:
 
 ```sh
@@ -33,7 +35,8 @@ The Linux binaries are built for the machine itself, so the CLI finds them in `t
 clippy and tests of the Linux crates, the CLI, `nsh-dev` and xtask). The backend's tests that make GTK widgets all run
 on one thread of their own (`gtk_test.rs`: GTK keeps the thread that initialized it as its main thread, and each test
 runs on a thread of its own), in a window where they need GTK to lay out and draw; without a display they do not run,
-and CI runs them on Xvfb.
+and CI runs them on Xvfb. They run on X11 only (Xwayland on a Wayland desktop): a Wayland session without Xwayland
+fails them rather than leaving GTK blocked in a popup's configure, so run them under `xvfb-run -a` there.
 
 Features: `js` (default; JS apps; without it the crate only runs Rust apps and links no QuickJS), `dev` (the dev
 server client, log forwarding, the error overlay: `dev.rs`) and `webview` (web views with WebKitGTK 6.0, the `webkit6`
@@ -65,6 +68,27 @@ works and its runner only needs GTK.
   do, and while frames cost more than a refresh the next paint is always due first, so the app would get no commit
   and no frame. `invoke` closures must be `Send`, so they find their surface by key in a thread-local map; no globals
   are shared between surfaces.
+- **Resizes wait for the layout** (`Surface::await_layout`, as on Windows and macOS): when GTK allocates a window's root
+  view a new size, in the layout phase of the frame that shows it, the main thread waits for the engine to report the
+  root laid out at that size (`MountSink::resized`, `MountSink::root_resized`, which follow the batch of the turn that
+  applied the size) and applies the batches it sent before the root allocates its children, so the frame paints the new
+  size with its own layout instead of the last size's, which would leave the content one frame behind the window's edge
+  for the whole of a drag. It does not wait for the engine to run everything due (`EngineControl::flush`, which the wait
+  for input uses), which a busy app such as a terminal's output keeps extending. The wait and the batches it applies add
+  to the frame, so a resize waits only in a frame expected to end at least 1 ms within the 8.3 ms frame budget
+  (`ResizeCosts::wait`). The surface measures every resize, waited for or not: how long the engine takes to report the
+  layout (by its own thread's clock), applying the batches, and the rest of the frame as the frame-rate monitor counts
+  it (before paint to after paint, less the wait, and the batches applied since the frame before). The wait gets what
+  the budget leaves after applying and painting, less that millisecond, at most the answer budget of a frame that
+  animates (3 ms, and 40% of the refresh), and happens only when the engine's last answer came in that time. The two
+  frame costs are the latest, or more while a larger one fades by a sixteenth a resize, so the frame keeps to the budget
+  when they vary; a wait the last answer misjudges ends at its deadline, within the budget all the same. An app whose
+  resizes cost more (a large terminal's, in a debug build) resizes as before: the frame paints the last layout and the
+  next one catches up. So does a surface's first resize, before anything was measured. An engine that misses the wait is
+  not waited for again until it reports a layout. GTK is allocating the window meanwhile, so only batches are applied
+  there: the first task for the main thread, error or other root's report ends the wait and is held, with what follows
+  it, for the drain after the frame. A resize GTK allocates while the engine's messages are applied (a batch shows a
+  window it opened, which GTK sizes as it shows it) does not wait.
 - **Text is typeset on the engine thread** with a Pango font map of the engine's own (Pango objects are not
   thread-safe, and GTK's font map belongs to the main thread). App fonts are loaded into a fresh Fontconfig
   configuration before it is attached to each map; configurations already used by shaping threads stay immutable.
@@ -99,7 +123,7 @@ works and its runner only needs GTK.
 | Canvas | `canvas.rs` | The recorded drawing replayed with Cairo into an image surface at the surface's (fractional) scale, shown as 256 px texture tiles; animations redraw only their damage over the kept pixels of the drawing's static part, canvases out of sight wait (`docs/dev/canvas.md`); `fillRect` / `fillText` set the current path aside once (in device space) until an operation uses it; shadows blurred into a mask; conic gradients as mesh patterns |
 | Shaders | `shader.rs` | `nsh_engine::shader`'s frames as `GdkMemoryTexture`s (`docs/dev/shaders.md`): a fill under text, images and children; an effect, a running transition and the root's screen effect or transition instead of the children, whose render nodes the window's renderer renders into a texture (`gsk::Renderer::render_texture`) when GTK drew any of them again, downloaded as the shader's content or `sample_to`; what is behind a view the surface's views drawn anew up to it (`shader::skipped`; the widgets they host up to it as GTK last drew them) once a frame is painted after a view behind it changed, given to the shader when its pixels changed; pages and dialogs through a shader as a `NavPainter`'s node in a layer over the stack or the root, on the shader's own transition clock |
 | Scroll views | `scroll.rs`, `nsh_core::scroll` | Offsets of their own (`ScrollState`, with the physics and gestures in `nsh_core::scroll`, shared with Windows and GPUI; `scroll.rs` draws the indicator and spinner and handles the window's keys), reported as UIKit's `contentOffset`; wheel / touchpad / touchscreen scrolling with UIKit-like deceleration, snapping, paging, sticky cells, rubber banding for touch drags (mouse drags never scroll: they are the app's, for pans, responders and text selection; pull to refresh needs a touchscreen); an indicator that fades (it shows while the mouse moves over the view, as overlay scroll bars do) and that the mouse drags as a scroll bar (a mouse press within 12 pt of the edge on the indicator, faded or not, drags it as a scroll bar's thumb: the content moves the other way, so the thumb follows the pointer); the keyboard (arrows that move no focus by 40 pt, Page Up / Page Down and Space / Shift+Space by a page, Home / End) scrolls the view around the focused widget or under the pointer while no field has focus; a widget that gets the focus (Tab, a click, `focus()`) is scrolled into view, animated (one taller than the view that shows already stays: a web view the height of its page, clicked or opening its context menu) |
-| Input | `input.rs`, `nsh_core::input` | Its own hit testing over the views (GTK's `pick` ignores `overflow: hidden`, `hidden` and `box-only`; hosted widgets are picked inside with GTK's; outside a view's bounds only in its `Overflow` area); touches for the responder system, with `panActivation` gates (the scroll views around wait for the pan to fail; `TouchEvent::activated`); native presses, long presses, hover and pressed states (a hosted widget takes its own clicks: only an `Input` listening to presses hears a press on its field, `onPressDown` as it goes down, then the focus GTK gives it, then `onPressUp` and `onPress`, as the terminal reports them; no view around it does), `onMouseEnter` / `onMouseLeave` / `onMouseMove`; pan / pinch / rotate animated values (Ctrl + wheel pinches); wheel, touchpad and touch scrolling routed to scroll views (only touches drag them): wheels go to views along their axis, and a scroll stays on its view until it ends (touchpad gesture; wheel notches within 200 ms); the decisions over plain data (what a pointer may start, a press's events, hover changes, hit areas, pinches, wheel latching) are `nsh_core::input`'s, shared with the other desktop backends |
+| Input | `input.rs`, `nsh_core::input` | Its own hit testing over the views (GTK's `pick` ignores `overflow: hidden`, `hidden` and `box-only`; hosted widgets are picked inside with GTK's; outside a view's bounds only in its `Overflow` area); touches for the responder system, with `panActivation` gates (the scroll views around wait for the pan to fail; `TouchEvent::activated`); native presses, long presses, hover and pressed states (a hosted widget takes its own clicks: only an `Input` listening to presses hears a press on its field, `onPressDown` as it goes down, then the focus GTK gives it, then `onPressUp` and `onPress`, as the terminal reports them; no view around it does), `onMouseEnter` / `onMouseLeave` / `onMouseMove` (one pick per mouse move, shared by the hover, the scroll views' thumbs, the link of a text under the mouse and, over a web view's page, `shields_page`); pan / pinch / rotate animated values (Ctrl + wheel pinches); wheel, touchpad and touch scrolling routed to scroll views (only touches drag them): wheels go to views along their axis, and a scroll stays on its view until it ends (touchpad gesture; wheel notches within 200 ms); the decisions over plain data (what a pointer may start, a press's events, hover changes, hit areas, pinches, wheel latching) are `nsh_core::input`'s, shared with the other desktop backends |
 | Text inputs | `text_input.rs` | `gtk::Text` / `gtk::TextView` in a `gtk::ScrolledWindow`, hosted at the content box; the view draws the decoration, a per-input style provider clears GTK's (an animated `color` goes to a second one-rule provider, so frames do not reload the sheet); edit counts drop stale JS values; a user edit reports `onChange` once the main loop is idle (or before a submit or blur), so a text view's paste over a selection, undo and redo (a deletion and an insertion) report their result once; offsets converted between UTF-16 and characters; a multiline input's `lineHeight` is pixels around its paragraphs, and a paragraph with a fallback font (CJK in a Latin font) has a tag that shrinks it onto the main font's baseline, so typing one moves nothing (`LineBoxes`); a press outside a field ends its editing (`input::down`, `text_input::blur_in`) unless it starts a text selection, as on the other desktops; return does what `submitBehavior` says (see "Keyboard") |
 | Navigation | `navigation.rs` | The decisions shared with the other desktops (`nsh_core::navigation`: the screens a stack shows and the user popped, transitions' timing, easing and offsets, what going back acts on); pages are child views, only the top one (and the one below during a transition) child-visible; NSH draws no header: a page's `header` (the app's view) is a child of the page that the core places at its top, as wide as the page, with the content below it and kept above it (the system header's items of iOS and Android stay hidden); each page has an opaque backdrop in the window's color under the app's content; departing pages leave as a `gtk::WidgetPaintable` image; Escape (unless a text field has the focus: Escape leaves the field), Alt+Left, the Back key and the mouse's back button send `onBackPress` to the top page when the app listens and pop natively unless its `popOnBack` is false (a stack inside the newest dialog first, else that dialog gets the close attempt, `"cancel"`, and closes when `closeOnEscape`; without a dialog, the app's back listeners hear it before the stacks, and `Command::Back` goes on when none takes it) |
 | Dialogs (`Dialog`) | `navigation.rs` | Children of the root above the app's views, at the size of the surface, sliding up or fading in: transparent layers with no look of their own, showing only the app's popup and backdrop (`presentation` is ignored); the views under the newest dialog cannot take the focus (`can-focus` off), and the widget that had it when a dialog opened gets it back when it closes |
@@ -116,7 +140,7 @@ works and its runner only needs GTK.
 | App links and files (nsh.json `schemes`, `fileTypes`) | `links.rs`, `desktop_file.rs` | The app's desktop entry, `$XDG_DATA_HOME/applications/<app id>.desktop`, checked as the app starts. NSH writes its own (marked as NSH's) where there is none and keeps it current; an entry an installer wrote for this executable keeps every line but gets the MIME types and URL field code it lacks; an entry for another executable is left alone (the copies share the application id, so links still reach the running one). Changes are written whole to a temporary file renamed into place. A scheme becomes the app's by default only where no application handles it yet. The merge is a pure function with unit tests |
 | Login item (`Application.launchAtLogin()`, `setLaunchAtLogin`) | `login_item.rs`, `desktop_file.rs` | An XDG autostart entry, `$XDG_CONFIG_HOME/autostart/<app id>.desktop` (`glib::user_config_dir`), written whole to a temporary file renamed into place, its `Exec` quoted and escaped as the Desktop Entry specification says (a space or tab at either end of a value as `\s` or `\t`, since readers trim a line's ASCII white space); `Exec`'s program and `TryExec` name this executable, the one the app started from (`nsh_core::restart::program_path`, taken as the backend is made at the app's start: after an update or a package manager replaced the app, the path it starts from, where the process' own reads `(deleted)`), so an entry where either names another (or is missing) reads as disabled and stays on disabling. The entry is the setting: `Hidden=true` or `X-GNOME-Autostart-enabled=false` (what the desktops' settings write) read as disabled, a key given twice as its last (GLib's rule), and enabling writes the entry on again; an entry that is not UTF-8 reads lossily, so enabling replaces it. In a Flatpak (`/.flatpak-info`) or Snap sandbox (the executable below `$SNAP`, which programs a snap starts inherit) the status is `unavailable`. `AppView::load` gives the engine the backend only in `run_app`'s own view (not one embedded beside it) with `AppOptions::login_item`, which `nsh-linux-app` sets unless `NSH_APP_DIR` |
 | Clipboard | `system.rs` | The display's `GdkClipboard`; reads are asynchronous (another app's text), `hasText` only looks at the formats on offer |
-| Networking | `nsh_engine::net` | ureq (rustls, webpki roots), one thread per request, streaming both ways; only connecting and the response head have deadlines |
+| Networking | `nsh_engine::net` | ureq (rustls, the system trust store), one thread per request, streaming both ways; only connecting and the response head have deadlines |
 | Dev | `dev.rs` | The dev server client on its own thread; status line and error overlay above the surface; Ctrl+R reloads the latest build |
 
 ## File drop destinations
@@ -163,8 +187,9 @@ bubble back up. What NSH adds:
   the input method first (`TextView::im_context_filter_keypress`): one that commits a composition submits nothing. A
   single line submits from `gtk::Text`'s `activate`, which GTK emits only after the input method passed on the return.
 - **At the window**, keys nothing focused used: going back (`navigation::key_pressed`: Escape, which cancels an active
-  composition first, then leaves a focused field unless the window enables `closeOnEscape`, in which case it goes back
-  or closes the window; Alt+Left and the Back key, also from a field, which does not use them), the arrows moving the focus
+  composition first, then leaves a focused field unless the field is in the newest dialog, which then goes back (a
+  stack in it pops, else it gets `onRequestClose`, `"cancel"`), as native dialogs close on the first Escape, or the
+  window enables `closeOnEscape`, in which case it goes back or closes the window; Alt+Left and the Back key, also from a field, which does not use them), the arrows moving the focus
   (`key_focus::arrow`, from the scroll views' key controller, before it scrolls; also Up / Down out of a single-line
   field, which `GtkText` passes on), scrolling (`scroll.rs`, not while a field has the focus) and the mouse's back
   button. A selectable text with a selection takes Ctrl+A / Ctrl+C
@@ -306,7 +331,7 @@ implements `nsh_testing::agent::Native`, each call on the GTK main thread (`Main
   `input::simulate` records where the agent's pointer is (`last_pointer`), and the keyboard scrolls the view under it,
   not under the real one. Keys still reach the app;
 - back is Escape (`navigation::key_pressed` / `window::press_key`), twice when a field has the focus in a window
-  without `closeOnEscape` (the first leaves it);
+  without `closeOnEscape` and the first leaves it (not when it goes to the dialog the field is in);
 - a dialog's button is the `GtkButton` with that label, clicked; closing it without one is its dismissal (a click
   outside the card);
 - a screenshot renders the window's content offscreen at its scale after the next frame is painted
@@ -362,9 +387,10 @@ the bundle carries). GTK Inspector (`GTK_DEBUG=interactive`) shows the widget tr
 
 `nsh-linux-host --fps` (`nsh run --target linux --fps`, `nsh test --target linux --fps`; `AppOptions::fps`, `NSH_FPS=1`, the app's `setFpsEnabled`) logs one
 `nsh::fps` line a second (`fps.rs`, on `nsh_engine::perf::PerfMonitor`): frames GTK drew over the display's rate,
-the main thread's time per drawn frame from the frame clock's `before-paint` to `after-paint` and its phases
-(`update`, `layout`, `paint`, and within `paint` NSH's `snapshot` and the canvases' rasterizing), batches applied per
-drain, the engine's commits (JS and core time, mount items), its busy share, and the process' CPU and resident memory.
+the main thread's time per drawn frame (from the frame clock's `before-paint` to `after-paint`, and the drains of
+batches since the frame before; one inside the frame, the answer to input or a resize's layout, counts once) and its
+phases (`update`, `layout`, `paint`, and within `paint` NSH's `snapshot` and the canvases' rasterizing), batches
+applied per drain, the engine's commits (JS and core time, mount items), its busy share, and the process' CPU and resident memory.
 A panel at the top right, which takes only the clicks on itself, also shows the frame rate over the display's rate, two rows of readings
 (frame time and p95, JS and core time per commit, in ms; CPU, resident memory, the JS heap and the nodes alive) over
 the latest 120 frame costs as a curve along its bottom edge (newest at the right; frames within the refresh budget

@@ -204,7 +204,7 @@ mod imp {
             let exit_requested = Rc::new(Cell::new(false));
             let request = exit_requested.clone();
             host.set_exit_handler(Rc::new(move |_code| request.set(true)));
-            let symbolicator = Rc::new(RefCell::new(Symbolicator::new(bundle.source_map.clone())));
+            let symbolicator = Rc::new(RefCell::new(Symbolicator::from_bundle(bundle)));
             let (map, errors, stopping) = (symbolicator.clone(), sink.clone(), stop.clone());
             let package = bundle.package.clone();
             host.set_error_handler(Box::new(move |err| {
@@ -463,6 +463,10 @@ mod imp {
             self.host.collect_garbage();
         }
 
+        pub(crate) fn take_auto_gcs(&self) -> (u32, std::time::Duration) {
+            self.host.take_auto_gcs()
+        }
+
         pub(crate) fn heap_usage(&self) -> (u64, u64) {
             self.host.heap_usage()
         }
@@ -664,6 +668,10 @@ mod stub {
         }
 
         pub(crate) fn collect_garbage(&self) {
+            match *self {}
+        }
+
+        pub(crate) fn take_auto_gcs(&self) -> (u32, std::time::Duration) {
             match *self {}
         }
 

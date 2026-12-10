@@ -701,15 +701,34 @@ pub(crate) fn member_specs(members: &'static [Member], types: &mut TsTypes) -> V
             params: m
                 .params
                 .iter()
-                .map(|(n, ts, optional)| (*n, ts(types), *optional))
+                .map(|(n, ts, optional)| {
+                    (
+                        *n,
+                        if crate::element::DECLARATIONS {
+                            ts(types)
+                        } else {
+                            String::new()
+                        },
+                        *optional,
+                    )
+                })
                 .collect(),
-            returns: m.returns.map(|ts| ts(types)),
+            returns: m.returns.map(|ts| {
+                if crate::element::DECLARATIONS {
+                    ts(types)
+                } else {
+                    String::new()
+                }
+            }),
             is_async: m.call.is_async(),
-            overloads: m
-                .overloads
-                .iter()
-                .map(|o| super::OverloadSpec::of(o, types))
-                .collect(),
+            overloads: if crate::element::DECLARATIONS {
+                m.overloads
+                    .iter()
+                    .map(|o| super::OverloadSpec::of(o, types))
+                    .collect()
+            } else {
+                Vec::new()
+            },
         })
         .collect()
 }

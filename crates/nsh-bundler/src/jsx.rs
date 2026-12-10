@@ -1737,6 +1737,7 @@ mod tests {
             crate::compile::Instrumentation::Build { hot_key: None },
             Some("App.tsx"),
             &crate::compile::NativeModules::new(&[nsh_base::registry().into()]),
+            None,
         )
         .map(|c| c.code)
     }

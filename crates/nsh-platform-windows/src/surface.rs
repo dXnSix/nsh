@@ -167,6 +167,148 @@ pub(crate) type ShortcutHandler = Box<dyn Fn(&crate::input::KeyEvent) -> bool>;
 /// Called when the app reports a fatal error (development hosts show it).
 pub(crate) type ErrorHandler = Box<dyn Fn(&str)>;
 
+/// `WM_TIMER` identifier for bounded swap-chain setup/draw retries on a window
+/// HWND (matches `chrome::RECHECK_TIMER` convention).
+pub(crate) const RETRY_TIMER: usize = 0x4e53_4852;
+
+/// Bounded retry delays (ms) after recoverable swap-chain setup/draw failures.
+/// The first retry is posted immediately (`0` ms) so invalid `Present1` dirty
+/// rectangles recover on the next turn; subsequent retries use `SetTimer`
+/// backoff totalling ~2.9 s to span a typical Windows GPU TDR (~2 s).
+pub(crate) const RETRY_DELAYS_MS: &[u32] = &[0, 50, 100, 250, 500, 1_000, 1_000];
+
+/// Schedules the next bounded retry on `hwnd` via immediate `WM_NSH_PAINT`
+/// (`delay == 0`) or `SetTimer(hwnd, RETRY_TIMER, delay)`. Returns `false` once
+/// the retry budget is exhausted or the OS cannot arm the timer.
+pub(crate) fn schedule_retry(
+    hwnd: HWND,
+    attempts: &Cell<u8>,
+    armed: &Cell<bool>,
+    invalid: &Cell<bool>,
+) -> bool {
+    if hwnd.is_invalid() {
+        armed.set(false);
+        invalid.set(false);
+        return false;
+    }
+    let attempt = attempts.get() as usize;
+    let Some(&delay) = RETRY_DELAYS_MS.get(attempt) else {
+        armed.set(false);
+        invalid.set(false);
+        return false;
+    };
+    attempts.set(attempts.get().saturating_add(1));
+    if delay == 0 {
+        // SAFETY: posting a custom wake message to a live window of this thread.
+        let posted = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(hwnd),
+                crate::window::WM_NSH_PAINT,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            )
+            .is_ok()
+        };
+        if posted {
+            armed.set(true);
+            invalid.set(true);
+            return true;
+        }
+    }
+    let timer_ms = delay.max(50);
+    // SAFETY: arming a timer on a live window of this thread.
+    let id = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), RETRY_TIMER, timer_ms, None)
+    };
+    if id != 0 {
+        armed.set(true);
+        invalid.set(true);
+        true
+    } else {
+        armed.set(false);
+        invalid.set(false);
+        false
+    }
+}
+
+/// True once `attempts` used the whole retry budget. Another window's device
+/// loss neither refills it nor asks an exhausted window to paint again.
+pub(crate) fn retry_exhausted(attempts: &Cell<u8>) -> bool {
+    attempts.get() as usize >= RETRY_DELAYS_MS.len()
+}
+
+/// New damage: a window not waiting on a retry gets its whole budget again.
+/// Device loss on another window does not come this way
+/// ([`Surface::invalidate_after_device_lost`], `app_window::device_lost`), or
+/// windows invalidating each other would refill each other's budget forever.
+pub(crate) fn refill_retry_budget(attempts: &Cell<u8>, armed: &Cell<bool>) {
+    if armed.get() {
+        return;
+    }
+    #[cfg(test)]
+    if attempts.get() > 0 {
+        BUDGETS_REFILLED.with(|n| n.set(n.get() + 1));
+        if HANDLING_DEVICE_LOSS.with(Cell::get) > 0 {
+            REFILLED_BY_DEVICE_LOSS.with(|n| n.set(n.get() + 1));
+        }
+    }
+    attempts.set(0);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Spent retry budgets [`refill_retry_budget`] gave back on this thread.
+    static BUDGETS_REFILLED: Cell<u32> = const { Cell::new(0) };
+    /// Those of them given back while a device loss was handled.
+    static REFILLED_BY_DEVICE_LOSS: Cell<u32> = const { Cell::new(0) };
+    /// How many device losses this thread is handling ([`HandlingDeviceLoss`]).
+    static HANDLING_DEVICE_LOSS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The spent retry budgets given back on this thread so far, and how many of
+/// them while a device loss was handled.
+#[cfg(test)]
+pub(crate) fn budgets_refilled() -> (u32, u32) {
+    (
+        BUDGETS_REFILLED.with(Cell::get),
+        REFILLED_BY_DEVICE_LOSS.with(Cell::get),
+    )
+}
+
+/// A device loss is being handled on this thread until it is dropped.
+#[cfg(test)]
+pub(crate) struct HandlingDeviceLoss(());
+
+#[cfg(test)]
+impl HandlingDeviceLoss {
+    pub(crate) fn enter() -> Self {
+        HANDLING_DEVICE_LOSS.with(|n| n.set(n.get() + 1));
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for HandlingDeviceLoss {
+    fn drop(&mut self) {
+        HANDLING_DEVICE_LOSS.with(|n| n.set(n.get() - 1));
+    }
+}
+
+/// Kills any armed [`RETRY_TIMER`] on `hwnd` without resetting the retry counter.
+pub(crate) fn disarm_retry(hwnd: HWND, armed: &Cell<bool>) {
+    if armed.replace(false) && !hwnd.is_invalid() {
+        // SAFETY: cancelling a timer on this window if armed.
+        let _ =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), RETRY_TIMER) };
+    }
+}
+
+/// Cancels any armed [`RETRY_TIMER`] on `hwnd` and resets the retry counter.
+pub(crate) fn cancel_retry(hwnd: HWND, attempts: &Cell<u8>, armed: &Cell<bool>) {
+    disarm_retry(hwnd, armed);
+    attempts.set(0);
+}
+
 /// One engine and its views.
 pub(crate) struct Surface {
     key: u64,
@@ -229,6 +371,10 @@ pub(crate) struct Surface {
     /// once it is done (the request made inside `WM_PAINT` does not come
     /// back as another `WM_PAINT`).
     repaint: Cell<bool>,
+    /// Consecutive recoverable swap-chain/draw retry attempts for this window.
+    retry_count: Cell<u8>,
+    /// True while a retry (`WM_NSH_PAINT` or `RETRY_TIMER`) is armed.
+    retry_armed: Cell<bool>,
     /// What changed since the last frame ([`Damage`]).
     damage: Damage,
     /// The change stamp of the last request to draw the whole window
@@ -275,9 +421,17 @@ pub(crate) struct Surface {
     /// attached session's steps ([`Surface::testing`]).
     #[cfg(feature = "dev")]
     testing: Cell<bool>,
+    /// How far the animation clock is from the time since the surface was
+    /// made: what the test's holds of the app's clock leave behind, so that
+    /// the animations go on from where they stood ([`Surface::clock`]).
+    #[cfg(feature = "dev")]
+    held_by: Cell<f64>,
     /// The time of the current (last) frame (seconds since the surface was
     /// made).
     now: Cell<f64>,
+    /// The frame running now is a display frame, not a deadline's step
+    /// without one ([`Surface::display_frame`]).
+    drawn: Cell<bool>,
     /// The last key's time ([`Surface::event_time`]): keys never go back.
     key_time: Cell<f64>,
     epoch: std::time::Instant,
@@ -384,6 +538,8 @@ impl Surface {
             painting: Cell::new(false),
             pending_release: Cell::new(false),
             repaint: Cell::new(false),
+            retry_count: Cell::new(0),
+            retry_armed: Cell::new(false),
             // The first frame draws everything.
             damage: Damage::new_full(ROOT_ID),
             whole_change: Cell::new(0),
@@ -403,7 +559,10 @@ impl Surface {
             cosmetic_frames: Cell::new(0),
             #[cfg(feature = "dev")]
             testing: Cell::new(false),
+            #[cfg(feature = "dev")]
+            held_by: Cell::new(0.0),
             now: Cell::new(0.0),
+            drawn: Cell::new(false),
             key_time: Cell::new(f64::MIN),
             epoch: std::time::Instant::now(),
             on_error: RefCell::new(None),
@@ -438,7 +597,7 @@ impl Surface {
         root.set_invalidate(Rc::new(move |target| {
             if let Some(surface) = weak.upgrade() {
                 match target {
-                    InvalidateTarget::All => surface.invalidate_self(),
+                    InvalidateTarget::All => surface.invalidate_main(),
                     InvalidateTarget::View(view) => surface.invalidate_view(view),
                     InvalidateTarget::ViewRect(view, rect) => {
                         surface.invalidate_view_rect(view, rect)
@@ -611,9 +770,60 @@ impl Surface {
         self.now.get()
     }
 
-    /// Seconds since the surface was made (the animation clock).
+    /// True while a display frame runs, false while a deadline steps
+    /// without one: what a frame callback starting an animation's clock
+    /// counts as its first frame (`transition::Live::step_frame`).
+    pub(crate) fn display_frame(&self) -> bool {
+        self.drawn.get()
+    }
+
+    /// Seconds since the surface was made (the animation clock). While a test
+    /// holds the app's clock (`nsh test`'s `clock.pause()`,
+    /// [`Surface::held_clock`]), it is the engine's clock from where it was
+    /// held: the animations stand still until the test moves the clock, and
+    /// go on from where they stood once it lets go, the real time that
+    /// passed meanwhile not counting ([`Surface::held_by`]).
     pub(crate) fn clock(&self) -> f64 {
-        self.epoch.elapsed().as_secs_f64()
+        let real = self.epoch.elapsed().as_secs_f64();
+        #[cfg(not(feature = "dev"))]
+        {
+            real
+        }
+        #[cfg(feature = "dev")]
+        {
+            let model = self.test_model.borrow();
+            if let Some(model) = model.as_ref() {
+                if let Some(held) = self.held_clock(model) {
+                    return held;
+                }
+                if let Some(released) = model.take_release() {
+                    // The holds ended where the engine's clock got to: what
+                    // it moved through them counts, the real time does not.
+                    // (All that ended since this clock was last read with no
+                    // hold on: one that began before that does not lose it.)
+                    self.held_by.set(self.held_by.get() + released.by());
+                }
+            }
+            real + self.held_by.get()
+        }
+    }
+
+    /// The animation clock while a test holds the app's manual clock
+    /// (`model`): where this one stood when the hold began, on
+    /// [`Surface::held_by`]'s clock, plus what the engine's clock did since,
+    /// which is only what the test moved it (`clock.runFor`), so a frame it
+    /// runs comes out at that time. Where this one stood includes what the
+    /// holds before it left, which no frame has taken yet: a hold can begin
+    /// before one reads this clock without a hold on. `None` when no test
+    /// holds it.
+    #[cfg(feature = "dev")]
+    fn held_clock(&self, model: &nsh_testing::agent::Model) -> Option<f64> {
+        let held = model.hold()?;
+        let then = held.at.saturating_duration_since(self.epoch).as_secs_f64()
+            + self.held_by.get()
+            + model.release_by();
+        let now = model.clock()?.now();
+        Some(then + now.saturating_duration_since(held.clock).as_secs_f64())
     }
 
     /// When a key message posted at `time` (`GetMessageTime`,
@@ -973,18 +1183,33 @@ impl Surface {
         }
     }
 
-    /// Asks for the main window alone to be drawn whole (used when a cross-root
-    /// view move or detached native subtree invalidates only the main root).
-    fn invalidate_self(&self) {
+    /// Marks the entire main window damaged without scheduling a repaint (used
+    /// when the current frame already returns `FrameResult::Retry`/`Failed`).
+    pub(crate) fn invalidate_damage(&self) {
         self.damage.whole();
         self.whole_change.set(crate::view::next_change_stamp());
+    }
+
+    /// Marks the main window damaged and requests a repaint, without touching
+    /// secondary app windows.
+    pub(crate) fn invalidate_main(&self) {
+        self.invalidate_damage();
         self.request_paint();
+    }
+
+    /// Device loss on another window: the main window is drawn whole, and
+    /// asked to paint again only while it has retry budget left.
+    pub(crate) fn invalidate_after_device_lost(&self) {
+        self.invalidate_damage();
+        if !retry_exhausted(&self.retry_count) {
+            self.request_paint_keep_budget();
+        }
     }
 
     /// Asks for the whole window to be drawn again (once, however often
     /// asked before it is).
     pub(crate) fn invalidate(&self) {
-        self.invalidate_self();
+        self.invalidate_main();
         crate::app_window::invalidate_all(self);
     }
 
@@ -1034,6 +1259,19 @@ impl Surface {
         if !crate::window::is_paintable(hwnd) {
             return;
         }
+        refill_retry_budget(&self.retry_count, &self.retry_armed);
+        self.request_paint_keep_budget();
+    }
+
+    fn request_paint_keep_budget(&self) {
+        if self.painting.get() {
+            self.repaint.set(true);
+            return;
+        }
+        let hwnd = self.hwnd();
+        if !crate::window::is_paintable(hwnd) {
+            return;
+        }
         if !self.invalid.replace(true) {
             crate::window::invalidate(hwnd);
         }
@@ -1060,6 +1298,8 @@ impl Surface {
         if let Some(c) = self.composition() {
             c.release_surfaces();
         }
+        cancel_retry(self.hwnd(), &self.retry_count, &self.retry_armed);
+        crate::render::clear_surface_motion_caches(self.key());
         self.damage.whole();
         self.invalid.set(false);
         self.repaint.set(false);
@@ -1091,8 +1331,9 @@ impl Surface {
         // Treat an actively borrowed/painting swap as resident so a hide
         // arriving mid-frame still queues `pending_release` instead of leaking
         // the swap chain once the frame exits.
-        let may_have_swap =
-            self.painting.get() || self.swap.try_borrow().map_or(true, |s| s.is_some());
+        let may_have_swap = self.painting.get()
+            || self.retry_armed.get()
+            || self.swap.try_borrow().map_or(true, |s| s.is_some());
         if !paintable && may_have_swap {
             self.release_surface();
         } else if paintable && !may_have_swap {
@@ -1143,6 +1384,24 @@ impl Surface {
         self.damage.take_for(&self.root)
     }
 
+    /// Fires when [`RETRY_TIMER`] elapses on the main window.
+    pub(crate) fn retry_timer_fired(self: &Rc<Self>) {
+        let hwnd = self.hwnd();
+        if !hwnd.is_invalid() {
+            // SAFETY: one-shot retry timer on this live window.
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), RETRY_TIMER)
+            };
+        }
+        self.retry_armed.set(false);
+        if crate::window::is_paintable(hwnd) {
+            self.paint();
+        } else {
+            self.retry_count.set(0);
+            self.invalid.set(false);
+        }
+    }
+
     /// Draws the window (`WM_PAINT`).
     pub(crate) fn paint(self: &Rc<Self>) {
         if self.painting.get() {
@@ -1156,41 +1415,61 @@ impl Surface {
             }
         }
         self.invalid.set(false);
-        let deferred = {
+        disarm_retry(self.hwnd(), &self.retry_armed);
+        let result = {
             self.painting.set(true);
             let _guard = PaintingGuard(&self.painting);
-            // Deferred: the swap chain posts `WM_NSH_PAINT` when it has room, so
-            // `invalid` stays set (no second `WM_PAINT` meanwhile).
-            let deferred = crate::render::frame(self);
+            let result = crate::render::frame(self);
             // Lifted overlays that changed with the rest of the tree: their
             // popup windows draw them (each deferred on its own).
             crate::popup::paint(self);
-            deferred
+            result
         };
-        if self.pending_release.replace(false) && !crate::window::is_paintable(self.hwnd()) {
+        let hwnd = self.hwnd();
+        if self.pending_release.replace(false) && !crate::window::is_paintable(hwnd) {
             self.release_surface();
             self.visibility_changed();
             return;
         }
-        if deferred {
-            if crate::window::is_paintable(self.hwnd()) && self.swap.borrow().is_some() {
-                self.invalid.set(true);
+        match result {
+            crate::render::FrameResult::Done => {
+                cancel_retry(hwnd, &self.retry_count, &self.retry_armed);
+                if self.repaint.replace(false) && crate::window::is_paintable(hwnd) {
+                    // What changed while the frame was drawn (a text field's text
+                    // services laying out as they draw) is drawn by the next one.
+                    self.invalid.set(true);
+                    if !hwnd.is_invalid() {
+                        // SAFETY: a plain call on a window of this thread.
+                        let _ = unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                Some(hwnd),
+                                crate::window::WM_NSH_PAINT,
+                                windows::Win32::Foundation::WPARAM(0),
+                                windows::Win32::Foundation::LPARAM(0),
+                            )
+                        };
+                    }
+                }
             }
-        } else if self.repaint.replace(false) && crate::window::is_paintable(self.hwnd()) {
-            // What changed while the frame was drawn (a text field's text
-            // services laying out as they draw) is drawn by the next one.
-            self.invalid.set(true);
-            let hwnd = self.hwnd();
-            if !hwnd.is_invalid() {
-                // SAFETY: a plain call on a window of this thread.
-                let _ = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(hwnd),
-                        crate::window::WM_NSH_PAINT,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    )
-                };
+            crate::render::FrameResult::Deferred => {
+                cancel_retry(hwnd, &self.retry_count, &self.retry_armed);
+                if crate::window::is_paintable(hwnd)
+                    && self.swap.try_borrow().map_or(true, |s| s.is_some())
+                {
+                    self.invalid.set(true);
+                }
+            }
+            crate::render::FrameResult::Retry => {
+                if crate::window::is_paintable(hwnd)
+                    && !schedule_retry(hwnd, &self.retry_count, &self.retry_armed, &self.invalid)
+                {
+                    log::warn!("swap-chain retry budget exhausted for main window");
+                    self.repaint.set(false);
+                }
+            }
+            crate::render::FrameResult::Failed => {
+                cancel_retry(hwnd, &self.retry_count, &self.retry_armed);
+                self.repaint.set(false);
             }
         }
     }
@@ -1374,6 +1653,15 @@ impl Surface {
     }
 
     fn apply(self: &Rc<Self>, batch: &MountBatch) {
+        let now = self.clock();
+        let was_suppressed = self.anim.borrow().animating() && !self.anim_wants_frames();
+        let has_anim_ops = batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Animation(_)));
+        if was_suppressed && has_anim_ops {
+            self.anim.borrow_mut().tick(now);
+        }
         crate::access::prepare(batch);
         // The toasts' and the badge's COM calls to the shell may pump the
         // thread's messages (a tick, a deadline's timer, which write the
@@ -1412,6 +1700,13 @@ impl Surface {
             }
         }
         self.mounter.borrow_mut().end_batch(self);
+        self.anim.borrow().invalidate_visibility();
+        if was_suppressed && self.anim_wants_frames() {
+            self.anim.borrow_mut().mark_bound_dirty();
+            if !has_anim_ops {
+                self.anim.borrow_mut().tick(now);
+            }
+        }
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.test_model.borrow() {
             model.apply(batch);
@@ -1444,6 +1739,9 @@ impl Surface {
         crate::native::component_animated(self, moved);
         crate::scroll::pin_animated_sticky(self);
         if !finished.is_empty() {
+            if !self.anim.borrow().animating() {
+                crate::render::drop_anim_motion_caches(self.key());
+            }
             self.control(|c| c.animations_finished(finished));
         }
     }
@@ -1532,10 +1830,59 @@ impl Surface {
         self.applied.get()
     }
 
+    /// Whether mounted view `id` is effectively visible in the live tree.
+    /// The walk happens only when animation frame demand is recomputed;
+    /// borrow-blocked trees stay conservatively visible.
+    fn view_visible(&self, id: NodeId) -> bool {
+        let Ok(mounter) = self.mounter.try_borrow() else {
+            return true;
+        };
+        let Some(found) = mounter.views.try_get(id) else {
+            return true;
+        };
+        let Some(mut cur) = found else {
+            return false;
+        };
+        for _ in 0..256 {
+            {
+                let state = cur.state();
+                if state.style.hidden {
+                    return false;
+                }
+                if state.props.beyond_root && state.props.overlay_anchor.is_some() {
+                    return true;
+                }
+            }
+            if cur.id() == ROOT_ID || crate::app_window::is_window(self, cur.id()) {
+                return true;
+            }
+            let Some(parent) = cur.parent_view() else {
+                return false;
+            };
+            cur = parent;
+        }
+        false
+    }
+
+    /// Frame demand of the animation graph, using the live mounter tree
+    /// only when the epoch-keyed cache misses.
+    fn anim_wants_frames(&self) -> bool {
+        let Ok(anim) = self.anim.try_borrow() else {
+            return true;
+        };
+        if !anim.animating() {
+            return false;
+        }
+        if let Some(cached) = anim.cached_wants_frames() {
+            return cached;
+        }
+        anim.wants_frames(|id| self.view_visible(id))
+    }
+
     fn wants_frames(&self) -> bool {
         self.fps.borrow().is_some()
             || self.js_frame.get()
-            || self.anim.borrow().animating()
+            || self.anim_wants_frames()
             || !self.frame_clients.borrow().is_empty()
     }
 
@@ -1544,6 +1891,12 @@ impl Surface {
     /// ([`Surface::keep_deadline`]).
     pub(crate) fn ensure_ticking(self: &Rc<Self>) {
         if !self.wants_frames() {
+            if self.anim.borrow().animating() {
+                self.keep_deadline();
+            }
+            if let Some(t) = &*self.ticker.borrow() {
+                t.pause();
+            }
             return;
         }
         self.keep_deadline();
@@ -1565,6 +1918,25 @@ impl Surface {
     #[cfg(test)]
     pub(crate) fn has_frame_deadline_for_test(&self) -> bool {
         self.deadline(self.clock()).is_some()
+    }
+
+    /// Steps all registered frame clients at a deterministic timestamp `now`
+    /// (seconds), for unit tests verifying transitions without sleeping.
+    #[cfg(test)]
+    pub(crate) fn step_frame_clients_at(self: &Rc<Self>, now: f64) {
+        self.now.set(now);
+        let mut clients = std::mem::take(&mut *self.frame_clients.borrow_mut());
+        clients.retain_mut(|(f, deadline)| {
+            *deadline = match f(self, now) {
+                Next::Done => return false,
+                Next::Frame => None,
+                Next::At(at) => Some(at),
+            };
+            true
+        });
+        let mut added = std::mem::take(&mut *self.frame_clients.borrow_mut());
+        clients.append(&mut added);
+        *self.frame_clients.borrow_mut() = clients;
     }
 
     /// When the next thing that changes the app's state comes due without
@@ -1689,6 +2061,7 @@ impl Surface {
             || !self.frame_clients.borrow().is_empty();
         let now = self.clock();
         self.now.set(now);
+        self.drawn.set(drawn);
         if self.anim.borrow().animating() {
             if drawn {
                 self.anim.borrow_mut().tick_frame(now);
@@ -1722,6 +2095,7 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         let key = self.key;
+        crate::render::clear_surface_motion_caches(key);
         crate::canvas::cancel_offscreen(key);
         crate::text::clear_selected_for(key);
         crate::selectable_view::clear_for(key);
@@ -3697,6 +4071,210 @@ mod tests {
         })
         .join()
         .expect("isolated surface lifecycle thread panicked");
+    }
+
+    #[test]
+    fn transient_errors_present1_invalidarg_and_defer_failure_recover() {
+        use windows::Win32::{
+            Foundation::E_INVALIDARG,
+            Graphics::Dxgi::{
+                DXGI_ERROR_MODE_CHANGE_IN_PROGRESS, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+            },
+        };
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let surface = Surface::new(Environment::default());
+        let window = TestWindow(
+            crate::window::create(&surface, "NSH retry recovery", (240, 160), None, false).unwrap(),
+        );
+        // SAFETY: showing our test window without stealing focus.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                window.0,
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+            );
+        }
+        pump();
+        surface.release_surface();
+        assert!(surface.swap.borrow().is_none());
+
+        // 1. Transient `SwapChain::new` error retries via WM_NSH_PAINT and recovers.
+        crate::gfx::fail_next_swap_create(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
+        surface.paint();
+        assert!(surface.swap.borrow().is_none());
+        assert!(surface.retry_armed.get());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while surface.swap.borrow().is_none() && std::time::Instant::now() < deadline {
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(surface.swap.borrow().is_some());
+        assert_eq!(surface.retry_count.get(), 0);
+
+        // Wait until the swap chain has a free latency token before injecting
+        // synchronous faults.
+        let wait_ready = |surface: &Rc<Surface>| {
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < dl {
+                if surface
+                    .swap
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.wait_ready())
+                {
+                    return;
+                }
+                pump();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        // 2. Partial `Present1` `E_INVALIDARG` recovers via full redraw.
+        let child = NshView::new(901, nsh_core::ViewKind::View);
+        child.insert_before(&surface.root, None);
+        child.state_mut().frame = Bounds::new(
+            nsh_core::Point::new(Points(10.0), Points(10.0)),
+            Size::new(Points(40.0), Points(30.0)),
+        );
+        wait_ready(&surface);
+        surface.invalidate_view(&child);
+        crate::gfx::fail_next_present(E_INVALIDARG);
+        surface.paint();
+        assert!(surface.retry_armed.get());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (!surface
+            .swap
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.shows_a_frame())
+            || surface.retry_armed.get())
+            && std::time::Instant::now() < deadline
+        {
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            surface
+                .swap
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| s.shows_a_frame())
+        );
+        assert_eq!(surface.retry_count.get(), 0);
+
+        // 3. Transient `ResizeBuffers` error drops the broken chain and recovers.
+        wait_ready(&surface);
+        surface.pixels.set((260, 170));
+        crate::gfx::fail_next_resize(DXGI_ERROR_MODE_CHANGE_IN_PROGRESS);
+        surface.paint();
+        assert!(surface.swap.borrow().is_none());
+        assert!(surface.retry_armed.get());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while surface
+            .swap
+            .borrow()
+            .as_ref()
+            .is_none_or(|s| s.size != (260, 170) || !s.shows_a_frame())
+            && std::time::Instant::now() < deadline
+        {
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(surface.swap.borrow().as_ref().unwrap().size, (260, 170));
+
+        // 4. `RegisterWaitForSingleObject` failure falls back to drawing instead
+        // of wedging `ready()`.
+        crate::gfx::fail_next_register_wait();
+        let ready = surface.swap.borrow().as_ref().unwrap().ready();
+        assert!(
+            ready,
+            "defer() registration failure must fall back to ready=true"
+        );
+        let _ = window;
+    }
+
+    #[test]
+    fn permanent_error_retry_cap_and_hide_cancel_timer() {
+        use windows::Win32::{
+            Foundation::E_FAIL, Graphics::Dxgi::DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+        };
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let surface = Surface::new(Environment::default());
+        let window = TestWindow(
+            crate::window::create(&surface, "NSH retry cap", (220, 140), None, false).unwrap(),
+        );
+        // SAFETY: showing our test window without stealing focus.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                window.0,
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+            );
+        }
+        pump();
+        surface.release_surface();
+
+        // Permanent error stops immediately without arming a retry.
+        crate::gfx::fail_next_swap_create(E_FAIL);
+        surface.paint();
+        assert!(!surface.retry_armed.get());
+        assert_eq!(surface.retry_count.get(), 0);
+        assert!(!surface.invalid.get());
+
+        // Attempt 0 (0 ms WM_NSH_PAINT) and attempt 1 (50 ms RETRY_TIMER) arm
+        // cleanly, and `RETRY_TIMER` fires on the window's own HWND to recover.
+        crate::gfx::fail_next_swap_create(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
+        surface.paint();
+        assert_eq!(surface.retry_count.get(), 1);
+        assert!(surface.retry_armed.get());
+
+        crate::gfx::fail_next_swap_create(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
+        surface.paint(); // attempt 1 -> arms 50 ms RETRY_TIMER on hwnd
+        assert_eq!(surface.retry_count.get(), 2);
+        assert!(surface.retry_armed.get());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while surface.swap.borrow().is_none() && std::time::Instant::now() < deadline {
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            surface.swap.borrow().is_some(),
+            "RETRY_TIMER on the window HWND must recover after backoff"
+        );
+        assert_eq!(surface.retry_count.get(), 0);
+
+        // Exhausting all retry slots stops spinning cleanly.
+        surface.release_surface();
+        for _ in 0..=RETRY_DELAYS_MS.len() {
+            crate::gfx::fail_next_swap_create(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
+            surface.paint();
+        }
+        assert!(!surface.retry_armed.get());
+        assert!(!surface.invalid.get());
+
+        // Hiding the window while a retry timer is armed cancels the timer.
+        surface.invalidate();
+        crate::gfx::fail_next_swap_create(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
+        surface.paint();
+        crate::gfx::fail_next_swap_create(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
+        surface.paint();
+        assert!(surface.retry_armed.get());
+        // SAFETY: hiding our own test window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                window.0,
+                windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+            );
+        }
+        surface.visibility_changed();
+        assert!(!surface.retry_armed.get());
+        assert_eq!(surface.retry_count.get(), 0);
+        let _ = window;
     }
 
     #[test]

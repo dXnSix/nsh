@@ -386,6 +386,7 @@ element::animated::AnimatedNode::interpolate(input)                   # an anima
 element::animated::AnimatedNode::interpolate(output)                  # an animated value (any quantity)
 element::animated::AnimatedNode::interpolate_colors(input)            # an animated value (any quantity)
 element::animated::AnimatedNode::interpolate_with(input)              # an animated value (any quantity)
+element::animated::AnimatedRef::set(value)                            # an animated value (any quantity)
 element::animated::AnimatedValue::decay(deceleration)                 # a rate or a physical constant of an animation
 element::animated::AnimatedValue::decay(velocity)                     # a rate or a physical constant of an animation
 element::animated::AnimatedValue::decay_within(_)                     # an animated value (any quantity)
@@ -486,6 +487,7 @@ element::js::JsIn::as_date ->                                         # time (a 
 element::js::JsIn::as_number ->                                       # a generic number (a JS value, a recorded slot)
 element::js::JsPrimitive::Date.0                                      # time (a JS Date's milliseconds since the epoch)
 element::js::JsPrimitive::Number.0                                    # a generic number (a JS value, a recorded slot)
+element::js::RowField::Number.0                                       # the app's data: numbers of any unit, which a component scales
 element::module::ConstantValue::Number.0                              # a generic number (a module constant's JS value)
 element::responder::PanGesture.vx                                     # a velocity, points per second
 element::responder::PanGesture.vy                                     # a velocity, points per second

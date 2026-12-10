@@ -776,6 +776,7 @@ crate::static_reactive!(AccessibilityState: AccessibilityState);
 crate::static_reactive!(EdgeInsets: EdgeInsets);
 crate::static_reactive!(Style: Style);
 crate::static_reactive!(PointerEvents: PointerEvents);
+crate::static_reactive!(crate::Cursor: crate::Cursor);
 crate::static_reactive!(KeyCapture: KeyCapture);
 
 /// A bound part of an element's props.
@@ -1782,21 +1783,19 @@ pub trait Accessible: Element {
         self
     }
 
-    /// The element whose content it controls, for assistive technologies
-    /// (TS: `accessibilityControls`; ARIA's `aria-controls`): a combo
-    /// box field's listbox. `None` names none.
-    fn accessibility_controls(
-        mut self,
-        target: impl IntoReactive<Option<super::ElementRef>>,
-    ) -> Self {
+    /// The element or elements whose contents it controls, in reading order
+    /// (TS: `accessibilityControls`; ARIA's `aria-controls`): a combo box
+    /// field's listbox, or a disclosure button's direct rows. Accepts a
+    /// single [`ElementRef`], an `Option<ElementRef>`, or a list (`Vec`,
+    /// array, slice), statically or reactively; `None` or an empty list
+    /// names none.
+    fn accessibility_controls(mut self, targets: impl IntoReactive<super::ElementTargets>) -> Self {
         self.node()
-            .bind_attr(target, |a, target: Option<super::ElementRef>| {
+            .bind_attr(targets, |a, targets: super::ElementTargets| {
                 super::host::set_in(
                     &mut a.props,
-                    Prop::Accessibility(AccessibilityProp::Controls(
-                        target.and_then(|t| t.element_target()),
-                    )),
-                )
+                    Prop::Accessibility(AccessibilityProp::Controls(targets.0)),
+                );
             });
         self
     }
@@ -3855,14 +3854,12 @@ pub trait ComponentBuilder: Element {
         self
     }
 
-    /// The element whose content its root controls, for assistive
-    /// technologies, as [`Accessible::accessibility_controls`]: a field's
-    /// listbox. `None` gives none: the root's own stays.
-    fn accessibility_controls(
-        mut self,
-        target: impl IntoReactive<Option<super::ElementRef>>,
-    ) -> Self {
-        give_host(self.node(), |n| n.accessibility_controls(target));
+    /// The element or elements whose contents its root controls, for
+    /// assistive technologies, as [`Accessible::accessibility_controls`]:
+    /// a field's listbox, or a disclosure button's direct rows. `None` or
+    /// an empty list gives none: the root's own stays.
+    fn accessibility_controls(mut self, targets: impl IntoReactive<super::ElementTargets>) -> Self {
+        give_host(self.node(), |n| n.accessibility_controls(targets));
         self
     }
 

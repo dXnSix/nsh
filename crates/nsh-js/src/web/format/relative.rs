@@ -187,11 +187,17 @@ enum Category {
 }
 
 /// The category of `value` in `language`: the CLDR cardinal rules of the
-/// shipped languages, over integers; a fraction is `other`.
+/// shipped languages. A fraction is `other`, except where the rule reads
+/// the integer part: French and Portuguese count 0 and 1 (`i = 0,1`),
+/// Hindi and Persian count 0 (`i = 0`), fractions included.
 fn category(language: &str, value: f64) -> Category {
     let value = value.abs();
     if value.fract() != 0.0 {
-        return Category::Other;
+        return match language {
+            "fr" | "pt" if value < 2.0 => Category::One,
+            "fa" | "hi" if value < 1.0 => Category::One,
+            _ => Category::Other,
+        };
     }
     let n = value as u64;
     match language {
@@ -268,11 +274,7 @@ pub(crate) fn format(value: f64, unit: Unit, format: &Format, locale: &Locale) -
         rounding: number::Rounding::Fraction { min: 0, max: 3 },
         strip_if_integer: false,
     };
-    let number_parts = number::format(
-        &number,
-        &number_format,
-        &locale.numbers,
-    );
+    let number_parts = number::format(&number, &number_format, &locale.numbers);
     let (before, after) = pattern.split_once("{0}").unwrap_or((pattern, ""));
     let mut parts = Vec::with_capacity(number_parts.len() + 2);
     if !before.is_empty() {
@@ -397,6 +399,26 @@ mod tests {
             text("ja", 0.0, Unit::Day, Style::Long, Numeric::Auto),
             "今日"
         );
+    }
+
+    /// CLDR's French and Portuguese `one` covers every number whose integer
+    /// part is 0 or 1, fractions included (`i = 0,1`); English's has none.
+    #[test]
+    fn fractions_below_two_are_one_in_french_and_portuguese() {
+        for (tag, value, expected) in [
+            ("fr", 1.5, "dans 1,5 jour"),
+            ("fr", -0.5, "il y a 0,5 jour"),
+            ("fr", 2.5, "dans 2,5 jours"),
+            ("pt", 1.5, "em 1,5 dia"),
+            ("pt", 2.5, "em 2,5 dias"),
+            ("en", 1.5, "in 1.5 days"),
+        ] {
+            assert_eq!(
+                text(tag, value, Unit::Day, Style::Long, Numeric::Always),
+                expected,
+                "{tag} {value}"
+            );
+        }
     }
 
     /// Persian as ICU 78 formats it: its own digits and a word for the

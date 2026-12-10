@@ -463,7 +463,11 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(props) = &node.props {
             let a = &props.accessibility;
-            js.label = a.label.clone().map(SharedString::from);
+            // Its own, not the text of its tooltip.
+            js.label = self
+                .own_label(key)
+                .unwrap_or_else(|| a.label.clone())
+                .map(SharedString::from);
             js.role = a.role;
             js.state = a.state;
             js.pointer_events = props.pointer_events;
@@ -602,6 +606,9 @@ impl<M: TextEngine> Core<M> {
     /// combines them with the component's. `inst` as in
     /// [`Self::apply_slot_attrs`].
     pub(super) fn retarget_slot(&mut self, holder: NodeId, inst: Option<&mut Instance>) {
+        if let Ok(k) = self.key(holder) {
+            self.flush_detached_node(k);
+        }
         let Some(target) = self.components.slot_targets.get(&holder) else {
             return;
         };

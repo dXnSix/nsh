@@ -39,9 +39,10 @@ use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
 use objc2_quartz_core::{CAMediaTiming, CATransaction, CATransform3D, CATransition};
 use objc2_ui_kit::{
     NSDirectionalRectEdge, NSForegroundColorAttributeName, UIAction,
-    UIAdaptivePresentationControllerDelegate, UIBarButtonItem, UIBarButtonItemStyle,
-    UIBarButtonSystemItem, UIBehavioralStyle, UIButton, UIButtonConfiguration, UIColor,
-    UIControlEvents, UIEdgeInsets, UIGestureRecognizer, UIGestureRecognizerDelegate, UIImage,
+    UIAdaptivePresentationControllerDelegate, UIBarButtonItem, UIBarButtonItemBadge,
+    UIBarButtonItemStyle, UIBarButtonSystemItem, UIBehavioralStyle, UIButton,
+    UIButtonConfiguration, UIColor, UIControlEvents, UIEdgeInsets, UIGestureRecognizer,
+    UIGestureRecognizerDelegate, UIImage, UIImageRenderingMode, UIImageSymbolConfiguration,
     UIInterfaceOrientationMask, UIMenu, UIMenuElement, UIMenuElementAttributes, UIMenuElementState,
     UIMenuOptions, UIModalPresentationStyle, UIModalTransitionStyle, UINavigationBar,
     UINavigationBarAppearance, UINavigationController, UINavigationControllerDelegate,
@@ -54,7 +55,10 @@ use objc2_ui_kit::{
     UIViewControllerTransitionCoordinatorContext,
 };
 
-use crate::{bottom_bar::Update as BottomBarUpdate, mount::SharedMounter, native_view::NshView};
+use crate::{
+    bottom_bar::Update as BottomBarUpdate, mount::SharedMounter, native_view::NshView,
+    system_menu_button::keep_item_order,
+};
 
 fn insets_payload(i: EdgeInsets) -> EventPayload {
     EventPayload::Map(vec![
@@ -883,6 +887,8 @@ pub(crate) struct NavIvars {
     mounter: SharedMounter,
     /// The app's own change of screens is being applied.
     applying: Cell<bool>,
+    /// The safe area compensation is being written (`compensate_safe_area`).
+    compensating: Cell<bool>,
 }
 
 /// The recognizers of `nav`'s swipe back: the screen edge's and, since
@@ -1002,14 +1008,14 @@ fn size_screens(nav: &UINavigationController) {
 /// behind on the side the bar left. The stack's frame is its untransformed
 /// place: a container's transform moves the picture of the stack, not the
 /// part of the window it covers (see [`hold_safe_area`]).
-fn clip_side_safe_area(nav: &UINavigationController) {
+fn clip_side_safe_area(nav: &UINavigationController) -> bool {
     let Some(view) = nav.viewIfLoaded() else {
-        return;
+        return false;
     };
     // Out of the window there is no bar to measure against; the layout pass
     // that follows the stack going back in works this out again.
     let Some(window) = view.window() else {
-        return;
+        return false;
     };
     let safe = window.safeAreaInsets();
     let bounds = window.bounds();
@@ -1021,6 +1027,7 @@ fn clip_side_safe_area(nav: &UINavigationController) {
     let covered = |min: CGFloat, max: CGFloat| (stack_max.min(max) - stack_min.max(min)).max(0.0);
     let left = covered(bounds.min().x, bounds.min().x + safe.left) - safe.left;
     let right = covered(bounds.max().x - safe.right, bounds.max().x) - safe.right;
+    let mut wrote = false;
     for controller in nav.viewControllers().iter() {
         let current = controller.additionalSafeAreaInsets();
         if current.left == left && current.right == right {
@@ -1031,7 +1038,9 @@ fn clip_side_safe_area(nav: &UINavigationController) {
             right,
             ..current
         });
+        wrote = true;
     }
+    wrote
 }
 
 /// The superview of the outermost transformed layer between `view` (itself
@@ -1075,12 +1084,12 @@ fn untransformed_place(view: &UIView) -> Option<(Retained<UIView>, CGRect)> {
 /// host's tab bar when the host scales its tab controller) are measured by
 /// UIKit in the same picture and stay as they are: nothing here takes away
 /// from what UIKit granted. With no transform around, nothing is added.
-fn hold_safe_area(nav: &UINavigationController) {
+fn hold_safe_area(nav: &UINavigationController) -> bool {
     let Some(view) = nav.viewIfLoaded() else {
-        return;
+        return false;
     };
     if view.window().is_none() {
-        return;
+        return false;
     }
     let current = nav.additionalSafeAreaInsets();
     let wanted = match untransformed_place(&view) {
@@ -1129,9 +1138,10 @@ fn hold_safe_area(nav: &UINavigationController) {
         && near(current.bottom, wanted.bottom)
         && near(current.right, wanted.right)
     {
-        return;
+        return false;
     }
     nav.setAdditionalSafeAreaInsets(wanted);
+    true
 }
 
 /// Lays `nav` and its bar out for the stack's untransformed place.
@@ -1272,8 +1282,7 @@ define_class!(
             // SAFETY: calling the superclass implementation.
             let _: () = unsafe { msg_send![super(self), viewDidLayoutSubviews] };
             size_screens(self);
-            clip_side_safe_area(self);
-            hold_safe_area(self);
+            self.compensate_safe_area();
             // A column of a split (or its compact stack): the core lays the
             // column's pages out at the size the split gives it.
             let ivars = self.ivars();
@@ -1290,18 +1299,48 @@ define_class!(
         fn view_safe_area_insets_did_change(&self) {
             // SAFETY: calling the superclass implementation.
             let _: () = unsafe { msg_send![super(self), viewSafeAreaInsetsDidChange] };
-            clip_side_safe_area(self);
-            hold_safe_area(self);
+            self.compensate_safe_area();
         }
     }
 );
 
 impl NavController {
+    /// Works out the screens' and the stack's safe area compensation
+    /// ([`clip_side_safe_area`], [`hold_safe_area`]).
+    ///
+    /// Writing `additionalSafeAreaInsets` makes UIKit tell this controller
+    /// of the change before the write returns, so this runs again inside
+    /// itself. Each pass is worked out from geometry, so that inner run has
+    /// nothing to add when UIKit reports the insets back as written; when it
+    /// does not (a container's transform moving while the keyboard resizes
+    /// the page, #5146), each run wrote again and they nested until the
+    /// main thread's stack overflowed. The inner run is skipped. Skipping it
+    /// alone could leave a value read mid-update in place until some later
+    /// layout pass (a transform settling starts none), so once a write has
+    /// returned the outer run works the compensation out again, a few times
+    /// at most, until a pass writes nothing.
+    fn compensate_safe_area(&self) {
+        const PASSES: usize = 3;
+        let compensating = &self.ivars().compensating;
+        if compensating.replace(true) {
+            return;
+        }
+        for _ in 0..PASSES {
+            // Both run on every pass: `|`, not `||`.
+            let wrote = clip_side_safe_area(self) | hold_safe_area(self);
+            if !wrote {
+                break;
+            }
+        }
+        compensating.set(false);
+    }
+
     fn new(mtm: MainThreadMarker, stack: NodeId, mounter: SharedMounter) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(NavIvars {
             stack,
             mounter,
             applying: Cell::new(false),
+            compensating: Cell::new(false),
         });
         // SAFETY: UIViewController's designated initializer.
         unsafe {
@@ -1769,11 +1808,15 @@ fn menu_children(
     NSArray::from_retained_slice(&children)
 }
 
-/// A bar button from its content only (no menu, target or action yet).
+/// A bar button from its content only (no menu, target or action yet);
+/// `badge` picks a symbol's badge variant where bar buttons have no badge
+/// of their own ([`header_symbol`]).
 fn make_header_item_content(
     mtm: MainThreadMarker,
     content: &HeaderItemContent,
     fallback_title: &str,
+    badge: Option<&str>,
+    enabled: bool,
 ) -> Retained<UIBarButtonItem> {
     match content {
         // SAFETY: UIKit's designated initializer with no target yet; the
@@ -1786,7 +1829,7 @@ fn make_header_item_content(
                 None,
             )
         },
-        HeaderItemContent::Symbol(name) => match system_image(name) {
+        HeaderItemContent::Symbol(name) => match header_symbol(name, badge, enabled) {
             Some(image) => unsafe {
                 UIBarButtonItem::initWithImage_style_target_action(
                     UIBarButtonItem::alloc(mtm),
@@ -1817,7 +1860,12 @@ fn make_header_item_content(
         },
         HeaderItemContent::SymbolTitle { symbol, title } => {
             let button = symbol_title_button(mtm);
-            show_symbol_title(mtm, &button, symbol, title);
+            show_symbol_title(
+                mtm,
+                &button,
+                header_symbol(symbol, badge, enabled).as_deref(),
+                title,
+            );
             UIBarButtonItem::initWithCustomView(UIBarButtonItem::alloc(mtm), &button)
         }
         _ => unsafe {
@@ -1841,13 +1889,18 @@ fn symbol_title_button(mtm: MainThreadMarker) -> Retained<UIButton> {
     UIButton::buttonWithConfiguration_primaryAction(&config, None)
 }
 
-/// Shows `symbol` (`title` alone for a name SF Symbols does not have) and
-/// `title` on `button` ([`symbol_title_button`]).
-fn show_symbol_title(mtm: MainThreadMarker, button: &UIButton, symbol: &str, title: &str) {
+/// Shows `image` (`title` alone without one: a name SF Symbols does not
+/// have) and `title` on `button` ([`symbol_title_button`]).
+fn show_symbol_title(
+    mtm: MainThreadMarker,
+    button: &UIButton,
+    image: Option<&UIImage>,
+    title: &str,
+) {
     let config = button
         .configuration()
         .unwrap_or_else(|| UIButtonConfiguration::plainButtonConfiguration(mtm));
-    config.setImage(system_image(symbol).as_deref());
+    config.setImage(image);
     config.setTitle(Some(&NSString::from_str(title)));
     // The gap UIKit leaves between a symbol and its label in a menu row.
     config.setImagePadding(4.0);
@@ -1875,19 +1928,26 @@ fn update_header_item(
             button.setTitle(Some(&NSString::from_str(title)));
             button.setImage(None);
         }
-        KeptContent::Symbol { name, fallback } => match system_image(name) {
-            Some(image) => {
-                button.setImage(Some(&image));
-                button.setTitle(None);
+        KeptContent::Symbol { name, fallback } => {
+            match header_symbol(name, kept.badge, kept.enabled) {
+                Some(image) => {
+                    button.setImage(Some(&image));
+                    button.setTitle(None);
+                }
+                None => {
+                    button.setTitle(Some(&NSString::from_str(fallback)));
+                    button.setImage(None);
+                }
             }
-            None => {
-                button.setTitle(Some(&NSString::from_str(fallback)));
-                button.setImage(None);
-            }
-        },
+        }
         KeptContent::SymbolTitle { name, title } => {
             if let Some(custom) = custom_button(button) {
-                show_symbol_title(mtm, &custom, name, title);
+                show_symbol_title(
+                    mtm,
+                    &custom,
+                    header_symbol(name, kept.badge, kept.enabled).as_deref(),
+                    title,
+                );
             }
         }
         KeptContent::Unchanged => {}
@@ -1908,6 +1968,7 @@ fn update_header_item(
     }
     button.setEnabled(kept.enabled);
     set_shares_background(button, kept.shares_background);
+    set_badge(mtm, button, kept.badge);
     // `None` clears a label an earlier binding set.
     set_item_label(mtm, button, kept.label);
     set_item_id(button, item);
@@ -1920,6 +1981,65 @@ fn set_shares_background(button: &UIBarButtonItem, shares: bool) {
     if button.respondsToSelector(objc2::sel!(setSharesBackground:)) {
         button.setSharesBackground(shares);
     }
+}
+
+/// Whether bar buttons draw a badge of their own (iOS 26's
+/// `UIBarButtonItemBadge` and `UIBarButtonItem.badge`).
+fn bar_buttons_have_badges() -> bool {
+    AnyClass::get(c"UIBarButtonItemBadge").is_some()
+        && UIBarButtonItem::class().responds_to(objc2::sel!(setBadge:))
+}
+
+/// The system's badge on `button`: `""` a dot, other text as given (`None`
+/// takes the one set before away). Earlier iOS versions have no such badge:
+/// there [`header_symbol`] shows a symbol's badge variant instead.
+fn set_badge(mtm: MainThreadMarker, button: &UIBarButtonItem, badge: Option<&str>) {
+    if !bar_buttons_have_badges() {
+        return;
+    }
+    let badge = badge.map(|text| match text {
+        "" => UIBarButtonItemBadge::indicatorBadge(mtm),
+        text => UIBarButtonItemBadge::badgeWithString(&NSString::from_str(text), mtm),
+    });
+    button.setBadge(badge.as_deref());
+}
+
+/// The SF Symbol that draws `name` with a badge, for a badged symbol
+/// button where bar buttons have no badge of their own (before iOS 26):
+/// `.badge` goes before a trailing `.fill`, as SF Symbols names them
+/// (`bell` → `bell.badge`, `bell.fill` → `bell.badge.fill`). The caller
+/// keeps `name` when SF Symbols has no such symbol.
+fn badge_symbol(name: &str) -> String {
+    match name.strip_suffix(".fill") {
+        Some(base) => format!("{base}.badge.fill"),
+        None => format!("{name}.badge"),
+    }
+}
+
+/// The SF Symbol `name` on a bar button with `badge`. Where bar buttons
+/// draw no badge of their own (before iOS 26), a badged button shows the
+/// symbol's badge variant (`bell.badge`; `name` itself when SF Symbols has
+/// none), the badge in red and the rest in the tint. The bar draws its
+/// buttons' images as templates, in one color, so the image keeps its own
+/// colors, which a disabled button does not dim: there the variant is a
+/// template like the other buttons, dimmed with its badge.
+fn header_symbol(name: &str, badge: Option<&str>, enabled: bool) -> Option<Retained<UIImage>> {
+    if badge.is_some()
+        && !bar_buttons_have_badges()
+        && let Some(image) = system_image(&badge_symbol(name))
+    {
+        if !enabled {
+            return Some(image);
+        }
+        let colors =
+            NSArray::from_retained_slice(&[UIColor::systemRedColor(), UIColor::tintColor()]);
+        let palette = UIImageSymbolConfiguration::configurationWithPaletteColors(&colors);
+        let image = image
+            .imageByApplyingSymbolConfiguration(&palette)
+            .unwrap_or(image);
+        return Some(image.imageWithRenderingMode(UIImageRenderingMode::AlwaysOriginal));
+    }
+    system_image(name)
 }
 
 /// VoiceOver's label of a bar button, on the system button it shows when
@@ -1958,8 +2078,20 @@ fn make_header_item(
         HeaderItemContent::Symbol(s) => s.as_ref(),
         _ => "",
     });
-    let button = make_header_item_content(mtm, &item.content, fallback);
+    let button = make_header_item_content(
+        mtm,
+        &item.content,
+        fallback,
+        item.badge.as_deref(),
+        !item.disabled,
+    );
     let custom = custom_button(&button);
+    // On every button, as a later binding can give it a menu
+    // (`update_header_item`).
+    keep_item_order(&button);
+    if let Some(custom) = &custom {
+        keep_item_order(custom);
+    }
     if let Some(menu) = &item.menu {
         let menu = make_menu(mtm, menu, &mounter);
         match &custom {
@@ -1995,6 +2127,7 @@ fn make_header_item(
     }
     button.setEnabled(!item.disabled);
     set_shares_background(&button, item.shares_background);
+    set_badge(mtm, &button, item.badge.as_deref());
     if let Some(label) = item.label.as_deref() {
         set_item_label(mtm, &button, Some(label));
     }
@@ -2347,15 +2480,21 @@ fn update_bottom_bar(nav: &UINavigationController, update: BottomBarUpdate) {
             return;
         }
         for sub in view.subviews().iter() {
-            if sub.isHidden() {
-                continue;
-            }
             // SAFETY: asking UIKit for the class of a subview.
             let is_bar: bool =
                 unsafe { msg_send![&*sub, isKindOfClass: objc2_ui_kit::UITabBar::class()] };
             if is_bar {
-                out.push(sub.clone());
-            } else {
+                // Our bar hides itself once a push has moved it out of sight
+                // (`nshSetBottomHidden:`), so a hidden one is still the bar
+                // the pop has to bring back. A hidden container still rules
+                // it out (checked above at each level).
+                // SAFETY: asking a view whether it is ours.
+                let ours: bool =
+                    unsafe { msg_send![&*sub, respondsToSelector: sel!(nshSetBottomHidden:)] };
+                if ours || !sub.isHidden() {
+                    out.push(sub.clone());
+                }
+            } else if !sub.isHidden() {
                 collect_tab_bars(&sub, depth - 1, out);
             }
         }
@@ -3350,4 +3489,16 @@ pub(crate) fn controller_of(view: &UIView) -> Option<Retained<UIViewController>>
         responder = r.nextResponder();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::badge_symbol;
+
+    #[test]
+    fn the_badge_symbol_goes_before_fill() {
+        assert_eq!(badge_symbol("bell"), "bell.badge");
+        assert_eq!(badge_symbol("bell.fill"), "bell.badge.fill");
+        assert_eq!(badge_symbol("envelope.open"), "envelope.open.badge");
+    }
 }
