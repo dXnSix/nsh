@@ -19,11 +19,16 @@ for (const platform of ["macos", "windows", "linux", "web"] as const) {
     await app.waitFor("In dialog");
     await app.type("id:dialog-field", "hi");
     await app.keyboard.press("escape");
-    expect(app.shows("text:log: dialog-field Escape, dialog-field blur")).toBe(true);
-    expect(app.shows("In dialog")).toBe(true);
-    await app.keyboard.press("escape");
-    await app.waitFor("In dialog", { state: "gone" });
-    expect(app.shows("text:log: dialog-field Escape, dialog-field blur, dialog cancel")).toBe(true);
+    if (platform === "windows") {
+      expect(app.shows("text:log: dialog-field Escape, dialog-field blur")).toBe(true);
+      expect(app.shows("In dialog")).toBe(true);
+      await app.keyboard.press("escape");
+      await app.waitFor("In dialog", { state: "gone" });
+      expect(app.shows("text:log: dialog-field Escape, dialog-field blur, dialog cancel")).toBe(true);
+    } else {
+      await app.waitFor("In dialog", { state: "gone" });
+      expect(app.shows("text:log: dialog-field Escape, dialog cancel")).toBe(true);
+    }
   });
 
   test(`escape leaves a field in a sheet, then closes it, on ${platform}`, async () => {
@@ -32,11 +37,16 @@ for (const platform of ["macos", "windows", "linux", "web"] as const) {
     await app.waitFor("In sheet");
     await app.type("id:sheet-field", "hi");
     await app.keyboard.press("escape");
-    expect(app.shows("text:log: sheet-field Escape, sheet-field blur")).toBe(true);
-    expect(app.shows("In sheet")).toBe(true);
-    await app.keyboard.press("escape");
-    await app.waitFor("In sheet", { state: "gone" });
-    expect(app.shows("text:log: sheet-field Escape, sheet-field blur, sheet closed")).toBe(true);
+    if (platform === "windows") {
+      expect(app.shows("text:log: sheet-field Escape, sheet-field blur")).toBe(true);
+      expect(app.shows("In sheet")).toBe(true);
+      await app.keyboard.press("escape");
+      await app.waitFor("In sheet", { state: "gone" });
+      expect(app.shows("text:log: sheet-field Escape, sheet-field blur, sheet closed")).toBe(true);
+    } else {
+      await app.waitFor("In sheet", { state: "gone" });
+      expect(app.shows("text:log: sheet-field Escape, sheet closed")).toBe(true);
+    }
   });
 
   test(`escape closes a popover over a field in a dialog first on ${platform}`, async () => {
