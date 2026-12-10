@@ -2,7 +2,7 @@
 //! `classList` attributes are parsed with the core's own parser and theme,
 //! and unknown classes are reported with their source position.
 
-use nsh_core::tailwind::{Theme, parse};
+use nsh_core::tailwind::{Theme, is_valid_deferred_token_class, parse};
 use oxc::{
     allocator::Allocator,
     ast::ast::{
@@ -46,7 +46,11 @@ impl Checker<'_> {
     /// Checks the classes of the string at byte `offset` of the source.
     fn classes(&mut self, classes: &str, offset: u32) {
         let list = parse(self.theme, classes);
+        let deferred = !self.theme.has_tokens();
         for unknown in list.unknown() {
+            if deferred && is_valid_deferred_token_class(self.theme, unknown) {
+                continue;
+            }
             // The class's own position within the string, if found.
             let at = classes.find(&**unknown).unwrap_or(0) as u32;
             let (line, column) = crate::compile::position(self.source, offset + at);
@@ -187,5 +191,33 @@ export function A(p: { on: boolean }) {
         );
         full.insert("theme.radius.card", nsh_core::element::Token::Number(10.0));
         assert!(check(source, SourceType::tsx(), &themed(&full)).is_empty());
+    }
+
+    #[test]
+    fn deferred_token_classes_validate_syntactically_without_tokens() {
+        let source = r#"
+import { Text, View } from "nsh";
+export function A() {
+  return (
+    <View class="bg-(--theme.colors.interaction.focusRing) active:bg-(--theme.colors.intents.neutral.bgSelected) bg-(--theme.colors.surfaces.surface)/95 focus-visible:outline-(length:--design.ringWidth) border-(length:--tinto.blocks.keymapEditor.outlineWidth) p-[var(--space.md)] scale-(--press) bgg-(--theme.colors.surfaces.app) activ:bg-(--theme.colors.surfaces.app) bg-(--theme.colors.surfaces.app)/bogus bg-blu-500">
+      <Text class="text-(--design.typography.section) placeholder:text-(--theme.colors.text.muted) placeholder:bg-(--theme.colors.surfaces.app)" />
+    </View>
+  );
+}
+"#;
+        let theme = Theme::default();
+        assert!(!theme.has_tokens());
+        let found = check(source, SourceType::tsx(), &theme);
+        let names: Vec<&str> = found.iter().map(|u| u.class.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "bgg-(--theme.colors.surfaces.app)",
+                "activ:bg-(--theme.colors.surfaces.app)",
+                "bg-(--theme.colors.surfaces.app)/bogus",
+                "bg-blu-500",
+                "placeholder:bg-(--theme.colors.surfaces.app)",
+            ]
+        );
     }
 }
