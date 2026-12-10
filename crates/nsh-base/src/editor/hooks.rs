@@ -352,8 +352,20 @@ impl Ed {
         let ed = self.clone();
         let gutter = computed(move || {
             ed.text_rev.get();
-            let digits = ed.st.borrow().buffer.line_count().max(1).ilog10();
-            (ed.props.line_numbers.get(), ed.props.folding.get(), digits)
+            ed.marks_rev.get();
+            let st = ed.st.borrow();
+            let digits = st.buffer.line_count().max(1).ilog10();
+            let has_marks = st.has_gutter_marks();
+            (
+                ed.props.line_numbers.get(),
+                ed.props.folding.get(),
+                digits,
+                has_marks,
+                ed.props.line_number_padding_left.get(),
+                ed.props.line_number_padding_right.get(),
+                ed.props.gutter_decorations_width.get(),
+                ed.props.font_size.get(),
+            )
         });
         let ed = self.clone();
         effect(move || {

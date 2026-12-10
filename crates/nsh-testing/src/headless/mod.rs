@@ -3477,10 +3477,16 @@ impl Headless {
         // around the pointer the event; the phones and tablets have no
         // wheel.
         let mut took = false;
+        let mod_held = match self.environment.os {
+            Os::MacOs => self.held.cmd,
+            _ => self.held.ctrl,
+        };
         if matches!(
             self.environment.os,
             Os::MacOs | Os::Windows | Os::Linux | Os::Web
-        ) && let Some((listener, takes)) = self.screen.wheel_listener(hit, delta, self.held.ctrl)
+        ) && let Some((listener, takes)) =
+            self.screen
+                .wheel_listener(hit, delta, self.held.ctrl, mod_held)
         {
             let local = self
                 .screen

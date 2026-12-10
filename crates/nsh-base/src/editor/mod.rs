@@ -175,6 +175,14 @@ pub struct EditorProps {
     /// before the line numbers, shows while a decoration has a mark there.
     #[prop(default = Points(3.0))]
     pub gutter_decorations_width: Prop<Points>,
+    /// Left padding around the gutter's line numbers, in points (default 4).
+    /// Keeps line numbers clear of the decoration strip or the gutter's left edge.
+    #[prop(default = Points(4.0))]
+    pub line_number_padding_left: Prop<Points>,
+    /// Right padding around the gutter's line numbers, in points (default 4).
+    /// Keeps line numbers clear of the fold markers or the gutter's right edge.
+    #[prop(default = Points(4.0))]
+    pub line_number_padding_right: Prop<Points>,
     /// Classes of the editor's parts, after their own styles.
     #[prop(default)]
     pub classes: Prop<EditorClasses>,

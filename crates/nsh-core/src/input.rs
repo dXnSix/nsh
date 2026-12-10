@@ -877,22 +877,26 @@ pub fn scroll_target<V>(
 /// The view of `views` (innermost first: the one under the pointer, then
 /// the views around it) that hears a wheel (`onWheel`): the nearest that
 /// `listens`, and whether it takes the wheel (`true`: nothing scrolls or
-/// zooms natively). It takes it when no view nearer, nor itself, is one
-/// that `scrolls` (a scroll view, a hosted widget scrolling itself):
-/// a canvas inside a page hears the wheel instead of the page scrolling,
-/// while a listening scroll view, or a view around one, only observes it.
+/// zooms natively). It takes it when no view nearer, nor itself, claims the
+/// wheel natively: `scrolls` for plain wheels (a scroll view, a hosted
+/// widget scrolling itself), or `zooms` when the platform modifier
+/// (`mod_held`: Command on macOS, Control elsewhere) is held so an
+/// `onWheel` listener around a non-zooming scroll view can consume
+/// `Mod + Wheel` without scrolling it.
 pub fn wheel_listener<V>(
     views: impl IntoIterator<Item = V>,
     listens: impl Fn(&V) -> bool,
     scrolls: impl Fn(&V) -> bool,
+    zooms: impl Fn(&V) -> bool,
+    mod_held: bool,
 ) -> Option<(V, bool)> {
-    let mut scroll_seen = false;
+    let mut blocked = false;
     for v in views {
-        let scrolls = scrolls(&v);
+        let blocks = if mod_held { zooms(&v) } else { scrolls(&v) };
         if listens(&v) {
-            return Some((v, !scroll_seen && !scrolls));
+            return Some((v, !blocked && !blocks));
         }
-        scroll_seen |= scrolls;
+        blocked |= blocks;
     }
     None
 }
@@ -952,6 +956,7 @@ pub enum WheelStep {
 #[derive(Debug, Clone)]
 pub struct WheelLatch<V> {
     state: Option<Latched<V>>,
+    mod_held: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -973,7 +978,10 @@ enum Latched<V> {
 
 impl<V> Default for WheelLatch<V> {
     fn default() -> Self {
-        Self { state: None }
+        Self {
+            state: None,
+            mod_held: false,
+        }
     }
 }
 
@@ -986,16 +994,27 @@ impl<V: Clone> WheelLatch<V> {
     /// found a taker; discrete steps stay on their taker while they keep
     /// coming; while `scrolling` (a scroll view's scroll is going on:
     /// notches latched to it, a touchpad gesture or its glide) a listener
-    /// only observes. `alive`: the view still shows and still listens (a
-    /// taker that stopped listening lets the rest of the scroll go).
+    /// only observes unless `mod_held` is active. When `mod_held` toggles,
+    /// the latch resets so switching between normal scroll and `Mod + Wheel`
+    /// re-evaluates immediately. `alive`: the view still shows and still
+    /// listens (a taker that stopped listening lets the rest of the scroll
+    /// go).
     pub fn route(
         &mut self,
         step: WheelStep,
         moved: bool,
         scrolling: bool,
+        mod_held: bool,
         alive: impl Fn(&V) -> bool,
         find: impl FnOnce() -> Option<(V, bool)>,
     ) -> Option<(V, bool)> {
+        if self.mod_held != mod_held {
+            self.mod_held = mod_held;
+            self.state = match step {
+                WheelStep::Continue => Some(Latched::Undecided),
+                _ => None,
+            };
+        }
         let observe = |found: Option<(V, bool)>| found.map(|(view, _)| (view, false));
         match (step, self.state.take()) {
             (WheelStep::Begin, _) | (WheelStep::Continue, Some(Latched::Undecided)) => {
@@ -1055,7 +1074,7 @@ impl<V: Clone> WheelLatch<V> {
                     return Some((view, true));
                 }
                 let found = find();
-                if scrolling {
+                if scrolling && !mod_held {
                     return observe(found);
                 }
                 if let Some((view, true)) = &found {
@@ -1091,6 +1110,7 @@ impl<V: Clone> WheelLatch<V> {
     /// Forgets the scroll (a new touch on the touchpad, the surface reset).
     pub fn clear(&mut self) {
         self.state = None;
+        self.mod_held = false;
     }
 }
 
@@ -1902,32 +1922,40 @@ mod tests {
         let decided = || -> Option<(u32, bool)> { panic!("a taken gesture does not look again") };
         // Fingers down, not moving yet: undecided, the scroll views see it.
         assert_eq!(
-            latch.route(WheelStep::Begin, false, false, alive, decided),
+            latch.route(WheelStep::Begin, false, false, false, alive, decided),
             None
         );
         // The first move finds a taker: it keeps the gesture and its
         // momentum, wherever the pointer goes.
-        let first = latch.route(WheelStep::Continue, true, false, alive, || Some((7, true)));
+        let first = latch.route(WheelStep::Continue, true, false, false, alive, || {
+            Some((7, true))
+        });
         assert_eq!(first, Some((7, true)));
         assert_eq!(latch.taker(), Some(&7));
         assert_eq!(
-            latch.route(WheelStep::Continue, true, false, alive, decided),
+            latch.route(WheelStep::Continue, true, false, false, alive, decided),
             Some((7, true))
         );
         assert_eq!(
-            latch.route(WheelStep::End, false, false, alive, decided),
+            latch.route(WheelStep::End, false, false, false, alive, decided),
             Some((7, true))
         );
         assert_eq!(latch.taker(), None);
         // A gesture a scroll view has: a taker the pointer comes over only
         // observes it.
-        let observer = latch.route(WheelStep::Begin, true, false, alive, || Some((1, false)));
+        let observer = latch.route(WheelStep::Begin, true, false, false, alive, || {
+            Some((1, false))
+        });
         assert_eq!(observer, Some((1, false)));
-        let passing = latch.route(WheelStep::Continue, true, false, alive, || Some((7, true)));
+        let passing = latch.route(WheelStep::Continue, true, false, false, alive, || {
+            Some((7, true))
+        });
         assert_eq!(passing, Some((7, false)));
         // A taker that went away hears no more of its gesture.
-        latch.route(WheelStep::Begin, true, false, alive, || Some((7, true)));
-        let gone = latch.route(WheelStep::Continue, true, false, |_| false, || None);
+        latch.route(WheelStep::Begin, true, false, false, alive, || {
+            Some((7, true))
+        });
+        let gone = latch.route(WheelStep::Continue, true, false, false, |_| false, || None);
         assert_eq!(gone, None);
     }
 
@@ -1941,37 +1969,42 @@ mod tests {
             time,
         };
         assert_eq!(
-            latch.route(notch(0.0), true, false, alive, || Some((7, true))),
+            latch.route(notch(0.0), true, false, false, alive, || Some((7, true))),
             Some((7, true))
         );
         // A step that moves nothing is no event, and keeps the latch.
         assert_eq!(
-            latch.route(notch(10.0), false, false, alive, || Some((7, true))),
+            latch.route(notch(10.0), false, false, false, alive, || Some((7, true))),
             None
         );
         assert_eq!(latch.taker(), Some(&7));
         // The taker scrolled away from under the pointer: still its.
         assert_eq!(
-            latch.route(notch(50.0), true, false, alive, || None),
+            latch.route(notch(50.0), true, false, false, alive, || None),
             Some((7, true))
         );
         // After a pause the wheel goes where the pointer is.
         let later = 50.0 + WHEEL_LATCH + 1.0;
-        assert_eq!(latch.route(notch(later), true, false, alive, || None), None);
+        assert_eq!(
+            latch.route(notch(later), true, false, false, alive, || None),
+            None
+        );
         // Notches latched to a scroll view: a taker under the pointer only
         // observes them, and the scroll view keeps scrolling.
-        let scrolling = latch.route(notch(later + 10.0), true, true, alive, || Some((7, true)));
+        let scrolling = latch.route(notch(later + 10.0), true, true, false, alive, || {
+            Some((7, true))
+        });
         assert_eq!(scrolling, Some((7, false)));
         // A notch along the other axis is another scroll; a touchpad's
         // steps stay whichever way they turn.
-        latch.route(notch(1000.0), true, false, alive, || Some((7, true)));
+        latch.route(notch(1000.0), true, false, false, alive, || Some((7, true)));
         let sideways = WheelStep::Discrete {
             horizontal: true,
             precise: false,
             time: 1010.0,
         };
         assert_eq!(
-            latch.route(sideways, true, false, alive, || Some((8, true))),
+            latch.route(sideways, true, false, false, alive, || Some((8, true))),
             Some((8, true))
         );
         let pad = WheelStep::Discrete {
@@ -1980,40 +2013,138 @@ mod tests {
             time: 1020.0,
         };
         assert_eq!(
-            latch.route(pad, true, false, alive, || None),
+            latch.route(pad, true, false, false, alive, || None),
             Some((8, true))
         );
         // A touchpad scroll's stop ends its steps (Linux).
         assert_eq!(
-            latch.route(WheelStep::End, false, false, alive, || None),
+            latch.route(WheelStep::End, false, false, false, alive, || None),
             Some((8, true))
         );
         assert_eq!(latch.taker(), None);
     }
 
     #[test]
+    fn wheel_latch_resets_when_mod_held_toggles() {
+        let mut latch = WheelLatch::default();
+        let alive = |_: &u32| true;
+        let notch = |time| WheelStep::Discrete {
+            horizontal: false,
+            precise: false,
+            time,
+        };
+        // Normal scroll latched to a scroll view (`scrolling = true`): plain wheel only observes.
+        assert_eq!(
+            latch.route(notch(0.0), true, true, false, alive, || Some((1, false))),
+            Some((1, false))
+        );
+        // Within 200 ms, Mod is held: breaks out of `scrolling` and lets listener take the wheel.
+        assert_eq!(
+            latch.route(notch(50.0), true, true, true, alive, || Some((1, true))),
+            Some((1, true))
+        );
+        assert_eq!(latch.taker(), Some(&1));
+        // Subsequent Mod+wheel stays latched on taker.
+        assert_eq!(
+            latch.route(notch(90.0), true, false, true, alive, || None),
+            Some((1, true))
+        );
+        // Within 200 ms, Mod is released: latch resets so plain wheel goes back to scrolling.
+        assert_eq!(
+            latch.route(notch(120.0), true, false, false, alive, || Some((1, false))),
+            Some((1, false))
+        );
+        assert_eq!(latch.taker(), None);
+
+        // Trackpad gesture: normal scroll declined, then Mod held mid-gesture re-evaluates and takes.
+        assert_eq!(
+            latch.route(WheelStep::Begin, true, false, false, alive, || {
+                Some((1, false))
+            }),
+            Some((1, false))
+        );
+        assert_eq!(
+            latch.route(WheelStep::Continue, true, false, true, alive, || {
+                Some((1, true))
+            }),
+            Some((1, true))
+        );
+        assert_eq!(latch.taker(), Some(&1));
+        // Mod released mid-gesture: re-evaluates and hands back to scroll view.
+        assert_eq!(
+            latch.route(WheelStep::Continue, true, false, false, alive, || {
+                Some((1, false))
+            }),
+            Some((1, false))
+        );
+        assert_eq!(latch.taker(), None);
+    }
+
+    #[test]
     fn wheel_listener_takes_the_wheel_only_inside_scroll_views() {
-        // (id, listens, scrolls), innermost first.
-        let pick = |views: &[(u32, bool, bool)]| {
-            wheel_listener(views.iter().copied(), |v| v.1, |v| v.2).map(|(v, t)| (v.0, t))
+        // (id, listens, scrolls, zooms), innermost first.
+        let pick = |views: &[(u32, bool, bool, bool)], mod_held: bool| {
+            wheel_listener(views.iter().copied(), |v| v.1, |v| v.2, |v| v.3, mod_held)
+                .map(|(v, t)| (v.0, t))
         };
         // A canvas in a page: it takes the wheel.
         assert_eq!(
-            pick(&[(3, false, false), (2, true, false), (1, false, true)]),
+            pick(
+                &[
+                    (3, false, false, false),
+                    (2, true, false, false),
+                    (1, false, true, false),
+                ],
+                false,
+            ),
             Some((2, true))
         );
-        // A listening scroll view observes; it still scrolls.
+        // A listening scroll view observes plain wheel; it still scrolls.
         assert_eq!(
-            pick(&[(3, false, false), (2, true, true)]),
+            pick(&[(3, false, false, false), (2, true, true, false)], false),
             Some((2, false))
         );
-        // A listener around a scroll view observes.
+        // A listener around a non-zooming scroll view observes plain wheel...
         assert_eq!(
-            pick(&[(3, false, false), (2, false, true), (1, true, false)]),
+            pick(
+                &[
+                    (3, false, false, false),
+                    (2, false, true, false),
+                    (1, true, false, false),
+                ],
+                false,
+            ),
+            Some((1, false))
+        );
+        // ...but takes Mod + wheel so it can handle custom zoom without scrolling.
+        assert_eq!(
+            pick(
+                &[
+                    (3, false, false, false),
+                    (2, false, true, false),
+                    (1, true, false, false),
+                ],
+                true,
+            ),
+            Some((1, true))
+        );
+        // A zooming scroll view still owns Mod + wheel beneath an ancestor listener.
+        assert_eq!(
+            pick(
+                &[
+                    (3, false, false, false),
+                    (2, false, true, true),
+                    (1, true, false, false),
+                ],
+                true,
+            ),
             Some((1, false))
         );
         // No listener.
-        assert_eq!(pick(&[(2, false, true), (1, false, false)]), None);
+        assert_eq!(
+            pick(&[(2, false, true, false), (1, false, false, false)], false),
+            None
+        );
     }
 
     #[test]

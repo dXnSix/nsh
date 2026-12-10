@@ -1285,11 +1285,17 @@ pub(crate) fn wheel_event(
             .is_some_and(|(view, h, last)| latch_holds(*h, *last, horizontal, time) && shown(view));
     // Whether a listener had this scroll before (a new gesture has none
     // yet, whatever the last one left).
+    let mod_held = if cfg!(target_os = "macos") {
+        event.modifiers.meta
+    } else {
+        event.modifiers.ctrl
+    };
     let took = step != WheelStep::Begin && input.wheel_listener.borrow().taker().is_some();
     let routed = input.wheel_listener.borrow_mut().route(
         step,
         moved,
         scrolling,
+        mod_held,
         |v| shown(v) && v.state().events.contains(EventKind::Wheel),
         || {
             let hit = pick(&surface.input_root(), x, y, true)?;
@@ -1298,11 +1304,13 @@ pub(crate) fn wheel_event(
                 |v| v.state().events.contains(EventKind::Wheel),
                 // A multiline field scrolls its own lines.
                 |v| matches!(v.kind(), ViewKind::Scroll | ViewKind::Input),
+                |_| false,
+                mod_held,
             )?;
             let along = input::wheel_along(
                 view.state().props.pan_activation,
                 horizontal,
-                event.modifiers.ctrl,
+                mod_held || event.modifiers.ctrl,
             );
             Some((view, takes && along))
         },
@@ -1310,6 +1318,9 @@ pub(crate) fn wheel_event(
     let Some((view, takes)) = routed else {
         return false;
     };
+    if takes && mod_held {
+        *input.latch.borrow_mut() = None;
+    }
     if takes && !took && matches!(phase, Some(GesturePhase::Moved)) {
         // A scroll view held this gesture for the resting fingers: it lets
         // go.
@@ -3634,6 +3645,7 @@ fn pinch_event(surface: &Rc<Surface>, x: f32, y: f32, delta: f32, phase: Gesture
         step,
         true,
         false,
+        false,
         |v| shown(v) && v.state().events.contains(EventKind::Pinch),
         || {
             let hit = pick(&surface.input_root(), x, y, true)?;
@@ -3641,6 +3653,8 @@ fn pinch_event(surface: &Rc<Surface>, x: f32, y: f32, delta: f32, phase: Gesture
                 chain(&hit.view),
                 |v| v.state().events.contains(EventKind::Pinch),
                 |v| pinches(surface, v),
+                |_| false,
+                false,
             )
         },
     );
