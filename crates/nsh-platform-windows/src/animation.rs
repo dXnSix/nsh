@@ -39,7 +39,11 @@ impl UiAnimation {
     /// design tool's picture shows of them ([`crate::picture`]).
     #[cfg(feature = "dev")]
     pub(crate) fn at_loop_starts(&self, now: f64) -> UiAnimation {
-        UiAnimation(self.0.at_loop_starts(now))
+        UiAnimation {
+            inner: self.inner.at_loop_starts(now),
+            translating: Vec::new(),
+            just_translated: Vec::new(),
+        }
     }
 
     /// A scroll view moved: feeds its scroll value.

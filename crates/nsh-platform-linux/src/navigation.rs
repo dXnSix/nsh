@@ -545,7 +545,7 @@ impl ScreenNav {
             let st = self.view.state();
             (
                 (st.frame.size.width.0, st.frame.size.height.0),
-                st.background().0 & 0xff == 0xff,
+                st.background().to_srgb_u32() & 0xff == 0xff,
             )
         };
         // `contentBackground={false}`: none, so what is under the stack shows through.
