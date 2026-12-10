@@ -411,6 +411,8 @@ pub struct DesignWindow {
     pub handle: (&'static str, u64),
     /// Its content's size.
     pub size: crate::geometry::Size<crate::geometry::Points>,
+    /// Backing pixels-per-point scale of the window's uncropped surface (`1.0` when point-scaled).
+    pub scale: f64,
 }
 
 /// A cropped, scaled live view of a design window's content: what the
@@ -478,6 +480,9 @@ fn surface_line(
         "height": f64::from(window.size.height.0),
     });
     surface[window.handle.0] = window.handle.1.into();
+    if window.scale > 0.0 && window.scale.is_finite() {
+        surface["scale"] = window.scale.into();
+    }
     for &(key, value) in extra {
         surface[key] = value.into();
     }
@@ -2973,11 +2978,12 @@ mod tests {
                 crate::geometry::Points(300.0),
                 crate::geometry::Points(200.0),
             ),
+            scale: 1.0,
         };
         report(std::slice::from_ref(&a));
         assert_eq!(
             next_line(),
-            json!({ "surface": { "id": "a", "context": 7, "width": 300.0, "height": 200.0 } })
+            json!({ "surface": { "id": "a", "context": 7, "width": 300.0, "height": 200.0, "scale": 1.0 } })
         );
         report(std::slice::from_ref(&a));
         let b = DesignWindow {
@@ -2985,10 +2991,14 @@ mod tests {
                 crate::geometry::Points(320.0),
                 crate::geometry::Points(200.0),
             ),
-            ..a
+            ..a.clone()
         };
-        report(&[b]);
+        report(std::slice::from_ref(&b));
         assert_eq!(next_line()["surface"]["width"], 320.0);
+        // A change in backing scale triggers a fresh surface report.
+        let c = DesignWindow { scale: 1.5, ..b };
+        report(&[c]);
+        assert_eq!(next_line()["surface"]["scale"], 1.5);
         report(&[]);
         assert_eq!(
             next_line(),
@@ -3034,14 +3044,15 @@ mod format_tests {
                 crate::geometry::Points(393.0),
                 crate::geometry::Points(852.0),
             ),
+            scale: 1.5,
         };
         assert_eq!(
             surface_line(&window, &[], None, &[]),
-            json!({ "surface": { "id": "a", "hwnd": 0x1234, "width": 393.0, "height": 852.0 } })
+            json!({ "surface": { "id": "a", "hwnd": 0x1234, "width": 393.0, "height": 852.0, "scale": 1.5 } })
         );
         assert_eq!(
             surface_line(&window, &[("surface", 0x99), ("pid", 4242)], None, &[]),
-            json!({ "surface": { "id": "a", "hwnd": 0x1234, "width": 393.0, "height": 852.0, "surface": 0x99, "pid": 4242 } })
+            json!({ "surface": { "id": "a", "hwnd": 0x1234, "width": 393.0, "height": 852.0, "scale": 1.5, "surface": 0x99, "pid": 4242 } })
         );
         assert_eq!(
             surface_line(
@@ -3062,6 +3073,7 @@ mod format_tests {
                     "hwnd": 0x1234,
                     "width": 393.0,
                     "height": 852.0,
+                    "scale": 1.5,
                     "surface": 0x99,
                     "pid": 4242,
                     "viewport": {
@@ -3077,6 +3089,61 @@ mod format_tests {
         assert!(is_input(
             &json!({ "viewport": { "id": "mounted", "x": 0.0, "y": 0.0, "width": 100.0, "height": 100.0, "scale": 4.0 } })
         ));
+    }
+
+    #[test]
+    fn surface_line_omits_non_positive_or_non_finite_scale() {
+        let base = DesignWindow {
+            id: "a".into(),
+            handle: ("hwnd", 0x1234),
+            size: crate::geometry::size(
+                crate::geometry::Points(100.0),
+                crate::geometry::Points(80.0),
+            ),
+            scale: 1.75,
+        };
+        assert_eq!(surface_line(&base, &[], None, &[])["surface"]["scale"], 1.75);
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let w = DesignWindow {
+                scale: invalid,
+                ..base.clone()
+            };
+            assert!(
+                surface_line(&w, &[], None, &[])["surface"]
+                    .get("scale")
+                    .is_none(),
+                "invalid scale {invalid} must be omitted from surface JSON"
+            );
+        }
+    }
+
+    #[test]
+    fn report_reemits_when_window_scale_changes() {
+        let mut told = HashMap::new();
+        let initial = DesignWindow {
+            id: "mounted".into(),
+            handle: ("hwnd", 0x1234),
+            size: crate::geometry::size(
+                crate::geometry::Points(320.0),
+                crate::geometry::Points(200.0),
+            ),
+            scale: 1.0,
+        };
+        let first = collect_report_lines(&mut told, &[(&initial, &[], None, &[])]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["surface"]["scale"], 1.0);
+
+        // Unchanged scale/geometry produces no duplicate report.
+        assert!(collect_report_lines(&mut told, &[(&initial, &[], None, &[])]).is_empty());
+
+        // Changing only `scale` triggers a fresh surface report with the new scale.
+        let rescaled = DesignWindow {
+            scale: 1.5,
+            ..initial
+        };
+        let second = collect_report_lines(&mut told, &[(&rescaled, &[], None, &[])]);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0]["surface"]["scale"], 1.5);
     }
 
     #[test]
@@ -3490,6 +3557,7 @@ mod format_tests {
             id: MOUNT_WINDOW.into(),
             handle: ("hwnd", 101),
             size: crate::geometry::size(Points(89.0), Points(32.0)),
+            scale: 1.0,
         };
         let extra = [("surface", 555u64), ("pid", 42u64)];
 
