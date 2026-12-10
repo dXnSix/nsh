@@ -172,7 +172,11 @@
   through the same `Core::install_style` as a node's own style. A node whose style reads more than that (an inline
   style, `group-*`, `data-*`, `ch`, a `space-*` parent, `env()`, insets, an input) resolves alone. A theme or platform
   change clears the cache; a token change drops the entries reading a changed token. `nsh check`, `nsh build` / `nsh dev` warn about unknown static classes in app code (`file:line:col:
-  unknown class '...'`, target `nsh::build`); the core logs each unknown class once at run time. Settings
+  unknown class '...'`, target `nsh::build`); when no build-time token table is loaded on the theme
+  (`!theme.has_tokens()`), variable-syntax token classes (`(--...)`, `(<hint>:--...)`, `[var(--...)]`)
+  are checked syntactically against variants, utilities, type hints, modifiers and pseudo-element rules
+  (`nsh_core::tailwind::is_valid_deferred_token_class`), while themes with tokens loaded via
+  `Theme::set_tokens` check exact token existence. The core logs each unknown class once at run time. Settings
   that are props in React Native are style keys here, as in CSS (`numberOfLines`, `textOverflow`, `userSelect`,
   `pointerEvents`, `objectFit`; `line-clamp-*`, `truncate`, `text-ellipsis`, `select-*`, `pointer-events-*`,
   `object-*`), and the inline style wins over their classes as over any; `whitespace-nowrap` is class-only. `caret-*`,

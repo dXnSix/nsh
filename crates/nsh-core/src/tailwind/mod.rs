@@ -340,7 +340,7 @@ impl Condition {
 
     /// Applies to a pseudo-element (`placeholder:`, `selection:`): only
     /// its color is read.
-    fn pseudo(&self) -> bool {
+    pub(super) fn pseudo(&self) -> bool {
         self.placeholder || self.selection
     }
 
@@ -348,7 +348,7 @@ impl Condition {
     /// text color (`placeholder:text-*`), the selection's background, its
     /// highlight (`selection:bg-*`). `None`: the rule sets something else,
     /// which NSH has no native counterpart for.
-    fn pseudo_color(&self, decls: &[Decl]) -> Option<Color> {
+    pub(super) fn pseudo_color(&self, decls: &[Decl]) -> Option<Color> {
         match decls {
             [decl] if self.placeholder => decl.text_color(),
             [decl] if self.selection => decl.background_color(),
@@ -1343,6 +1343,35 @@ impl Tailwind {
 /// Parses a class string.
 pub fn parse(theme: &Theme, classes: &str) -> ClassList {
     parse_tokens(classes, |token, read| parse_token(theme, token, read))
+}
+
+/// Whether `class` is a syntactically valid Tailwind utility reading a runtime
+/// design token (`(--<name>)`, `(<hint>:--<name>)`, or `[...var(--<name>)...]`),
+/// with valid variants, utility prefix, hint, modifier, and pseudo-element rules.
+///
+/// Intended for static build-time checking when no token table is loaded
+/// (`!theme.has_tokens()`).
+pub fn is_valid_deferred_token_class(theme: &Theme, class: &str) -> bool {
+    if class.is_empty() || class.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let split = split_variants(class);
+    let mut utility = split.utility;
+    if let Some(u) = utility.strip_prefix('!') {
+        utility = u;
+    } else if let Some(u) = utility.strip_suffix('!') {
+        utility = u;
+    }
+    if !utility.contains('(') {
+        return false;
+    }
+    let mut cond = Condition::default();
+    for v in split.variants {
+        if variant(theme, v, &mut cond).is_none() {
+            return false;
+        }
+    }
+    theme::is_valid_deferred_variable_utility(theme, utility, &cond)
 }
 
 /// [`parse`] with its tokens shared through `cache`.

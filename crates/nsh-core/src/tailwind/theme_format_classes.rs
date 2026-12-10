@@ -340,3 +340,112 @@ fn tailwind_tracks_changed_dtcg_tokens_granularly() {
     assert!(bg.reads(&changed));
     assert!(!gap.reads(&changed));
 }
+
+#[test]
+fn deferred_token_class_validation_accepts_valid_and_rejects_invalid() {
+    let theme = Theme::default();
+    assert!(!theme.has_tokens());
+
+    let mut with_tokens = Theme::default();
+    with_tokens.set_tokens(&dtcg_tokens());
+    assert!(with_tokens.has_tokens());
+
+    let valid = [
+        "bg-(--theme.colors.interaction.focusRing)",
+        "active:bg-(--theme.colors.intents.neutral.bgSelected)",
+        "bg-(--theme.colors.surfaces.surface)/95",
+        "hover:bg-(--a.b)/[0.5]",
+        "text-(--design.typography.section)",
+        "text-(--design.typography.section)/6",
+        "text-(--design.typography.section)/snug",
+        "border-(--theme.colors.surfaces.borderMuted)",
+        "border-(--theme.colors.surfaces.borderMuted)/50",
+        "p-(--platform.density.inset.md)",
+        "-ml-(--platform.density.inset.sm)",
+        "rounded-t-(--r)",
+        "shadow-(--s)/20",
+        "blur-(--b)",
+        "backdrop-blur-(--b)",
+        "duration-(--d)",
+        "delay-(--d)",
+        "ease-(--e)",
+        "transition-(--t)",
+        "scale-(--press)",
+        "-scale-(--press)",
+        "focus-visible:outline-(length:--design.ringWidth)",
+        "focus-within:outline-(length:--design.ringWidth)",
+        "border-(length:--tinto.blocks.keymapEditor.outlineWidth)",
+        "bg-(color:--c)",
+        "bg-(color:--c)/50",
+        "font-(family-name:--f)",
+        "bg-(image:--g)",
+        "bg-[image:var(--g)]",
+        "bg-[color:var(--c)]/50",
+        "bg-[var(--brand/primary)]",
+        "p-[var(--space.md)]",
+        "placeholder:text-(--c)",
+        "placeholder:text-(color:--c)",
+        "placeholder:text-[var(--c)]",
+        "selection:bg-(--c)",
+        "selection:bg-(color:--c)",
+        "caret-(--c)",
+        "group-hover:bg-(--c)",
+        "group-active:bg-(--c)",
+        "selected:bg-(--c)",
+        "checked:bg-(--c)",
+        "last:border-(--c)",
+        "!bg-(--c)",
+        "bg-(--c)!",
+    ];
+    for class in valid {
+        assert!(
+            is_valid_deferred_token_class(&theme, class),
+            "expected valid deferred token class: {class}"
+        );
+    }
+
+    let invalid = [
+        "bgg-(--c)",
+        "activ:bg-(--c)",
+        "bg-(--c)/bogus",
+        "text-(--t)/bogus",
+        "shadow-(--s)/bogus",
+        "border-(--c)/bogus",
+        "p-(--s)/50",
+        "blur-(--b)/50",
+        "transition-(--t)/50",
+        "bg-(--)",
+        "bg-(--a b)",
+        "bg-(--a:b)",
+        "bg-(--a(b))",
+        "bg-(foo)",
+        "bg-(bogus:--c)",
+        "bg-(:--c)",
+        "bg-[bogus:var(--c)]",
+        "bg-(color:foo)",
+        "bg-(color:--c)garbage",
+        "bg-(--c))",
+        "p-(color:--c)",
+        "bg-(length:--x)",
+        "bg-(family-name:--f)",
+        "-bg-(--c)",
+        "-p-(--s)",
+        "-border-(--c)",
+        "-font-(--f)",
+        "placeholder:bg-(--c)",
+        "placeholder:bg-(color:--c)",
+        "placeholder:text-(length:--x)",
+        "selection:text-(--c)",
+        "bg-[rgb(not_a_color)]",
+        "(--c)",
+        "bg-blu-500",
+        "nope",
+        "",
+    ];
+    for class in invalid {
+        assert!(
+            !is_valid_deferred_token_class(&theme, class),
+            "expected invalid deferred token class: {class}"
+        );
+    }
+}
