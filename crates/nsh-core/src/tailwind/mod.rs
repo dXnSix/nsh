@@ -30,7 +30,7 @@ mod utilities;
 
 use std::{rc::Rc, sync::Arc};
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 use self::utilities::Parts;
 pub use self::{
@@ -1127,13 +1127,26 @@ pub(crate) enum TokenChange {
     All,
 }
 
-/// The greatest number of parsed class tokens kept before the cache is cleared.
+/// The greatest number of parsed class tokens kept before evicting the
+/// least-recently-used entry.
 const TOKEN_CACHE: usize = 4096;
 
+/// The greatest number of parsed class strings kept before evicting the
+/// least-recently-used entry.
+const CLASS_CACHE: usize = 4096;
+
 /// Parsed class tokens shared by class strings of one engine.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct TokenCache {
-    entries: FxHashMap<Box<str>, CachedToken>,
+    entries: crate::lru::LruCache<std::rc::Rc<str>, CachedToken>,
+}
+
+impl Default for TokenCache {
+    fn default() -> Self {
+        Self {
+            entries: crate::lru::LruCache::new(TOKEN_CACHE),
+        }
+    }
 }
 
 /// A parsed class token, with the design tokens it read
@@ -1161,11 +1174,8 @@ impl TokenCache {
         let mut own = Vec::new();
         let parsed = parse_token(theme, token, &mut own);
         add(&own);
-        if self.entries.len() >= TOKEN_CACHE {
-            self.entries.clear();
-        }
         self.entries.insert(
-            token.into(),
+            std::rc::Rc::from(token),
             CachedToken {
                 parsed: parsed.clone(),
                 read: own.into(),
@@ -1185,11 +1195,21 @@ impl TokenCache {
 }
 
 /// The class cache and theme of one engine.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Tailwind {
     theme: Theme,
-    cache: FxHashMap<Box<str>, std::rc::Rc<ClassList>>,
+    cache: crate::lru::LruCache<std::rc::Rc<str>, std::rc::Rc<ClassList>>,
     token_cache: TokenCache,
+}
+
+impl Default for Tailwind {
+    fn default() -> Self {
+        Self {
+            theme: Theme::default(),
+            cache: crate::lru::LruCache::new(CLASS_CACHE),
+            token_cache: TokenCache::default(),
+        }
+    }
 }
 
 impl Tailwind {
@@ -1275,12 +1295,11 @@ impl Tailwind {
             classes,
             &mut self.token_cache,
         ));
-        // Class strings are static in practice; a bound keeps generated
-        // ones (`w-[${n}px]`) from growing the cache forever.
-        if self.cache.len() >= 4096 {
-            self.cache.clear();
-        }
-        self.cache.insert(classes.into(), parsed.clone());
+        // Class strings are static in practice; a bounded LRU keeps generated
+        // ones (`w-[${n}px]`) from growing the cache forever without dropping
+        // hot entries.
+        self.cache
+            .insert(std::rc::Rc::from(classes), parsed.clone());
         (parsed, true)
     }
 }

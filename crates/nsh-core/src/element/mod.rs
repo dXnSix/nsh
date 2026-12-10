@@ -278,7 +278,7 @@ pub use crate::geometry::{
 pub use crate::{
     AccessibilityRole, AccessibilityState, AlertDialogRequest, AutoCapitalize, AutoFill, BackPhase,
     BackProgressEvent, BackdropMaterial, BlendMode, BoxShadow, ColorStop, ContextMenuEvent, Cursor,
-    DialogButton, DialogButtonStyle, DialogInput, EdgeInsets, EllipsizeMode, EventKind,
+    DialogButton, DialogButtonStyle, DialogInput, Display, EdgeInsets, EllipsizeMode, EventKind,
     EventPayload, FpsMode, Haptic, HapticImpact, HapticNotification, HeaderSystemItem,
     HeaderTitleAlign, KeyCapture, KeyEvent, KeyboardAppearance, KeyboardDismissMode, KeyboardTaps,
     KeyboardType, KeyframeAnimation, Keyframes, LayoutAnimation, LayoutCurve, LayoutProperty,

@@ -230,8 +230,41 @@ impl<M: TextEngine> Core<M> {
     /// rows before it keep their frames.
     pub(super) fn cull_frames_in(&mut self, key: Key, hidden: bool, origin: Origin) {
         let node = &mut self.nodes[key as usize];
-        node.culled = true;
+        let contents_active = node.contents_active;
+        node.culled = !contents_active;
         let Some(layout) = node.layout else { return };
+        if contents_active {
+            self.layout.emitted(layout);
+            let children = std::mem::take(&mut self.nodes[key as usize].children);
+            let mut escapes = false;
+            for &child in &children {
+                let c = &self.nodes[child as usize];
+                if c.is_layout_root() {
+                    continue;
+                }
+                if c.created {
+                    self.emit_frames_in(child, hidden, origin);
+                } else {
+                    self.cull_frames_in(child, hidden, origin);
+                }
+                escapes |= self.nodes[child as usize].escapes;
+            }
+            self.nodes[key as usize].children = children;
+            let frame = if hidden {
+                Bounds::default()
+            } else {
+                self.contents_union_frame(key)
+            };
+            let ratio = self.frame_ratio();
+            let node = &mut self.nodes[key as usize];
+            if node.frame != frame {
+                node.frame = frame;
+                self.cull_epoch += 1;
+            }
+            node.escapes = escapes;
+            node.emitted = (!hidden).then_some((origin, ratio));
+            return;
+        }
         let hidden = hidden || self.layout.displays_none(layout);
         let ratio = self.frame_ratio();
         if !hidden && self.frames_stand(key, layout, origin, ratio) {
@@ -247,7 +280,7 @@ impl<M: TextEngine> Core<M> {
             || (position == Position::Absolute
                 && !self
                     .layout
-                    .parent(layout)
+                    .non_contents_parent(layout)
                     .is_some_and(|p| self.layout.style(p).position.is_positioned()));
         let containing = if escaping {
             self.containing_origin(layout)
@@ -463,6 +496,10 @@ impl<M: TextEngine> Core<M> {
                 if c.layout.is_none() || c.is_layout_root() {
                     continue;
                 }
+                if c.contents_active {
+                    stack.push((child, px, py, ex, ey));
+                    continue;
+                }
                 let f = c.frame;
                 let (cx, cy) = (px + f.origin.x.0, py + f.origin.y.0);
                 let (cw, ch) = (f.size.width.0, f.size.height.0);
@@ -607,6 +644,7 @@ impl<M: TextEngine> Core<M> {
             let f = c.frame;
             let (t, h) = (f.origin.y.0, f.size.height.0);
             let plain = c.layout.is_some()
+                && !c.contents_active
                 && !c.is_layout_root()
                 && !c.is_overlay()
                 && c.rare().follow.is_none()
@@ -659,10 +697,17 @@ impl<M: TextEngine> Core<M> {
     /// Makes culled `child`'s native view in made `parent`'s, at its place
     /// among its siblings, with the frame the core has for it.
     pub(super) fn make_culled(&mut self, parent: Key, child: Key) {
+        if self.nodes[child as usize].contents_active {
+            self.nodes[child as usize].culled = false;
+            return;
+        }
+        let Some(mp) = self.mount_parent_of(parent) else {
+            return;
+        };
         self.ensure_created(child);
-        let before = self.native_before(parent, child);
+        let before = self.native_before(mp, child);
         self.mount.push(MountItem::Insert {
-            parent: self.nodes[parent as usize].id,
+            parent: self.nodes[mp as usize].id,
             child: self.nodes[child as usize].id,
             before,
         });
@@ -675,17 +720,24 @@ impl<M: TextEngine> Core<M> {
         let mut chain = Vec::new();
         let mut k = key;
         while k != NO_KEY && !self.nodes[k as usize].created {
-            if !self.nodes[k as usize].culled {
+            let n = &self.nodes[k as usize];
+            if n.contents_active {
+                k = n.parent;
+                continue;
+            }
+            if !n.culled {
                 return false;
             }
             chain.push(k);
-            k = self.nodes[k as usize].parent;
+            k = n.parent;
         }
         if k == NO_KEY {
             return false;
         }
         for &node in chain.iter().rev() {
-            let parent = self.nodes[node as usize].parent;
+            let Some(parent) = self.mount_parent(node) else {
+                continue;
+            };
             self.make_culled(parent, node);
         }
         self.nodes[key as usize].created
@@ -712,6 +764,10 @@ impl<M: TextEngine> Core<M> {
                 i += 1;
                 let c = &self.nodes[child as usize];
                 if c.layout.is_none() || c.is_layout_root() || c.is_overlay() {
+                    continue;
+                }
+                if c.contents_active {
+                    stack.push(child);
                     continue;
                 }
                 if c.created {

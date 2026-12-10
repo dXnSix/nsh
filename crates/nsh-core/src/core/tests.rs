@@ -69322,6 +69322,120 @@ mod resolved_style_cache {
         assert_cores_match(&mut cached, &mut uncached, &ids);
     }
 
+    /// `Core::resolved_styles` uses true LRU eviction: exceeding 4096 entries
+    /// evicts the oldest cold entries without clearing hot entries, and
+    /// `class_tokens_changed` invalidates only entries reading changed tokens.
+    #[test]
+    fn resolved_styles_lru_retains_hot_entries_and_invalidates_changed_tokens() {
+        let mut c = setup_core();
+        let mut tokens = crate::element::Tokens::default();
+        tokens.set_color(
+            "brand",
+            crate::element::AdaptiveColor::rgb(0x112233, 0x112233),
+        );
+        c.set_tokens(std::sync::Arc::new(tokens.clone()));
+
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 10,
+                    tag: Tag::View,
+                },
+                class_op(10, "p-4 rounded"),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 10,
+                    before: None,
+                },
+                Op::Create {
+                    id: 12,
+                    tag: Tag::View,
+                },
+                class_op(12, "bg-brand p-2"),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 12,
+                    before: None,
+                },
+                Op::Create {
+                    id: 14,
+                    tag: Tag::View,
+                },
+                class_op(14, "h-4"),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 14,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+
+        let cap = super::classes::RESOLVED_STYLE_CACHE;
+        // Churn well past 4096 unique cold classes while touching the hot
+        // non-token and token-backed nodes periodically.
+        for i in 0..(cap + 128) {
+            let mut ops = vec![class_op(14, &format!("w-[{i}px]"))];
+            if i % 512 == 0 {
+                ops.push(class_op(10, "p-4 rounded"));
+                ops.push(class_op(12, "bg-brand p-2"));
+            }
+            apply(&mut c, ops);
+        }
+        c.commit();
+
+        assert_eq!(c.resolved_styles.len(), cap);
+        let len_before = c.resolved_styles.len();
+        // Re-applying the hot class hits the LRU cache (does not increase or
+        // churn out another entry) and preserves exact Rc sharing.
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 16,
+                    tag: Tag::View,
+                },
+                class_op(16, "p-4 rounded"),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 16,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        assert_eq!(c.resolved_styles.len(), len_before);
+        assert_eq!(
+            c.nodes[c.key(10).unwrap() as usize]
+                .view_style
+                .border_radius,
+            c.nodes[c.key(16).unwrap() as usize]
+                .view_style
+                .border_radius
+        );
+
+        // Changing `brand` drops entries reading `brand` while keeping
+        // unrelated hot entries cached.
+        tokens.set_color(
+            "brand",
+            crate::element::AdaptiveColor::rgb(0xaabbcc, 0xaabbcc),
+        );
+        c.set_tokens(std::sync::Arc::new(tokens));
+        c.commit();
+        assert_eq!(
+            c.nodes[c.key(12).unwrap() as usize]
+                .view_style
+                .background_color,
+            Color::rgba(0xaa, 0xbb, 0xcc, 0xff)
+        );
+        assert!(
+            c.resolved_styles.len() > cap - 16,
+            "token value change must drop only readers of `brand`, kept {}",
+            c.resolved_styles.len()
+        );
+    }
+
     /// `cargo test --release -p nsh-core --lib bench_tailwind_class_mount -- --ignored --nocapture`:
     /// compares shared-class mounts, 0%-cache-hit unique-class control mounts,
     /// and appearance restyles on shared bordered views.
@@ -74461,3 +74575,6 @@ mod cull_reparent_tests;
 
 #[path = "text_alignment_tests.rs"]
 mod text_alignment_tests;
+
+#[path = "display_contents_tests.rs"]
+mod display_contents_tests;

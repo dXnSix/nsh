@@ -30,7 +30,7 @@ use crate::{
     text::TextEngine,
 };
 
-/// Maximum entries kept in [`Core::resolved_styles`] before clearing.
+/// Maximum entries kept in [`Core::resolved_styles`] before LRU eviction.
 pub(super) const RESOLVED_STYLE_CACHE: usize = 4096;
 
 /// Cache key for [`Core::resolved_styles`], normalized to the dependency bits of `ClassList`.
@@ -120,6 +120,7 @@ pub(super) struct ResolvedClassStyle {
     pub(super) z_index: i32,
     pub(super) vertical_align: VerticalAlign,
     pub(super) wants_fixed: bool,
+    pub(super) display_contents: bool,
     pub(super) rtl: bool,
     pub(super) has_logical: bool,
 }
@@ -2529,12 +2530,10 @@ impl<M: TextEngine> Core<M> {
                 z_index,
                 vertical_align,
                 wants_fixed: pending.fixed_position,
+                display_contents: pending.display_contents,
                 rtl,
                 has_logical,
             });
-            if self.resolved_styles.len() >= RESOLVED_STYLE_CACHE {
-                self.resolved_styles.clear();
-            }
             self.resolved_styles.insert(cache_key, entry.clone());
             entry
         };

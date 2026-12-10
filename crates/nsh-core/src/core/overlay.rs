@@ -387,6 +387,8 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.unfix_view(key);
         }
+        let wants_contents = self.nodes[key as usize].wants_contents;
+        self.sync_display_contents(key, wants_contents);
         true
     }
 

@@ -363,7 +363,7 @@ pub fn input_accessory_view(native_id: &str) -> InputAccessoryView {
     } else {
         node.style.value(
             crate::StyleKey::Display,
-            crate::PropertyValue::Display(taffy::Display::None),
+            crate::PropertyValue::Display(crate::Display::None),
         );
     }
     InputAccessoryView(node)

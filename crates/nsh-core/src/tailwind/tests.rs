@@ -1177,6 +1177,9 @@ fn display() {
     // Block formatting contexts use Taffy's block layout.
     assert_eq!(styled("block").layout.display, taffy::Display::Block);
     assert_eq!(styled("flow-root").layout.display, taffy::Display::FlowRoot);
+    assert!(styled("contents").pending.display_contents);
+    assert!(!styled("contents flex").pending.display_contents);
+    assert!(!styled("contents hidden").pending.display_contents);
     // Inline boxes in a flex or grid parent are blockified, as a browser
     // computes them (`display: inline-block` -> `block`).
     assert_eq!(styled("inline-block").layout.display, taffy::Display::Block);
@@ -3652,6 +3655,52 @@ fn token_cache_is_bounded() {
         tailwind.get(&class);
     }
     assert!(tailwind.token_cache.entries.len() <= TOKEN_CACHE);
+}
+
+#[test]
+fn lru_evicts_cold_entries_and_retains_hot_entries_past_4096() {
+    let mut tailwind = Tailwind::new();
+    let hot = "p-4 rounded bg-white";
+    let (hot_list, fresh) = tailwind.get(hot);
+    assert!(fresh);
+    assert_eq!(tailwind.cache.capacity(), CLASS_CACHE);
+    assert_eq!(tailwind.token_cache.entries.capacity(), TOKEN_CACHE);
+
+    // Fill past 4096 with cold generated classes while periodically touching
+    // both the hot class string (`Tailwind::cache`) and the shared `"p-4"`
+    // token via a fresh class string (`TokenCache`).
+    for i in 0..(CLASS_CACHE + 256) {
+        if i % 512 == 0 {
+            let (hit, was_fresh) = tailwind.get(hot);
+            assert!(
+                !was_fresh,
+                "hot class string should stay cached at step {i}"
+            );
+            assert!(std::rc::Rc::ptr_eq(&hit, &hot_list));
+            tailwind.get(&format!("p-4 h-[{i}px]"));
+        }
+        let cold = format!("w-[{i}px]");
+        tailwind.get(&cold);
+    }
+
+    assert_eq!(tailwind.cache.len(), CLASS_CACHE);
+    assert_eq!(tailwind.token_cache.entries.len(), TOKEN_CACHE);
+
+    // Hot class string and its tokens survived eviction; oldest cold entry did not.
+    let (still_hot, was_fresh) = tailwind.get(hot);
+    assert!(
+        !was_fresh,
+        "hot class string must not be evicted by cold churn"
+    );
+    assert!(std::rc::Rc::ptr_eq(&still_hot, &hot_list));
+    assert!(tailwind.token_cache.entries.contains_key("p-4"));
+    assert!(!tailwind.cache.contains_key("w-[0px]"));
+    assert!(!tailwind.token_cache.entries.contains_key("w-[0px]"));
+    assert!(
+        tailwind
+            .cache
+            .contains_key(format!("w-[{}px]", CLASS_CACHE + 255).as_str())
+    );
 }
 
 #[test]
