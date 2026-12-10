@@ -357,12 +357,16 @@ mod tests {
     fn set(specifier: &str, exports: &[&str]) -> serde_json::Value {
         serde_json::json!({
             "specifier": specifier,
+            "entry": 0,
             "exports": exports.iter().map(|e| serde_json::json!({"name": e, "kind": "module"})).collect::<Vec<_>>(),
             "declarations": "",
             "reexports": { "values": [], "types": [] },
             "native_values": [],
             "assets": [],
             "undocumented": [],
+            "classExtensions": [],
+            "classTypes": [],
+            "componentTypes": [],
         })
     }
 

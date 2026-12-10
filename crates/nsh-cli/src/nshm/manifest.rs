@@ -796,7 +796,7 @@ mod tests {
         .unwrap();
         fs::write(
             d.join("src/lib.rs"),
-            "#[native_module(\"foo/bar\")]\nfn native(r: &mut Registry) {}\n",
+            "#[native_module(\"foo/bar\")]\nfn native(r: &mut Registry) { r.register::<Btn>(); }\n",
         )
         .unwrap();
         fs::write(d.join("src/index.tsx"), "export const x = 1;").unwrap();

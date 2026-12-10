@@ -399,7 +399,7 @@ impl TextEngine for AndroidTextEngine {
             engine.measure(&prepared, None);
             prepared
         }
-        let here = |t: &nsh_core::PrepareRequest<'_>| warm(self, t.text, t.alignments, &t.options);
+        let here = |t: &nsh_core::PrepareRequest<'_>| warm(self, t.text, t.alignments, t.options);
         if self.workers.is_empty() || texts.len() < MIN_PARALLEL_BATCH {
             return texts.iter().map(here).collect();
         }
@@ -415,7 +415,7 @@ impl TextEngine for AndroidTextEngine {
             .map(|(i, (c, worker))| {
                 let owned: Vec<_> = c
                     .iter()
-                    .map(|t| (t.text.clone(), t.alignments.clone(), t.options.clone()))
+                    .map(|t| (t.text.clone(), t.alignments.clone(), *t.options))
                     .collect();
                 let done = done.clone();
                 let _ = worker.send(Box::new(move |engine: &AndroidTextEngine| {

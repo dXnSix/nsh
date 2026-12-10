@@ -377,7 +377,9 @@ transition::Live::deadline ->                                    # time
 transition::Live::deadline(now)                                  # time
 transition::Live::frame_rate ->                                  # a frame rate (Hz)
 transition::Live::step(now)                                      # time
+transition::Live::step_frame(now)                                # time
 transition::TextColor::step(now)                                 # time
+transition::TextColor::step_frame(now)                           # time
 element::ambient::animated_value(value)                               # an animated value (any quantity)
 element::ambient::font_scale ->                                       # a font scale factor
 element::ambient::keyboard_duration ->                                # time
@@ -551,5 +553,15 @@ runtime::design::DesignViewport.y                                # wire JSON vie
 runtime::design::DesignViewport.width                            # wire JSON viewport width (points)
 runtime::design::DesignViewport.height                           # wire JSON viewport height (points)
 runtime::design::DesignViewport.scale                            # pixels per point, a ratio
+runtime::design::DesignWindow.scale                              # pixels per point, a ratio
+runtime::design::DesignPopup.x                                   # wire JSON popup origin x (points)
+runtime::design::DesignPopup.y                                   # wire JSON popup origin y (points)
+runtime::design::DesignPopup.width                               # wire JSON popup width (points)
+runtime::design::DesignPopup.height                              # wire JSON popup height (points)
+runtime::design::DesignPopup.scale                               # pixels per point, a ratio
+runtime::design::DesignPopup.hit_x                               # wire JSON popup hit rect origin x (points)
+runtime::design::DesignPopup.hit_y                               # wire JSON popup hit rect origin y (points)
+runtime::design::DesignPopup.hit_width                           # wire JSON popup hit rect width (points)
+runtime::design::DesignPopup.hit_height                          # wire JSON popup hit rect height (points)
 tailwind::describe::ClassResolution.resolved_px                  # wire JSON point/pixel length resolved from a utility class
 tailwind::describe::ClassResolution.resolved_number              # unitless numeric value resolved from a utility class (opacity, font-weight, line-height multiple)

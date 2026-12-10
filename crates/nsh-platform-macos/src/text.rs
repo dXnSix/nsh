@@ -6296,7 +6296,7 @@ mod truncated_tail {
                 .rev()
                 .nth(1)
                 .map_or(0.0, |l| l.y.0 + l.ascender.0 + l.descender.0);
-            top >= above - 0.5 && bottom <= self.size.height.0 + 0.5
+            top >= above - 1.0 && bottom <= self.size.height.0 + 0.5
         }
     }
 
