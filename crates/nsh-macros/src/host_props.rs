@@ -312,7 +312,7 @@ pub(crate) fn host_props(input: DeriveInput) -> syn::Result<TokenStream2> {
 
             fn specs(types: &mut #nsh_core::element::TsTypes, out: &mut ::std::vec::Vec<#host::HostPropSpec>) {
                 let _ = (&types, &out);
-                if ::nsh_core::element::DECLARATIONS {
+                if #nsh_core::element::DECLARATIONS {
                     #(#specs)*
                 }
             }

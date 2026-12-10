@@ -206,7 +206,8 @@ jobs:
           name="llvm-mingw-$LLVM_MINGW_VERSION-ucrt-x86_64"
           curl -sSfL -o "$RUNNER_TEMP/llvm-mingw.zip" \
             "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/$name.zip"
-          unzip -q "$RUNNER_TEMP/llvm-mingw.zip" -d "$RUNNER_TEMP"
+          # Some Windows runner images ship Git Bash without unzip; 7-Zip is on all of them.
+          7z x -y -bd -o"$RUNNER_TEMP" "$RUNNER_TEMP/llvm-mingw.zip" > /dev/null
           m="$(cygpath -m "$RUNNER_TEMP/$name")"
           echo "$m/bin" >> "$GITHUB_PATH"
           {
