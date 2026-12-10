@@ -4422,6 +4422,9 @@ impl NshView {
             && let Some(grand) = parent.parent_view()
         {
             // A leaf has no children: one getting a child becomes a view.
+            if grand.is_cell_leaf() {
+                grand.materialize_cell();
+            }
             grand.materialize_leaves();
         }
         let is_view = self.kind() == ViewKind::View;
