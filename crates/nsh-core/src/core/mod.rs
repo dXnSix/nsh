@@ -810,6 +810,12 @@ struct Node {
     wants_fixed: bool,
     /// A view made an overlay by `position: fixed` (`overlay.rs` `fix_view`).
     fixed_view: bool,
+    /// Its style says `display: contents`.
+    wants_contents: bool,
+    /// Currently active `display: contents`: generates no layout box or native
+    /// view of its own; its children flatten into the nearest non-contents
+    /// ancestor.
+    contents_active: bool,
     /// The built-in bar of the scroll view it is in (`scrollbars.rs`): laid
     /// out on its own over the viewport, not one of the view's children
     /// for their classes.
@@ -1365,6 +1371,8 @@ impl Node {
             position_used: 0,
             wants_fixed: false,
             fixed_view: false,
+            wants_contents: false,
+            contents_active: false,
             decoration: false,
             ring_inside: false,
             class_pointer: crate::props::PointerEvents::Auto,
@@ -2310,6 +2318,9 @@ pub struct Core<M: TextEngine> {
     /// Views whose `onContextMenu` yields to one around them
     /// ([`Prop::ContextMenuFallback`]).
     context_menu_fallbacks: rustc_hash::FxHashSet<NodeId>,
+    /// How many nodes currently have active `display: contents`: when 0,
+    /// mount/hit-test/overflow helpers skip flattening checks in O(1).
+    contents_count: usize,
     needs_layout: bool,
     /// Parsed classes and the theme.
     tailwind: Tailwind,
@@ -2317,7 +2328,7 @@ pub struct Core<M: TextEngine> {
     /// (the same `ClassList` under the same inputs it reads,
     /// `classes::ResolvedKey`).
     resolved_styles:
-        rustc_hash::FxHashMap<classes::ResolvedKey, std::rc::Rc<classes::ResolvedClassStyle>>,
+        crate::lru::LruCache<classes::ResolvedKey, std::rc::Rc<classes::ResolvedClassStyle>>,
     /// Tests resolve every class style afresh, to compare with the cache.
     #[cfg(test)]
     resolve_uncached: bool,
@@ -2635,9 +2646,10 @@ impl<M: TextEngine> Core<M> {
             positional_parents: Default::default(),
             spacing_moved: Vec::new(),
             context_menu_fallbacks: Default::default(),
+            contents_count: 0,
             needs_layout: true,
             tailwind: Tailwind::new(),
-            resolved_styles: rustc_hash::FxHashMap::default(),
+            resolved_styles: crate::lru::LruCache::new(classes::RESOLVED_STYLE_CACHE),
             #[cfg(test)]
             resolve_uncached: false,
             class_env: ClassEnvironment::default(),
@@ -6427,6 +6439,7 @@ impl<M: TextEngine> Core<M> {
                 perspective,
                 object_fit: pending.object_fit,
                 wants_fixed: pending.fixed_position,
+                display_contents: pending.display_contents,
                 env: pending.env,
                 z_index,
                 vertical_align,
@@ -6453,6 +6466,7 @@ impl<M: TextEngine> Core<M> {
                 perspective: resolved.perspective,
                 object_fit: resolved.object_fit,
                 wants_fixed: resolved.wants_fixed,
+                display_contents: resolved.display_contents,
                 env: crate::style::EnvEdges::default(),
                 z_index: resolved.z_index,
                 vertical_align: resolved.vertical_align,
@@ -6480,6 +6494,7 @@ impl<M: TextEngine> Core<M> {
             perspective,
             object_fit,
             wants_fixed,
+            display_contents,
             env,
             z_index,
             vertical_align,
@@ -6688,6 +6703,7 @@ impl<M: TextEngine> Core<M> {
         let hid_after = self.nodes[key as usize]
             .layout
             .is_some_and(|l| self.layout.displays_none(l));
+        self.sync_display_contents(key, display_contents);
         if hid_before != hid_after {
             if self.nodes[key as usize].subtree_overlays > 0 {
                 self.queue_overlays_in(key, true);
@@ -9833,14 +9849,17 @@ impl<M: TextEngine> Core<M> {
         // Detach from the current position. A native view that stays visible
         // is moved by the insert below, so only emit a remove when the new
         // parent has no native view.
-        let parent_created = self.nodes[parent as usize].created;
+        let mount_parent = self.mount_parent_of(parent);
+        let parent_created = mount_parent.is_some_and(|mp| self.nodes[mp as usize].created);
         // A modal moving into a hidden view leaves its native place below
         // (`hold_hidden_modal`): whether it has one to leave.
         let old_parent = self.nodes[child as usize].parent;
-        let was_attached = old_parent != NO_KEY
+        let old_mount_parent = (old_parent != NO_KEY)
+            .then(|| self.mount_parent_of(old_parent))
+            .flatten();
+        let was_attached = old_mount_parent.is_some_and(|omp| self.nodes[omp as usize].created)
             && self.nodes[child as usize].kind == Kind::Modal
             && self.nodes[child as usize].created
-            && self.nodes[old_parent as usize].created
             && !self.nodes[child as usize]
                 .root
                 .as_ref()
@@ -10057,45 +10076,53 @@ impl<M: TextEngine> Core<M> {
             self.needs_layout = true;
             // A dialog opening in content a scroll view has not made yet
             // makes the views around it: it shows over everything.
+            let mp = mount_parent;
             let parent_created = parent_created
                 || (child_kind == Kind::Modal
-                    && self.nodes[parent as usize].culled
-                    && self.uncull(parent));
+                    && mp.is_some_and(|mp| self.nodes[mp as usize].culled && self.uncull(mp)));
             // An overlay's native view goes to its root view
             // (`sync_overlays`).
-            if parent_created
-                && !self.nodes[child as usize].is_overlay()
-                && !{
-                    let scope = self.cull_scope(parent);
-                    self.hold_back(scope, child)
-                }
-            {
-                self.ensure_created(child);
-                self.note_created_child(parent, child, pos);
-                if self.hold_hidden_modal(child) {
-                    if was_attached {
-                        self.mount.push(MountItem::Remove {
-                            id: self.nodes[child as usize].id,
-                        });
+            if parent_created && let Some(mp) = mp {
+                if self.nodes[child as usize].contents_active {
+                    self.mount_flat_into(mp, child);
+                } else if !self.nodes[child as usize].is_overlay()
+                    && !{
+                        let scope = self.cull_scope(mp);
+                        self.hold_back(scope, child)
                     }
-                    return Ok(());
-                }
-                let before = match self.nodes[parent as usize].list.as_ref() {
-                    // Below the sticky cells of a list in its parent's
-                    // viewport, which stay on top.
-                    Some(list) if list.parent && !list.sent_sticky.is_empty() => {
-                        self.below_sticky(parent, child)
+                {
+                    self.ensure_created(child);
+                    if mp == parent && !self.has_contents_child(mp) {
+                        self.note_created_child(mp, child, pos);
                     }
-                    _ => self.native_before_at(parent, child, pos),
-                };
-                // By the nodes' own ids (the ops may name an alias).
-                self.mount.push(MountItem::Insert {
-                    parent: self.nodes[parent as usize].id,
-                    child: self.nodes[child as usize].id,
-                    before,
-                });
-                if let Some(root) = self.nodes[child as usize].root.as_mut() {
-                    root.held = false;
+                    if self.hold_hidden_modal(child) {
+                        if was_attached {
+                            self.mount.push(MountItem::Remove {
+                                id: self.nodes[child as usize].id,
+                            });
+                        }
+                        return Ok(());
+                    }
+                    let before = match self.nodes[mp as usize].list.as_ref() {
+                        // Below the sticky cells of a list in its parent's
+                        // viewport, which stay on top.
+                        Some(list) if list.parent && !list.sent_sticky.is_empty() => {
+                            self.below_sticky(mp, child)
+                        }
+                        _ if mp == parent && !self.has_contents_child(mp) => {
+                            self.native_before_at(parent, child, pos)
+                        }
+                        _ => self.native_before(mp, child),
+                    };
+                    // By the nodes' own ids (the ops may name an alias).
+                    self.mount.push(MountItem::Insert {
+                        parent: self.nodes[mp as usize].id,
+                        child: self.nodes[child as usize].id,
+                        before,
+                    });
+                    if let Some(root) = self.nodes[child as usize].root.as_mut() {
+                        root.held = false;
+                    }
                 }
             }
         }
@@ -10378,14 +10405,30 @@ impl<M: TextEngine> Core<M> {
                 .root
                 .as_mut()
                 .is_some_and(|r| std::mem::take(&mut r.held));
+            let old_mp = self.mount_parent_of(parent);
             if emit_remove
-                && created
-                && !held
-                && self.nodes[parent as usize].created
-                && !self.nodes[key as usize].is_overlay()
+                && let Some(omp) = old_mp
+                && self.nodes[omp as usize].created
             {
-                self.mount.push(MountItem::Remove { id });
-                self.note_restructured(parent);
+                if self.nodes[key as usize].contents_active {
+                    let mut flat = Vec::new();
+                    self.collect_flat_children(key, &mut flat);
+                    let mut removed_any = false;
+                    for d in flat {
+                        let dn = &self.nodes[d as usize];
+                        let d_held = dn.root.as_ref().is_some_and(|r| r.held);
+                        if dn.created && !d_held && !dn.is_overlay() {
+                            self.mount.push(MountItem::Remove { id: dn.id });
+                            removed_any = true;
+                        }
+                    }
+                    if removed_any {
+                        self.note_restructured(omp);
+                    }
+                } else if created && !held && !self.nodes[key as usize].is_overlay() {
+                    self.mount.push(MountItem::Remove { id });
+                    self.note_restructured(omp);
+                }
             }
         }
     }
@@ -10651,6 +10694,9 @@ impl<M: TextEngine> Core<M> {
             // it.
             self.focus_moved = true;
         }
+        if node.contents_active {
+            self.contents_count -= 1;
+        }
         if let Some(layout) = node.layout {
             self.layout.remove(layout);
         }
@@ -10724,10 +10770,11 @@ impl<M: TextEngine> Core<M> {
         for i in 0..self.roots.len() {
             let key = self.roots[i];
             let node = &self.nodes[key as usize];
-            let parent = node.parent;
+            let Some(parent) = self.mount_parent(key) else {
+                continue;
+            };
             if node.kind != Kind::Modal
                 || !node.created
-                || parent == NO_KEY
                 || !self.nodes[parent as usize].created
                 // A window of the app's own is no dialog in a view.
                 || self.window_ids.values().any(|(root, _)| *root == node.id)
@@ -10741,12 +10788,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             if shown {
-                let pos = self.nodes[parent as usize]
-                    .children
-                    .iter()
-                    .position(|&c| c == key)
-                    .expect("child of parent");
-                let before = self.native_before_at(parent, key, pos);
+                let before = self.native_before(parent, key);
                 self.mount.push(MountItem::Insert {
                     parent: self.nodes[parent as usize].id,
                     child: id,
@@ -11122,13 +11164,301 @@ impl<M: TextEngine> Core<M> {
         false
     }
 
+    /// The nearest non-`display: contents` ancestor starting at `key` itself.
+    pub(super) fn mount_parent_of(&self, mut key: Key) -> Option<Key> {
+        while key != NO_KEY && self.nodes[key as usize].contents_active {
+            key = self.nodes[key as usize].parent;
+        }
+        (key != NO_KEY).then_some(key)
+    }
+
+    /// The nearest non-`display: contents` ancestor strictly above `key`.
+    pub(super) fn mount_parent(&self, key: Key) -> Option<Key> {
+        let parent = self.nodes[key as usize].parent;
+        if parent == NO_KEY {
+            None
+        } else {
+            self.mount_parent_of(parent)
+        }
+    }
+
+    /// Whether `parent` has any direct `display: contents` child.
+    pub(super) fn has_contents_child(&self, parent: Key) -> bool {
+        self.contents_count > 0
+            && self.nodes[parent as usize]
+                .children
+                .iter()
+                .any(|&c| self.nodes[c as usize].contents_active)
+    }
+
+    /// Collects the non-`display: contents` children under `parent` in tree
+    /// order, recursively flattening through nested `display: contents` nodes.
+    pub(super) fn collect_flat_children(&self, parent: Key, out: &mut Vec<Key>) {
+        for &c in &self.nodes[parent as usize].children {
+            if self.nodes[c as usize].contents_active {
+                self.collect_flat_children(c, out);
+            } else {
+                out.push(c);
+            }
+        }
+    }
+
+    /// Bounding-box union of all visible non-`display: contents` descendants of
+    /// `key` in its nearest non-contents ancestor's coordinate space.
+    pub(super) fn contents_union_frame(&self, key: Key) -> Bounds<Points> {
+        fn extend_union<M: TextEngine>(
+            core: &Core<M>,
+            parent: Key,
+            bounds: &mut Option<(f32, f32, f32, f32)>,
+        ) {
+            for &c in &core.nodes[parent as usize].children {
+                let child = &core.nodes[c as usize];
+                if child.is_layout_root() || child.is_overlay() || child.inline {
+                    continue;
+                }
+                if child.contents_active {
+                    extend_union(core, c, bounds);
+                    continue;
+                }
+                let Some(layout) = child.layout else {
+                    continue;
+                };
+                if core.layout.displays_none(layout) || !measure::valid(&child.frame) {
+                    continue;
+                }
+                let f = child.frame;
+                let (x0, y0) = (f.origin.x.0, f.origin.y.0);
+                let (x1, y1) = (x0 + f.size.width.0, y0 + f.size.height.0);
+                *bounds = Some(match *bounds {
+                    Some((bx0, by0, bx1, by1)) => {
+                        (bx0.min(x0), by0.min(y0), bx1.max(x1), by1.max(y1))
+                    }
+                    None => (x0, y0, x1, y1),
+                });
+            }
+        }
+        let mut bounds = None;
+        extend_union(self, key, &mut bounds);
+        match bounds {
+            Some((x0, y0, x1, y1)) => rect(x0, y0, x1 - x0, y1 - y0),
+            None => Bounds::default(),
+        }
+    }
+
+    /// Mounts all flattened non-contents children of `subtree` into created
+    /// `mp`, preserving exact tree + `zIndex` order by inserting in descending
+    /// `(stack_rank, flat_pos)` order so every `before` anchor is already in
+    /// `mp`.
+    fn mount_flat_into(&mut self, mp: Key, subtree: Key) {
+        self.queue_overlays_in(subtree, false);
+        let mut flat_sub = Vec::new();
+        self.collect_flat_children(subtree, &mut flat_sub);
+        if flat_sub.is_empty() {
+            return;
+        }
+        let mut flat_all = Vec::new();
+        self.collect_flat_children(mp, &mut flat_all);
+        let mut ranked: Vec<((i32, bool), usize, Key)> = flat_sub
+            .into_iter()
+            .filter_map(|c| {
+                let pos = flat_all.iter().position(|&k| k == c)?;
+                let rank = self.nodes[c as usize].stack_rank();
+                Some((rank, pos, c))
+            })
+            .collect();
+        ranked.sort_by_key(|&(rank, pos, _)| (rank, pos));
+        let scope = self.cull_scope(mp);
+        let mp_id = self.nodes[mp as usize].id;
+        for &(_, _, child) in ranked.iter().rev() {
+            let c = &self.nodes[child as usize];
+            if c.layout.is_none() || c.is_overlay() {
+                continue;
+            }
+            if !c.created && self.hold_back(scope, child) {
+                continue;
+            }
+            self.ensure_created(child);
+            if self.hold_hidden_modal(child) {
+                continue;
+            }
+            let before = self.native_before(mp, child);
+            let child_id = self.nodes[child as usize].id;
+            self.mount.push(MountItem::Insert {
+                parent: mp_id,
+                child: child_id,
+                before,
+            });
+            if let Some(root) = self.nodes[child as usize].root.as_mut() {
+                root.held = false;
+            }
+        }
+    }
+
+    /// Synchronizes `key`'s active `display: contents` state with its style
+    /// and node kind, updating `LayoutTree` and reparenting native children
+    /// cleanly across `Flex <-> Contents <-> None` transitions.
+    pub(super) fn sync_display_contents(&mut self, key: Key, wants_contents: bool) {
+        self.nodes[key as usize].wants_contents = wants_contents;
+        let node = &self.nodes[key as usize];
+        let now_contents = wants_contents
+            && key != self.root
+            && node.kind == Kind::View
+            && !node.is_layout_root()
+            && !node.is_overlay()
+            && !node.inline
+            && node.layout.is_some();
+        let was_contents = node.contents_active;
+        if was_contents == now_contents {
+            return;
+        }
+        let layout = node.layout.expect("view has layout");
+        let id = node.id;
+        let was_created = node.created;
+        let was_culled = node.culled;
+        self.nodes[key as usize].contents_active = now_contents;
+        if now_contents {
+            self.contents_count += 1;
+        } else {
+            self.contents_count -= 1;
+        }
+        self.layout.set_contents(layout, now_contents);
+        self.needs_layout = true;
+        self.dirty_overlays();
+        self.tree_order_changed |= self.track_tree_order;
+        self.tab_places_stale = true;
+        // Clear cached emission metadata on flattened children so their frames
+        // re-emit in the new parent coordinate space.
+        let mut flat = Vec::new();
+        self.collect_flat_children(key, &mut flat);
+        for &child in &flat {
+            self.nodes[child as usize].emitted = None;
+            if let Some(cl) = self.nodes[child as usize].layout {
+                self.layout.mark_stale(cl);
+            }
+        }
+        self.nodes[key as usize].emitted = None;
+        let mp = self.mount_parent(key);
+        let mp_created = mp.is_some_and(|m| self.nodes[m as usize].created);
+        if now_contents {
+            // Transitioning to `display: contents`: reparent any mounted
+            // descendants directly into `mp`, then remove/delete `key`'s own
+            // native view.
+            if was_created {
+                if let Some(mp) = mp
+                    && mp_created
+                {
+                    self.mount_flat_into(mp, key);
+                } else {
+                    for &child in &flat {
+                        let cn = &self.nodes[child as usize];
+                        if cn.created && !cn.is_overlay() {
+                            self.mount.push(MountItem::Remove { id: cn.id });
+                        }
+                    }
+                }
+                self.nodes[key as usize].created = false;
+                self.nodes[key as usize].culled = false;
+                self.mount.push(MountItem::Delete { id });
+                if let Some(mp) = mp
+                    && mp_created
+                {
+                    self.note_restructured(mp);
+                }
+            } else if let Some(mp) = mp
+                && mp_created
+                && !was_culled
+            {
+                self.mount_flat_into(mp, key);
+                self.note_restructured(mp);
+            }
+        } else {
+            // Transitioning out of `display: contents`: detach mounted
+            // descendants from `mp`, create `key`'s native view (which adopts
+            // those descendants in order), and insert `key` into `mp`.
+            if let Some(mp) = mp
+                && mp_created
+            {
+                for &child in &flat {
+                    let cn = &self.nodes[child as usize];
+                    let held = cn.root.as_ref().is_some_and(|r| r.held);
+                    if cn.created && !held && !cn.is_overlay() {
+                        self.mount.push(MountItem::Remove { id: cn.id });
+                    }
+                }
+                let scope = self.cull_scope(mp);
+                if !self.hold_back(scope, key) {
+                    self.ensure_created(key);
+                    if !self.hold_hidden_modal(key) {
+                        let before = self.native_before(mp, key);
+                        self.mount.push(MountItem::Insert {
+                            parent: self.nodes[mp as usize].id,
+                            child: id,
+                            before,
+                        });
+                    }
+                }
+                self.note_restructured(mp);
+            }
+        }
+    }
+
     /// The native sibling `child` goes below: native views are stacked by
     /// `zIndex`, then in tree order.
     fn native_before(&mut self, parent: Key, child: Key) -> Option<NodeId> {
         self.flush_detached_node(parent);
+        if self.has_contents_child(parent) {
+            let mut flat = Vec::new();
+            self.collect_flat_children(parent, &mut flat);
+            let pos = flat.iter().position(|&c| c == child)?;
+            return self.native_before_flat(parent, &flat, child, pos);
+        }
         let (pos, looked) = position_from_ends(&self.nodes[parent as usize].children, &child)?;
         self.placing(looked);
         self.native_before_at(parent, child, pos)
+    }
+
+    /// Flat sibling placement used when `parent` has `display: contents`
+    /// descendants whose native views are flattened directly into `parent`.
+    fn native_before_flat(
+        &self,
+        parent: Key,
+        children: &[Key],
+        child: Key,
+        pos: usize,
+    ) -> Option<NodeId> {
+        let z = self.nodes[child as usize].stack_rank();
+        let in_parent = !self.nodes[child as usize].kind.is_root();
+        let anchors = |n: &Node| {
+            n.created
+                && !n.contents_active
+                && n.layout.is_some()
+                && !n.is_overlay()
+                && !(n.kind.is_root() && (in_parent || n.root.as_ref().is_some_and(|r| r.held)))
+        };
+        let mut best: Option<((i32, bool), NodeId)> = None;
+        for (i, &c) in children.iter().enumerate() {
+            if c == child {
+                continue;
+            }
+            self.placing(1);
+            let n = &self.nodes[c as usize];
+            if !anchors(n) {
+                continue;
+            }
+            let rank = n.stack_rank();
+            let after = rank > z || (rank == z && i > pos);
+            if after && best.is_none_or(|(b, _)| rank < b) {
+                best = Some((rank, n.id));
+            }
+        }
+        if let Some((_, id)) = best {
+            return Some(id);
+        }
+        if !self.overlay_state.shown_overlays.is_empty() {
+            self.first_overlay_in(parent)
+        } else {
+            None
+        }
     }
 
     /// [`Self::native_before`] for `child` at `pos` among its siblings.
@@ -11139,6 +11469,9 @@ impl<M: TextEngine> Core<M> {
     /// that sibling is not among the parent's native subviews, so the
     /// platform would add the view on top of the others instead.
     fn native_before_at(&mut self, parent: Key, child: Key, pos: usize) -> Option<NodeId> {
+        if self.has_contents_child(parent) {
+            return self.native_before(parent, child);
+        }
         self.native_before_at_hint(parent, child, pos, None)
     }
 
@@ -11155,10 +11488,14 @@ impl<M: TextEngine> Core<M> {
         next_anchor: Option<&mut Option<Option<usize>>>,
     ) -> Option<NodeId> {
         self.flush_detached_node(parent);
+        if self.has_contents_child(parent) {
+            return self.native_before(parent, child);
+        }
         let z = self.nodes[child as usize].stack_rank();
         let in_parent = !self.nodes[child as usize].kind.is_root();
         let anchors = |n: &Node| {
             n.created
+                && !n.contents_active
                 && n.layout.is_some()
                 && !n.is_overlay()
                 && !(n.kind.is_root() && (in_parent || n.root.as_ref().is_some_and(|r| r.held)))
@@ -11294,6 +11631,7 @@ impl<M: TextEngine> Core<M> {
         }
         let anchors = |n: &Node| {
             n.created
+                && !n.contents_active
                 && n.layout.is_some()
                 && !n.is_overlay()
                 && !(n.kind.is_root() && (in_parent || n.root.as_ref().is_some_and(|r| r.held)))
@@ -11477,15 +11815,18 @@ impl<M: TextEngine> Core<M> {
     fn restack(&mut self, key: Key) {
         self.sync_rank(key, None);
         let node = &self.nodes[key as usize];
-        let (parent, id) = (node.parent, node.id);
-        if parent == NO_KEY
-            || !node.created
+        let id = node.id;
+        if !node.created
+            || node.contents_active
             || node.layout.is_none()
             || node.inline
             || node.is_overlay()
         {
             return;
         }
+        let Some(parent) = self.mount_parent(key) else {
+            return;
+        };
         let p = &self.nodes[parent as usize];
         if !p.created || p.list.is_some() {
             return;
@@ -11618,6 +11959,8 @@ impl<M: TextEngine> Core<M> {
         // Other elements inside text are not supported; they are ignored. A
         // watched span changing its inline context can change the block that
         // listens for its hint.
+        let wants_contents = self.nodes[key as usize].wants_contents;
+        self.sync_display_contents(key, wants_contents);
         let node = &self.nodes[key as usize];
         let id = node.id;
         if node.subtree_overlays > 0 || node.overlay_watched & overlay::watch::HINT != 0 {
@@ -11631,7 +11974,7 @@ impl<M: TextEngine> Core<M> {
     fn ensure_created(&mut self, key: Key) {
         let has_attachments = self.attachment_blocks.contains(&key);
         let node = &mut self.nodes[key as usize];
-        if node.created || node.layout.is_none() {
+        if node.created || node.contents_active || node.layout.is_none() {
             return;
         }
         let was_opaque_overlay = node.is_overlay();
@@ -11788,19 +12131,29 @@ impl<M: TextEngine> Core<M> {
         }
         // Bottom to top: by `zIndex`, then in order.
         self.flush_detached_node(key);
-        let has_ranked = self.nodes[key as usize].has_ranked_children();
-        let children = std::mem::take(&mut self.nodes[key as usize].children);
-        // Children far down a scroll view's content wait (`cull.rs`).
-        let scope = self.cull_scope(key);
-        let mut created_end = 0u32;
-        if !has_ranked {
-            for (idx, &child) in children.iter().enumerate() {
+        let has_contents = self.has_contents_child(key);
+        if has_contents {
+            // Queue overlays inside any `display: contents` subtrees.
+            let mut stack = self.nodes[key as usize].children.clone();
+            while let Some(c) = stack.pop() {
+                if self.nodes[c as usize].contents_active {
+                    self.queue_overlays_in(c, false);
+                    stack.extend_from_slice(&self.nodes[c as usize].children);
+                }
+            }
+            let mut children = Vec::new();
+            self.collect_flat_children(key, &mut children);
+            if children
+                .iter()
+                .any(|&c| self.nodes[c as usize].stack_rank() != (0, false))
+            {
+                children.sort_by_key(|&c| self.nodes[c as usize].stack_rank());
+            }
+            let scope = self.cull_scope(key);
+            for &child in &children {
                 let c = &self.nodes[child as usize];
                 if c.layout.is_some() && !c.is_overlay() && !self.hold_back(scope, child) {
                     self.ensure_created(child);
-                    if self.nodes[child as usize].created {
-                        created_end = idx as u32 + 1;
-                    }
                     if self.hold_hidden_modal(child) {
                         continue;
                     }
@@ -11813,31 +12166,57 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         } else {
-            let mut ordered: Vec<(usize, Key)> = children.iter().copied().enumerate().collect();
-            ordered.sort_by_key(|&(_, c)| self.nodes[c as usize].stack_rank());
-            for (idx, child) in ordered {
-                let c = &self.nodes[child as usize];
-                if c.layout.is_some() && !c.is_overlay() && !self.hold_back(scope, child) {
-                    self.ensure_created(child);
+            let has_ranked = self.nodes[key as usize].has_ranked_children();
+            let children = std::mem::take(&mut self.nodes[key as usize].children);
+            // Children far down a scroll view's content wait (`cull.rs`).
+            let scope = self.cull_scope(key);
+            let mut created_end = 0u32;
+            if !has_ranked {
+                for (idx, &child) in children.iter().enumerate() {
                     let c = &self.nodes[child as usize];
-                    if c.created && c.stack_rank() == (0, false) {
-                        created_end = created_end.max(idx as u32 + 1);
+                    if c.layout.is_some() && !c.is_overlay() && !self.hold_back(scope, child) {
+                        self.ensure_created(child);
+                        if self.nodes[child as usize].created {
+                            created_end = idx as u32 + 1;
+                        }
+                        if self.hold_hidden_modal(child) {
+                            continue;
+                        }
+                        let child_id = self.nodes[child as usize].id;
+                        self.mount.push(MountItem::Insert {
+                            parent: id,
+                            child: child_id,
+                            before: None,
+                        });
                     }
-                    if self.hold_hidden_modal(child) {
-                        continue;
+                }
+            } else {
+                let mut ordered: Vec<(usize, Key)> = children.iter().copied().enumerate().collect();
+                ordered.sort_by_key(|&(_, c)| self.nodes[c as usize].stack_rank());
+                for (idx, child) in ordered {
+                    let c = &self.nodes[child as usize];
+                    if c.layout.is_some() && !c.is_overlay() && !self.hold_back(scope, child) {
+                        self.ensure_created(child);
+                        let c = &self.nodes[child as usize];
+                        if c.created && c.stack_rank() == (0, false) {
+                            created_end = created_end.max(idx as u32 + 1);
+                        }
+                        if self.hold_hidden_modal(child) {
+                            continue;
+                        }
+                        let child_id = self.nodes[child as usize].id;
+                        self.mount.push(MountItem::Insert {
+                            parent: id,
+                            child: child_id,
+                            before: None,
+                        });
                     }
-                    let child_id = self.nodes[child as usize].id;
-                    self.mount.push(MountItem::Insert {
-                        parent: id,
-                        child: child_id,
-                        before: None,
-                    });
                 }
             }
+            let node = &mut self.nodes[key as usize];
+            node.children = children;
+            node.created_end = created_end;
         }
-        let node = &mut self.nodes[key as usize];
-        node.children = children;
-        node.created_end = created_end;
     }
 
     /// Resets what `key`'s native view was last sent and returns what a new
@@ -13312,7 +13691,10 @@ impl<M: TextEngine> Core<M> {
         for id in old {
             let Ok(k) = self.key(id) else { continue };
             let n = &self.nodes[k as usize];
-            let moved = n.parent != NO_KEY && !n.inline && self.nodes[n.parent as usize].created;
+            let moved = !n.inline
+                && self
+                    .mount_parent(k)
+                    .is_some_and(|mp| self.nodes[mp as usize].created);
             if n.created && !moved && self.attachment_block(k).is_none() {
                 self.mount.push(MountItem::Remove { id });
             }
@@ -13417,18 +13799,18 @@ impl<M: TextEngine> Core<M> {
     /// sum is the same to the last bit of an `f32` (an edge at x.5 rounds
     /// one way or the other on it).
     fn positioning_parent(&self, layout: LayoutId) -> Option<LayoutId> {
-        let mut parent = self.layout.parent(layout)?;
+        let mut parent = self.layout.non_contents_parent(layout)?;
         match self.layout.style(layout).position {
             Position::Absolute => {
                 while !self.layout.style(parent).position.is_positioned() {
-                    let Some(above) = self.layout.parent(parent) else {
+                    let Some(above) = self.layout.non_contents_parent(parent) else {
                         break;
                     };
                     parent = above;
                 }
             }
             Position::Fixed => {
-                while let Some(above) = self.layout.parent(parent) {
+                while let Some(above) = self.layout.non_contents_parent(parent) {
                     parent = above;
                 }
             }
@@ -13666,7 +14048,7 @@ impl<M: TextEngine> Core<M> {
                 };
                 return (inset - y).max(0.0);
             }
-            if !n.frame.origin.y.0.is_nan() {
+            if !n.contents_active && !n.frame.origin.y.0.is_nan() {
                 y += n.frame.origin.y.0;
             }
             if n.parent == NO_KEY {
@@ -14670,7 +15052,7 @@ impl<M: TextEngine> Core<M> {
             || (position == Position::Absolute
                 && !self
                     .layout
-                    .parent(layout)
+                    .non_contents_parent(layout)
                     .is_some_and(|p| self.layout.style(p).position.is_positioned()));
         let containing = if escaping {
             self.containing_origin(layout)
@@ -14713,7 +15095,7 @@ impl<M: TextEngine> Core<M> {
         let hidden = parent != NO_KEY && self.displays_none(parent);
         let origin = self.nodes[key as usize]
             .layout
-            .and_then(|l| self.layout.parent(l))
+            .and_then(|l| self.layout.non_contents_parent(l))
             .map_or(Origin::default(), |parent| self.box_origin(parent));
         self.emit_frames_in(key, hidden, origin);
     }
@@ -14733,6 +15115,37 @@ impl<M: TextEngine> Core<M> {
     fn emit_frames_in(&mut self, key: Key, hidden: bool, origin: Origin) {
         let node = &self.nodes[key as usize];
         let Some(layout) = node.layout else { return };
+        if node.contents_active {
+            // A `display: contents` node has no native view or box of its own:
+            // pass the nearest non-contents ancestor's `origin` straight
+            // through to its children and store the union of visible
+            // descendants' frames as its logical frame (for `dev_tree` and
+            // `measure()`).
+            self.layout.emitted(layout);
+            let children = std::mem::take(&mut self.nodes[key as usize].children);
+            let mut escapes = false;
+            for &child in &children {
+                if !self.nodes[child as usize].is_layout_root() {
+                    self.emit_frames_in(child, hidden, origin);
+                    escapes |= self.nodes[child as usize].escapes;
+                }
+            }
+            self.nodes[key as usize].children = children;
+            let union = if hidden {
+                Bounds::default()
+            } else {
+                self.contents_union_frame(key)
+            };
+            let ratio = self.frame_ratio();
+            let node = &mut self.nodes[key as usize];
+            if node.frame != union {
+                node.frame = union;
+                self.cull_epoch += 1;
+            }
+            node.escapes = escapes;
+            node.emitted = Some((origin, ratio));
+            return;
+        }
         if !node.created {
             if node.culled {
                 self.cull_frames_in(key, hidden, origin);
@@ -14821,7 +15234,7 @@ impl<M: TextEngine> Core<M> {
         if self.nodes[key as usize].rare().follow.is_some() {
             // Its frame along the main axis is the element's it follows,
             // laid out by now or not: placed once every frame is out.
-            let column = self.layout.parent(layout).is_some_and(|p| {
+            let column = self.layout.non_contents_parent(layout).is_some_and(|p| {
                 let style = self.layout.style(p);
                 style.display == taffy::Display::Flex
                     && matches!(
@@ -15694,9 +16107,14 @@ impl<M: TextEngine> Core<M> {
                 let children = std::mem::take(&mut this.nodes[cell as usize].children);
                 for &child in &children {
                     if waits {
-                        let node = &mut this.nodes[child as usize];
-                        if !node.created && !node.is_layout_root() {
-                            node.culled = true;
+                        let mut stack = vec![child];
+                        while let Some(c) = stack.pop() {
+                            let node = &mut this.nodes[c as usize];
+                            if node.contents_active {
+                                stack.extend_from_slice(&node.children);
+                            } else if !node.created && !node.is_layout_root() {
+                                node.culled = true;
+                            }
                         }
                     }
                     this.emit_frames(child);
@@ -17563,6 +17981,7 @@ struct StyleRecord<L, V, X> {
     perspective: Option<Points>,
     object_fit: Option<ResizeMode>,
     wants_fixed: bool,
+    display_contents: bool,
     env: crate::style::EnvEdges,
     z_index: i32,
     vertical_align: crate::style::VerticalAlign,

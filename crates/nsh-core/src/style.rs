@@ -6,9 +6,42 @@ use std::{
 
 use ordered_float::OrderedFloat;
 use taffy::{
-    AlignContent, AlignItems, Dimension, Display, FlexDirection, FlexWrap, LengthPercentage,
+    AlignContent, AlignItems, Dimension, FlexDirection, FlexWrap, LengthPercentage,
     LengthPercentageAuto, Position,
 };
+
+/// CSS `display` modes supported by `nsh-core`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Display {
+    /// Block layout.
+    Block,
+    /// Block layout establishing a new block formatting context.
+    FlowRoot,
+    /// Flexbox layout (the default).
+    #[default]
+    Flex,
+    /// CSS Grid layout.
+    Grid,
+    /// Hidden: removed from layout and not rendered.
+    None,
+    /// Layout-transparent: the node generates no box of its own and its
+    /// children participate directly in the nearest non-contents ancestor's
+    /// layout and mount tree.
+    Contents,
+}
+
+impl Display {
+    #[inline]
+    pub(crate) const fn to_taffy(self) -> taffy::Display {
+        match self {
+            Display::Block => taffy::Display::Block,
+            Display::FlowRoot => taffy::Display::FlowRoot,
+            Display::Flex | Display::Contents => taffy::Display::Flex,
+            Display::Grid => taffy::Display::Grid,
+            Display::None => taffy::Display::None,
+        }
+    }
+}
 
 use crate::{
     css,
@@ -1953,6 +1986,9 @@ pub(crate) struct Pending {
     /// `position: "sticky"`: laid out as `relative`, its insets where it
     /// sticks in the viewport of the scroll view around it.
     pub(crate) sticky_position: bool,
+    /// `display: "contents"`: layout- and mount-transparent container whose
+    /// children participate directly in its nearest non-contents ancestor.
+    pub(crate) display_contents: bool,
     /// `animationDuration`.
     animation_duration: Option<f32>,
     /// `animationDelay`.
@@ -2252,7 +2288,7 @@ fn set_side<T>(rect: &mut taffy::Rect<T>, left: bool, value: T) {
 /// container. (`justifyContent`'s `normal` is already `flex-start` in
 /// flex containers.)
 pub(crate) fn resolve_normal_alignment(layout: &mut taffy::Style) {
-    if layout.display != Display::Grid && layout.align_content == AlignContent::NORMAL {
+    if layout.display != taffy::Display::Grid && layout.align_content == AlignContent::NORMAL {
         layout.align_content = AlignContent::FLEX_START;
     }
 }
@@ -2326,7 +2362,7 @@ impl Default for Style {
     /// React Native defaults, which differ from CSS (and taffy) defaults.
     fn default() -> Self {
         let layout = taffy::Style {
-            display: Display::Flex,
+            display: taffy::Display::Flex,
             position: Position::Relative,
             flex_direction: FlexDirection::Column,
             flex_shrink: 0.0,
@@ -2425,7 +2461,7 @@ macro_rules! style_keys {
 }
 
 style_keys! {
-    Display = "display": Layout "\"flex\" | \"grid\" | \"block\" | \"flow-root\" | \"none\"" "`flex` lays the children out in a row unless `flexDirection` (or a class) sets a direction, as in CSS; a view that sets no display lays them out in a column.",
+    Display = "display": Layout "\"flex\" | \"grid\" | \"block\" | \"flow-root\" | \"none\" | \"contents\"" "`flex` lays the children out in a row unless `flexDirection` (or a class) sets a direction, as in CSS; a view that sets no display lays them out in a column. `contents` makes the node layout-transparent so its children participate directly in its nearest non-contents ancestor.",
     BoxSizing = "boxSizing": Layout "\"border-box\" | \"content-box\"" "The box that width and height include.",
     Position = "position": Layout "\"relative\" | \"absolute\" | \"static\" | \"fixed\" | \"sticky\"" "`static` stays in flow and lets absolute descendants use the nearest positioned ancestor as their containing block. `fixed` lays an element out in its root view and mounts it above that root view's children. `sticky`: in the flow, and while its parent shows it stays `top` (in a horizontal scroll view `left`) from the start of the viewport of the scroll view around it, as far as the end of its parent's content box, or with `bottom` (`right`) at the viewport's end less the inset while its normal place is past it; it draws above its siblings of the same `zIndex`.",
     FlexDirection = "flexDirection": Layout "\"row\" | \"column\" | \"row-reverse\" | \"column-reverse\"",
@@ -3884,6 +3920,7 @@ impl StyleKey {
                 Some("block") => Display::Block,
                 Some("flow-root") => Display::FlowRoot,
                 Some("none") => Display::None,
+                Some("contents") => Display::Contents,
                 Some(_) => return Err(StyleError::InvalidValue),
             }),
             K::BoxSizing => PropertyValue::BoxSizing(match keyword(value)? {
@@ -4771,7 +4808,10 @@ impl Style {
         let l = &mut self.layout;
         match (key, value) {
             // Layout
-            (K::Display, V::Display(v)) => l.display = *v,
+            (K::Display, V::Display(v)) => {
+                self.pending.display_contents = *v == Display::Contents;
+                l.display = v.to_taffy();
+            }
             (K::BoxSizing, V::BoxSizing(v)) => l.box_sizing = *v,
             (K::Position, V::Position(position, fixed, sticky)) => {
                 l.position = *position;

@@ -45,6 +45,7 @@ pub mod keyboard;
 pub mod keymap;
 pub mod list_diff;
 pub mod log_file;
+mod lru;
 pub mod main_thread;
 pub mod mobile;
 mod mount;
@@ -176,7 +177,7 @@ pub use crate::{
         ViewProps,
     },
     style::{
-        BorderStyle, Borders, Color, CornerRadii, DecorationStyle, EllipsizeMode, EnvVar,
+        BorderStyle, Borders, Color, CornerRadii, DecorationStyle, Display, EllipsizeMode, EnvVar,
         FamilyName, FontFamily, FontFeatureSettings, FontSmoothing, FontVariant, GridTemplateValue,
         LineHeight, ObjectPosition, PaintStyle, PositionAxis, PropertyValue, Style, StyleDecl,
         StyleError, StyleKey, StylePatch, StyleValue, SvgPaint, TextAlign, TextBoxEdge,

@@ -290,7 +290,7 @@ fn place_beside(screen: RECT, size: (i32, i32)) -> (i32, i32) {
 
 /// Keeps `hwnd`, a window of the app's own not shown yet, out of sight: its
 /// styles now, and its place from its next position change on.
-fn keep(hwnd: HWND) {
+pub(crate) fn keep(hwnd: HWND) {
     let key = hwnd.0 as isize;
     KEPT.with_borrow_mut(|kept| {
         if !kept.contains(&key) {
@@ -451,18 +451,20 @@ fn run_retired_swap_gc() {
     }
 }
 
-/// A window [`tick`] reports: what it shows, its extra handles, and the
-/// live viewport it presents.
+/// A window [`tick`] reports: what it shows, its extra handles, the
+/// live viewport it presents, and any open `beyond_root` overlay popups.
 type Shown = (
     DesignWindow,
     Vec<(&'static str, u64)>,
     Option<core::DesignViewport>,
+    Vec<core::DesignPopup>,
 );
 
 /// Tells the tool what the app's windows show: those visible, with their
 /// handles (including their shared DirectComposition surface handle and
-/// owning process id once their swap chain exists), content sizes, and any
-/// cropped/scaled live viewport currently presented.
+/// owning process id once their swap chain exists), content sizes, any
+/// cropped/scaled live viewport currently presented, and any open
+/// `beyond_root` overlay popups.
 fn tick() {
     let mut shown: Vec<Shown> = Vec::new();
     let named: Vec<(String, NodeId)> =
@@ -485,11 +487,15 @@ fn tick() {
             // SAFETY: plain call.
             let _ = unsafe { GetClientRect(hwnd, &mut rect) };
             let s = scale(hwnd);
+            let reported_scale = crate::app_window::presented_scale_of(&surface, *root)
+                .map(f64::from)
+                .unwrap_or(s);
             let extra = match crate::app_window::shared_surface_of(&surface, *root) {
                 Some(h) => vec![("surface", h.0 as usize as u64), ("pid", pid)],
                 None => Vec::new(),
             };
             let viewport = crate::app_window::presented_viewport_of(&surface, *root);
+            let popups = crate::popup::design_popups_of(&surface, *root);
             shown.push((
                 DesignWindow {
                     id: id.clone(),
@@ -498,9 +504,11 @@ fn tick() {
                         nsh_core::geometry::Points((f64::from(rect.right - rect.left) / s) as f32),
                         nsh_core::geometry::Points((f64::from(rect.bottom - rect.top) / s) as f32),
                     ),
+                    scale: reported_scale,
                 },
                 extra,
                 viewport,
+                popups,
             ));
         }
     }
@@ -525,11 +533,11 @@ fn tick() {
         // SAFETY: a plain query; a handle that is no window answers false.
         set.retain(|&h| unsafe { IsWindow(Some(HWND(h as *mut _))) }.as_bool());
     }
-    let entries: Vec<core::ReportedWindow<'_>> = shown
+    let entries: Vec<core::ReportedWindowWithPopups<'_>> = shown
         .iter()
-        .map(|(w, extra, vp)| (w, extra.as_slice(), *vp))
+        .map(|(w, extra, vp, popups)| (w, extra.as_slice(), *vp, popups.as_slice()))
         .collect();
-    core::report_with_viewport(&entries);
+    core::report_with_viewport_and_popups(&entries);
 }
 
 fn set_window_live(id: &str, active: bool) {
@@ -565,7 +573,7 @@ fn set_window_live(id: &str, active: bool) {
     tick();
 }
 
-fn input(message: &Value) {
+pub(crate) fn input(message: &Value) {
     let Some((kind, body)) = core::INPUT
         .into_iter()
         .find_map(|kind| message.get(kind).map(|body| (kind, body)))
@@ -663,11 +671,12 @@ fn parse_viewport(body: &Value) -> Option<core::DesignViewport> {
 fn resize(hwnd: HWND, w: f32, h: f32) {
     let dpi = crate::window::dpi(hwnd);
     let s = dpi as f32 / 96.0;
+    let (pw, ph) = crate::window_state::content_pixels(w, h, s);
     let mut rect = RECT {
         left: 0,
         top: 0,
-        right: (w * s).round() as i32,
-        bottom: (h * s).round() as i32,
+        right: pw,
+        bottom: ph,
     };
     // SAFETY: plain calls on a window of this thread.
     unsafe {
@@ -953,6 +962,11 @@ mod tests {
             crate::app_window::shared_surface_of(&surface, mount_id).is_some(),
             "shared DirectComposition surface handle must exist synchronously after live: true"
         );
+        assert!(
+            crate::app_window::presented_scale_of(&surface, mount_id)
+                .is_some_and(|s| s > 0.0 && s.is_finite()),
+            "presented_scale_of must reflect the presented backing scale after live: true"
+        );
 
         // Apply a cropped live viewport while live, then transition to `active: false`.
         input(&serde_json::json!({
@@ -967,6 +981,11 @@ mod tests {
             LPARAM(0),
         );
         assert!(crate::app_window::presented_viewport_of(&surface, mount_id).is_some());
+        assert_eq!(
+            crate::app_window::presented_scale_of(&surface, mount_id),
+            Some(2.0),
+            "presented_scale_of must track the viewport rasterization scale"
+        );
 
         input(&serde_json::json!({ "live": { "id": "mounted", "active": false } }));
         assert!(!is_window_live(core::MOUNT_WINDOW));
@@ -987,6 +1006,10 @@ mod tests {
         assert!(
             crate::app_window::presented_viewport_of(&surface, mount_id).is_none(),
             "cropped design viewport must clear on live: false"
+        );
+        assert!(
+            crate::app_window::presented_scale_of(&surface, mount_id).is_none(),
+            "presented scale must clear on live: false"
         );
 
         crate::app_window::close_all(&surface);

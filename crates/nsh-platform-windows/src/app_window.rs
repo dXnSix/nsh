@@ -123,6 +123,10 @@ pub(crate) struct AppWindow {
     /// The cropped/scaled live viewport actually presented in the swap chain.
     #[cfg(feature = "dev")]
     presented_viewport: Cell<Option<nsh_core::runtime::design::DesignViewport>>,
+    /// The backing pixels-per-point scale actually presented in the swap chain
+    /// (`0.0` before a frame has presented or after deactivation).
+    #[cfg(feature = "dev")]
+    presented_scale: Cell<f32>,
     /// Recently replaced design-mode swap chains kept alive briefly so a
     /// design tool can swap to the new shared handle + viewport transform in
     /// one atomic DirectComposition commit without seeing the old surface go
@@ -258,6 +262,15 @@ pub(crate) fn presented_viewport_of(
     id: NodeId,
 ) -> Option<nsh_core::runtime::design::DesignViewport> {
     get(surface, id).and_then(|w| w.presented_viewport.get())
+}
+
+/// The backing pixels-per-point scale currently presented in the swap chain of
+/// the window showing dialog root `id` (design mode), if a frame has presented.
+#[cfg(feature = "dev")]
+pub(crate) fn presented_scale_of(surface: &Surface, id: NodeId) -> Option<f32> {
+    get(surface, id)
+        .map(|w| w.presented_scale.get())
+        .filter(|&s| s > 0.0 && s.is_finite())
 }
 
 /// How long a replaced design-mode swap chain is kept alive so the design tool
@@ -983,6 +996,8 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         #[cfg(feature = "dev")]
         presented_viewport: Cell::new(None),
         #[cfg(feature = "dev")]
+        presented_scale: Cell::new(0.0),
+        #[cfg(feature = "dev")]
         retired_swaps: RefCell::new(std::collections::VecDeque::new()),
         prepared_size: Cell::new(None),
         invalid: Cell::new(false),
@@ -1344,6 +1359,8 @@ fn release_surface(window: &AppWindow) {
     crate::surface::cancel_retry(window.hwnd, &window.retry_count, &window.retry_armed);
     crate::render::clear_subtree_motion_caches(&window.view);
     window.prepared_size.set(None);
+    #[cfg(feature = "dev")]
+    window.presented_scale.set(0.0);
     window.damage.whole();
     window.invalid.set(false);
 }
@@ -1554,6 +1571,9 @@ pub(crate) fn activate_design_live(surface: &Rc<Surface>, id: NodeId) {
     // Show the HWND (`SW_SHOWNOACTIVATE`) strictly while live and uncloak it.
     crate::window::show(window.hwnd);
     crate::gfx::set_cloaked(window.hwnd, false);
+    // Tell the core the live design window's virtual overlay room at once so
+    // anchored overlays (`<Select>`, popovers, menus) may open beyond its bounds.
+    crate::popup::window_moved(surface);
     if let Ok(swap) = window.swap.try_borrow()
         && let Some(chain) = swap.as_ref()
     {
@@ -1582,8 +1602,11 @@ pub(crate) fn deactivate_design_live(surface: &Rc<Surface>, id: NodeId) {
     // SAFETY: plain hide on a window of this thread; clears `WS_VISIBLE` so
     // DWM drops the window from active visible desktop tracking while idle.
     let _ = unsafe { ShowWindow(window.hwnd, SW_HIDE) };
+    // Close any open `beyond_root` popups and clear this root's overlay area.
+    crate::popup::window_moved(surface);
     let _ = window.viewport.take();
     let _ = window.presented_viewport.take();
+    window.presented_scale.set(0.0);
     if let Ok(mut swap) = window.swap.try_borrow_mut()
         && let Some(old) = swap.take()
         && old.shared_handle().is_some()
@@ -1752,13 +1775,14 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
                     scale: vp.scale,
                 });
                 let vp_changed = window.presented_viewport.replace(actual) != actual;
+                let scale_changed = window.presented_scale.replace(scale) != scale;
                 let now_shared = window
                     .swap
                     .borrow()
                     .as_ref()
                     .and_then(|s| s.shared_handle());
                 let shared_changed = now_shared != prev_shared && now_shared.is_some();
-                if (vp_changed || shared_changed) && crate::design::active() {
+                if (vp_changed || scale_changed || shared_changed) && crate::design::active() {
                     crate::design::report_now();
                 }
             }
@@ -2316,6 +2340,8 @@ mod tests {
             #[cfg(feature = "dev")]
             presented_viewport: Cell::new(None),
             #[cfg(feature = "dev")]
+            presented_scale: Cell::new(0.0),
+            #[cfg(feature = "dev")]
             retired_swaps: RefCell::new(std::collections::VecDeque::new()),
             prepared_size: Cell::new(None),
             invalid: Cell::new(false),
@@ -2405,6 +2431,8 @@ mod tests {
                 viewport: Cell::new(None),
                 #[cfg(feature = "dev")]
                 presented_viewport: Cell::new(None),
+                #[cfg(feature = "dev")]
+                presented_scale: Cell::new(0.0),
                 #[cfg(feature = "dev")]
                 retired_swaps: RefCell::default(),
                 target_scale: Cell::new(0.0),
@@ -2640,6 +2668,8 @@ mod tests {
             #[cfg(feature = "dev")]
             presented_viewport: Cell::new(None),
             #[cfg(feature = "dev")]
+            presented_scale: Cell::new(0.0),
+            #[cfg(feature = "dev")]
             retired_swaps: RefCell::default(),
             prepared_size: Cell::new(None),
             invalid: Cell::new(false),
@@ -2702,6 +2732,8 @@ mod tests {
             viewport: Cell::new(None),
             #[cfg(feature = "dev")]
             presented_viewport: Cell::new(None),
+            #[cfg(feature = "dev")]
+            presented_scale: Cell::new(0.0),
             #[cfg(feature = "dev")]
             retired_swaps: RefCell::default(),
             prepared_size: Cell::new(None),
@@ -3671,6 +3703,8 @@ mod tests {
             viewport: Cell::new(None),
             #[cfg(feature = "dev")]
             presented_viewport: Cell::new(None),
+            #[cfg(feature = "dev")]
+            presented_scale: Cell::new(0.0),
             #[cfg(feature = "dev")]
             retired_swaps: RefCell::default(),
             prepared_size: Cell::new(None),

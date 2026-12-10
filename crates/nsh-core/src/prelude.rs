@@ -62,6 +62,7 @@ pub use crate::element::{
     DialogCloser,
     DialogReply,
     DiffClamp,
+    Display,
     EaseMode,
     // Native animation values.
     Easing,

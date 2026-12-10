@@ -1819,7 +1819,7 @@ pub trait Styled: Sized {
         let s = self.style();
         s.value(
             StyleKey::Display,
-            PropertyValue::Display(taffy::Display::Flex),
+            PropertyValue::Display(crate::Display::Flex),
         );
         s.push(Declaration::Default(
             StyleKey::FlexDirection,
@@ -1832,8 +1832,27 @@ pub trait Styled: Sized {
     fn grid(mut self) -> Self {
         self.style().value(
             StyleKey::Display,
-            PropertyValue::Display(taffy::Display::Grid),
+            PropertyValue::Display(crate::Display::Grid),
         );
+        self
+    }
+
+    /// Layout-transparent (`display: contents`, Tailwind's `contents`): the
+    /// node generates no box of its own and its children participate directly
+    /// in the nearest non-contents ancestor's layout and mount tree.
+    fn contents(mut self) -> Self {
+        self.style().value(
+            StyleKey::Display,
+            PropertyValue::Display(crate::Display::Contents),
+        );
+        self
+    }
+
+    /// Sets CSS `display` (`Flex`, `Grid`, `Block`, `FlowRoot`, `None`,
+    /// `Contents`).
+    fn display(mut self, display: crate::Display) -> Self {
+        self.style()
+            .value(StyleKey::Display, PropertyValue::Display(display));
         self
     }
 
@@ -1955,7 +1974,7 @@ pub trait Styled: Sized {
     fn hidden(mut self) -> Self {
         self.style().value(
             StyleKey::Display,
-            PropertyValue::Display(taffy::Display::None),
+            PropertyValue::Display(crate::Display::None),
         );
         self
     }

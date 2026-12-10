@@ -2096,6 +2096,11 @@ fn pick(root: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
     pick_in(root, x, y, items)
 }
 
+#[cfg(test)]
+pub(crate) fn pick_id_for_test(root: &NshView, x: f32, y: f32) -> Option<NodeId> {
+    pick(root, x, y, false).map(|hit| hit.view.id())
+}
+
 fn pick_in(view: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
     let s = view.state();
     // Views animating out after their removal are gone for the pointer.

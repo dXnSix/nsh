@@ -1787,6 +1787,7 @@ define_keywords! {
         "box-content" => sets(K::BoxSizing, "content-box"),
         "box-border" => sets(K::BoxSizing, "border-box"),
         "grid" | "inline-grid" => sets(K::Display, "grid"),
+        "contents" => sets(K::Display, "contents"),
         "hidden" => sets(K::Display, "none"),
         "static" => sets(K::Position, "static"),
         "relative" => sets(K::Position, "relative"),

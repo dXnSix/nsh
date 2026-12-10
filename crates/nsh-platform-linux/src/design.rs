@@ -318,6 +318,7 @@ fn tick() {
                     nsh_core::geometry::Points(width),
                     nsh_core::geometry::Points(height),
                 ),
+                scale: 1.0,
             });
         }
     }

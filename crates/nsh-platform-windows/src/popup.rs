@@ -267,10 +267,57 @@ fn showing(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
 }
 
+/// Virtual overlay work area exposed to `Core` for live design-mode windows,
+/// in host window points: roomy enough on every side that anchored overlays
+/// (`<Select>`, menus, popovers) open cleanly beside their triggers instead of
+/// being pushed away by the off-screen HWND's monitor bounds.
+#[cfg(feature = "dev")]
+const DESIGN_OVERLAY_ORIGIN: f32 = -1000.0;
+#[cfg(feature = "dev")]
+const DESIGN_OVERLAY_EXTENT: f32 = 4000.0;
+
+#[cfg(feature = "dev")]
+fn design_work_area() -> Bounds<Points> {
+    nsh_core::geometry::bounds(
+        point(Points(DESIGN_OVERLAY_ORIGIN), Points(DESIGN_OVERLAY_ORIGIN)),
+        Size::new(Points(DESIGN_OVERLAY_EXTENT), Points(DESIGN_OVERLAY_EXTENT)),
+    )
+}
+
+fn design_active() -> bool {
+    #[cfg(feature = "dev")]
+    {
+        crate::design::active()
+    }
+    #[cfg(not(feature = "dev"))]
+    {
+        false
+    }
+}
+
+/// Whether `root` (`hwnd`) is allowed to lift `beyond_root` overlays into
+/// popup windows right now. In design mode only live non-root design windows
+/// (such as `MOUNT_WINDOW` while `live: true`) qualify — never `ROOT_ID` or
+/// cloaked off-screen `picture:*` pool windows.
+fn host_allowed(root: NodeId, hwnd: HWND) -> bool {
+    if !showing(hwnd) {
+        return false;
+    }
+    #[cfg(feature = "dev")]
+    if crate::design::active() {
+        return root != ROOT_ID && crate::design::is_node_live(root);
+    }
+    let _ = root;
+    true
+}
+
 /// Whether the surface's own window may show its overlays beyond it: a
 /// shown window, top-level (under the desktop window model it never shows)
 /// or embedded in a host's.
 fn main_hosts(surface: &Surface) -> bool {
+    if design_active() {
+        return false;
+    }
     let main = surface.hwnd();
     !main.is_invalid() && showing(main)
 }
@@ -279,7 +326,7 @@ fn main_hosts(surface: &Surface) -> bool {
 fn hosts(surface: &Surface) -> Vec<Host> {
     let mut hosts: Vec<Host> = crate::app_window::hosts(surface)
         .into_iter()
-        .filter(|(_, hwnd, _)| showing(*hwnd))
+        .filter(|(root, hwnd, _)| host_allowed(*root, *hwnd))
         .map(|(root, hwnd, view)| Host { root, hwnd, view })
         .collect();
     if main_hosts(surface) {
@@ -301,7 +348,9 @@ fn shows_beyond(view: &NshView) -> bool {
 /// without allocating: what most batches end with is none.
 fn any_beyond(surface: &Surface) -> bool {
     (main_hosts(surface) && shows_beyond(&surface.root))
-        || crate::app_window::hosts_any(surface, |hwnd, view| showing(hwnd) && shows_beyond(view))
+        || crate::app_window::hosts_any(surface, |hwnd, view| {
+            host_allowed(view.id(), hwnd) && shows_beyond(view)
+        })
 }
 
 /// Whether `hwnd` is the popup window of one of `surface`'s overlays.
@@ -394,6 +443,8 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
         *list = keep;
         gone
     };
+    #[cfg(feature = "dev")]
+    let had_gone = !gone.is_empty();
     for popup in gone {
         close(&popup);
     }
@@ -412,11 +463,33 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
                 let needed = needed_rect(&view, client_origin(host.hwnd), scale);
                 if let Some(popup) = open(surface, host.clone(), &view, roomy(needed, scale), scale)
                 {
+                    if design_active() {
+                        schedule_paint(popup.hwnd);
+                    }
                     surface.popups.list.borrow_mut().push(popup);
                 }
             }
         }
     }
+    #[cfg(feature = "dev")]
+    if had_gone && crate::design::active() {
+        crate::design::report_now();
+    }
+}
+
+/// Requests a `WM_NSH_PAINT` on `hwnd` so a newly opened or resized design
+/// popup paints and publishes its shared surface even when its host window has
+/// no non-popup damage.
+fn schedule_paint(hwnd: HWND) {
+    // SAFETY: a plain post to a popup window of this thread.
+    let _ = unsafe {
+        PostMessageW(
+            Some(hwnd),
+            crate::window::WM_NSH_PAINT,
+            WPARAM(0),
+            LPARAM(0),
+        )
+    };
 }
 
 /// Moves and sizes `popup` to cover what its overlay draws now, when its
@@ -434,6 +507,9 @@ fn follow(surface: &Surface, popup: &Popup) {
     popup.rect.set(rect);
     place(popup.hwnd, rect);
     popup.drawn.set(None);
+    if design_active() {
+        schedule_paint(popup.hwnd);
+    }
 }
 
 /// A window showed, hid, moved, or changed display, scale or work area:
@@ -474,7 +550,10 @@ pub(crate) fn paint(surface: &Rc<Surface>) {
     {
         sync(surface);
     }
+    let count = surface.popups.list.borrow().len();
     let whole = surface.whole_change();
+    #[cfg(feature = "dev")]
+    let mut design_painted = false;
     for i in 0..count {
         let Some(popup) = surface.popups.list.borrow().get(i).cloned() else {
             break;
@@ -517,6 +596,16 @@ pub(crate) fn paint(surface: &Rc<Surface>) {
             continue;
         }
         popup.drawn.set(Some((stamp, whole)));
+        // In design mode the popup HWND stays hidden, cloaked, and off-screen:
+        // the design tool composites its shared DirectComposition surface
+        // handle directly onto the canvas instead of showing an OS popup.
+        #[cfg(feature = "dev")]
+        if crate::design::active() {
+            popup.composition.commit();
+            popup.shown.set(true);
+            design_painted = true;
+            continue;
+        }
         if !popup.shown.replace(true) {
             // SAFETY: a plain call on a window of this thread.
             let _ = unsafe { ShowWindow(popup.hwnd, SW_SHOWNOACTIVATE) };
@@ -526,6 +615,51 @@ pub(crate) fn paint(surface: &Rc<Surface>) {
             pass_around();
         }
     }
+    #[cfg(feature = "dev")]
+    if design_painted {
+        crate::design::report_now();
+    }
+}
+
+/// Open `beyond_root` popups of design window `root` that have painted into a
+/// shared DirectComposition swap chain, with coordinates in `root`'s points.
+#[cfg(feature = "dev")]
+pub(crate) fn design_popups_of(
+    surface: &Surface,
+    root: NodeId,
+) -> Vec<nsh_core::runtime::design::DesignPopup> {
+    let list = surface.popups.list.borrow();
+    let mut out = Vec::new();
+    for popup in list.iter() {
+        if popup.host.root != root {
+            continue;
+        }
+        let Some(handle) = popup
+            .swap
+            .borrow()
+            .as_ref()
+            .and_then(|swap| swap.shared_handle())
+        else {
+            continue;
+        };
+        let scale = popup.scale.get().max(f32::EPSILON);
+        let origin = client_origin(popup.host.hwnd);
+        let r = popup.rect.get();
+        let frame = popup.view.state().frame;
+        out.push(nsh_core::runtime::design::DesignPopup {
+            surface: handle.0 as usize as u64,
+            x: (r.left - origin.x) as f32 / scale,
+            y: (r.top - origin.y) as f32 / scale,
+            width: (r.right - r.left).max(1) as f32 / scale,
+            height: (r.bottom - r.top).max(1) as f32 / scale,
+            scale,
+            hit_x: frame.origin.x.0,
+            hit_y: frame.origin.y.0,
+            hit_width: frame.size.width.0,
+            hit_height: frame.size.height.0,
+        });
+    }
+    out
 }
 
 /// Whether `popup`'s overlay is still shown beyond its window's shown root
@@ -533,7 +667,7 @@ pub(crate) fn paint(surface: &Rc<Surface>) {
 fn still_beyond(popup: &Popup) -> bool {
     popup.view.parent_view().as_ref() == Some(&popup.host.view)
         && popup.view.state().props.beyond_root
-        && showing(popup.host.hwnd)
+        && host_allowed(popup.host.root, popup.host.hwnd)
 }
 
 /// The device was lost: every popup draws again with the next frame (its
@@ -643,6 +777,8 @@ pub(crate) fn clear(surface: &Surface, hwnd: HWND) {
         *list = keep;
         gone
     };
+    #[cfg(feature = "dev")]
+    let had_gone = !gone.is_empty();
     for popup in gone {
         close(&popup);
     }
@@ -650,6 +786,11 @@ pub(crate) fn clear(surface: &Surface, hwnd: HWND) {
     if let Some(i) = areas.iter().position(|(_, h, _)| *h == hwnd) {
         let (root, _, _) = areas.swap_remove(i);
         surface.control(|c| c.set_root_overlay_area(root, None));
+    }
+    drop(areas);
+    #[cfg(feature = "dev")]
+    if had_gone && crate::design::active() {
+        crate::design::report_now();
     }
 }
 
@@ -685,6 +826,10 @@ fn tell_areas(surface: &Surface, hosts: &[Host]) {
 
 /// The work area of `host`'s display, in its root view's coordinates.
 fn work_area(host: &Host, scale: f32) -> Option<Bounds<Points>> {
+    #[cfg(feature = "dev")]
+    if crate::design::active() {
+        return Some(design_work_area());
+    }
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -831,6 +976,11 @@ fn open(
     // SAFETY: the window made above, of this thread; `WM_NCDESTROY` frees
     // the box.
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(data) as isize) };
+    #[cfg(feature = "dev")]
+    if crate::design::active() {
+        crate::gfx::set_cloaked(hwnd, true);
+        crate::design::keep(hwnd);
+    }
     let composition = match Composition::new(hwnd) {
         Ok(c) => c,
         Err(err) => {
@@ -916,6 +1066,10 @@ unsafe extern "system" fn popup_proc(
     // sends to this window while `data` is used (the batches that close a
     // popup are applied from the window's own messages).
     let data = unsafe { &*data };
+    #[cfg(feature = "dev")]
+    if let Some(result) = crate::design::window_message(hwnd, false, msg, wparam, lparam) {
+        return result;
+    }
     let surface = data.surface.upgrade();
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
@@ -981,4 +1135,209 @@ unsafe extern "system" fn popup_proc(
     }
     // SAFETY: default handling.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(all(test, feature = "dev"))]
+mod tests {
+    use super::*;
+
+    /// In design mode:
+    /// - `work_area` reports the virtual `(-1000, -1000, 4000, 4000)` overlay
+    ///   bounds (ignoring the off-screen host HWND's physical monitor).
+    /// - Only live non-root design windows (`MOUNT_WINDOW` while `live: true`)
+    ///   lift `beyond_root` overlays into popups — never cloaked pool windows
+    ///   (`picture:0`) or inactive windows.
+    /// - Design popups stay hidden, cloaked, and excluded from desktop `SHOWN`
+    ///   cursor polling, paint into a shared DirectComposition swap chain, and
+    ///   report accurate surface + hit rectangles via `design_popups_of`.
+    /// - Synthetic hit-testing outside `MOUNT_WINDOW`'s `89×32` bounds lands on
+    ///   views inside the `beyond_root` overlay.
+    /// - Leaving live mode (`live: false`) closes the popup and clears the
+    ///   reported overlay area and `design_popups_of` list.
+    #[test]
+    fn design_mode_popups_publish_shared_surface_and_hit_test_beyond_root() {
+        use nsh_core::{
+            Color, Points, Size, ViewKind,
+            desktop::{DesktopCommand, OpenWindow, WindowAttributes, WindowKind, WindowOptions},
+            runtime::design::MOUNT_WINDOW,
+        };
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let _design = crate::design::TestDesignGuard::enter();
+        let app = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (120, 80),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let surface = app.surface().clone();
+
+        let open_window = |node_id: NodeId, design_id: &str, w: f32, h: f32| {
+            let root = NshView::new(node_id, ViewKind::Modal);
+            root.insert_before(&surface.root, None);
+            let trigger = NshView::new(node_id + 1, ViewKind::View);
+            trigger.state_mut().frame = crate::geom::rect(0.0, 0.0, w, h);
+            trigger.state_mut().style.background_color = Color::rgba(40, 120, 240, 255);
+            trigger.insert_before(&root, None);
+
+            let mut attributes = WindowAttributes::default();
+            attributes.transparent = Some(true);
+            attributes.taskbar = Some(false);
+            attributes.activate = Some(false);
+            attributes.shadow = Some(false);
+            let mut options = WindowOptions::new(design_id);
+            options.kind = WindowKind::Normal;
+            options.default_size = Some(Size::new(Points(w), Points(h)));
+            options.attributes = attributes;
+            let mut open = OpenWindow::default();
+            open.options = options;
+            crate::app_window::command(
+                &surface,
+                node_id,
+                Some(&root),
+                &DesktopCommand::OpenWindow(Box::new(open)),
+            );
+            let hwnd = crate::app_window::hwnd_of(&surface, node_id).expect("opened HWND");
+            let _ = crate::app_window::handle(
+                &surface,
+                node_id,
+                hwnd,
+                crate::window::WM_NSH_SHOW,
+                WPARAM(0),
+                LPARAM(0),
+            );
+            (root, hwnd)
+        };
+
+        let pic_id: NodeId = 100;
+        let mount_id: NodeId = 200;
+        let (pic_root, _pic_hwnd) = open_window(pic_id, "picture:0", 160.0, 120.0);
+        let (mount_root, mount_hwnd) = open_window(mount_id, MOUNT_WINDOW, 89.0, 32.0);
+
+        // Attach a beyond_root overlay to both `picture:0` and inactive `mounted`.
+        let pic_overlay = NshView::new(102, ViewKind::View);
+        pic_overlay.state_mut().frame = crate::geom::rect(0.0, 40.0, 120.0, 100.0);
+        pic_overlay.state_mut().props.beyond_root = true;
+        pic_overlay.insert_before(&pic_root, None);
+
+        let overlay = NshView::new(202, ViewKind::View);
+        overlay.state_mut().frame = crate::geom::rect(0.0, 36.0, 120.0, 140.0);
+        overlay.state_mut().props.beyond_root = true;
+        overlay.state_mut().style.background_color = Color::rgba(24, 24, 28, 255);
+        overlay.insert_before(&mount_root, None);
+
+        let option_id: NodeId = 203;
+        let option = NshView::new(option_id, ViewKind::View);
+        option.state_mut().frame = crate::geom::rect(4.0, 8.0, 112.0, 32.0);
+        option.state_mut().style.background_color = Color::rgba(60, 60, 72, 255);
+        option.insert_before(&overlay, None);
+
+        // Neither pool window nor inactive mounted window may open a popup.
+        sync(&surface);
+        assert!(surface.popups.list.borrow().is_empty());
+        assert!(design_popups_of(&surface, mount_id).is_empty());
+
+        // Activating live mode registers the virtual design overlay area and opens + paints the popup.
+        crate::design::input(
+            &serde_json::json!({ "live": { "id": MOUNT_WINDOW, "active": true } }),
+        );
+        let expected_area = design_work_area();
+        assert_eq!(expected_area.origin.x.0, -1000.0);
+        assert_eq!(expected_area.origin.y.0, -1000.0);
+        assert_eq!(expected_area.size.width.0, 4000.0);
+        assert_eq!(expected_area.size.height.0, 4000.0);
+        assert!(
+            surface
+                .popups
+                .areas
+                .borrow()
+                .iter()
+                .any(|&(r, h, a)| r == mount_id && h == mount_hwnd && a == expected_area),
+            "activate_design_live must publish virtual design work area immediately"
+        );
+        assert_eq!(
+            work_area(
+                &Host {
+                    root: mount_id,
+                    hwnd: mount_hwnd,
+                    view: mount_root.clone(),
+                },
+                1.0,
+            ),
+            Some(expected_area)
+        );
+
+        sync(&surface);
+        paint(&surface);
+
+        // Popup HWND stays hidden, cloaked, and absent from desktop cursor-follow list.
+        let popup_hwnd = {
+            let list = surface.popups.list.borrow();
+            assert_eq!(list.len(), 1, "only live mounted window may open a popup");
+            list[0].hwnd
+        };
+        assert!(
+            unsafe { !IsWindowVisible(popup_hwnd).as_bool() },
+            "design popup HWND must never become WS_VISIBLE on the desktop"
+        );
+        assert!(
+            !crate::gfx::composed(popup_hwnd),
+            "design popup HWND must stay DWMWA_CLOAKed"
+        );
+        assert!(
+            SHOWN.with_borrow(|s| s.is_empty()),
+            "design popup must not register for OS cursor polling"
+        );
+
+        let popups = design_popups_of(&surface, mount_id);
+        assert_eq!(popups.len(), 1);
+        let p = &popups[0];
+        assert_ne!(
+            p.surface, 0,
+            "popup must expose a shared DirectComposition handle"
+        );
+        assert!(p.scale > 0.0);
+        assert_eq!(p.hit_x, 0.0);
+        assert_eq!(p.hit_y, 36.0);
+        assert_eq!(p.hit_width, 120.0);
+        assert_eq!(p.hit_height, 140.0);
+        assert!(p.x <= p.hit_x);
+        assert!(p.y <= p.hit_y);
+        assert!(p.x + p.width >= p.hit_x + p.hit_width);
+        assert!(p.y + p.height >= p.hit_y + p.hit_height);
+
+        // Hit-testing beyond the 89×32 host bounds reaches the option inside the overlay.
+        assert_eq!(
+            crate::input::pick_id_for_test(&mount_root, 50.0, 52.0),
+            Some(option_id),
+            "pointer at (50, 52) outside 89×32 mount root must hit option inside beyond_root overlay"
+        );
+        assert_eq!(
+            crate::input::pick_id_for_test(&mount_root, 200.0, 200.0),
+            None
+        );
+
+        // Leaving live mode closes the popup and clears the reported overlay area.
+        crate::design::input(
+            &serde_json::json!({ "live": { "id": MOUNT_WINDOW, "active": false } }),
+        );
+        assert!(surface.popups.list.borrow().is_empty());
+        assert!(design_popups_of(&surface, mount_id).is_empty());
+        assert!(
+            !surface
+                .popups
+                .areas
+                .borrow()
+                .iter()
+                .any(|&(r, _, _)| r == mount_id),
+            "deactivate_design_live must clear root overlay area"
+        );
+
+        crate::app_window::close_all(&surface);
+    }
 }

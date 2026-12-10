@@ -93,6 +93,8 @@ pub struct Placement {
     pub radii: [f32; 4],
     /// The opacity it is drawn with (its own and its ancestors').
     pub alpha: f32,
+    /// The host window's per-monitor DPI scale factor (`GetDpiForWindow(hwnd) / 96.0`).
+    pub scale: f32,
 }
 
 impl Placement {
@@ -1041,6 +1043,7 @@ mod tests {
             clip: r(0.0, 0.0, 200.0, 120.0),
             radii: [8.0; 4],
             alpha: 1.0,
+            scale: 1.0,
         }
     }
 
@@ -1139,6 +1142,7 @@ mod tests {
             clip: r(0.0, 0.0, 1.0, 1.0),
             radii: [0.0; 4],
             alpha: 1.0,
+            scale: 1.0,
         };
         let b = p.bounds();
         assert_eq!((b.left, b.top, b.right, b.bottom), (10, 21, 110, 71));

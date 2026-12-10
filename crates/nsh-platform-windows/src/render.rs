@@ -468,6 +468,7 @@ impl<'a> DrawCx<'a> {
             clip,
             radii: radii.map(|r| r * s),
             alpha: self.alpha,
+            scale: self.scale,
         })
     }
 

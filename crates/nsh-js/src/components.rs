@@ -1931,3 +1931,121 @@ unsafe extern "C" fn dispose_renders(
     }
     UNDEFINED
 }
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{
+        ApproxTextEngine, Core,
+        element::Registry,
+        geometry::{px, size},
+        prelude::*,
+    };
+
+    use crate::{Host, HostOptions};
+
+    #[derive(Clone, PartialEq, Props)]
+    struct ProbeSlotProps {
+        name: Prop<SharedString>,
+        children: Prop<Children>,
+    }
+
+    #[component]
+    fn ProbeSlot(props: ProbeSlotProps) -> impl IntoElement {
+        let empty = move || props.children.get().is_empty();
+        view()
+            .style_with(move |s| if empty() { s.hidden() } else { s.contents() })
+            .children_each(props.children, |child, _| child)
+            .child(when(empty, move || text(props.name)))
+    }
+
+    fn drain_into_core(host: &Host, core: &mut Core<ApproxTextEngine>) {
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        for op in ops {
+            core.apply(op).expect("apply op");
+        }
+        core.commit();
+        let mut events = Vec::new();
+        core.take_events(&mut events);
+        for ev in events {
+            host.deliver(ev);
+        }
+    }
+
+    #[test]
+    fn prop_children_getter_is_evaluated_strictly_once_per_mount_and_update() {
+        let mut registry = Registry::ui_set("test/slot");
+        registry.register::<ProbeSlot>();
+
+        let mut core = Core::new(ApproxTextEngine, size(px(400.0), px(300.0)));
+        core.set_components(registry.clone());
+
+        let host = Host::with_options(HostOptions {
+            ui_sets: vec![registry],
+            ..HostOptions::default()
+        })
+        .unwrap();
+        host.set_rust_runtime(Some(core.runtime_handle()));
+
+        host.eval_source(
+            r#"
+import { component, element } from "nsh:rt";
+import { mount, signal } from "nsh";
+import { ProbeSlot } from "test/slot";
+
+const name = signal("items");
+const mode = signal(1);
+globalThis.__evalCount = 0;
+globalThis.__setName = (v) => name.set(v);
+globalThis.__setMode = (v) => mode.set(v);
+
+mount(() => component(ProbeSlot, {
+    get name() { return name(); },
+    get children() {
+        globalThis.__evalCount++;
+        const m = mode();
+        if (m === 0) return null;
+        if (m === 1) return element("view");
+        return [element("view"), element("view")];
+    },
+}));
+"#,
+        )
+        .unwrap();
+        drain_into_core(&host, &mut core);
+
+        let assert_count = |h: &Host, expected: i64, msg: &str| {
+            let ok = h
+                .eval_script("check", &format!("globalThis.__evalCount === {expected}"))
+                .unwrap();
+            assert!(ok, "{msg} (expected __evalCount === {expected})");
+        };
+        assert_count(
+            &host,
+            1,
+            "initial mount must invoke children getter strictly once",
+        );
+
+        // Changing a sibling prop (`name`) must not re-invoke `children`.
+        host.eval_script("rename", r#"globalThis.__setName("actions"); true"#)
+            .unwrap();
+        drain_into_core(&host, &mut core);
+        assert_count(
+            &host,
+            1,
+            "unrelated prop update must not re-invoke children getter",
+        );
+
+        // Switching 1 -> 2 -> 0 -> 1 children invokes the getter strictly once per change.
+        for (mode, expected) in [(2, 2), (0, 3), (1, 4)] {
+            host.eval_script("mode", &format!("globalThis.__setMode({mode}); true"))
+                .unwrap();
+            drain_into_core(&host, &mut core);
+            assert_count(
+                &host,
+                expected,
+                &format!("mode={mode} must invoke children getter strictly once"),
+            );
+        }
+    }
+}

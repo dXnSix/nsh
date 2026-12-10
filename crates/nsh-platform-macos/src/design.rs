@@ -403,6 +403,7 @@ fn tick() {
                 nsh_core::geometry::Points(size.width as f32),
                 nsh_core::geometry::Points(size.height as f32),
             ),
+            scale: 1.0,
         });
     }
     core::report(&shown);

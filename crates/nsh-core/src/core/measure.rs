@@ -294,13 +294,21 @@ impl<M: TextEngine> Core<M> {
     /// The first `Some` `f` gives for the children of `key` a pointer
     /// can hit, topmost first, as the platform stacks them: the last of the
     /// highest [`super::Node::stack_rank`] (a sticky view above plain
-    /// siblings of its `zIndex`).
+    /// siblings of its `zIndex`). Flattens any `display: contents` children so
+    /// their descendants participate directly in `key`'s coordinate space.
     fn find_hit_child<T>(&self, key: Key, f: impl FnMut(Key) -> Option<T>) -> Option<T> {
         let node = &self.nodes[key as usize];
         let hittable = |c: Key| {
             let child = &self.nodes[c as usize];
             !child.inline && !child.is_overlay()
         };
+        if self.has_contents_child(key) {
+            let mut children = Vec::new();
+            self.collect_flat_children(key, &mut children);
+            children.retain(|&c| hittable(c));
+            children.sort_by_key(|&c| self.nodes[c as usize].stack_rank());
+            return children.into_iter().rev().find_map(f);
+        }
         if !node.has_ranked_children() {
             // None was ever stacked apart: all rank the same, so the tree
             // order is the stacking order, with nothing to sort.
@@ -562,7 +570,10 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn measure_in_root(&self, id: NodeId) -> Option<(Measurement, Size<Points>)> {
         let key = self.key(id).ok()?;
         let node = &self.nodes[key as usize];
-        if !(node.created || node.culled) || node.layout.is_none() || !valid(&node.frame) {
+        if !(node.created || node.culled || node.contents_active)
+            || node.layout.is_none()
+            || !valid(&node.frame)
+        {
             return None;
         }
         let origin = self.page_origin(key);
@@ -604,7 +615,14 @@ impl<M: TextEngine> Core<M> {
                     Size::new(Points(s.width), Points(s.height))
                 })
         };
-        let page = point(Points(origin.offset.0), Points(origin.offset.1));
+        let page = if node.contents_active {
+            point(
+                Points(origin.offset.0 + node.frame.origin.x.0 * origin.scale),
+                Points(origin.offset.1 + node.frame.origin.y.0 * origin.scale),
+            )
+        } else {
+            point(Points(origin.offset.0), Points(origin.offset.1))
+        };
         let win_node = self.key_window(key);
         let window_id = Some(self.window_id_of_key(key));
         let screen = self
@@ -672,7 +690,11 @@ impl<M: TextEngine> Core<M> {
         if self.own_root_view(key) {
             return own;
         }
-        let (ox, oy) = if n.layout.is_some() && valid(&n.frame) {
+        // A `display: contents` ancestor has no box of its own: its
+        // descendants' frames are already relative to the nearest non-contents
+        // ancestor, while measuring the contents node itself adds its union
+        // frame origin in `measure_in_root`.
+        let (ox, oy) = if n.layout.is_some() && valid(&n.frame) && !n.contents_active {
             (n.frame.origin.x.0, n.frame.origin.y.0)
         } else {
             (0.0, 0.0)
@@ -741,9 +763,10 @@ impl<M: TextEngine> Core<M> {
             log::warn!("reveal: view {id} is not laid out");
             return scrolls;
         }
-        let Ok(mut k) = self.key(id) else {
+        let Ok(start_key) = self.key(id) else {
             return scrolls;
         };
+        let mut k = start_key;
         let size = self.nodes[k as usize].frame.size;
         let (mut x, mut y) = (0.0f32, 0.0f32);
         let (mut width, mut height) = (size.width.0, size.height.0);
@@ -752,7 +775,7 @@ impl<M: TextEngine> Core<M> {
             if self.own_root_view(k) {
                 break;
             }
-            if n.layout.is_some() && valid(&n.frame) {
+            if n.layout.is_some() && valid(&n.frame) && (k == start_key || !n.contents_active) {
                 x += n.frame.origin.x.0;
                 y += n.frame.origin.y.0;
             }
@@ -967,7 +990,16 @@ impl<M: TextEngine> Core<M> {
         } else {
             let (w, h) = (node.frame.size.width.0, node.frame.size.height.0);
             let (mut x0, mut y0, mut x1, mut y1) = (0.0f32, 0.0f32, w, h);
-            for &child in &node.children {
+            let flat;
+            let children: &[Key] = if self.has_contents_child(key) {
+                let mut v = Vec::new();
+                self.collect_flat_children(key, &mut v);
+                flat = v;
+                &flat
+            } else {
+                &node.children
+            };
+            for &child in children {
                 let c = &self.nodes[child as usize];
                 if c.is_layout_root() || c.layout.is_none() || !c.created || !valid(&c.frame) {
                     continue;
@@ -1018,9 +1050,12 @@ impl<M: TextEngine> Core<M> {
             if !self.nodes.contains(key as usize) || !self.nodes[key as usize].created {
                 continue;
             }
-            let mut parent = self.nodes[key as usize].parent;
-            while parent != NO_KEY && self.update_overflow(parent) {
-                parent = self.nodes[parent as usize].parent;
+            let mut parent = self.mount_parent(key);
+            while let Some(p) = parent {
+                if !self.update_overflow(p) {
+                    break;
+                }
+                parent = self.mount_parent(p);
             }
         }
         // The buffer, for the next round.
