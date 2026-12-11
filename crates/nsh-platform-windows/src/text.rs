@@ -97,6 +97,8 @@ use crate::{
     view::{NshView, ViewState},
 };
 
+mod grown;
+
 /// The line pitch DirectWrite lays lines out on, and the baseline in each
 /// line: any constant works, since lines are stacked again from their
 /// spans; a fixed pitch makes `numberOfLines` lines exactly
@@ -686,6 +688,7 @@ impl Run {
 }
 
 /// One line of a final layout.
+#[derive(Clone)]
 struct Line {
     info: TextLine,
     /// Its runs in [`WinLayout::runs`].
@@ -693,6 +696,7 @@ struct Line {
 }
 
 /// An attachment as placed in a final layout.
+#[derive(Clone, Copy)]
 struct Inline {
     /// Its placeholder (UTF-16 offset).
     index: u32,
@@ -717,7 +721,7 @@ struct Stop {
 /// A final layout: plain data, drawn on the main thread.
 #[derive(Default)]
 pub(crate) struct WinLayout {
-    runs: Vec<Run>,
+    runs: Vec<Arc<Run>>,
     lines: Vec<Line>,
     attachments: Vec<Option<(f32, f32)>>,
     /// The attachments placed, to hit test lines that hold them (the text
@@ -1455,6 +1459,9 @@ pub struct Prepared {
     attributed: Box<AttributedText>,
     /// The base style's size (lines without runs).
     base_size: f32,
+    /// The paragraphs before this text, kept typeset: it is the tail of a
+    /// text that grew ([`grown`]).
+    grown: Option<Rc<grown::Grown>>,
 }
 
 impl Prepared {
@@ -1472,7 +1479,6 @@ impl Prepared {
             .unwrap_or(laid)
     }
 
-    #[cfg(test)]
     fn has_dwrite(&self) -> bool {
         self.transient.dwrite.borrow().is_some()
     }
@@ -1509,6 +1515,8 @@ pub struct DWriteTextEngine {
     /// compare against it instead of the wall clock, so the bounded-cache
     /// test is deterministic on slow runners. `None` outside tests.
     hot_reflow_clock: Cell<Option<Instant>>,
+    /// The recent texts that grew, the latest first ([`grown`]).
+    grown: RefCell<Vec<Rc<grown::Grown>>>,
 }
 
 /// The first strong direction of `s`: right to left for Hebrew and Arabic
@@ -1616,16 +1624,20 @@ impl DWriteTextEngine {
             custom: RefCell::new((u64::MAX, None)),
             hot_reflow: RefCell::default(),
             hot_reflow_clock: Cell::new(None),
+            grown: RefCell::default(),
         }
     }
 
     fn sweep_hot_reflow(&self) {
+        // A pinned test clock also drives the sweep: touches stamp the
+        // pinned instant, so judging them against the wall clock would
+        // expire early entries once a slow loop outlasts the TTL.
+        let now = || self.hot_reflow_clock.get().unwrap_or_else(Instant::now);
         if !self.hot_reflow.borrow().ring.is_empty() {
-            // A pinned test clock also drives the sweep: touches stamp the
-            // pinned instant, so judging them against the wall clock would
-            // expire early entries once a slow loop outlasts the TTL.
-            let now = self.hot_reflow_clock.get().unwrap_or_else(Instant::now);
-            self.hot_reflow.borrow_mut().sweep_expired(now);
+            self.hot_reflow.borrow_mut().sweep_expired(now());
+        }
+        if !self.grown.borrow().is_empty() {
+            self.sweep_grown(now());
         }
     }
 
@@ -2077,6 +2089,30 @@ impl DWriteTextEngine {
         (ascent, descent)
     }
 
+    /// The heights of the boxes of `lines`, the first lines of `p`'s
+    /// configured layout.
+    fn line_heights<'a>(
+        p: &'a Prepared,
+        lines: &'a [DWRITE_LINE_METRICS],
+    ) -> impl Iterator<Item = f32> + 'a {
+        let len = lines.len();
+        let mut start = 0;
+        lines.iter().enumerate().map(move |(k, l)| {
+            let end = start + l.length;
+            let (a, d) = Self::line_box(p, p.orig(start), p.orig(end), k == 0, k + 1 == len);
+            start = end;
+            a + d
+        })
+    }
+
+    /// The metrics of a configured layout.
+    fn metrics(layout: &IDWriteTextLayout) -> DWRITE_TEXT_METRICS {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        // SAFETY: a COM call with a local out value.
+        let _ = unsafe { layout.GetMetrics(&mut m) };
+        m
+    }
+
     /// The width of the first `shown` lines of `p`'s configured layout,
     /// the last one `extra` wider.
     fn lines_width(p: &Prepared, layout: &IDWriteTextLayout, shown: usize, extra: f32) -> f32 {
@@ -2440,13 +2476,31 @@ impl DWriteTextEngine {
     }
 
     fn layout_inner(&self, p: &Prepared, size: Size<Points>, policy: ReleasePolicy) -> TextLayout {
+        let Some(grown) = &p.grown else {
+            return TextLayout(Arc::new(self.lay_out(p, size, policy, (0, 0.0))));
+        };
+        let mut out = WinLayout::default();
+        let at = self.lay_out_pieces(grown, size.width.0, &mut out);
+        out.append(&self.lay_out(p, size, policy, at));
+        TextLayout(Arc::new(out))
+    }
+
+    /// `p` laid out at `size`, its offsets and y starting from `from` (a
+    /// grown text's pieces and tail start where those before them end).
+    fn lay_out(
+        &self,
+        p: &Prepared,
+        size: Size<Points>,
+        policy: ReleasePolicy,
+        from: (u32, f32),
+    ) -> WinLayout {
         if !self.ensure_dwrite(p) {
-            return TextLayout(Arc::new(WinLayout::default()));
+            return WinLayout::default();
         }
         let out = {
             let dwrite = p.transient.dwrite.borrow();
             let Some(dw) = dwrite.as_ref() else {
-                return TextLayout(Arc::new(WinLayout::default()));
+                return WinLayout::default();
             };
             let layout = &dw.layout;
             let shown = self.configure_layout(p, layout, Some(size.width.0));
@@ -2504,7 +2558,7 @@ impl DWriteTextEngine {
             // original text.
             let mut tops = Vec::with_capacity(shown);
             let mut origins = Vec::with_capacity(shown);
-            let mut y = 0.0;
+            let mut y = from.1;
             let mut start = 0;
             for (k, l) in metrics.iter().enumerate() {
                 let end = start + l.length;
@@ -2513,7 +2567,10 @@ impl DWriteTextEngine {
                 let (a, d) = Self::line_box(p, p.orig(start), p.orig(end), k == 0, k + 1 == shown);
                 // A line ends before its line break, as Pango's.
                 tops.push((start, end - l.newlineLength, y, a, d));
-                origins.push((p.orig(start), p.orig(end - l.newlineLength)));
+                origins.push((
+                    p.orig(start) + from.0,
+                    p.orig(end - l.newlineLength) + from.0,
+                ));
                 y += a + d;
                 start = end;
             }
@@ -2661,10 +2718,13 @@ impl DWriteTextEngine {
                     }
                     ink
                 };
-                let indices: Box<[u32]> = if drawn_map.is_empty() {
+                let indices: Box<[u32]> = if drawn_map.is_empty() && from.0 == 0 {
                     raw.indices.into()
                 } else {
-                    raw.indices.iter().map(|&i| drawn_orig(i)).collect()
+                    raw.indices
+                        .iter()
+                        .map(|&i| drawn_orig(i) + from.0)
+                        .collect()
                 };
                 runs.push((
                     line,
@@ -2699,7 +2759,7 @@ impl DWriteTextEngine {
                 if let Some(&(_, _, top, ascent, _)) = tops.get(line) {
                     out.attachments[n] = Some((x, top + ascent - a.top));
                     out.inline.push(Inline {
-                        index: a.index,
+                        index: a.index + from.0,
                         x,
                         width: a.width,
                     });
@@ -2724,7 +2784,7 @@ impl DWriteTextEngine {
                         em = run.font.size;
                         cap_x = Some(run.font.cap_x);
                     }
-                    out.runs.push(run);
+                    out.runs.push(Arc::new(run));
                 }
                 for (i, o) in objects.iter().enumerate() {
                     if let Some((line, x)) = o
@@ -2789,7 +2849,7 @@ impl DWriteTextEngine {
                 }
             }
         }
-        TextLayout(Arc::new(out))
+        out
     }
 }
 
@@ -2809,6 +2869,17 @@ impl DWriteTextEngine {
         t: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
         options: &TextOptions,
+    ) -> Prepared {
+        self.prepare_grown(t, alignments, indent)
+            .unwrap_or_else(|| self.prepare_alone(t, alignments, indent))
+    }
+
+    /// The text as [`Self::prepare_options`], typeset as one.
+    fn prepare_alone(
+        &self,
+        t: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+        indent: Option<Points>,
     ) -> Prepared {
         let text: Vec<u16> = t.text.encode_utf16().collect();
         let rtl = t
@@ -2911,6 +2982,7 @@ impl DWriteTextEngine {
             cut,
             attributed: Box::new(t.clone()),
             base_size: root_strut.font_size.0,
+            grown: None,
         }
     }
 }
@@ -2956,6 +3028,12 @@ impl TextEngine for DWriteTextEngine {
     fn measure(&self, p: &Prepared, max_width: Option<Points>) -> Size<Points> {
         let max_width = max_width.map(|m| m.0);
         p.pending_measure_width.set(max_width.map(width_bits));
+        // A grown text's lines stack on from its pieces', as when typeset whole.
+        let mut height = 0.0;
+        let pieces = p
+            .grown
+            .as_ref()
+            .map(|grown| self.measure_pieces(grown, max_width, &mut height));
         if !self.ensure_dwrite(p) {
             return Size::new(px(0.0), px(0.0));
         }
@@ -2965,15 +3043,10 @@ impl TextEngine for DWriteTextEngine {
         };
         let layout = &dw.layout;
         let shown = self.configure_layout(p, layout, max_width);
-        let mut height = 0.0;
-        let mut start = 0;
         let total = {
             let lines = p.transient.lines.borrow();
-            for (k, l) in lines[..shown].iter().enumerate() {
-                let end = start + l.length;
-                let (a, d) = Self::line_box(p, p.orig(start), p.orig(end), k == 0, k + 1 == shown);
-                height += a + d;
-                start = end;
+            for h in Self::line_heights(p, &lines[..shown]) {
+                height += h;
             }
             lines.len()
         };
@@ -2985,10 +3058,14 @@ impl TextEngine for DWriteTextEngine {
             };
             Self::lines_width(p, layout, shown, extra)
         } else {
-            let mut m = DWRITE_TEXT_METRICS::default();
-            // SAFETY: a COM call with a local out value.
-            let _ = unsafe { layout.GetMetrics(&mut m) };
-            m.widthIncludingTrailingWhitespace
+            let m = Self::metrics(layout);
+            // DirectWrite's width spans all lines, trailing whitespace as aligned.
+            match pieces {
+                Some((left, right)) => {
+                    right.max(m.left + m.widthIncludingTrailingWhitespace) - left.min(m.left)
+                }
+                None => m.widthIncludingTrailingWhitespace,
+            }
         };
         if let Some(max) = max_width
             && !p.no_wrap
@@ -4178,6 +4255,7 @@ pub(crate) fn context_menu(surface: &Rc<crate::surface::Surface>, view: &NshView
     use crate::chrome::LocalItem;
     let selected = selected_text(view).is_some_and(|t| !t.is_empty());
     let (copy, all) = (view.clone(), view.clone());
+    let owner = surface.hwnd();
     crate::chrome::popup_actions(
         surface,
         vec![
@@ -4187,7 +4265,7 @@ pub(crate) fn context_menu(surface: &Rc<crate::surface::Surface>, view: &NshView
                 enabled: selected,
                 action: Rc::new(move |_| {
                     if let Some(text) = selected_text(&copy) {
-                        crate::system::set_clipboard_text(&text);
+                        crate::system::set_clipboard_text(owner, &text);
                     }
                 }),
             },
@@ -4244,7 +4322,7 @@ pub(crate) fn key(
     match event.vk {
         VK_C | VK_INSERT if ctrl => {
             if let Some(text) = selected_text(&view) {
-                crate::system::set_clipboard_text(&text);
+                crate::system::set_clipboard_text(surface.hwnd(), &text);
             }
         }
         VK_A if ctrl => {

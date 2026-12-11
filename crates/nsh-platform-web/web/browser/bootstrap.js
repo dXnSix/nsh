@@ -3828,6 +3828,17 @@
 			devSource?.made(node, anchor, delta, column);
 			return node;
 		};
+		const template = (desc) => ({ desc });
+		const make = (desc) => {
+			if (typeof desc === "string") return call(301, [desc]);
+			const node = call(300, [desc[0]]);
+			const props = desc[1];
+			if (props) for (const name of Object.keys(props)) prop(node, name, props[name]);
+			const children = desc.slice(2).map(make);
+			for (const child of children) append(node, child);
+			return node;
+		};
+		const clone = (t) => make(t.desc);
 		const cond = (when, then, otherwise) => {
 			const condition = reactive.computed(() => Boolean(when()));
 			return reactive.computed(() => {
@@ -3954,7 +3965,9 @@
 				spread,
 				metaUrl: (path) => new URL(path, base ?? document.baseURI).href,
 				ref,
-				anchor: (module, statement, line) => devSource ? devSource.anchor(module, statement, line) : 0
+				anchor: (module, statement, line) => devSource ? devSource.anchor(module, statement, line) : 0,
+				template,
+				clone
 			},
 			mount(App, props) {
 				const kept = hot?.reuse(App, props);
@@ -5675,6 +5688,7 @@
 				duration: .25
 			},
 			colorScheme: "light",
+			accentColor: null,
 			fontScale: 1,
 			pixelRatio: 1,
 			locale: "en-US",
@@ -5796,6 +5810,10 @@
 			windowSize: () => fields.window(),
 			colorScheme: () => shownScheme(),
 			setColorScheme,
+			accentColor: () => {
+				const accent = fields.accentColor();
+				return accent ? accent[fields.colorScheme()] : null;
+			},
 			reservedRegions: () => fields.reservedRegions(),
 			fontScale: () => fields.fontScale(),
 			pixelRatio: () => fields.pixelRatio(),

@@ -66,6 +66,15 @@ pub struct BundleOptions {
     /// `build.strictDesignIsolation` is true (the default). Set `true` only
     /// for `nsh test` and design-host (`NSH_DESIGN_SOCKET`) runs.
     pub allow_design_modules: bool,
+    /// Bundles an extension package with this id (`docs/dev/extensions.md`)
+    /// instead of an app: the entry's default export (the `activate` its
+    /// host calls) is its interface and must be there; it sets up nothing
+    /// the app does (themes, app information and translations are the
+    /// host's); the `asset:/` URLs of its files start with `ext/<id>/`; and
+    /// an import neither of a native module (`ui_sets`: NSH's and its
+    /// host's) nor of a file it can bundle is refused as an extension's.
+    /// Not with [`BundleOptions::split`].
+    pub extension: Option<String>,
 }
 
 /// What to bundle for hot module replacement and how.
@@ -159,8 +168,12 @@ impl BundleError {
 
     /// The imports nothing resolved, from a build's warnings: rolldown
     /// keeps a bare one as an external import, which no host serves, so the
-    /// app would build and then fail to load. They fail the build instead.
-    fn unresolved(warnings: Vec<rolldown_error::BuildDiagnostic>) -> Result<(), Self> {
+    /// app would build and then fail to load. They fail the build instead;
+    /// an extension's (`extension`) say what an extension may import.
+    fn unresolved(
+        warnings: Vec<rolldown_error::BuildDiagnostic>,
+        extension: bool,
+    ) -> Result<(), Self> {
         let unresolved: Vec<_> = warnings
             .into_iter()
             .filter(|w| matches!(w.kind(), rolldown_error::EventKind::UnresolvedImport))
@@ -170,8 +183,16 @@ impl BundleError {
             return Ok(());
         }
         let mut error = Self::new(unresolved);
-        let hint = "\nA package resolves from a node_modules directory above the importing file; \
-                    nsh.json \"resolve\" \"alias\" maps an import to a file.";
+        let hint = if extension {
+            "\nAn extension imports NSH's modules and its host app's native modules (those of the \
+             host's crates: pass the host's directory, `--app`), which stay imports, and bundles \
+             every other import: a package resolves from a node_modules directory above the \
+             importing file; nsh.json \"resolve\" \"alias\" maps an import to a file. It never \
+             imports the host's JS: the host hands its API to the extension's `activate`."
+        } else {
+            "\nA package resolves from a node_modules directory above the importing file; \
+             nsh.json \"resolve\" \"alias\" maps an import to a file."
+        };
         for text in [&mut error.colored, &mut error.plain] {
             *text = text.replace(", treating it as an external dependency", "") + hint;
         }
@@ -974,6 +995,11 @@ async fn bundle_impl(
     coverage_root: Option<&std::path::Path>,
 ) -> Result<Bundle, BundleError> {
     let start = Instant::now();
+    if options.extension.is_some() && options.split {
+        return Err(BundleError::other(
+            "an extension is one module: it is not split into chunks",
+        ));
+    }
     let entry = dunce::canonicalize(&options.entry).map_err(|e| {
         BundleError::other(format!("entry not found: {}: {e}", options.entry.display()))
     })?;
@@ -986,7 +1012,14 @@ async fn bundle_impl(
     let app = app_dir_of(options.app_dir.as_deref(), &cwd)?;
     // The `nsh.json` whose theme and translations a change rebuilds with.
     let watch_root = app.clone();
-    let tailwind = tailwind_setup(&app, options.development, &options.app, &options.ui_sets)?;
+    let mut tailwind = tailwind_setup(&app, options.development, &options.app, &options.ui_sets)?;
+    if options.extension.is_some() {
+        // Themes, information and translations are the host app's; an
+        // extension's own `nsh.json` only checks its classes.
+        let setup = Arc::get_mut(&mut tailwind).expect("a new setup");
+        setup.app.clear();
+        setup.i18n = None;
+    }
     let capabilities = capabilities(&app)?;
     let links = app_links(&app)?;
     // The entry's own `nsh.json` (beside it, or the one above that names
@@ -1122,6 +1155,11 @@ async fn bundle_impl(
             transform_cache: None,
             allow_design_modules: options.allow_design_modules,
             strict_design_isolation: build.strict_design_isolation,
+            asset_prefix: options
+                .extension
+                .as_ref()
+                .map(|id| format!("ext/{id}/"))
+                .unwrap_or_default(),
         })],
     )
     .map_err(|e| BundleError::new(e.into_vec()))?;
@@ -1133,7 +1171,7 @@ async fn bundle_impl(
             None => BundleError::new(e.into_vec()),
         }
     })?;
-    BundleError::unresolved(output.warnings)?;
+    BundleError::unresolved(output.warnings, options.extension.is_some())?;
     let mut entry_chunk = None;
     let mut chunks = Vec::new();
     for asset in output.assets {
@@ -1141,6 +1179,16 @@ async fn bundle_impl(
             continue;
         };
         let map = chunk.map.as_ref().map(|m| m.to_json_string());
+        if chunk.is_entry
+            && options.extension.is_some()
+            && !chunk.exports.iter().any(|e| e == "default")
+        {
+            return Err(BundleError::other(format!(
+                "{}: an extension's entry exports its `activate` as its default export \
+                 (`export default function activate(host) {{ ... }}`)",
+                entry.display()
+            )));
+        }
         if chunk.is_entry {
             entry_chunk = Some((
                 chunk.code.clone(),
@@ -2532,6 +2580,7 @@ async fn bundle_hot_internal(
             transform_cache,
             allow_design_modules,
             strict_design_isolation: setup.build.strict_design_isolation,
+            asset_prefix: String::new(),
         })],
     )
     .map_err(|e| BundleError::new(e.into_vec()))?;
@@ -2541,7 +2590,7 @@ async fn bundle_hot_internal(
             None => BundleError::new(e.into_vec()),
         }
     })?;
-    BundleError::unresolved(output.warnings)?;
+    BundleError::unresolved(output.warnings, false)?;
     let mut modules = Vec::new();
     let mut path_to_chunk = std::collections::HashMap::new();
     let mut imports = std::collections::HashMap::new();
@@ -4526,6 +4575,70 @@ mod tests {
         )
         .unwrap();
         bundle_hot(&dir.join("App.tsx"), &ui_sets).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An extension keeps its entry's default export (the `activate` its
+    /// host calls), sets up nothing of the app, names its files under
+    /// `asset:/ext/<id>/`, and is refused without a default export, split,
+    /// or importing what is neither native nor bundled.
+    #[test]
+    fn an_extension_keeps_its_activate_and_sets_up_nothing() {
+        let dir = asset_app(
+            "extension",
+            false,
+            &[
+                (
+                    "nsh.json",
+                    r##"{ "id": "com.example.app.report", "tailwind": { "colors": { "brand": "#ff0000" } } }"##,
+                ),
+                ("locales/en.json", r#"{ "hello": "Hello" }"#),
+                (
+                    "Extension.tsx",
+                    "import { Image, View } from \"nsh\";\nimport dot from \"./assets/dot.png\";\n\
+                     export default function activate(host: { add(page: unknown): void }) {\n  \
+                     host.add(() => <View><Image src={dot} /></View>);\n}\n",
+                ),
+                ("NoDefault.tsx", "export function activate() {}\n"),
+                (
+                    "Imports.tsx",
+                    "import { api } from \"host-app\";\nexport default function activate() { api(); }\n",
+                ),
+            ],
+        );
+        let build = |entry: &str, split: bool| {
+            bundle(&BundleOptions {
+                entry: dir.join(entry),
+                minify: true,
+                split,
+                extension: Some("com.example.app.report".into()),
+                ..Default::default()
+            })
+        };
+        let built = build("Extension.tsx", false).unwrap();
+        assert!(built.code.contains("as default"), "{}", built.code);
+        assert!(
+            built
+                .code
+                .contains("asset:/ext/com.example.app.report/assets/dot.png"),
+            "{}",
+            built.code
+        );
+        assert_eq!(built.assets, [PathBuf::from("assets/dot.png")]);
+        // No `setup`, `target` or translations: those are the host's.
+        assert!(!built.code.contains("i18n"), "{}", built.code);
+        assert!(!built.code.contains("setup"), "{}", built.code);
+        assert!(!built.code.contains("brand"), "{}", built.code);
+        nsh_js::compile_bytecode(&built.code, true).unwrap();
+
+        let error = build("NoDefault.tsx", false).unwrap_err().plain;
+        assert!(error.contains("default export"), "{error}");
+        let error = build("Imports.tsx", false).unwrap_err().plain;
+        assert!(
+            error.contains("host-app") && error.contains("An extension imports NSH's modules"),
+            "{error}"
+        );
+        assert!(build("Extension.tsx", true).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

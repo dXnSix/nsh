@@ -34,6 +34,7 @@ mod desktop_files;
 mod dev_sources;
 mod engine_thread;
 mod errors;
+mod extensions;
 mod external_wake;
 mod fetch;
 mod first_poll;

@@ -11,7 +11,8 @@ use syn::{
 };
 
 use crate::{
-    call_cx_param, camel, decl, docs, exported, is_unit, last_segment, module_cx, param_ts,
+    call_cx_param, camel, decl, docs, exported, is_unit, last_segment, module_cx, param_name,
+    param_ts,
     result_ok, strip_args, sync_returns, system_param,
 };
 
@@ -440,7 +441,7 @@ pub(crate) fn member_def(
                 "a class member's parameters are named",
             ));
         };
-        names.push(camel(&name.ident.to_string()));
+        names.push(param_name(&name.ident)?);
         if system_param(&t.ty) {
             attrs.push(&t.attrs);
             params.push(Param::System);

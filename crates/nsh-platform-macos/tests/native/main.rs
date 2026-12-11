@@ -130,6 +130,8 @@ mod raised_input_tab;
 mod raised_input_unmount;
 #[cfg(target_os = "macos")]
 mod refresh_dismiss;
+#[cfg(all(target_os = "macos", feature = "dev"))]
+mod reload_prompt;
 #[cfg(target_os = "macos")]
 mod removed_focus;
 #[cfg(target_os = "macos")]
@@ -142,6 +144,8 @@ mod scroll_indicator_hold;
 mod scroll_indicator_layout;
 #[cfg(target_os = "macos")]
 mod scroll_thumb_press;
+#[cfg(target_os = "macos")]
+mod scrollbar_pinning;
 #[cfg(target_os = "macos")]
 mod selection_autoscroll;
 #[cfg(target_os = "macos")]
@@ -226,6 +230,14 @@ fn main() {
             } else if std::env::var_os("NSH_IMPLICIT_QUIT_CHECK_ONLY").is_some() {
                 #[cfg(feature = "js")]
                 implicit_quit::run();
+            } else if std::env::var_os("NSH_RELOAD_PROMPT_CASE").is_some() {
+                #[cfg(feature = "dev")]
+                reload_prompt::run_case();
+            } else if std::env::var_os("NSH_RELOAD_PROMPT_CHECK_ONLY").is_some() {
+                #[cfg(feature = "dev")]
+                reload_prompt::run();
+                #[cfg(not(feature = "dev"))]
+                panic!("reload_prompt needs --features dev");
             } else if std::env::var_os("NSH_TITLE_BAR_CHECK_ONLY").is_some() {
                 title_bar::run();
             } else if std::env::var_os("NSH_BACKDROP_TEXT_CHECK_ONLY").is_some() {
@@ -301,6 +313,8 @@ fn main() {
                 input_press::run();
             } else if std::env::var_os("NSH_SCROLL_THUMB_PRESS_CHECK_ONLY").is_some() {
                 scroll_thumb_press::run();
+            } else if std::env::var_os("NSH_SCROLLBAR_PINNING_CHECK_ONLY").is_some() {
+                scrollbar_pinning::run();
             } else if std::env::var_os("NSH_INPUT_RESTYLE_CHECK_ONLY").is_some() {
                 input_restyle::run();
             } else if std::env::var_os("NSH_REMOVED_FOCUS_CHECK_ONLY").is_some() {
@@ -429,6 +443,8 @@ fn main() {
                 window_press::run();
                 window_hover::run();
                 title_bar::run();
+                #[cfg(feature = "dev")]
+                reload_prompt::run();
                 window_dialog::run();
                 modal_fade::run();
                 modal_focus::run();
@@ -478,6 +494,7 @@ fn main() {
                 input_restyle::run();
                 input_press::run();
                 scroll_thumb_press::run();
+                scrollbar_pinning::run();
                 removed_focus::run();
                 blur_focus::run();
                 focus_selection::run();

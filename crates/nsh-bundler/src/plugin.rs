@@ -89,6 +89,10 @@ pub(crate) struct NshPlugin {
     /// Refuse design-only modules in non-design, non-test builds (`nsh.json`
     /// `build.strictDesignIsolation`, default `true`).
     pub(crate) strict_design_isolation: bool,
+    /// What the `asset:/` URLs of the files it ships start with after the
+    /// scheme: empty for an app, `ext/<id>/` for an extension, whose files
+    /// the runtime serves under its own directory.
+    pub(crate) asset_prefix: String,
 }
 
 /// Cached output of `NshPlugin::transform` for one source file in a hot session.
@@ -661,11 +665,16 @@ impl NshPlugin {
         Ok(name)
     }
 
+    /// The `asset:/` URL of the shipped file `name` ([`NshPlugin::ship`]).
+    fn asset_url(&self, name: &str) -> String {
+        format!("asset:/{}{name}", self.asset_prefix)
+    }
+
     /// A module whose default export is the `asset:/` URL of `path`, which
     /// ships with the app.
     fn url_module(&self, path: &Path) -> anyhow::Result<HookLoadOutput> {
         let name = self.ship(path)?;
-        let code = format!("export default {:?};", format!("asset:/{name}"));
+        let code = format!("export default {:?};", self.asset_url(&name));
         Ok(HookLoadOutput {
             code: code.into(),
             module_type: Some(ModuleType::Js),
@@ -1015,7 +1024,7 @@ impl Plugin for NshPlugin {
             let name = self.ship(path)?;
             let code = format!(
                 "import {{ font }} from \"nsh:rt\";\nexport default font({uri:?}, {family:?});",
-                uri = format!("asset:/{name}"),
+                uri = self.asset_url(&name),
             );
             return Ok(Some(HookLoadOutput {
                 code: code.into(),
@@ -1069,7 +1078,7 @@ impl Plugin for NshPlugin {
             self.ship(variant)?;
         }
         let scales: Vec<f32> = variants.iter().map(|(s, _)| *s).collect();
-        let code = image_module(&format!("asset:/{name}"), (w, h), &scales);
+        let code = image_module(&self.asset_url(&name), (w, h), &scales);
         Ok(Some(HookLoadOutput {
             code: code.into(),
             module_type: Some(ModuleType::Js),

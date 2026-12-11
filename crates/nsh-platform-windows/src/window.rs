@@ -1467,9 +1467,12 @@ fn handle(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> Option<LRESULT> {
+    // The shaders' device opened, or the GPU views' render thread has
+    // events or frames ([`crate::gpu_view::ready`]).
     if msg == WM_NSH_SHADER_READY {
         if wparam.0 == 0 {
             surface.shader_ready();
+            crate::gpu_view::ready(surface);
         } else {
             // A sent message can interrupt a call holding a view's state.
             // A one-shot thread timer returns to the ordinary message loop
@@ -1478,6 +1481,7 @@ fn handle(
             crate::input::after_ms(0, move || {
                 if let Some(surface) = weak.upgrade() {
                     surface.shader_ready();
+                    crate::gpu_view::ready(&surface);
                 }
             });
         }
