@@ -2935,14 +2935,17 @@ mod stamp_tests {
     }
 
     /// The same module compiled with and without stamps differs only by
-    /// them: the anchor's import and declaration and the extra arguments.
+    /// them (aside from static template packing, which stamps disable so
+    /// every host element keeps its source location): the anchor's import
+    /// and declaration and the extra arguments.
     #[test]
     fn stamps_off_the_code_is_what_it_was() {
         let source = "import { View, Text } from \"nsh\";\n\
                       import { Card } from \"./card\";\n\
+                      declare const label: string;\n\
                       export const page = <View class=\"p-2\">\n\
                       \x20 <Card title=\"x\">{1}</Card>\n\
-                      \x20 <Text>hi</Text>\n\
+                      \x20 <Text>{label}</Text>\n\
                       </View>;\n";
         let plain = compile(source, false);
         assert!(!plain.contains("anchor"), "{plain}");

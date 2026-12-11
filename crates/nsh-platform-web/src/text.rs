@@ -1228,6 +1228,7 @@ impl WebTextEngine {
     /// the words they touch) and new ones for those, measured, and what its
     /// lines can reuse. `None` when no recent text has its spans, styles and
     /// attachments outside the edit.
+    #[allow(clippy::too_many_arguments)]
     fn edit_of_recent(
         &self,
         units: &[u16],
