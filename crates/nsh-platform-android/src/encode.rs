@@ -2486,6 +2486,7 @@ mod tests {
                     }],
                 },
                 0,
+                &mut Default::default(),
             );
             let at = encoded.bytes.len() - 4;
             i32::from_le_bytes(encoded.bytes[at..].try_into().unwrap())

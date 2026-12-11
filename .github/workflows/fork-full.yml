@@ -320,7 +320,7 @@ jobs:
       - name: Test
         run: >
           bash .github/fork/retry.sh cargo test -p nsh-platform-linux -p nsh-cli -p nsh-dev
-          && bash .github/fork/retry.sh dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --features webview
+          && WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 bash .github/fork/retry.sh dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --features webview
       # Opt-in Action-interface tests use an independent AT client, not GTK signals.
       - name: Test AT-SPI activation and input
         env:
