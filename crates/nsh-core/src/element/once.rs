@@ -93,6 +93,9 @@ struct OnceState {
     /// For a JS host: the view of the component it is placed in, whose
     /// context its view reads ([`Self::adopt`]).
     keeper: Owner,
+    /// Where a Rust element of it was built: its view reads what that code
+    /// sees and [`Self::parent`] does not.
+    caller: Owner,
     host: NodeId,
     /// Optional JS `<Window>` ref to provide on this component's view owner
     /// when adopted under a live owner that lacks a matching `WindowRef`.
@@ -110,6 +113,7 @@ impl<C: Component> OnceInstance<C> {
                 parent: Owner::detached(),
                 lifetime: Owner::detached(),
                 keeper: Owner::detached(),
+                caller: Owner::detached(),
                 host: 0,
                 window: None,
             },
@@ -138,11 +142,13 @@ impl OnceState {
         }
         let host = self.host;
         let window = self.window.take();
+        let caller = self.caller;
         let (owner, node) = self.parent.run(|| {
             super::create_root(|| {
                 if let Some(window) = window {
                     super::provide_context(window);
                 }
+                super::reactive::provide_context_from(caller);
                 make(host)
             })
         });
@@ -197,10 +203,11 @@ impl OnceState {
         self.parent = parent;
     }
 
-    fn place(&mut self, host: NodeId, parent: Owner) {
+    fn place(&mut self, host: NodeId, parent: Owner, caller: Owner) {
         self.host = host;
         self.parent = parent;
         self.lifetime = parent;
+        self.caller = caller;
     }
 }
 
@@ -298,8 +305,8 @@ impl<C: Component> super::component::AnyInstance for OnceInstance<C> {
         }
     }
 
-    fn place(&mut self, host: NodeId, parent: Owner) {
-        self.state.place(host, parent);
+    fn place(&mut self, host: NodeId, parent: Owner, caller: Owner) {
+        self.state.place(host, parent, caller);
     }
 }
 

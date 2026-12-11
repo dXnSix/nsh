@@ -47,6 +47,7 @@ use nsh_core::{
     StyleValue,
     element::{LayoutAnimation, LayoutCurve, LayoutTransition, Renderer, Style},
     geometry::{Bounds, Point, Points, Size},
+    keymap::{OverFocused, When},
     prelude::*,
 };
 
@@ -895,7 +896,38 @@ fn slot_line(
     }
 }
 
+/// Escape cancels a drag of one of `a`'s tabs, as a desktop's own drags
+/// do: the drop indicator goes and the release moves nothing. The key is
+/// the area's only while a drag runs (in a text field, or over a focused
+/// control's own Escape, too); otherwise it goes on to what else takes it,
+/// such as a compact drawer's dismissal. An open overlay's Escape comes
+/// before every binding: the compact drawer's cancels the drag itself
+/// (`compact`), while an area inside another overlay with `onCancel` (a
+/// dialog, a sheet) loses Escape to it, which closes it and drops nothing.
+pub(crate) fn cancel_drag_on_escape(a: AreaCx) {
+    let dragging = computed(move || a.drag.with(|d| d.is_some()));
+    effect(move || {
+        if !dragging.get() {
+            return;
+        }
+        on_key_with(
+            "escape",
+            KeyOptions {
+                when: When::Always,
+                over_focused: OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| a.cancel_drag(),
+        );
+    });
+}
+
 impl AreaCx {
+    /// Cancels an active tab drag without mutating layouts.
+    pub(crate) fn cancel_drag(self) {
+        super::coordinator::cancel_tab_drag(self);
+    }
+
     /// Registers the views of a group for drags to measure, while the view
     /// making them lives.
     pub(crate) fn register(self, refs: GroupRefs) {

@@ -36,6 +36,7 @@ mod dev_source;
 mod dom;
 mod env;
 mod error;
+mod extensions;
 mod host;
 mod host_channel;
 mod hot;
@@ -93,14 +94,16 @@ pub use nsh_core::{
 pub use crate::{
     bytecode::{
         BUNDLE_NAME, BYTECODE_VERSION, Strip, compile_bytecode, compile_bytecode_with,
-        compile_chunk_bytecode,
+        compile_chunk_bytecode, compile_extension_bytecode,
     },
     coverage::{COVERAGE_GLOBAL, CoveragePoint, CoverageSink, CoverageSnapshot, CoveredModule},
     declarations::type_definitions,
     dev_source::{InstanceRef, NodeSource, PropValue},
     env::Release,
     error::JsError,
-    host::{ErrorHandler, Host, HostOptions, LineExtentMeasurer, TextMeasurer},
+    host::{
+        ErrorHandler, ExtensionFailureHandler, Host, HostOptions, LineExtentMeasurer, TextMeasurer,
+    },
     net::{FetchEvent, FetchOp, HttpBody, HttpHead, HttpRequest, NetworkQueue, RequestId},
     script_sandbox::{
         SandboxBridgeFn, SandboxError, SandboxLimits, SandboxLogEntry, SandboxRunOutput,

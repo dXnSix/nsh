@@ -351,17 +351,24 @@ impl FrameTarget {
             config.present_mode,
             config.alpha_mode
         );
-        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        // A window Android abandoned (its `SurfaceTexture` released while
+        // the frames were on their way) refuses its configuration. That is
+        // no app error, and a surface that was never configured must not be
+        // asked for a texture (wgpu panics then): the window goes, and frames
+        // wait for the next one.
+        let scopes = [
+            wgpu::ErrorFilter::OutOfMemory,
+            wgpu::ErrorFilter::Internal,
+            wgpu::ErrorFilter::Validation,
+        ]
+        .map(|filter| device.push_error_scope(filter));
         window.surface.configure(device, &config);
-        let internal_err = pollster::block_on(internal.pop());
-        let oom_err = pollster::block_on(oom.pop());
-        let validation_err = pollster::block_on(validation.pop());
-        if let Some(e) = internal_err.or(oom_err).or(validation_err) {
-            log::debug!(
-                "shaders: the view's window failed to configure ({e}); reading frames back"
-            );
+        let mut refused = None;
+        for scope in scopes.into_iter().rev() {
+            refused = refused.or(pollster::block_on(scope.pop()));
+        }
+        if let Some(e) = refused {
+            log::debug!("shaders: the view's window refused its configuration ({e})");
             self.window = None;
             return;
         }

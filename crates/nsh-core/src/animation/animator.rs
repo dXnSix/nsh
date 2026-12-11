@@ -776,6 +776,7 @@ mod tests {
             start: Points(0.0),
             end: Points(100.0),
             offset,
+            ..Default::default()
         };
         a.apply(&MountItem::StickyCells {
             id: 4,
@@ -1265,6 +1266,7 @@ mod tests {
                 start: px(0.0),
                 end: px(0.0),
                 offset: Some(1),
+                ..Default::default()
             }],
         });
         assert!(wants_with(&a, &[30]));
