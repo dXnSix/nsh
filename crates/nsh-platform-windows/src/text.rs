@@ -2886,14 +2886,7 @@ impl DWriteTextEngine {
         alignments: &nsh_core::AttachmentAlignments,
         indent: Option<Points>,
     ) -> Prepared {
-        self.prepare_alone_with_options(
-            t,
-            alignments,
-            &TextOptions {
-                indent,
-                ..TextOptions::default()
-            },
-        )
+        self.prepare_alone_with_options(t, alignments, &TextOptions::default().indent(indent))
     }
 
     /// The text as [`Self::prepare_options`], typeset as one.
