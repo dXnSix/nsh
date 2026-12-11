@@ -1384,9 +1384,33 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         }
         _ => false,
     };
-    let served = match command.entry_mut() {
-        Some(entry) if on_host => runtime_nshm::app_nshm(entry, target)?,
+    let served_from_env = match std::env::var_os("NSH_SERVED_SETS_JSON") {
+        Some(path) if !path.is_empty() => {
+            let path = PathBuf::from(path);
+            let text = std::fs::read_to_string(&path).with_context(|| {
+                format!(
+                    "failed to read NSH_SERVED_SETS_JSON `{}`",
+                    path.display()
+                )
+            })?;
+            let desc = nsh_core::element::description::Description::from_json(&text)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "failed to parse NSH_SERVED_SETS_JSON `{}` as Description JSON: {e}",
+                        path.display()
+                    )
+                })?;
+            Some(desc.sets)
+        }
         _ => None,
+    };
+    let served = if served_from_env.is_some() {
+        served_from_env
+    } else {
+        match command.entry_mut() {
+            Some(entry) if on_host => runtime_nshm::app_nshm(entry, target)?,
+            _ => None,
+        }
     };
     let app = match (served, command.entry_mut()) {
         (Some(sets), _) => {
