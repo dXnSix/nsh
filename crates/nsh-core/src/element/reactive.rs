@@ -17,11 +17,14 @@
 use std::{
     any::{Any, TypeId},
     cell::{Cell, RefCell, UnsafeCell},
+    ffi::c_void,
     fmt,
     marker::PhantomData,
     mem::ManuallyDrop,
     panic::AssertUnwindSafe,
+    ptr,
     rc::Rc,
+    sync::atomic::{AtomicPtr, Ordering},
 };
 
 use crate::reactive::{self as r, DISPOSED, Equals, Kind, NONE, UNOWNED};
@@ -212,7 +215,7 @@ pub(crate) fn with_data<R>(f: impl FnOnce(&mut RustData) -> R) -> R {
 /// [`with_data`] where a graph is entered (the engine's thread, while it
 /// runs Rust code), else `None`.
 pub(crate) fn try_with_data<R>(f: impl FnOnce(&mut RustData) -> R) -> Option<R> {
-    let graph = CURRENT.with(Cell::get);
+    let graph = current_graph_ptr();
     // SAFETY: an entered graph lives until its guard drops; the borrow
     // ends with `f`.
     (!graph.is_null()).then(|| f(unsafe { &mut (*graph).data }))
@@ -221,6 +224,69 @@ pub(crate) fn try_with_data<R>(f: impl FnOnce(&mut RustData) -> R) -> Option<R> 
 /// Queues `event` of the component on `host` for the core.
 pub(crate) fn emit(host: crate::NodeId, event: Box<dyn super::builder::AnyEvent>) {
     graph().data.emits.push((host, event));
+}
+
+/// C-ABI-compatible function table bridging the host binary's `CURRENT`
+/// reactive graph pointer and `IN_CALL` flag into dynamically loaded Rust
+/// plugin DLLs.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ReactiveTlsBridge {
+    /// Returns the host thread's currently entered reactive graph pointer, or
+    /// null when no runtime is entered on the calling thread.
+    pub current_graph: unsafe extern "C" fn() -> *mut c_void,
+    /// Returns whether the host thread's entered graph is entered for a
+    /// synchronous call from JS ([`RuntimeHandle::enter_call`]).
+    pub in_call: unsafe extern "C" fn() -> bool,
+}
+
+static EXTERNAL_TLS_BRIDGE: AtomicPtr<ReactiveTlsBridge> = AtomicPtr::new(ptr::null_mut());
+
+unsafe extern "C" fn host_current_graph() -> *mut c_void {
+    CURRENT.with(Cell::get).cast::<c_void>()
+}
+
+unsafe extern "C" fn host_in_call() -> bool {
+    IN_CALL.with(Cell::get)
+}
+
+static HOST_BRIDGE: ReactiveTlsBridge = ReactiveTlsBridge {
+    current_graph: host_current_graph,
+    in_call: host_in_call,
+};
+
+/// Returns the static bridge reading this binary's thread-local `CURRENT` and
+/// `IN_CALL`.
+pub fn host_reactive_tls_bridge() -> &'static ReactiveTlsBridge {
+    &HOST_BRIDGE
+}
+
+/// Installs (or clears when `None`) an external reactive TLS bridge inside a
+/// plugin DLL.
+///
+/// # Safety
+/// If `Some(bridge)`, `bridge` must point to a `'static` [`ReactiveTlsBridge`]
+/// owned by a host built with the matching `nsh-core` reactive graph layout.
+pub unsafe fn install_reactive_tls_bridge(bridge: Option<*const ReactiveTlsBridge>) {
+    let ptr = bridge.map_or(ptr::null_mut(), |b| b.cast_mut());
+    EXTERNAL_TLS_BRIDGE.store(ptr, Ordering::Release);
+}
+
+#[inline]
+fn current_graph_ptr() -> *mut r::Graph<Rust> {
+    let graph = CURRENT.with(Cell::get);
+    if !graph.is_null() {
+        return graph;
+    }
+    let bridge = EXTERNAL_TLS_BRIDGE.load(Ordering::Acquire);
+    if !bridge.is_null() {
+        // SAFETY: `install_reactive_tls_bridge` requires a valid `'static`
+        // bridge whose `current_graph` returns null or a live
+        // `*mut r::Graph<Rust>` from a host built with the matching `nsh-core`
+        // reactive graph layout.
+        return unsafe { ((*bridge).current_graph)().cast::<r::Graph<Rust>>() };
+    }
+    ptr::null_mut()
 }
 
 thread_local! {
@@ -238,7 +304,16 @@ thread_local! {
 /// Whether the graph entered was entered for a synchronous call from JS
 /// ([`RuntimeHandle::enter_call`]): the core's executor is not the call's.
 pub(crate) fn entered_for_call() -> bool {
-    IN_CALL.with(Cell::get)
+    if !CURRENT.with(Cell::get).is_null() {
+        return IN_CALL.with(Cell::get);
+    }
+    let bridge = EXTERNAL_TLS_BRIDGE.load(Ordering::Acquire);
+    if !bridge.is_null() {
+        // SAFETY: `install_reactive_tls_bridge` requires a valid `'static`
+        // bridge.
+        return unsafe { ((*bridge).in_call)() };
+    }
+    false
 }
 
 /// Unwinds a computation that was disposed while it ran ([`Handle::expect`]):
@@ -257,7 +332,7 @@ unsafe impl r::Host for Rust {
 
     #[inline]
     unsafe fn graph<'a>(self) -> &'a mut r::Graph<Rust> {
-        let graph = CURRENT.with(Cell::get);
+        let graph = current_graph_ptr();
         assert!(
             !graph.is_null(),
             "no reactive runtime: signals are used on the engine thread, while components run"
@@ -889,7 +964,7 @@ impl<T: 'static> Kept<T> {
     /// `f` of the graph's value while the owner lives (and a graph is
     /// entered). `f` must not reach the graph: it runs inside a borrow.
     fn raw<R>(self, f: impl FnOnce(&Rc<dyn Any>) -> R) -> Option<R> {
-        let graph = CURRENT.with(Cell::get);
+        let graph = current_graph_ptr();
         if graph.is_null() {
             return None;
         }
@@ -1272,7 +1347,7 @@ impl RemovableCleanup {
     /// Removes the cleanup from its owner unrun; nothing once it ran, its
     /// owner went, or no graph is entered (the engine going away).
     pub(crate) fn remove(self) {
-        if !self.pending.get() || CURRENT.with(Cell::get).is_null() || !self.owner.is_live() {
+        if !self.pending.get() || current_graph_ptr().is_null() || !self.owner.is_live() {
             return;
         }
         let Some(h) = self.owner.0 else { return };
@@ -1350,7 +1425,7 @@ fn provide_context_any(ty: TypeId, value: Rc<dyn Any>) {
 /// Like [`provide_context`], returning `Err(value)` when no reactive runtime is
 /// entered or there is no current owner (e.g. during `Registry::setup`).
 pub(super) fn try_provide_context<T: Clone + 'static>(value: T) -> Result<(), T> {
-    let graph = CURRENT.with(Cell::get);
+    let graph = current_graph_ptr();
     if graph.is_null() {
         return Err(value);
     }
@@ -1388,7 +1463,7 @@ fn use_context_any(ty: TypeId) -> Option<Rc<dyn Any>> {
 
 /// Like [`use_context`], returning `None` when no reactive runtime is entered.
 pub(super) fn try_use_context<T: Clone + 'static>() -> Option<T> {
-    let graph = CURRENT.with(Cell::get);
+    let graph = current_graph_ptr();
     if graph.is_null() {
         return None;
     }
@@ -1503,7 +1578,7 @@ impl Owner {
 
     /// The owner of what runs now, or none where no graph is entered.
     pub(crate) fn current_or_detached() -> Self {
-        if CURRENT.with(Cell::get).is_null() {
+        if current_graph_ptr().is_null() {
             Self::detached()
         } else {
             Self::current()
@@ -1821,3 +1896,148 @@ impl<T: 'static> IntoReactive<Option<T>> for Option<T> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod bridge_tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    static BRIDGE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    thread_local! {
+        static MOCK_GRAPH: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
+        static MOCK_IN_CALL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    unsafe extern "C" fn mock_current_graph() -> *mut c_void {
+        MOCK_GRAPH.with(Cell::get)
+    }
+
+    unsafe extern "C" fn mock_in_call() -> bool {
+        MOCK_IN_CALL.with(Cell::get)
+    }
+
+    static MOCK_BRIDGE: ReactiveTlsBridge = ReactiveTlsBridge {
+        current_graph: mock_current_graph,
+        in_call: mock_in_call,
+    };
+
+    struct BridgeGuard;
+
+    impl BridgeGuard {
+        fn install(bridge: &'static ReactiveTlsBridge) -> Self {
+            // SAFETY: `bridge` is `'static` and points to valid host-compatible
+            // test callbacks backed by thread-local cells.
+            unsafe { install_reactive_tls_bridge(Some(bridge)) };
+            Self
+        }
+    }
+
+    impl Drop for BridgeGuard {
+        fn drop(&mut self) {
+            MOCK_GRAPH.with(|g| g.set(ptr::null_mut()));
+            MOCK_IN_CALL.with(|c| c.set(false));
+            // SAFETY: clearing the bridge to `None` is always safe.
+            unsafe { install_reactive_tls_bridge(None) };
+        }
+    }
+
+    #[test]
+    fn host_reactive_tls_bridge_tracks_enter_and_enter_call() {
+        let bridge = host_reactive_tls_bridge();
+
+        // SAFETY: `bridge` is our own static host bridge.
+        assert!(unsafe { (bridge.current_graph)() }.is_null());
+        assert!(!unsafe { (bridge.in_call)() });
+
+        let runtime = Runtime::default();
+        let expected_ptr = runtime.graph.get().cast::<c_void>();
+
+        {
+            let _entered = runtime.enter();
+            assert_eq!(unsafe { (bridge.current_graph)() }, expected_ptr);
+            assert!(!unsafe { (bridge.in_call)() });
+
+            {
+                let _call = runtime
+                    .handle()
+                    .enter_call()
+                    .expect("runtime is live during enter_call");
+                assert_eq!(unsafe { (bridge.current_graph)() }, expected_ptr);
+                assert!(unsafe { (bridge.in_call)() });
+            }
+
+            assert_eq!(unsafe { (bridge.current_graph)() }, expected_ptr);
+            assert!(!unsafe { (bridge.in_call)() });
+        }
+
+        assert!(unsafe { (bridge.current_graph)() }.is_null());
+        assert!(!unsafe { (bridge.in_call)() });
+    }
+
+    #[test]
+    fn installed_reactive_tls_bridge_serves_reads_when_local_tls_is_null() {
+        let _lock = BRIDGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let runtime = Runtime::default();
+        let expected_engine_id = {
+            let _entered = runtime.enter();
+            try_with_data(|d| d.ambient.engine_id).flatten()
+        };
+        assert!(expected_engine_id.is_some());
+
+        let (owner, sig) = {
+            let _entered = runtime.enter();
+            create_root(|| signal(42_i32))
+        };
+
+        assert!(CURRENT.with(Cell::get).is_null());
+        assert!(try_with_data(|_| ()).is_none());
+        assert!(!entered_for_call());
+
+        {
+            let _guard = BridgeGuard::install(&MOCK_BRIDGE);
+            MOCK_GRAPH.with(|g| g.set(runtime.graph.get().cast::<c_void>()));
+            MOCK_IN_CALL.with(|c| c.set(true));
+
+            // Local TLS stays null (simulating a dynamically loaded plugin DLL).
+            assert!(CURRENT.with(Cell::get).is_null());
+            assert_eq!(
+                try_with_data(|d| d.ambient.engine_id).flatten(),
+                expected_engine_id
+            );
+            assert!(entered_for_call());
+            assert_eq!(sig.get(), 42);
+            sig.set(99);
+            assert_eq!(sig.get(), 99);
+
+            owner.run(|| {
+                assert_eq!(try_provide_context(7_u32), Ok(()));
+                assert_eq!(try_use_context::<u32>(), Some(7));
+                assert_eq!(Owner::current_or_detached(), owner);
+            });
+
+            // Host fast path: when local TLS is entered, it takes precedence
+            // over any installed external bridge.
+            let other = Runtime::default();
+            let other_engine_id = {
+                let _other_entered = other.enter();
+                assert!(!entered_for_call());
+                try_with_data(|d| d.ambient.engine_id).flatten()
+            };
+            assert!(other_engine_id.is_some());
+            assert_ne!(other_engine_id, expected_engine_id);
+
+            MOCK_IN_CALL.with(|c| c.set(false));
+            assert!(!entered_for_call());
+        }
+
+        // After BridgeGuard drops, the bridge is cleared back to `None`.
+        assert!(try_with_data(|_| ()).is_none());
+        assert!(!entered_for_call());
+
+        let _entered = runtime.enter();
+        owner.dispose();
+    }
+}
