@@ -2870,16 +2870,38 @@ impl DWriteTextEngine {
         alignments: &nsh_core::AttachmentAlignments,
         options: &TextOptions,
     ) -> Prepared {
-        self.prepare_grown(t, alignments, indent)
-            .unwrap_or_else(|| self.prepare_alone(t, alignments, indent))
+        if options.text_box_trim == TextBoxTrim::None
+            && let Some(grown) = self.prepare_grown(t, alignments, options.indent)
+        {
+            return grown;
+        }
+        self.prepare_alone_with_options(t, alignments, options)
     }
 
-    /// The text as [`Self::prepare_options`], typeset as one.
+    /// The text as [`Self::prepare_options`], typeset as one with default
+    /// `textBoxTrim` / `textBoxEdge` (called by `grown.rs`).
     fn prepare_alone(
         &self,
         t: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
         indent: Option<Points>,
+    ) -> Prepared {
+        self.prepare_alone_with_options(
+            t,
+            alignments,
+            &TextOptions {
+                indent,
+                ..TextOptions::default()
+            },
+        )
+    }
+
+    /// The text as [`Self::prepare_options`], typeset as one.
+    fn prepare_alone_with_options(
+        &self,
+        t: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+        options: &TextOptions,
     ) -> Prepared {
         let text: Vec<u16> = t.text.encode_utf16().collect();
         let rtl = t
