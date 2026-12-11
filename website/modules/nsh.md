@@ -1134,7 +1134,7 @@ view()
 The device API tells the app about the device and its environment. Rust code calls the functions of `nsh_core::prelude` (`window()`, `dark()`, `font_scale()`, `locale()`, `locale_settings()`, `lifecycle()`, `os()`, `idiom()`, `pixel_ratio()`, `set_color_scheme()`, ...); TSX imports them from `nsh`. The window size, the color scheme, the font scale, the pixel ratio, the locale, the locale settings and the app state are reactive: read them in a binding (a closure passed to an element in Rust, JSX in TSX), `computed` or `effect`, and what reads them updates when the platform reports a change (rotation, a window resize, switching to dark mode, changing the text size, the language or the region's settings, moving to another time zone, moving to a screen of another density, leaving the app and coming back).
 
 ```tsx tabs
-import { colorScheme, fontScale, lifecycle, locale, localeSettings, openUrl, pixelRatio, platform, setColorScheme, windowSize } from "nsh";
+import { accentColor, colorScheme, fontScale, lifecycle, locale, localeSettings, openUrl, pixelRatio, platform, setColorScheme, windowSize } from "nsh";
 ```
 
 ```rust tabs
@@ -1200,6 +1200,31 @@ const dark = () => colorScheme() === "dark";
 
 ```rust tabs
 view().flex_1().bg(move || if dark() { black() } else { white() })
+```
+
+### accentColor
+
+```ts
+const accentColor: Accessor<string | null>;
+```
+
+The accent color the user chose in the system's settings, as `#RRGGBB` in the shade of the appearance shown (it changes with [`colorScheme`](#colorscheme)), or `null` where the system has none. Reactive: it follows the setting live. Rust: `accent_color() -> Option<AdaptiveColor>`, a shade for each appearance, which styles take as they take theme colors.
+
+- macOS: the accent color of System Settings > Appearance, as AppKit draws it in each appearance (`NSColor.controlAccentColor`).
+- Windows: the accent color of Settings > Personalization > Colors, in the shades Windows 11's own accent buttons use on light and dark backgrounds.
+- Linux: the desktop's `accent-color` through the settings portal (GNOME 47 and later, KDE Plasma), the same in both appearances; `null` without a portal.
+- Android: the dynamic colors' primary (Android 12 and later); `null` before.
+- Web: the browser's `AccentColor` system color, `null` in browsers without it. A browser may give a color of its own instead of the user's.
+- iOS and the terminal have no accent setting: `null`. GPUI reports `null` too.
+
+An app that follows the system's accent keeps its own color for when there is none:
+
+```tsx tabs
+<View style={{ borderWidth: 2, borderColor: accentColor() ?? "#2563eb" }} />
+```
+
+```rust tabs
+view().border_2().border_color(move || accent_color().unwrap_or(AdaptiveColor::rgb(0x2563eb, 0x60a5fa)))
 ```
 
 ### fontScale
@@ -1452,7 +1477,7 @@ What the monitor measured over the last second, read once a second while it meas
 const inputModality: Accessor<"keyboard" | "pointer" | null>;
 ```
 
-What the user last gave the app input with: `"keyboard"` after a key press (a modifier alone does not count), `"pointer"` after a mouse button, a pen or a finger went down, and `null` before any input. It is the input [`focus-visible:`](../docs/tailwind.md) follows. Each input is reported before it acts, so an event handler reads the input that caused its event: a press reads `"pointer"`, the Return or Space that pressed a focused control reads `"keyboard"`. Reactive; it changes when the user switches between the two. Rust: `input_modality() -> Option<InputModality>`.
+What the user last gave the app input with: `"keyboard"` after a key press (a modifier alone does not count, nor does a shortcut held with Command, Control or Alt, as browsers decide `:focus-visible`: Cmd+C after selecting with the mouse leaves `"pointer"`), `"pointer"` after a mouse button, a pen or a finger went down, and `null` before any input. It is the input [`focus-visible:`](../docs/tailwind.md) follows. Each input is reported before it acts, so an event handler reads the input that caused its event: a press reads `"pointer"`, the Return or Space that pressed a focused control reads `"keyboard"`. Reactive; it changes when the user switches between the two. Rust: `input_modality() -> Option<InputModality>`.
 
 On phones and tablets a finger is `"pointer"` and a hardware keyboard's keys are `"keyboard"`. Whether an on-screen keyboard's keys count is the platform's (the web counts every `keydown`), so let the choices that depend on it come from presses and keys rather than typing there.
 
@@ -2573,7 +2598,7 @@ files and the system's apps (`http`, `https`, `file`, `mailto`, `tel`, `sms`, ..
 | macOS | `CFBundleURLTypes` in the app's `Info.plist`; the system opens the app, or hands the link to the one that runs |
 | iOS, Mac Catalyst | `CFBundleURLTypes` in the app's `Info.plist`; the link that launched the app and those that come while it runs |
 | Android | An `ACTION_VIEW` intent filter in the manifest `nsh package` writes; the activity runs as `singleTask`, so a link reaches the running app |
-| Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts; a second launch hands its URL to the running app |
+| Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts; an [MSIX](../docs/packaging.md#msix) package's manifest (`windows.protocol`). A second launch hands its URL to the running app |
 | Linux | The app: its desktop entry in `~/.local/share/applications` (`<app id>.desktop`) with `x-scheme-handler/<scheme>`, written when it starts. An entry an installer put there for this executable is kept, with the schemes it lacks added; one for another copy of the app is left alone. The app becomes a scheme's default handler only where no application handles it yet. `nsh run` registers the development host the same way. A second launch hands its URL to the running app |
 
 ### Web links
@@ -3894,7 +3919,7 @@ fn scenes(registry: &mut Registry) {
 
 Rust UI places one with `gpu_view().renderer(Spinner::default)` (or `.renderer_named("app/spinner")`), sets props with `.prop(name, value)`, binds them with `.bind_animated_prop(name, &value)` and hears events with `.on_native_event(…)`.
 
-The frame is `frame.width()` × `frame.height()` pixels of `frame.format()`, 8-bit RGBA or BGRA: clear it first, and write sRGB-encoded colors with premultiplied alpha, as CSS colors. The device is shared by the views of a window: a high-performance GPU, with all of its features and limits. Where no GPU is available, or nothing is registered under `name`, the view draws only its own style and children. GPU views draw on Linux, macOS and iOS today; the other platforms show their style and children while their support lands.
+The frame is `frame.width()` × `frame.height()` pixels of `frame.format()`, 8-bit RGBA or BGRA: clear it first, and write sRGB-encoded colors with premultiplied alpha, as CSS colors. The device is shared by the views of a window: a high-performance GPU, with all of its features and limits. Where no GPU is available, or nothing is registered under `name`, the view draws only its own style and children. GPU views draw on Windows, Linux, macOS, iOS and Android today; the other platforms show their style and children while their support lands.
 
 ## Accessibility
 

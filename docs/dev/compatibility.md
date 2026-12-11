@@ -68,7 +68,7 @@ good, whatever the version number says. Between releases, and before the first c
    `from_json_lenient` of `tailwind::Theme`, `nsh_base::Theme` and `StatusBarSetting`, nsh-theme's reader of theme
    documents and patches (`docs/dev/theme-format.md`, section 10),
    `url_scheme::schemes_from_json_lenient` and `AppLinks::from_json_lenient` (a web link it cannot read whole is left out whole, so nothing left out widens what opens the app), the bundler's `resolve`, `Capabilities::from_json_lenient` (a capability or `http` grant it cannot read is not granted, so
-   nothing left out widens access). Only text that is no JSON object, a file `nsh.json` names that is missing,
+   nothing left out widens access). Only text that is no JSON object, a file `nsh.json` names that is missing, an `nsh.json` that cannot be read,
    NSH's own `Info.plist` keys, a minimum system version (`MinimumOSVersion`, `LSMinimumSystemVersion`) that is no
    version string or is below the runtime's, an Android `targetSdk` below the minimum, a `tizen` id or version
    Tizen refuses (a `--target tizen-web` package, `tizen_web.rs`), and an `Info.plist`
@@ -80,6 +80,15 @@ good, whatever the version number says. Between releases, and before the first c
    `nsh-compat` adds what it removes to that repository's `closed.txt`, each with its reason (`<entry> -- <reason>`,
    the entry as the checks report the break: `[<module>] <path>`, `<file>: <Name>`, `<file>: <Name>.<member>` or
    `tailwind <class>`), and the release notes say why. It is the only list of removals there will ever be.
+
+### Carousel slide indices on reversed tracks
+
+From v0.4.0 through v0.9.0, `Carousel.index` and `onChange` counted physical stops.
+Changing the track direction could select a different slide at the same index. Arrow keys
+also used the surface direction when the track was reversed locally. A single index could
+therefore identify different slides within one interaction. Both now count slides in
+view-tree order in either direction. Apps that supplied `rtl ? count - 1 - index : index`
+to compensate should pass `index` directly and use the index from `onChange` directly.
 
 ## How it is enforced
 

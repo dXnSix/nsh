@@ -70,6 +70,7 @@ final class Mounter {
     private static final int SHADER_TRANSITION = 36;
     private static final int SHADER_INPUT = 37;
     private static final int NAV_SHADER = 38;
+    private static final int GPU_VIEW = 39;
     /** The surface lays out right to left: native widgets mirror. */
     boolean rtl;
     /** The app's appearance (`nsh_core::platform::Appearance`): 0 the system's, 1 light, 2 dark. */
@@ -429,6 +430,17 @@ final class Mounter {
         images.redirects = (handle, base, location) ->
                 handle == 0 ? null : Native.mediaRedirect(handle, base, location);
         images.inline = (handle, uri) -> handle == 0 ? null : Native.imageBytes(handle, uri);
+        images.pixels = new Images.Pixels() {
+            @Override
+            public boolean size(long handle, String uri, int[] size) {
+                return handle != 0 && Native.pixelSize(handle, uri, size);
+            }
+
+            @Override
+            public boolean fill(long handle, String uri, android.graphics.Bitmap bitmap, int sample) {
+                return handle != 0 && Native.pixels(handle, uri, bitmap, sample);
+            }
+        };
         images.disk = new Images.DiskCache() {
             @Override
             public Object lookup(long handle, String url) {
@@ -587,8 +599,9 @@ final class Mounter {
                     float x = b.getFloat();
                     int yFlags = b.getInt();
                     float y = b.getFloat();
-                    int transientFlags = b.getInt();
-                    image(id, uri >= 0 ? (String) objects[uri] : null, mode, placeholder, px(blur), fade < 0 ? -1 : Math.round(fade), (transientFlags & 1) != 0, (transientFlags & 2) != 0);
+                    int pixelFlags = b.getInt();
+                    boolean pixelated = b.getInt() != 0;
+                    image(id, uri >= 0 ? (String) objects[uri] : null, mode, placeholder, px(blur), fade < 0 ? -1 : Math.round(fade), (pixelFlags & 1) != 0, (pixelFlags & 2) != 0);
                     View iv = views.get(id);
                     if (iv instanceof ImageBox) {
                         ImageBox image = (ImageBox) iv;
@@ -596,6 +609,7 @@ final class Mounter {
                         image.positionX = (xFlags & 2) != 0 ? x : x * density;
                         image.positionY = (yFlags & 2) != 0 ? y : y * density;
                         image.positionFlags = (xFlags & 3) | ((yFlags & 3) << 2);
+                        image.setRendering(pixelated);
                     }
                     break;
                 }
@@ -740,14 +754,16 @@ final class Mounter {
                     int n = b.getInt();
                     int[] cells = new int[n];
                     float[] start = new float[n], end = new float[n];
+                    boolean[] pinned = new boolean[n];
                     for (int i = 0; i < n; i++) {
                         cells[i] = b.getInt();
                         start[i] = b.getFloat() * density;
                         end[i] = b.getFloat() * density;
+                        pinned[i] = b.getInt() != 0;
                     }
                     if (v instanceof ScrollBox) {
                         ScrollBox box = (ScrollBox) v;
-                        box.setSticky(cells, start, end);
+                        box.setSticky(cells, start, end, pinned);
                         markStickyDirty(box);
                     }
                     break;
@@ -799,6 +815,13 @@ final class Mounter {
                     float overflow = b.getFloat();
                     int inputs = b.getInt();
                     if (v instanceof Box) ((Box) v).setShader(on, role, overflow, inputs);
+                    break;
+                }
+                case GPU_VIEW: {
+                    // The renderer and its props stay in libnsh, whose render
+                    // thread presents its frames to the box's texture (`gpu.rs`).
+                    View v = views.get(b.getInt());
+                    if (v instanceof Box) ((Box) v).setGpuView(true);
                     break;
                 }
                 case SHADER_TRANSITION: {
@@ -1071,14 +1094,17 @@ final class Mounter {
 
     /**
      * The app stopped: its shader views stop picturing and drawing frames
-     * libnsh no longer renders (a screen shader gives the surface back), and
-     * its pages and dialogs no longer go through a shader. No {@code DELETE}
-     * follows for them.
+     * libnsh no longer renders (a screen shader gives the surface back), its
+     * GPU views let go of their textures, and its pages and dialogs no longer
+     * go through a shader. No {@code DELETE} follows for them.
      */
     void dropShaders() {
         for (int i = 0; i < views.size(); i++) {
             View v = views.valueAt(i);
-            if (v instanceof Box) ((Box) v).dropShader();
+            if (v instanceof Box) {
+                ((Box) v).dropShader();
+                ((Box) v).dropGpuView();
+            }
         }
         navShaders.clear();
     }
@@ -1283,7 +1309,10 @@ final class Mounter {
         scrollFollowScreens.remove(id);
         if (v instanceof StackBox.ScreenBox) ((StackBox.ScreenBox) v).detachScroll();
         navShaders.delete(id);
-        if (v instanceof Box) ((Box) v).dropShader();
+        if (v instanceof Box) {
+            ((Box) v).dropShader();
+            ((Box) v).dropGpuView();
+        }
         Animator running = layoutAnimators.get(id);
         if (running != null) running.cancel();
         stopEffects(id);
@@ -2187,7 +2216,18 @@ final class Mounter {
                 continue;
             }
             if (prop >= CANVAS_ARG) {
-                if (v instanceof CanvasBox) ((CanvasBox) v).setSlot(prop - CANVAS_ARG, value);
+                if (!(v instanceof CanvasBox)) continue;
+                CanvasBox canvas = (CanvasBox) v;
+                if (v != sightOf) {
+                    sightOf = v;
+                    shown = inSight(v);
+                }
+                if (shown) {
+                    canvas.setSlot(prop - CANVAS_ARG, value);
+                } else if (canvas.holdSlot(prop - CANVAS_ARG, value) && heldCanvases.get(id) == null) {
+                    heldCanvases.put(id, canvas);
+                    listenForHeld(v);
+                }
                 continue;
             }
             if (prop <= LAST_LOOK) {
@@ -2208,7 +2248,7 @@ final class Mounter {
             }
             animated(v, id, prop, value);
         }
-        if (held.size() > 0) showHeld();
+        if (held.size() > 0 || heldCanvases.size() > 0) showHeld();
         if (out[0] != 0) host.requestFrames();
         else reportMoves();
     }
@@ -2269,6 +2309,11 @@ final class Mounter {
      * tick: HWUI redraws the window for any view that changes, seen or not.
      */
     private final SparseArray<BoundLook> held = new SparseArray<>();
+    /**
+     * The canvases whose animated values changed out of sight ({@link CanvasBox#holdSlot}), drawn once they come
+     * into sight: a chart's pulsing dot scrolled away would redraw the canvas and the window every frame.
+     */
+    private final SparseArray<CanvasBox> heldCanvases = new SparseArray<>();
     private final android.graphics.Rect sight = new android.graphics.Rect();
     /** Sets the held values of the views come into sight before a frame draws (a scroll, a pop). */
     private android.view.ViewTreeObserver.OnPreDrawListener heldListener;
@@ -2328,13 +2373,24 @@ final class Mounter {
                 if ((mask & (1 << prop)) != 0) animated(v, id, prop, h.values[prop]);
             }
         }
+        for (int i = heldCanvases.size() - 1; i >= 0; i--) {
+            CanvasBox canvas = heldCanvases.valueAt(i);
+            // Removed since, or replaced by a new view under the same id: nothing of it to draw.
+            if (views.get(heldCanvases.keyAt(i)) != canvas) {
+                heldCanvases.removeAt(i);
+                continue;
+            }
+            if (!inSight(canvas)) continue;
+            heldCanvases.removeAt(i);
+            canvas.showHeld();
+        }
         // A window gone (a dialog dismissed, the activity's dialogs as it is made again) is not kept: its root holds
         // the activity. Its observer went with it.
         for (int i = heldRoots.size() - 1; i >= 0; i--) {
             View root = heldRoots.get(i);
             if (root != host && root.getParent() == null) heldRoots.remove(i);
         }
-        if (held.size() == 0 && heldListener != null) {
+        if (held.size() == 0 && heldCanvases.size() == 0 && heldListener != null) {
             for (View root : heldRoots) {
                 android.view.ViewTreeObserver observer = root.getViewTreeObserver();
                 if (observer.isAlive()) observer.removeOnPreDrawListener(heldListener);
@@ -2813,7 +2869,7 @@ final class Mounter {
 
     // --- Images ------------------------------------------------------------
 
-    private void image(int id, String uri, int mode, String placeholder, int blurPx, int fadeMs, boolean transientSource, boolean transientPlaceholder) {
+    private void image(int id, String uri, int mode, String placeholder, int blurPx, int fadeMs, boolean pixelSource, boolean pixelPlaceholder) {
         View v = views.get(id);
         if (!(v instanceof ImageBox)) return;
         ImageBox image = (ImageBox) v;
@@ -2825,22 +2881,28 @@ final class Mounter {
                 && (uri == null ? image.uri == null : uri.equals(image.uri))
                 && (placeholder == null ? image.placeholderUri == null : placeholder.equals(image.placeholderUri))
                 && blurPx == image.blurPx
-                && transientSource == image.transientSource
-                && transientPlaceholder == image.transientPlaceholder;
+                && pixelSource == image.pixelSource
+                && pixelPlaceholder == image.pixelPlaceholder;
         if (same) {
             image.invalidate();
             return;
         }
+        // A pixel buffer replacing a shown one is the next frame of a stream (a renderer, a camera): the shown frame
+        // stays until the next one is copied, which replaces it at once (`imageDone`). Clearing it and fading the
+        // next one in would show nothing at a frame rate faster than the fade.
+        boolean nextFrame = uri != null && pixelSource && image.pixelSource && image.imageShown;
         cancelImage(image);
-        image.setImage(null, 0);
-        image.imageShown = false;
+        if (!nextFrame) {
+            image.setImage(null, 0);
+            image.imageShown = false;
+        }
         image.imageSettled = false;
         image.placeholderSettled = false;
         image.uri = uri;
         image.placeholderUri = placeholder;
         image.blurPx = blurPx;
-        image.transientSource = transientSource;
-        image.transientPlaceholder = transientPlaceholder;
+        image.pixelSource = pixelSource;
+        image.pixelPlaceholder = pixelPlaceholder;
         loadImage(image);
     }
 
@@ -2886,7 +2948,7 @@ final class Mounter {
             image.coverWidth = coverWidth;
             image.coverHeight = coverHeight;
             Images.Image cached = images.request(
-                    image.uri, maxPx, coverWidth, coverHeight, image.blurPx, !image.transientSource, image.callback);
+                    image.uri, maxPx, coverWidth, coverHeight, image.blurPx, image.pixelSource, image.callback);
             if (cached != null) {
                 image.requestedPx = 0;
                 image.setImage(cached, 0);
@@ -2907,7 +2969,7 @@ final class Mounter {
             image.placeholderCoverWidth = coverWidth;
             image.placeholderCoverHeight = coverHeight;
             Images.Image cached = images.request(image.placeholderUri, maxPx, coverWidth, coverHeight, 0,
-                    !image.transientPlaceholder, image.placeholderCallback);
+                    image.pixelPlaceholder, image.placeholderCallback);
             if (cached != null) {
                 image.placeholderPx = 0;
                 image.setImage(cached, 0);
@@ -2918,11 +2980,12 @@ final class Mounter {
 
     private void cancelImage(ImageBox image) {
         if (image.uri != null && image.requestedPx != 0) {
-            images.cancel(image.uri, image.requestedPx, image.coverWidth, image.coverHeight, image.blurPx, image.callback);
+            images.cancel(image.uri, image.requestedPx, image.coverWidth, image.coverHeight, image.blurPx,
+                    image.pixelSource, image.callback);
         }
         if (image.placeholderUri != null && image.placeholderPx != 0) {
             images.cancel(image.placeholderUri, image.placeholderPx, image.placeholderCoverWidth,
-                    image.placeholderCoverHeight, 0, image.placeholderCallback);
+                    image.placeholderCoverHeight, 0, image.pixelPlaceholder, image.placeholderCallback);
         }
         image.requestedPx = 0;
         image.placeholderPx = 0;
@@ -2936,8 +2999,10 @@ final class Mounter {
         int id = image.id;
         if (views.get(id) != image) return;
         if (result != null) {
-            // React Native fades in images on Android (300 ms by default).
-            image.setImage(result, image.fadeMs < 0 ? 300 : image.fadeMs);
+            // React Native fades in images on Android (300 ms by default); the next frame of a pixel buffer stream,
+            // which keeps the one shown until it arrives (`image`), replaces it without one.
+            int fadeMs = image.imageShown ? 0 : image.fadeMs < 0 ? 300 : image.fadeMs;
+            image.setImage(result, fadeMs);
             image.imageShown = true;
             image.placeholderSettled = true;
             loaded(image, result);
