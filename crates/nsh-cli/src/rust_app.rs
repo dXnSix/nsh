@@ -10312,7 +10312,6 @@ mod tests {
             &[("ui", dir.join("ui")), ("app-storage", dir.join("storage"))],
             Some(super::RootConfig {
                 component: "App".into(),
-                theme: None,
                 appearance: None,
                 app_id: None,
                 status_bar: None,

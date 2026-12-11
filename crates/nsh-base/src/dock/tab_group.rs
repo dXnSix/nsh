@@ -923,6 +923,11 @@ pub(crate) fn cancel_drag_on_escape(a: AreaCx) {
 }
 
 impl AreaCx {
+    /// Cancels an active tab drag without mutating layouts.
+    pub(crate) fn cancel_drag(self) {
+        super::coordinator::cancel_tab_drag(self);
+    }
+
     /// Registers the views of a group for drags to measure, while the view
     /// making them lives.
     pub(crate) fn register(self, refs: GroupRefs) {

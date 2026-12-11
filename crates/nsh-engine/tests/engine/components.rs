@@ -10182,7 +10182,13 @@ fn base_plot_sankey_moves_to_new_flows() {
     };
     // On a manual clock: the first layouts are drawn before the app's 50 ms
     // timer switches the flows, however slow the machine is.
-    let mut config = app_config(BASE_PLOT_SANKEY_UPDATE, Environment::default(), None, None);
+    let mut config = app_config(
+        BASE_PLOT_SANKEY_UPDATE,
+        Environment::default(),
+        None,
+        None,
+        &[],
+    );
     config.clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
     let (tx, rx) = crossbeam_channel::unbounded();
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();

@@ -286,6 +286,7 @@ mod tests {
             path: Vec::new(),
             page: point(px(x), px(y)),
             location: point(px(x), px(y)),
+            screen: None,
             changed,
             pointer_type: PointerType::Touch,
             pressure: 0.5,
@@ -304,6 +305,7 @@ mod tests {
             points,
             activated: None,
             modifiers: Default::default(),
+            window_id: None,
         }
     }
 

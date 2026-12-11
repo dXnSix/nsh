@@ -2009,7 +2009,7 @@ impl Registry {
             a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| eq(v, w)))
         }
         let extension = |e: &&'static ClassExtensionDef| (e.type_id)();
-        same(&*self.types, &*other.types, |a, b| a.id == b.id)
+        same(&*self.types, &*other.types, |a, b| (a.id)() == (b.id)())
             && same(&*self.modules, &*other.modules, |a, b| {
                 a.type_name == b.type_name
             })

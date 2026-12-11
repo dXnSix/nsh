@@ -179,6 +179,7 @@ pub(crate) fn add_config(
             path: format!("{SHIPPED_EXTENSIONS}/{name}"),
             source: package,
             targets: Vec::new(),
+            from_nshm: false,
         });
     }
     Ok(())

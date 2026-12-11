@@ -371,6 +371,7 @@ mount(() => (
         },
         None,
         None,
+        &[],
     );
     config.viewport = Size::new(px(1200.0), px(800.0));
     let (tx, rx) = crossbeam_channel::unbounded();

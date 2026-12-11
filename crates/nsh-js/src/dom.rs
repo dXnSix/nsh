@@ -2072,6 +2072,7 @@ fn packs(name: &str, tag: Tag) -> bool {
             | "macos"
             | "windows"
             | "desktop"
+            | "tv"
             | "web"
             | "contentStyle"
             | "contentClass"

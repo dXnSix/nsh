@@ -2957,14 +2957,14 @@ mod tests {
                 start: 0,
                 end: 5,
                 style: ResolvedTextStyle {
-                    color: Color(0xff00_00ff),
+                    color: Color::from_srgb_u32(0xff00_00ff),
                     ..Default::default()
                 },
             }],
             ..Default::default()
         });
         let mut blue = (*red).clone();
-        blue.spans[0].style.color = Color(0x0000_ffff);
+        blue.spans[0].style.color = Color::from_srgb_u32(0x0000_ffff);
         let blue = Arc::new(blue);
         let (alignments, options) = (AttachmentAlignments::default(), TextOptions::default());
         let mut shared = SharedPrepared::<u32>::default();

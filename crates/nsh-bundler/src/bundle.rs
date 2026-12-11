@@ -2266,7 +2266,7 @@ impl HotCache {
         let Ok(output) = self.runtime.block_on(bundler.generate()) else {
             return Ok(None);
         };
-        if BundleError::unresolved(output.warnings).is_err() {
+        if BundleError::unresolved(output.warnings, false).is_err() {
             return Ok(None);
         }
         let chunks: Vec<_> = output
