@@ -193,6 +193,7 @@ struct Appearance {
     dark: bool,
     font_scale: f32,
     reduce_motion: bool,
+    high_contrast: bool,
     rtl: bool,
     screen_reader: bool,
 }
@@ -231,6 +232,8 @@ struct System {
     /// The portal's `accent-color`: `None` until it gives one (or without
     /// it), `Some(None)` when the user has none.
     portal_accent: Option<Option<Color>>,
+    /// The portal's `contrast` (0: no preference, 1: higher contrast).
+    portal_contrast: Option<bool>,
     /// GTK's scheme before this module set it.
     initial_dark: bool,
     screen_reader: bool,
@@ -448,9 +451,13 @@ pub(crate) fn system_dark() -> bool {
 /// The system's settings now.
 fn appearance() -> Appearance {
     let settings = gtk::Settings::default();
-    let (dark, screen_reader) = SYSTEM.with(|s| {
+    let (dark, high_contrast, screen_reader) = SYSTEM.with(|s| {
         let s = s.borrow();
-        (s.portal_dark.unwrap_or(s.initial_dark), s.screen_reader)
+        (
+            s.portal_dark.unwrap_or(s.initial_dark),
+            s.portal_contrast.unwrap_or(false),
+            s.screen_reader,
+        )
     });
     Appearance {
         dark,
@@ -460,6 +467,7 @@ fn appearance() -> Appearance {
         reduce_motion: settings
             .as_ref()
             .is_some_and(|s| !s.is_gtk_enable_animations()),
+        high_contrast,
         rtl: gtk::Widget::default_direction() == gtk::TextDirection::Rtl,
         screen_reader,
     }
@@ -590,6 +598,10 @@ fn build_environment(surface: &Surface, appearance: Appearance) -> Environment {
     env.locale_settings = locale_settings();
     env.font_scale = appearance.font_scale;
     env.reduce_motion = appearance.reduce_motion;
+    env.high_contrast = appearance.high_contrast;
+    env.bold_text = false;
+    env.invert_colors = false;
+    env.system_gesture_insets = Edges::default();
     env.rtl = appearance.rtl;
     env.screen_reader = appearance.screen_reader;
     env.pixel_ratio = crate::window::primary(surface)
@@ -880,6 +892,7 @@ fn watch_portal() {
                     match key.as_str() {
                         "color-scheme" => portal_scheme(&value, false),
                         "accent-color" => portal_accent(&value, false),
+                        "contrast" => portal_contrast(&value),
                         _ => {}
                     }
                 }
@@ -912,6 +925,21 @@ fn watch_portal() {
                         }
                     }
                     Err(err) => log::debug!("settings portal: no accent-color: {err}"),
+                },
+            );
+            proxy.call(
+                "ReadOne",
+                Some(&("org.freedesktop.appearance", "contrast").to_variant()),
+                gio::DBusCallFlags::NONE,
+                1000,
+                gio::Cancellable::NONE,
+                |result| match result {
+                    Ok(reply) => {
+                        if let Some((value,)) = reply.get::<(glib::Variant,)>() {
+                            portal_contrast(&value);
+                        }
+                    }
+                    Err(err) => log::debug!("settings portal: no contrast: {err}"),
                 },
             );
             SYSTEM.with(|s| s.borrow_mut().proxies.push(proxy));
@@ -1047,6 +1075,24 @@ fn portal_scheme(value: &glib::Variant, initial: bool) {
     if changed {
         system_changed();
         crate::tray::scheme_changed();
+    }
+}
+
+/// Applies the portal's `contrast` preference (0: no preference, 1: higher
+/// contrast).
+fn portal_contrast(value: &glib::Variant) {
+    let value = if value.is_type(glib::VariantTy::VARIANT) {
+        value.as_variant().unwrap_or_else(|| value.clone())
+    } else {
+        value.clone()
+    };
+    let Some(contrast) = value.get::<u32>() else {
+        return;
+    };
+    let high = contrast == 1;
+    let changed = SYSTEM.with(|s| s.borrow_mut().portal_contrast.replace(high) != Some(high));
+    if changed {
+        system_changed();
     }
 }
 

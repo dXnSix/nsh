@@ -93,6 +93,16 @@ pub trait Scrollable: Element {
         self
     }
 
+    /// The user can scroll it with touch/wheel gestures (default yes;
+    /// programmatic `scrollTo` still moves it while false; TS:
+    /// `scrollEnabled`).
+    fn scroll_enabled(mut self, enabled: impl IntoReactive<bool>) -> Self {
+        host::bind_prop(self.node(), enabled, |enabled| {
+            Prop::Scroll(ScrollProp::Enabled(enabled))
+        });
+        self
+    }
+
     /// Bounces at the ends (default yes).
     fn bounces(mut self, bounces: impl IntoReactive<bool>) -> Self {
         host::bind_prop(self.node(), bounces, |bounces| {

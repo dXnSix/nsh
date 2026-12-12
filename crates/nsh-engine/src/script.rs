@@ -548,6 +548,10 @@ mod imp {
             self.host.set_tokens(tokens);
         }
 
+        pub(crate) fn set_modifiers(&self, modifiers: nsh_core::element::ScopeModifiers) {
+            self.host.set_modifiers(modifiers);
+        }
+
         pub(crate) fn set_appearance(&self, appearance: nsh_core::platform::Appearance) -> bool {
             self.host.set_appearance(appearance)
         }
@@ -753,6 +757,10 @@ mod stub {
         }
 
         pub(crate) fn set_tokens(&self, _: Arc<nsh_core::element::Tokens>) {
+            match *self {}
+        }
+
+        pub(crate) fn set_modifiers(&self, _: nsh_core::element::ScopeModifiers) {
             match *self {}
         }
 

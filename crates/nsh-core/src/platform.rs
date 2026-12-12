@@ -501,6 +501,21 @@ pub struct Environment {
     /// The user asked for less motion (iOS Reduce Motion, Android's
     /// animator duration scale at 0).
     pub reduce_motion: bool,
+    /// The user asked for higher visual contrast (macOS Increase Contrast,
+    /// Windows High Contrast, Linux XDG portal contrast, iOS Darker System
+    /// Colors, Android high text contrast, web `prefers-contrast: more`).
+    pub high_contrast: bool,
+    /// The user asked for bolder text (iOS Bold Text, Android
+    /// `fontWeightAdjustment > 0`).
+    pub bold_text: bool,
+    /// The user enabled display color inversion (macOS Invert Colors, Windows
+    /// inverted color filter, iOS Invert Colors, Android display inversion,
+    /// web `inverted-colors: inverted`).
+    pub invert_colors: bool,
+    /// Insets reserved for OS edge swipe / navigation gestures (Android
+    /// `WindowInsets.Type.systemGestures()`, iOS safe/edge gesture insets;
+    /// zero on desktops and web).
+    pub system_gesture_insets: Edges<Points>,
     /// Device pixels per point.
     pub pixel_ratio: f32,
     /// A screen reader runs (VoiceOver, TalkBack).
@@ -718,6 +733,10 @@ impl Default for Environment {
             font_scale: 1.0,
             rtl: false,
             reduce_motion: false,
+            high_contrast: false,
+            bold_text: false,
+            invert_colors: false,
+            system_gesture_insets: Edges::default(),
             pixel_ratio: 1.0,
             screen_reader: false,
             reads_active_descendants: false,
@@ -2717,5 +2736,83 @@ mod unsupported_tests {
         assert_eq!(unsupported_kind("Share { text: \"x\" }"), "Share");
         assert_eq!(unsupported_kind("Vibrate(12)"), "Vibrate");
         assert_eq!(unsupported_kind("Quit"), "Quit");
+    }
+
+    #[test]
+    fn environment_accessibility_and_gesture_insets_defaults_and_updates() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use super::{Edges, Environment, Points};
+        use crate::element::{
+            self, Owner, Runtime, bold_text, effect, high_contrast, invert_colors,
+            system_gesture_insets,
+        };
+
+        let env = Environment::default();
+        assert!(!env.high_contrast);
+        assert!(!env.bold_text);
+        assert!(!env.invert_colors);
+        assert_eq!(env.system_gesture_insets, Edges::default());
+
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        runtime.set_environment(element::Environment::default());
+
+        let hc_runs = Rc::new(Cell::new(0u32));
+        let bt_runs = Rc::new(Cell::new(0u32));
+        let _owner = Owner::detached().run(|| {
+            let hc = Rc::clone(&hc_runs);
+            effect(move || {
+                let _ = high_contrast();
+                hc.set(hc.get() + 1);
+            });
+            let bt = Rc::clone(&bt_runs);
+            effect(move || {
+                let _ = bold_text();
+                bt.set(bt.get() + 1);
+            });
+        });
+
+        assert!(!high_contrast());
+        assert!(!bold_text());
+        assert!(!invert_colors());
+        assert_eq!(system_gesture_insets(), Edges::default());
+        assert_eq!((hc_runs.get(), bt_runs.get()), (1, 1));
+
+        let next = element::Environment {
+            high_contrast: true,
+            invert_colors: true,
+            system_gesture_insets: Edges {
+                top: Points(12.0),
+                right: Points(16.0),
+                bottom: Points(24.0),
+                left: Points(16.0),
+            },
+            ..element::Environment::default()
+        };
+        runtime.set_environment(next);
+
+        assert!(high_contrast());
+        assert!(!bold_text());
+        assert!(invert_colors());
+        assert_eq!(
+            system_gesture_insets(),
+            Edges {
+                top: Points(12.0),
+                right: Points(16.0),
+                bottom: Points(24.0),
+                left: Points(16.0),
+            }
+        );
+        // Granular signals: `bold_text` did not change, so its effect did not re-run.
+        assert_eq!((hc_runs.get(), bt_runs.get()), (2, 1));
+
+        runtime.set_environment(element::Environment {
+            bold_text: true,
+            ..next
+        });
+        assert!(bold_text());
+        assert_eq!((hc_runs.get(), bt_runs.get()), (2, 2));
     }
 }

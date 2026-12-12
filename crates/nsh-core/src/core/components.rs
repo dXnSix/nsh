@@ -1307,6 +1307,7 @@ pub(super) struct Components {
     specs: FxHashMap<&'static str, Arc<ComponentSpec>>,
     /// The design tokens drawn with.
     pub(super) tokens: Arc<Tokens>,
+    pub(super) modifiers: crate::element::ScopeModifiers,
     /// Boxed: making a view (or applying its patches) takes its instance
     /// out of the map and back.
     pub(super) instances: FxHashMap<NodeId, Box<Instance>>,
@@ -1610,6 +1611,7 @@ impl Default for Components {
             registry: Registry::default(),
             specs: FxHashMap::default(),
             tokens: Arc::new(Tokens::default()),
+            modifiers: crate::element::ScopeModifiers::default(),
             instances: FxHashMap::default(),
             by_name: FxHashMap::default(),
             owners: FxHashMap::default(),
@@ -1763,6 +1765,9 @@ impl Components {
         components
             .runtime
             .set_tokens(components.tokens.clone(), None);
+        components
+            .runtime
+            .set_modifiers(components.modifiers.clone());
         components
     }
 
@@ -2095,6 +2100,25 @@ impl<M: TextEngine> Core<M> {
     /// same `Arc`) when they change.
     pub fn tokens(&self) -> &Arc<ResolvedTokens> {
         &self.components.tokens
+    }
+
+    /// The surface's active theme modifiers now.
+    pub fn modifiers(&self) -> &crate::element::ScopeModifiers {
+        &self.components.modifiers
+    }
+
+    /// Installs active surface-level theme modifiers, notifying reactive
+    /// readers of [`crate::element::surface_modifiers`],
+    /// [`crate::element::active_modifiers`], and
+    /// [`crate::element::active_modifier`]. Returns whether the modifiers
+    /// changed.
+    pub fn set_modifiers(&mut self, modifiers: crate::element::ScopeModifiers) -> bool {
+        if self.components.modifiers == modifiers {
+            return false;
+        }
+        self.components.modifiers = modifiers.clone();
+        self.components.runtime.set_modifiers(modifiers);
+        true
     }
 
     /// Installs resolved design tokens on the surface, notifying reactive
@@ -8619,6 +8643,9 @@ impl<M: TextEngine> Core<M> {
             Action::Appearance(appearance) => self.set_appearance(appearance),
             Action::SetTokens(tokens) => {
                 self.set_tokens(tokens);
+            }
+            Action::SetModifiers(modifiers) => {
+                self.set_modifiers(modifiers);
             }
             Action::Translations(translations) => self.set_translations(translations),
             Action::AddTranslations(map) => self.add_translations(map),

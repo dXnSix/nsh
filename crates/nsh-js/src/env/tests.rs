@@ -210,3 +210,204 @@ mod tizen {
         assert_eq!(props, ["testID=tv", "nativeID=on a TV"]);
     }
 }
+
+mod accessibility_and_modifiers {
+    use nsh_core::{
+        Edges, Op, Points, Prop, ScrollProp,
+        element::{Registry, ScopeModifiers, ThemeScope},
+        platform::Environment,
+    };
+
+    use crate::host::{Host, HostOptions};
+
+    fn texts(host: &Host) -> Vec<String> {
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        ops.into_iter()
+            .filter_map(|op| match op {
+                Op::CreateText { text, .. } | Op::SetText { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn accessibility_and_gesture_insets_signals_update_reactively() {
+        let host = Host::new().unwrap();
+        host.set_environment(&Environment::default());
+        host.eval_source(
+            r#"
+            import { text } from "nsh:rt";
+            import { effect, highContrast, boldText, invertColors, systemGestureInsets } from "nsh";
+            let hcRuns = 0;
+            effect(() => {
+                hcRuns++;
+                const g = systemGestureInsets();
+                text(`hc=${highContrast()} bt=${boldText()} inv=${invertColors()} g=${g.top},${g.right},${g.bottom},${g.left} runs=${hcRuns}`);
+            });
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            texts(&host),
+            vec!["hc=false bt=false inv=false g=0,0,0,0 runs=1"]
+        );
+
+        host.set_environment(&Environment {
+            high_contrast: true,
+            bold_text: true,
+            invert_colors: true,
+            system_gesture_insets: Edges {
+                top: Points(8.0),
+                right: Points(16.0),
+                bottom: Points(24.0),
+                left: Points(16.0),
+            },
+            ..Environment::default()
+        });
+        assert_eq!(
+            texts(&host),
+            vec!["hc=true bt=true inv=true g=8,16,24,16 runs=2"]
+        );
+    }
+
+    #[test]
+    fn theme_modifiers_and_nested_theme_scope_inherit_and_override() {
+        let mut registry = Registry::ui_set("nsh/theme-test");
+        registry.register::<ThemeScope>();
+        let host = Host::with_options(HostOptions {
+            ui_sets: vec![registry],
+            ..HostOptions::default()
+        })
+        .unwrap();
+        host.set_environment(&Environment::default());
+        host.set_modifiers(ScopeModifiers::new([
+            ("colorMode", "light"),
+            ("density", "comfortable"),
+            ("os", "macos"),
+        ]));
+        host.eval_source(
+            r#"
+            import { text } from "nsh:rt";
+            import { effect, signal, themeModifiers, themeModifier } from "nsh";
+            import { ThemeScope } from "nsh/theme-test";
+
+            globalThis.innerDensity = signal("compact");
+            let rootDensityRuns = 0;
+            effect(() => {
+                rootDensityRuns++;
+                text(`root.density=${themeModifier("density")}#${rootDensityRuns}`);
+            });
+
+            ThemeScope({
+                modifiers: { colorMode: "dark" },
+                get children() {
+                    effect(() => {
+                        const m = themeModifiers();
+                        text(`outer=${m.colorMode}/${m.density}/${m.os}`);
+                    });
+                    return ThemeScope({
+                        get modifiers() {
+                            return { density: innerDensity(), accent: "sky" };
+                        },
+                        get children() {
+                            effect(() => {
+                                const m = themeModifiers();
+                                text(`inner=${m.colorMode}/${m.density}/${m.os}/${m.accent}/${themeModifier("density")}`);
+                            });
+                            return null;
+                        },
+                    });
+                },
+            });
+            "#,
+        )
+        .unwrap();
+        let initial = texts(&host);
+        assert!(
+            initial.contains(&"root.density=comfortable#1".to_owned()),
+            "{initial:?}"
+        );
+        assert!(
+            initial.contains(&"outer=dark/comfortable/macos".to_owned()),
+            "{initial:?}"
+        );
+        assert!(
+            initial.contains(&"inner=dark/compact/macos/sky/compact".to_owned()),
+            "{initial:?}"
+        );
+
+        // Changing an unrelated surface modifier (`os`) does not re-run `themeModifier("density")`
+        // at root, while nested scopes inherit the updated `os`.
+        host.set_modifiers(ScopeModifiers::new([
+            ("colorMode", "light"),
+            ("density", "comfortable"),
+            ("os", "windows"),
+        ]));
+        let after_os = texts(&host);
+        assert!(
+            !after_os.iter().any(|t| t.starts_with("root.density=")),
+            "unrelated modifier should not trigger root.density: {after_os:?}"
+        );
+        assert!(
+            after_os.contains(&"outer=dark/comfortable/windows".to_owned()),
+            "{after_os:?}"
+        );
+        assert!(
+            after_os.contains(&"inner=dark/compact/windows/sky/compact".to_owned()),
+            "{after_os:?}"
+        );
+
+        // Updating inner scope's reactive modifier updates only inner scope.
+        host.eval_source(r#"innerDensity.set("spacious");"#)
+            .unwrap();
+        let after_inner = texts(&host);
+        assert_eq!(
+            after_inner,
+            vec!["inner=dark/spacious/windows/sky/spacious"]
+        );
+    }
+
+    #[test]
+    fn scroll_enabled_pan_enabled_and_pan_scroll_handoff_props_parse_and_route() {
+        let host = Host::new().unwrap();
+        host.set_environment(&Environment::default());
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            const scroll = element("scroll");
+            prop(scroll, "scrollEnabled", false);
+            prop(scroll, "scrollEnabled", undefined);
+            const list = element("list");
+            prop(list, "scrollEnabled", false);
+            const view = element("view");
+            prop(view, "panEnabled", false);
+            prop(view, "panEnabled", undefined);
+            prop(view, "panScrollHandoff", true);
+            prop(view, "panScrollHandoff", undefined);
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let props: Vec<Prop> = ops
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::SetProp { prop, .. } => Some(prop),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            props,
+            vec![
+                Prop::Scroll(ScrollProp::Enabled(false)),
+                Prop::Scroll(ScrollProp::Enabled(true)),
+                Prop::Scroll(ScrollProp::Enabled(false)),
+                Prop::PanEnabled(false),
+                Prop::PanEnabled(true),
+                Prop::PanScrollHandoff(true),
+                Prop::PanScrollHandoff(false),
+            ]
+        );
+    }
+}

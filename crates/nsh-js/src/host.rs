@@ -1398,6 +1398,17 @@ impl Host {
         });
     }
 
+    /// Publishes the surface's active theme modifiers to JS (`themeModifiers()`
+    /// / `themeModifier()` of `nsh`).
+    pub fn set_modifiers(&self, modifiers: nsh_core::element::ScopeModifiers) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                crate::env::set_modifiers(cx.as_raw().as_ptr(), modifiers);
+            });
+            self.run_jobs();
+        });
+    }
+
     /// Publishes the app's appearance the core shows to JS (`colorScheme()`
     /// of `nsh`) when Rust set it (`set_color_scheme`); JS's own
     /// `setColorScheme` sends it the other way. Whether JS's changed (what

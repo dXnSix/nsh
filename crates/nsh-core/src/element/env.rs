@@ -37,6 +37,14 @@ pub struct Environment {
     pub font_scale: f32,
     /// Less motion asked for.
     pub reduce_motion: bool,
+    /// Higher visual contrast asked for.
+    pub high_contrast: bool,
+    /// Bolder text asked for.
+    pub bold_text: bool,
+    /// Display color inversion enabled.
+    pub invert_colors: bool,
+    /// Insets reserved for OS edge / navigation gestures.
+    pub system_gesture_insets: EdgeInsets,
     /// A screen reader runs.
     pub screen_reader: bool,
     /// The platform's screen readers follow active descendants
@@ -151,6 +159,10 @@ impl Default for Environment {
             accent_color: None,
             font_scale: 1.0,
             reduce_motion: false,
+            high_contrast: false,
+            bold_text: false,
+            invert_colors: false,
+            system_gesture_insets: EdgeInsets::default(),
             screen_reader: false,
             reads_active_descendants: false,
             rtl: false,

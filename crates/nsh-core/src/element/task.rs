@@ -273,6 +273,9 @@ pub(crate) enum Action {
     Appearance(crate::platform::Appearance),
     /// Installs resolved design tokens on the surface ([`super::set_tokens`]).
     SetTokens(std::sync::Arc<super::ResolvedTokens>),
+    /// Installs active surface-level theme modifiers
+    /// ([`super::set_surface_modifiers`]).
+    SetModifiers(super::ScopeModifiers),
     /// Sets the app's translations ([`crate::i18n`]).
     Translations(crate::i18n::Translations),
     /// Merges translations into the app's dictionary ([`crate::i18n`]).

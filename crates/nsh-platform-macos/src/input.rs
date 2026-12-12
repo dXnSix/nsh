@@ -4241,11 +4241,19 @@ fn wheel_event(
         |view| view.ns().window().is_some() && view.state().events.contains(EventKind::Wheel),
         || {
             let hit = pick(&event_root(surface), x, y)?;
-            let (view, takes) = input::wheel_listener(
+            let (view, takes) = input::wheel_listener_with_handoff(
                 chain(&hit.view),
                 |v| v.state().events.contains(EventKind::Wheel),
-                |v| v.kind() == ViewKind::Scroll,
+                |v| {
+                    v.kind() == ViewKind::Scroll
+                        && v.state()
+                            .scroll
+                            .as_ref()
+                            .is_some_and(|s| s.behavior.enabled)
+                },
+                |v| crate::scroll::can_scroll(v, dx, dy),
                 crate::scroll::pinches,
+                |v| v.state().props().pan_scroll_handoff,
                 mod_held,
             )?;
             let along = input::wheel_along(

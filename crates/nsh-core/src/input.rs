@@ -278,6 +278,33 @@ pub fn startable<'a, V>(
     pick(candidates, gate, dx, dy).ok().flatten()
 }
 
+/// Filters `candidates` for `panScrollHandoff`: any scroll view that cannot
+/// scroll further in the drag direction `(dx, dy)` (for example, a vertical
+/// scroll view at its top when dragging down) yields to an outer pan candidate
+/// whose view opted into `panScrollHandoff` and accepts `(dx, dy)`.
+pub fn handoff_candidates<V: Clone>(
+    candidates: &[(V, Candidate)],
+    dx: Points,
+    dy: Points,
+    can_scroll: impl Fn(&V, bool) -> bool,
+    handoff: impl Fn(&V) -> bool,
+) -> Vec<(V, Candidate)> {
+    let mut kept = Vec::with_capacity(candidates.len());
+    for (i, (view, candidate)) in candidates.iter().enumerate() {
+        if let Candidate::Scroll { horizontal } = *candidate
+            && candidate.accepts(dx, dy)
+            && !can_scroll(view, horizontal)
+            && candidates[i + 1..].iter().any(|(outer, c)| {
+                matches!(c, Candidate::Pan { .. }) && handoff(outer) && c.accepts(dx, dy)
+            })
+        {
+            continue;
+        }
+        kept.push((view.clone(), *candidate));
+    }
+    kept
+}
+
 /// Whether a drag by `(dx, dy)` past the pan slop that starts nothing
 /// leaves the pointer waiting for a later move: while its gate decides, or
 /// a pan whose `panActivation` has not decided yet comes before any
@@ -897,6 +924,39 @@ pub fn wheel_listener<V>(
             return Some((v, !blocked && !blocks));
         }
         blocked |= blocks;
+    }
+    None
+}
+
+/// Like [`wheel_listener`], except an ancestor view with `panScrollHandoff`
+/// takes the wheel when every closer scroll view cannot scroll further in the
+/// wheel's direction (`!can_scroll(&v)`), such as a vertical scroll view at
+/// offset 0 while pulling down.
+pub fn wheel_listener_with_handoff<V>(
+    views: impl IntoIterator<Item = V>,
+    listens: impl Fn(&V) -> bool,
+    scrolls: impl Fn(&V) -> bool,
+    can_scroll: impl Fn(&V) -> bool,
+    zooms: impl Fn(&V) -> bool,
+    handoff: impl Fn(&V) -> bool,
+    mod_held: bool,
+) -> Option<(V, bool)> {
+    let mut blocked = false;
+    let mut blocked_active = false;
+    for v in views {
+        let s = scrolls(&v);
+        let blocks = if mod_held { zooms(&v) } else { s };
+        let active = s && can_scroll(&v);
+        if listens(&v) {
+            let takes = if mod_held || !handoff(&v) {
+                !blocked && !blocks
+            } else {
+                !blocked_active && !active
+            };
+            return Some((v, takes));
+        }
+        blocked |= blocks;
+        blocked_active |= active;
     }
     None
 }
@@ -2215,5 +2275,105 @@ mod tests {
         );
         assert_eq!(tap_feedback_delay(Duration::ZERO, true, false), None);
         assert_eq!(tap_feedback_delay(Duration::ZERO, false, true), None);
+    }
+
+    #[test]
+    fn pan_scroll_handoff_yields_scroll_at_top_to_outer_handoff_pan() {
+        let candidates = vec![
+            ("scroll", Candidate::Scroll { horizontal: false }),
+            (
+                "sheet",
+                Candidate::Pan {
+                    x: false,
+                    y: true,
+                    activation: None,
+                },
+            ),
+        ];
+        // At scroll top dragging down (`can_scroll == false`), handoff yields to the sheet pan.
+        let handed_off = handoff_candidates(
+            &candidates,
+            Points(0.0),
+            Points(20.0),
+            |_, _| false,
+            |view| *view == "sheet",
+        );
+        assert_eq!(
+            startable(&handed_off, None, Points(0.0), Points(20.0)).map(|(v, _)| *v),
+            Some("sheet")
+        );
+
+        // When the scroll view CAN still scroll, it keeps the drag.
+        let scrolled = handoff_candidates(
+            &candidates,
+            Points(0.0),
+            Points(20.0),
+            |_, _| true,
+            |view| *view == "sheet",
+        );
+        assert_eq!(
+            startable(&scrolled, None, Points(0.0), Points(20.0)).map(|(v, _)| *v),
+            Some("scroll")
+        );
+
+        // Without panScrollHandoff on the outer view, the scroll view stays first.
+        let no_handoff = handoff_candidates(
+            &candidates,
+            Points(0.0),
+            Points(20.0),
+            |_, _| false,
+            |_| false,
+        );
+        assert_eq!(
+            startable(&no_handoff, None, Points(0.0), Points(20.0)).map(|(v, _)| *v),
+            Some("scroll")
+        );
+    }
+
+    #[test]
+    fn wheel_listener_with_handoff_hands_off_when_scroll_cannot_move() {
+        // (id, listens, scrolls, can_scroll, zooms, handoff), innermost first.
+        let pick = |views: &[(u32, bool, bool, bool, bool, bool)]| {
+            wheel_listener_with_handoff(
+                views.iter().copied(),
+                |v| v.1,
+                |v| v.2,
+                |v| v.3,
+                |v| v.4,
+                |v| v.5,
+                false,
+            )
+            .map(|(v, takes)| (v.0, takes))
+        };
+
+        // Inner scroll view at top (can_scroll = false) hands off to outer handoff listener.
+        assert_eq!(
+            pick(&[
+                (3, false, false, false, false, false),
+                (2, false, true, false, false, false),
+                (1, true, false, false, false, true),
+            ]),
+            Some((1, true))
+        );
+
+        // Inner scroll view can still scroll (can_scroll = true): outer listener only observes.
+        assert_eq!(
+            pick(&[
+                (3, false, false, false, false, false),
+                (2, false, true, true, false, false),
+                (1, true, false, false, false, true),
+            ]),
+            Some((1, false))
+        );
+
+        // Without handoff enabled on outer listener, it only observes even when scroll is stuck.
+        assert_eq!(
+            pick(&[
+                (3, false, false, false, false, false),
+                (2, false, true, false, false, false),
+                (1, true, false, false, false, false),
+            ]),
+            Some((1, false))
+        );
     }
 }

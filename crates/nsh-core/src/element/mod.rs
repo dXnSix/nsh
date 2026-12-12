@@ -253,7 +253,7 @@ pub use self::{
     },
     theme_scope::{
         ModifierContext, ScopeModifiers, ScopeTokenResolver, ThemeScope, ThemeScopeElement,
-        ThemeScopeProps, set_scope_token_resolver, theme_scope,
+        ThemeScopeProps, resolve_scope_appearance, set_scope_token_resolver, theme_scope,
     },
     theme_values::{Blur, BlurKind, Border, TransitionToken, Typography, token_ts_type},
     token_info::TokenInfo,

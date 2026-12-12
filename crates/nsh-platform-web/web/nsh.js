@@ -3121,6 +3121,10 @@ class Player {
     const changed = () => this.environmentChanged();
     this.reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
     this.reducedMotion.addEventListener("change", changed);
+    this.highContrast = matchMedia("(prefers-contrast: more)");
+    this.highContrast.addEventListener("change", changed);
+    this.invertedColors = matchMedia("(inverted-colors: inverted)");
+    this.invertedColors.addEventListener("change", changed);
     // The pixel ratio changes with the page's zoom and the screen: a query
     // for the current one says when it no longer holds.
     const resolution = () => {
@@ -3241,6 +3245,10 @@ class Player {
       regional: regional(locale),
       rtl: dir === "rtl" || dir === "ltr" ? dir === "rtl" : rightToLeft(locale),
       reduceMotion: this.reducedMotion.matches,
+      highContrast: this.highContrast?.matches ?? false,
+      boldText: false,
+      invertColors: this.invertedColors?.matches ?? false,
+      systemGestureInsets: [0, 0, 0, 0],
       // Pages hear of no change of it; it is read again with the rest.
       accentColor: webAccent(),
       fontScale: Math.round(fontSize / 16 * 100) / 100,

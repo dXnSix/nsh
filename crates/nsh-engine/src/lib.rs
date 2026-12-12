@@ -3359,12 +3359,14 @@ impl<M: TextEngine + 'static> Driver<M> {
             }
         }
         let js_tokens = core.tokens().clone();
+        let js_modifiers = core.modifiers().clone();
         let js_appearance = core.appearance();
         let state = State {
             core,
             late_fonts,
             published_content_height: None,
             js_tokens,
+            js_modifiers,
             js_appearance,
             frame_requested: false,
             leftover_turns: 0,
@@ -4171,6 +4173,7 @@ struct State<M: TextEngine> {
     /// The design tokens JS has (`token()`): the core's when they were
     /// last sent.
     js_tokens: Arc<nsh_core::element::Tokens>,
+    js_modifiers: nsh_core::element::ScopeModifiers,
     /// The app's appearance JS has (`colorScheme()`): the core's when it
     /// was last sent.
     js_appearance: nsh_core::platform::Appearance,
@@ -5191,6 +5194,14 @@ impl<M: TextEngine> State<M> {
                 }
                 _ => false,
             };
+            let remodifiers = match script {
+                Some(script) if *self.core.modifiers() != self.js_modifiers => {
+                    self.js_modifiers = self.core.modifiers().clone();
+                    script.set_modifiers(self.js_modifiers.clone());
+                    true
+                }
+                _ => false,
+            };
             // The app's appearance Rust set (`set_color_scheme` in a task, a
             // component or a synchronous call from JS) reaches
             // `colorScheme()` as JS's `setColorScheme` does; what read it
@@ -5224,6 +5235,7 @@ impl<M: TextEngine> State<M> {
                 && self.events.is_empty()
                 && !posted
                 && !retheme
+                && !remodifiers
                 && !reappear
                 && !relocale
                 && !more_paced
@@ -5323,6 +5335,10 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         accent_color: env.accent_color,
         font_scale: env.font_scale,
         reduce_motion: env.reduce_motion,
+        high_contrast: env.high_contrast,
+        bold_text: env.bold_text,
+        invert_colors: env.invert_colors,
+        system_gesture_insets: env.system_gesture_insets,
         screen_reader: env.screen_reader,
         reads_active_descendants: env.reads_active_descendants,
         rtl: env.rtl,

@@ -23,7 +23,7 @@ export function createEnvironment(reactive, invoke, dom) {
   const initial = { window: { width: 0, height: 0 }, safeArea: { top: 0, right: 0, bottom: 0, left: 0 },
     reservedRegions: [],
     titleBar: { height: 0, left: 0, right: 0 }, keyboard: { height: 0, duration: 0.25 },
-    colorScheme: "light", accentColor: null, fontScale: 1, pixelRatio: 1, locale: "en-US", reduceMotion: false, screenReader: false, host: false,
+    colorScheme: "light", accentColor: null, fontScale: 1, pixelRatio: 1, locale: "en-US", reduceMotion: false, highContrast: false, boldText: false, invertColors: false, systemGestureInsets: { top: 0, right: 0, bottom: 0, left: 0 }, screenReader: false, host: false,
     lifecycle: "active", shaders: true, wakeCount: 0,
     network: { online: true, kind: "unknown", expensive: false, constrained: false, cellularData: "unknown" },
     horizontalSizeClass: "compact", verticalSizeClass: "compact",
@@ -131,6 +131,7 @@ export function createEnvironment(reactive, invoke, dom) {
     fontScale: () => fields.fontScale(), pixelRatio: () => fields.pixelRatio(), locale: () => fields.locale(),
     localeSettings: () => fields.localeSettings(), lifecycle: () => fields.lifecycle(), platform,
     shadersAvailable: () => fields.shaders(),
+    systemGestureInsets: () => fields.systemGestureInsets(),
     // The engine's count; a page has no system sleep to hear, so it stays 0.
     wakeCount: () => fields.wakeCount(),
     // The page's `navigator.onLine` and `navigator.connection`, as the
@@ -142,7 +143,13 @@ export function createEnvironment(reactive, invoke, dom) {
     perfStats: () => null,
     inputModality: () => inputModality(),
   };
-  const accessibility = { reduceMotion: () => fields.reduceMotion(), screenReaderEnabled: () => fields.screenReader() };
+  const accessibility = {
+    reduceMotion: () => fields.reduceMotion(),
+    screenReaderEnabled: () => fields.screenReader(),
+    highContrast: () => fields.highContrast(),
+    boldText: () => fields.boldText(),
+    invertColors: () => fields.invertColors(),
+  };
   // nsh-js's `appInfo` (`env.rs`): what the build wrote, handed over by
   // `setup` before the app's modules run.
   let appInfo = readAppInfo("{}");

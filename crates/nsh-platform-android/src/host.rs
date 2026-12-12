@@ -1489,7 +1489,11 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
-    let mut v = [0f32; 18];
+    let len = env.get_array_length(&values).unwrap_or(0).max(0) as usize;
+    if len < 18 {
+        return;
+    }
+    let mut v = vec![0f32; len.min(25)];
     if env.get_float_array_region(&values, 0, &mut v).is_err() {
         return;
     }
@@ -1535,6 +1539,17 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     })
     .expensive(v[16] != 0.0)
     .constrained(v[17] != 0.0);
+    if v.len() >= 25 {
+        environment.high_contrast = v[18] != 0.0;
+        environment.bold_text = v[19] != 0.0;
+        environment.invert_colors = v[20] != 0.0;
+        environment.system_gesture_insets = Edges {
+            top: Points(v[21]),
+            right: Points(v[22]),
+            bottom: Points(v[23]),
+            left: Points(v[24]),
+        };
+    }
     if let Ok(tag) = env.get_string(&locale) {
         environment.locale = Locale::parse(&String::from(tag)).unwrap_or_default();
     }

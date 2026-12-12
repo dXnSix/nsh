@@ -1314,10 +1314,16 @@ fn scoped_reader(cx: *mut JsContext, props: JsValue, reader: JsValue) -> JsValue
         let draws = qjs::JS_NewCFunctionData(cx, Some(scope_draws), 0, 0, 3, tdata.as_mut_ptr());
         qjs::JS_FreeValue(cx, tdata[1]);
         let tokens = reactive::memo(cx, draws, false);
-        let mut rdata = [scheme, reader, tokens];
-        let f = qjs::JS_NewCFunctionData(cx, Some(read_scoped), 0, 0, 3, rdata.as_mut_ptr());
+        let outer_mods = crate::env::scope_modifiers_accessor(cx);
+        let mut mdata = [props, outer_mods.unwrap_or(UNDEFINED), slot];
+        let mods_fn = qjs::JS_NewCFunctionData(cx, Some(scope_mods), 0, 0, 3, mdata.as_mut_ptr());
+        qjs::JS_FreeValue(cx, mdata[1]);
+        let mods = reactive::memo(cx, mods_fn, false);
+        let mut rdata = [scheme, reader, tokens, mods];
+        let f = qjs::JS_NewCFunctionData(cx, Some(read_scoped), 0, 0, 4, rdata.as_mut_ptr());
         qjs::JS_FreeValue(cx, scheme);
         qjs::JS_FreeValue(cx, tokens);
+        qjs::JS_FreeValue(cx, mods);
         f
     }
 }
@@ -1377,7 +1383,31 @@ unsafe extern "C" fn scope_draws(
     made
 }
 
-/// What a `ThemeScope` shows: its `appearance`, else what the scope around
+/// The merged effective modifiers a `ThemeScope` provides
+/// (`env::make_scope_modifiers`).
+unsafe extern "C" fn scope_mods(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: three data values (`scoped_reader`).
+    let (props, outer, slot) = unsafe { (*data, *data.add(1), *data.add(2)) };
+    let modifiers = get(cx, props, "modifiers");
+    // SAFETY: a live value, ours.
+    if unsafe { qjs::JS_IsException(modifiers) } {
+        return modifiers;
+    }
+    let made = crate::env::make_scope_modifiers(cx, scope_slot(cx, slot), modifiers, outer);
+    // SAFETY: value ours.
+    unsafe { qjs::JS_FreeValue(cx, modifiers) };
+    made
+}
+
+/// What a `ThemeScope` shows: its `appearance`, else what its `modifiers`
+/// imply via `ScopeTokenResolver::appearance_for`, else what the scope around
 /// it shows, else the surface (`"light"` or `"dark"`).
 unsafe extern "C" fn scope_shows(
     cx: *mut JsContext,
@@ -1400,6 +1430,33 @@ unsafe extern "C" fn scope_shows(
             return own;
         }
         qjs::JS_FreeValue(cx, own);
+        let mods = get(cx, props, "modifiers");
+        if qjs::JS_IsException(mods) {
+            return mods;
+        }
+        if qjs::JS_IsObject(mods) {
+            let rcx = rquickjs::Ctx::from_raw(std::ptr::NonNull::new_unchecked(cx));
+            let val = rquickjs::Value::from_raw(rcx, qjs::JS_DupValue(cx, mods));
+            if let Ok(json) = crate::protocol::to_json(&val)
+                && let Some(obj) = json.as_object()
+            {
+                let picks: Vec<(String, String)> = obj
+                    .iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                    .collect();
+                if let Some(scheme) = nsh_core::element::resolve_scope_appearance(
+                    &nsh_core::element::ScopeModifiers::new(picks),
+                ) {
+                    qjs::JS_FreeValue(cx, mods);
+                    let name = match scheme {
+                        nsh_core::platform::ColorScheme::Dark => "dark",
+                        nsh_core::platform::ColorScheme::Light => "light",
+                    };
+                    return qjs::JS_NewStringLen(cx, name.as_ptr().cast(), name.len() as _);
+                }
+            }
+        }
+        qjs::JS_FreeValue(cx, mods);
         if qjs::JS_IsFunction(cx, outer) {
             return qjs::JS_Call(cx, outer, UNDEFINED, 0, std::ptr::null_mut());
         }
@@ -1416,10 +1473,12 @@ unsafe extern "C" fn read_scoped(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: three data values (`scoped_reader`).
-    let (scheme, reader, tokens) = unsafe { (*data, *data.add(1), *data.add(2)) };
+    // SAFETY: four data values (`scoped_reader`).
+    let (scheme, reader, tokens, mods) =
+        unsafe { (*data, *data.add(1), *data.add(2), *data.add(3)) };
     crate::env::provide_scope(cx, scheme);
     crate::env::provide_scope_tokens(cx, tokens);
+    crate::env::provide_scope_modifiers(cx, mods);
     // SAFETY: calls the children's reader.
     unsafe { qjs::JS_Call(cx, reader, UNDEFINED, 0, std::ptr::null_mut()) }
 }

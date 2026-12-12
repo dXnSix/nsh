@@ -110,6 +110,8 @@ pub trait Host {
     }
     /// Update design tokens.
     fn set_tokens(&self, tokens: Arc<Tokens>);
+    /// Update active surface-level theme modifiers.
+    fn set_modifiers(&self, _modifiers: nsh_core::element::ScopeModifiers) {}
     /// Update the app's appearance the core shows (`colorScheme()`), which
     /// Rust set (`set_color_scheme`): the page's own `setColorScheme` sends
     /// it the other way. Whether the page's changed; a host that cannot
@@ -424,6 +426,9 @@ impl Script {
     }
     pub(crate) fn set_tokens(&self, value: Arc<Tokens>) {
         self.0.set_tokens(value);
+    }
+    pub(crate) fn set_modifiers(&self, value: nsh_core::element::ScopeModifiers) {
+        self.0.set_modifiers(value);
     }
     pub(crate) fn set_appearance(&self, value: nsh_core::platform::Appearance) -> bool {
         self.0.set_appearance(value)
