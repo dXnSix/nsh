@@ -582,7 +582,6 @@ fn type_error(cx: *mut JsContext, message: &str) -> JsValue {
     unsafe { qjs::JS_ThrowTypeError(cx, c"%s".as_ptr(), message.as_ptr()) }
 }
 
-
 /// `setSnapToWindowMargin(points)`: the distance overlays without a `margin`
 /// keep from the window's edges ([`nsh_core::element::set_snap_to_window_margin`]).
 unsafe extern "C" fn set_snap_to_window_margin(

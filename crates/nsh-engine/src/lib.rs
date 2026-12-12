@@ -5469,8 +5469,9 @@ fn media_files(config: &EngineConfig, access: &Access) -> nsh_core::access::Medi
 mod tests {
     #[test]
     fn platform_class_variants_match_only_their_own_os() {
-        use super::{Environment, Os};
         use nsh_core::tailwind::Platform;
+
+        use super::{Environment, Os};
         // iOS covers Mac Catalyst (it runs as `Os::Ios`).
         for (os, expected) in [
             (Os::Ios, Platform::Ios),

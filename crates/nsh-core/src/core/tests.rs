@@ -70663,9 +70663,12 @@ mod cross_window_drag_and_reparenting {
 
     #[test]
     fn desktop_ordered_windows_emits_command_deduplicates_and_settles_js_and_rust() {
-        use crate::desktop::{DesktopCommand, OpenWindow, WindowEvent, WindowOptions};
-        use crate::element::desktop::ordered_windows;
         use std::future::Future as _;
+
+        use crate::{
+            desktop::{DesktopCommand, OpenWindow, WindowEvent, WindowOptions},
+            element::desktop::ordered_windows,
+        };
 
         let mut c = core();
         c.set_environment(Environment {
@@ -70778,9 +70781,12 @@ mod cross_window_drag_and_reparenting {
 
     #[test]
     fn desktop_ordered_windows_non_desktop_and_timeout_fallback() {
-        use crate::desktop::{DesktopCommand, OpenWindow, WindowOptions};
-        use crate::element::desktop::ordered_windows;
         use std::future::Future as _;
+
+        use crate::{
+            desktop::{DesktopCommand, OpenWindow, WindowOptions},
+            element::desktop::ordered_windows,
+        };
 
         // 1. Non-desktop settles immediately with [ROOT_ID] and emits no DesktopCommand.
         let mut mobile = core();
@@ -70882,10 +70888,10 @@ mod cross_window_drag_and_reparenting {
     fn desktop_native_window_emits_js_lifecycle_and_forwards_window_events() {
         use std::cell::RefCell;
 
-        use crate::desktop::{
-            DesktopCommand, WindowEvent, WindowMode, WindowPlacement, WindowState,
+        use crate::{
+            desktop::{DesktopCommand, WindowEvent, WindowMode, WindowPlacement, WindowState},
+            element::desktop::window,
         };
-        use crate::element::desktop::window;
 
         thread_local! {
             static OPEN_SIG: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };

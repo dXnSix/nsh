@@ -1730,7 +1730,9 @@ impl Headless {
     ) -> Option<Point<Points>> {
         let windows = self.windows.as_ref()?;
         let window = self.screen.window_of(target);
-        windows.state(window).map(|s| s.content_bounds.origin + page)
+        windows
+            .state(window)
+            .map(|s| s.content_bounds.origin + page)
     }
 
     /// Simulates a single native window move drag event (`WindowEvent::MoveDrag`)
@@ -1784,10 +1786,13 @@ impl Headless {
             start_bounds.origin.x + start_bounds.size.width * 0.5,
             start_bounds.origin.y + Points(16.0).min(start_bounds.size.height * 0.5),
         );
-        self.windows
-            .as_mut()
-            .ok_or_else(no_windows)?
-            .move_drag(root, DragPhase::Start, start_cursor, start_bounds, modifiers)?;
+        self.windows.as_mut().ok_or_else(no_windows)?.move_drag(
+            root,
+            DragPhase::Start,
+            start_cursor,
+            start_bounds,
+            modifiers,
+        )?;
         self.report_windows();
         self.drain();
 
@@ -1798,20 +1803,26 @@ impl Headless {
             let bounds =
                 nsh_core::geometry::Bounds::new(start_bounds.origin + delta, start_bounds.size);
             let cursor = start_cursor + delta;
-            self.windows
-                .as_mut()
-                .ok_or_else(no_windows)?
-                .move_drag(root, DragPhase::Move, cursor, bounds, modifiers)?;
+            self.windows.as_mut().ok_or_else(no_windows)?.move_drag(
+                root,
+                DragPhase::Move,
+                cursor,
+                bounds,
+                modifiers,
+            )?;
             self.report_windows();
             self.display_frame();
         }
         let end_bounds =
             nsh_core::geometry::Bounds::new(start_bounds.origin + by, start_bounds.size);
         let end_cursor = start_cursor + by;
-        self.windows
-            .as_mut()
-            .ok_or_else(no_windows)?
-            .move_drag(root, DragPhase::End, end_cursor, end_bounds, modifiers)?;
+        self.windows.as_mut().ok_or_else(no_windows)?.move_drag(
+            root,
+            DragPhase::End,
+            end_cursor,
+            end_bounds,
+            modifiers,
+        )?;
         self.report_windows();
         self.done()
     }
@@ -8388,18 +8399,12 @@ mod tests {
             .child(text(move || screen_log.get()))
             .child(text(move || move_log.get()))
             .child(text(move || hit_log.get()))
-            .child(
-                view()
-                    .test_id("query-hit")
-                    .h(px(30.0))
-                    .on_press(move || {
-                        spawn(async move {
-                            let hit =
-                                window_at_screen_point(point(px(150.0), px(120.0)), vec![]).await;
-                            hit_log.set(format!("hit {}", hit.is_some()));
-                        });
-                    }),
-            )
+            .child(view().test_id("query-hit").h(px(30.0)).on_press(move || {
+                spawn(async move {
+                    let hit = window_at_screen_point(point(px(150.0), px(120.0)), vec![]).await;
+                    hit_log.set(format!("hit {}", hit.is_some()));
+                });
+            }))
             .child(
                 window()
                     .id("floating")
@@ -8475,11 +8480,7 @@ mod tests {
     #[cfg(feature = "bundle")]
     #[component]
     fn RustFloatingBridgeHost(props: RustFloatingBridgeProps) -> impl IntoElement {
-        use nsh_core::{
-            desktop::WindowPosition,
-            element::desktop::window,
-            geometry::size,
-        };
+        use nsh_core::{desktop::WindowPosition, element::desktop::window, geometry::size};
         let open = props.open;
         view().child(
             window()

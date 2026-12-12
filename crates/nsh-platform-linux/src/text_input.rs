@@ -2632,11 +2632,14 @@ mod tests {
 /// (`nsh-caret-off`, the input's style sheet): two repaints a blink, and a
 /// key paints at once.
 mod blink {
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+
+    use gtk4::{self as gtk, glib, prelude::*};
+
     use super::InputState;
-    use gtk4::prelude::*;
-    use gtk4::{self as gtk, glib};
-    use std::cell::Cell;
-    use std::time::{Duration, Instant};
 
     /// The blink GTK's settings ask for: the period, and how long after the
     /// last edit the caret blinks before it stays on.

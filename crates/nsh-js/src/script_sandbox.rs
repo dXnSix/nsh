@@ -1200,8 +1200,9 @@ fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
 #[cfg(test)]
 #[allow(clippy::result_large_err)]
 mod tests {
-    use super::*;
     use serde_json::json;
+
+    use super::*;
 
     fn noop_bridge() -> SandboxBridgeFn {
         Box::new(|method, _params| {

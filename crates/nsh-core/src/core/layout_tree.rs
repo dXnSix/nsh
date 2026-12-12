@@ -61,8 +61,10 @@ use taffy::{
     compute_hidden_layout, compute_oof_layout, compute_root_layout,
 };
 
-use super::layout_cache::LayoutCache;
-use super::terminal_layout::{self, Grid, Role};
+use super::{
+    layout_cache::LayoutCache,
+    terminal_layout::{self, Grid, Role},
+};
 use crate::chunked_slab::Slab;
 
 /// A node: its style, place in the tree, cache and layout, and what

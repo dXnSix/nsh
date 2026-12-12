@@ -868,7 +868,11 @@ fn collect_tsx_exports(file: &Path, visited: &mut BTreeSet<PathBuf>, out: &mut T
         span::SourceType,
     };
 
-    fn collect_binding(pat: &BindingPattern<'_>, values: &mut BTreeSet<String>, all: &mut BTreeSet<String>) {
+    fn collect_binding(
+        pat: &BindingPattern<'_>,
+        values: &mut BTreeSet<String>,
+        all: &mut BTreeSet<String>,
+    ) {
         match pat {
             BindingPattern::BindingIdentifier(id) => {
                 let name = id.name.to_string();

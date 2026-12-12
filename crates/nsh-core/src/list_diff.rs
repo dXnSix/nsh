@@ -11,9 +11,11 @@
 //! row without a key pairs with none); of the rows paired, those that kept
 //! their order are [`DiffRun::Kept`] and the others [`DiffRun::Moved`].
 
-use std::hash::{BuildHasher, Hash};
-use std::rc::Rc;
-use std::sync::OnceLock;
+use std::{
+    hash::{BuildHasher, Hash},
+    rc::Rc,
+    sync::OnceLock,
+};
 
 use rustc_hash::FxHashMap;
 

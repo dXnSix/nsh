@@ -1488,7 +1488,10 @@ fn expand_on_press_false_selects_without_toggling_and_toggle_item_toggles() {
     app.wait_for("text:log:selected=src").unwrap();
     assert_eq!(rows(&app), 4);
     assert_eq!(
-        app.screen().accessibility_state("id:tree-row-src").unwrap().expanded,
+        app.screen()
+            .accessibility_state("id:tree-row-src")
+            .unwrap()
+            .expanded,
         Some(false)
     );
 
@@ -1498,7 +1501,10 @@ fn expand_on_press_false_selects_without_toggling_and_toggle_item_toggles() {
     app.wait_for("text:log:selected=src expanded=src expand=src")
         .unwrap();
     assert_eq!(
-        app.screen().accessibility_state("id:tree-row-src").unwrap().expanded,
+        app.screen()
+            .accessibility_state("id:tree-row-src")
+            .unwrap()
+            .expanded,
         Some(true)
     );
 
