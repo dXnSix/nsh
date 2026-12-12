@@ -269,8 +269,8 @@ events! {
     WebEvaluation = "onWebEvaluation" as "": "A native WebView evaluation reply (internal; payload: id and a JSON envelope string data).",
     MouseUp = "onMouseUp": "A mouse button was released over the view or a view inside it (payload: [`EventPayload::Mouse`], its `button` naming the released one, with where and the modifiers). The primary button's release also reports `onPressUp`.",
     CanvasImage = "onCanvasImage": "A [`Command::RenderCanvas`] request finished (root only; payload: [`EventPayload::CanvasImage`]).",
-    KeyDown = "onKeyDown": "A hardware key went down on the focused view or a view inside it (payload: [`EventPayload::Key`]). Notifications bubble to enabled listening ancestors within the same native window; returning from the listener cannot change handling, and `default_prevented` reports the mounted capture policy's decision for this transition. A focused native input reports none: it keeps the keys that edit it.",
-    KeyUp = "onKeyUp": "A hardware key came up on the focused view (payload: [`EventPayload::Key`]), with `default_prevented` as the capture policy decided for this transition. It bubbles to enabled ancestors as `onKeyDown` does. Not every key down gets its up: when `lifecycle()` leaves `Active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released. A focused native input reports none.",
+    KeyDown = "onKeyDown": "A hardware key went down on the focused view or a view inside it (payload: [`EventPayload::Key`]). Notifications bubble to enabled listening ancestors within the same native window; returning from the listener cannot change handling, and `default_prevented` reports the mounted capture policy's decision for this transition. A focused native input reports only the keys it does not use (a function key, or Tab on a single-line input): it keeps the keys that edit it.",
+    KeyUp = "onKeyUp": "A hardware key came up on the focused view (payload: [`EventPayload::Key`]), with `default_prevented` as the capture policy decided for this transition and `cancelled` when the platform cancelled the release (for example Android's `FLAG_CANCELED`). It bubbles to enabled ancestors as `onKeyDown` does. Not every key down gets its up: when `lifecycle()` leaves `Active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released. A focused native input reports only the keys it lets through, as `onKeyDown` says.",
     WebViewReply = "onWebViewReply" as "": "A [`Command::WebViewRequest`] was carried out (the web view it was sent to; payload: [`EventPayload::Json`], `{ id, ok, value }` or `{ id, ok, error }`; the core answers the request's typed result and it reaches no listener).",
     DownloadPending = "onDownloadPending" as "": "A web view's page asked to download a file and waits for the app's destination (payload: [`EventPayload::Json`]; handed to Rust's `WebView::on_download_pending`, not to a JS listener).",
     DownloadOffer = "onDownloadOffer" as "": "A platform holds a download for the core (payload: [`EventPayload::Json`], [`crate::webview::DownloadOffer`]; never reaches a listener).",
@@ -283,6 +283,11 @@ events! {
     OpenAppSettings = "onOpenAppSettings" as "": "A [`Command::OpenAppSettings`] request finished (root only; payload: `id`, `opened`: whether the system opened the app's page in its settings; [`crate::mobile::open_app_settings`]; never reaches a listener).",
     BackProgress = "onBackProgress" as "": "A step of the system's back gesture that no modal takes, while the app listens (root only; Android 14 and later; payload: [`BackProgressEvent::payload`], `phase`, `progress` and `edge`).",
     FloatingCursor = "onFloatingCursor" as "": "The keyboard's trackpad (UIKit's floating cursor: the space bar held, two fingers on an iPad's keyboard) started, moved or ended on an input that listens, and leaves the input's own caret where it is: a Rust component that draws the caret itself, such as `RichEditor`, moves it (iOS 17 and later; payload: `phase`, `\"start\"`, `\"move\"` or `\"end\"`; `position`, but at the end, the trackpad's point in the input, which moves as the finger does).",
+    Ready = "onReady": "A shader fill or effect drew its first frame for the current source (no payload; reported by the backend, once per source).",
+    Prefetch = "onPrefetch": "Rows of a list came within a few rows past its render window, in the direction of travel (payload: `first`, `last`, the items newly in that lookahead; raised by the core).",
+    TransitionStart = "onTransitionStart": "A page started to come in or go (pushed, popped, or a back gesture began; payload: [`crate::navigation::transition_payload`], `closing`).",
+    TransitionEnd = "onTransitionEnd": "A page finished coming in or going (payload: [`crate::navigation::transition_payload`], `closing`).",
+    GestureCancel = "onGestureCancel": "The user let go of a back gesture without popping the page, which stays (payload: [`crate::navigation::transition_payload`], `closing`: true).",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -527,7 +532,8 @@ pub struct MouseEvent {
     /// The button that changed at this event: the released one on
     /// [`EventKind::MouseUp`], none on a move.
     pub button: Option<MouseButton>,
-    /// What the pointer is: the mouse, or a pen over a tablet.
+    /// What the pointer is: the mouse, or a pen over a tablet (on Android
+    /// also a finger, for a hover the system reports with one).
     pub pointer_type: PointerType,
     /// How hard the pointer presses, from 0 to 1, as the DOM's
     /// `PointerEvent.pressure`: 0.5 with a button down and 0 without on a
@@ -1935,6 +1941,14 @@ pub struct HeaderItem {
     /// (`UIBarButtonItem.sharesBackground`). Earlier iOS versions draw no
     /// such background and ignore it.
     pub shares_background: bool,
+    /// Its badge, on the button's corner: a text (`"3"`, `"New"`), or `""`
+    /// for a badge with no text, a dot. `None` shows none. iOS 26 and
+    /// later draw the system's badge (`UIBarButtonItemBadge`). Earlier
+    /// versions have no badge on bar buttons: a symbol button shows the
+    /// symbol's badge variant instead (`bell` → `bell.badge`, its badge in
+    /// red) where SF Symbols has one, a dot for a text too; other buttons
+    /// show none.
+    pub badge: Option<Arc<str>>,
 }
 
 impl HeaderItem {
@@ -1958,6 +1972,7 @@ impl HeaderItem {
             press_id,
             menu,
             shares_background: true,
+            badge: None,
         }
     }
 
@@ -1966,6 +1981,13 @@ impl HeaderItem {
     #[doc(hidden)]
     pub fn with_shares_background(mut self, shares: bool) -> Self {
         self.shares_background = shares;
+        self
+    }
+
+    /// Sets [`Self::badge`] on a button made by [`Self::from_parts`].
+    #[doc(hidden)]
+    pub fn with_badge(mut self, badge: Option<Arc<str>>) -> Self {
+        self.badge = badge;
         self
     }
 }
@@ -2331,6 +2353,11 @@ pub enum ScreenAnimation {
     Default,
     /// Cross-fade.
     Fade,
+    /// A shared-element (hero) transition: each view of the page with a
+    /// `sharedElement` or `sharedBounds` key grows out of the view with
+    /// that key showing on the page below, and goes back into it when the
+    /// page is popped, while the rest of the page fades. A dialog fades.
+    Shared,
     /// No animation.
     None,
 }
@@ -2363,7 +2390,7 @@ pub enum ScreenProp {
     /// is on top, moving with the transition (iOS and Android).
     #[prop(js = "hidesBottomBarWhenPushed", on = SCREEN)]
     HidesBottomBarWhenPushed(bool),
-    /// `contentBackground` (the desktops: macOS, Windows, Linux and GPUI; ignored
+    /// `contentBackground` (the desktops: macOS, Windows, Linux and GPUI, and the web; ignored
     /// elsewhere): the opaque background in the window's color under the
     /// page's content, which hides the page below it. Off, the page has no
     /// background but its own, so what is under the stack (a window's glass
@@ -2390,10 +2417,10 @@ pub enum ScreenProp {
     /// draw no native header.
     #[prop(js = "headerTitleAlign", on = SCREEN)]
     HeaderTitleAlign(HeaderTitleAlign),
-    /// `headerBackgroundOnScroll` (iOS: the system header; ignored
-    /// elsewhere): with `headerTransparent`, the header stays clear while
-    /// the content rests at its top and shows its background once the
-    /// content scrolls under it, as UIKit's own bars do.
+    /// `headerBackgroundOnScroll` (iOS and Android: the system header;
+    /// ignored elsewhere): with `headerTransparent`, the header stays clear
+    /// while the content rests at its top and shows its background once the
+    /// content scrolls under it.
     #[prop(js = "headerBackgroundOnScroll", on = SCREEN)]
     HeaderBackgroundOnScroll(bool),
     /// `headerBackTitle` (iOS: the system header; ignored elsewhere): the
@@ -2766,8 +2793,8 @@ pub enum OverlayProp {
     #[prop(reset = OverlayProp::Passive(false))]
     Passive(bool),
     /// Internal (components): it is on its way out (`nsh-base`'s popups
-    /// while their exit transitions run), so it takes no Escape or back:
-    /// they go to what is under it.
+    /// while their exit transitions run), so it takes no Escape, back or
+    /// presses outside: they go to what is under it.
     #[doc(hidden)]
     #[prop(reset = OverlayProp::Closing(false))]
     Closing(bool),
@@ -4503,6 +4530,162 @@ pub enum NativeProp {
     AudioSession(crate::AudioSession),
 }
 
+/// A static subtree decoded once and created whole by each
+/// [`Op::CreateTemplate`]: host elements with their props (styles
+/// included), and raw text, in document order (preorder), the root first.
+///
+/// Hidden, as [`Op::CreateTemplate`] and [`TemplateProp`] are: what the JS
+/// renderer sends the core, no API to build on.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct Template {
+    nodes: Vec<TemplateNode>,
+}
+
+/// One node of a [`Template`].
+#[derive(Debug)]
+struct TemplateNode {
+    /// The index of its parent in the template (`None`: the root).
+    parent: Option<u32>,
+    /// What it is.
+    content: TemplateContent,
+}
+
+/// What a [`TemplateNode`] is.
+#[derive(Debug)]
+enum TemplateContent {
+    /// A host element.
+    Element {
+        /// Its tag.
+        tag: Tag,
+        /// Its props, in the order they are set.
+        props: Vec<TemplateProp>,
+    },
+    /// A raw text node.
+    Text(String),
+}
+
+/// A prop of a [`Template`]'s element, as the op setting it carries it.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum TemplateProp {
+    /// Its `style`: the style and the declarations it was built from
+    /// ([`Op::SetStyle`]).
+    Style(Box<Style>, StylePatch),
+    /// Another prop ([`Op::SetProp`]).
+    Prop(Prop),
+}
+
+impl Template {
+    /// An empty template.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends an element under node `parent` (`None` for the root, which
+    /// must come first); returns its index.
+    ///
+    /// # Panics
+    /// When `parent` is not a node already in the template, or a second
+    /// root is added.
+    pub fn push_element(&mut self, parent: Option<u32>, tag: Tag, props: Vec<TemplateProp>) -> u32 {
+        self.push(parent, TemplateContent::Element { tag, props })
+    }
+
+    /// Appends a raw text node under node `parent`; returns its index
+    /// (panics as [`Template::push_element`] does).
+    pub fn push_text(&mut self, parent: u32, text: String) -> u32 {
+        self.push(Some(parent), TemplateContent::Text(text))
+    }
+
+    fn push(&mut self, parent: Option<u32>, content: TemplateContent) -> u32 {
+        let index = self.nodes.len() as u32;
+        match parent {
+            Some(p) => assert!(p < index, "a template node's parent comes before it"),
+            None => assert!(index == 0, "a template has one root, its first node"),
+        }
+        self.nodes.push(TemplateNode { parent, content });
+        index
+    }
+
+    /// Each node's parent, by its index (`None`: the root), and its tag
+    /// (`None`: raw text), the root first.
+    pub fn nodes(&self) -> impl Iterator<Item = (Option<u32>, Option<Tag>)> + '_ {
+        self.nodes.iter().map(|node| {
+            let tag = match node.content {
+                TemplateContent::Element { tag, .. } => Some(tag),
+                TemplateContent::Text(_) => None,
+            };
+            (node.parent, tag)
+        })
+    }
+
+    /// How many nodes an instance creates.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Whether the template has no node.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Calls `f` with each op an instance whose root is `id` stands for,
+    /// in the order they apply: each node's creation and props, then
+    /// the inserts that link the subtree (all detached until its root is
+    /// inserted). `false` (and no call) when the ids would pass
+    /// `u32::MAX`.
+    pub fn for_each_op(&self, id: NodeId, mut f: impl FnMut(Op)) -> bool {
+        let fits = u32::try_from(self.nodes.len().saturating_sub(1))
+            .ok()
+            .and_then(|i| i.checked_mul(2))
+            .and_then(|d| id.checked_add(d))
+            .is_some();
+        if !fits {
+            return false;
+        }
+        let id_of = |i: usize| id + 2 * i as u32;
+        for (i, node) in self.nodes.iter().enumerate() {
+            let node_id = id_of(i);
+            match &node.content {
+                TemplateContent::Element { tag, props } => {
+                    f(Op::Create {
+                        id: node_id,
+                        tag: *tag,
+                    });
+                    for prop in props {
+                        f(match prop {
+                            TemplateProp::Style(style, patch) => Op::SetStyle {
+                                id: node_id,
+                                style: style.clone(),
+                                patch: patch.clone(),
+                            },
+                            TemplateProp::Prop(prop) => Op::SetProp {
+                                id: node_id,
+                                prop: prop.clone(),
+                            },
+                        });
+                    }
+                }
+                TemplateContent::Text(text) => f(Op::CreateText {
+                    id: node_id,
+                    text: text.clone(),
+                }),
+            }
+        }
+        for (i, node) in self.nodes.iter().enumerate() {
+            if let Some(parent) = node.parent {
+                f(Op::Insert {
+                    parent: id_of(parent as usize),
+                    child: id_of(i),
+                    before: None,
+                });
+            }
+        }
+        true
+    }
+}
+
 /// A mutation produced by the JS renderer.
 #[derive(Debug)]
 pub enum Op {
@@ -4549,8 +4732,9 @@ pub enum Op {
     Draw {
         /// The canvas.
         id: NodeId,
-        /// The recorded operations.
-        drawing: Box<crate::canvas::Drawing>,
+        /// The recorded operations, shared with whoever recorded them: the
+        /// core keeps this drawing as it is, without copying it.
+        drawing: std::sync::Arc<crate::canvas::Drawing>,
     },
     /// Creates a detached element node.
     Create {
@@ -4558,6 +4742,20 @@ pub enum Op {
         id: NodeId,
         /// Element tag.
         tag: Tag,
+    },
+    /// Creates a detached static subtree from `template` (the JSX
+    /// compiler's `nsh:rt` `template`): node `i` of the template gets id
+    /// `id + 2 * i` (JS's ids are even), node 0 being its root. Applies as
+    /// the `Create`, `CreateText`, `SetStyle`, `SetProp` and `Insert` ops
+    /// it stands for would, in one op whose styles and props were decoded
+    /// once for every instance.
+    #[doc(hidden)]
+    CreateTemplate {
+        /// The root's id; the others follow it.
+        id: NodeId,
+        /// The nodes, shared by every instance (ops stay on the engine
+        /// thread, as their styles do).
+        template: std::rc::Rc<Template>,
     },
     /// Creates a detached raw text node.
     CreateText {

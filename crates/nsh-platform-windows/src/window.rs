@@ -1109,10 +1109,11 @@ pub(crate) fn set_cloaked(hwnd: HWND, cloaked: bool) {
     }
 }
 
-/// Darkens (or not) a top-level window's title bar. A shown window's
-/// frame is redrawn when it changes: DWM keeps the caption it painted
-/// until the frame changes, while its text and buttons already follow.
-pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) {
+/// Darkens (or not) a top-level window's title bar, and says whether that
+/// changed it. A shown window's frame is redrawn when it changes: DWM
+/// keeps the caption it painted until the frame changes, while its text
+/// and buttons already follow.
+pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) -> bool {
     let value: i32 = dark.into();
     let mut current: i32 = 0;
     // SAFETY: BOOL-sized attribute values; plain calls on a live window.
@@ -1131,7 +1132,8 @@ pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) {
             std::mem::size_of::<i32>() as u32,
         )
         .is_ok();
-        if set && known && (current != 0) != dark && IsWindowVisible(hwnd).as_bool() {
+        let changed = set && (!known || (current != 0) != dark);
+        if changed && known && IsWindowVisible(hwnd).as_bool() {
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -1142,6 +1144,7 @@ pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) {
                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+        changed
     }
 }
 
@@ -1464,9 +1467,12 @@ fn handle(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> Option<LRESULT> {
+    // The shaders' device opened, or the GPU views' render thread has
+    // events or frames ([`crate::gpu_view::ready`]).
     if msg == WM_NSH_SHADER_READY {
         if wparam.0 == 0 {
             surface.shader_ready();
+            crate::gpu_view::ready(surface);
         } else {
             // A sent message can interrupt a call holding a view's state.
             // A one-shot thread timer returns to the ordinary message loop
@@ -1475,6 +1481,7 @@ fn handle(
             crate::input::after_ms(0, move || {
                 if let Some(surface) = weak.upgrade() {
                     surface.shader_ready();
+                    crate::gpu_view::ready(&surface);
                 }
             });
         }
@@ -1740,6 +1747,10 @@ fn handle(
             crate::popup::pointer_left_for_popup(surface, hwnd);
         }
         WM_TIMER if crate::chrome::recheck_timer(surface, hwnd, wparam.0) => {
+            return Some(LRESULT(0));
+        }
+        WM_TIMER if wparam.0 == crate::surface::RETRY_TIMER => {
+            surface.retry_timer_fired();
             return Some(LRESULT(0));
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONDBLCLK
@@ -3078,6 +3089,7 @@ struct TickerShared {
     hwnd: isize,
     background: bool,
     design: bool,
+    testing: AtomicBool,
     /// Frames are wanted.
     running: AtomicBool,
     /// A tick is posted and not handled yet.
@@ -3101,7 +3113,7 @@ pub(crate) struct Ticker {
 
 impl Ticker {
     /// A running ticker for `hwnd` (`None` without a window).
-    pub(crate) fn start(hwnd: HWND) -> Option<Ticker> {
+    pub(crate) fn start(hwnd: HWND, testing: bool) -> Option<Ticker> {
         if hwnd.is_invalid() {
             return None;
         }
@@ -3115,6 +3127,7 @@ impl Ticker {
             hwnd: host,
             background,
             design,
+            testing: AtomicBool::new(testing),
             running: AtomicBool::new(true),
             pending: AtomicBool::new(false),
             quit: AtomicBool::new(false),
@@ -3128,9 +3141,12 @@ impl Ticker {
                         std::thread::park();
                         continue;
                     }
-                    if !surface_drives_vsync(s.hwnd, s.background, s.design) {
+                    // `nsh test --target windows` passes `--background` only to
+                    // avoid stealing focus; its test windows still drive vsync.
+                    let background = s.background && !s.testing.load(Ordering::Acquire);
+                    if !surface_drives_vsync(s.hwnd, background, s.design) {
                         s.pending.store(false, Ordering::Release);
-                        if s.design || s.background {
+                        if s.design || background {
                             std::thread::park();
                         } else {
                             std::thread::park_timeout(COMPOSITION_RETRY);
@@ -3200,6 +3216,19 @@ impl Ticker {
     pub(crate) fn pause(&self) {
         self.shared.pending.store(false, Ordering::Release);
         self.shared.running.store(false, Ordering::Release);
+    }
+
+    /// Updates whether automated tests drive this surface's window (so
+    /// `--background` does not park vsync during `nsh test --target windows`).
+    #[cfg(feature = "dev")]
+    pub(crate) fn set_testing(&self, testing: bool) {
+        let was = self.shared.testing.swap(testing, Ordering::AcqRel);
+        if testing
+            && !was
+            && let Some(t) = &self.thread
+        {
+            t.thread().unpark();
+        }
     }
 
     /// Frames are wanted again.

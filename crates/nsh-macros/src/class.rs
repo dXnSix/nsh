@@ -11,7 +11,8 @@ use syn::{
 };
 
 use crate::{
-    call_cx_param, camel, decl, docs, exported, is_unit, last_segment, module_cx, param_ts,
+    call_cx_param, camel, decl, docs, exported, is_unit, last_segment, module_cx, param_name,
+    param_ts,
     result_ok, strip_args, sync_returns, system_param,
 };
 
@@ -375,7 +376,7 @@ pub(crate) fn member_def(
     let ident = &f.sig.ident;
     let rust_name = ident.to_string();
     let js = match kind {
-        Kind::Setter { .. } => camel(rust_name.trim_start_matches("set_")),
+        Kind::Setter { .. } => camel(rust_name.strip_prefix("set_").unwrap_or(&rust_name)),
         _ => camel(&rust_name),
     };
     let what = match kind {
@@ -440,7 +441,7 @@ pub(crate) fn member_def(
                 "a class member's parameters are named",
             ));
         };
-        names.push(camel(&name.ident.to_string()));
+        names.push(param_name(&name.ident)?);
         if system_param(&t.ty) {
             attrs.push(&t.attrs);
             params.push(Param::System);
@@ -603,7 +604,11 @@ pub(crate) fn member_def(
                 #(#overload_refs)*
             },
             call: #call,
-            overloads: &[#(#overloads),*],
+            overloads: if #ui::DECLARATIONS {
+                &[#(#overloads),*]
+            } else {
+                &[]
+            },
         }
     })
 }

@@ -28,9 +28,11 @@ function App() {
       testID="outer"
       captureKeys={["mod+k"]}
       onKeyDown={(e) =>
-        note(`outer down ${e.key} ${e.code} ${e.defaultPrevented}`)
+        note(`outer down ${e.key} ${e.code} ${e.defaultPrevented} ${e.cancelled} ${e.isComposing}`)
       }
-      onKeyUp={(e) => note(`outer up ${e.key} ${e.defaultPrevented} ${e.timestamp}`)}
+      onKeyUp={(e) =>
+        note(`outer up ${e.key} ${e.defaultPrevented} ${e.cancelled} ${e.isComposing} ${e.timestamp}`)
+      }
     >
       <View testID="mid" onKeyDown={(e) => note(`mid down ${e.key}`)}>
         <View
@@ -141,7 +143,7 @@ fn one_key_event_bubbles_once_with_its_capture() {
     // log would repeat a view that heard it twice.
     until_log(
         &rx,
-        "log inner down k at 1000.5|mid down k|outer down k KeyK true",
+        "log inner down k at 1000.5|mid down k|outer down k KeyK true false false",
     );
 
     let mut up = KeyEvent::default();
@@ -153,6 +155,29 @@ fn one_key_event_bubbles_once_with_its_capture() {
     control.dispatch_event(inner.0, EventKind::KeyUp, EventPayload::Key(up));
     until_log(
         &rx,
-        "log inner down k at 1000.5|mid down k|outer down k KeyK true|inner up k|outer up k true 1250.5",
+        "log inner down k at 1000.5|mid down k|outer down k KeyK true false false|inner up k|outer up k true false false 1250.5",
+    );
+
+    let mut cancelled = KeyEvent::default();
+    cancelled.key = "k".into();
+    cancelled.code = "KeyK".into();
+    cancelled.modifiers = modifiers;
+    cancelled.cancelled = true;
+    cancelled.timestamp = 1500.0;
+    control.dispatch_event(inner.0, EventKind::KeyUp, EventPayload::Key(cancelled));
+    until_log(
+        &rx,
+        "log inner down k at 1000.5|mid down k|outer down k KeyK true false false|inner up k|outer up k true false false 1250.5|inner up k|outer up k false true false 1500",
+    );
+
+    let mut composing = KeyEvent::default();
+    composing.key = "a".into();
+    composing.code = "KeyA".into();
+    composing.is_composing = true;
+    composing.timestamp = 1750.0;
+    control.dispatch_event(inner.0, EventKind::KeyDown, EventPayload::Key(composing));
+    until_log(
+        &rx,
+        "log inner down k at 1000.5|mid down k|outer down k KeyK true false false|inner up k|outer up k true false false 1250.5|inner up k|outer up k false true false 1500|inner down a at 1750|mid down a|outer down a KeyA false false true",
     );
 }

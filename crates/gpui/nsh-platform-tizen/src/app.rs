@@ -67,10 +67,13 @@ pub(crate) fn launch(source: Source, options: AppOptions, name: Option<String>, 
     let opened = cx.open_window(window, move |window, cx| {
         cx.new(|cx| TizenApp::new(source, options, name, window, cx))
     });
-    if let Err(err) = opened {
-        log::error!("cannot open the app's window: {err:#}");
-        cx.quit();
-    }
+    cx.spawn(async move |cx| {
+        if let Err(err) = opened.await {
+            log::error!("cannot open the app's window: {err:#}");
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
 }
 
 /// What the window does to `AppView` as it opens, in order.

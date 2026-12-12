@@ -18,7 +18,9 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    offers a patch from the running version it goes first: the installed app written as the patch's reference
    (`delta::base`: entries sorted, no modes, owners or times, so publisher and app write the same bytes) must hash to
    `base`, the patch downloads resumably as `delta-<result>.patch`, and what it makes, a `.tar` of the new app, must
-   hash to `result`; any failure logs and downloads the archive.
+   hash to `result`; any failure logs and downloads the archive. `{ signal }` (`updater/abort.rs`) rejects at once with
+   `AbortError` and lets the blocking transfer stop at its next chunk, retry wait or stall timeout, deleting its `.part`
+   files; the next download waits for that transfer to end first.
 5. `installAndRestart` unpacks next to the app, checks the new app, swaps it in, then restarts the app as
    `Application.restart()` does (`DesktopCommand::Restart`): this run quits, and the new version starts once it has
    exited (`nsh_core::restart`). Or `installOnQuit` unpacks and checks it now (`Installation::stage`) and leaves the
@@ -88,6 +90,13 @@ packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shel
   HTTPS or loopback, and redirects between plain-HTTP URLs on the same origin (`updater_redirect_allowed` in
   `nsh-engine`). URLs with user info are refused
   when selecting a runtime feed. Packaged `github`, `url`, and `channels` retain their existing rules.
+- **Extensions update by the packages' rules** (`extensions.md`). `checkForExtension(id, { url })` takes a feed only
+  under `"extensions": { "source": "runtime" }` (`Config::extension_feed`); `Config::check_extension` wants the
+  manifest's `id` to be the extension's and its package newer than the installed build
+  (`UpdaterHost::installed_extensions`, the launcher's list). `downloadExtension` writes
+  `updates/extensions/<id>/next.nshpkg` through the same part, retry and verify path as `downloadPackage`, verifying
+  with `UpdaterHost::verify_extension` (the extension roots, the host and its API). The id is one path segment
+  (`nsh_core::js::extension_of_chunk`), so it cannot name another directory.
 - **A plugin cannot replace its host.** `Installation::current` needs the executable beside an `app.json` of the id and
   a `nsh-updater.json` with the same bytes the module read. A plugin's own configuration does not identify the host's
   installation. The host's packaged settings still decide which sources are allowed and which key verifies them.
@@ -154,4 +163,3 @@ packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shel
   APK needs a permission an SDK must not declare for its hosts. OTA packages of the app's code update there.
 - No in-process reload into a downloaded package: it runs from the next start (`restartToPackage` on the desktop).
 - Downgrades are refused by the version check; a signed manifest of an older version is therefore harmless.
-- `nsh#914`: desktop TLS uses the webpki roots, so a custom host on a certificate chain they lack fails to connect.

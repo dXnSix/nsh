@@ -158,7 +158,7 @@ case "$target" in
   # The files upstream's `windows.yml` runs (`fork-full.yml` lists them in
   # its `windows` job; this entry is for a run by hand).
   windows)
-    gallery=(combobox-click context-menu device dock form gestures hover keymap-defaults links navigation
+    gallery=(clock-pause combobox-click context-menu device dock form gestures hover keymap-defaults links navigation
       network photos resizable shortcuts storage timers)
     filtered=("environment appearance")
     ;;

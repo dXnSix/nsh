@@ -4,7 +4,12 @@
 /// A height a bottom sheet rests at (`detents`; TS `SheetDetent`): the
 /// core's, which dialogs presented as iOS sheets take too.
 pub use nsh_core::SheetDetent;
-use nsh_core::{AccessibilityActionDef, AccessibilityValue, element::Style, prelude::*};
+use nsh_core::{
+    AccessibilityActionDef, AccessibilityValue,
+    element::{Style, os},
+    platform::Os,
+    prelude::*,
+};
 
 use crate::{
     popup::{
@@ -166,6 +171,14 @@ const FLICK: f32 = 500.0;
 const CLOSE_VELOCITY: f32 = 800.0;
 const CLOSE_SHARE: f32 = 0.3;
 
+/// How far the panel follows a finger that pulls it up past its largest
+/// detent: the pull (points above the largest detent's place, from the
+/// farthest) and the distance the panel moves for it, tightening towards
+/// about 48 points as UIKit's rubber band does (`(1 - 1 / (0.55 x / 48 +
+/// 1)) * 48`). Further up it stays at the last distance.
+const PULL: [f32; 6] = [-600.0, -300.0, -150.0, -75.0, -30.0, 0.0];
+const STRETCH: [f32; 6] = [-41.9, -37.2, -30.3, -22.2, -12.3, 0.0];
+
 /// Where a release at `at` (how far the panel stands below its top) at
 /// `velocity` (downward, points per second) goes: the index of one of
 /// `offsets` (each detent's distance below the top, smallest first: the
@@ -251,7 +264,8 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
     // Detents make their own translation and fade, only while the sheet
     // shows with some (`Detents::graph`): a sheet without them makes no
     // more of the graph than the nodes above.
-    let detents = Detents::new(&props, cx, motion);
+    let presented_height = signal(None::<Points>);
+    let detents = Detents::new(&props, cx, motion, presented_height);
     let swipe = move || props.close_on_swipe.get() && props.side.get() == Placement::Bottom;
     let draggable = move || swipe() || detents.draggable();
     let was_swipe = stored(false);
@@ -271,6 +285,9 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
     when(motion.shown, move || {
         // Placed in a toolbar, its content is still no part of it.
         leave_bar();
+        cleanup(move || {
+            presented_height.try_set(None);
+        });
         // The backdrop and the panel, bound to the translation and fade of
         // a sheet with detents or without: whether it has some changes
         // which, and makes them again.
@@ -441,6 +458,11 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
                 .close_on_escape(false)
                 .close_on_swipe(false)
                 .auto_focus(props.auto_focus)
+                .when(os() == Os::Web, |modal| {
+                    modal.on_layout(move |frame: &Bounds<Points>| {
+                        presented_height.set(Some(frame.size.height));
+                    })
+                })
                 .on_cancel(move || {
                     cx.emit(SheetEvent::Cancel);
                     if props.close_on_escape.get_untracked() {
@@ -487,13 +509,18 @@ struct Detents {
 }
 
 impl Detents {
-    fn new(props: &SheetProps, cx: Scope<SheetEvent>, motion: SheetMotion) -> Self {
+    fn new(
+        props: &SheetProps,
+        cx: Scope<SheetEvent>,
+        motion: SheetMotion,
+        presented_height: Signal<Option<Points>>,
+    ) -> Self {
         let (side, list, detent) = (props.side, props.detents, props.detent);
         let heights = computed(move || {
             if side.get() != Placement::Bottom {
                 return Vec::new();
             }
-            let screen = window().height;
+            let screen = presented_height.get().unwrap_or_else(|| window().height);
             let room = screen - safe_area().top;
             list.get()
                 .iter()
@@ -641,11 +668,22 @@ impl Detents {
             }
         });
         let motion = self.motion;
+        // Between the largest detent and the lowest place the panel follows
+        // the finger; above the largest it follows with resistance.
         let held_y = motion
             .drag_y
             .div(&limit)
             .interpolate(&[0.0, 1.0], &[0.0, 1.0])
-            .mul(&limit);
+            .mul(&limit)
+            .add(&motion.drag_y.interpolate_with(
+                &PULL,
+                AnimationOutput::Numbers(STRETCH.to_vec()),
+                Interpolation {
+                    extrapolate_left: Extrapolate::Clamp,
+                    extrapolate_right: Extrapolate::Clamp,
+                    easing: Easing::Linear,
+                },
+            ));
         let translate = height
             .mul(&motion.fade.interpolate(&[0.0, 1.0], &[1.0, 0.0]))
             .add(&held_y.mul(&motion.fade));
@@ -869,6 +907,7 @@ impl Detents {
                     max: Some((count - 1) as f32),
                     now: at.map(|at| at as f32),
                     text: None,
+                    ..Default::default()
                 })
             })
             .accessibility_actions(vec![action("increment"), action("decrement")])

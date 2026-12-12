@@ -285,6 +285,9 @@ pub(crate) struct AppConfig {
     pub(crate) web: WebConfig,
     /// Where the app finds its updates (`update.rs`).
     pub(crate) updater: Option<crate::updater::UpdaterConfig>,
+    /// The extension API the app offers its extension packages, and the
+    /// roots it trusts for them (`updater.rs`).
+    pub(crate) extensions: Option<crate::updater::ExtensionsConfig>,
     /// Terminal layout options.
     #[serde(default)]
     pub(crate) tui: TuiConfig,
@@ -877,6 +880,19 @@ pub(crate) struct WatchConfig {
 }
 
 impl AppConfig {
+    /// The first key that gives the app Rust code of its own (`"rust"`,
+    /// `"root"`): what an extension, which runs in its host's binary,
+    /// cannot have. (Its nshm's Rust modules are refused as imports the
+    /// host does not serve.)
+    pub(crate) fn native_code_key(&self) -> Option<&'static str> {
+        [
+            ("rust", self._rust.is_some()),
+            ("root", self._root.is_some()),
+        ]
+        .into_iter()
+        .find_map(|(key, set)| set.then_some(key))
+    }
+
     /// Whether the app may show notifications: it declares no capabilities
     /// (it gets them all) or grants `notifications`.
     pub(crate) fn notifications(&self) -> bool {
@@ -1037,8 +1053,10 @@ pub(crate) fn app_json(
 
 /// The `app.json` of a desktop package (Linux, Windows), which its runner
 /// reads before the app runs: the app's name (the window's title), id and
-/// version, the appearance its window opens in, and `nsh.json` `"window"`,
-/// the main window's options (`Bundle::read_trusted`).
+/// version, the appearance its window opens in, `nsh.json` `"window"`,
+/// the main window's options (`Bundle::read_trusted`), and the links it
+/// claims (`"schemes"`, `"links"`), which the runner registers and hands
+/// `UrlScheme.on("open", ...)`.
 pub(crate) fn desktop_app_json(
     config: &AppConfig,
     name: &str,
@@ -1055,14 +1073,14 @@ pub(crate) fn desktop_app_json(
     if let Some(application) = &config.application {
         info["application"] = application.clone();
     }
-    if !config.schemes.is_empty() {
-        info["schemes"] = serde_json::json!(config.schemes);
-    }
     if config.single_instance {
         info["singleInstance"] = true.into();
     }
     config.add_file_types_to_app_json(&mut info);
     config.add_data_dir_to_app_json(&mut info);
+    if let Some(object) = info.as_object_mut() {
+        config.app_links().add_to_json(object);
+    }
     info
 }
 
@@ -1449,11 +1467,19 @@ fn nsh_version_error(required: &serde_json::Value, version: &str) -> Option<Stri
 pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
     let dir = &crate::entry::app_dir(entry);
     let path = dir.join("nsh.json");
-    let Ok(text) = nsh_bundler::app_dir::read(&path) else {
-        return Ok(AppConfig {
-            localizations: app_localizations(dir, None),
-            ..AppConfig::default()
-        });
+    let text = match nsh_bundler::app_dir::read(&path) {
+        Ok(text) => text,
+        // An app without an `nsh.json` has the defaults.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AppConfig {
+                localizations: app_localizations(dir, None),
+                ..AppConfig::default()
+            });
+        }
+        // One that exists but does not read (not UTF-8, no permission) is
+        // not an absent one: its id, name and signing would silently be
+        // the defaults'.
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
     let (mut config, mut ignored) =
         parse_config(&text).with_context(|| format!("invalid {}", path.display()))?;
@@ -1698,7 +1724,7 @@ where
 /// does not know (`unknown key `updater.channel``) and values of a form it
 /// does not know (`build: invalid type: string "7", expected u32`), a newer
 /// NSH's or typos. Only text that is no JSON object is an error.
-fn parse_config(text: &str) -> anyhow::Result<(AppConfig, Vec<String>)> {
+pub(crate) fn parse_config(text: &str) -> anyhow::Result<(AppConfig, Vec<String>)> {
     let mut value: serde_json::Value = serde_json::from_str(text)?;
     if !value.is_object() {
         bail!("expected an object");
@@ -1834,6 +1860,9 @@ pub(crate) fn name_and_id(entry: &Path, config: &AppConfig) -> (String, String) 
             .filter(|c| c.is_ascii_alphanumeric())
             .collect::<String>()
             .to_lowercase();
+        // A name without ASCII letters or digits would leave an empty,
+        // invalid last segment.
+        let slug = if slug.is_empty() { "app" } else { &slug };
         format!("com.example.{slug}")
     });
     (name, id)
@@ -2051,6 +2080,16 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             crate::module_meta::Platform::Android => {}
         }
     }
+    // An app whose nshm the prebuilt runner has as parts
+    // (`runtime_nshm`): what they declare comes with the runner's kit.
+    else if options.target == PackageTarget::Macos
+        && crate::rust_app::current().is_none()
+        && let Some(kit) = crate::runtime_nshm::runner_serves()
+        && let Some(meta) = crate::runtime_nshm::package_meta(&kit)?
+    {
+        meta.apply(&mut options.config, crate::module_meta::Platform::Macos)?;
+        options.config.macos.check()?;
+    }
     // After the merge: a crate may declare the sandbox or the category.
     if options.format == crate::android::Format::Pkg {
         check_mac_app_store_app(&options)?;
@@ -2104,7 +2143,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         options.target,
         PackageTarget::Web | PackageTarget::TizenWeb | PackageTarget::Tui
     ) {
-        crate::updater::add_config(config, &id, options.out, &mut built)?;
+        crate::updater::add_config(config, &id, &config_dir(&entry), options.out, &mut built)?;
     }
     // An app builds its own release runner: with only the native features
     // its bundle can reach, and those `nsh.json` keeps. A TSX app does too
@@ -2113,8 +2152,8 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     // Release runners (pure-TSX and mixed-Rust alike) register only the parts
     // of `nsh/base`, the app's crates, and split-capable served UI sets that
     // the bundle or Rust code reaches (plus `nsh.json` `"features"`): set
-    // before `trimmed_runner` writes the pure-TSX workspace or `runtime`
-    // refreshes a mixed-Rust app's release runner.
+    // before `trimmed_runner` writes the pure-TSX workspace or
+    // `write_release_runners` refreshes a mixed-Rust app's release runners.
     let rust_use = crate::rust_app::current()
         .map(|app| crate::rust_app::rust_code_use(&app))
         .unwrap_or_default();
@@ -2126,6 +2165,9 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             &config.features,
             &rust_use,
         ));
+        if let Some(app) = crate::rust_app::current() {
+            app.write_release_runners()?;
+        }
     }
     if options.target == PackageTarget::Tui {
         return package_tui(&options, config, &name, &id, &built);
@@ -2133,7 +2175,10 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     let mut own_runner = false;
     if options.target != PackageTarget::Web
         && !crate::rust_app::is_root(&entry)
-        && (has_crates || trimmed_runner(&entry, options.target))
+        // An app whose nshm the prebuilt runner has as parts relinks it
+        // (`runtime_nshm`): a runner trimmed by Cargo would have none.
+        && (has_crates
+            || (!crate::runtime_nshm::served() && trimmed_runner(&entry, options.target)))
     {
         own_runner = !has_crates;
         let choices =
@@ -2460,13 +2505,13 @@ fn package_android(
     // A TSX app's own library is a saving, never a requirement
     // (`trimmed_runner`): a failure (no NDK, a Rust target, crates.io)
     // leaves it the prebuilt library, with every native feature.
-    let runtime = match runtime::android(false, &abis) {
+    let runtime = match runtime::android(false, options.development, &abis) {
         Err(e) if own_runner => {
             crate::rust_app::clear_current();
             ui::warn(format!(
                 "the app's own library did not build, so it has the prebuilt one, with every native feature: {e:#}"
             ));
-            runtime::android(false, &abis)?
+            runtime::android(false, options.development, &abis)?
         }
         runtime => runtime?,
     };
@@ -3367,8 +3412,11 @@ fn link_macos_runner(
     }
     let uses = built.native_use.as_ref()?;
     let kit = crate::runner_link::kit_for(&runner.path)?;
-    let gates =
+    let mut gates =
         crate::native_features::part_gates(Some(uses), &config.features, &Default::default());
+    // The official nshm the app has, when the runner has them as parts
+    // (`runtime_nshm`); none otherwise.
+    gates.extend(crate::runtime_nshm::runner_gates());
     if let Err(e) = crate::runner_link::ensure_linker(Os::Macos, &kit) {
         ui::warn(format!("could not add the runner's linker: {e:#}"));
     }
@@ -4207,6 +4255,22 @@ mod tests {
     }
 
     use super::*;
+
+    /// An `nsh.json` that is not text is an error, not an app without one.
+    #[test]
+    fn unreadable_nsh_json_is_an_error() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-config-unreadable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        assert!(read_config(&entry).unwrap().id.is_none());
+        // Latin-1: `"name": "Café"` saved by an editor that is not UTF-8.
+        fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        let error = read_config(&entry).unwrap_err();
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// `watch.ignore` reads as the watcher's skip list; without it there
     /// is nothing to skip.
@@ -5381,6 +5445,18 @@ mod tests {
     }
 
     #[test]
+    fn desktop_packages_carry_their_url_schemes() {
+        // The Windows and Linux runners register the schemes and hand their
+        // links to `UrlScheme.on("open", ...)` only when app.json has them
+        // (#5217).
+        let config: AppConfig =
+            serde_json::from_str(r#"{ "schemes": ["nshrepro"], "singleInstance": true }"#).unwrap();
+        let info = desktop_app_json(&config, "Repro", "com.example.repro", "1.0.0");
+        assert_eq!(info["schemes"], serde_json::json!(["nshrepro"]));
+        assert_eq!(info["singleInstance"], serde_json::json!(true));
+    }
+
+    #[test]
     fn apps_claim_their_url_schemes_in_the_package() {
         let config: AppConfig =
             serde_json::from_str(r#"{ "schemes": ["MyApp", "myapp-dev"] }"#).unwrap();
@@ -5629,16 +5705,6 @@ mod tests {
         assert_eq!(info["singleInstance"], serde_json::json!(true));
         let info = desktop_app_json(&AppConfig::default(), "A", "com.a", "1.0.0");
         assert!(info.get("singleInstance").is_none());
-    }
-
-    #[test]
-    fn desktop_app_json_includes_schemes_when_configured() {
-        let config: AppConfig =
-            serde_json::from_str(r#"{ "schemes": ["myapp", "myapp-dev"] }"#).unwrap();
-        let info = desktop_app_json(&config, "A", "com.a", "1.0.0");
-        assert_eq!(info["schemes"], serde_json::json!(["myapp", "myapp-dev"]));
-        let empty = desktop_app_json(&AppConfig::default(), "A", "com.a", "1.0.0");
-        assert!(empty.get("schemes").is_none());
     }
 
     #[test]
@@ -6090,6 +6156,15 @@ mod tests {
     }
 
     #[test]
+    fn a_name_without_ascii_letters_still_makes_an_id() {
+        let config = AppConfig::default();
+        for dir in ["apps/应用/App.tsx", "apps/---/App.tsx"] {
+            let id = name_and_id(Path::new(dir), &config).1;
+            assert_eq!(id, "com.example.app", "{dir}");
+        }
+    }
+
+    #[test]
     fn the_web_host_module_stays_in_the_app_directory() {
         let root = std::env::temp_dir().join(format!("nsh-web-host-{}", std::process::id()));
         let app = root.join("app");
@@ -6336,6 +6411,7 @@ mod tests {
         assert_eq!(app["fileTypes"].as_array().unwrap().len(), 2);
         assert!(nsh_core::file_type::declares_file_types(&app));
         let none = desktop_app_json(&AppConfig::default(), "A", "com.a", "1.0.0");
+        assert!(none.get("schemes").is_none());
         assert!(none.get("fileTypes").is_none());
     }
 

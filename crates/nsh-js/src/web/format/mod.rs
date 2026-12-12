@@ -59,6 +59,7 @@ mod list;
 mod locale;
 mod number;
 mod numbering;
+mod plural;
 mod relative;
 mod zone;
 
@@ -641,23 +642,23 @@ fn list_format(cx: Ctx, options: Raw) -> R<list::Format> {
     Ok(Format { kind, style })
 }
 
-/// The items of `list`: an array-like object whose items are strings
-/// (ECMA-402's `ToStringList`).
+/// The items of `list`: `undefined` (empty) or an iterable whose items are
+/// string primitives (ECMA-402's `StringListFromIterable`).
 fn list_items(cx: Ctx, list: Raw) -> R<Vec<String>> {
-    if !js::is_object(list) {
-        return Err(js::type_error(cx, "Argument must be an object"));
+    if js::is_undefined(list) {
+        return Ok(Vec::new());
     }
-    let length = js::to_number(cx, js::get(cx, list, "length")?.raw())?;
-    let length = length.max(0.0).min(2f64.powi(53)) as usize;
-    let mut items = Vec::with_capacity(length.min(256));
-    for i in 0..length {
-        let item = js::get(cx, list, &i.to_string())?;
+    let mut items = Vec::new();
+    // `for_each` resolves `Symbol.iterator` via prototype lookup (so string
+    // primitives iterate by code point) and runs `IteratorClose` on error.
+    js::for_each(cx, list, |item| {
         // SAFETY: an inline tag check.
         if !unsafe { qjs::JS_IsString(item.raw()) } {
             return Err(js::type_error(cx, "List items must be strings"));
         }
         items.push(js::to_string(cx, item.raw())?);
-    }
+        Ok(())
+    })?;
     Ok(items)
 }
 
@@ -1012,22 +1013,24 @@ fn fixed_zone(name: &str) -> Option<date::Zone> {
     parse_offset(name).map(date::Zone::Offset)
 }
 
-/// An offset time zone (`+08:00`, `-0530`, `+08`) in minutes east.
+/// An offset time zone (`+08:00`, `-0530`, `+08`, or with U+2212 `−`) in minutes east.
 fn parse_offset(zone: &str) -> Option<i32> {
-    let sign = match zone.as_bytes().first()? {
-        b'+' => 1,
-        b'-' | 0xE2 => -1,
+    let (sign, rest) = if let Some(rest) = zone.strip_prefix('+') {
+        (1, rest)
+    } else {
+        (-1, zone.strip_prefix(['-', '\u{2212}'])?)
+    };
+    let (h1, h2, m1, m2) = match *rest.as_bytes() {
+        [h1, h2] => (h1, h2, b'0', b'0'),
+        [h1, h2, m1, m2] | [h1, h2, b':', m1, m2] => (h1, h2, m1, m2),
         _ => return None,
     };
-    let digits: String = zone[1..].chars().filter(|c| *c != ':').collect();
-    if !digits.bytes().all(|b| b.is_ascii_digit()) || !(digits.len() == 2 || digits.len() == 4) {
-        return None;
-    }
-    let hours: i32 = digits[..2].parse().ok()?;
-    let minutes: i32 = digits
-        .get(2..)
-        .filter(|m| !m.is_empty())
-        .map_or(Some(0), |m| m.parse().ok())?;
+    let pair = |a: u8, b: u8| match (a, b) {
+        (b'0'..=b'9', b'0'..=b'9') => Some(i32::from(a - b'0') * 10 + i32::from(b - b'0')),
+        _ => None,
+    };
+    let hours = pair(h1, h2)?;
+    let minutes = pair(m1, m2)?;
     (hours < 24 && minutes < 60).then_some(sign * (hours * 60 + minutes))
 }
 
@@ -1772,6 +1775,58 @@ mod tests {
             ("GMT+01:00", [60, 60], true),
         ] {
             assert_eq!(may_be_local(name, offsets), local, "{name} at {offsets:?}");
+        }
+    }
+
+    #[test]
+    fn parse_offset_handles_unicode_minus_and_rejects_malformed_offsets() {
+        for (input, expected) in [
+            ("+08:00", Some(480)),
+            ("-05:00", Some(-300)),
+            ("\u{2212}05:00", Some(-300)),
+            ("+0800", Some(480)),
+            ("-0530", Some(-330)),
+            ("\u{2212}0530", Some(-330)),
+            ("+08", Some(480)),
+            ("-05", Some(-300)),
+            ("\u{2212}05", Some(-300)),
+            ("+00:00", Some(0)),
+            ("-00:00", Some(0)),
+            ("\u{2212}00:00", Some(0)),
+            ("+23:59", Some(1439)),
+            ("\u{2212}23:59", Some(-1439)),
+        ] {
+            assert_eq!(parse_offset(input), expected, "{input:?}");
+        }
+        for invalid in [
+            "",
+            "+",
+            "-",
+            "\u{2212}",
+            "05:00",
+            "€05:00",
+            "€05",
+            "—05:00",
+            "–05:00",
+            "+0:800",
+            "+08::00",
+            "+080:0",
+            "+:0800",
+            "+0800:",
+            "+0:8",
+            "+08:",
+            "+:08",
+            "\u{2212}0:500",
+            "+08:0",
+            "+8:00",
+            "+08:00:00",
+            "+24:00",
+            "-24:00",
+            "+08:60",
+            "+０８:００",
+            "+é",
+        ] {
+            assert_eq!(parse_offset(invalid), None, "{invalid:?}");
         }
     }
 }

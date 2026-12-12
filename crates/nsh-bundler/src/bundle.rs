@@ -66,6 +66,15 @@ pub struct BundleOptions {
     /// `build.strictDesignIsolation` is true (the default). Set `true` only
     /// for `nsh test` and design-host (`NSH_DESIGN_SOCKET`) runs.
     pub allow_design_modules: bool,
+    /// Bundles an extension package with this id (`docs/dev/extensions.md`)
+    /// instead of an app: the entry's default export (the `activate` its
+    /// host calls) is its interface and must be there; it sets up nothing
+    /// the app does (themes, app information and translations are the
+    /// host's); the `asset:/` URLs of its files start with `ext/<id>/`; and
+    /// an import neither of a native module (`ui_sets`: NSH's and its
+    /// host's) nor of a file it can bundle is refused as an extension's.
+    /// Not with [`BundleOptions::split`].
+    pub extension: Option<String>,
 }
 
 /// What to bundle for hot module replacement and how.
@@ -159,8 +168,12 @@ impl BundleError {
 
     /// The imports nothing resolved, from a build's warnings: rolldown
     /// keeps a bare one as an external import, which no host serves, so the
-    /// app would build and then fail to load. They fail the build instead.
-    fn unresolved(warnings: Vec<rolldown_error::BuildDiagnostic>) -> Result<(), Self> {
+    /// app would build and then fail to load. They fail the build instead;
+    /// an extension's (`extension`) say what an extension may import.
+    fn unresolved(
+        warnings: Vec<rolldown_error::BuildDiagnostic>,
+        extension: bool,
+    ) -> Result<(), Self> {
         let unresolved: Vec<_> = warnings
             .into_iter()
             .filter(|w| matches!(w.kind(), rolldown_error::EventKind::UnresolvedImport))
@@ -170,8 +183,16 @@ impl BundleError {
             return Ok(());
         }
         let mut error = Self::new(unresolved);
-        let hint = "\nA package resolves from a node_modules directory above the importing file; \
-                    nsh.json \"resolve\" \"alias\" maps an import to a file.";
+        let hint = if extension {
+            "\nAn extension imports NSH's modules and its host app's native modules (those of the \
+             host's crates: pass the host's directory, `--app`), which stay imports, and bundles \
+             every other import: a package resolves from a node_modules directory above the \
+             importing file; nsh.json \"resolve\" \"alias\" maps an import to a file. It never \
+             imports the host's JS: the host hands its API to the extension's `activate`."
+        } else {
+            "\nA package resolves from a node_modules directory above the importing file; \
+             nsh.json \"resolve\" \"alias\" maps an import to a file."
+        };
         for text in [&mut error.colored, &mut error.plain] {
             *text = text.replace(", treating it as an external dependency", "") + hint;
         }
@@ -647,6 +668,23 @@ struct BuildSetup {
     strict_design_isolation: bool,
 }
 
+/// The Tailwind theme classes are checked against: `nsh.json`'s `"tailwind"`
+/// (the default without one), as [`tailwind_setup`] reads it, without its
+/// warnings.
+pub(crate) fn class_theme(dir: &std::path::Path) -> Result<nsh_core::tailwind::Theme, BundleError> {
+    let mut theme = nsh_core::tailwind::Theme::default();
+    if let Ok(text) = crate::app_dir::read(&dir.join("nsh.json")) {
+        let config: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| BundleError::other(format!("nsh.json: {e}")))?;
+        if let Some(tailwind) = config.get("tailwind") {
+            theme = nsh_core::tailwind::Theme::from_json_lenient(&tailwind.to_string())
+                .map_err(|e| BundleError::other(format!("nsh.json: tailwind: {e}")))?
+                .0;
+        }
+    }
+    Ok(theme)
+}
+
 impl Default for BuildSetup {
     fn default() -> Self {
         Self {
@@ -957,6 +995,11 @@ async fn bundle_impl(
     coverage_root: Option<&std::path::Path>,
 ) -> Result<Bundle, BundleError> {
     let start = Instant::now();
+    if options.extension.is_some() && options.split {
+        return Err(BundleError::other(
+            "an extension is one module: it is not split into chunks",
+        ));
+    }
     let entry = dunce::canonicalize(&options.entry).map_err(|e| {
         BundleError::other(format!("entry not found: {}: {e}", options.entry.display()))
     })?;
@@ -969,7 +1012,14 @@ async fn bundle_impl(
     let app = app_dir_of(options.app_dir.as_deref(), &cwd)?;
     // The `nsh.json` whose theme and translations a change rebuilds with.
     let watch_root = app.clone();
-    let tailwind = tailwind_setup(&app, options.development, &options.app, &options.ui_sets)?;
+    let mut tailwind = tailwind_setup(&app, options.development, &options.app, &options.ui_sets)?;
+    if options.extension.is_some() {
+        // Themes, information and translations are the host app's; an
+        // extension's own `nsh.json` only checks its classes.
+        let setup = Arc::get_mut(&mut tailwind).expect("a new setup");
+        setup.app.clear();
+        setup.i18n = None;
+    }
     let capabilities = capabilities(&app)?;
     let links = app_links(&app)?;
     // The entry's own `nsh.json` (beside it, or the one above that names
@@ -1096,6 +1146,7 @@ async fn bundle_impl(
             natives: natives.clone(),
             preloads: None,
             left_out: Arc::new(resolve.left_out(&modules)),
+            aliased: Arc::new(resolve.alias.iter().map(|(from, _)| from.clone()).collect()),
             modules,
             hybrids,
             names: Default::default(),
@@ -1104,6 +1155,11 @@ async fn bundle_impl(
             transform_cache: None,
             allow_design_modules: options.allow_design_modules,
             strict_design_isolation: build.strict_design_isolation,
+            asset_prefix: options
+                .extension
+                .as_ref()
+                .map(|id| format!("ext/{id}/"))
+                .unwrap_or_default(),
         })],
     )
     .map_err(|e| BundleError::new(e.into_vec()))?;
@@ -1115,7 +1171,7 @@ async fn bundle_impl(
             None => BundleError::new(e.into_vec()),
         }
     })?;
-    BundleError::unresolved(output.warnings)?;
+    BundleError::unresolved(output.warnings, options.extension.is_some())?;
     let mut entry_chunk = None;
     let mut chunks = Vec::new();
     for asset in output.assets {
@@ -1123,6 +1179,16 @@ async fn bundle_impl(
             continue;
         };
         let map = chunk.map.as_ref().map(|m| m.to_json_string());
+        if chunk.is_entry
+            && options.extension.is_some()
+            && !chunk.exports.iter().any(|e| e == "default")
+        {
+            return Err(BundleError::other(format!(
+                "{}: an extension's entry exports its `activate` as its default export \
+                 (`export default function activate(host) {{ ... }}`)",
+                entry.display()
+            )));
+        }
         if chunk.is_entry {
             entry_chunk = Some((
                 chunk.code.clone(),
@@ -1385,6 +1451,41 @@ impl HotModule {
             "function (module, exports, require) {"
         }
     }
+}
+
+/// A hot module's CommonJS interop with the native modules it imports,
+/// as an ES module's: their default import is the module's own default
+/// object (`process.env` reads its getter).
+///
+/// Rolldown wraps `require` of a module in a `"type": "module"` package in
+/// node mode (`__toESM(x, 1)`), whose default is the whole namespace: the
+/// natives are real ES modules (`HotBundle::script` marks them
+/// `__esModule`), so the flag goes, padded to the same length so that the
+/// module's source map still holds.
+fn native_default_interop(code: &str, native: impl Fn(&str) -> bool) -> String {
+    let mut out = code.to_owned();
+    for line in code.lines() {
+        let line = line.trim_start();
+        let Some(rest) = ["let ", "var ", "const "]
+            .iter()
+            .find_map(|k| line.strip_prefix(k))
+        else {
+            continue;
+        };
+        let Some((name, rest)) = rest.split_once(" = require(\"") else {
+            continue;
+        };
+        let Some(spec) = rest.strip_suffix("\");") else {
+            continue;
+        };
+        if native(spec) {
+            out = out.replace(
+                &format!("__toESM({name}, 1)"),
+                &format!("__toESM({name})   "),
+            );
+        }
+    }
+    out
 }
 
 /// What a rebuild means for a running development bundle.
@@ -1856,6 +1957,7 @@ impl HotCache {
                 &entry_canon,
                 &cwd_root,
                 context,
+                allow_design_modules,
                 changed_files,
                 start,
             )?
@@ -1937,6 +2039,7 @@ impl HotCache {
         entry: &std::path::Path,
         cwd_root: &std::path::Path,
         context: Option<&nsh_core::element::BuildContext>,
+        allow_design_modules: bool,
         changed_files: &[PathBuf],
         start: Instant,
     ) -> Result<Option<HotBundle>, BundleError> {
@@ -2011,34 +2114,38 @@ impl HotCache {
             rolldown::ModuleType::Ts => oxc::span::SourceType::ts(),
             _ => oxc::span::SourceType::mjs(),
         };
-        if matches!(
+        let jsx_module = matches!(
             prev_cached.module_type,
             rolldown::ModuleType::Tsx | rolldown::ModuleType::Jsx
-        ) {
-            for u in crate::classes::check(&source, source_type, &setup.tailwind.theme) {
-                log::warn!(
-                    target: "nsh::build",
-                    "{}:{}:{}: unknown class `{}`",
-                    prev_cached.rel,
-                    u.line,
-                    u.column,
-                    u.class
-                );
-            }
-        }
+        );
         let mut searched = Vec::new();
-        let globbed = crate::glob::expand(
+        let globbed = match crate::glob::expand(
             &source,
             source_type,
             changed_path,
             &prev_hot.asset_root,
             &mut searched,
-        )
-        .map_err(|detail| BundleError::other(format!("{}\n{detail}", prev_cached.rel)))?;
+        ) {
+            Ok(globbed) => globbed,
+            Err(detail) => {
+                if allow_design_modules {
+                    self.transform_cache
+                        .lock()
+                        .expect("transform cache lock")
+                        .entries
+                        .remove(changed_path);
+                    return Ok(None);
+                }
+                return Err(BundleError::other(format!(
+                    "{}\n{detail}",
+                    prev_cached.rel
+                )));
+            }
+        };
         if !searched.is_empty() {
             return Ok(None);
         }
-        let compiled = compile::compile_native(
+        let compiled = match compile::compile_native(
             changed_path,
             source_type,
             globbed.as_deref().unwrap_or(&source),
@@ -2048,8 +2155,34 @@ impl HotCache {
             },
             Some(&prev_cached.rel),
             modules,
-        )
-        .map_err(|detail| BundleError::other(format!("{}\n{detail}", prev_cached.rel)))?;
+            jsx_module.then_some(&setup.tailwind.theme),
+        ) {
+            Ok(compiled) => compiled,
+            Err(detail) => {
+                if allow_design_modules {
+                    self.transform_cache
+                        .lock()
+                        .expect("transform cache lock")
+                        .entries
+                        .remove(changed_path);
+                    return Ok(None);
+                }
+                return Err(BundleError::other(format!(
+                    "{}\n{detail}",
+                    prev_cached.rel
+                )));
+            }
+        };
+        for u in &compiled.unknown_classes {
+            log::warn!(
+                target: "nsh::build",
+                "{}:{}:{}: unknown class `{}`",
+                prev_cached.rel,
+                u.line,
+                u.column,
+                u.class
+            );
+        }
         for d in &compiled.destructured {
             log::warn!(
                 target: "nsh::build",
@@ -2165,7 +2298,7 @@ impl HotCache {
         let Ok(output) = self.runtime.block_on(bundler.generate()) else {
             return Ok(None);
         };
-        if BundleError::unresolved(output.warnings).is_err() {
+        if BundleError::unresolved(output.warnings, false).is_err() {
             return Ok(None);
         }
         let chunks: Vec<_> = output
@@ -2462,6 +2595,14 @@ async fn bundle_hot_internal(
             natives: natives.clone(),
             preloads: Some(preloads.clone()),
             left_out: Arc::new(setup.resolve.left_out(&modules)),
+            aliased: Arc::new(
+                setup
+                    .resolve
+                    .alias
+                    .iter()
+                    .map(|(from, _)| from.clone())
+                    .collect(),
+            ),
             modules,
             hybrids,
             split: false,
@@ -2471,6 +2612,7 @@ async fn bundle_hot_internal(
             transform_cache,
             allow_design_modules,
             strict_design_isolation: setup.build.strict_design_isolation,
+            asset_prefix: String::new(),
         })],
     )
     .map_err(|e| BundleError::new(e.into_vec()))?;
@@ -2480,7 +2622,7 @@ async fn bundle_hot_internal(
             None => BundleError::new(e.into_vec()),
         }
     })?;
-    BundleError::unresolved(output.warnings)?;
+    BundleError::unresolved(output.warnings, false)?;
     let mut modules = Vec::new();
     let mut path_to_chunk = std::collections::HashMap::new();
     let mut imports = std::collections::HashMap::new();
@@ -2504,6 +2646,10 @@ async fn bundle_hot_internal(
             entry_id = Some(id.clone());
         }
         let (code, awaits) = restore_awaits(&id, &chunk.code)?;
+        let code = {
+            let natives = natives.lock().expect("natives lock");
+            native_default_interop(&code, |spec| natives.contains(spec))
+        };
         let deps = chunk.imports.iter().map(|i| i.to_string());
         imports.insert(
             id.clone(),
@@ -2848,6 +2994,41 @@ mod tests {
         let eager = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
         assert!(matches!(eager.patch(&bundle), HotPatch::Reload));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hot_bundles_give_native_default_imports_in_esm_packages() {
+        let dir = app("hot-esm-package");
+        std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).unwrap();
+        std::fs::write(
+            dir.join("App.tsx"),
+            "import process, { platform } from 'process';\n\
+             import { Buffer } from 'buffer';\n\
+             console.log(process.env, platform, () => import('buffer'), Buffer);",
+        )
+        .unwrap();
+        let bundle = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
+        let (code, _) = bundle.script();
+        assert!(
+            code.contains("let process = require(\"process\")"),
+            "{code}"
+        );
+        assert!(!code.contains(", 1)"), "{code}");
+        assert!(code.contains("__toESM(process)   "), "{code}");
+        assert!(code.contains("import(\"buffer\")"), "{code}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_default_interop_leaves_app_modules_in_node_mode() {
+        let code = "let process = require(\"process\");\n\
+                    process = require_runtime.__toESM(process, 1);\n\
+                    let lib = require(\"./lib.js\");\n\
+                    lib = require_runtime.__toESM(lib, 1);\n";
+        let out = native_default_interop(code, |spec| spec == "process");
+        assert_eq!(out.len(), code.len());
+        assert!(out.contains("__toESM(process)   ;"), "{out}");
+        assert!(out.contains("__toESM(lib, 1);"), "{out}");
     }
 
     #[test]
@@ -3440,6 +3621,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Node's builtins are no modules of nsh; an alias gives one a stand-in.
+    #[test]
+    fn a_node_builtin_takes_its_stand_in_from_an_alias() {
+        let dir = single(
+            "alias-builtin",
+            "import { readFileSync } from \"node:fs\";\n\
+             import { mount, Text } from \"nsh\";\n\
+             mount(() => <Text>{String(readFileSync)}</Text>);\n",
+        );
+        std::fs::write(dir.join("fs-shim.ts"), "export const readFileSync = 1;\n").unwrap();
+        let build = |alias: bool| {
+            let nsh_json = if alias {
+                r#"{ "resolve": { "alias": { "node:fs": "./fs-shim.ts" } } }"#
+            } else {
+                "{}"
+            };
+            std::fs::write(dir.join("nsh.json"), nsh_json).unwrap();
+            bundle(&BundleOptions {
+                entry: dir.join("App.tsx"),
+                ..Default::default()
+            })
+        };
+        let error = build(false).unwrap_err().plain;
+        assert!(error.contains("nsh has no module `node:fs`"), "{error}");
+        build(true).unwrap();
+    }
+
     /// An nshm's Rust module, which `nsh.lock` names: imported natively
     /// where the build's hosts serve it, refused where its target leaves
     /// it out (`nsh.json` `"dependencies"` `"targets"`), unless an alias
@@ -3566,7 +3774,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            crate::classes::check(code, oxc::span::SourceType::tsx(), &setup.theme),
+            crate::classes::check_source(code, oxc::span::SourceType::tsx(), &setup.theme),
             []
         );
         // An app of its own in a directory of another keeps its own.
@@ -4401,6 +4609,70 @@ mod tests {
         bundle_hot(&dir.join("App.tsx"), &ui_sets).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// An extension keeps its entry's default export (the `activate` its
+    /// host calls), sets up nothing of the app, names its files under
+    /// `asset:/ext/<id>/`, and is refused without a default export, split,
+    /// or importing what is neither native nor bundled.
+    #[test]
+    fn an_extension_keeps_its_activate_and_sets_up_nothing() {
+        let dir = asset_app(
+            "extension",
+            false,
+            &[
+                (
+                    "nsh.json",
+                    r##"{ "id": "com.example.app.report", "tailwind": { "colors": { "brand": "#ff0000" } } }"##,
+                ),
+                ("locales/en.json", r#"{ "hello": "Hello" }"#),
+                (
+                    "Extension.tsx",
+                    "import { Image, View } from \"nsh\";\nimport dot from \"./assets/dot.png\";\n\
+                     export default function activate(host: { add(page: unknown): void }) {\n  \
+                     host.add(() => <View><Image src={dot} /></View>);\n}\n",
+                ),
+                ("NoDefault.tsx", "export function activate() {}\n"),
+                (
+                    "Imports.tsx",
+                    "import { api } from \"host-app\";\nexport default function activate() { api(); }\n",
+                ),
+            ],
+        );
+        let build = |entry: &str, split: bool| {
+            bundle(&BundleOptions {
+                entry: dir.join(entry),
+                minify: true,
+                split,
+                extension: Some("com.example.app.report".into()),
+                ..Default::default()
+            })
+        };
+        let built = build("Extension.tsx", false).unwrap();
+        assert!(built.code.contains("as default"), "{}", built.code);
+        assert!(
+            built
+                .code
+                .contains("asset:/ext/com.example.app.report/assets/dot.png"),
+            "{}",
+            built.code
+        );
+        assert_eq!(built.assets, [PathBuf::from("assets/dot.png")]);
+        // No `setup`, `target` or translations: those are the host's.
+        assert!(!built.code.contains("i18n"), "{}", built.code);
+        assert!(!built.code.contains("setup"), "{}", built.code);
+        assert!(!built.code.contains("brand"), "{}", built.code);
+        nsh_js::compile_bytecode(&built.code, true).unwrap();
+
+        let error = build("NoDefault.tsx", false).unwrap_err().plain;
+        assert!(error.contains("default export"), "{error}");
+        let error = build("Imports.tsx", false).unwrap_err().plain;
+        assert!(
+            error.contains("host-app") && error.contains("An extension imports NSH's modules"),
+            "{error}"
+        );
+        assert!(build("Extension.tsx", true).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// The class check knows a resolved token set's exact DTCG paths as
@@ -4420,7 +4692,7 @@ mod token_variable_classes {
         tokens.insert("theme.radius.card", Token::Number(6.0));
         let mut theme = nsh_core::tailwind::Theme::default();
         theme.set_tokens(&tokens);
-        let unknown: Vec<String> = crate::classes::check(
+        let unknown: Vec<String> = crate::classes::check_source(
             r#"const a = <View class="bg-(--theme.colors.bg.surface) rounded-(--theme.radius.card) text-(--theme.colors.missing)" />;"#,
             SourceType::tsx(),
             &theme,
@@ -5631,6 +5903,505 @@ mod design_isolation_and_build_config {
             "treeshake: smallest must keep virtual:nsh-app prologue:\n{}",
             smallest.code
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod design_resilient_tests {
+    use std::path::PathBuf;
+
+    use nsh_core::element::description::{ExportDescription, ExportKind, SetDescription};
+
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-design-resilient-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn tinto_primitives_set() -> SetDescription {
+        SetDescription {
+            specifier: "tinto/primitives".into(),
+            entry: 0,
+            exports: vec![
+                ExportDescription {
+                    name: "Row".into(),
+                    kind: ExportKind::Component,
+                },
+                ExportDescription {
+                    name: "Col".into(),
+                    kind: ExportKind::Component,
+                },
+            ],
+            declarations: String::new(),
+            reexported_values: Vec::new(),
+            reexported_types: Vec::new(),
+            native_values: Vec::new(),
+            assets: Vec::new(),
+            undocumented: Vec::new(),
+            class_extensions: Vec::new(),
+            class_types: Vec::new(),
+            component_types: Vec::new(),
+            primitives: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resilient_broken_jsx_in_lazy_meta_isolates_and_recovers_via_hot_cache() {
+        let dir = temp_dir("broken-jsx");
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "ResilientApp" }"#).unwrap();
+        let good_path = dir.join("Good.meta.tsx");
+        let broken_path = dir.join("Broken.meta.tsx");
+        let stage_path = dir.join("Stage.tsx");
+
+        std::fs::write(
+            &good_path,
+            "import { Text, View } from \"nsh\";\n\
+             export default function GoodCard() { return <View><Text>healthy-v1</Text></View>; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &broken_path,
+            "import { Text, View } from \"nsh\";\n\
+             export function BrokenCard() { return <View><Text>unclosed\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &stage_path,
+            "export const loaders = {\n\
+               good: () => import(\"./Good.meta.tsx\"),\n\
+               broken: () => import(\"./Broken.meta.tsx\"),\n\
+             };\n",
+        )
+        .unwrap();
+
+        let opts = HotOptions {
+            entry: stage_path.clone(),
+            allow_design_modules: true,
+            ..Default::default()
+        };
+        let mut cache = HotCache::new().unwrap();
+
+        // 1. Initial build succeeds despite broken JSX in Broken.meta.tsx.
+        let b1 = cache.bundle_with_options(&opts, &[]).unwrap();
+        let good_mod = b1
+            .modules
+            .iter()
+            .find(|m| m.id.contains("Good.meta"))
+            .expect("Good.meta chunk");
+        assert!(good_mod.code.contains("healthy-v1"), "{}", good_mod.code);
+        assert!(
+            !good_mod.code.contains("[nsh-design-compile-error]"),
+            "{}",
+            good_mod.code
+        );
+
+        let broken_mod = b1
+            .modules
+            .iter()
+            .find(|m| m.id.contains("Broken.meta"))
+            .expect("Broken.meta chunk");
+        assert!(
+            broken_mod.code.contains("function __nshDesignCompileError()"),
+            "{}",
+            broken_mod.code
+        );
+        assert!(
+            broken_mod
+                .code
+                .contains("[nsh-design-compile-error] Broken.meta.tsx:"),
+            "{}",
+            broken_mod.code
+        );
+        assert!(
+            broken_mod.code.contains("BrokenCard"),
+            "scanned named export should be re-exported on stub:\n{}",
+            broken_mod.code
+        );
+
+        // 2. Break Good.meta.tsx via single-module hot update: fast path must fall
+        //    back cleanly instead of aborting with Err, and must not leave a stale
+        //    healthy TransformCache entry behind.
+        let healthy_v1 = std::fs::read_to_string(&good_path).unwrap();
+        std::fs::write(
+            &good_path,
+            "import { Text, View } from \"nsh\";\n\
+             export default function GoodCard() { return <View><Text>mid-edit\n",
+        )
+        .unwrap();
+        let b2 = cache
+            .bundle_with_options(&opts, std::slice::from_ref(&good_path))
+            .unwrap();
+        let good_broken = b2
+            .modules
+            .iter()
+            .find(|m| m.id.contains("Good.meta"))
+            .expect("Good.meta broken chunk");
+        assert!(
+            good_broken
+                .code
+                .contains("[nsh-design-compile-error] Good.meta.tsx:"),
+            "{}",
+            good_broken.code
+        );
+
+        // 3. Revert Good.meta.tsx to exact previous healthy bytes: must recover
+        //    immediately (proving no stale cache/fast-path return of stubbed prev_hot).
+        std::fs::write(&good_path, &healthy_v1).unwrap();
+        let b3 = cache
+            .bundle_with_options(&opts, std::slice::from_ref(&good_path))
+            .unwrap();
+        let good_recovered = b3
+            .modules
+            .iter()
+            .find(|m| m.id.contains("Good.meta"))
+            .expect("Good.meta recovered chunk");
+        assert!(
+            good_recovered.code.contains("healthy-v1")
+                && !good_recovered.code.contains("[nsh-design-compile-error]"),
+            "{}",
+            good_recovered.code
+        );
+
+        // 4. Fix Broken.meta.tsx: recovers immediately to real compiled component.
+        std::fs::write(
+            &broken_path,
+            "import { Text, View } from \"nsh\";\n\
+             export function BrokenCard() { return <View><Text>recovered-marker</Text></View>; }\n",
+        )
+        .unwrap();
+        let b4 = cache
+            .bundle_with_options(&opts, std::slice::from_ref(&broken_path))
+            .unwrap();
+        let broken_fixed = b4
+            .modules
+            .iter()
+            .find(|m| m.id.contains("Broken.meta"))
+            .expect("Broken.meta fixed chunk");
+        assert!(
+            broken_fixed.code.contains("recovered-marker")
+                && !broken_fixed.code.contains("[nsh-design-compile-error]"),
+            "{}",
+            broken_fixed.code
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resilient_invalid_native_import_isolates_without_aborting_bundle() {
+        let dir = temp_dir("invalid-native");
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "NativeIsoApp" }"#).unwrap();
+        std::fs::write(
+            dir.join("Good.meta.tsx"),
+            "import { Text } from \"nsh\";\nexport default function Good() { return <Text>ok</Text>; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("BadNative.meta.tsx"),
+            "import { Stack } from \"tinto/primitives\";\n\
+             export function BadPanel() { return <Stack />; }\n",
+        )
+        .unwrap();
+        let stage = dir.join("Stage.tsx");
+        std::fs::write(
+            &stage,
+            "export const loaders = {\n\
+               good: () => import(\"./Good.meta.tsx\"),\n\
+               bad: () => import(\"./BadNative.meta.tsx\"),\n\
+             };\n",
+        )
+        .unwrap();
+
+        let ui_sets = vec![tinto_primitives_set()];
+        let hot = bundle_hot_with_options(&HotOptions {
+            entry: stage,
+            ui_sets,
+            allow_design_modules: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let good_mod = hot
+            .modules
+            .iter()
+            .find(|m| m.id.contains("Good.meta"))
+            .expect("Good.meta");
+        assert!(!good_mod.code.contains("[nsh-design-compile-error]"));
+
+        let bad_mod = hot
+            .modules
+            .iter()
+            .find(|m| m.id.contains("BadNative.meta"))
+            .expect("BadNative.meta");
+        assert!(
+            bad_mod
+                .code
+                .contains("[nsh-design-compile-error] BadNative.meta.tsx:")
+                && bad_mod.code.contains("Stack")
+                && bad_mod.code.contains("BadPanel"),
+            "{}",
+            bad_mod.code
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resilient_unresolved_relative_import_stubs_and_recovers_on_file_creation() {
+        let dir = temp_dir("missing-rel");
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "MissingRelApp" }"#).unwrap();
+        std::fs::write(
+            dir.join("Good.meta.tsx"),
+            "import { Text } from \"nsh\";\nexport default function Good() { return <Text>good-ok</Text>; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Card.meta.tsx"),
+            "import { View } from \"nsh\";\n\
+             import { FutureBadge } from \"./FutureBadge\";\n\
+             export default function Card() { return <View><FutureBadge /></View>; }\n",
+        )
+        .unwrap();
+        let stage = dir.join("Stage.tsx");
+        std::fs::write(
+            &stage,
+            "export const loaders = {\n\
+               good: () => import(\"./Good.meta.tsx\"),\n\
+               card: () => import(\"./Card.meta.tsx\"),\n\
+             };\n",
+        )
+        .unwrap();
+
+        let opts = HotOptions {
+            entry: stage,
+            allow_design_modules: true,
+            ..Default::default()
+        };
+        let mut cache = HotCache::new().unwrap();
+
+        // 1. FutureBadge.tsx does not exist yet -> isolated via \0nsh-missing: stub.
+        let b1 = cache.bundle_with_options(&opts, &[]).unwrap();
+        let missing_chunk = b1
+            .modules
+            .iter()
+            .find(|m| m.embedded && m.code.contains("[nsh-design-missing-module]"))
+            .expect("expected virtual missing-module stub chunk");
+        assert!(
+            missing_chunk
+                .code
+                .contains("[nsh-design-missing-module] ./FutureBadge (imported by Card.meta.tsx)"),
+            "{}",
+            missing_chunk.code
+        );
+        assert!(
+            missing_chunk.code.contains("FutureBadge"),
+            "{}",
+            missing_chunk.code
+        );
+        assert!(
+            b1.modules
+                .iter()
+                .any(|m| m.id.contains("Good.meta") && m.code.contains("good-ok"))
+        );
+
+        // 2. Create FutureBadge.tsx on disk and rebuild -> resolves to real module.
+        let future_badge = dir.join("FutureBadge.tsx");
+        std::fs::write(
+            &future_badge,
+            "import { Text } from \"nsh\";\n\
+             export function FutureBadge() { return <Text>real-badge-ok</Text>; }\n",
+        )
+        .unwrap();
+        let b2 = cache
+            .bundle_with_options(&opts, std::slice::from_ref(&future_badge))
+            .unwrap();
+        assert!(
+            !b2.modules
+                .iter()
+                .any(|m| m.code.contains("[nsh-design-missing-module]")),
+            "missing-module stub should disappear once FutureBadge.tsx exists"
+        );
+        assert!(
+            b2.modules
+                .iter()
+                .any(|m| m.id.contains("FutureBadge") && m.code.contains("real-badge-ok")),
+            "real FutureBadge chunk should be bundled"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resilient_barrel_reexport_keeps_healthy_siblings_working() {
+        let dir = temp_dir("barrel");
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "BarrelApp" }"#).unwrap();
+        std::fs::write(
+            dir.join("Broken.tsx"),
+            "import { View } from \"nsh\";\nexport function Broken() { return <View><unclosed\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Healthy.tsx"),
+            "import { Text } from \"nsh\";\nexport function Healthy() { return <Text>sibling-ok</Text>; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("index.tsx"),
+            "export { Broken } from \"./Broken\";\nexport { Healthy } from \"./Healthy\";\n",
+        )
+        .unwrap();
+        let stage = dir.join("Stage.tsx");
+        std::fs::write(
+            &stage,
+            "import { Broken, Healthy } from \"./index.tsx\";\nconsole.log(Broken, Healthy);\n",
+        )
+        .unwrap();
+
+        let hot = bundle_hot_with_options(&HotOptions {
+            entry: stage,
+            allow_design_modules: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            hot.modules
+                .iter()
+                .any(|m| m.id.contains("Healthy") && m.code.contains("sibling-ok"))
+        );
+        let broken_mod = hot
+            .modules
+            .iter()
+            .find(|m| m.id.contains("Broken"))
+            .expect("Broken chunk");
+        assert!(
+            broken_mod.code.contains("[nsh-design-compile-error]")
+                && broken_mod.code.contains("const Broken = __nshDesignCompileError")
+                && broken_mod.code.contains("exports.Broken = Broken"),
+            "{}",
+            broken_mod.code
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resilient_never_stubs_entry_files_or_composition_roots() {
+        let dir = temp_dir("entry-protected");
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "EntryProtectedApp" }"#).unwrap();
+
+        // 1. Broken entry Stage.tsx fails hard even with allow_design_modules = true.
+        let stage = dir.join("Stage.tsx");
+        std::fs::write(&stage, "export default function Stage() { return <View><Text>broken\n")
+            .unwrap();
+        let err = bundle_hot_with_options(&HotOptions {
+            entry: stage.clone(),
+            allow_design_modules: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(!err.plain.is_empty());
+
+        // 2. Broken App.design.ts composition root imported by Stage.tsx fails hard.
+        std::fs::write(&stage, "import \"./App.design.ts\";\n").unwrap();
+        std::fs::write(dir.join("App.design.ts"), "export const x = (\n").unwrap();
+        let err = bundle_hot_with_options(&HotOptions {
+            entry: stage.clone(),
+            allow_design_modules: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(err.plain.contains("App.design.ts"), "{}", err.plain);
+
+        // 3. Broken App.ts composition root imported by Stage.tsx fails hard.
+        std::fs::write(&stage, "import \"./App.ts\";\n").unwrap();
+        std::fs::write(dir.join("App.ts"), "export const x = (\n").unwrap();
+        let err = bundle_hot_with_options(&HotOptions {
+            entry: stage,
+            allow_design_modules: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(err.plain.contains("App.ts"), "{}", err.plain);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resilient_strict_safety_gate_fails_fast_when_not_design_hot() {
+        let dir = temp_dir("safety-gate");
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "StrictGateApp" }"#).unwrap();
+        let stage = dir.join("App.tsx");
+        let ui_sets = vec![tinto_primitives_set()];
+
+        for (label, child_code) in [
+            (
+                "broken JSX",
+                "import { View } from \"nsh\";\nexport default function C() { return <View><Text>unclosed\n",
+            ),
+            (
+                "invalid native export",
+                "import { Stack } from \"tinto/primitives\";\nexport default function C() { return <Stack />;\n}\n",
+            ),
+            (
+                "unresolved relative import",
+                "import { FutureBadge } from \"./FutureBadge\";\nexport default function C() { return FutureBadge(); }\n",
+            ),
+            (
+                "unknown nsh/ builtin",
+                "import { Nope } from \"nsh/nonexistent\";\nexport default function C() { return Nope(); }\n",
+            ),
+        ] {
+            std::fs::write(dir.join("Child.tsx"), child_code).unwrap();
+            std::fs::write(
+                &stage,
+                "export const load = () => import(\"./Child.tsx\");\n",
+            )
+            .unwrap();
+
+            // 1. Hot build with allow_design_modules: false (normal `nsh dev`/`nsh run`) MUST fail.
+            let hot_disallowed = bundle_hot_with_options(&HotOptions {
+                entry: stage.clone(),
+                ui_sets: ui_sets.clone(),
+                allow_design_modules: false,
+                ..Default::default()
+            });
+            assert!(
+                hot_disallowed.is_err(),
+                "{label}: hot build with allow_design_modules=false must fail hard"
+            );
+
+            // 2. Release/prod bundle() with allow_design_modules: false MUST fail.
+            let release = bundle(&BundleOptions {
+                entry: stage.clone(),
+                ui_sets: ui_sets.clone(),
+                allow_design_modules: false,
+                ..Default::default()
+            });
+            assert!(
+                release.is_err(),
+                "{label}: release bundle() must fail hard"
+            );
+
+            // 3. Non-hot bundle() with allow_design_modules: true (`nsh test`) MUST fail.
+            let nsh_test = bundle(&BundleOptions {
+                entry: stage.clone(),
+                ui_sets: ui_sets.clone(),
+                allow_design_modules: true,
+                ..Default::default()
+            });
+            assert!(
+                nsh_test.is_err(),
+                "{label}: non-hot bundle() with allow_design_modules=true (nsh test) must fail hard"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -282,6 +282,7 @@ impl JsValue for WindowFrame {
 
 /// How high a window floats (its `level`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
+#[non_exhaustive]
 pub enum WindowLevel {
     /// The normal level.
     #[default]
@@ -295,6 +296,9 @@ pub enum WindowLevel {
     /// the current z-order (later activation can raise the window).
     #[prop(rename = "desktopIcon")]
     DesktopIcon,
+    /// Above other apps' popup menus on macOS. Topmost on Windows.
+    #[prop(rename = "screenSaver")]
+    ScreenSaver,
 }
 
 /// Whether a window has the system's frame (its `frame`).
@@ -679,9 +683,11 @@ pub enum MenuRole {
     ShowAll,
     /// Quits the app.
     Quit,
-    /// Undo in the focused text field.
+    /// Undo in the focused text field, or what the focused view binds to
+    /// the key (`mod+z`; an editor's or an app canvas's own history).
     Undo,
-    /// Redo in the focused text field.
+    /// Redo in the focused text field, or what the focused view binds to
+    /// the key (`mod+shift+z` on macOS).
     Redo,
     /// Cut the focused text field's selection.
     Cut,
@@ -949,8 +955,8 @@ pub struct MenuAction {
     pub when: When,
     /// What it shows beside its label, the app's own image ([`menu_icon`]).
     pub icon: Option<ImageSource>,
-    /// An SF Symbol name beside its label in iOS header menus; ignored
-    /// elsewhere (including macOS). Prefer this over putting a symbol name
+    /// An SF Symbol name beside its label in iOS header menus and macOS
+    /// menus; ignored elsewhere. Prefer this over putting a symbol name
     /// in [`Self::icon`], which is an image source.
     pub symbol: Option<String>,
     /// Shown as a destructive action on iOS (red); the desktops ignore it.
@@ -990,8 +996,8 @@ pub enum MenuItem {
         /// What it shows beside its label ([`menu_icon`]), but for the
         /// top-level menus of a menu bar, which show their titles alone.
         icon: Option<ImageSource>,
-        /// An SF Symbol name beside its label in iOS header menus; ignored
-        /// elsewhere (including macOS).
+        /// An SF Symbol name beside its label in iOS header menus and macOS
+        /// menus; ignored elsewhere.
         symbol: Option<String>,
         /// An inline section: on iOS, `UIMenuOptions.displayInline` with
         /// `label` as the section title; on the desktops, its items between

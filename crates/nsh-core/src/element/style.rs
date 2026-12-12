@@ -1819,7 +1819,7 @@ pub trait Styled: Sized {
         let s = self.style();
         s.value(
             StyleKey::Display,
-            PropertyValue::Display(taffy::Display::Flex),
+            PropertyValue::Display(crate::Display::Flex),
         );
         s.push(Declaration::Default(
             StyleKey::FlexDirection,
@@ -1832,8 +1832,27 @@ pub trait Styled: Sized {
     fn grid(mut self) -> Self {
         self.style().value(
             StyleKey::Display,
-            PropertyValue::Display(taffy::Display::Grid),
+            PropertyValue::Display(crate::Display::Grid),
         );
+        self
+    }
+
+    /// Layout-transparent (`display: contents`, Tailwind's `contents`): the
+    /// node generates no box of its own and its children participate directly
+    /// in the nearest non-contents ancestor's layout and mount tree.
+    fn contents(mut self) -> Self {
+        self.style().value(
+            StyleKey::Display,
+            PropertyValue::Display(crate::Display::Contents),
+        );
+        self
+    }
+
+    /// Sets CSS `display` (`Flex`, `Grid`, `Block`, `FlowRoot`, `None`,
+    /// `Contents`).
+    fn display(mut self, display: crate::Display) -> Self {
+        self.style()
+            .value(StyleKey::Display, PropertyValue::Display(display));
         self
     }
 
@@ -1955,7 +1974,7 @@ pub trait Styled: Sized {
     fn hidden(mut self) -> Self {
         self.style().value(
             StyleKey::Display,
-            PropertyValue::Display(taffy::Display::None),
+            PropertyValue::Display(crate::Display::None),
         );
         self
     }
@@ -3465,10 +3484,14 @@ pub trait Styled: Sized {
     }
 
     /// Apple's Liquid Glass behind the element (`glassEffect`; iOS 26 and
-    /// macOS 26), its `backdropFilter` elsewhere.
-    fn glass_effect(mut self, glass: crate::GlassEffect) -> Self {
-        self.style()
-            .value(StyleKey::GlassEffect, PropertyValue::GlassEffect(glass));
+    /// macOS 26), its `backdropFilter` elsewhere. Pass
+    /// `GlassEffect::Regular.interactive()` for glass that reacts to presses
+    /// on iOS 26 and macOS 27 and later (`"regular interactive"`).
+    fn glass_effect(mut self, glass: impl Into<crate::Glass>) -> Self {
+        self.style().value(
+            StyleKey::GlassEffect,
+            PropertyValue::GlassEffect(glass.into()),
+        );
         self
     }
 
@@ -3487,9 +3510,10 @@ pub trait Styled: Sized {
 
     /// The pointer's look over the element (`cursor`; desktops, and iPad
     /// and Android with a mouse).
-    fn cursor(mut self, cursor: Cursor) -> Self {
-        self.style()
-            .value(StyleKey::Cursor, PropertyValue::Cursor(cursor));
+    fn cursor(mut self, cursor: impl IntoReactive<Cursor>) -> Self {
+        self.style().bind_value(cursor, |s, cursor: Cursor| {
+            s.value(StyleKey::Cursor, PropertyValue::Cursor(cursor));
+        });
         self
     }
 
@@ -3894,6 +3918,17 @@ pub trait Styled: Sized {
         self
     }
 
+    /// How an image's pixels are scaled (CSS's `image-rendering`):
+    /// [`crate::ImageRendering::Pixelated`] keeps them sharp squares when
+    /// enlarged (pixel art, sprite sheets).
+    fn image_rendering(mut self, rendering: crate::ImageRendering) -> Self {
+        self.style().value(
+            StyleKey::ImageRendering,
+            PropertyValue::Bool(rendering.is_pixelated()),
+        );
+        self
+    }
+
     /// Where an image sits in its box once its resize mode has sized it
     /// (CSS's `object-position`; the center by default): a covering image
     /// is cropped around it.
@@ -4262,6 +4297,15 @@ pub trait Styled: Sized {
                     );
                 }
             });
+        self
+    }
+
+    /// Explicit OpenType feature settings (an empty list resets inheritance).
+    fn font_feature_settings(mut self, settings: crate::FontFeatureSettings) -> Self {
+        self.style().value(
+            StyleKey::FontFeatureSettings,
+            PropertyValue::FontFeatureSettings(Some(settings)),
+        );
         self
     }
 
@@ -4740,6 +4784,26 @@ pub trait Styled: Sized {
         self.style().value(
             StyleKey::VerticalAlign,
             PropertyValue::VerticalAlign(crate::VerticalAlign::Middle),
+        );
+        self
+    }
+
+    /// Inside a text, its baseline lowered to a subscript's (`align-sub`):
+    /// on a nested text, its characters (`<sub>`).
+    fn align_sub(mut self) -> Self {
+        self.style().value(
+            StyleKey::VerticalAlign,
+            PropertyValue::VerticalAlign(crate::VerticalAlign::Sub),
+        );
+        self
+    }
+
+    /// Inside a text, its baseline raised to a superscript's
+    /// (`align-super`): on a nested text, its characters (`<sup>`).
+    fn align_super(mut self) -> Self {
+        self.style().value(
+            StyleKey::VerticalAlign,
+            PropertyValue::VerticalAlign(crate::VerticalAlign::Super),
         );
         self
     }
@@ -5645,6 +5709,8 @@ mod tests {
         same(s().align_text_top(), "align-text-top");
         same(s().align_text_bottom(), "align-text-bottom");
         same(s().align_middle(), "align-middle");
+        same(s().align_sub(), "align-sub");
+        same(s().align_super(), "align-super");
         same(s().text_pretty(), "text-pretty");
         same(s().whitespace_nowrap(), "whitespace-nowrap");
         same(s().whitespace_normal(), "whitespace-normal");

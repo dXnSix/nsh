@@ -52,6 +52,50 @@ fn styled_with(
     (style, props)
 }
 
+#[test]
+fn arbitrary_font_feature_settings() {
+    let s = styled("tabular-nums [font-feature-settings:'tnum'_0,'ss01'_2]");
+    assert_eq!(
+        styled("tabular-nums font-features-[\"tnum\"_0,'ss01'_2]")
+            .text
+            .font_feature_settings,
+        s.text.font_feature_settings
+    );
+    assert_eq!(
+        styled("font-features-['a\\_b1'_2]")
+            .text
+            .font_feature_settings,
+        crate::FontFeatureSettings::new(&[(*b"a_b1", 2)])
+    );
+    assert_eq!(
+        s.text
+            .font_feature_settings
+            .unwrap()
+            .effective(s.text.font_variant.unwrap())
+            .collect::<Vec<_>>(),
+        [(*b"ss01", 2), (*b"tnum", 0)]
+    );
+    assert_eq!(
+        styled("[font-feature-settings:normal]")
+            .text
+            .font_feature_settings,
+        Some(Default::default())
+    );
+    assert_eq!(
+        styled("font-features-['liga'_0] font-features-[normal]")
+            .text
+            .font_feature_settings,
+        Some(Default::default())
+    );
+    for invalid in [
+        "[font-feature-settings:liga]",
+        "font-features-[liga]",
+        "-font-features-['liga']",
+    ] {
+        assert!(!parse(&themed(), invalid).unknown().is_empty(), "{invalid}");
+    }
+}
+
 fn styled(classes: &str) -> Style {
     let (env, states) = cx(0);
     styled_with(classes, env, (390.0, 844.0), states).0
@@ -241,6 +285,15 @@ fn widths_without_a_color_are_current_color() {
     );
     assert_eq!(
         parse(&theme, "border-red-500 p-4").deps() & deps::CURRENT_COLOR,
+        0
+    );
+    // A template image's tint (#5077).
+    let s = resolve("tint-current", inherited);
+    assert_eq!(s.view.tint_color, Some(white));
+    let s = resolve("tint-current text-red-500", inherited);
+    assert_eq!(s.view.tint_color, Some(Color::from_srgb_u32(0xfb2c_36ff)));
+    assert_ne!(
+        parse(&theme, "tint-current").deps() & deps::CURRENT_COLOR,
         0
     );
     // ...or the node's own, a class's or its inline style's...
@@ -1057,6 +1110,16 @@ fn transitions_and_animations() {
         .transition
         .unwrap();
     assert_eq!((t.easing, t.spring), ([0.3, 1.25, 0.6, 1.0], None));
+    // An argument that is not a number is not skipped over: it makes the
+    // curve invalid, even with four numbers around it.
+    for unknown in [
+        "ease-[cubic-bezier(0.4,0,,0.2,1)]",
+        "ease-[cubic-bezier(0.4,0,0.2,1,)]",
+        "ease-[cubic-bezier(0.4,oops,0,0.2,1)]",
+    ] {
+        let list = parse(&themed(), unknown);
+        assert_eq!(list.unknown(), [Box::<str>::from(unknown)], "{unknown}");
+    }
     let s = styled("animate-spin");
     assert_eq!(s.view.animation.unwrap().keyframes, Keyframes::Spin);
 }
@@ -1128,6 +1191,95 @@ fn duration_easing_and_typography_tokens_make_classes() {
 }
 
 #[test]
+fn arbitrary_transition_properties() {
+    use crate::effects::TransitionProps;
+
+    let t = styled("transition-[transform,box-shadow]")
+        .view
+        .transition
+        .unwrap();
+    assert_eq!(t.duration, 150.0);
+    assert!(t.properties.has(TransitionProps::TRANSFORM));
+    assert!(t.properties.has(TransitionProps::SHADOW));
+    assert!(!t.properties.has(TransitionProps::COLORS));
+    assert!(!t.properties.has(TransitionProps::OPACITY));
+    assert!(!t.properties.has(TransitionProps::FILTER));
+
+    // Underscores decode to spaces inside arbitrary values and combine with duration/ease/delay.
+    let t = styled("transition-[transform,_box-shadow] duration-200 ease-out delay-50")
+        .view
+        .transition
+        .unwrap();
+    assert_eq!(t.duration, 200.0);
+    assert_eq!(t.delay, 50.0);
+    assert_eq!(t.easing, [0.0, 0.0, 0.2, 1.0]);
+    assert!(t.properties.has(TransitionProps::TRANSFORM));
+    assert!(t.properties.has(TransitionProps::SHADOW));
+    assert!(!t.properties.has(TransitionProps::COLORS));
+
+    // Properties previously only reachable via inline `transitionProperty`.
+    let t = styled("transition-[clip-path]").view.transition.unwrap();
+    assert_eq!(t.properties, TransitionProps(TransitionProps::CLIP_PATH));
+
+    let t = styled("transition-[mask-image]").view.transition.unwrap();
+    assert_eq!(t.properties, TransitionProps(TransitionProps::MASK));
+
+    let t = styled("transition-[filter]").view.transition.unwrap();
+    assert_eq!(t.properties, TransitionProps(TransitionProps::FILTER));
+
+    let t = styled("transition-[border-radius,opacity]")
+        .view
+        .transition
+        .unwrap();
+    assert_eq!(
+        t.properties,
+        TransitionProps(TransitionProps::SHAPE | TransitionProps::OPACITY)
+    );
+
+    // Later arbitrary utility overrides earlier `transition-all`.
+    let t = styled("transition-all transition-[transform,box-shadow]")
+        .view
+        .transition
+        .unwrap();
+    assert_eq!(
+        t.properties,
+        TransitionProps(TransitionProps::TRANSFORM | TransitionProps::SHADOW)
+    );
+
+    // `none` or non-animatable properties clear the transition.
+    assert!(
+        styled("transition-all transition-[none]")
+            .view
+            .transition
+            .is_none()
+    );
+    assert!(
+        styled("transition-all transition-[pointer-events]")
+            .view
+            .transition
+            .is_none()
+    );
+    assert!(
+        styled("transition-[transform,box-shadow] transition-none")
+            .view
+            .transition
+            .is_none()
+    );
+
+    for unknown in [
+        "transition-[]",
+        "transition-[bogus]",
+        "transition-[transform,bogus]",
+        "transition-[transform,]",
+        "-transition-[transform]",
+        "transition-foo",
+    ] {
+        let list = parse(&themed(), unknown);
+        assert_eq!(list.unknown(), [Box::<str>::from(unknown)], "{unknown}");
+    }
+}
+
+#[test]
 fn display() {
     // As in CSS, a flex container is a row unless a direction utility says
     // otherwise, wherever that utility is in the string.
@@ -1177,6 +1329,9 @@ fn display() {
     // Block formatting contexts use Taffy's block layout.
     assert_eq!(styled("block").layout.display, taffy::Display::Block);
     assert_eq!(styled("flow-root").layout.display, taffy::Display::FlowRoot);
+    assert!(styled("contents").pending.display_contents);
+    assert!(!styled("contents flex").pending.display_contents);
+    assert!(!styled("contents hidden").pending.display_contents);
     // Inline boxes in a flex or grid parent are blockified, as a browser
     // computes them (`display: inline-block` -> `block`).
     assert_eq!(styled("inline-block").layout.display, taffy::Display::Block);
@@ -1822,6 +1977,77 @@ fn groups() {
 }
 
 #[test]
+fn stacked_positional_variants_require_all_positions() {
+    let theme = themed();
+    let opacity_at = |classes: &str, position: u8| {
+        let list = parse(&theme, classes);
+        assert!(
+            list.unknown().is_empty(),
+            "unknown classes: {:?}",
+            list.unknown()
+        );
+        assert_ne!(list.deps() & deps::POSITION, 0, "{classes}");
+        let mut style = Style::default();
+        let mut props = ClassProps::default();
+        let group = |_: &str| 0;
+        let context = Context {
+            env: ClassEnvironment::default(),
+            window: crate::geometry::size_pt(390.0, 844.0),
+            rtl: false,
+            states: 0,
+            position,
+            group: &group,
+        };
+        list.apply(&context, &theme, &mut style, &mut props, |_| {});
+        style.view.opacity
+    };
+
+    // Stacked positional variants nest selectors in Tailwind v4 (AND), so
+    // `first:last:` matches only when the node is both first and last.
+    assert_eq!(
+        opacity_at(
+            "opacity-100 first:last:opacity-25",
+            position::FIRST | position::ODD,
+        ),
+        1.0
+    );
+    assert_eq!(
+        opacity_at(
+            "opacity-100 first:last:opacity-25",
+            position::LAST | position::EVEN,
+        ),
+        1.0
+    );
+    assert_eq!(
+        opacity_at(
+            "opacity-100 first:last:opacity-25",
+            position::FIRST | position::LAST | position::ONLY | position::ODD,
+        ),
+        0.25
+    );
+
+    // Mutually exclusive positional variants never match.
+    assert_eq!(
+        opacity_at("opacity-100 odd:even:opacity-25", position::EVEN),
+        1.0
+    );
+    assert_eq!(
+        opacity_at("opacity-100 odd:even:opacity-25", position::ODD),
+        1.0
+    );
+
+    // Single positional variants still match when their bit is set.
+    assert_eq!(
+        opacity_at("opacity-100 first:opacity-25", position::FIRST),
+        0.25
+    );
+    assert_eq!(
+        opacity_at("opacity-100 first:opacity-25", position::LAST),
+        1.0
+    );
+}
+
+#[test]
 fn unknown_classes_are_reported() {
     let theme = themed();
     let list = parse(&theme, "p-4 bg-nope-500 flexx hover:wat antialiased");
@@ -1884,6 +2110,72 @@ fn classes_without_a_native_meaning_are_unknown() {
     let theme =
         Theme::from_json(r#"{"insetShadow": {"": "inset 0 1px 2px rgb(0 0 0 / 0.1)"}}"#).unwrap();
     assert!(parse(&theme, "inset-shadow").unknown().is_empty());
+}
+
+#[test]
+fn negative_arbitrary_tracking() {
+    let s = styled("-tracking-[0.02em]");
+    assert_eq!(s.text.letter_spacing_em, Some(-0.02));
+    assert_eq!(s.text.letter_spacing, None);
+
+    let s = styled("-tracking-[1px]");
+    assert_eq!(s.text.letter_spacing, Some(px(-1.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    let s = styled("-tracking-[0.5rem]");
+    assert_eq!(s.text.letter_spacing, Some(px(-8.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    // Positive arbitrary tracking stays unchanged.
+    let s = styled("tracking-[0.02em]");
+    assert_eq!(s.text.letter_spacing_em, Some(0.02));
+    assert_eq!(s.text.letter_spacing, None);
+
+    let s = styled("tracking-[1px]");
+    assert_eq!(s.text.letter_spacing, Some(px(1.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    // Negating a negative arbitrary length matches Tailwind v4's `calc(<v> * -1)`.
+    let s = styled("-tracking-[-0.02em]");
+    assert_eq!(s.text.letter_spacing_em, Some(0.02));
+    assert_eq!(s.text.letter_spacing, None);
+
+    let s = styled("-tracking-[-1px]");
+    assert_eq!(s.text.letter_spacing, Some(px(1.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    // Negated zero values normalize away `-0.0`.
+    let em = styled("-tracking-[0em]").text.letter_spacing_em.unwrap();
+    assert_eq!(em, 0.0);
+    assert!(!em.is_sign_negative());
+
+    let pts = styled("-tracking-[0px]").text.letter_spacing.unwrap();
+    assert_eq!(pts, px(0.0));
+    assert!(!pts.0.is_sign_negative());
+
+    let normal = styled("-tracking-normal").text.letter_spacing_em.unwrap();
+    assert_eq!(normal, 0.0);
+    assert!(!normal.is_sign_negative());
+
+    // Named negative tracking utilities keep working.
+    assert_eq!(
+        styled("-tracking-wide").text.letter_spacing_em,
+        Some(-0.025)
+    );
+    assert_eq!(
+        styled("-tracking-tight").text.letter_spacing_em,
+        Some(0.025)
+    );
+
+    // Non-length keywords and invalid arbitrary values are rejected.
+    let theme = themed();
+    for invalid in ["-tracking-[normal]", "-tracking-[invalid]", "-tracking-[]"] {
+        assert_eq!(
+            parse(&theme, invalid).unknown(),
+            [Box::<str>::from(invalid)].as_slice(),
+            "{invalid}"
+        );
+    }
 }
 
 #[test]
@@ -2481,6 +2773,136 @@ fn var_of_a_token_in_an_arbitrary_value() {
         "rounded-[var(--nope)] rounded-[var(--radius,_4px)] bg-[image:var(--primary)]",
     );
     assert_eq!(list.unknown().len(), 3, "{:?}", list.unknown());
+}
+
+#[test]
+fn calc_in_arbitrary_length() {
+    let mut tokens = ui_theme();
+    tokens.set_number("radius-ui", 10.0);
+    tokens.set_number("text-ui", 13.0);
+    tokens.set_number("x", 20.0);
+    tokens.set_number("a", 10.0);
+    tokens.set_number("b", 4.0);
+    let mut theme = Theme::default();
+    theme.set_tokens(&tokens);
+
+    // Control group: plain var() and shorthand resolve to 10px.
+    for control in ["rounded-[var(--radius-ui)]", "rounded-(--radius-ui)"] {
+        let list = parse(&theme, control);
+        assert!(list.unknown().is_empty(), "{control}: {:?}", list.unknown());
+        assert_ne!(list.deps() & deps::THEME, 0, "{control}");
+        assert_eq!(styled_in(&theme, control).view.border_radius, px(10.0));
+    }
+
+    // Scaling by unitless factors and length addition / subtraction.
+    for (class, expected) in [
+        ("rounded-[calc(var(--radius-ui)*0.8)]", 8.0),
+        ("rounded-[calc(0.8*var(--radius-ui))]", 8.0),
+        ("rounded-[calc(10px*0.8)]", 8.0),
+        ("rounded-[calc(var(--radius-ui)+4px)]", 14.0),
+        ("rounded-[calc(var(--radius-ui)-2px)]", 8.0),
+        ("rounded-[calc(1rem+4px)]", 20.0),
+        ("rounded-[calc(var(--a)+var(--b))]", 14.0),
+        ("rounded-[calc(var(--radius-ui)_+_4px)]", 14.0),
+        ("rounded-[calc(var(--radius-ui)_-_2px)]", 8.0),
+        ("rounded-[calc(var(--radius-ui)_*_0.8)]", 8.0),
+    ] {
+        assert_eq!(
+            styled_in(&theme, class).view.border_radius,
+            px(expected),
+            "{class}"
+        );
+    }
+    assert_eq!(
+        styled_in(&theme, "h-[calc(var(--x)*2)]").layout.size.height,
+        taffy::Dimension::length(40.0)
+    );
+    assert_eq!(
+        styled_in(&theme, "text-[length:calc(var(--text-ui)*14/13)]")
+            .text
+            .font_size,
+        Some(px(14.0))
+    );
+    let spaced_text = styled_in(&theme, "text-[length:calc(var(--text-ui)_*_14_/_13)]/6");
+    assert_eq!(spaced_text.text.font_size, Some(px(14.0)));
+    assert_eq!(spaced_text.text.line_height, Some(px(24.0)));
+
+    // Custom `theme.rem` and theme dependency tracking.
+    let mut custom_rem = theme.clone();
+    custom_rem.rem = 20.0;
+    assert_eq!(
+        styled_in(&custom_rem, "rounded-[calc(1rem+4px)]")
+            .view
+            .border_radius,
+        px(24.0)
+    );
+    assert_ne!(
+        parse(&theme, "rounded-[calc(var(--radius-ui)*0.8)]").deps() & deps::THEME,
+        0
+    );
+    assert_eq!(
+        parse(&theme, "rounded-[calc(10px*0.8)]").deps() & deps::THEME,
+        0
+    );
+
+    // Live token updates through `Tailwind::set_tokens`.
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+    let before = tailwind.get("rounded-[calc(var(--radius-ui)*0.8)]").0;
+    assert!(before.unknown().is_empty(), "{:?}", before.unknown());
+    assert_eq!(
+        applied(tailwind.theme(), &before, false).view.border_radius,
+        px(8.0)
+    );
+    tokens.set_number("radius-ui", 15.0);
+    assert!(tailwind.set_tokens(&tokens).is_some());
+    let after = tailwind.get("rounded-[calc(var(--radius-ui)*0.8)]").0;
+    assert!(after.unknown().is_empty(), "{:?}", after.unknown());
+    assert_eq!(
+        applied(tailwind.theme(), &after, false).view.border_radius,
+        px(12.0)
+    );
+
+    // Representative rejections: unknown token, division by zero, illegal dimensions,
+    // unsupported units, and forms outside the restricted grammar.
+    for bad in [
+        "rounded-[calc(var(--nope)*0.8)]",
+        "rounded-[calc(var(--radius-ui)/0)]",
+        "rounded-[calc(10px/0)]",
+        "rounded-[calc(10px*2px)]",
+        "rounded-[calc(10px/2px)]",
+        "rounded-[calc(10px+2)]",
+        "rounded-[calc(2+10px)]",
+        "rounded-[calc(2/10px)]",
+        "w-[calc(100%-20px)]",
+        "rounded-[calc(10em+2px)]",
+        "w-[calc((var(--a)+var(--b))*2)]",
+        "rounded-[calc(calc(10px+4px))]",
+        "rounded-[calc(2*4)]",
+        "w-[calc(10px+2px*3)]",
+        "w-[calc(10px*2+4px)]",
+        "rounded-[calc(10px_-4px)]",
+        "rounded-[calc(1e38px*10)]",
+        "rounded-[calc()]",
+        "rounded-[calc(10px+4px]",
+        "rounded-[calc(10px+4px))]",
+        "rounded-[calc(var(--primary)*2)]",
+        "rounded-[calc(2px-10px)]",
+    ] {
+        let list = parse(&theme, bad);
+        assert_eq!(list.unknown().len(), 1, "expected unknown: {bad}");
+    }
+
+    // Regression: `calc(env(...))` on spacing utilities stays intact.
+    let env_s = styled_in(&theme, "pt-[calc(env(safe-area-inset-top)+var(--a))]");
+    assert_eq!(
+        env_s.pending.env.padding[0],
+        Some(crate::style::EnvVar::SafeAreaInsetTop)
+    );
+    assert_eq!(
+        env_s.layout.padding.top,
+        taffy::LengthPercentage::length(10.0)
+    );
 }
 
 /// `bg-[image:…]`: Tailwind's type hint for an arbitrary background image.
@@ -3652,6 +4074,52 @@ fn token_cache_is_bounded() {
         tailwind.get(&class);
     }
     assert!(tailwind.token_cache.entries.len() <= TOKEN_CACHE);
+}
+
+#[test]
+fn lru_evicts_cold_entries_and_retains_hot_entries_past_4096() {
+    let mut tailwind = Tailwind::new();
+    let hot = "p-4 rounded bg-white";
+    let (hot_list, fresh) = tailwind.get(hot);
+    assert!(fresh);
+    assert_eq!(tailwind.cache.capacity(), CLASS_CACHE);
+    assert_eq!(tailwind.token_cache.entries.capacity(), TOKEN_CACHE);
+
+    // Fill past 4096 with cold generated classes while periodically touching
+    // both the hot class string (`Tailwind::cache`) and the shared `"p-4"`
+    // token via a fresh class string (`TokenCache`).
+    for i in 0..(CLASS_CACHE + 256) {
+        if i % 512 == 0 {
+            let (hit, was_fresh) = tailwind.get(hot);
+            assert!(
+                !was_fresh,
+                "hot class string should stay cached at step {i}"
+            );
+            assert!(std::rc::Rc::ptr_eq(&hit, &hot_list));
+            tailwind.get(&format!("p-4 h-[{i}px]"));
+        }
+        let cold = format!("w-[{i}px]");
+        tailwind.get(&cold);
+    }
+
+    assert_eq!(tailwind.cache.len(), CLASS_CACHE);
+    assert_eq!(tailwind.token_cache.entries.len(), TOKEN_CACHE);
+
+    // Hot class string and its tokens survived eviction; oldest cold entry did not.
+    let (still_hot, was_fresh) = tailwind.get(hot);
+    assert!(
+        !was_fresh,
+        "hot class string must not be evicted by cold churn"
+    );
+    assert!(std::rc::Rc::ptr_eq(&still_hot, &hot_list));
+    assert!(tailwind.token_cache.entries.contains_key("p-4"));
+    assert!(!tailwind.cache.contains_key("w-[0px]"));
+    assert!(!tailwind.token_cache.entries.contains_key("w-[0px]"));
+    assert!(
+        tailwind
+            .cache
+            .contains_key(format!("w-[{}px]", CLASS_CACHE + 255).as_str())
+    );
 }
 
 #[test]

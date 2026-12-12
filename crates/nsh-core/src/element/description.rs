@@ -1790,6 +1790,7 @@ mod tests {
         fn acme_plain(r: &mut Registry) {
             r.register::<Plain>();
         }
+        #[allow(clippy::type_complexity)]
         const ACME_PARTS: &[(&str, fn(&mut Registry))] =
             &[("badge", acme_badge), ("plain", acme_plain)];
         fn acme_set() -> Registry {

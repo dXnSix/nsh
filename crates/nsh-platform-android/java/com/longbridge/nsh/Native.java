@@ -106,6 +106,11 @@ final class Native {
     static final int OPEN_APP_SETTINGS = 94;
     static final int BACK_PROGRESS = 95;
     static final int FLOATING_CURSOR = 96;
+    static final int READY = 97;
+    static final int PREFETCH = 98;
+    static final int TRANSITION_START = 99;
+    static final int TRANSITION_END = 100;
+    static final int GESTURE_CANCEL = 101;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long
@@ -122,6 +127,17 @@ final class Native {
      */
     static native byte[][] svgIcons(String[] documents, int size, int[] dimensions);
 
+    static native Images.Image cachedImage(String key);
+    /**
+     * Keeps {@code image} as the shared cache's entry for {@code key} (or leases the one there): the lease to release.
+     * {@code pixels}: the URI of the pixel buffer it shows, whose entries go with it; null for other images.
+     */
+    static native long holdImage(String key, String pixels, Images.Image image, int bytes);
+    static native void releaseImage(long lease);
+
+    /** Drops the decoded images and drawings of the process that no element shows (memory pressure). UI thread. */
+    static native void trimCaches();
+
     /**
      * A host whose apps keep their data in {@code dataDir} and the images they download in {@code cacheDir} (null:
      * not on disk), each in a directory named by its id.
@@ -129,6 +145,16 @@ final class Native {
     static native long create(NshView view, float density, boolean trace, String dataDir, String cacheDir);
 
     static native void destroy(long handle);
+
+    /**
+     * A handle of its own to the surface of {@code handle} (0 for 0), for work off the UI thread that may outlive
+     * {@link NshView#destroy}: the work passes it where it would pass the view's handle, and gives it back with
+     * {@link #release} after its last use, never with {@link #destroy}. Taken on the UI thread, where destroy runs.
+     */
+    static native long retain(long handle);
+
+    /** Gives back a handle from {@link #retain} (0: none), once, after its last use. Any thread. */
+    static native void release(long handle);
 
     /** What loaded apps are granted at most (capabilities JSON; null: no ceiling); false if invalid. */
     static native boolean setGranted(long handle, String capabilities);
@@ -194,6 +220,19 @@ final class Native {
      * {@code data:} URI's; null when there are none.
      */
     static native byte[] imageBytes(long handle, String uri);
+
+    /**
+     * The width and height of the pixel buffer ({@code ImageSrc::rgba}) {@code uri} a view shows, into {@code size};
+     * false when no source holds it any more. On the image threads.
+     */
+    static native boolean pixelSize(long handle, String uri, int[] size);
+
+    /**
+     * Writes the pixel buffer {@code uri} into {@code bitmap} ({@code ARGB_8888}, the buffer's size over
+     * {@code sample}), premultiplied, each {@code sample} × {@code sample} block one pixel; false when no source holds
+     * it any more. On the image threads.
+     */
+    static native boolean pixels(long handle, String uri, android.graphics.Bitmap bitmap, int sample);
 
     /** {@code capabilities}: the app's declaration (JSON), {@code app}: its {@code app.json} ({@code id}); null for none. */
     static native void load(long handle, byte[] code, boolean bytecode, String sourceMap, String capabilities, String app, String updater);
@@ -291,9 +330,11 @@ final class Native {
      * languages: the preferred languages' tags, most preferred first, comma-separated.
      * regional: the system's format locale's tag, with Android 14's regional
      * preferences as its Unicode extension (`en-US-u-fw-mon-mu-celsius`).
+     * accent: the system's accent color in light and in dark (ARGB), or null
+     * without one (before Android 12).
      */
     static native void environment(long handle, float[] values, boolean dark, String locale, String timeZone,
-            String languages, String regional);
+            String languages, String regional, int[] accent);
 
     static native void event(long handle, int id, int kind, String text, int count, float x, float y);
 
@@ -319,13 +360,14 @@ final class Native {
 
     /**
      * A hardware key went up: whether its release is consumed (the app's shortcuts held it, or a
-     * mounted rule captures it now). The raw {@code KeyUp} goes to {@code focusedId} when the
-     * current listeners/raw policy accept it ({@code 0}: a native child has the keys); a
-     * shortcut's release is still observed where the focus listens now. {@code time}: when it
-     * happened, as {@link #keyDown}'s.
+     * mounted rule captures a non-cancelled release now). The raw {@code KeyUp} goes to
+     * {@code focusedId} when the current listeners/raw policy accept it ({@code 0}: a native child
+     * has the keys); a shortcut's release or a cancelled release ({@code cancelled}: Android's
+     * {@code FLAG_CANCELED} or {@code onBackCancelled}) is still observed where the focus listens
+     * now. {@code time}: when it happened, as {@link #keyDown}'s.
      */
     static native boolean keyUp(long handle, int keyCode, int unicode, int text, int meta, int scanCode,
-            long time, int focusedId, boolean defaultPrevented, boolean raw);
+            long time, int focusedId, boolean defaultPrevented, boolean cancelled, boolean raw);
 
     /**
      * A key with Control came as a shortcut first: whether the app's shortcuts take it. No raw
@@ -333,9 +375,6 @@ final class Native {
      */
     static native boolean keyShortcut(long handle, int keyCode, int unicode, int meta, int windowId,
             boolean control, boolean repeat, boolean editing);
-
-    /** A key's release was cancelled: forget it without a {@code KeyUp}; whether its press was taken. */
-    static native boolean keyCancel(long handle, int keyCode);
 
     /** The window lost the focus or the app went away: no held key has a release any more. */
     static native void keyReset(long handle);
@@ -347,10 +386,10 @@ final class Native {
      * Mouse event {@code kind} ({@code onMouseEnter}, {@code onMouseMove}, {@code onMouseLeave}) of
      * view {@code id}: the pointer at ({@code x}, {@code y}) in it and at ({@code pageX},
      * {@code pageY}) in its root view (dp), with no button down; {@code modifiers}: 1 Ctrl, 2 Alt,
-     * 4 Shift, 8 Meta.
+     * 4 Shift, 8 Meta; {@code pointer}: what hovers (0 touch, 1 pen, 2 mouse, as {@link #touch}'s).
      */
     static native void mouse(long handle, int id, int kind, float x, float y, float pageX, float pageY,
-            int modifiers);
+            int modifiers, int pointer);
 
     /**
      * Press event {@code kind} ({@code onPress}, {@code onLongPress}, {@code onPressDown},
@@ -411,6 +450,16 @@ final class Native {
      * read-back, or are read back again (null). Whether libnsh presents to it.
      */
     static native boolean shaderWindow(long handle, int id, android.view.Surface surface);
+
+    /**
+     * GPU view {@code id}'s frames go to {@code surface} (its `TextureView`'s,
+     * {@code width} × {@code height} px), rendered into it at once; null:
+     * the texture's surface is gone. Whether frames should come.
+     */
+    static native boolean gpuWindow(long handle, int id, android.view.Surface surface, int width, int height);
+
+    /** GPU view {@code id}'s texture is {@code width} × {@code height} px; whether frames should come. */
+    static native boolean gpuSize(long handle, int id, int width, int height);
 
     /**
      * Shader view {@code id}'s picture of {@code input} (0 content, 1 backdrop,

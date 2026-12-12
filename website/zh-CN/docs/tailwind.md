@@ -70,6 +70,17 @@ view()
 3. **`style` 优先于类名。** 样式键就是与它同名的 CSS 属性，也就是类名设置的那个属性，因此它只替换这一个属性：`style={{ paddingLeft: 8 }}` 替换 `pl-4`，保留 `pr-4`。
 4. `!` 让一个类变为 important：`!p-0`。
 
+网格的简写类也遵循这个顺序。`row-span-2` 会设置起止两条行线，因此 `row-start-1 row-span-2`
+会覆盖显式起始行，由网格自动放置跨行项。如果同一列的第一行已被占用，跨行项可能从第二行开始。
+把 `row-start-1` 放在最后即可保留起始行，也可以用 `row-[1_/_3]` 一次写明两条行线。
+
+```tsx
+<View class="grid grid-cols-2 grid-rows-[40px_40px_40px]">
+  <View class="col-start-2 row-start-1"><Text>已占用</Text></View>
+  <View class="col-start-2 row-span-2 row-start-1"><Text>从第一行开始</Text></View>
+</View>
+```
+
 Rust 组件（`nsh/base` 的以及应用自己 crate 中的组件）在 TSX 中同样接受 `class` 和 `classList`；你的类会合并在组件自身样式之后，同等优先级时以你的为准。
 
 ## 变体
@@ -180,13 +191,13 @@ view()
 - **每个视图都是独立的盒子。** `overflow-x-hidden` 和 `overflow-y-hidden` 与 `overflow-hidden` 一样裁剪两个方向（滚动由 [scroll](../elements/scroll.md) 元素负责）；`invisible` 隐藏视图及其中的一切；`mix-blend-*` 让视图与其后绘制的一切混合；`block` 盒子的外边距与其子元素的外边距互不合并；`absolute` 视图与 CSS 一样，相对最近的定位祖先放置；`fixed` 让视图在其根视图中布局（其他元素按 `absolute` 定位）。
 - **文本保留空白。** 字符串中的空格和换行按原样绘制，`whitespace-*` 设置换行方式；JSX 编译器会像 JSX 一样合并字面 JSX 文本中的空白。
 - **过渡按属性组生效**：`transition` 对颜色、不透明度、阴影和变换做动画，`transition-all` 还包括圆角和边框宽度；滤镜、背景滤镜、渐变和布局会直接取新值。
-- **`focus-visible:` 与浏览器的 `:focus-visible` 一致**：在焦点显示时应用。Tab、组内的方向键和快捷键会显示焦点；按压或轻点不会；应用移动的焦点（`focus()`、日历或对话框打开时）在按键之后显示，在按压之后不显示；文本输入框获得焦点时总是显示。`focus:` 在元素获得焦点时就会应用，因此键盘的焦点环写在 `focus-visible:` 上。组件自己保留焦点时，按键作用的那一行（树的行、列表高亮的选项）在作为这一行时应用 `focus:`，组件的焦点显示时还应用 `focus-visible:`。
+- **`focus-visible:` 与浏览器的 `:focus-visible` 一致**：在焦点显示时应用。Tab、组内的方向键、Escape 和打字会显示焦点；按压或轻点不会；快捷键（按住 Command、Control 或 Alt 的按键）不改变上一次输入的判断，所以按压之后用快捷键把焦点移到按钮上不显示焦点环；应用移动的焦点（`focus()`、日历或对话框打开时）在按键之后显示，在按压之后不显示；文本输入框获得焦点时总是显示。`focus:` 在元素获得焦点时就会应用，因此键盘的焦点环写在 `focus-visible:` 上。组件自己保留焦点时，按键作用的那一行（树的行、列表高亮的选项）在作为这一行时应用 `focus:`，组件的焦点显示时还应用 `focus-visible:`。
 - **焦点环不会被裁掉**：浏览器里，带 `overflow: hidden` 的祖先或滚动容器会裁掉超出其边缘的 outline 或 `ring-*`。视图处于焦点状态（`focus:`、`focus-visible:`、`focus-within:`）时，NSH 会把这样的焦点环改画在视图边框内侧（`outline-offset` 变为负的 outline 宽度，`ring-*` 变为 `inset-ring-*`），键盘焦点始终可见。其他 outline 和阴影按原样绘制。
 - **状态背景色显示在渐变之上。** 在 CSS 中渐变会盖住 `background-color`，因此 `bg-linear-*` 表面上的 `active:bg-*` 永远看不到；在 NSH 中，来自 `active:`、`hover:`、`focus:` 或 `group-*:` 的背景色会在该状态期间替换渐变（除非该状态设置了自己的渐变，例如 `active:from-*`）。`activeStyle` 等状态样式以及动画背景色也是如此。
 - **文字与触摸的设置都是样式键**：`line-clamp-*` 设置 `numberOfLines`，`text-ellipsis` 和 `text-clip` 设置 `textOverflow`，`truncate` 两者都设置，`select-*` 设置 `userSelect`，`pointer-events-*` 设置 `pointerEvents`，因此它们可以用在状态变体中，并且和所有类一样会被内联 `style` 覆盖；`caret-*`、`placeholder:text-*` 和 `selection:bg-*` 同样设置 `caretColor`、`placeholderColor` 和 `selectionColor` 样式。在 Rust 中它们是 `Styled` 方法（`.number_of_lines(..)`、`.truncate()`、`.text_overflow(..)`、`.select_text()`、`.pointer_events(..)` 等）。`whitespace-nowrap`（`.whitespace_nowrap()`）让文本保持一行，`text-pretty`（`.text_pretty()`）避免末行孤字；它们没有样式键，设在视图上会作用到其中的文本。`object-*` 设置图片和视频的 `objectFit` 与 `objectPosition` 样式，样式中的同名键会像其他样式一样替换它们。
 - **支持的范围**：Tailwind 4 中在原生层有意义的工具类和变体。`peer-*` 变体、伪元素（`before:`、`after:`）和任意属性（`[mask-type:luminance]`）会报告为未知类；NSH 在原生层没有对应含义的工具类也都是未知类，因此一个类不会有与浏览器不同的含义。渲染提示类（`will-change-transform`、`appearance-none`、`box-border` 等）会被接受，但不改变任何东西。
 
-其余部分都与 Tailwind 4 文档一致：调色板、透明度修饰符（`bg-black/40`）、任意值（`bg-[#34c759]`、`w-[72px]`、`grid-cols-[1fr_2fr]`；`p`、`px`、`py`、`pt`、`pr`、`pb`、`pl` 和 `m` 系列工具类还接受环境变量，`pt-[env(safe-area-inset-top)]`、`pb-[calc(env(keyboard-inset-height)+49px)]`，见[安全区域](../elements/safe-area.md)和[键盘](../elements/keyboard.md)）、分数（`w-1/2`、`translate-x-1/2`）、阴影和 ring、渐变（`bg-linear-to-r`、`bg-radial`、`bg-conic` 配合 `from-` / `via-` / `to-`，或直接写出的渐变 `bg-[linear-gradient(45deg,#f00,#00f)]`，也可带 Tailwind 的 `image:` 提示）、滤镜、`backdrop-blur-*`、`mix-blend-*`、变换、`transition-*` 和 `duration-*`、`animate-spin` / `ping` / `pulse` / `bounce`，以及网格，每一项在 Rust 中都有对应的类型化方法。[滤镜与混合](./styling.md#滤镜与混合) 的平台限制对类名同样适用。
+其余部分都与 Tailwind 4 文档一致：调色板、透明度修饰符（`bg-black/40`）、任意值（`bg-[#34c759]`、`w-[72px]`、`rounded-[calc(10px*0.8)]`、`grid-cols-[1fr_2fr]`；任意长度工具类也支持受限 `calc()`——在 `px`、`rem`、`pt` 上做两项长度的 `+` / `-`，或对长度连续乘/除无单位系数；`p`、`px`、`py`、`pt`、`pr`、`pb`、`pl` 和 `m` 系列工具类还接受环境变量，`pt-[env(safe-area-inset-top)]`、`pb-[calc(env(keyboard-inset-height)+49px)]`，见[安全区域](../elements/safe-area.md)和[键盘](../elements/keyboard.md)）、分数（`w-1/2`、`translate-x-1/2`）、阴影和 ring、渐变（`bg-linear-to-r`、`bg-radial`、`bg-conic` 配合 `from-` / `via-` / `to-`，或直接写出的渐变 `bg-[linear-gradient(45deg,#f00,#00f)]`，也可带 Tailwind 的 `image:` 提示）、滤镜、`backdrop-blur-*`、`mix-blend-*`、变换、`transition-*`（`transition-[transform,box-shadow]`）和 `duration-*`、`animate-spin` / `ping` / `pulse` / `bounce`，以及网格，每一项在 Rust 中都有对应的类型化方法。[滤镜与混合](./styling.md#滤镜与混合) 的平台限制对类名同样适用。
 
 ## 主题
 
@@ -284,7 +295,7 @@ view()
 | `shadow-<n>` | `shadow-<n>`，否则 `<n>` | `shadow` | `shadow-raised` |
 | `bg-<n>` | `background-image-<n>`，否则 `<n>` | `gradient` | `bg-hero` |
 | `(--name)`，Tailwind 4 的变量简写，以及 `(color:--name)`、`(length:--name)`、`(number:--name)`、`(family-name:--name)`、`(image:--name)` | `name` | 任意种类，在一个工具类可接受多种值时由提示标明；数值是以点为单位的长度，给 `scale`、`scale-x`、`scale-y` 时是倍数 | `bg-(--popover)`、`rounded-(--radius)`、`text-(length:--text-title)`、`ring-(length:--ring-width)`、`active:scale-(--press-scale)`、`font-(family-name:--font-mono)`、`bg-(image:--background-image-hero)` |
-| 任意值中的 `var(--name)`，也可跟在类型提示之后，即 Tailwind 4 简写的完整写法 | `name` | 与 `(--name)` 相同 | `rounded-[var(--radius)]`、`bg-[var(--primary)]`、`ring-[length:var(--ring-width)]` |
+| 任意值中的 `var(--name)`，也可跟在类型提示之后或用于长度 `calc()` 中，即 Tailwind 4 简写的完整写法 | `name` | 与 `(--name)` 相同；受限长度 `calc()` 支持两项长度的 `+` / `-`，或对长度连续乘/除无单位系数 | `rounded-[var(--radius)]`、`rounded-[calc(var(--radius)*0.8)]`、`text-[length:calc(var(--text-title)*14/13)]`、`bg-[var(--primary)]`、`ring-[length:var(--ring-width)]` |
 
 - **带不带前缀都可以。** `rounded-card` 读取数值 `radius-card`；在不使用 Tailwind 前缀命名 token 的主题中，读取数值
   `card`；两者都有时带前缀的优先。长度的单位是点；`(number:--name)` 传入不带单位的数值。

@@ -530,8 +530,13 @@ pub(crate) struct ComponentEl {
     pub(crate) on_event: Vec<Listener<dyn Any>>,
     /// Made by its registered type, not by `make` and `spec`
     /// ([`ComponentElement::by_name`]): the code of the component is only
-    /// what registers it (a web runtime's side module).
-    pub(crate) by_name: Option<std::any::TypeId>,
+    /// what registers it (a web runtime's side module). Its type
+    /// (`component_type_id`).
+    pub(crate) by_name: Option<fn() -> std::any::TypeId>,
+    /// Where it was built: the component reads the context of where it is
+    /// placed, then, for the types that one does not provide, this one's
+    /// (whichever component places it and whenever it is made).
+    pub(crate) caller: super::Owner,
 }
 
 impl Clone for ComponentEl {
@@ -543,6 +548,7 @@ impl Clone for ComponentEl {
             props: self.props.clone_box(),
             on_event: self.on_event.clone(),
             by_name: self.by_name,
+            caller: self.caller,
         }
     }
 }
@@ -776,6 +782,7 @@ crate::static_reactive!(AccessibilityState: AccessibilityState);
 crate::static_reactive!(EdgeInsets: EdgeInsets);
 crate::static_reactive!(Style: Style);
 crate::static_reactive!(PointerEvents: PointerEvents);
+crate::static_reactive!(crate::Cursor: crate::Cursor);
 crate::static_reactive!(KeyCapture: KeyCapture);
 
 /// A bound part of an element's props.
@@ -1782,21 +1789,19 @@ pub trait Accessible: Element {
         self
     }
 
-    /// The element whose content it controls, for assistive technologies
-    /// (TS: `accessibilityControls`; ARIA's `aria-controls`): a combo
-    /// box field's listbox. `None` names none.
-    fn accessibility_controls(
-        mut self,
-        target: impl IntoReactive<Option<super::ElementRef>>,
-    ) -> Self {
+    /// The element or elements whose contents it controls, in reading order
+    /// (TS: `accessibilityControls`; ARIA's `aria-controls`): a combo box
+    /// field's listbox, or a disclosure button's direct rows. Accepts a
+    /// single [`ElementRef`], an `Option<ElementRef>`, or a list (`Vec`,
+    /// array, slice), statically or reactively; `None` or an empty list
+    /// names none.
+    fn accessibility_controls(mut self, targets: impl IntoReactive<super::ElementTargets>) -> Self {
         self.node()
-            .bind_attr(target, |a, target: Option<super::ElementRef>| {
+            .bind_attr(targets, |a, targets: super::ElementTargets| {
                 super::host::set_in(
                     &mut a.props,
-                    Prop::Accessibility(AccessibilityProp::Controls(
-                        target.and_then(|t| t.element_target()),
-                    )),
-                )
+                    Prop::Accessibility(AccessibilityProp::Controls(targets.0)),
+                );
             });
         self
     }
@@ -2092,8 +2097,10 @@ pub trait Interactive: Element {
     /// enabled listening ancestors within the native window; named
     /// shortcuts keep their priority.
     ///
-    /// A focused native input reports none, to itself or around it: it
-    /// keeps the keys that edit it, as its input method composes from them.
+    /// A focused native input reports only the keys it does not use (a
+    /// function key, or Tab on a single-line input), to itself and around
+    /// it, so a capture rule around it can take them: it keeps the keys
+    /// that edit it, as its input method composes from them.
     /// A component that types into a hidden input binds the keys it reacts
     /// to while that input has the focus ([`on_key_with`](crate::element::on_key_with)
     /// with `for_focus`), as `nsh-base`'s `Terminal` does, and an input's
@@ -2114,8 +2121,8 @@ pub trait Interactive: Element {
     /// [`Lifecycle::Active`](crate::platform::Lifecycle::Active), the view
     /// loses the focus, or the app opens a menu or an alert while a key is
     /// held, treat the keys held as released (a hold's timer ends there
-    /// too). A focused native input reports none, as with
-    /// [`Self::on_key_down`].
+    /// too). A focused native input reports only the keys it lets
+    /// through, as with [`Self::on_key_down`].
     fn on_key_up<M>(self, listener: impl IntoListener<KeyEvent, M>) -> Self {
         self.on(
             EventKind::KeyUp,
@@ -3471,6 +3478,7 @@ impl<C: Component> ComponentElement<C> {
             props: Box::new(props),
             on_event: Vec::new(),
             by_name: None,
+            caller: super::Owner::current_or_detached(),
         });
         Self {
             node,
@@ -3502,7 +3510,8 @@ impl<C: Component> ComponentElement<C> {
             spec: super::component::missing_spec,
             props: Box::new(props),
             on_event: Vec::new(),
-            by_name: Some(std::any::TypeId::of::<C>()),
+            by_name: Some(super::component::component_type_id::<C>),
+            caller: super::Owner::current_or_detached(),
         });
         Self {
             node,
@@ -3855,14 +3864,12 @@ pub trait ComponentBuilder: Element {
         self
     }
 
-    /// The element whose content its root controls, for assistive
-    /// technologies, as [`Accessible::accessibility_controls`]: a field's
-    /// listbox. `None` gives none: the root's own stays.
-    fn accessibility_controls(
-        mut self,
-        target: impl IntoReactive<Option<super::ElementRef>>,
-    ) -> Self {
-        give_host(self.node(), |n| n.accessibility_controls(target));
+    /// The element or elements whose contents its root controls, for
+    /// assistive technologies, as [`Accessible::accessibility_controls`]:
+    /// a field's listbox, or a disclosure button's direct rows. `None` or
+    /// an empty list gives none: the root's own stays.
+    fn accessibility_controls(mut self, targets: impl IntoReactive<super::ElementTargets>) -> Self {
+        give_host(self.node(), |n| n.accessibility_controls(targets));
         self
     }
 

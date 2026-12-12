@@ -30,7 +30,7 @@ mod utilities;
 
 use std::{rc::Rc, sync::Arc};
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 use self::utilities::Parts;
 pub use self::{
@@ -284,7 +284,7 @@ pub(crate) struct Condition {
     /// `data-*` attributes the group of [`Condition::group`] must have
     /// (`group-data-<name>:`).
     group_data: Vec<Box<str>>,
-    /// Allowed [`position`] bits (any of them).
+    /// Required [`position`] bits (all of them).
     position: u8,
     /// Applies to an input's placeholder.
     placeholder: bool,
@@ -312,7 +312,7 @@ impl Condition {
         {
             return false;
         }
-        if self.position != 0 && cx.position & self.position == 0 {
+        if cx.position & self.position != self.position {
             return false;
         }
         if !self.data.iter().all(|d| (data.data)(None, d)) {
@@ -340,7 +340,7 @@ impl Condition {
 
     /// Applies to a pseudo-element (`placeholder:`, `selection:`): only
     /// its color is read.
-    fn pseudo(&self) -> bool {
+    pub(super) fn pseudo(&self) -> bool {
         self.placeholder || self.selection
     }
 
@@ -348,7 +348,7 @@ impl Condition {
     /// text color (`placeholder:text-*`), the selection's background, its
     /// highlight (`selection:bg-*`). `None`: the rule sets something else,
     /// which NSH has no native counterpart for.
-    fn pseudo_color(&self, decls: &[Decl]) -> Option<Color> {
+    pub(super) fn pseudo_color(&self, decls: &[Decl]) -> Option<Color> {
         match decls {
             [decl] if self.placeholder => decl.text_color(),
             [decl] if self.selection => decl.background_color(),
@@ -730,6 +730,10 @@ pub struct ClassList {
     flags: u8,
     /// The view is a `group` (`""`) or named groups (`group/item`).
     groups: Vec<Box<str>>,
+    /// The groups its `group-*:` variants read ([`GroupRead`]), one entry
+    /// per name: a group's state change restyles only the views that read
+    /// the bits it changed.
+    group_reads: Vec<GroupRead>,
     /// The view is an `@container` (`""`) or named ones
     /// (`@container/sidebar`).
     containers: Vec<Box<str>>,
@@ -737,6 +741,19 @@ pub struct ClassList {
     unknown: Vec<Box<str>>,
     /// The design tokens its rules read ([`theme::token_key`]), each once.
     tokens: Vec<u64>,
+}
+
+/// What a view's `group-*:` variants read of the nearest ancestor group
+/// named [`GroupRead::name`] ([`ClassList::group_reads`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct GroupRead {
+    /// The group's name (`""`: an unnamed `group`).
+    pub(crate) name: Box<str>,
+    /// The [`state`] bits its variants require (`group-hover/<name>:`).
+    pub(crate) states: u16,
+    /// Its variants read the group's `data-*` attributes
+    /// (`group-data-<name>/<group>:`).
+    pub(crate) data: bool,
 }
 
 /// Interaction states do not match a disabled view.
@@ -796,6 +813,11 @@ impl ClassList {
     /// Group names this view defines (`""`: an unnamed `group`).
     pub fn groups(&self) -> &[Box<str>] {
         &self.groups
+    }
+
+    /// What this view's `group-*:` variants read, by group name.
+    pub(crate) fn group_reads(&self) -> &[GroupRead] {
+        &self.group_reads
     }
 
     /// Container names this view defines (`""`: an unnamed `@container`):
@@ -1062,6 +1084,20 @@ impl ClassList {
     fn add(&mut self, rule: Rule) {
         let rule = normalized(rule);
         self.deps |= rule.cond.deps();
+        if let Some((name, states)) = &rule.cond.group {
+            let data = !rule.cond.group_data.is_empty();
+            match self.group_reads.iter_mut().find(|r| r.name == *name) {
+                Some(read) => {
+                    read.states |= states;
+                    read.data |= data;
+                }
+                None => self.group_reads.push(GroupRead {
+                    name: name.clone(),
+                    states: *states,
+                    data,
+                }),
+            }
+        }
         self.tracked |= rule.cond.states & !(state::DISABLED | state::ACCESSIBILITY);
         if rule.cond.states & state::FOCUS_WITHIN != 0 {
             self.tracked |= state::FOCUS_WITHIN;
@@ -1127,13 +1163,26 @@ pub(crate) enum TokenChange {
     All,
 }
 
-/// The greatest number of parsed class tokens kept before the cache is cleared.
+/// The greatest number of parsed class tokens kept before evicting the
+/// least-recently-used entry.
 const TOKEN_CACHE: usize = 4096;
 
+/// The greatest number of parsed class strings kept before evicting the
+/// least-recently-used entry.
+const CLASS_CACHE: usize = 4096;
+
 /// Parsed class tokens shared by class strings of one engine.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct TokenCache {
-    entries: FxHashMap<Box<str>, CachedToken>,
+    entries: crate::lru::LruCache<std::rc::Rc<str>, CachedToken>,
+}
+
+impl Default for TokenCache {
+    fn default() -> Self {
+        Self {
+            entries: crate::lru::LruCache::new(TOKEN_CACHE),
+        }
+    }
 }
 
 /// A parsed class token, with the design tokens it read
@@ -1161,11 +1210,8 @@ impl TokenCache {
         let mut own = Vec::new();
         let parsed = parse_token(theme, token, &mut own);
         add(&own);
-        if self.entries.len() >= TOKEN_CACHE {
-            self.entries.clear();
-        }
         self.entries.insert(
-            token.into(),
+            std::rc::Rc::from(token),
             CachedToken {
                 parsed: parsed.clone(),
                 read: own.into(),
@@ -1185,11 +1231,21 @@ impl TokenCache {
 }
 
 /// The class cache and theme of one engine.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Tailwind {
     theme: Theme,
-    cache: FxHashMap<Box<str>, std::rc::Rc<ClassList>>,
+    cache: crate::lru::LruCache<std::rc::Rc<str>, std::rc::Rc<ClassList>>,
     token_cache: TokenCache,
+}
+
+impl Default for Tailwind {
+    fn default() -> Self {
+        Self {
+            theme: Theme::default(),
+            cache: crate::lru::LruCache::new(CLASS_CACHE),
+            token_cache: TokenCache::default(),
+        }
+    }
 }
 
 impl Tailwind {
@@ -1275,12 +1331,11 @@ impl Tailwind {
             classes,
             &mut self.token_cache,
         ));
-        // Class strings are static in practice; a bound keeps generated
-        // ones (`w-[${n}px]`) from growing the cache forever.
-        if self.cache.len() >= 4096 {
-            self.cache.clear();
-        }
-        self.cache.insert(classes.into(), parsed.clone());
+        // Class strings are static in practice; a bounded LRU keeps generated
+        // ones (`w-[${n}px]`) from growing the cache forever without dropping
+        // hot entries.
+        self.cache
+            .insert(std::rc::Rc::from(classes), parsed.clone());
         (parsed, true)
     }
 }
@@ -1288,6 +1343,35 @@ impl Tailwind {
 /// Parses a class string.
 pub fn parse(theme: &Theme, classes: &str) -> ClassList {
     parse_tokens(classes, |token, read| parse_token(theme, token, read))
+}
+
+/// Whether `class` is a syntactically valid Tailwind utility reading a runtime
+/// design token (`(--<name>)`, `(<hint>:--<name>)`, or `[...var(--<name>)...]`),
+/// with valid variants, utility prefix, hint, modifier, and pseudo-element rules.
+///
+/// Intended for static build-time checking when no token table is loaded
+/// (`!theme.has_tokens()`).
+pub fn is_valid_deferred_token_class(theme: &Theme, class: &str) -> bool {
+    if class.is_empty() || class.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let split = split_variants(class);
+    let mut utility = split.utility;
+    if let Some(u) = utility.strip_prefix('!') {
+        utility = u;
+    } else if let Some(u) = utility.strip_suffix('!') {
+        utility = u;
+    }
+    if !utility.contains('(') {
+        return false;
+    }
+    let mut cond = Condition::default();
+    for v in split.variants {
+        if variant(theme, v, &mut cond).is_none() {
+            return false;
+        }
+    }
+    theme::is_valid_deferred_variable_utility(theme, utility, &cond)
 }
 
 /// [`parse`] with its tokens shared through `cache`.

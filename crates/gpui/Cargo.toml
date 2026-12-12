@@ -13,7 +13,7 @@ members = ["nsh-platform-gpui", "nsh-gpui-host", "nsh-platform-tizen"]
 default-members = ["nsh-platform-gpui", "nsh-gpui-host"]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 license = "Apache-2.0"
 homepage = "https://nsh.dev"
@@ -34,17 +34,17 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_vendor, values("tiz
 
 [workspace.dependencies]
 # nsh's crates, from the main workspace.
-nsh-core = { version = "0.8.0", path = "../nsh-core" }
-nsh-dev = { version = "0.8.0", path = "../nsh-dev" }
-nsh-testing = { version = "0.8.0", path = "../nsh-testing", default-features = false }
-nsh-engine = { version = "0.8.0", path = "../nsh-engine", default-features = false }
-nsh-base = { version = "0.8.0", path = "../nsh-base", default-features = false }
+nsh-core = { version = "0.9.0", path = "../nsh-core" }
+nsh-dev = { version = "0.9.0", path = "../nsh-dev" }
+nsh-testing = { version = "0.9.0", path = "../nsh-testing", default-features = false }
+nsh-engine = { version = "0.9.0", path = "../nsh-engine", default-features = false }
+nsh-base = { version = "0.9.0", path = "../nsh-base", default-features = false }
 # The JSX compiler alone (tests compile their apps).
-nsh-bundler = { version = "0.8.0", path = "../nsh-bundler", default-features = false }
+nsh-bundler = { version = "0.9.0", path = "../nsh-bundler", default-features = false }
 # The backend itself. Its shader views render through `nsh-engine`'s `shader`
 # feature, on the main workspace's wgpu (30), the version gpui-fast draws with,
 # so this lockfile holds one wgpu and one naga.
-nsh-platform-gpui = { version = "0.8.0", path = "nsh-platform-gpui", default-features = false }
+nsh-platform-gpui = { version = "0.9.0", path = "nsh-platform-gpui", default-features = false }
 
 # Samsung TVs: GPUI's Tizen platform and its bindings to the Tizen C APIs
 # (dXn.GpuiTizen), by commit until they are published (`docs/dev/tizen.md`).
@@ -52,8 +52,8 @@ nsh-platform-gpui = { version = "0.8.0", path = "nsh-platform-gpui", default-fea
 # `rev` and takes it from there, so dXn.GpuiTizen is published before an NSH
 # release with a crate that depends on it. TV builds take gpui-fast and wgpu
 # from their forks (`[patch.crates-io]` below).
-dxn_gpui_tizen = { version = "0.1.0", git = "https://github.com/dXnSix/dXn.GpuiTizen", rev = "7ac6b53a596e6c535cc6ad7af9d103d2ed1f3745" }
-dxn_gpui_tizen_sys = { version = "0.1.0", git = "https://github.com/dXnSix/dXn.GpuiTizen", rev = "7ac6b53a596e6c535cc6ad7af9d103d2ed1f3745" }
+dxn_gpui_tizen = { version = "0.1.0", git = "https://github.com/dXnSix/dXn.GpuiTizen", rev = "784f813fd8cc0b7319d754d7f13a08f71aa8d3c7" }
+dxn_gpui_tizen_sys = { version = "0.1.0", git = "https://github.com/dXnSix/dXn.GpuiTizen", rev = "784f813fd8cc0b7319d754d7f13a08f71aa8d3c7" }
 # Freeing the C strings the Tizen APIs return.
 libc = "0.2"
 
@@ -74,8 +74,8 @@ futures-channel = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # GPUI Fast (Zed's GPUI with retained rendering), the renderer; the published
 # crates under GPUI's library names, as GPUI Kit apps use them.
-gpui = { package = "gpui-fast", version = "0.1.19", default-features = false, features = ["font-kit", "wayland", "x11"] }
-gpui_platform = { package = "gpui-fast-platform", version = "0.1.19", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui = { package = "gpui-fast", version = "0.1.22", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.22", default-features = false, features = ["font-kit", "wayland", "x11"] }
 # Tests check the accessibility tree as the platforms' adapters do (the
 # version GPUI's adapters use).
 accesskit_consumer = "0.38"
@@ -147,9 +147,12 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.regex-syntax]
 opt-level = 3
+# The Editor's search (`regex`'s engine reading its rope).
+[profile.dev.package.regex-cursor]
+opt-level = 3
 
 # The renderer changes dXn.GpuiTizen builds on, until gpui-fast and wgpu release
-# them: all ten `gpui-fast-*` crates from the gpui-fast fork's `tizen-release`
+# them: all eleven `gpui-fast-*` crates from the gpui-fast fork's `tizen-release`
 # and the wgpu stack from the wgpu fork's `v30-tizen`, the same set as
 # dXn.GpuiTizen's own `Cargo.toml` (`docs/dev/tizen.md`). Dropped, with the
 # git dependencies above, once both are published.
@@ -158,6 +161,7 @@ gpui-fast-scheduler = { git = "https://github.com/dXnSix/gpui-fast", branch = "t
 gpui-fast-macros = { git = "https://github.com/dXnSix/gpui-fast", branch = "tizen-release" }
 gpui-fast = { git = "https://github.com/dXnSix/gpui-fast", branch = "tizen-release" }
 gpui-fast-apple = { git = "https://github.com/dXnSix/gpui-fast", branch = "tizen-release" }
+gpui-fast-d3d11 = { git = "https://github.com/dXnSix/gpui-fast", branch = "tizen-release" }
 gpui-fast-wgpu = { git = "https://github.com/dXnSix/gpui-fast", branch = "tizen-release" }
 gpui-fast-macos = { git = "https://github.com/dXnSix/gpui-fast", branch = "tizen-release" }
 gpui-fast-linux = { git = "https://github.com/dXnSix/gpui-fast", branch = "tizen-release" }

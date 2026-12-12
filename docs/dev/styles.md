@@ -31,7 +31,7 @@
   `InputStyle`), `selectionColor` (inputs and selectable texts), `tintColor` (`<Image>`; class `tint-*`),
   `borderCurve` (`continuous` corners, class `corner-squircle`; the web draws them with CSS `corner-shape: superellipse()` fitted to the native curve, where the browser has it), `glassEffect` (Apple's
   Liquid Glass on iOS 26 / macOS 26, the `backdropFilter` elsewhere; classes `glass`, `glass-clear`, `glass-none`), `glassTintColor` (the tint of that
-  glass on iOS 26 and macOS 26), `writingDirection` (a text's base direction, from
+  glass on iOS 26 and macOS 26), `glassEffect`'s `interactive` word (`"regular interactive"`, `Glass` in `effects.rs`: interactive Liquid Glass on iOS 26 and macOS 27 and later, kept in `ViewStyle::glass_interactive`; clips content to the glass shape regardless of `overflow`), `writingDirection` (a text's base direction, from
   its content by default as the platforms' text views do, beside `direction`, the layout's; classes `writing-auto`,
   `writing-ltr`, `writing-rtl`), `textAlignVertical` (where
   text shorter than its `<Text>` box sits; classes `text-valign-auto`, `text-valign-top`, `text-valign-center`,
@@ -104,7 +104,9 @@
   the same way (`Interactive::project_group_active(group)`, `Prop::ProjectedActive`): the control is a group of an
   NSH name (`Switch`'s `nsh-switch`), so the platform reports its press, and the part's `active:` classes and active
   style apply while that group is pressed, besides the part's own press (`classes::styled_states`); a press change of
-  the group restyles those parts in its `restyle_subtree` walk (`group_press_changed`). They change as for any other
+  the group restyles those parts with its other readers (`restyle_group_readers`, `group_press_changed`). A group's
+  change restyles only the nodes inside it that read the group name and state bits that changed, and walks only the
+  subtrees that hold such readers. The parts change as for any other
   state: a transform animates with `transition-*`, a width at once, so a thumb that stretches smoothly scales
   (`origin-left active:scale-x-125` with `transition-transform`). `focus-within:` (and
   `focusWithinStyle`, `.focus_within(..)`) is the core's: the platforms report `FOCUSED` for whatever view the
@@ -156,7 +158,10 @@
   a length in pixels (`[12px]`), except to the utilities that take a factor (`scale-*`, `takes_factor`) and after a
   `number:` hint, where it stays bare (`scale-(--press)` is `scale-[0.97]`). A `var(--name)` inside an arbitrary
   value is replaced the same way (`rounded-[var(--radius)]` is `rounded-[12px]`); other functions there stay as
-  written. When the design
+  written, and arbitrary lengths accept a restricted `calc()` (either `length + length` / `length - length` in `px` /
+  `rem` / `pt`, or a length scaled by unitless `*` / `/` factors, with or without `_` spaces around operators:
+  `rounded-[calc(var(--radius)*0.8)]`, `text-[length:calc(var(--text-ui)*14/13)]`; `calc(env(...))` on spacing
+  utilities keeps its own path). When the design
   tokens the app draws with change (a theme action resolved by `Core::install_theme`: another document, a pick, the
   app's or the host's patch), `Core::class_tokens_changed` drops the cached strings that read a token whose value
   changed (`ClassTokens::changed`), and resolves their nodes (and the app's classes
@@ -166,8 +171,12 @@
   inherited `currentColor`): its layout, view, text, paint and node-prop records are `Rc`s installed by pointer
   through the same `Core::install_style` as a node's own style. A node whose style reads more than that (an inline
   style, `group-*`, `data-*`, `ch`, a `space-*` parent, `env()`, insets, an input) resolves alone. A theme or platform
-  change clears the cache; a token change drops the entries reading a changed token. `nsh build` / `nsh dev` warn about unknown static classes in app code (`file:line:col:
-  unknown class '...'`, target `nsh::build`); the core logs each unknown class once at run time. Settings
+  change clears the cache; a token change drops the entries reading a changed token. `nsh check`, `nsh build` / `nsh dev` warn about unknown static classes in app code (`file:line:col:
+  unknown class '...'`, target `nsh::build`); when no build-time token table is loaded on the theme
+  (`!theme.has_tokens()`), variable-syntax token classes (`(--...)`, `(<hint>:--...)`, `[var(--...)]`)
+  are checked syntactically against variants, utilities, type hints, modifiers and pseudo-element rules
+  (`nsh_core::tailwind::is_valid_deferred_token_class`), while themes with tokens loaded via
+  `Theme::set_tokens` check exact token existence. The core logs each unknown class once at run time. Settings
   that are props in React Native are style keys here, as in CSS (`numberOfLines`, `textOverflow`, `userSelect`,
   `pointerEvents`, `objectFit`; `line-clamp-*`, `truncate`, `text-ellipsis`, `select-*`, `pointer-events-*`,
   `object-*`), and the inline style wins over their classes as over any; `whitespace-nowrap` is class-only. `caret-*`,
@@ -206,7 +215,8 @@
   browsers' `:focus-visible`: the platforms report only how the user last gave input (`InputModality`: a key, or a
   pointer, pen or finger going down; `EngineControl::set_input_modality`), and the core decides (`classes.rs`
   `focus_shows`): an input that edits always shows its focus, any other view unless the last input was a pointer, so
-  Tab, a group's arrows and a shortcut show it, a press or a tap does not, a move the app makes (`focus()`, a calendar
+  Tab and a group's arrows show it, a press or a tap does not, a shortcut (a key held with Command, Control or Alt,
+  `Modifiers::holds_shortcut`) is not reported and leaves the last input as it was, a move the app makes (`focus()`, a calendar
   or a dialog opening) shows it after a key and not after a press, and a key typed while the focus does not show
   shows it. Apps read the same last input (`inputModality()`, Rust `input_modality()`). `focus:` is any focus. A part projected focused (`project_focused`: a tree's or a list's cursor, the
   control keeping the platform's focus) also shows `focus-visible:` while the focus shows, so on such a part
@@ -389,7 +399,7 @@
   the `transform`): a style's `scale` replaces a class's scale and leaves its rotation. The list keeps how many steps
   each property holds (`Pending::transform_counts`), so setting one moves the animated bindings of those after it.
   Applied right to left like CSS; Android has no skew, `zIndex` (stable order of the native views), `boxShadow`
-  (CSS's, the one shadow of styles, classes and typed styles alike; `effects.rs`), `tintColor` (images), `glassTintColor` (Liquid Glass), `objectPosition` (images: where the fitted image sits, CSS's `object-position`; `images.md`), `android={{ elevation }}` (a prop, not a style: Android's material shadow), `macos={{ backdrop }}` (a prop, not a style: macOS's `NSVisualEffectView` material, `MacOsBackdrop` in `effects.rs`: an explicit one selects the native view with no blur needed, and wins over `glassEffect` and `backdropFilter`; `None` keeps the fallback), `windows={{ backdrop }}` (a prop, not a style: the system's blur of what is behind a transparent window on Windows 11, `WindowsBackdrop` in `effects.rs`; `docs/dev/windows.md`), `transformOrigin` (keywords / percentages / lengths; iOS conjugates the matrix around it,
+  (CSS's, the one shadow of styles, classes and typed styles alike; `effects.rs`), `tintColor` (images), `glassTintColor` (Liquid Glass), `objectPosition` (images: where the fitted image sits, CSS's `object-position`; `images.md`), `imageRendering` (images: `auto` or `pixelated`, CSS's `image-rendering`; no Tailwind utility, as Tailwind has none; `images.md`), `android={{ elevation }}` (a prop, not a style: Android's material shadow), `macos={{ backdrop }}` (a prop, not a style: macOS's `NSVisualEffectView` material, `MacOsBackdrop` in `effects.rs`: an explicit one selects the native view with no blur needed, and wins over `glassEffect` and `backdropFilter`; `None` keeps the fallback), `windows={{ backdrop }}` (a prop, not a style: the system's blur of what is behind a transparent window on Windows 11, `WindowsBackdrop` in `effects.rs`; `docs/dev/windows.md`), `transformOrigin` (keywords / percentages / lengths; iOS conjugates the matrix around it,
   Android sets the pivot), `backfaceVisibility` (iOS `doubleSided`; Android hides the view while its rotations turn it away). `style` may be an array of styles merged left to right
   (falsy entries skipped), decoded in Rust. In one style object (an array is flattened into one, as React Native does) a
   longhand wins over its shorthand whatever the key order (`StylePatch::set`, `StyleKey::longhands`: border widths and

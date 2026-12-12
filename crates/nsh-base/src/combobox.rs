@@ -288,8 +288,9 @@ enum Opening {
 /// a title each, optionally disabled or in a section), typed into an input
 /// that filters them: typing, Down or Up, or a press on `triggerButton`
 /// opens the list, as a popup under the field and as wide as it on the
-/// desktops and as a sheet at the bottom on phones and tablets. The keys move the highlight (Up,
-/// Down, Home, End, Page Up and Down), Return or a press choose (with
+/// desktops and as a sheet at the bottom on phones and tablets. Up and Down move the
+/// highlight by one item, Page Up and Page Down by a page. Home and End stay with
+/// the focused input for text editing. Return or a press choose (with
 /// `multiple`, toggle and stay open), Cmd+Return confirms and closes,
 /// Escape, back and a press outside close it; with `cleanable` a button
 /// after the input clears the value, and `footer` shows below the rows. The value
@@ -308,6 +309,16 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     let open = OpenState::new(props.open, props.default_open);
     let value = ValueState::new(props.value, props.default_value);
     let current = computed(move || value.get());
+    let selected_set = computed(move || {
+        current.with(|values| {
+            (values.len() > 1).then(|| {
+                values
+                    .iter()
+                    .cloned()
+                    .collect::<rustc_hash::FxHashSet<SharedString>>()
+            })
+        })
+    });
     // The value as the user last left it: what toggles start from and what
     // closing confirms. The app's value reaches the props a turn after its
     // `onChange` handler set it; until then this is ahead of it, and a
@@ -417,10 +428,16 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
                 return;
             }
             let how = opening.replace(Opening::Press);
-            let selected = value.get_untracked();
+            let selected_values = value.get_untracked();
+            let selected_index = selected_set.get_untracked();
             lb.opened(|shown: &Shown, items: &[SelectItem]| {
                 let first = items.iter().enumerate().position(|(at, i)| {
-                    !i.disabled && selected.contains(&i.value) && shown.row_of(at).is_some()
+                    !i.disabled
+                        && match &selected_index {
+                            Some(set) => set.contains(&i.value),
+                            None => selected_values.contains(&i.value),
+                        }
+                        && shown.row_of(at).is_some()
                 });
                 first.or_else(|| match how {
                     Opening::Press => None,
@@ -491,7 +508,12 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
 
     let hooks = Hooks {
         open: Rc::new(move || open.get()),
-        selected: Rc::new(move |v| current.with(|c| c.contains(v))),
+        selected: Rc::new(move |v| {
+            selected_set.with(|set| match set {
+                Some(set) => set.contains(v),
+                None => current.with(|c| c.contains(v)),
+            })
+        }),
         choose,
         query_changed: Rc::new(move |query: &str| {
             cx.emit(ComboboxEvent::QueryChange(query.to_owned().into()));

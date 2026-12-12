@@ -36,14 +36,72 @@ const ICON_ID: u16 = 1;
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
 const RT_VERSION: u16 = 16;
+const RT_MANIFEST: u16 = 24;
 
 /// The id of the version resource: Explorer's Details tab, Task Manager's
 /// description and `(Get-Item app.exe).VersionInfo` read the first one.
 const VERSION_ID: u16 = 1;
 
+/// The id of the manifest resource (`CREATEPROCESS_MANIFEST_RESOURCE_ID`),
+/// the one the loader reads for the process.
+const MANIFEST_ID: u16 = 1;
+
+/// The manifest of a packaged runner: the Common-Controls 6.0 dependency
+/// and per-monitor v2 DPI awareness, which the runner asks for in code too
+/// (`SetProcessDpiAwarenessContext`), so the two agree. The development
+/// host links the same file (`crates/nsh-windows-host/windows.manifest`).
+const MANIFEST: &str = include_str!("windows.manifest");
+
 /// The sizes of the icon's images: the small and large icons at 100% to
 /// 200% scaling, and Explorer's largest view.
 const ICON_SIZES: [u32; 7] = [16, 20, 24, 32, 40, 48, 64];
+
+/// The DirectX Shader Compiler and its licences, which the runtime has
+/// next to its executables (`xtask dist`).
+const DXC_FILES: [&str; 4] = [
+    "dxcompiler.dll",
+    "dxcompiler.LICENSE-LLVM.txt",
+    "dxcompiler.LICENSE-MIT.txt",
+    "dxcompiler.LICENSE-MS.txt",
+];
+
+/// The runtime's `dxcompiler.dll` when the app keeps the `shader` feature:
+/// wgpu compiles a shader view's pipeline with it, next to the executable,
+/// about ten times faster than with Windows' own FXC (#4763). An app
+/// without shader views is packaged without it (22 MB). `None` also when
+/// the runtime has none (a checkout's, an older one): the app then
+/// compiles with FXC, as before.
+fn shader_compiler(
+    config: &AppConfig,
+    built: &crate::build::Built,
+    runner: &Path,
+) -> Option<std::path::PathBuf> {
+    let rust = crate::rust_app::current()
+        .map(|app| crate::rust_app::rust_code_use(&app))
+        .unwrap_or_default();
+    let shader = crate::native_features::choose(built.native_use.as_ref(), &config.features, &rust)
+        .into_iter()
+        .any(|c| c.feature == "shader" && c.keep);
+    if !shader {
+        return None;
+    }
+    let runtime_dir = |root: std::path::PathBuf| root.join(Platform::Windows.dir());
+    let found = [
+        runner.parent().map(Path::to_path_buf),
+        std::env::var_os("NSH_RUNTIME").map(|root| runtime_dir(root.into())),
+        runtime::cli_exe()
+            .ok()
+            .and_then(|exe| Some(runtime_dir(exe.parent()?.join("../runtime")))),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|dir| dir.join(DXC_FILES[0]))
+    .find(|dll| dll.is_file());
+    if found.is_none() {
+        ui::debug("the runtime has no dxcompiler.dll: shader views compile with FXC");
+    }
+    found
+}
 
 /// A directory `<out>/<name>`: the release runner as `<name>.exe` (the
 /// app's icon embedded), the bundle and assets in `nsh\` (where the runner
@@ -58,6 +116,7 @@ pub(crate) fn package(
     built: &crate::build::Built,
 ) -> anyhow::Result<()> {
     let mut runner = runtime::file(Platform::Windows, true)?;
+    let shader_compiler = shader_compiler(config, built, &runner);
     // A prebuilt runner with a link kit is linked again with only the
     // parts the app imports; a failure leaves the prebuilt one, with all.
     if crate::rust_app::current().is_none()
@@ -109,6 +168,15 @@ pub(crate) fn package(
     if runner.starts_with(options.out) {
         let _ = fs::remove_file(&runner);
     }
+    if let Some(dll) = &shader_compiler {
+        for name in DXC_FILES {
+            let from = dll.with_file_name(name);
+            if from.exists() {
+                fs::copy(&from, dir.join(name))
+                    .with_context(|| format!("copy {}", from.display()))?;
+            }
+        }
+    }
     // A Rust app has no bundle: the runner mounts its root.
     if !built.rust_root {
         fs::write(resources.join("bundle.nshc"), &built.bytecode)?;
@@ -133,6 +201,14 @@ pub(crate) fn package(
             config.build.unwrap_or(1),
         ),
     )];
+    // A manifest the app linked (a `build.rs` resource script) stays.
+    let has_manifest = fs::read(&exe)
+        .ok()
+        .and_then(|bytes| resource_types(&bytes))
+        .is_some_and(|types| types.contains(&RT_MANIFEST));
+    if !has_manifest {
+        embedded.push((RT_MANIFEST, MANIFEST_ID, MANIFEST.as_bytes().to_vec()));
+    }
     if let Some(icon) = config.icon(crate::package::PackageTarget::Windows) {
         let images = icon_images(icon)?;
         fs::write(resources.join("icon.ico"), icon_file(&images))?;
@@ -485,9 +561,43 @@ fn file_stem(name: &str) -> String {
     let stem = stem.trim_end_matches(['.', ' ']).trim_start();
     if stem.is_empty() {
         "App".to_owned()
+    } else if is_reserved_device(stem) {
+        format!("_{stem}")
     } else {
         stem.to_owned()
     }
+}
+
+/// Whether Windows treats `stem` as a device (`CON`, `NUL`, `COM1`, ...):
+/// the part before the first dot, ignoring case and trailing spaces, names
+/// the device whatever extension follows, so `NUL.exe` cannot be created.
+fn is_reserved_device(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem).trim_end_matches(' ');
+    let base = base.to_ascii_uppercase();
+    if matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    ["COM", "LPT"].iter().any(|prefix| {
+        base.strip_prefix(prefix).is_some_and(|digit| {
+            matches!(
+                digit,
+                "1" | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+                    | "\u{b9}"
+                    | "\u{b2}"
+                    | "\u{b3}"
+            )
+        })
+    })
 }
 
 /// The development host's arguments for the app `entry`: its name
@@ -795,12 +905,73 @@ fn set_resources(exe: &Path, resources: &[(u16, u16, Vec<u8>)]) -> anyhow::Resul
 /// executable with the default icon and no version, and its windows show
 /// `nsh\icon.ico`.
 #[cfg(not(windows))]
-fn set_resources(exe: &Path, _resources: &[(u16, u16, Vec<u8>)]) -> anyhow::Result<()> {
+fn set_resources(exe: &Path, resources: &[(u16, u16, Vec<u8>)]) -> anyhow::Result<()> {
+    // nsh can only write resources on Windows; the app may still have linked
+    // its own (a `build.rs` resource script), so warn only about what is missing.
+    let present = fs::read(exe)
+        .ok()
+        .and_then(|bytes| resource_types(&bytes))
+        .unwrap_or_default();
+    let missing =
+        |kind: u16| resources.iter().any(|(t, ..)| *t == kind) && !present.contains(&kind);
+    let icon = missing(RT_GROUP_ICON);
+    let version = missing(RT_VERSION);
+    let what = match (icon, version) {
+        (true, true) => "has the default icon and no version",
+        (true, false) => "has the default icon",
+        (false, true) => "has no version",
+        (false, false) => return Ok(()),
+    };
     ui::warn(format!(
-        "{} has the default icon and no version in Explorer: they are embedded when packaging on Windows (its windows and notifications show the app's icon)",
+        "{} {what} in Explorer: they are embedded when packaging on Windows (its windows and notifications show the app's icon)",
         ui::path(exe)
     ));
     Ok(())
+}
+
+/// The resource types in the root resource directory of the PE image `bytes`,
+/// or `None` when it is not a PE image nsh can read.
+fn resource_types(bytes: &[u8]) -> Option<Vec<u16>> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    if bytes.get(..2)? != b"MZ" {
+        return None;
+    }
+    let pe = u32_at(0x3c)? as usize;
+    if bytes.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let file_header = pe + 4;
+    let sections = u16_at(file_header + 2)? as usize;
+    let optional_size = u16_at(file_header + 16)? as usize;
+    let optional = file_header + 20;
+    // The data directories start at 96 (PE32) or 112 (PE32+); resources are the third.
+    let directories = match u16_at(optional)? {
+        0x10b => optional + 96,
+        0x20b => optional + 112,
+        _ => return None,
+    };
+    let rva = u32_at(directories + 2 * 8)?;
+    if rva == 0 {
+        return Some(Vec::new());
+    }
+    let table = optional + optional_size;
+    let offset = (0..sections).find_map(|index| {
+        let section = table + index * 40;
+        let size = u32_at(section + 8)?.max(u32_at(section + 16)?);
+        let address = u32_at(section + 12)?;
+        let raw = u32_at(section + 20)?;
+        (rva >= address && rva < address.checked_add(size)?)
+            .then(|| raw as usize + (rva - address) as usize)
+    })?;
+    let named = u16_at(offset + 12)? as usize;
+    let ids = u16_at(offset + 14)? as usize;
+    (named..named + ids)
+        .map(|index| {
+            let id = u32_at(offset + 16 + index * 8)?;
+            Some(id as u16)
+        })
+        .collect()
 }
 
 /// Zips `dir` into `archive`, its entries under `<root>/`.
@@ -845,6 +1016,56 @@ fn update_platform() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A minimal PE32+ image with one `.rsrc` section whose root directory
+    /// lists `types`.
+    fn pe_with_resources(types: &[u16]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x400];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let file_header = 0x84;
+        bytes[file_header + 2..file_header + 4].copy_from_slice(&1u16.to_le_bytes());
+        bytes[file_header + 16..file_header + 18].copy_from_slice(&240u16.to_le_bytes());
+        let optional = file_header + 20;
+        bytes[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        let resource_directory = optional + 112 + 16;
+        bytes[resource_directory..resource_directory + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        let section = optional + 240;
+        bytes[section..section + 5].copy_from_slice(b".rsrc");
+        bytes[section + 8..section + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[section + 16..section + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[section + 20..section + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        let root = 0x200;
+        bytes[root + 14..root + 16].copy_from_slice(&(types.len() as u16).to_le_bytes());
+        for (index, kind) in types.iter().enumerate() {
+            let entry = root + 16 + index * 8;
+            bytes[entry..entry + 4].copy_from_slice(&u32::from(*kind).to_le_bytes());
+        }
+        bytes
+    }
+
+    /// An executable that linked its own icon and version (a `build.rs`
+    /// resource script) is not reported as missing them (#5175).
+    #[test]
+    fn reads_resource_types_of_an_executable() {
+        assert_eq!(
+            resource_types(&pe_with_resources(&[RT_ICON, RT_GROUP_ICON, RT_VERSION])),
+            Some(vec![RT_ICON, RT_GROUP_ICON, RT_VERSION])
+        );
+        assert_eq!(resource_types(&pe_with_resources(&[])), Some(vec![]));
+        assert_eq!(resource_types(b"not an executable"), None);
+    }
+
+    /// The runner's manifest asks for the themed common controls and the
+    /// DPI awareness the runner sets in code.
+    #[test]
+    fn the_manifest_asks_for_common_controls_and_per_monitor_dpi() {
+        assert!(MANIFEST.contains("Microsoft.Windows.Common-Controls"));
+        assert!(MANIFEST.contains("6.0.0.0"));
+        assert!(MANIFEST.contains(">PerMonitorV2</dpiAwareness>"));
+    }
 
     /// A package cross-built on Linux or macOS is the update of Windows, not
     /// of the machine that built it.
@@ -990,6 +1211,13 @@ mod tests {
         assert_eq!(file_stem("A/B: C?"), "AB C");
         assert_eq!(file_stem("Dots..."), "Dots");
         assert_eq!(file_stem("<>"), "App");
+        // A device name cannot be a file name, `.exe` or not.
+        assert_eq!(file_stem("NUL"), "_NUL");
+        assert_eq!(file_stem("con"), "_con");
+        assert_eq!(file_stem("Com1"), "_Com1");
+        assert_eq!(file_stem("aux.v2"), "_aux.v2");
+        assert_eq!(file_stem("Console"), "Console");
+        assert_eq!(file_stem("COM10"), "COM10");
     }
 
     #[test]

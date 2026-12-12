@@ -3568,7 +3568,7 @@
 		"tv"
 	]);
 	function createDom(invoke, values, reactive, live, wake) {
-		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), heldProps = /* @__PURE__ */ new WeakMap();
+		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), heldProps = /* @__PURE__ */ new WeakMap(), platformKeys = /* @__PURE__ */ new WeakMap();
 		let touches, measure, hot, platform, base;
 		const prototype = Object.create(null);
 		for (const name of [
@@ -3691,6 +3691,8 @@
 		};
 		const prop = (node, name, value) => {
 			if (name === "children") return;
+			const shadowed = platformKeys.get(node);
+			if (shadowed?.has(name)) shadowed.set(name, true);
 			if (touches?.isProp(name)) {
 				touches.set(node, name, value, owners.get(node));
 				return;
@@ -3738,21 +3740,39 @@
 			const previous = heldProps.get(node)?.get(name);
 			hold(node, name, value);
 			if (!(name === "desktop" ? platform?.desktop : name === "tv" ? platform?.tv : name === platform?.os)) return;
-			const set = (key, value) => prop(node, name === "windows" ? `windows.${key}` : key, value);
+			let keys = platformKeys.get(node);
+			if (!keys) platformKeys.set(node, keys = /* @__PURE__ */ new Map());
+			const old = previous !== null && typeof previous === "object" ? previous : {};
+			const set = (key, value) => {
+				const full = name === "windows" ? `windows.${key}` : key;
+				if (Object.hasOwn(old, key) && old[key] === value && keys.get(full) === false && !(key === "tooltip" && typeof value === "function")) return;
+				prop(node, full, value);
+				if (value === void 0) keys.delete(full);
+				else keys.set(full, false);
+			};
 			const next = value !== null && typeof value === "object" ? value : {};
-			if (previous !== null && typeof previous === "object") {
-				for (const key of Object.keys(previous)) if (!Object.hasOwn(next, key)) set(key, void 0);
-			}
+			for (const key of Object.keys(old)) if (!Object.hasOwn(next, key)) set(key, void 0);
 			for (const key of Object.keys(next)) set(key, next[key]);
 		};
 		const dynamic = (value, depth = 0) => typeof value === "function" || depth < 64 && Array.isArray(value) && value.some((item) => dynamic(item, depth + 1));
 		const itemEquals = (a, b) => !Array.isArray(a) && Object.is(a, b);
+		const owned = /* @__PURE__ */ new WeakSet();
 		const memoize = (value, depth = 0) => {
-			if (typeof value === "function") return itemMemo(value);
+			if (typeof value === "function") return owned.has(value) ? value : itemMemo(value);
 			if (depth < 64 && Array.isArray(value) && dynamic(value, depth)) return value.map((item) => memoize(item, depth + 1));
 			return value;
 		};
 		const itemMemo = (fn) => reactive.computed(() => memoize(fn()), { equals: itemEquals });
+		const own = (value, depth = 0) => {
+			if (typeof value === "function") {
+				if (owned.has(value)) return value;
+				const memo = itemMemo(value);
+				owned.add(memo);
+				return memo;
+			}
+			if (depth < 64 && Array.isArray(value) && dynamic(value, depth)) return value.map((item) => own(item, depth + 1));
+			return value;
+		};
 		const insert = (parent, value, before = null) => {
 			let previous = [];
 			const show = (value) => {
@@ -3808,6 +3828,17 @@
 			devSource?.made(node, anchor, delta, column);
 			return node;
 		};
+		const template = (desc) => ({ desc });
+		const make = (desc) => {
+			if (typeof desc === "string") return call(301, [desc]);
+			const node = call(300, [desc[0]]);
+			const props = desc[1];
+			if (props) for (const name of Object.keys(props)) prop(node, name, props[name]);
+			const children = desc.slice(2).map(make);
+			for (const child of children) append(node, child);
+			return node;
+		};
+		const clone = (t) => make(t.desc);
 		const cond = (when, then, otherwise) => {
 			const condition = reactive.computed(() => Boolean(when()));
 			return reactive.computed(() => {
@@ -3826,7 +3857,7 @@
 							item,
 							index,
 							dispose,
-							output: render(item, index)
+							output: own(render(item, index))
 						};
 					} catch (error) {
 						dispose();
@@ -3934,7 +3965,9 @@
 				spread,
 				metaUrl: (path) => new URL(path, base ?? document.baseURI).href,
 				ref,
-				anchor: (module, statement, line) => devSource ? devSource.anchor(module, statement, line) : 0
+				anchor: (module, statement, line) => devSource ? devSource.anchor(module, statement, line) : 0,
+				template,
+				clone
 			},
 			mount(App, props) {
 				const kept = hot?.reuse(App, props);
@@ -4090,18 +4123,19 @@
 			children(id, wanted) {
 				state(id)?.lazy.set(wanted);
 			},
-			render(id, prop, key, value, spread, func) {
+			render(id, prop, key, value, spread, inline, func) {
 				const current = state(id);
 				if (!current) return;
+				const isInline = Boolean(inline);
 				const held = typeof func === "function" ? current.renders.get(prop)?.get(key) : void 0;
-				if (held?.value) return held.value.set(value);
+				if (held?.value && held.inline === isInline) return held.value.set(value);
 				reactive.runWithOwner(current.owner, () => reactive.protect(() => {
 					this.unrender(id, prop, key);
 					const render = typeof func === "function" ? func : current.props[prop];
 					if (typeof render !== "function") return;
 					return reactive.root((dispose) => {
 						const signal = typeof func === "function" ? reactive.signal(value) : void 0;
-						const holder = dom.rt.element("view");
+						const holder = dom.rt.element(isInline ? "text" : "view");
 						dom.rt.prop(holder, "componentRender", `${prop}\x1f${key}`);
 						try {
 							dom.rt.insert(holder, reactive.untracked(() => signal ? render(propsOf(signal)) : spread ? render(...value) : render(value)));
@@ -4115,7 +4149,8 @@
 						entries.set(key, {
 							holder,
 							dispose,
-							value: signal
+							value: signal,
+							inline: isInline
 						});
 					});
 				}));
@@ -5653,6 +5688,7 @@
 				duration: .25
 			},
 			colorScheme: "light",
+			accentColor: null,
 			fontScale: 1,
 			pixelRatio: 1,
 			locale: "en-US",
@@ -5774,6 +5810,10 @@
 			windowSize: () => fields.window(),
 			colorScheme: () => shownScheme(),
 			setColorScheme,
+			accentColor: () => {
+				const accent = fields.accentColor();
+				return accent ? accent[fields.colorScheme()] : null;
+			},
 			reservedRegions: () => fields.reservedRegions(),
 			fontScale: () => fields.fontScale(),
 			pixelRatio: () => fields.pixelRatio(),

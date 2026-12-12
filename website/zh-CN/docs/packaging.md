@@ -742,6 +742,8 @@ nsh package --target windows --format msix --sign cert.pfx  # 签名后可在 St
 
 `--format msix` 额外写出 `.nsh\out\<Name>.msix`：打包目录加上 `AppxManifest.xml`（full-trust 桌面应用）、由应用图标生成的 logo 和 block map。不需要 Windows SDK，Linux 和 macOS 的 CI 也能生成。包标识来自 `nsh.json` 的 `windows`：`identityName`、`publisher`、`publisherDisplayName`，前两项从 Partner Center 的 Product identity 复制（默认分别为应用 id 与 `CN=<name>`）。版本号为 `version` 加第四位 0。Store 会自行签名，用 `nsh publish windows` 提交未签名的包即可（见[发布](./publish.md#publish-to-the-microsoft-store)）；Store 之外分发需 `--sign <cert.pfx>`（Windows 上用 `signtool`，其他系统用 `osslsigncode` 2.6+，密码放在 `NSH_WINDOWS_CERT_PASSWORD`），证书主题必须等于 `windows.publisher`。
 
+清单会声明应用的 URL scheme（`"schemes"`，见 [UrlScheme](../modules/nsh.md#urlscheme)）和文件类型（`"fileTypes"`，见[打开文件](../modules/nsh-desktop.md#打开文件)），因此链接和文件打开已安装的 MSIX 包，与打开从 `.zip` 或安装程序安装的应用相同。MSIX 中的 scheme 为 2 到 39 个字符。文件扩展名只由第一个列出它的类型声明一次，且只能是单段扩展名（`tgz`，而非 `tar.gz`）；`nsh package` 会对省略的扩展名给出警告。
+
 ### 签名与分发
 
 `nsh package --target windows` 写出直接下载发布所需的一切：应用目录、它的 `.zip`，以及用 Inno Setup 构建的按用户安装的安装程序。你用自己的代码签名证书签名可执行文件，再上传到你的网站或 GitHub Release；[应用更新](./app-updates.md)让已安装的副本保持最新。
@@ -958,7 +960,7 @@ NSH 根据 `nsh.json` 其他键设置的键、以及打包后的应用所依赖�
 | `CFBundleName`、`CFBundleDisplayName` | `name` |
 | `CFBundleShortVersionString`、`CFBundleVersion` | `version`、`build` |
 | `CFBundleURLTypes` | `schemes` |
-| `CFBundleDocumentTypes` | `fileTypes`（见[打开文件](../modules/nsh-desktop.md#opening-files)） |
+| `CFBundleDocumentTypes` | `fileTypes`（见[打开文件](../modules/nsh-desktop.md#打开文件)） |
 | iOS：`CFBundleIcons`、`CFBundleIcons~ipad`、`CFBundleIconName`；macOS：`CFBundleIconFile` | `icon` |
 | iOS：`UIUserInterfaceStyle` | `appearance` |
 | iOS：`UIStatusBarStyle`、`UIStatusBarHidden` | `statusBar` |
@@ -1195,7 +1197,7 @@ Rust 应用的包就是它的 runner：用你的 crate 构建，挂载好根组�
 
 ## 查找运行时
 
-Rust 应用构建自己的 runner；机器上有 Cargo 时，TSX 应用打包也会构建自己的 runner。它们用生成工作区的 `runner` profile 构建，即 `release` 加 fat LTO、单个 codegen unit，并去掉符号表：改动后重新链接要几分钟而不是几秒，换来更小的可执行文件。去掉符号表后，打包出的应用的崩溃报告和 `RUST_BACKTRACE` 回溯只显示地址，不显示 Rust 函数名（panic 的消息和源码位置照样写入日志）；需要保留时，打包时设置 `CARGO_PROFILE_RUNNER_STRIP=false`。对 TSX 应用，`nsh package` 会在 CLI 旁边查找预构建运行时（发行包中的 `bin/../runtime`）。在 NSH 的源码仓库中，它使用
+Rust 应用构建自己的 runner；机器上有 Cargo 时，TSX 应用打包也会构建自己的 runner。它们用生成工作区的 `runner` profile 构建，即 `release` 加 fat LTO、单个 codegen unit，并去掉符号表：改动后重新链接要几分钟而不是几秒，换来更小的可执行文件。去掉符号表后，打包出的应用的崩溃报告和 `RUST_BACKTRACE` 回溯只显示地址，不显示 Rust 函数名（panic 的消息和源码位置照样写入日志）；需要保留时，打包时设置 `CARGO_PROFILE_RUNNER_STRIP=false`。Android 的 `libnsh.so` 例外：APK 里的是去掉符号表的副本，带符号表的完整库留在 `symbols/<abi>/`，供 `ndk-stack` 和 Play Console 使用（见 [Android](./android.md#打包)）。Rust 应用的开发会话是另一条例外：`nsh run --target android` 每次 Rust 代码改动都要重建它的库，因此链接的是普通 `release`（没有 LTO、多个 codegen unit），产物写入独立的 `android-rust-run/` 目录；本节讲的 `runner` profile 只用于 `nsh package` 要发布的产物。对 TSX 应用，`nsh package` 会在 CLI 旁边查找预构建运行时（发行包中的 `bin/../runtime`）。在 NSH 的源码仓库中，它使用
 `target/<triple>/<profile>` 和 `target/android/<profile>`，profile 与 CLI 自身一致（debug 版 CLI 使用 debug 版运行时）：用
 `cargo build -p nsh-ios-app --target aarch64-apple-ios-sim`（真机用 `aarch64-apple-ios`）和 `cargo xtask android`
 构建它们（release 版 CLI 需加上 `--release`）；`nsh-macos-app`（在 macOS 上）、`nsh-linux-app`（在 Linux 上）和 `nsh-windows-app`（在 Windows 上）为本机构建，位于 `target/<profile>`（`cargo build -p nsh-macos-app`、`cargo build -p nsh-linux-app`、`cargo build -p nsh-windows-app`）；Web 运行时不论 CLI 的 profile 如何，都以 `web` profile 构建，位于 `target/wasm32-unknown-unknown/web/`。环境变量 `NSH_RUNTIME` 可以让 CLI 改用另一个目录，其结构与发行包的

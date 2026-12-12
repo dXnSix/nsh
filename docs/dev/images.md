@@ -2,7 +2,13 @@
 
 - **Images**: background NSURLSession / file read → ImageIO downsampling decode at the view's pixel size → `NSCache` (purged under memory pressure);
   requests for the same key are coalesced and downloads nobody waits for are cancelled (Android: HttpURLConnection / APK assets →
-  `BitmapFactory` power-of-two sampling → `LruCache`, same coalescing). During development `asset:/path` goes through the dev
+  `BitmapFactory` power-of-two sampling, same coalescing). With `cover`, iOS and Android decode large enough to fill
+  both of the view's sides, so an image of another shape than the view decodes past the view's longer side. Android's reusable bitmaps are entries of the process
+  image budget, charged at `Bitmap.getAllocationByteCount()`. A view, cross-fade, video poster or canvas holds
+  its entry until it replaces or releases the image. Android memory pressure clears idle entries, prefetched bytes,
+  baked shadows and menu icons (`Caches.java`). Run the ARM64 device regression with
+  `python3 crates/nsh-platform-android/tests/image-budget/run.py` (Android SDK 35, NDK, JDK 17 and the
+  `aarch64-linux-android` Rust target; `ANDROID_SERIAL` selects a device). During development `asset:/path` goes through the dev
   server's `/assets/`; `nsh build` copies assets to `out/assets/`, `nsh package` puts them in the app. Cache keys include the decode
   size and the blur radius. `blurRadius` is a stack blur on the decoding thread (`blur.rs`, `Blur.java`: the same algorithm, in
   pixels). `placeholder` loads after the image request and shows until the image arrives; the image then fades in over
@@ -64,8 +70,12 @@
   `gfx::trim` drops cached bitmaps while every window on the thread is hidden and they are recreated lazily on redraw;
   evicting the entry releases its bitmaps (`on_evict`). macOS (`nsh-platform-macos` `image.rs`): ImageIO thumbnails
   (`CGImageSourceCreateThumbnailAtIndex`, `ThumbnailMaxPixelSize` the bucket's side when it shrinks) and the bucket's
-  SVG raster; each frame reserves two page-rounded stores at its actual CGImage row stride,
-  for the decoded pixels and Core Animation's display copy (a conservative estimate, not a process footprint cap);
+  SVG raster; static single-frame 8-bit sRGB / Display P3 images (and SVG / transparent RGBA decodes) are backed by a
+  single non-volatile `'BGRA'` `IOSurface` handed directly to Core Animation (tagged with `kIOSurfaceColorSpace`),
+  reserving one page-rounded store instead of two; animated, HDR / >8-bit, non-sRGB/P3, zero-copy opaque RGBA, and
+  filtered pictures keep `CGImage` backing and reserve two page-rounded stores per frame (decoded pixels plus Core
+  Animation's display copy, a conservative estimate, not a process footprint cap); a tint mask shows the same surface;
+  secondary consumers (filters, canvas, menu icons) materialize a `CGImage` on demand;
   a blur and the view's color matrix are baked into a variant (an entry of its own in the same budget, keyed by the decoded entry
   and the look) on a GCD queue; a view starts once its decoration sees a size and loads a larger bucket when it
   grows; it downloads through `UrlSession` (the shared `NSURLSession`, a task delegate per download handing the
@@ -73,8 +83,10 @@
   `MAX_BYTES`; every redirect checked by `loader::redirect`, at most `MAX_REDIRECTS`). GPUI (`nsh-platform-gpui` `image.rs`): the decoded `RenderImage` and, on the main thread, its picture
   (`PICTURES`, dropped when the entry is evicted, so its textures leave the atlases once no view shows them); the
   atlas copy (once drawn) and each variant (its pixels and their atlas copy, given back when trimmed) count in the
-  entry through `add_cost`. glibc keeps freed heap pages, so the budget has the allocator give memory back
-  (`malloc_trim(0)`, glibc only) after `Budget::clear` and after every 64 MiB evicted. Measured with
+  entry through `add_cost`. Allocators retain freed heap pages (glibc in resident memory; Apple's
+  libmalloc in magazine and large-cache pages counted in `phys_footprint`), so the budget has the
+  allocator give memory back (`malloc_trim(0)` on glibc, `malloc_zone_pressure_relief(NULL, 0)` on
+  Apple targets) after `Budget::clear` and after every 64 MiB evicted. Measured with
   `heap_while_scrolling_remote_photos` (ignored; `cargo test -p nsh-platform-linux heap_while -- --ignored
   --nocapture`): 1,000 4000×3000 JPEGs (4.8 MB each) from a local server, 200×150-point thumbnails at 2×, a row every
   100 ms (`NSH_IMAGE_ROWS` rows on screen, `NSH_IMAGE_BUDGET_MIB` the budget). With the default budget (256 MiB
@@ -91,7 +103,10 @@
   (`Center` keeps the natural size, CSS's `none`, and `ScaleDown` shrinks what is larger than the box, CSS's
   `scale-down`, on every platform). The
   position is the image's, not the view's: it travels in `ImageOptions::position` with `MountItem::Image`, and a change
-  sends that item again, not a `ViewStyle`. iOS and macOS show the image in a picture layer inside the clipped image
+  sends that item again, not a `ViewStyle`. So does `imageRendering` (`ImageRendering`, `ImageOptions::rendering`:
+  `pixelated` magnifies with nearest-neighbor sampling: Core Animation's `kCAFilterNearest`, Direct2D's
+  `NEAREST_NEIGHBOR`, GSK's `Nearest`, Android's unfiltered bitmap paint, CSS's `image-rendering`; shrinking still
+  smooths, as CSS's). iOS and macOS show the image in a picture layer inside the clipped image
   layer, framed at the fitted rectangle (the tint and its mask inside it); Android translates its draw matrix by the
   position; Windows, Linux and GPUI draw at the fitted rectangle; the web sets CSS's `object-position` on the `<img>`
   (and the tint mask's position).
@@ -178,12 +193,15 @@
   Windows, macOS, Linux and GPUI take the pixels in their decoder closures (`from_rgba`: no decode or
   downsampling). macOS scans the alpha bytes: fully opaque buffers become sRGB `NoneSkipLast` CGImages over a
   data provider holding the original `ImageData`, with no pixel copy or premultiplication; the provider releases
-  its source when its last image reference goes away. Buffers with transparency still copy and premultiply into
-  bitmap storage. The existing budget reservation remains conservative (backing storage plus a display copy).
-  The other backends copy into their own format; every other path
-  reading `ImageData::bytes()` (iOS's `NSData`, Android's `Native.imageBytes`, the web's `image_bytes`, `getSize`)
-  gets an uncompressed PNG (stored deflate blocks) built once on first use. Old frames leave the caches as any
-  unshown source does (L3 never keeps in-memory bytes; L4 entries without a lease are evicted).
+  its source when its last image reference goes away (reserving backing storage plus a display copy). Buffers with
+  transparency premultiply directly into an sRGB `'BGRA'` `IOSurface` (reserving a single page-rounded store, falling
+  back to bitmap storage if surface allocation fails).
+  iOS makes its images the same way (`nsh_platform_apple::rgba`), at the buffer's own size. Android copies the
+  pixels into its bitmap, premultiplied, with no decode (`Native.pixels`), and keeps that bitmap cached like any
+  image's until the buffer's last source goes, so a view shown again finds it. The browser's `<img>` shows files
+  only: it gets a PNG made when the source is handed over and not kept. The other backends copy into their own
+  format. `ImageData::bytes()` still encodes a PNG for a caller that asks for one. Old frames leave the caches as
+  any unshown source does.
 - **Picked images** (`nsh`'s `Picker`, `nsh_core::picker`): `Picker.pickImages` sends the root `Command::PickImages` with a
   `PickRequest` checked in Rust (`limit`: 1 for a single pick, at most `MAX_PICKED` = 100; `max_dimension`, `quality`
   as a `Percentage`, `PickFormat::Compatible` / `Current`); the `picker` capability gates it (denied: `[]` and a log

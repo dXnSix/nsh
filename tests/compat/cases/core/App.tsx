@@ -28,6 +28,7 @@ import CoreGpuView from "./core-gpu-view";
 import CoreShader from "./core-shader";
 import CoreShaderEffects from "./core-shader-effects";
 import CoreThemeScope from "./core-theme-scope";
+import CoreTemplates from "./core-templates";
 import AssetImports from "./asset-imports";
 import ModuleUrl from "./module-url";
 import ModuleGlob from "./module-glob";
@@ -63,6 +64,7 @@ const cases: Record<string, () => JSX.Element> = {
   "core-shader": CoreShader,
   "core-shader-effects": CoreShaderEffects,
   "core-theme-scope": CoreThemeScope,
+  "core-templates": CoreTemplates,
   "module-url": ModuleUrl,
   "module-glob": ModuleGlob,
   "steps": Steps,

@@ -387,7 +387,7 @@ press action and their row role, and labels and text children remain available t
 | Return, keypad Enter, Space | Activate a focused view with `onPress` once on key-down; auto-repeat is consumed |
 | Shift+Return, Option+Return, Ctrl+Return | A new line in a multiline input whose return submits |
 | Tab, Shift+Tab (Ctrl too) | The next / previous field or pressable view in tree order, within the newest dialog; Option+Tab types a tab in a multiline input |
-| Escape | Cancels an active composition; else in a focused field, goes back or closes the window when `closeOnEscape` is set, otherwise leaves the field; else clears a text selection, then closes the newest dialog or goes back |
+| Escape | Cancels an active composition; else in a focused field, closes the dialog it is in, or goes back or closes the window when `closeOnEscape` is set, otherwise leaves the field; else clears a text selection, then closes the newest dialog or goes back |
 | Option+Left, Cmd+[, mouse back button | Go back (not while a field has the focus: there Option+Left moves the caret) |
 | Option / Cmd + arrows, with Shift; Option+Delete, Cmd+Delete; Ctrl+A / E / K | Move, select and delete by word and line in a field, as in every Mac app |
 | Cmd+Z, Shift+Cmd+Z, Cmd+X / C / V / A | Undo, redo, cut, copy, paste, select all (a `masked` field refuses cut and copy); Cmd+A / Cmd+C select and copy selectable text |
@@ -411,10 +411,13 @@ prevent `closeOnEscape` dismissal (bind `Escape` via [`keymap`](../modules/nsh.m
 
 Not supported, or different:
 
-- **`brightness()`** above 1 is not drawn. **`mixBlendMode`** and **backdrops** are drawn by Core Animation:
+- **`brightness()`** above 1, or below 1 on a view without an opaque background, is drawn by Core Animation as CSS
+  multiplies the colors; the screenshot fallback, shader input pictures and page transitions do not show it.
+- **`mixBlendMode`** and **backdrops** are drawn by Core Animation:
   `mixBlendMode` as the view layer's compositing filter, `macos={{ backdrop: { material, blending, state } }}` as an
   `NSVisualEffectView` below the view (any AppKit material and state, whether or not a `backdropFilter` is set), and
-  `glassTintColor` as `glassEffect`'s tint on macOS 26; before macOS 26 the blur stands in for glass. These are
+  `glassTintColor` as `glassEffect`'s tint on macOS 26, and `glassEffect: "regular interactive"` as interactive Liquid Glass
+  (`NSGlassEffectView.effectIsInteractive`, clipping content to the glass shape) on macOS 27 and later; before macOS 26 the blur stands in for glass. These are
   compositor effects: the test agent's composited screenshots show them, but its in-process fallback cannot.
   A `behindWindow` material shows the desktop only through a see-through window, requested by window attributes
   or a custom host's `AppOptions::transparent`; the view's blending never enables transparency itself.

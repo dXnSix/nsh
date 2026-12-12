@@ -89,6 +89,9 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   `DesktopWindowTarget` in the lower one holds a sprite of the brush per view, under everything NSH draws, clipped to the
   rectangle around its ancestors' clips (so, as with a web view, it can show past an ancestor's rounded corners), rounded
   by its largest corner radius and placed each frame from the view's `Placement`, as a composed component's visual is.
+  An overlay shown in a popup window (`popup.rs`) gets the same blur in the popup's own composition (`draw_popup` collects
+  the placements and `popup_frame` hands them to `backdrops_placed`); a `backdropFilter` there reads the popup's cleared
+  transparent pixels, so it blurs nothing (#5557).
   Views are found by drawing them, so such a window draws every frame whole instead of only what changed, and a view
   inside something drawn offscreen (a filter, a blend mode, a content shadow, a projective transform, a shader effect, a
   transition's picture) gets no blur. When the last backdrop view goes, the sprites go and the tree moves back down. It
@@ -115,7 +118,11 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   (it clips or is masked, or has no children), else only its children, each culled the same way, so a long list in a box that does
   not clip draws only its rows in sight. Transforms are CSS-like 4x4 matrices
   (`geom.rs`); affine ones are Direct2D's 3x2 world transform, projective ones (perspective) draw the subtree into an
-  offscreen bitmap mapped with `DrawBitmap`'s perspective transform. Units are points: the device context's DPI is
+  offscreen bitmap mapped with `DrawBitmap`'s perspective transform. While a dense subtree undergoes a pure 2D
+  translation (`render/motion_cache.rs`, "Motion-scoped subtree cache", below), its interior is cached in a transient `ID2D1Bitmap1` (`D2D1_ALPHA_MODE_IGNORE`
+  over an opaque ground so ClearType and fractional HiDPI alignment stay exact) and blitted with `DrawBitmap` until the
+  motion settles, a 2-miss child-animation guard bypasses it, or the window hides/trims, keeping idle VRAM at zero.
+  Units are points: the device context's DPI is
   the window's (the process is per-monitor DPI aware, v2).
 - **One hop per commit.** The engine runs on its own thread (`nsh_engine::Engine`); its sink queues each commit and
   posts one `WM_NSH_WAKE` to the window, and the main thread applies every queued batch in order (`surface.rs`,
@@ -148,6 +155,11 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
 - **Text is typeset on the engine thread** with DirectWrite's shared, free-threaded factory; the final layout is plain
   data (glyph runs recorded through a text renderer of NSH's own), which the main thread only draws and hit-tests
   (`text.rs`).
+- **Memory while unseen**: once no window of the thread can be seen (hidden, minimized), `gfx::trim` drops the
+  device caches and trims the device, and a standalone app (`run_app`) also compacts the process heaps and empties its
+  working set (`app::release_process_memory`): a minimized app holds about 1 MB of physical memory instead of its
+  whole working set, and what it touches again returns from the standby list. An embedded view leaves the process to
+  its host.
 - **Frames**: a ticker thread waits for each composition (`DwmFlush`) and posts `WM_NSH_TICK` (one at a time) while
   something animates: native animation values (`animation.rs` over `nsh_core::animation`), JS frame requests,
   transitions and keyframes (`transition.rs`; curves, interpolation and timing in `nsh_core::transition`), scroll
@@ -177,7 +189,7 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   (`nsh-ui`, 8 MiB of stack for deep trees) and joins it: the devices, font faces and bitmaps cached in that thread's
   thread-locals are released at a plain thread exit. Released by the main thread's thread-local destructors instead,
   they would run inside `ExitProcess`, after the graphics DLLs are gone, and the process would end with a stray exit
-  code. The UI thread sets per-monitor DPI awareness and `OleInitialize`s (clipboard, drag and drop, WIC).
+  code. The UI thread sets per-monitor DPI awareness and `OleInitialize`s (clipboard, drag and drop, WIC). The executables carry a manifest (`windows.manifest`) with the same awareness and the Common-Controls 6.0 dependency, so system dialogs are themed and the awareness holds before any code runs: the development host links it as a `.res` (`build.rs`, MSVC; `/MANIFESTINPUT` would make a libxml2-less `lld-link`, the one `cargo xwin` uses, run `mt.exe`), `nsh package` embeds it in the runner with the resource update API unless the executable has a manifest of its own.
   The app host is made and never shown: the windows the app declares with `<Window>` are what shows, and a launch
   shows no window until the app opens one. nsh.json `window.defaultVisible` is ignored with a build warning. A
   development host opens the app root as the runner does; an error still reports through the app, and a reload
@@ -199,6 +211,7 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
 | Images | `image.rs` | Loaded through the core's shared loader and decoded images (`docs/dev/images.md` "Loading and memory"), decoded at the view's size bucket: WIC (PNG, JPEG, BMP, TIFF, ICO, HEIF / WebP with their codecs; its scaler shrinks), the `image` crate for GIF and WebP (every frame of animations); pixels in the process's image budget, leased by the views showing them; Direct2D bitmaps made when first drawn (counted in the budget then), dropped when `gfx::trim` trims a thread with no visible window and made again lazily on redraw (or after a device loss) and released with their entry; animated GIF / WebP on thread timers at their frame delays (paused while not drawn); blur and tint as effects at draw time |
 | Canvas | `canvas.rs` | The recorded drawing replayed into an `ID2D1CommandList` when it changes (vector: sharp at any scale), played back with the view's transform; a drawing whose animated values are read late is two lists, the operations before the first that reads one (`nsh_core::canvas::first_animated`) recorded once and the rest again when a value changes (the tail replays the head's state without painting it; recorded whole when the tail would combine with the head's pixels: a composite operation in effect or set in it, a `clearRect`); the current path kept in canvas' model; shadows through the shadow effect; composite operations through the Composite / Blend effects; conic gradients as thin wedges masked by the shape; text in DirectWrite, the fonts `measureText` uses; `drawImage`'s images through the shared loader (`image::load_bitmap`), an SVG rasterized at the surface's scale (an `OffscreenCanvas`'s: its own) so it stays sharp, its source rectangle and default size in its own points (`CanvasBitmap::scale`). A source-over paint whose current values cannot change a pixel skips its geometry, text layout or bitmap before they are made (zero global alpha, a transparent color or animated color, an empty or degenerate gradient); a shadow keeps a transparent foreground on the regular path, and `clearRect`, clipping, save/restore and other composites are untouched. The drawing's slot dependencies are classified once: a changed slot that cannot move, resize or re-ink geometry (alpha, color, dash offset) draws the cached damaged area, while slot-driven geometry, clips, `clearRect` and composites keep the full scans. `OffscreenCanvas` images (`canvas/offscreen.rs`) replay the same command list into a target bitmap of the UI thread's device and copy it into a CPU-readable one; a Direct3D event query ended after the copy is polled without flushing from a thread timer (`image::after`), so the UI thread keeps drawing frames while the GPU works, and the bitmap is mapped once the query is done (after 5 s it is mapped anyway); the rows come out in one copy when packed, and unpremultiplying and WIC's PNG encoder run on a thread of their own. A side over `GetMaximumBitmapSize`, or a bitmap the device's memory cannot hold (`E_OUTOFMEMORY`, `D2DERR_MAX_TEXTURE_SIZE_EXCEEDED`), answers `RenderFailure::TooLarge` (`ERR_NSH_QUOTA_EXCEEDED`) |
 | Shaders | `shader.rs` | `nsh_engine::shader`'s frames as Direct2D bitmaps (`docs/dev/shaders.md`), on textures shared with the shader's Direct3D 12 device where it is on the same adapter (fences signalled after `EndDraw`), else read back: a fill under the content and children, drawn again when its frame comes back (a new layer that leaves it a fill picturing nothing with the same overflow, such as new uniforms, asks for no paint of its own, so each change presents once); an effect, a running transition and the root's screen effect or transition instead of the children, which are drawn into a target bitmap by a context of their own and read back as the shader's content or `sample_to` once a view in them or the whole window changed (`render::Readback`, which keeps its bitmaps and pixels; `NshView::changes`, `Surface::whole_change`); a transition's `sample_from` drawn offscreen when it starts (`render::draw_offscreen`); what is behind a view read back from the window's target before it draws (a partial frame that meets such a view draws all of its box and overflow); pages and dialogs through a shader as a hosted `NavItem` over the stack or the root, playing recordings of their two sides on the shader's own transition clock, ended at once when their window finds the device lost (those of another window draw no recording of the lost device) |
+| GPU views | `gpu_view.rs` | `gpuView` frames rendered by the app's wgpu renderer on the surface's render thread (`nsh_engine::gpu::GpuViews`, one per surface, made with the first GPU view), drawn as Direct2D bitmaps over the background and under the content and children, clipped to the rounded box as a shader's fill; frames go to textures shared with the window's Direct3D 11 device and are opened and fenced as a shader's (`shader::open`, `shader::signal_drawn`), and a texture that cannot be opened sends the view back to frames read back (`shader::upload`), from the next frame of its window. A client of the surface's frame ticker asks for the frames due only while a view wants one, sizing each view at the surface's scale; a view out of sight (`shader::in_sight_on`) renders nothing until a frame of its window finds it in sight (`gpu_view::reveal`). The render thread wakes the window (`WM_NSH_SHADER_READY`) when it has events or frames, so events emitted after the ticker stopped still reach the views' `NativeEvent` listeners; see [gpu-views.md](gpu-views.md) |
 | Scroll views | `scroll.rs`, `nsh_core::scroll` | Offsets of their own (`ScrollState`, with the physics and gestures in `nsh_core::scroll`, shared with GPUI and Linux; `scroll.rs` draws the indicator and spinner and walks the view tree), reported as UIKit's `contentOffset`; wheel / touchpad / touch and pen scrolling with UIKit-like deceleration, snapping, paging, sticky cells, rubber banding for touch drags (wheels stop at the edges; mouse drags never scroll: they are the app's, for pans, responders and text selection; pull to refresh needs a touchscreen); the keyboard (arrows by 40 pt, Page Up / Page Down and Space / Shift+Space by 87.5% of a page, Home / End and Ctrl+Home / Ctrl+End, animated); mirrored horizontal lists for right to left; an indicator that fades and that the mouse drags as a scroll bar, shown and kept as on Linux; it runs along the part of the view the scroll views and clips around it leave in sight (`NshView::visible_bounds`, `ScrollState::thumb_within`), so a horizontal scroll view taller than the vertical one it is in (a `DiffView`'s or `Editor`'s side) keeps its bar at the bottom of the viewport |
 | Input | `input.rs`, `window.rs`, `nsh_core::input` | Its own hit testing over the views (frames, scroll offsets, 3D transforms inverted, `pointerEvents`, `hitSlop`, `overflow: hidden`, `Overflow` areas); mouse from the `WM_*BUTTON*` messages, touch and pen from `WM_POINTER*`; touches for the responder system with `panActivation` gates; presses, long presses, hover and pressed states (a text field takes its own clicks: only an `Input` listening to presses hears a press on its field, `onPressDown` as it goes down and `onPressUp` and `onPress` on release; no view around it does), `onMouseEnter` / `onMouseLeave` / `onMouseMove` (picked at each mouse move, with or without a button down: `pressedButton` is the first of the message's `MK_*` buttons held; heard again where the mouse rests when a modifier key changes with no button down; over a `windowDrag`, `windowControl` or `windowResize` view, non-client area, picked at its `WM_NCMOUSEMOVE` too; a leave message looks where the pointer is and the views hear a move there or a leave, so crossing between such a view and an ordinary one keeps the hover, and a leave that keeps it untracked is looked at again once the queued input is handled; while the system's move or size loop or a held press on a drag region holds the pointer, leaves wait for its end, which tells the views where the pointer is once: `chrome::Tracking`, "Windows, Win32" in `pitfalls.md`), `onContextMenu` (the right button; a field or selectable text nearer opens its edit menu, but where the selectable view around the text, or a view between them, listens: that hears it, as on macOS and Linux (`nsh_core::input::context_menu_target`), and its app's menu takes `copy` / `selectAll` role items, which act on the selection), cursors (a batch that changes `cursor` reapplies it under a resting mouse once the batch is complete; the window under the pointer and its client hit test keep other windows and non-client cursors intact); pan / pinch / rotate animated values (Ctrl + wheel, and precision touchpads' pinch, which Windows sends as Ctrl + wheel, pinch the view under the pointer); wheel and precision touchpad scrolling routed to scroll views, staying on the view it began in, and offered first to a web view under the pointer, then to the native components of the view under it (`NativeComponent::wheel`, before the scroll views and Ctrl + wheel's pinch); keys go to the window's shortcuts, the system (dialogs), the focused field, selectable text, navigation, scroll views, then Tab between text fields (see "Keyboard"); the decisions over plain data (what a pointer may start, a press's events, hover changes, hit areas, pinches, wheel latching) are `nsh_core::input`'s, shared with the GPUI, Linux and macOS backends |
 | Keyboard focus | `focus.rs`, `nsh_core::focus` | The focus of the views that are not fields, as the GPUI backend's: Tab and Shift+Tab move between the stops of the focus scope in tree order (`focus::candidates`, `focus::tab`), the arrows to the nearest stop in their direction over the views' frames in the window's points as drawn (`focus::horizontal`, `focus::vertical`: Left / Right on an overlapping row, Up / Down the nearest below / above, an overlapping column first; with nothing focused Left / Right take the first stop, Up / Down the first / last in sight, an open anchored popup's first; a menu item's Left / Right stay in its popup; an arrow that moves no focus scrolls as before): fields that edit and the views `ViewProps::focus_stop` makes ones (pressables, `focusable`), shown, with an area, in the newest modal, less the layers a backdrop covers (`focus::covering_layer`); native components keep the keyboard to themselves and are none. The stop reached is scrolled into view (`scroll::reveal`) and reports `FOCUSED` (`focus:` styles), `onFocus` / `onBlur` and the accessibility focus; Return and Space are its when it takes presses and no field is edited, as on the other desktops (`nsh_core::input::presses_focused_control`: neither Control, Alt nor the Windows key held): only the focus' own bindings take them first (`focus::on_control`, `Keymap::find_at`), else they press it (`focus::press_key`: `PressDown`, `PressUp`, `Press` at its middle), before the app's other bindings of those keys and the menu's shortcuts; a stop that takes no presses, or one out of sight, leaves them to the bindings. `focus()` moves the focus to a stop as Tab does and `blur()` takes it off; a layer that goes (a popup, a sheet) gives the focus back to the stop it came from (`focus::Layers`), and a modal gives it back as it gives a field's (`navigation.rs`) |
@@ -218,7 +231,7 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
 | Overlays beyond the window (`Popover`, menus, a select's list, tooltips) | `popup.rs`, `render.rs` (`popup_frame`), `window.rs` (`popup_message`) | For every view, top-level or embedded (an embedded view's popups belong to the host's top-level window and follow it through `root_proc`'s `WM_NSH_ROOT` and `WM_NSH_ROOT_PRESS`), each shown window (the surface's top-level window, or a window of the app's own) tells the core the work area of its display in its root view's coordinates (`set_root_overlay_area`) as it shows, moves, or changes display, scale or work area (a drag or resize by hand once it ends: a press on the frame closed its overlays); the core places that root view's anchored overlays there and marks them `ViewProps::beyond_root`. Each such overlay's view stays a child of its root view (focus, keys, hit testing and UI Automation unchanged; UIA rectangles are on the screen already); the window's pass skips it and its changes are no damage of the window (`NshView::in_popup`, answered at once while the thread shows no popup; where the window drew it before is cleared once). A `WS_POPUP` window (`WS_EX_NOACTIVATE`, `WS_EX_TOOLWINDOW`, `WS_EX_NOREDIRECTIONBITMAP`) owned by the window covers what the overlay draws now (its frame through its transform, out by its shadows and outline: `render::drawn_area`) with 12 points of room, and follows it whenever a frame leaves that room or it shrank to a quarter (layout animations and transitions move it between batches); it draws the overlay whole through a DirectComposition swap chain cleared to transparent when its subtree's change stamp moved or the window is drawn whole (`whole_change`), and shows after its first frame (a failed frame shows nothing; a lost device draws all again). Over the overlay's frame its mouse, touch and pen messages go to its window's input at the same point (`MapWindowPoints`; the app window's input root entered); around it (its shadow, the room for motion) presses reach the window below, of any process, as on a system menu's shadow: the popup is layered and, while one shows, a 16 ms timer sets `WS_EX_TRANSPARENT` on it unless the cursor is over its overlay's frame (as `box_none.rs` does; a held button keeps it as it is, and turning it back reports the pointer, `popup::report_pointer`, since the move that came over the overlay went below), with `WM_NCHITTEST`'s `HTTRANSPARENT` for this thread's windows meanwhile. A leave the popup hears while the cursor is still over it (tracking armed by a reported move) is ignored rather than reported again, which would loop. It keeps its own presses' capture (losing it with a button down cancels the press), passes the wheel and the cursor to its window, and never activates (`MA_NOACTIVATE`), so the window keeps the keyboard and IME. Moving from the window or one popup into another popup of it reports the pointer again after the leave. A press on the window's frame, or another app taking the foreground, is `press_beyond_root_of` that window's root: its overlays hear `onPressOutside`. Popups close as their overlay leaves, stops being beyond the root, or its window hides or goes. Batches without such overlays check each shown window's root once, allocating nothing. UI Automation exposes each open popup as a tree of its own under the popup window, as a system menu's window is beside the window it belongs to (`access/uia.rs` `tree_of`): the popup answers `WM_GETOBJECT` with a fragment root whose children are the overlay (or its elements), its window's tree leaves them out, their `FragmentRoot` and parent are the popup's, point queries over the popup hit them (in the window's root view's coordinates), and their rectangles stay the window's, unclipped by it; their keyboard focus is the window's. A window's dev snapshot (`render::snapshot`, `app.screenshot`) is its client area: overlays over it are drawn in it as the screen shows them there, and what a popup shows past the window is not in it. |
 | Login item (`Application.launchAtLogin()`, `setLaunchAtLogin`) | `login_item.rs` | A value of `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` named by the app id (an empty id is `EINVAL`), holding the quoted path of the executable the app started from (`nsh_core::restart::program_path`, taken as the backend is made at the app's start; at most 260 characters, the `Run` key's limit: `ENAMETOOLONG` beyond; a path that is not Unicode, an unpaired UTF-16 surrogate in it, is `EINVAL`, and a value that is not reads as naming no executable); written only when the app asks for a change that differs, since a program the key started should not write to it while it runs. A value naming another executable reads as disabled and stays on disabling (paths compared as Windows compares them: case, separators and a verbatim `\\?\` or `\\?\UNC\` prefix aside). Settings and Task Manager turn an app off in `...\Explorer\StartupApproved\Run` (a binary value of the same name, its first byte odd), read as `requiresApproval` and never written (its format is not documented: a mark missing or of a form not known reads as approved). `AppView::load` gives the engine the backend only in `run_app`'s own view (not one embedded beside it) with `AppOptions::login_item`, which `nsh-windows-app` sets unless `NSH_APP_DIR`; the installer's `[Code]` removes the value on uninstall when its program (read as `names` reads it, the value taken as written or with its environment variables expanded, since Inno Setup does not give its type) is that installation's executable (`nsh-cli` `windows.rs`) |
 | Clipboard | `system.rs` | The Win32 clipboard (`CF_UNICODETEXT`); reads are synchronous, so `Clipboard.readText` is answered at once |
-| Networking | `nsh_engine::net` | ureq (rustls, webpki roots), one thread per request, streaming both ways; only connecting and the response head have deadlines |
+| Networking | `nsh_engine::net` | ureq (rustls, the system trust store), one thread per request, streaming both ways; only connecting and the response head have deadlines |
 | Dev | `dev.rs` | The dev server client on its own thread; the status pill and the error overlay drawn as items the root hosts, above the app and its dialogs; Ctrl+R and F5 reload the latest build |
 
 Canvas command lists use grayscale text antialiasing, as the rest of the window. When font
@@ -420,6 +433,10 @@ frame: changed views queue their old and new painted areas on their surface (`Su
 and the one before (`SwapChain::to_draw`), widened to the whole box and overflow of each shader view reading what is
 behind it that the damage meets (`with_backdrops`: the back buffer holds its own earlier output), and `Present1`
 presents only the changed rectangles.
+Merging (`render::merged`) joins the rectangles that overlap or touch in sweeps sorted by their left edge
+(`coalesced`: a sort and a sweep per pass, not a check of every pair); while more than 64 stay apart, their edges
+move out to a grid that doubles from 16 pixels, then the pair whose box adds the fewest pixels is joined until at
+most 24 are left, so many scattered changes draw near where they are rather than the box around them all.
 A frame of several areas draws through a layer masked by their rectangles, and the layer is blended over the back
 buffer, so the clear inside it would keep what a transparent window (whose background is clear) had there: such a
 window first clears each area on the back buffer under an axis-aligned clip.
@@ -474,6 +491,75 @@ display) changes ~34 views a frame (pulsing sparklines, prices, the chart's live
 change a pixel, and ask for the cached damage of the slots that changed when the drawing lets them bound it (the full
 `DamageScan` scans otherwise); views without content of their own push no clip, and views out of sight are not drawn,
 under any clipping ancestor.
+
+### Motion-scoped subtree cache
+
+While a qualifying subtree undergoes a pure 2D translation — a style `transform` transition touching only `TranslateX` /
+`TranslateY` with non-transform style fields equal, a same-size layout frame move, a vertical-shift (`Bounce`)
+keyframe (`nsh_core::transition::Live::pure_translation`, doc-hidden internal plumbing), or an imperative `Animator`
+pure-2D translation (`anim_translating > 0`) under a pure-translation `world` matrix — `render/motion_cache.rs`
+(`try_draw_cached`) rasterizes its interior once into a transient `ID2D1Bitmap1` and blits it with a single
+whole-pixel `DrawBitmap` call on subsequent frames of that motion. A view enters the cache only when drawn directly to
+a window (`cx.window.is_some()`, `!cx.offscreen`, `!cx.capturing_motion_cache`), with no enclosing layer, flatten, or
+clip path (`!flatten_self && !layered && !has_clip_path`), a complexity floor checked on capture miss
+(`MIN_DESCENDANTS = 16` visible descendants, or `MIN_CANVAS_DESCENDANTS = 4` when a `<Canvas>` is present), and
+physical dimensions in `64..=8192` px (`MIN_SIDE_PX..=MAX_SIDE_PX`) within `MAX_SINGLE_LAYER_BYTES` (48 MiB).
+`scan_subtree` excludes subtrees holding unclipped native items (`state.has_unclipped_natives()`, such as child
+`HWND`s), DirectComposition visuals (`item.composed()`), an input with an active IME composition
+(`text_input::is_composing`), `windows_backdrop`, non-`Normal` `blend_mode`, visible `backdrop_filters`,
+backdrop-reading shaders (`Surface.backdrop_readers`), or non-affine descendant transforms; on an opaque target
+outside translucent layers, caching is also declined when no uniform opaque ground can be resolved and the subtree
+contains text or inputs, so DirectWrite never degrades ClearType to grayscale in a premultiplied bitmap.
+
+Each `Node` (`view.rs`) splits its monotonic stamp into `changes` and `content_changes`, paired with `cached_painted`
+(the view's last blitted window rectangle while cached). Pure 2D translation ticks call
+`NshView::moved_translation_only`, which stamps `changes` on `self` and strict ancestors but `content_changes` only on
+strict ancestors, letting `self` validate a cache hit in O(1) against `(surface_key, id)`, `view.ptr_id()`,
+`content_changes`, `cx.whole_change`, scale, theme, `gfx::generation()`, and (for Tier-3 ancestor/window grounds)
+re-validated ground and earlier-sibling overlap along the swept motion bounds. Every dynamic change inside the
+subtree — descendant restyle or layout, `unparent` and cross-root `insert_before`, focused windowless input caret
+blinks (`text_input::blink::tick` → `toggle_caret_phase` → `view.changed()`), IME composition start/edit, child
+transitions or keyframes such as `Spin` (`transition::tick` / `animation::write`), async `<Image>` / placeholder /
+`<Canvas>` decode, fade, or GIF/WebP frame (`image::loaded`, `fade_tick`, `step`, `canvas` `load_bitmap`), and inner
+`<Scroll>` offsets, indicators, or sticky cells (`scroll::Host::{moved, relayout, redraw}`, `pin_sticky`) — stamps
+`content_changes` up to the root and unions any ancestor's `cached_painted` into the damage rect so partial frames
+never leave stale pixels even if the sliding parent stays stationary. Two mid-motion content misses
+(`THRASH_LIMIT = 2`) free the bitmap immediately and mark the entry bypassed for the rest of that motion so a
+continuously animating child does not thrash offscreen captures.
+
+To preserve ClearType and 1 px hairlines across 100–200% fractional DPI, `resolve_opaque_ground` picks a uniform
+opaque background via three tiers — `SelfView` opaque `background_color`, a full-bleed solid opaque direct `Child`, or
+the nearest uniform opaque `Ancestor` / `Window` clear color with no overlapping earlier siblings along the swept
+motion bounds (capped at `MAX_SIBLING_SCAN_NODES = 64` nodes per check) — so the bitmap uses `D2D1_ALPHA_MODE_IGNORE`.
+`phase_locked_geometry` anchors capture coordinates to the resting target's physical pixel grid
+(`world_translation + target_delta`), and hits blit under an identity transform with `DrawBitmap` and
+`D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR` (never `DrawImage`, which inserts `CLSID_D2D1DpiCompensation` at non-96
+DPI), keeping outer shadows before the blit, rounded/edge-AA clips around it, and borders after it. Blits outside
+`cx.damage` are culled while still replaying translated hosted item rects into `cx.drawn`, updating `painted` /
+`cached_painted`, and calling `text_input::follow_focused_in` so a focused RichEdit field's client origin and IME
+candidate placement track the live translated position.
+
+Cached bitmaps live in a thread-local table (`MOTION_CACHES`) bounded to `MAX_MOTION_CACHE_BYTES` (64 MiB) with LRU
+eviction (`make_room`); an entry that cannot fit falls back to direct drawing. Idle VRAM stays at zero: entries are
+freed on transition or `Animator` settle (`transition::tick` / `frame_changed` / `style_changed` / `deleted`,
+`animation::write`, `Surface::write_animations`), detach or ancestor unparent (`clear_subtree_motion_caches`),
+off-screen or hidden cull in `render.rs`, window hide/minimize (`Surface::release_surface`,
+`app_window::release_surface`), `Surface::drop`, `gfx::trim`, and device loss (`gfx::clear_device_caches`).
+
+Always-on DirectComposition visuals per view were not used: they hold persistent backing surfaces while idle,
+complicate rounded clips, outer shadows, and sibling z-ordering, and still require explicit ClearType surface
+handling. Premultiplied-alpha bitmaps with grayscale text fallback were rejected because DirectWrite visibly shifts
+ClearType stem weight at slide start and settle, and `DrawImage` / linear filtering was rejected for DPI-compensation
+blur on hairlines. The `render.rs` fixtures (`translating_subtree_caches_and_skips_descendant_draws`,
+`translating_translucent_text_subtree_does_not_degrade_cleartype`,
+`translating_subtree_preserves_cleartype_at_fractional_hidpi_and_ancestor_bg`,
+`mid_slide_child_restyle_and_unparent_never_leave_stale_pixels`, `mid_slide_focused_input_caret_blink_invalidates_motion_cache`,
+`mid_slide_child_spinner_keyframes_invalidates_and_trips_thrash_guard`,
+`mid_slide_async_image_decode_invalidates_motion_cache`, `mid_slide_inner_scroll_invalidates_motion_cache`,
+`continuous_child_animation_trips_thrash_guard_and_frees_vram`, and
+`motion_cache_frees_vram_on_settle_minimize_detach_and_trim`) compare partial cached frames against whole and uncached
+direct frames pixel for pixel; `examples/bench/push-sidebar` benchmarks dual push sidebars sliding a 2,016-cell
+(8,064-text-run) grid under `--fps --release`.
 
 ### Frame pacing
 
@@ -600,7 +686,9 @@ the close, Escape and blur policies on the spot from the attributes already
 mounted: a close the user asks for reports `ClosePress` first and, with
 `closeOnPress`, closes the window once the engine has run the app's handlers.
 `windowDrag`, `windowControl` and `windowResize` views take part in
-`WM_NCHITTEST`, so the system moves, snaps and resizes the window. A window of
+`WM_NCHITTEST`, so the system moves, snaps and resizes the window; while no
+view of the surface is marked so (`input::props_changed` keeps the set), it
+answers each mouse move without a hit test of the views. A window of
 the app's own opens hidden and shows after its first frame is drawn. Each window
 carries its own content: a UI Automation tree of its own views on
 `WM_GETOBJECT`, its popups and dialogs inside its root, its web views in its own
@@ -619,6 +707,12 @@ swap chain with premultiplied alpha (`DXGI_ALPHA_MODE_PREMULTIPLIED`), the
 bottom visual of the tree, below web views and their layers, and frames clear
 to transparent instead of the window background. Web views reuse that
 composition, and only such a window shows `windows={{ backdrop }}` (Architecture). Example: `cargo run -p nsh-platform-windows --example transparent`.
+
+`run_app` also makes the main window composed (with its frame) wherever the system
+draws backdrops (Windows 11 22H2, build 22621, and later), and in a development host:
+a `<Window id="main" backdrop>` arrives after the window is made, and only a window
+being made can drop its redirection bitmap. Until a backdrop comes it draws its opaque
+background (`Surface::transparent`).
 
 ## Local file drops
 

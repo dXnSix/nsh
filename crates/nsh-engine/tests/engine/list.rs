@@ -1268,16 +1268,19 @@ mount(App);
 /// The overscan waiting to bind is bound once a display frame, on the
 /// frame's turn: the turns between two frames (a timer, a message from
 /// the main thread) bind none of it, so a frame gets one paced slice
-/// (#2472). It all comes in the end.
+/// (#2472). It all comes in the end. The rows arrive on the first display
+/// frame: the initial mount, before any frame, binds its overscan at once.
 #[test]
 fn paced_overscan_binds_only_on_display_frames() {
     // Rows of 12 views each: the overscan takes several slices.
     let app = r#"
-import { List, mount, Text, View } from "nsh";
-const rows = Array.from({ length: 100 }, (_, i) => i);
+import { List, mount, signal, Text, View } from "nsh";
+const rows = signal<number[]>([]);
+// On the first display frame, once the platform sends them.
+requestAnimationFrame(() => rows.set(Array.from({ length: 100 }, (_, i) => i)));
 function App() {
   return (
-    <List each={rows} estimatedItemSize={50} style={{ flex: 1 }}>
+    <List each={rows()} estimatedItemSize={50} style={{ flex: 1 }}>
       {(row) => (
         <View style={{ height: 50, flexDirection: "row" }}>
           {Array.from({ length: 12 }, (_, c) => <View><Text>{`row ${row()}.${c}`}</Text></View>)}
@@ -1374,4 +1377,76 @@ mount(App);
         "tabs never made: {missing:?} ({frames} frames)"
     );
     assert!(frames > 2, "the tabs were paced over frames ({frames})");
+}
+
+/// `onPrefetch` tells the app which rows come next, past the rendered
+/// ones, as a list opens and as it scrolls, each once.
+#[test]
+fn list_prefetch_reports_the_rows_ahead() {
+    let app = r#"
+import { List, mount, signal, Text, View } from "nsh";
+const rows = Array.from({ length: 200 }, (_, i) => i);
+const seen = signal("none");
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <Text>{`prefetch ${seen()}`}</Text>
+      <List each={rows} estimatedItemSize={50} style={{ flex: 1 }}
+            onPrefetch={(e) => seen.set(`${e.first}-${e.last}`)}>
+        {(row) => <View style={{ height: 50 }}><Text>{`row ${row()}`}</Text></View>}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#;
+    let (engine, rx, dir) = start(app);
+    let drain = |wait: u64| {
+        std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(wait)).ok()).collect::<Vec<_>>()
+    };
+    let label = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .flat_map(texts)
+            .rfind(|t| t.starts_with("prefetch "))
+    };
+    let batches = drain(500);
+    let shown: Vec<String> = batches.iter().flat_map(texts).collect();
+    let rendered = (0..200)
+        .filter(|i| shown.contains(&format!("row {i}")))
+        .max()
+        .expect("rows rendered");
+    // The six rows past the last rendered one, before they render.
+    let opened = label(&batches).expect("onPrefetch ran as the list opened");
+    assert_eq!(
+        opened,
+        format!("prefetch {}-{}", rendered + 1, rendered + 6)
+    );
+    assert!(!shown.contains(&format!("row {}", rendered + 1)));
+    let list = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|i| match i {
+            MountItem::Create {
+                id,
+                kind: ViewKind::Scroll,
+            } => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    // Scrolled down: rows further on, past the first lookahead.
+    engine.control().scroll(
+        list,
+        nsh_core::geometry::point(px(0.0), px(1000.0)),
+        u32::MAX,
+    );
+    let next = label(&drain(500)).expect("onPrefetch ran as the list scrolled");
+    let first: u32 = next["prefetch ".len()..]
+        .split('-')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(first > rendered + 6, "{next}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

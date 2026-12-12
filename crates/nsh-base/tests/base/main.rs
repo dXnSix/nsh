@@ -42,6 +42,7 @@ mod number_input;
 mod otp_input;
 mod pagination;
 mod plot;
+mod plot_moves;
 mod popups;
 mod radio;
 mod resizable;
@@ -61,9 +62,12 @@ mod term;
 mod term_cells;
 #[cfg(feature = "term")]
 mod term_input;
+#[cfg(feature = "term")]
+mod term_updates;
 mod terminal;
 mod text_view;
 mod time_field;
+mod title_bar;
 mod toast;
 mod toggle;
 mod toolbar;

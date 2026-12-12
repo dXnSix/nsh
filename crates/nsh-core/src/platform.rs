@@ -77,8 +77,10 @@ impl Appearance {
 /// (`focus-visible:`) by it, as browsers decide CSS's `:focus-visible`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputModality {
-    /// A key press (not a modifier alone): Tab, an arrow, a shortcut,
-    /// typing, from a hardware keyboard.
+    /// A key press from a hardware keyboard that is not a modifier alone
+    /// nor held with Command, Control or Alt
+    /// ([`crate::keymap::Modifiers::holds_shortcut`]): Tab, an arrow,
+    /// Escape, typing (AltGr's characters too).
     Keyboard,
     /// A mouse button, a pen or a finger going down.
     Pointer,
@@ -486,6 +488,12 @@ pub struct Environment {
     pub keyboard_duration: f32,
     /// Light or dark appearance.
     pub color_scheme: ColorScheme,
+    /// The accent color the user chose in the system's settings, in a
+    /// shade for each appearance (macOS's accent color, Windows' accent
+    /// color, the desktop portal's `accent-color`, Android's dynamic
+    /// colors); `None` where the system has none (iOS, the terminal) or
+    /// does not say (a browser without the `AccentColor` system color).
+    pub accent_color: Option<crate::element::AdaptiveColor>,
     /// Preferred text size relative to the default (1.0).
     pub font_scale: f32,
     /// The user's language is written right to left.
@@ -706,6 +714,7 @@ impl Default for Environment {
             keyboard_height: Points(0.0),
             keyboard_duration: 250.0,
             color_scheme: ColorScheme::Light,
+            accent_color: None,
             font_scale: 1.0,
             rtl: false,
             reduce_motion: false,
@@ -1949,7 +1958,7 @@ pub fn web_link(uri: &str) -> Option<String> {
     if uri.len() > crate::open_url::MAX_URL_LEN {
         return None;
     }
-    let url = url::Url::parse(uri).ok()?;
+    let url = crate::url_host::ParsedUrl::parse(uri).ok()?;
     let web = matches!(url.scheme(), "http" | "https");
     let link = String::from(url);
     (web && link.len() <= crate::open_url::MAX_URL_LEN).then_some(link)
@@ -1963,7 +1972,7 @@ pub fn split_dropped_urls(uris: Vec<String>) -> Result<(Vec<String>, Vec<String>
     let mut files = Vec::new();
     let mut links = Vec::new();
     for uri in uris {
-        if url::Url::parse(&uri).is_ok_and(|url| url.scheme() == "file") {
+        if crate::url_host::ParsedUrl::parse(&uri).is_ok_and(|url| url.scheme() == "file") {
             files.push(uri);
         } else if let Some(link) = web_link(&uri) {
             links.push(link);

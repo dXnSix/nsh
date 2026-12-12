@@ -94,7 +94,12 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * outer box's to take.
      */
     private boolean contentWrapper;
-    private final Path clipPath = new Path();
+    private Path clipPath;
+
+    private Path clipPath() {
+        if (clipPath == null) clipPath = new Path();
+        return clipPath;
+    }
     /** Whether a shader draws its box (`SHADER`; libnsh renders it). */
     private boolean shader;
     /**
@@ -135,9 +140,34 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private android.view.TextureView shaderTexture;
     /** The `Surface` of {@link #shaderTexture}'s texture, handed to libnsh. */
     private android.view.Surface shaderSurface;
-    private final Path shaderPath = new Path();
-    private final Rect shaderBounds = new Rect();
-    private final android.graphics.Paint shaderPaint = new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG);
+    /**
+     * A GPU view's frames, presented by libnsh's render thread straight into
+     * this view's `SurfaceTexture`: the first child, under the others, the
+     * box's size, clipped to its shape ({@link #drawChild}).
+     */
+    private android.view.TextureView gpuTexture;
+    /** The `Surface` of {@link #gpuTexture}'s texture, handed to libnsh. */
+    private android.view.Surface gpuSurface;
+    private Path shaderPath;
+    private Rect shaderBounds;
+    private android.graphics.Paint shaderPaint;
+
+    private Path shaderPath() {
+        if (shaderPath == null) shaderPath = new Path();
+        return shaderPath;
+    }
+
+    private Rect shaderBounds() {
+        if (shaderBounds == null) shaderBounds = new Rect();
+        return shaderBounds;
+    }
+
+    private android.graphics.Paint shaderPaint() {
+        if (shaderPaint == null) {
+            shaderPaint = new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG);
+        }
+        return shaderPaint;
+    }
 
     Box(Context context, Mounter mounter, int id) {
         super(context);
@@ -220,6 +250,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 child.measure(widthSpec, heightSpec);
                 continue;
             }
+            if (child == gpuTexture) {
+                child.measure(MeasureSpec.makeMeasureSpec(getMeasuredWidth(), MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(getMeasuredHeight(), MeasureSpec.EXACTLY));
+                continue;
+            }
             if (child == shaderTexture) {
                 int m = shaderOverflow;
                 child.measure(MeasureSpec.makeMeasureSpec(getMeasuredWidth() + 2 * m, MeasureSpec.EXACTLY),
@@ -237,6 +272,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         for (int i = 0; i < getChildCount(); i++) {
             View child = getChildAt(i);
             if (child == content) {
+                child.layout(0, 0, r - l, b - t);
+                continue;
+            }
+            if (child == gpuTexture) {
                 child.layout(0, 0, r - l, b - t);
                 continue;
             }
@@ -365,14 +404,88 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         shaderSurface = null;
     }
 
-    /** The texture of a fill shader clips to the box's shape, as its read-back frame does. */
+    // --- GPU views ---------------------------------------------------------------
+
+    /**
+     * The box is a GPU view (`on`) or no longer one: libnsh's render thread
+     * presents its frames to a `TextureView` under the children once its
+     * texture is available, and to none while it has none.
+     */
+    void setGpuView(boolean on) {
+        if (on == (gpuTexture != null)) return;
+        if (!on) {
+            android.view.TextureView t = gpuTexture;
+            gpuTexture = null;
+            // Detaching destroys its texture: libnsh lets go of the window first.
+            releaseGpuSurface();
+            removeView(t);
+            return;
+        }
+        if (!isHardwareAccelerated() && isAttachedToWindow()) {
+            android.util.Log.w("nsh", "GPU view " + id + ": the window has no hardware acceleration; it draws nothing");
+            return;
+        }
+        android.view.TextureView t = new android.view.TextureView(getContext());
+        t.setOpaque(false);
+        t.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+        t.setSurfaceTextureListener(new android.view.TextureView.SurfaceTextureListener() {
+            @Override
+            public void onSurfaceTextureAvailable(android.graphics.SurfaceTexture st, int w, int h) {
+                // Also after Android destroyed the last one (the app went to
+                // the background, the box left the window): the new window
+                // shows a frame at once.
+                if (gpuTexture != t) return;
+                long handle = mounter.handle();
+                if (handle == 0) return;
+                releaseGpuSurface();
+                gpuSurface = new android.view.Surface(st);
+                if (Native.gpuWindow(handle, id, gpuSurface, w, h)) mounter.host.requestFrames();
+            }
+
+            @Override
+            public void onSurfaceTextureSizeChanged(android.graphics.SurfaceTexture st, int w, int h) {
+                if (gpuTexture != t) return;
+                long handle = mounter.handle();
+                if (handle != 0 && Native.gpuSize(handle, id, w, h)) mounter.host.requestFrames();
+            }
+
+            @Override
+            public boolean onSurfaceTextureDestroyed(android.graphics.SurfaceTexture st) {
+                // libnsh lets go of the window before the texture is released.
+                releaseGpuSurface();
+                return true;
+            }
+
+            @Override
+            public void onSurfaceTextureUpdated(android.graphics.SurfaceTexture st) {}
+        });
+        gpuTexture = t;
+        addView(t, 0);
+    }
+
+    /** libnsh stops presenting into {@link #gpuSurface}, which is released. */
+    private void releaseGpuSurface() {
+        if (gpuSurface == null) return;
+        long handle = mounter.handle();
+        if (handle != 0) Native.gpuWindow(handle, id, null, 0, 0);
+        gpuSurface.release();
+        gpuSurface = null;
+    }
+
+    /** Its node is deleted, or the app stopped: its texture goes. */
+    void dropGpuView() {
+        setGpuView(false);
+    }
+
+    /** A fill shader's and a GPU view's textures clip to the box's shape, as a read-back frame does. */
     @Override
     protected boolean drawChild(Canvas canvas, View child, long drawingTime) {
-        if (child != shaderTexture) return super.drawChild(canvas, child, drawingTime);
-        shaderBounds.set(0, 0, getWidth(), getHeight());
+        if (child != shaderTexture && child != gpuTexture) return super.drawChild(canvas, child, drawingTime);
+        Rect bounds = shaderBounds();
+        bounds.set(0, 0, getWidth(), getHeight());
         canvas.save();
-        if (decor.rounded()) canvas.clipPath(decor.shape(shaderBounds, 0, shaderPath));
-        else canvas.clipRect(shaderBounds);
+        if (decor.rounded()) canvas.clipPath(decor.shape(bounds, 0, shaderPath()));
+        else canvas.clipRect(bounds);
         boolean more = super.drawChild(canvas, child, drawingTime);
         canvas.restore();
         return more;
@@ -695,12 +808,13 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         if (shaderRole != FILL || shaderBitmap == null || getWidth() <= 0 || getHeight() <= 0) return;
-        shaderBounds.set(0, 0, getWidth(), getHeight());
+        Rect bounds = shaderBounds();
+        bounds.set(0, 0, getWidth(), getHeight());
         canvas.save();
-        if (decor.rounded()) canvas.clipPath(decor.shape(shaderBounds, 0, shaderPath));
-        else canvas.clipRect(shaderBounds);
-        shaderBounds.inset(-shaderOverflow, -shaderOverflow);
-        canvas.drawBitmap(shaderBitmap, null, shaderBounds, shaderPaint);
+        if (decor.rounded()) canvas.clipPath(decor.shape(bounds, 0, shaderPath()));
+        else canvas.clipRect(bounds);
+        bounds.inset(-shaderOverflow, -shaderOverflow);
+        canvas.drawBitmap(shaderBitmap, null, bounds, shaderPaint());
         canvas.restore();
     }
 
@@ -714,8 +828,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         if (bitmap == null) return false;
         int m = screen() ? 0 : shaderOverflow;
         View v = shown();
-        shaderBounds.set(-m, -m, v.getWidth() + m, v.getHeight() + m);
-        canvas.drawBitmap(bitmap, null, shaderBounds, shaderPaint);
+        Rect bounds = shaderBounds();
+        bounds.set(-m, -m, v.getWidth() + m, v.getHeight() + m);
+        canvas.drawBitmap(bitmap, null, bounds, shaderPaint());
         return true;
     }
 
@@ -735,12 +850,14 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             content.setClickable(false);
             content.contentWrapper = true;
             if (shaderTexture != null) removeView(shaderTexture);
+            if (gpuTexture != null) removeView(gpuTexture);
             while (getChildCount() > 0) {
                 View child = getChildAt(0);
                 removeViewAt(0);
                 content.addView(child);
             }
             addView(content);
+            if (gpuTexture != null) addView(gpuTexture, 0);
             if (shaderTexture != null) addView(shaderTexture, 0);
             content.layout(0, 0, getWidth(), getHeight());
         } else if (!split && content != null) {
@@ -789,7 +906,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         // the border at the corners: like CSS, a uniform border clips inside it.
         float inset = clip && decor.rounded() && decor.hasBorder() && decor.uniformBorder() ? decor.borderWidths[0] : 0;
         if ((decor.needsPathClip(clip) || inset > 0) && content == null) {
-            Path shape = decor.shape(new Rect(0, 0, getWidth(), getHeight()), inset, clipPath);
+            Path shape = decor.shape(new Rect(0, 0, getWidth(), getHeight()), inset, clipPath());
             // Not over a web view: {@link #drawInCorners} draws the children once per piece, a
             // corner's through a layer, and the WebView's Vulkan functor aborts when a frame
             // draws it that way (SIGTRAP in `WebViewFunctor::drawVk`, WebView 157 on Android
@@ -993,7 +1110,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * per quarter of it (each only near its corner), for
      * {@link #drawInCorners}.
      */
-    private final Path[] outside = {new Path(), new Path(), new Path(), new Path()};
+    private Path[] outside;
     /**
      * For {@link #drawInCorners} (px): the shape's box (left, top, right,
      * bottom), then where its corners' squares end along each side (the
@@ -1001,23 +1118,29 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * edge, the bottom ones' top edge), on whole pixels so the bands and the
      * squares meet on pixel edges (`clipRect` does not antialias).
      */
-    private final float[] edges = new float[8];
+    private float[] edges;
     /** What {@link #outside} is for: width, height, inset and the four radii. */
-    private final float[] outsideFor = new float[7];
+    private float[] outsideFor;
     private android.graphics.Paint eraser;
 
     /** Updates {@link #outside} for `shape`; false where the paths could not be made. */
     private boolean outside(Path shape, float inset) {
         float w = getWidth(), h = getHeight();
         float[] key = {w, h, inset, decor.radii[0], decor.radii[1], decor.radii[2], decor.radii[3]};
-        if (eraser != null && java.util.Arrays.equals(key, outsideFor)) return true;
+        if (eraser != null && outside != null && java.util.Arrays.equals(key, outsideFor)) return true;
+        if (outside == null) {
+            outside = new Path[4];
+            edges = new float[8];
+            outsideFor = new float[7];
+        }
         float left = inset, top = inset, right = w - inset, bottom = h - inset;
         float cx = (left + right) / 2, cy = (top + bottom) / 2;
         float[][] quarters = {{left, top, cx, cy}, {cx, top, right, cy}, {cx, cy, right, bottom}, {left, cy, cx, bottom}};
         android.graphics.RectF[] at = new android.graphics.RectF[4];
         for (int q = 0; q < 4; q++) {
             Path p = outside[q];
-            p.reset();
+            if (p == null) outside[q] = p = new Path();
+            else p.reset();
             p.addRect(quarters[q][0], quarters[q][1], quarters[q][2], quarters[q][3], Path.Direction.CW);
             if (!p.op(shape, Path.Op.DIFFERENCE)) {
                 eraser = null;
@@ -1384,7 +1507,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         ViewGroup group = container();
         for (int i = group.getChildCount() - 1; i >= 0; i--) {
             View c = group.getChildAt(i);
-            if (c.getVisibility() != VISIBLE || c == shaderTexture) continue;
+            if (c.getVisibility() != VISIBLE || c == shaderTexture || c == gpuTexture) continue;
             float[] pt = inChild(c, x, y);
             // Clipped out of the child: the point is for those under it.
             Decor clipped = Decor.of(c);
@@ -1431,7 +1554,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         float ox = group == this ? 0 : group.getLeft(), oy = group == this ? 0 : group.getTop();
         for (int i = group.getChildCount() - 1; i >= 0; i--) {
             View c = group.getChildAt(i);
-            if (c != shaderTexture && c.getVisibility() == VISIBLE && contains(c, x - ox, y - oy, null)) return null;
+            if (c != shaderTexture && c != gpuTexture && c.getVisibility() == VISIBLE && contains(c, x - ox, y - oy, null)) return null;
         }
         for (int i = group.getChildCount() - 1; i >= 0; i--) {
             View c = group.getChildAt(i);

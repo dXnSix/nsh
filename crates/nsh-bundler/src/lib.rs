@@ -29,12 +29,16 @@ pub mod nshm;
 mod plugin;
 mod props;
 #[cfg(feature = "bundle")]
+mod resilient;
+#[cfg(feature = "bundle")]
 mod split;
 #[cfg(feature = "bundle")]
 mod types;
 
 #[cfg(feature = "bundle")]
 pub use bundle::*;
+#[cfg(feature = "bundle")]
+pub use classes::{UnknownClassAt, unknown_class_warnings, unknown_classes};
 #[cfg(feature = "bundle")]
 pub use glob::GlobDir;
 #[cfg(feature = "bundle")]
@@ -71,6 +75,7 @@ pub fn compile_module(
         compile::Instrumentation::Build { hot_key: None },
         Some(name),
         &modules,
+        None,
     )
     .map_err(|e| compile::strip_ansi(&e))?;
     for d in &compiled.destructured {

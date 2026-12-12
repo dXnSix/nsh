@@ -818,6 +818,214 @@ pub(crate) fn token_key(name: &str) -> u64 {
     hasher.finish()
 }
 
+/// Whether `name` is a syntactically valid design-token name inside `(--<name>)`
+/// or `var(--<name>)`: non-empty, with no whitespace or delimiter characters.
+fn is_valid_token_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ':'))
+}
+
+/// Whether `utility` (variants and `!` already stripped) is a syntactically
+/// valid Tailwind utility referencing a deferred runtime design token via
+/// `<prefix>-(--<name>)[/<modifier>]`, `<prefix>-(<hint>:--<name>)[/<modifier>]`,
+/// or `[...var(--<name>)...]`, without looking up any token values.
+pub(crate) fn is_valid_deferred_variable_utility(
+    theme: &Theme,
+    utility: &str,
+    cond: &super::Condition,
+) -> bool {
+    if is_valid_deferred_variable_class(theme, utility, cond) {
+        return true;
+    }
+    let pseudo_ok = |decls: &[Decl]| !cond.pseudo() || cond.pseudo_color(decls).is_some();
+    for (i, probe) in ["1px", "#000000ff"].into_iter().enumerate() {
+        let Some((probed, used_unhinted)) = substitute_deferred_variables(utility, probe) else {
+            return false;
+        };
+        if super::utilities::parse(theme, &probed).is_some_and(|decls| pseudo_ok(&decls)) {
+            return true;
+        }
+        if i == 0 && !used_unhinted {
+            break;
+        }
+    }
+    false
+}
+
+/// Deferred syntactic check mirroring [`ClassTokens::variable_class`]:
+/// unhinted `<prefix>-(--<token_name>)[/<modifier>]`.
+fn is_valid_deferred_variable_class(theme: &Theme, utility: &str, cond: &super::Condition) -> bool {
+    let Some(open) = utility.find("-(") else {
+        return false;
+    };
+    let prefix = &utility[..open];
+    if prefix.is_empty() {
+        return false;
+    }
+    let rest = &utility[open + 2..];
+    let Some(close) = rest.find(')') else {
+        return false;
+    };
+    let inner = &rest[..close];
+    if inner.contains(':') {
+        return false;
+    }
+    let Some(token_name) = inner.strip_prefix("--") else {
+        return false;
+    };
+    if !is_valid_token_name(token_name) {
+        return false;
+    }
+    let tail = &rest[close + 1..];
+    if !tail.is_empty() && !tail.starts_with('/') {
+        return false;
+    }
+    if tail.is_empty()
+        && !cond.pseudo()
+        && matches!(
+            prefix,
+            "border"
+                | "border-x"
+                | "border-y"
+                | "border-t"
+                | "border-r"
+                | "border-b"
+                | "border-l"
+                | "border-s"
+                | "border-e"
+                | "transition"
+        )
+    {
+        return true;
+    }
+    let negative = prefix.starts_with('-');
+    let unsigned = prefix.strip_prefix('-').unwrap_or(prefix);
+    let pseudo_ok = |decls: &[Decl]| !cond.pseudo() || cond.pseudo_color(decls).is_some();
+    for row in row_order(unsigned) {
+        if !(tail.is_empty() || takes_modifier(row)) {
+            continue;
+        }
+        let ok = match row {
+            COLOR => {
+                !negative
+                    && super::utilities::parse(theme, &format!("{prefix}-[color:#000000ff]{tail}"))
+                        .is_some_and(|decls| pseudo_ok(&decls))
+            }
+            TEXT => {
+                let typography_ok = !negative
+                    && !cond.pseudo()
+                    && match tail.strip_prefix('/') {
+                        None => true,
+                        Some(line) => super::utilities::line_height_modifier(theme, line).is_some(),
+                    };
+                let number_ok = super::utilities::parse(theme, &format!("{prefix}-[1px]{tail}"))
+                    .is_some_and(|decls| pseudo_ok(&decls));
+                typography_ok || number_ok
+            }
+            SHADOW => {
+                !negative
+                    && !cond.pseudo()
+                    && match tail.strip_prefix('/') {
+                        None => true,
+                        Some(alpha) => super::utilities::shadow_with_alpha(&[], alpha).is_some(),
+                    }
+            }
+            FONT | DURATION | EASE | BG_IMAGE | BLUR => !negative && !cond.pseudo(),
+            RADIUS | SPACING | FONT_WEIGHT | TRACKING | LEADING => {
+                super::utilities::parse(theme, &format!("{prefix}-[1{}]{tail}", unit(row)))
+                    .is_some_and(|decls| pseudo_ok(&decls))
+            }
+            _ => false,
+        };
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Deferred syntactic substitution mirroring [`ClassTokens::variables`]: replaces
+/// `(--<name>)`, `(<hint>:--<name>)`, `[var(--<name>)]`, and `[<hint>:var(--<name>)]`
+/// with representative probe values so [`super::utilities::parse`] can validate
+/// the utility, hint, modifier, and pseudo-element compatibility.
+///
+/// Returns `(substituted, used_unhinted)` when at least one valid token reference
+/// was substituted.
+fn substitute_deferred_variables(utility: &str, unhinted_probe: &str) -> Option<(String, bool)> {
+    let factor = takes_factor(utility);
+    let mut out = String::with_capacity(utility.len() + 16);
+    let mut rest = utility;
+    let mut named = false;
+    let mut used_unhinted = false;
+    while let Some(open) = rest.find('(') {
+        out.push_str(&rest[..open]);
+        let value = out.rfind('[').filter(|&at| !out[at..].contains(']'));
+        let is_var = out
+            .strip_suffix("var")
+            .is_some_and(|before| !before.ends_with(|c: char| c.is_ascii_alphanumeric()));
+        if value.is_some() && !is_var {
+            out.push('(');
+            rest = &rest[open + 1..];
+            continue;
+        }
+        let close = open + rest[open..].find(')')?;
+        let inner = &rest[open + 1..close];
+        // `[hint:var(--name)]`: the hint written before it.
+        let written = value.and_then(|at| value_hint(&out[at + 1..out.len() - "var".len()]));
+        let (hint, var) = match (value, inner.split_once(':')) {
+            (Some(_), _) => (written.as_deref(), inner),
+            (None, Some((h, v))) => (Some(h), v),
+            (None, None) => (None, inner),
+        };
+        let in_value = value.is_some();
+        let after = &rest[close + 1..];
+        if !in_value && !after.is_empty() && !after.starts_with('/') {
+            return None;
+        }
+        let name = var.strip_prefix("--")?;
+        if !is_valid_token_name(name) {
+            return None;
+        }
+        let probe = match hint {
+            Some("color") => "#000000ff",
+            Some("image") => "linear-gradient(#000,#fff)",
+            Some("family-name") => "sans",
+            Some("number") => "1",
+            Some("length") => "1px",
+            None if factor => "1",
+            None => {
+                used_unhinted = true;
+                unhinted_probe
+            }
+            Some(_) => return None,
+        };
+        let is_image = hint == Some("image");
+        if let Some(at) = value {
+            if is_image {
+                out.truncate(at + 1);
+            } else {
+                out.truncate(out.len() - "var".len());
+            }
+        } else {
+            out.push('[');
+            if let Some(h) = hint.filter(|_| !is_image) {
+                out.push_str(h);
+                out.push(':');
+            }
+        }
+        out.push_str(probe);
+        if !in_value {
+            out.push(']');
+        }
+        named = true;
+        rest = after;
+    }
+    out.push_str(rest);
+    named.then_some((out, used_unhinted))
+}
+
 /// The type hint an arbitrary value starts with before its `var()`
 /// (`[color:var(--up)]`), as `(hint:--name)` names it.
 fn value_hint(before: &str) -> Option<String> {
@@ -1317,6 +1525,11 @@ impl Theme {
         names.sort_unstable();
         names.dedup();
         names
+    }
+
+    /// Whether design tokens have been loaded onto this theme via [`Theme::set_tokens`].
+    pub fn has_tokens(&self) -> bool {
+        self.tokens.is_some()
     }
 
     /// The design tokens classes name.

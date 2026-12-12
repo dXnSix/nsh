@@ -9,11 +9,11 @@ use nsh_core::{
     geometry::{Bounds, Points},
     platform::clipboard,
 };
-use objc2::rc::Retained;
-use objc2_app_kit::{NSBitmapImageRep, NSWindow};
+use objc2::{Message, rc::Retained};
+use objc2_app_kit::{NSBitmapImageRep, NSView, NSWindow};
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
-use objc2_foundation::MainThreadMarker;
+use objc2_foundation::{MainThreadMarker, NSRect};
 
 use crate::surface::Surface;
 
@@ -178,8 +178,14 @@ pub(crate) fn composited_image(window: &NSWindow) -> Result<CFRetained<CGImage>,
         ),
         CGSize::new(frame.size.width, frame.size.height),
     );
-    let mut ids = Vec::new();
-    front_to_back(window, &mut ids);
+    let mut windows = Vec::new();
+    front_to_back(window, &mut windows);
+    let mut ids: Vec<u32> = Vec::new();
+    for id in windows.iter().map(|w| w.windowNumber() as u32) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
     let mut values: Vec<*const std::ffi::c_void> = ids
         .iter()
         .map(|&id| id as usize as *const std::ffi::c_void)
@@ -209,22 +215,22 @@ pub(crate) fn composited_image(window: &NSWindow) -> Result<CFRetained<CGImage>,
     Ok(image)
 }
 
-/// The numbers of `window`, its sheets and its visible child windows,
-/// frontmost first (the order the window server composites them in).
-fn front_to_back(window: &NSWindow, ids: &mut Vec<u32>) {
+/// `window`, its sheets and its visible child windows (popups: overlays,
+/// menus, tooltips, select lists), frontmost first (the order the window
+/// server composites them in).
+fn front_to_back(window: &NSWindow, windows: &mut Vec<Retained<NSWindow>>) {
     if let Some(sheet) = window.attachedSheet() {
-        front_to_back(&sheet, ids);
+        front_to_back(&sheet, windows);
     }
     if let Some(children) = window.childWindows() {
         for child in children.to_vec().iter().rev() {
             if child.isVisible() {
-                front_to_back(child, ids);
+                front_to_back(child, windows);
             }
         }
     }
-    let id = window.windowNumber() as u32;
-    if !ids.contains(&id) {
-        ids.push(id);
+    if !windows.iter().any(|w| std::ptr::eq(&**w, window)) {
+        windows.push(window.retain());
     }
 }
 
@@ -377,8 +383,42 @@ fn png(rep: &NSBitmapImageRep) -> Result<Vec<u8>, String> {
 }
 
 /// Renders the window's content in process (`cacheDisplayInRect:`) into a
-/// bitmap rep.
+/// bitmap rep, with its sheets and visible child windows (popups) drawn over
+/// it where they are, as [`composited`] has them.
 fn drawn_rep(window: &NSWindow) -> Result<Retained<NSBitmapImageRep>, String> {
+    let (view, rep) = drawn_content(window)?;
+    let mut windows = Vec::new();
+    front_to_back(window, &mut windows);
+    // Back to front, over the window's own picture.
+    let over: Vec<_> = windows
+        .iter()
+        .rev()
+        .filter(|w| !std::ptr::eq(&***w, window))
+        .filter_map(|w| {
+            let (content, picture) = drawn_content(w).ok()?;
+            Some((picture, screen_rect(w, &content)))
+        })
+        .collect();
+    if !over.is_empty() {
+        let origin = screen_rect(window, &view).origin;
+        let layers: Vec<_> = over
+            .iter()
+            .map(|(picture, rect)| {
+                let mut rect = *rect;
+                rect.origin.x -= origin.x;
+                rect.origin.y -= origin.y;
+                (&**picture, rect)
+            })
+            .collect();
+        draw_over(&rep, &layers)?;
+    }
+    Ok(rep)
+}
+
+/// The window's content view and its picture drawn in process.
+fn drawn_content(
+    window: &NSWindow,
+) -> Result<(Retained<NSView>, Retained<NSBitmapImageRep>), String> {
     let view = window.contentView().ok_or("the window has no content")?;
     if let Some(layer) = view.layer() {
         crate::surface::quiet(|| order_by_z(&layer));
@@ -392,7 +432,42 @@ fn drawn_rep(window: &NSWindow) -> Result<Retained<NSBitmapImageRep>, String> {
     let hidden = crate::shader::hide_masked(window);
     view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
     hidden.iter().for_each(|c| c.setHidden(false));
-    Ok(rep)
+    Ok((view, rep))
+}
+
+/// `view`'s bounds in screen points (from the bottom left).
+fn screen_rect(window: &NSWindow, view: &NSView) -> NSRect {
+    window.convertRectToScreen(view.convertRect_toView(view.bounds(), None))
+}
+
+/// Draws each picture over `base` (source over, in order) at its rectangle,
+/// in `base`'s points from its bottom left.
+fn draw_over(
+    base: &NSBitmapImageRep,
+    layers: &[(&NSBitmapImageRep, NSRect)],
+) -> Result<(), String> {
+    use objc2_app_kit::{NSCompositingOperation, NSGraphicsContext};
+    let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(base)
+        .ok_or("cannot draw into the picture")?;
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&context));
+    for (picture, rect) in layers {
+        // SAFETY: a rectangle, the whole picture (zero), an operation and no
+        // hints, drawn into the current context made above.
+        unsafe {
+            picture.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                *rect,
+                NSRect::ZERO,
+                NSCompositingOperation::SourceOver,
+                1.0,
+                false,
+                None,
+            );
+        }
+    }
+    context.flushGraphics();
+    NSGraphicsContext::restoreGraphicsState_class();
+    Ok(())
 }
 
 /// Renders the window's content in process (`cacheDisplayInRect:`) as a

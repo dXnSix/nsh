@@ -323,6 +323,127 @@ fn streaming_table_keeps_completed_cells_through_appends_and_last_row_edits() {
     assert!(!app.shows("Narrow"));
 }
 
+#[component]
+fn LongStreamingTable() -> impl IntoElement {
+    use nsh_base::text_view::MarkdownOptions;
+    let mut markdown = String::from("| Name | Type | Notes |\n|---|---|---|\n");
+    for n in 0..40 {
+        let notes = if n == 5 {
+            "a much longer note than the rest"
+        } else {
+            "short"
+        };
+        markdown.push_str(&format!("| n{n} | t{n} | {notes} {n} |\n"));
+    }
+    markdown.push_str("| tail | tt | being writ");
+    text_view()
+        .options(MarkdownOptions {
+            streaming: true,
+            ..Default::default()
+        })
+        .markdown(SharedString::from(markdown))
+}
+
+/// A streaming table lays its rows out in blocks of grids: rows of
+/// different blocks keep the same columns and stack without gaps.
+#[test]
+fn streaming_table_blocks_share_columns() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        LongStreamingTable,
+    >()))
+    .unwrap();
+    app.wait_for("t39").unwrap();
+    let screen = app.screen();
+    let at = |s: &str| screen.layout(s).unwrap().unwrap().bounds;
+    for (a, b) in [
+        ("n1", "n38"),
+        ("t1", "t38"),
+        ("short 1", "short 38"),
+        ("t30", "t31"),
+    ] {
+        assert_eq!(at(a).origin.x, at(b).origin.x, "{a} / {b}");
+    }
+    // Row n31 starts the second block (the head is row 0). Rows round
+    // to whole points, so steps differ by at most one, block edge or not.
+    // (Rows the view culls are not on screen: steps between shown ones.)
+    let y = |n: usize| {
+        screen
+            .layout(&format!("n{n}"))
+            .unwrap()
+            .map(|l| l.bounds.origin.y.0)
+    };
+    let steps: Vec<f32> = (1..40)
+        // n5 wraps its long note onto a second line.
+        .filter(|n| *n != 5)
+        .filter_map(|n| Some(y(n + 1)? - y(n)?))
+        .collect();
+    assert!(steps.len() >= 30, "{steps:?}");
+    let (lo, hi) = steps
+        .iter()
+        .fold((f32::MAX, 0.0f32), |(l, h), s| (l.min(*s), h.max(*s)));
+    assert!(hi - lo <= 1.0, "{steps:?}");
+}
+
+/// A Rust block streaming in, 20 lines a press, with an action.
+#[component]
+fn GrowingCode() -> impl IntoElement {
+    use nsh_base::text_view::{MarkdownOptions, TextViewCodeAction, TextViewCodeActionEvent};
+    let lines = signal(300usize);
+    let exported = signal(String::new());
+    view()
+        .flex_col()
+        .child(text("More").on_press(move || lines.update(|n| *n += 20)))
+        .child(text(move || format!("Exported {}", exported.get())))
+        .child(
+            text_view()
+                .options(MarkdownOptions {
+                    streaming: true,
+                    ..Default::default()
+                })
+                .code_block_actions(vec![TextViewCodeAction::new("export").with_label("Export")])
+                .on_code_block_action(move |e: &TextViewCodeActionEvent| {
+                    let last = e
+                        .code
+                        .code
+                        .lines()
+                        .next_back()
+                        .unwrap_or_default()
+                        .to_owned();
+                    exported.set(format!("{} lines, {last}", e.code.code.lines().count()));
+                })
+                .markdown(move || {
+                    let mut markdown = String::from("```rust\n");
+                    for n in 0..lines.get() {
+                        markdown.push_str(&format!("let value_{n} = {n};\n"));
+                    }
+                    Some(SharedString::from(markdown))
+                }),
+        )
+}
+
+/// A streamed code block shows every line as it grows (its settled lines'
+/// spans kept, the last ones made again), and its actions get the block as
+/// it is when pressed, not as it was when they were made.
+#[test]
+fn a_streamed_code_block_hands_its_actions_its_latest_code() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<GrowingCode>(),
+    ))
+    .unwrap();
+    app.wait_for("text:/value_299 = 299;/").unwrap();
+    for lines in [320, 340] {
+        app.press("More").unwrap();
+        let last = lines - 1;
+        app.wait_for(&format!("text:/value_{last} = {last};/"))
+            .unwrap();
+        app.press("label:Export >> nth=0").unwrap();
+        app.wait_for(&format!(
+            "Exported {lines} lines, let value_{last} = {last};"
+        ))
+        .unwrap();
+    }
+}
+
 /// A paragraph with two links, and a stop after it; what the links
 /// reported and where the focus came, on screen.
 #[component]
@@ -884,6 +1005,203 @@ mod streaming {
         if let Ok(path) = std::env::var("NSH_BENCH_ITEMS") {
             std::fs::write(path, counts).unwrap();
         }
+    }
+
+    /// The 400-row table and 400-item list of [`bench_text_view_streaming`]
+    /// with each update split: p50/p95, updates over a 120 Hz frame
+    /// (8.3 ms), and the commit phases (`Core::take_commit_phases`) summed
+    /// and at p95. `cargo test --release -p nsh-base --test base
+    /// bench_text_view_streaming_phases -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_text_view_streaming_phases() {
+        let pct = |v: &mut Vec<f64>, p: f64| {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[((v.len() - 1) as f64 * p).round() as usize]
+        };
+        for (name, source) in [
+            ("ends in a 400-row table", table(400)),
+            ("ends in a 400-item list", list(400)),
+            ("typical, 20 KB", reply(20_000)),
+        ] {
+            REPLY.set(source.clone());
+            let mut core = Core::new(ApproxTextEngine, Size::new(px(390.0), px(844.0)));
+            core.set_phase_timing(true);
+            core.mount_root(&nsh_testing::windowed_root_with::<Streamed>(|| ()));
+            let batch = core.commit().expect("the first frame");
+            let host = batch
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child,
+                        ..
+                    } => Some(*child),
+                    _ => None,
+                })
+                .expect("the root's host");
+            let _ = core.take_commit_phases();
+            let start_work = core.work_counts();
+            let (mut times, mut items) = (Vec::new(), 0usize);
+            let mut phases: Vec<Vec<f64>> = vec![Vec::new(); 9];
+            let mut names = [""; 9];
+            let mut event_ms = Vec::new();
+            for _ in 0..source.len().div_ceil(24) {
+                let start = Instant::now();
+                assert!(core.component_event(host, EventKind::Press, &EventPayload::None));
+                event_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+                let batch = core.commit();
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+                items += batch.map_or(0, |b| b.items.len());
+                for (i, (n, d)) in core.take_commit_phases().named().iter().enumerate() {
+                    names[i] = n;
+                    phases[i].push(d.as_secs_f64() * 1000.0);
+                }
+            }
+            let end_work = core.work_counts();
+            let n = times.len();
+            let over = times.iter().filter(|t| **t > 8.3).count();
+            let total: f64 = times.iter().sum();
+            let ev_total: f64 = event_ms.iter().sum();
+            let (p50, p95, max) = (pct(&mut times, 0.5), pct(&mut times, 0.95), times[n - 1]);
+            println!(
+                "{name}: {n} updates, total {total:.1} ms, p50 {p50:.2} / p95 {p95:.2} / max {max:.2} ms, over 8.3 ms: {over}, items {items}"
+            );
+            // Whether an update's own cost grows with the document: the mean
+            // over the first and the last tenth of the stream.
+            let tenth = (n / 10).max(1);
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            let (early, late) = (mean(&event_ms[..tenth]), mean(&event_ms[n - tenth..]));
+            println!(
+                "  event (before commit): total {ev_total:.1} ms, p95 {:.2}, mean first/last tenth {early:.3} / {late:.3}",
+                pct(&mut event_ms, 0.95)
+            );
+            for (i, v) in phases.iter_mut().enumerate() {
+                let sum: f64 = v.iter().sum();
+                if sum >= 1.0 {
+                    println!(
+                        "  {:<11} total {sum:>8.1} ms, p95 {:>6.2}",
+                        names[i],
+                        pct(v, 0.95)
+                    );
+                }
+            }
+            println!(
+                "  layouts {} (hits {}), text measures {} (hits {}), list binds {}",
+                end_work.layouts - start_work.layouts,
+                end_work.layout_cache_hits - start_work.layout_cache_hits,
+                end_work.text_measures - start_work.text_measures,
+                end_work.text_cache_hits - start_work.text_cache_hits,
+                end_work.list_binds - start_work.list_binds,
+            );
+        }
+    }
+
+    thread_local! {
+        /// Ordered Markdown snapshots stepped through by [`Stepped`].
+        static STEPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Advances to the next Markdown snapshot in [`STEPS`] on each press.
+    #[component]
+    fn Stepped() -> impl IntoElement {
+        let step = signal(0usize);
+        view()
+            .flex_1()
+            .on_press(move || step.update(|n| *n += 1))
+            .child(
+                text_view()
+                    .markdown(move || {
+                        let i = step.get();
+                        STEPS.with_borrow(|steps| steps.get(i).cloned().map(SharedString::from))
+                    })
+                    .options(MarkdownOptions {
+                        streaming: true,
+                        ..MarkdownOptions::default()
+                    }),
+            )
+    }
+
+    fn run_steps(snapshots: Vec<String>) -> Vec<usize> {
+        let count = snapshots.len();
+        STEPS.set(snapshots);
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(390.0), px(844.0)));
+        core.mount_root(&nsh_testing::windowed_root_with::<Stepped>(|| ()));
+        let batch = core.commit().expect("the first frame");
+        let host = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child,
+                    ..
+                } => Some(*child),
+                _ => None,
+            })
+            .expect("the root's host");
+        let mut items = Vec::with_capacity(count.saturating_sub(1));
+        for _ in 1..count {
+            assert!(core.component_event(host, EventKind::Press, &EventPayload::None));
+            let batch = core.commit();
+            items.push(batch.map_or(0, |b| b.items.len()));
+        }
+        items
+    }
+
+    #[test]
+    fn streaming_updates_keep_settled_blocks_mounted() {
+        let prefix = |sections: usize| {
+            let block = "## Heading\n\nParagraph text.\n\n- item one\n- item two\n\n```rust\nlet x = 1;\n```\n\n> A quote.\n\n---\n\n";
+            block.repeat(sections)
+        };
+        let snapshots = |sections: usize| {
+            let base = prefix(sections);
+            vec![
+                format!("{base}Tail paragraph"),
+                format!("{base}Tail paragraph with more words"),
+                format!("{base}Tail paragraph with more words\n\n| Col A | Col B |\n"),
+                format!(
+                    "{base}Tail paragraph with more words\n\n| Col A | Col B |\n|---|---|\n| 1 | 2 |\n"
+                ),
+            ]
+        };
+
+        // Both documents exceed the viewport height so the root emits the same
+        // single overflow update alongside the tail's mount items.
+        let medium = run_steps(snapshots(3));
+        let long = run_steps(snapshots(12));
+        // Settled blocks before the tail keep their rows and emit zero mount
+        // items regardless of how many blocks precede the update.
+        assert_eq!(medium, long);
+        assert!(
+            medium.iter().all(|&n| n > 0),
+            "each step updates the tail: {medium:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_list_keeps_settled_items_mounted() {
+        // A list that is the last block: the item being written, and the
+        // one that stops being the last, are made again; the items before
+        // them keep their views however many there are.
+        let snapshots = |items: usize| {
+            let base: String = (0..items)
+                .map(|n| format!("- item `{n}` with *text*\n"))
+                .collect();
+            vec![
+                format!("Intro.\n\n{base}- tail"),
+                format!("Intro.\n\n{base}- tail with more"),
+                format!("Intro.\n\n{base}- tail with more\n- next"),
+                format!("Intro.\n\n{base}- tail with more\n- next item\n  - nested"),
+            ]
+        };
+        // Both exceed the viewport, as in the test above.
+        let short = run_steps(snapshots(60));
+        let long = run_steps(snapshots(200));
+        assert_eq!(short, long);
+        assert!(short.iter().all(|&n| n > 0), "each step updates: {short:?}");
     }
 }
 
@@ -2756,4 +3074,282 @@ fn a_checked_tasks_style_stays_on_its_own_text() {
         assert!(s.decoration.line_through, "{text} is not struck through");
         assert_eq!(s.color, done.color, "{text} is not muted");
     }
+}
+
+mod narrow_updates {
+    //! A streamed reply leaves its footnotes as they were made, and a plain
+    //! `selectedText` is the selection the platform reported, read without
+    //! the document.
+
+    use std::{
+        cell::Cell,
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+
+    use nsh_base::{
+        MarkdownOptions, TextSelectionFormat, TextSelectionOptions, TextView, TextViewApi,
+        TextViewSelectionEvent, text_view,
+    };
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, ROOT_ID, Size,
+        platform::{Idiom, Os},
+        prelude::*,
+    };
+    use nsh_engine::EngineConfig;
+    use nsh_testing::{DragOptions, Headless};
+
+    thread_local! {
+        /// How many times the footnote's image was made.
+        static NOTE_RENDERS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The average time of a plain `selectedText` call and the text it
+    /// gave, measured by [`LargeSelectable`] on the engine's thread.
+    static PLAIN_CALL: Mutex<Option<(Duration, String)>> = Mutex::new(None);
+
+    /// A reply whose last paragraph grows by a word with each press, with
+    /// a footnote whose image counts the times it is made.
+    #[component]
+    fn StreamedWithNote() -> impl IntoElement {
+        let words = signal(0usize);
+        view()
+            .flex_1()
+            .on_press(move || words.update(|n| *n += 1))
+            .child(
+                text_view()
+                    .markdown(move || {
+                        let mut md = String::from(
+                            "[^n]: The note ![pic](https://example.com/n.png)\n\nIntro[^n] and",
+                        );
+                        for _ in 0..words.get() {
+                            md.push_str(" word");
+                        }
+                        Some(SharedString::from(md))
+                    })
+                    .options(MarkdownOptions {
+                        streaming: true,
+                        ..MarkdownOptions::default()
+                    })
+                    .render_image(
+                        |InContext(image, _): &InContext<
+                            nsh_base::text_view::Image,
+                            nsh_base::TextViewImageContext,
+                        >| {
+                            NOTE_RENDERS.set(NOTE_RENDERS.get() + 1);
+                            view()
+                                .test_id(&format!("image:{}", image.alt))
+                                .w(px(10.0))
+                                .h(px(10.0))
+                        },
+                    ),
+            )
+    }
+
+    /// Tokens appended to the body leave the footnotes alone: the view's
+    /// footnotes depend on the footnotes and the task count, not on every
+    /// block of the document.
+    #[test]
+    fn footnotes_are_not_made_again_for_tokens_outside_them() {
+        NOTE_RENDERS.set(0);
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(390.0), px(844.0)));
+        core.mount_root(&nsh_testing::windowed_root_with::<StreamedWithNote>(|| ()));
+        let batch = core.commit().expect("the first frame");
+        let host = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child,
+                    ..
+                } => Some(*child),
+                _ => None,
+            })
+            .expect("the root's host");
+        let first = NOTE_RENDERS.get();
+        assert!(first >= 1, "the footnote's image was not made");
+        for _ in 0..8 {
+            assert!(core.component_event(host, EventKind::Press, &EventPayload::None));
+            core.commit();
+        }
+        assert_eq!(
+            NOTE_RENDERS.get(),
+            first,
+            "the footnotes were made again for tokens outside them"
+        );
+    }
+
+    /// A selectable view reporting, at each selection, whether its plain
+    /// `selectedText` (the default format and `plain` given) is the text
+    /// the event carries.
+    #[component]
+    fn PlainSelection() -> impl IntoElement {
+        let doc_ref = component_ref::<TextView>();
+        let log = signal(String::new());
+        view()
+            .flex_1()
+            .items_start()
+            .child(
+                text_view()
+                    .component_ref(&doc_ref)
+                    .selectable(true)
+                    .markdown("# Title\n\nQuote **this** part, with a [link](https://x.y).")
+                    .on_selection_change(move |e: &TextViewSelectionEvent| {
+                        let (default, plain) = doc_ref
+                            .api::<TextViewApi>()
+                            .map(|r| {
+                                (
+                                    r.selected_text(None),
+                                    r.selected_text(Some(TextSelectionOptions::format(
+                                        TextSelectionFormat::Plain,
+                                    ))),
+                                )
+                            })
+                            .unwrap_or_default();
+                        let same = default == e.text.as_str() && plain == e.text.as_str();
+                        log.set(format!("{}|{same}", e.text));
+                    }),
+            )
+            .child(text(move || format!("Plain {}", log.get())))
+    }
+
+    #[test]
+    fn plain_selected_text_is_the_reported_selection() {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<PlainSelection>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("Title").unwrap();
+        app.drag("Title", point(px(120.0), px(40.0)), DragOptions::default())
+            .unwrap();
+        let line = app
+            .screen()
+            .texts()
+            .into_iter()
+            .find_map(|t| t.strip_prefix("Plain "))
+            .expect("the log")
+            .to_owned();
+        let (selected, same) = line.rsplit_once('|').expect("a selection was reported");
+        assert!(!selected.is_empty(), "nothing was selected: {line:?}");
+        assert_eq!(same, "true", "selectedText differs from {selected:?}");
+    }
+
+    /// A long selectable document whose first selection times plain
+    /// `selectedText` calls ([`PLAIN_CALL`]).
+    #[component]
+    fn LargeSelectable() -> impl IntoElement {
+        let doc_ref = component_ref::<TextView>();
+        let mut md = String::from("# Title\n\n");
+        for n in 0..4000 {
+            md.push_str(&format!(
+                "Paragraph {n} with **bold**, `code` and a [link](https://example.com/{n}).\n\n"
+            ));
+        }
+        let md = SharedString::from(md);
+        view().flex_1().items_start().child(
+            text_view()
+                .component_ref(&doc_ref)
+                .selectable(true)
+                .markdown(move || Some(md.clone()))
+                .on_selection_change(move |e: &TextViewSelectionEvent| {
+                    if e.text.is_empty() || PLAIN_CALL.lock().unwrap().is_some() {
+                        return;
+                    }
+                    let Some(api) = doc_ref.api::<TextViewApi>() else {
+                        return;
+                    };
+                    const CALLS: u32 = 10_000;
+                    let start = Instant::now();
+                    let mut text = String::new();
+                    for _ in 0..CALLS {
+                        text = std::hint::black_box(api.selected_text(None));
+                    }
+                    *PLAIN_CALL.lock().unwrap() = Some((start.elapsed() / CALLS, text));
+                }),
+        )
+    }
+
+    /// `cargo test --release -p nsh-base --test base bench_plain_selected_text
+    /// -- --ignored --nocapture`: a plain `selectedText` of a 4000-block
+    /// document costs a copy of the selection, not of the document.
+    #[test]
+    #[ignore]
+    fn bench_plain_selected_text() {
+        *PLAIN_CALL.lock().unwrap() = None;
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<LargeSelectable>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("Title").unwrap();
+        app.drag("Title", point(px(200.0), px(60.0)), DragOptions::default())
+            .unwrap();
+        let (per_call, text) = PLAIN_CALL
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("a selection was reported");
+        println!(
+            "plain selectedText of a 4000-block document: {:.3} µs per call ({} bytes selected)",
+            per_call.as_secs_f64() * 1e6,
+            text.len()
+        );
+    }
+}
+
+#[test]
+fn inline_custom_render_flattens_text_spans_and_keeps_view_attachments() {
+    use nsh_base::text_view::{Block, CustomNode, Document, Inline};
+
+    #[component]
+    fn CustomInlineHost() -> impl IntoElement {
+        let doc = Document::new(vec![Block::paragraph(vec![
+            Inline::text("Start "),
+            Inline::Strong {
+                content: vec![Inline::Custom(
+                    CustomNode::new("seg").with_content(vec![Inline::text("bold-seg")]),
+                )],
+            },
+            Inline::text(" and "),
+            Inline::Custom(CustomNode::new("chip").with_text("badge")),
+        ])]);
+        text_view()
+            .document(doc)
+            .render_custom(|node: &CustomNode| {
+                if node.name == "chip" {
+                    view()
+                        .test_id("custom-chip")
+                        .w(px(40.0))
+                        .h(px(16.0))
+                        .child(text(node.text.clone()))
+                        .into_element()
+                } else {
+                    let label = match node.content.first() {
+                        Some(Inline::Text { text }) => text.clone(),
+                        _ => node.text.clone(),
+                    };
+                    text(label)
+                        .test_id("custom-inline-span")
+                        .bg(Color::rgba(0x11, 0x22, 0x33, 0xff))
+                        .into_element()
+                }
+            })
+    }
+
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        CustomInlineHost,
+    >()))
+    .unwrap();
+    app.wait_for("badge").unwrap();
+    let span = app.screen().span_style("id:custom-inline-span").unwrap();
+    assert_eq!(span.font_weight, 600);
+    assert!(span.background.is_some());
+    assert!(
+        app.screen()
+            .view_style("id:custom-inline-span")
+            .unwrap()
+            .is_none()
+    );
+    assert!(app.screen().matches("id:custom-chip").unwrap());
+    assert!(app.screen().view_style("id:custom-chip").unwrap().is_some());
 }

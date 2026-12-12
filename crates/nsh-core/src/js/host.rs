@@ -137,7 +137,7 @@ pub fn element_bits(tag: crate::Tag) -> u32 {
             Tag::InputAccessory => on::INPUT_ACCESSORY,
             Tag::View | Tag::GpuView => on::VIEW,
             Tag::Shader => on::VIEW | on::SHADER | on::FILL,
-            Tag::ShaderEffect => on::VIEW | on::SHADER | on::EFFECT,
+            Tag::ShaderEffect => on::VIEW | on::SHADER | on::EFFECT | on::SHADER_EFFECT,
             Tag::ShaderTransition => on::VIEW | on::SHADER | on::TRANSITION,
             Tag::ScreenEffect => on::SHADER | on::EFFECT,
             Tag::ScreenTransition => on::SHADER | on::TRANSITION,
@@ -289,6 +289,8 @@ pub mod on {
     /// `<Shader>` only (a shader that fills its box, not an effect or a
     /// transition).
     pub const FILL: u32 = 1 << 17;
+    /// `<ShaderEffect>` only (not `ScreenEffect`).
+    pub const SHADER_EFFECT: u32 = 1 << 18;
     /// Set by the runtime itself, not part of the elements' types.
     pub const INTERNAL: u32 = 1 << 31;
 }
@@ -585,6 +587,10 @@ export interface KeyEvent {
   defaultPrevented: boolean;
   /** When the key went down or came up, in milliseconds since an arbitrary origin: the time the platform recorded, not when the listener ran, so `up.timestamp - down.timestamp` is how long the key was held. On the clock of the platform's touch events (a `TouchPoint`'s `timestamp`). The terminal, GPUI and synthetic input give the time the host received the key: a delay before that is not taken out, a wait for JS after it still is. */
   timestamp: number;
+  /** Whether the platform cancelled this key release rather than ending the press normally (for example Android's `FLAG_CANCELED` or `onBackCancelled`). Always `false` on `onKeyDown`. */
+  cancelled: boolean;
+  /** Whether an input method is composing when this transition happened (matching the W3C `KeyboardEvent.isComposing` flag). `false` when no composition is active. */
+  isComposing: boolean;
 }
 
 /** Where the core placed an overlay: the payload of `onPosition`. */
@@ -633,7 +639,7 @@ export interface MouseEvent {
   pressedButton: MouseButton | null;
   /** The button that changed at this event: the released one on `onMouseUp`, `null` on a move. */
   button: MouseButton | null;
-  /** `"mouse"`, or `"pen"` for a pen over a tablet. */
+  /** `"mouse"`, or `"pen"` for a pen over a tablet; `"touch"` for a hover Android reports with a finger. */
   pointerType: PointerType;
   /** How hard it presses, 0 to 1 (`PointerEvent.pressure`): 0.5 with a button down and 0 without on a device without pressure. */
   pressure: number;
@@ -969,6 +975,12 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         "The device refused this fill's pipeline. Fires once for the current source.",
     ),
     (
+        EventKind::Ready,
+        on::FILL | on::SHADER_EFFECT,
+        "() => void",
+        "The first frame for the current source was drawn. Fires once for each source; not after a refusal (`onError`).",
+    ),
+    (
         EventKind::LoadEnd,
         on::IMAGE,
         "() => void",
@@ -1012,6 +1024,12 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
     ),
     (EventKind::Refresh, on::SCROLL | on::LIST, "() => void", ""),
     (EventKind::LoadMore, on::LIST, "() => void", ""),
+    (
+        EventKind::Prefetch,
+        on::LIST,
+        "(e: { first: number; last: number }) => void",
+        "Rows came within a few rows past those the list renders, in the direction it scrolls: items `first` to `last` (inclusive) are next, so warm their images or parse their text now. Each row once as it enters; one that leaves and comes back is reported again.",
+    ),
     (
         EventKind::LoadMoreAtStart,
         on::LIST,
@@ -1088,13 +1106,13 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::KeyDown,
         on::ALL,
         "(e: KeyEvent) => void",
-        "A hardware key went down on the focused view or a view inside it on desktop and Web. It bubbles to enabled listening ancestors within the same native window. `defaultPrevented` is the mounted `captureKeys` decision for this transition. A focused native input reports none, to itself or around it: it keeps the keys that edit it. Bind the keys a hidden input's component reacts to with `keymap.bind` and `forFocus` while it has the focus, or read `onKeyPress`.",
+        "A hardware key went down on the focused view or a view inside it on desktop and Web. It bubbles to enabled listening ancestors within the same native window. `defaultPrevented` is the mounted `captureKeys` decision for this transition. A focused native input reports only the keys it does not use (a function key, or Tab on a single-line input), to itself and around it: it keeps the keys that edit it. Bind the keys a hidden input's component reacts to with `keymap.bind` and `forFocus` while it has the focus, or read `onKeyPress`.",
     ),
     (
         EventKind::KeyUp,
         on::ALL,
         "(e: KeyEvent) => void",
-        "A hardware key came up on the focused view, with this transition's `defaultPrevented` decision; it bubbles as `onKeyDown` does. A window that loses the focus invents no releases, so not every key down gets its up: when `lifecycle()` leaves `active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released. A focused native input reports none.",
+        "A hardware key came up on the focused view, with this transition's `defaultPrevented` decision and `cancelled` when the platform cancelled the release (for example Android's `FLAG_CANCELED`); it bubbles as `onKeyDown` does. A window that loses the focus invents no releases, so not every key down gets its up: when `lifecycle()` leaves `active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released. A focused native input reports only the keys it lets through, as `onKeyDown` says.",
     ),
     (
         EventKind::CompositionChange,
@@ -1143,13 +1161,31 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::Cancel,
         on::OVERLAY,
         "() => void",
-        "Escape or the Android back button, while this is the top overlay listening to it (it takes the key from the overlays below, the pages and `BackHandler`). A `Dialog` shown above takes the key first: this hears it once no dialog is above. Closing is the app's.",
+        "Escape or the Android back button, while this is the top overlay listening to it in its window (it takes the key from the overlays below, the pages and `BackHandler`; Escape pressed in another window goes to that window's). A `Dialog` shown above takes the key first: this hears it once no dialog is above. Closing is the app's.",
     ),
     (
         EventKind::DetentChange,
         on::MODAL,
         "(e: { detent: SheetDetent }) => void",
         "The user moved an iOS sheet to another of its `detents` (dragging it, its grabber, a scroll at its edge, a screen reader): set `detent` to it to keep the app's value in step.",
+    ),
+    (
+        EventKind::TransitionStart,
+        on::SCREEN,
+        "(e: { closing: boolean }) => void",
+        "The page started to come in (`closing` false: pushed) or go (`closing` true: popped, or a back gesture began). Followed by `onTransitionEnd`, or `onGestureCancel` when the user lets a back gesture go; a page that changes at once hears both together.",
+    ),
+    (
+        EventKind::TransitionEnd,
+        on::SCREEN,
+        "(e: { closing: boolean }) => void",
+        "The page finished coming in or going: its motion ended (`onDismiss` says its route is gone).",
+    ),
+    (
+        EventKind::GestureCancel,
+        on::SCREEN,
+        "(e: { closing: boolean }) => void",
+        "The user let a back gesture go without popping the page, which stays.",
     ),
     (
         EventKind::Position,
@@ -1242,6 +1278,9 @@ const GROUPS: &[(u32, &str, &str)] = &[
 /// of `nsh` (`WebView`, `Video`, ...) extend, and the options the refs'
 /// methods take (`RevealOptions`).
 pub fn declarations() -> String {
+    if !crate::element::DECLARATIONS {
+        return String::new();
+    }
     use std::fmt::Write as _;
     let mut types = TsTypes::default();
     let mut specs = Vec::new();

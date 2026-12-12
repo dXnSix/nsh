@@ -29,6 +29,20 @@ use crate::sink_text::{sink_edit, utf16_to_byte};
 /// is in progress).
 const SINK_LIMIT: usize = 256;
 
+/// How many reported texts an echo of the app's `value` is looked for in
+/// (`State::unechoed`). Each is kept as a hash, so the bound is large
+/// enough for a burst of input that comes before the app runs (a typed
+/// string in a test, a held key on a busy thread; #5319).
+const UNECHOED_LIMIT: usize = 4096;
+
+/// The key an unechoed report is kept under (`State::unechoed`).
+fn echo_key(text: &str) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    (text.len(), h.finish())
+}
+
 /// How long a forward move of the sink's own caret waits for the text it
 /// may belong to (`sink_selection`).
 const SINK_TEXT_WAIT: Duration = Duration::from_millis(50);
@@ -102,6 +116,10 @@ pub(crate) struct Ed {
     pub(crate) sel_rev: Signal<u64>,
     /// Diagnostics, decorations or search matches changed.
     pub(crate) marks_rev: Signal<u64>,
+    /// The search's current match may have changed (the primary selection
+    /// moved) while the matches did not: only the matches' layer reads it,
+    /// so a caret move does not lay out every row in view again.
+    pub(crate) current_match_rev: Signal<u64>,
     /// What an input method composes changed.
     pub(crate) composition_rev: Signal<u64>,
     /// What an input method is composing and where it shows (`follow_composition`).
@@ -166,9 +184,21 @@ pub(crate) struct Ed {
     pub(crate) completion: super::completion::Completion,
     /// The definition link: the hover request out, the range underlined.
     pub(crate) definition: super::definition::Definition,
+    /// The editor's own owner. Its tasks run under it, not under whatever
+    /// owner calls in (a completion effect or menu row, disposed right
+    /// after): a task cancelled with that owner would leave its flag set
+    /// (`highlighting`) and drop what it held (the parser) for good.
+    owner: Owner,
 }
 
 impl Ed {
+    /// Spawns `task` under the editor's owner (see `owner`).
+    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + 'static) {
+        self.owner.run(|| {
+            spawn(task);
+        });
+    }
+
     pub(crate) fn new(props: EditorProps, cx: Scope<EditorEvent>) -> Ed {
         // Untracked as the props: the font effect measures again on a change.
         let font = untracked(|| {
@@ -202,6 +232,7 @@ impl Ed {
             hl_rev: signal(0),
             sel_rev: signal(0),
             marks_rev: signal(0),
+            current_match_rev: signal(0),
             composition_rev: signal(0),
             composing: signal(None),
             scroll_y: signal(px(0.0)),
@@ -234,6 +265,7 @@ impl Ed {
             rows_window: Default::default(),
             completion: super::completion::Completion::new(),
             definition: super::definition::Definition::new(),
+            owner: Owner::current(),
         };
         ed.follow_props();
         ed.follow_composition();
@@ -448,12 +480,26 @@ impl Ed {
                 .as_ref()
                 .is_some_and(|(v, text)| *v == version && text.as_ref() == value)
             {
+                st.unechoed.clear();
+                // Its own text passed back at mount is no echo.
+                st.echoes |= st.reported_pending;
+                st.reported_pending = false;
                 return;
             }
+            // A text reported before the last one, from an app that passes
+            // `onChange` back: an older report, the newer ones on their way.
+            // (An app that does not pass reports back sets its own texts.)
+            let key = (st.echoes && !st.unechoed.is_empty()).then(|| echo_key(value));
+            if let Some(i) = key.and_then(|key| st.unechoed.iter().position(|k| *k == key)) {
+                st.unechoed.drain(..=i);
+                return;
+            }
+            st.unechoed.clear();
             let before = st.selections.clone();
             let changes = st.buffer.set_text(value, &before, &before);
             st.changed(&changes);
             st.reported = Some((st.buffer.version(), value.to_owned().into()));
+            st.reported_pending = false;
             changes
         };
         if !changes.is_empty() {
@@ -1118,7 +1164,7 @@ impl Ed {
     /// Pastes the clipboard's text (the `paste` command).
     pub(crate) fn paste_clipboard(&self) {
         let ed = self.clone();
-        spawn(async move {
+        self.spawn(async move {
             let text = clipboard_text().await;
             ed.paste(&text);
         });
@@ -1146,13 +1192,13 @@ impl Ed {
                 }
                 n if n >= 3 => {
                     let line = st.buffer.line_of(offset);
-                    let range = super::movement::lines_range(&st.buffer, line, line);
+                    let start = st.buffer.line_start(line);
                     let end = if line + 1 < st.buffer.line_count() {
                         st.buffer.line_start(line + 1)
                     } else {
                         st.buffer.len()
                     };
-                    Selection::new(range.start.min(st.buffer.line_start(line)), end)
+                    Selection::new(start, end)
                 }
                 _ => Selection::caret(offset),
             };
@@ -1556,8 +1602,9 @@ impl Ed {
             if viewport == Size::default() || height <= px(0.0) {
                 return;
             }
-            // Wrapped lines do not scroll sideways (the horizontal scroll
-            // view is gone, what it last reported with it).
+            // Wrapped lines do not scroll sideways: under wrap x is 0, also
+            // in the round where the wrap turned on and the effect that
+            // resets `scroll_x` has not run yet.
             let (x, beyond) = match ed.props.soft_wrap.get() {
                 true => (px(0.0), px(0.0)),
                 false => (
@@ -1584,7 +1631,20 @@ impl Ed {
                 return;
             }
             let text = SharedString::from(st.buffer.text());
-            st.reported = Some((version, text.clone()));
+            // Only a report not passed back yet awaits its echo: a text the
+            // app has passed back, then passes again, is the app's answer
+            // to the newer report (a filter turning the keystroke down).
+            if let Some((_, last)) = st.reported.replace((version, text.clone()))
+                && std::mem::replace(&mut st.reported_pending, true)
+            {
+                // Bounded: an app that never passes the text back keeps no
+                // long history.
+                if st.unechoed.len() == UNECHOED_LIMIT {
+                    st.unechoed.pop_front();
+                }
+                st.unechoed.push_back(echo_key(&last));
+            }
+            st.reported_pending = true;
             text
         };
         self.cx.emit(EditorEvent::Change(text));
@@ -1617,7 +1677,7 @@ impl Ed {
     fn report_search_position(&self) {
         let has = self.st.borrow().search.is_some();
         if has {
-            self.marks_rev.update(|r| *r += 1);
+            self.current_match_rev.update(|r| *r += 1);
             self.report_search();
         }
     }
@@ -1825,7 +1885,7 @@ impl Ed {
             return;
         }
         let ed = self.clone();
-        spawn(async move {
+        self.spawn(async move {
             Highlighter::load_async().await;
             ed.make_highlighter();
         });
@@ -1860,7 +1920,7 @@ impl Ed {
             return;
         };
         let ed = self.clone();
-        spawn(async move {
+        self.spawn(async move {
             loop {
                 pass.await;
                 // Without threads the parse ran here: the frame goes on.

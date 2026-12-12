@@ -277,7 +277,7 @@ Some nodes are several parts, which apply in order: a level 2 heading is `headin
 | `mathBlock` | `MathBlock` | Formula blocks, typeset and centered when there is no `renderMath`. |
 | `table` | `Table` | Tables: `renderTableActions`' content, then the scroll view of the cells. |
 | `tableScroll` | `TableScroll` | The horizontal scroll view of a table's cells: columns fit their content when there is room, wrap down to a floor when the view is narrower, and past that the table scrolls. |
-| `tableGrid` | `TableGrid` | The grid of a table's cells, in `tableScroll`. It draws the table's top and left lines, each cell its right and bottom ones; a frame of the app's own (on every side, rounded) goes here. |
+| `tableGrid` | `TableGrid` | The grid of a table's cells, in `tableScroll`. It draws the table's top and left lines, each cell its right and bottom ones; a frame of the app's own (on every side, rounded) goes here. While a table streams in, its rows sit in blocks inside this view, so grid settings such as `gap` do not apply to them; style lines through `tableCell`. |
 | `tableRow` | `TableRow` | Every row of a table: a view behind its cells, for backgrounds and borders (text styles go on `tableCell`). |
 | `tableHead` | `TableHead` | The header row, after `tableRow`. |
 | `tableCell` | `TableCell` | Every cell. |
@@ -987,6 +987,8 @@ parts with [`TextViewParts`](#typed-part-styles).
 | `onContextMenuSelect` | `.on_context_menu_select(\|event: &TextViewContextMenuSelectEvent\| ..)` | An item of the context menu was chosen, after a built-in one did its part: `{ id, url? }`, the link's URL when the menu was opened on one. |
 | `onCodeBlockAction` | `.on_code_block_action(\|event: &TextViewCodeActionEvent\| ..)` | A code block's action was pressed (after `copy` copied). |
 | `onSelectionChange` | `.on_selection_change(\|event: &TextViewSelectionEvent\| ..)` | The selection of a `selectable` `TextView` changed: `{ text, start, bounds, pageBounds, dragging }`, the selected text as Copy takes it, its box, and whether a drag is still active, `""` once nothing is selected ([Reading the selection](./text-selection.md#reading-the-selection)). Inside a selectable view the outer view reports instead. |
+| `onImagePress` | `.on_image_press(\|image: &Image\| ..)` | An image not in a link was pressed: `{ image }`, for the app to show it larger (a zoomable viewer of its own). |
+| `onTaskPress` | `.on_task_press(\|event: &TextViewTaskPressEvent\| ..)` | The box of a task item was pressed: `{ index, checked }`, which task of the document (from 0, in reading order) and the state the press asks for. The document does not change: the app gives the view its edited source. |
 
 ## Methods
 
@@ -995,8 +997,6 @@ parts with [`TextViewParts`](#typed-part-styles).
 | Method | Rust | Description |
 |---|---|---|
 | `selectedText({ format? })` | `selected_text(Option<TextSelectionOptions>)` | The selection of a `selectable` view: `format` `"plain"` (default, as Copy takes it), `"markdown"` or `"html"`, the selected nodes rebuilt; the source as written when all of it is selected ([As Markdown or HTML](./text-selection.md#as-markdown-or-html)). `""` when nothing is selected. |
-| `onImagePress` | `.on_image_press(\|image: &Image\| ..)` | An image not in a link was pressed: `{ image }`, for the app to show it larger (a zoomable viewer of its own). |
-| `onTaskPress` | `.on_task_press(\|event: &TextViewTaskPressEvent\| ..)` | The box of a task item was pressed: `{ index, checked }`, which task of the document (from 0, in reading order) and the state the press asks for. The document does not change: the app gives the view its edited source. |
 
 ## Accessibility
 

@@ -599,6 +599,12 @@ fn cargo_roots(app: &Path) -> Vec<PathBuf> {
         && let Some(packages) = lock.get("packages").and_then(|p| p.as_array())
     {
         for package in packages {
+            // A package in nsh.lock without a native `"module"` (a TSX-only or
+            // pure-asset nshm, even if published as a carrier crate with a
+            // Cargo.toml) is never compiled by Cargo.
+            if package["module"].as_str().is_none() {
+                continue;
+            }
             let dir = match (package["path"].as_str(), package["dir"].as_str()) {
                 (Some(path), _) => Some(app.join(path)),
                 (None, Some(dir)) => installed_dir().map(|h| h.join(dir)),

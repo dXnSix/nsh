@@ -95,6 +95,7 @@ struct FnRender {
     holder: JsValue,
     root: u32,
     value: JsValue,
+    inline: bool,
 }
 
 impl Components {
@@ -431,6 +432,7 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
             prop,
             key,
             value,
+            inline,
             func,
         } => {
             let host_js = crate::classes::host_outside_calls(cx);
@@ -456,7 +458,14 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
                 }
             };
             if let Some(func) = func {
-                return fn_render(cx, host, &format!("{prop}\u{1f}{key}"), value, &*func);
+                return fn_render(
+                    cx,
+                    host,
+                    &format!("{prop}\u{1f}{key}"),
+                    value,
+                    inline,
+                    &*func,
+                );
             }
             let data = render_data(cx, prop, &key);
             let spread = if value_spread {
@@ -464,10 +473,12 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
             } else {
                 qjs::JS_FALSE
             };
+            let inline_js = if inline { qjs::JS_TRUE } else { qjs::JS_FALSE };
             // SAFETY: the object takes the value.
             unsafe {
                 qjs::JS_SetPropertyStr(cx, data, c"value".as_ptr(), value);
                 qjs::JS_SetPropertyStr(cx, data, c"spread".as_ptr(), spread);
+                qjs::JS_SetPropertyStr(cx, data, c"inline".as_ptr(), inline_js);
             }
             component_event(cx, host, RENDER, data)
         }
@@ -523,13 +534,24 @@ fn fn_render(
     host: nsh_core::NodeId,
     slot: &str,
     value: JsValue,
+    inline: bool,
     func: &dyn nsh_core::element::CallbackHandle,
 ) -> Result<(), JsValue> {
     let value = Owned(cx, value);
     let key = (host, slot.to_owned());
-    if let Some(r) = components(cx).fn_renders.borrow().get(&key) {
-        reactive::set_signal(cx, r.value, value.take());
+    let reuse = components(cx)
+        .fn_renders
+        .borrow()
+        .get(&key)
+        .filter(|r| r.inline == inline)
+        .map(|r| r.value);
+    if let Some(signal) = reuse {
+        reactive::set_signal(cx, signal, value.take());
         return Ok(());
+    }
+    let old = components(cx).fn_renders.borrow_mut().remove(&key);
+    if let Some(old) = old {
+        fn_unrender(cx, host, old)?;
     }
     let js_host = crate::classes::host_outside_calls(cx);
     let Some(f) = func.value(&js_host) else {
@@ -541,6 +563,11 @@ fn fn_render(
     // Under the owner the host was made under: the content sees the
     // context around the component, as its children would.
     let owner = dom::owner_of_node(cx, host);
+    let holder_tag = if inline {
+        nsh_core::Tag::Text
+    } else {
+        nsh_core::Tag::View
+    };
     let (root, made) = reactive::untracked_with(cx, || {
         reactive::with_root_under(cx, owner, || -> Result<Owned, JsValue> {
             let props = Owned(
@@ -549,7 +576,7 @@ fn fn_render(
                     .map(|v| v.take())
                     .map_err(|_| qjs::JS_EXCEPTION)?,
             );
-            let holder = Owned(cx, dom::create_element(cx, nsh_core::Tag::View)?);
+            let holder = Owned(cx, dom::create_element(cx, holder_tag)?);
             let name = Owned(cx, new_string(cx, slot));
             dom::set_prop_value(cx, holder.1, "componentRender", name.1)?;
             let content = Owned(
@@ -577,6 +604,7 @@ fn fn_render(
             holder: holder.take(),
             root,
             value: signal.take(),
+            inline,
         },
     );
     Ok(())
@@ -998,42 +1026,6 @@ fn prop_keys(cx: *mut JsContext, index: usize, spec: &ComponentSpec) -> Option<R
     Some(keys)
 }
 
-/// A function returning `props[key]` (read when the renderer calls it).
-fn prop_reader(cx: *mut JsContext, props: JsValue, key: &str) -> JsValue {
-    let mut data = [props, new_string(cx, key)];
-    // SAFETY: the function keeps dups of `data`; our string is freed.
-    unsafe {
-        let f = qjs::JS_NewCFunctionData(cx, Some(read_prop), 0, 0, 2, data.as_mut_ptr());
-        qjs::JS_FreeValue(cx, data[1]);
-        f
-    }
-}
-
-unsafe extern "C" fn read_prop(
-    cx: *mut JsContext,
-    _this: JsValue,
-    _argc: c_int,
-    _argv: *mut JsValue,
-    _magic: c_int,
-    data: *mut JsValue,
-) -> JsValue {
-    // SAFETY: two data values (`prop_reader`): the props and the key, a
-    // string; the atom is freed.
-    unsafe {
-        let (props, key) = (*data, *data.add(1));
-        if !qjs::JS_IsObject(props) {
-            return UNDEFINED;
-        }
-        let atom = qjs::JS_ValueToAtom(cx, key);
-        if atom == qjs::JS_ATOM_NULL {
-            return qjs::JS_EXCEPTION;
-        }
-        let v = qjs::JS_GetProperty(cx, props, atom);
-        qjs::JS_FreeAtom(cx, atom);
-        v
-    }
-}
-
 /// Renders a Rust component: `render(props)` is the component's function.
 unsafe extern "C" fn render(
     cx: *mut JsContext,
@@ -1087,7 +1079,7 @@ fn render_component(
         let r = dom::set_prop_value(cx, holder.1, "componentSlot", slot_name);
         unsafe { qjs::JS_FreeValue(cx, slot_name) };
         r?;
-        let reader = Owned(cx, prop_reader(cx, props, slot));
+        let reader = Owned(cx, dom::prop_reader(cx, props, slot));
         dom::insert_value_at(cx, holder.1, reader.1, None)?;
         dom::insert_node(cx, node, holder.1, None)?;
         if anchor.is_none() {
@@ -1104,7 +1096,7 @@ fn render_component(
             if !has(cx, props, key) {
                 continue;
             }
-            let getter = prop_reader(cx, props, key);
+            let getter = dom::prop_reader(cx, props, key);
             let k = CString::new(*key).unwrap_or_default();
             unsafe {
                 let atom = qjs::JS_NewAtom(cx, k.as_ptr());
@@ -1261,7 +1253,7 @@ fn render_component(
     // Before the slots' holders: clearing the children must not remove
     // them.
     if spec.takes_children() && has(cx, props, "children") {
-        let reader = Owned(cx, prop_reader(cx, props, "children"));
+        let reader = Owned(cx, dom::prop_reader(cx, props, "children"));
         // Made under a JS owner marked as the component's place: lazy
         // children (made once it places them) see where it placed them.
         let reader = match dom::node_id(cx, node)
@@ -1754,6 +1746,9 @@ impl Renders {
         }
         let value = Owned(ctx, get(ctx, data, "value"));
         let spread = Owned(ctx, get(ctx, data, "spread"));
+        let inline_val = Owned(ctx, get(ctx, data, "inline"));
+        // SAFETY: `inline_val` is a live JS value.
+        let inline = unsafe { qjs::JS_ToBool(ctx, inline_val.1) } > 0;
         // The function as the prop holds it now, with the value (and
         // whether the value is its arguments: an `InContext`'s).
         let call = Owned(
@@ -1773,23 +1768,41 @@ impl Renders {
         let entry = Owned(ctx, get(ctx, self.renders, &slot));
         // SAFETY: a live value.
         if unsafe { qjs::JS_IsObject(entry.1) } {
-            // SAFETY: an entry made below; the signal is its third item.
-            let signal = Owned(ctx, unsafe { qjs::JS_GetPropertyUint32(ctx, entry.1, 2) });
-            reactive::set_signal(ctx, signal.1, call.take());
-            // A throw in the content's effect is the render's error.
-            let r = reactive::finish_value(ctx, UNDEFINED);
-            // SAFETY: an inline tag check.
-            return if unsafe { qjs::JS_IsException(r) } {
-                Err(r)
-            } else {
-                Ok(())
+            // SAFETY: an entry made below; item 2 is the signal and item 3 is `inline`.
+            let was_inline = unsafe {
+                let prev = Owned(ctx, qjs::JS_GetPropertyUint32(ctx, entry.1, 3));
+                qjs::JS_ToBool(ctx, prev.1) > 0
             };
+            if was_inline == inline {
+                // SAFETY: an entry made below; the signal is its third item.
+                let signal = Owned(ctx, unsafe { qjs::JS_GetPropertyUint32(ctx, entry.1, 2) });
+                reactive::set_signal(ctx, signal.1, call.take());
+                // A throw in the content's effect is the render's error.
+                let r = reactive::finish_value(ctx, UNDEFINED);
+                // SAFETY: an inline tag check.
+                return if unsafe { qjs::JS_IsException(r) } {
+                    Err(r)
+                } else {
+                    Ok(())
+                };
+            }
+            drop(entry);
+            if let Some((old_holder, old_root)) = self.take(ctx, &slot) {
+                reactive::dispose_owner(ctx, old_root);
+                let node = Owned(ctx, dom::node_value(ctx, self.host));
+                dom::remove_node(ctx, node.1, old_holder.1)?;
+            }
         }
         let signal = Owned(ctx, reactive::new_signal(ctx, call.1));
         let call_of = call_of(ctx)?;
+        let holder_tag = if inline {
+            nsh_core::Tag::Text
+        } else {
+            nsh_core::Tag::View
+        };
         let (root, made) = reactive::untracked_with(ctx, || {
             reactive::with_root_under(ctx, self.owner, || -> Result<Owned, JsValue> {
-                let holder = Owned(ctx, dom::create_element(ctx, nsh_core::Tag::View)?);
+                let holder = Owned(ctx, dom::create_element(ctx, holder_tag)?);
                 let name = Owned(ctx, new_string(ctx, &slot));
                 dom::set_prop_value(ctx, holder.1, "componentRender", name.1)?;
                 let content = Owned(
@@ -1817,6 +1830,7 @@ impl Renders {
                 V::dup(ctx, holder.1),
                 V::num(f64::from(root)),
                 V::dup(ctx, signal.1),
+                V::bool(inline),
             ],
         )
         .map_err(|_| qjs::JS_EXCEPTION)?;
@@ -1916,4 +1930,122 @@ unsafe extern "C" fn dispose_renders(
         }
     }
     UNDEFINED
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{
+        ApproxTextEngine, Core,
+        element::Registry,
+        geometry::{px, size},
+        prelude::*,
+    };
+
+    use crate::{Host, HostOptions};
+
+    #[derive(Clone, PartialEq, Props)]
+    struct ProbeSlotProps {
+        name: Prop<SharedString>,
+        children: Prop<Children>,
+    }
+
+    #[component]
+    fn ProbeSlot(props: ProbeSlotProps) -> impl IntoElement {
+        let empty = move || props.children.get().is_empty();
+        view()
+            .style_with(move |s| if empty() { s.hidden() } else { s.contents() })
+            .children_each(props.children, |child, _| child)
+            .child(when(empty, move || text(props.name)))
+    }
+
+    fn drain_into_core(host: &Host, core: &mut Core<ApproxTextEngine>) {
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        for op in ops {
+            core.apply(op).expect("apply op");
+        }
+        core.commit();
+        let mut events = Vec::new();
+        core.take_events(&mut events);
+        for ev in events {
+            host.deliver(ev);
+        }
+    }
+
+    #[test]
+    fn prop_children_getter_is_evaluated_strictly_once_per_mount_and_update() {
+        let mut registry = Registry::ui_set("test/slot");
+        registry.register::<ProbeSlot>();
+
+        let mut core = Core::new(ApproxTextEngine, size(px(400.0), px(300.0)));
+        core.set_components(registry.clone());
+
+        let host = Host::with_options(HostOptions {
+            ui_sets: vec![registry],
+            ..HostOptions::default()
+        })
+        .unwrap();
+        host.set_rust_runtime(Some(core.runtime_handle()));
+
+        host.eval_source(
+            r#"
+import { component, element } from "nsh:rt";
+import { mount, signal } from "nsh";
+import { ProbeSlot } from "test/slot";
+
+const name = signal("items");
+const mode = signal(1);
+globalThis.__evalCount = 0;
+globalThis.__setName = (v) => name.set(v);
+globalThis.__setMode = (v) => mode.set(v);
+
+mount(() => component(ProbeSlot, {
+    get name() { return name(); },
+    get children() {
+        globalThis.__evalCount++;
+        const m = mode();
+        if (m === 0) return null;
+        if (m === 1) return element("view");
+        return [element("view"), element("view")];
+    },
+}));
+"#,
+        )
+        .unwrap();
+        drain_into_core(&host, &mut core);
+
+        let assert_count = |h: &Host, expected: i64, msg: &str| {
+            let ok = h
+                .eval_script("check", &format!("globalThis.__evalCount === {expected}"))
+                .unwrap();
+            assert!(ok, "{msg} (expected __evalCount === {expected})");
+        };
+        assert_count(
+            &host,
+            1,
+            "initial mount must invoke children getter strictly once",
+        );
+
+        // Changing a sibling prop (`name`) must not re-invoke `children`.
+        host.eval_script("rename", r#"globalThis.__setName("actions"); true"#)
+            .unwrap();
+        drain_into_core(&host, &mut core);
+        assert_count(
+            &host,
+            1,
+            "unrelated prop update must not re-invoke children getter",
+        );
+
+        // Switching 1 -> 2 -> 0 -> 1 children invokes the getter strictly once per change.
+        for (mode, expected) in [(2, 2), (0, 3), (1, 4)] {
+            host.eval_script("mode", &format!("globalThis.__setMode({mode}); true"))
+                .unwrap();
+            drain_into_core(&host, &mut core);
+            assert_count(
+                &host,
+                expected,
+                &format!("mode={mode} must invoke children getter strictly once"),
+            );
+        }
+    }
 }

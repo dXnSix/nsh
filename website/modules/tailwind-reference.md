@@ -246,6 +246,7 @@ Container widths (points): `3xs` 256, `2xs` 288, `xs` 320, `sm` 384, `md` 448, `
 | `text-left`, `text-center`, `text-right`, `text-justify` | `textAlign` |
 | `text-start`, `text-end` | `textAlign: "start"` / `"end"`: the start or end of the line in the layout direction |
 | `align-baseline`, `align-text-top`, `align-text-bottom`, `align-middle` | `verticalAlign` (views and images inside a text) |
+| `align-sub`, `align-super`, `align-[<length>]` | `verticalAlign` (a nested text's characters, or a view inside a text, off the baseline) |
 | `uppercase`, `lowercase`, `capitalize`, `normal-case` | `textTransform` |
 | `truncate` | one line, tail ellipsis, no wrapping, `overflow: hidden` (on a view: its texts do not wrap) |
 | `line-clamp-<n>`, `line-clamp-none` | `numberOfLines` (`none` shows every line) |
@@ -398,7 +399,7 @@ Transform utilities compose like CSS: `translate-*`, `rotate-*` and `scale-*` se
 | Class | Sets |
 |---|---|
 | `transition` | colors, opacity, shadow and transform; 150 ms, `cubic-bezier(0.4, 0, 0.2, 1)` |
-| `transition-all`, `transition-colors`, `transition-opacity`, `transition-shadow`, `transition-transform` | the animated properties |
+| `transition-all`, `transition-colors`, `transition-opacity`, `transition-shadow`, `transition-transform`, `transition-[…]` | the animated properties (`transition-[transform,box-shadow]`) |
 | `transition-none` | no transition |
 | `duration-<ms>`, `duration-[<time>]` | `transitionDuration`: `duration-300`, `duration-[0.4s]` |
 | `delay-<ms>`, `delay-[<time>]` | `transitionDelay` |

@@ -2451,3 +2451,119 @@ fn the_web_marks_an_enabled_context_menus_trigger_only() {
         assert_eq!(marks, marked, "{os:?}");
     }
 }
+
+/// The warnings logged while the tests run (no other test here logs).
+static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct Capture;
+
+impl log::Log for Capture {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        LOGGED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(record.args().to_string());
+    }
+
+    fn flush(&self) {}
+}
+
+fn warned_of_no_trigger() -> usize {
+    LOGGED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|m| m.contains("`ContextMenu` has no `trigger`"))
+        .count()
+}
+
+#[component]
+fn MenuWithoutTrigger() -> impl IntoElement {
+    // The row passed as children: a slip that type checks.
+    view().child(context_menu().child(view().test_id("row").child(text("Row"))))
+}
+
+/// A trigger made by a closure (`dynamic`).
+#[component]
+fn MenuWithDynamicTrigger() -> impl IntoElement {
+    view().child(
+        context_menu()
+            .trigger(dynamic(|| {
+                Some(
+                    view()
+                        .test_id("row")
+                        .w(px(200.0))
+                        .h(px(40.0))
+                        .child(text("Row")),
+                )
+            }))
+            .child(menu_item().child(text("Rename"))),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Props)]
+struct RowWithMenuProps {
+    trigger: Prop<Option<Slot>>,
+}
+
+/// A component of the app's that passes its own `trigger` on to the menu.
+#[component]
+fn RowWithMenu(props: RowWithMenuProps) -> impl IntoElement {
+    view().child(
+        context_menu()
+            .trigger(props.trigger.place(|t| t))
+            .child(menu_item().child(text("Rename"))),
+    )
+}
+
+#[component]
+fn MenuWithForwardedTrigger() -> impl IntoElement {
+    view().child(
+        row_with_menu().trigger(
+            view()
+                .test_id("row")
+                .w(px(200.0))
+                .h(px(40.0))
+                .child(text("Row")),
+        ),
+    )
+}
+
+/// One test, the cases one after another: the log is shared.
+#[test]
+fn a_context_menu_without_a_trigger_warns_and_one_with_does_not() {
+    static LOGGER: Capture = Capture;
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(log::LevelFilter::Warn);
+    let cases = [
+        ("a trigger", nsh_testing::windowed_root::<PressableRow>()),
+        (
+            "a dynamic trigger",
+            nsh_testing::windowed_root::<MenuWithDynamicTrigger>(),
+        ),
+        (
+            "a trigger passed on",
+            nsh_testing::windowed_root::<MenuWithForwardedTrigger>(),
+        ),
+    ];
+    for (case, root) in cases {
+        let before = warned_of_no_trigger();
+        let app = start_on(root, Os::Web);
+        assert!(
+            app.seen.lock().unwrap().test_ids.contains_key("row"),
+            "{case}: the trigger is shown"
+        );
+        assert_eq!(warned_of_no_trigger(), before, "{case}: warned");
+    }
+    let before = warned_of_no_trigger();
+    let _app = start_on(nsh_testing::windowed_root::<MenuWithoutTrigger>(), Os::Web);
+    assert_eq!(
+        warned_of_no_trigger(),
+        before + 1,
+        "a menu without a trigger warns once"
+    );
+}

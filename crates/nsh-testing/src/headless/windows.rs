@@ -369,6 +369,8 @@ impl Windows {
                 WindowLevel::Normal => 1,
                 WindowLevel::Floating => 2,
                 WindowLevel::AboveDock => 3,
+                WindowLevel::ScreenSaver => 4,
+                _ => 4,
             }
         };
         let is_open = |root: NodeId| -> bool {
@@ -405,6 +407,8 @@ impl Windows {
                 WindowLevel::Normal => 1,
                 WindowLevel::Floating => 2,
                 WindowLevel::AboveDock => 3,
+                WindowLevel::ScreenSaver => 4,
+                _ => 4,
             }
         };
         let mut best: Option<(u8, usize, NodeId)> = None;

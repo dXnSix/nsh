@@ -17,15 +17,25 @@ use std::sync::{
 use crate::shader_frame::SharedTexture;
 use crate::shader_frame::{Frame, PixelFormat};
 
-/// Bytes to write into buffers just before a frame's commands run: its
-/// uniforms. They go with the frame, so they are written in the order the
-/// frames are submitted, on whichever thread submits them.
-pub(crate) type Writes = Vec<(wgpu::Buffer, Vec<u8>)>;
+/// Bytes to write into buffers just before a frame's commands run: a
+/// shader's built-ins and uniforms. They go with the frame, so they are
+/// written in the order the frames are submitted, on whichever thread
+/// submits them, and each frame keeps the bytes it was encoded with.
+#[derive(Default)]
+pub(crate) struct Writes {
+    /// The built-ins, inline: new with every frame.
+    pub(crate) builtins: Option<(wgpu::Buffer, [u8; 32])>,
+    /// The uniforms, shared with the frames before while they are the same.
+    pub(crate) uniforms: Option<(wgpu::Buffer, Arc<[u8]>)>,
+}
 
 /// Writes `writes` into their buffers.
 fn write(queue: &wgpu::Queue, writes: Writes) {
-    for (buffer, bytes) in writes {
-        queue.write_buffer(&buffer, 0, &bytes);
+    if let Some((buffer, bytes)) = &writes.builtins {
+        queue.write_buffer(buffer, 0, bytes);
+    }
+    if let Some((buffer, bytes)) = &writes.uniforms {
+        queue.write_buffer(buffer, 0, bytes);
     }
 }
 
@@ -48,7 +58,7 @@ impl Submission {
     #[cfg(any(target_vendor = "apple", windows))]
     pub(crate) fn transfer(encoder: wgpu::CommandEncoder) -> Self {
         Self {
-            writes: Writes::new(),
+            writes: Writes::default(),
             encoder,
             completion: Completion::Transfer,
         }
@@ -341,17 +351,24 @@ impl FrameTarget {
             config.present_mode,
             config.alpha_mode
         );
-        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        // A window Android abandoned (its `SurfaceTexture` released while
+        // the frames were on their way) refuses its configuration. That is
+        // no app error, and a surface that was never configured must not be
+        // asked for a texture (wgpu panics then): the window goes, and frames
+        // wait for the next one.
+        let scopes = [
+            wgpu::ErrorFilter::OutOfMemory,
+            wgpu::ErrorFilter::Internal,
+            wgpu::ErrorFilter::Validation,
+        ]
+        .map(|filter| device.push_error_scope(filter));
         window.surface.configure(device, &config);
-        let internal_err = pollster::block_on(internal.pop());
-        let oom_err = pollster::block_on(oom.pop());
-        let validation_err = pollster::block_on(validation.pop());
-        if let Some(e) = internal_err.or(oom_err).or(validation_err) {
-            log::debug!(
-                "shaders: the view's window failed to configure ({e}); reading frames back"
-            );
+        let mut refused = None;
+        for scope in scopes.into_iter().rev() {
+            refused = refused.or(pollster::block_on(scope.pop()));
+        }
+        if let Some(e) = refused {
+            log::debug!("shaders: the view's window refused its configuration ({e})");
             self.window = None;
             return;
         }
@@ -514,7 +531,7 @@ impl FrameTarget {
         destination: Destination,
         encoder: wgpu::CommandEncoder,
     ) {
-        self.submit_on(queue, None, destination, encoder, Writes::new());
+        self.submit_on(queue, None, destination, encoder, Writes::default());
     }
 
     /// As [`Self::submit`], after writing `writes`. When using `send`, the
@@ -801,7 +818,7 @@ pub(crate) mod tests {
                 Some(&|submission| queued.set(Some(submission))),
                 destination,
                 encoder,
-                Writes::new(),
+                Writes::default(),
             );
             queued.into_inner().unwrap()
         };
@@ -835,11 +852,12 @@ mod window_tests {
         modes: &[wgpu::PresentMode],
         alpha: &[wgpu::CompositeAlphaMode],
     ) -> wgpu::SurfaceCapabilities {
-        let mut caps = wgpu::SurfaceCapabilities::default();
-        caps.formats = formats.to_vec();
-        caps.present_modes = modes.to_vec();
-        caps.alpha_modes = alpha.to_vec();
-        caps
+        wgpu::SurfaceCapabilities {
+            formats: formats.to_vec(),
+            present_modes: modes.to_vec(),
+            alpha_modes: alpha.to_vec(),
+            ..Default::default()
+        }
     }
 
     #[test]

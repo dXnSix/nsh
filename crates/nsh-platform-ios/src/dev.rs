@@ -98,13 +98,16 @@ impl DevSession {
         let mtm = container.mtm();
         let ui = Rc::new(RefCell::new(DevUi::default()));
         show_status(&ui, &container, &format!("Connecting to {url}…"));
-        // A test session (`nsh test --target ios`): the view keeps the
-        // model the agent's steps see, from the first bundle on (the main
-        // queue is serial, so it comes before the bundle).
+        // A test session (`nsh test --target ios`), or a development session
+        // `nsh test --attach` may drive: the view keeps the model the agent's
+        // steps see, from the first bundle on (the main queue is serial, so
+        // it comes before the bundle). An attached development session leaves
+        // the app running as the user sees it (`Model::set_up_engine` applies
+        // test overrides only under a test setup).
         let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         crate::agent::register(key, view.clone());
         let tested = Arc::new(MainThreadBound::new(view.clone(), mtm));
-        let tester = nsh_testing::agent::Tester::new(move |model| {
+        let keep_model = move |model| {
             let tested = tested.clone();
             DispatchQueue::main().exec_async(move || {
                 let mtm = MainThreadMarker::new().expect("main queue");
@@ -112,8 +115,10 @@ impl DevSession {
                     view.set_test_model(model);
                 }
             });
-            Box::new(crate::agent::IosNative::new(key))
-        });
+            Box::new(crate::agent::IosNative::new(key)) as Box<dyn nsh_testing::agent::Native>
+        };
+        let attach_model = keep_model.clone();
+        let tester = nsh_testing::agent::Tester::with_attach(keep_model, attach_model);
         // A dev tool observing the app (`nsh_testing::agent::observe`): its
         // model takes every batch from the first, outside any test session,
         // which replaces it with its own.
@@ -140,8 +145,7 @@ impl DevSession {
             .filter_map(|set| set.specifier().map(str::to_owned))
             .collect();
         host.tests = true;
-        // It keeps no model in a development session (`nsh test --attach`).
-        host.attach = false;
+        host.attach = true;
         let started = DevClient::start(url, host, move |event| {
             // Taken off the main queue: a step waits for what it does there.
             let Some(event) = tests.event(event) else {
@@ -312,6 +316,7 @@ fn handle(view: &Rc<Inner>, ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             window,
             application,
             limits,
+            extensions,
         } => {
             let mut bundle = match format {
                 // SAFETY: compiled for this runtime's bytecode version (the
@@ -339,7 +344,8 @@ fn handle(view: &Rc<Inner>, ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
                 .with_url_schemes(url_schemes)
                 .with_app_id(app_id.as_deref())
                 .with_main_window(window.as_deref())
-                .with_application(application.as_deref());
+                .with_application(application.as_deref())
+                .with_extensions(dev_extensions(extensions));
             bundle = match bundle.with_capabilities_json(capabilities.as_deref()) {
                 Ok(bundle) => bundle,
                 Err(err) => return show_error(ui, container, "Invalid capabilities", &err, true),
@@ -577,4 +583,29 @@ fn hide_error(ui: &RefCell<DevUi>) {
     if let Some(overlay) = ui.borrow_mut().overlay.take() {
         overlay.removeFromSuperview();
     }
+}
+
+/// The extensions the dev server sends with the app (`nsh run --extension`),
+/// as the engine runs them: from source, on no trial.
+fn dev_extensions(
+    extensions: Vec<nsh_dev::protocol::DevExtension>,
+) -> Vec<nsh_engine::LaunchedExtension> {
+    extensions
+        .into_iter()
+        .filter_map(|e| {
+            let id = e.id.clone();
+            let extension = nsh_engine::LaunchedExtension::development(
+                e.id,
+                e.version,
+                e.build,
+                &e.api,
+                e.source,
+                e.source_map,
+            );
+            if extension.is_none() {
+                log::warn!("extension {id}: API {:?} is not MAJOR.MINOR", e.api);
+            }
+            extension
+        })
+        .collect()
 }

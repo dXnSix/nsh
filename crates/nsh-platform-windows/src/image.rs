@@ -13,7 +13,8 @@
 //! with WIC (COM initialized on each decoding thread) for PNG / JPEG /
 //! BMP / TIFF / ICO / HEIF / WebP when a codec is installed, shrunk by
 //! WIC's scaler; GIF and WebP animations, and what WIC cannot read, with
-//! the `image` crate. A view that grows past its bucket loads the next one.
+//! the `image` crate (WebP with the feature `webp`: without it only WIC
+//! reads one). A view that grows past its bucket loads the next one.
 //! SVG images (sniffed from their bytes) are drawn by [`nsh_core::svg`] at
 //! the bucket's size; their picture keeps their intrinsic size in points,
 //! which they are laid out with and report. Canvases draw them as their
@@ -87,8 +88,9 @@ use windows::{
                 D2D1_COLORMATRIX_PROP_COLOR_MATRIX, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
                 D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE,
                 D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
-                D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_MATRIX_5X4,
-                ID2D1Bitmap1, ID2D1CommandList, ID2D1DeviceContext, ID2D1Effect, ID2D1Image,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_PROPERTY_TYPE_ENUM,
+                D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_MATRIX_5X4, ID2D1Bitmap1,
+                ID2D1CommandList, ID2D1DeviceContext, ID2D1Effect, ID2D1Image,
             },
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Imaging::{
@@ -536,7 +538,7 @@ fn reported_size(natural: Natural) -> Size<DevicePixels> {
 
 /// Decodes an encoded image at `target` (a decoding thread): SVG with the
 /// shared rasterizer, GIF and WebP with the `image` crate (every frame of
-/// animations), others with WIC first.
+/// animations; WebP with the feature `webp`), others with WIC first.
 fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
     let longest = target.longest;
     if nsh_core::svg::sniff(bytes) {
@@ -555,6 +557,15 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
         Ok(picture) => return Ok(picture),
         Err(e) => e,
     };
+    // Without `webp` a WebP is WIC's alone, and this Windows has no codec
+    // for it.
+    #[cfg(not(feature = "webp"))]
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Err(format!(
+            "{wic_error}; WebP images need the Windows runtime's feature `webp`, which it was \
+             built without, or a WebP codec in Windows"
+        ));
+    }
     let image = image::load_from_memory(bytes).map_err(|e| format!("{wic_error}; {e}"))?;
     let (w, h) = (image.width(), image.height());
     let image = match scaled((w, h), longest) {
@@ -1757,9 +1768,13 @@ fn draw_one(
     };
     let (bw, bh) = frame.size();
     let (bw, bh) = (bw as f32, bh as f32);
+    let pixelated = image.options.rendering.is_pixelated();
     // Shrinking more than a 2× screen would: filtered like mipmaps.
     let interpolation: D2D1_INTERPOLATION_MODE = if bw > fw * cx.scale * 2.0 {
         D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+    } else if pixelated && bw < fw * cx.scale {
+        // Enlarged pixel art: sharp squares (`imageRendering`).
+        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
     } else {
         D2D1_INTERPOLATION_MODE_LINEAR
     };
@@ -1919,6 +1934,39 @@ impl ImageState {
     pub(crate) fn has_picture_for_test(&self) -> bool {
         self.image.is_some()
     }
+}
+
+/// Simulates an asynchronous image decode finishing on `view` through the
+/// production [`loaded`] completion path (unit tests only).
+#[cfg(test)]
+pub(crate) fn finish_load_for_test(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    pixels: u32,
+    points: f32,
+    bgra: [u8; 4],
+) {
+    use nsh_core::geometry::{px, size};
+    let generation = view.state().image.as_ref().map_or(0, |i| i.generation);
+    let mut data = Vec::with_capacity((pixels * pixels * 4) as usize);
+    for _ in 0..(pixels * pixels) {
+        data.extend_from_slice(&bgra);
+    }
+    let picture = Picture::still(
+        Pixels {
+            width: pixels,
+            height: pixels,
+            data,
+        },
+        Natural::Vector(size(px(points), px(points))),
+    );
+    loaded(
+        surface,
+        view,
+        generation,
+        Ok((picture, Lease::default())),
+        false,
+    );
 }
 
 #[cfg(test)]
@@ -2350,6 +2398,10 @@ mod tests {
             ("bounce.gif", image::ImageFormat::Gif),
             ("spinner.webp", image::ImageFormat::WebP),
         ] {
+            // A WebP animates only with its decoder (the feature `webp`).
+            if format == image::ImageFormat::WebP && cfg!(not(feature = "webp")) {
+                continue;
+            }
             let bytes = std::fs::read(dir.join(name)).unwrap();
             assert_eq!(animation::format(&bytes), Some(format));
             let picture = animation(&bytes, format, 0).unwrap().unwrap();
@@ -2362,6 +2414,21 @@ mod tests {
             assert_eq!(small.natural, picture.natural);
             let (w, h) = small.frame.size();
             assert!(w.max(h) <= 8);
+        }
+    }
+
+    // Without `webp` a WebP is WIC's: one frame where Windows has a codec
+    // for it, else a failure naming the feature.
+    #[cfg(not(feature = "webp"))]
+    #[test]
+    fn a_webp_is_left_to_wic_without_the_feature() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/gallery/spinner.webp");
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(animation::format(&bytes), None);
+        match decoded(&bytes, 0) {
+            Ok(picture) => assert!(picture.animation.is_none()),
+            Err(e) => assert!(e.contains("feature `webp`"), "{e}"),
         }
     }
 

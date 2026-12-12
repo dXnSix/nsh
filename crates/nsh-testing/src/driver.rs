@@ -9,7 +9,7 @@ use nsh_core::{
     AlertDialogRequest, ResolvedTextStyle,
     element::ClipboardItem,
     geometry::{Point, Points, Size},
-    platform::{ColorScheme, Lifecycle},
+    platform::{ColorScheme, Lifecycle, ReservedRegion, ReservedRegions},
 };
 use nsh_dev::protocol::{ClockChange, TestStep};
 use serde_json::Value;
@@ -114,6 +114,12 @@ pub(crate) trait Driver: Send {
     fn set_network_state(&mut self, state: NetworkStateOptions) -> Result<(), String> {
         let _ = state;
         Err(headless_only("setNetworkState"))
+    }
+    /// The regions the device reserves become `regions`
+    /// (`reservedRegions()`), as when a display folds or unfolds.
+    fn set_reserved_regions(&mut self, regions: Vec<ReservedRegion>) -> Result<(), String> {
+        let _ = regions;
+        Err(headless_only("setReservedRegions"))
     }
     /// The OS asks the app to show itself (`Application.on("reopen")`).
     fn reopen(&mut self) -> Result<(), String> {
@@ -370,6 +376,12 @@ impl Driver for Headless {
         let what = format!("setNetworkState({})", state.label());
         self.set_environment(&what, |e| state.apply(&mut e.network))
     }
+    fn set_reserved_regions(&mut self, regions: Vec<ReservedRegion>) -> Result<(), String> {
+        let what = format!("setReservedRegions({} regions)", regions.len());
+        self.set_environment(&what, |e| {
+            e.reserved_regions = ReservedRegions::new(regions)
+        })
+    }
     fn reopen(&mut self) -> Result<(), String> {
         Headless::reopen(self)
     }
@@ -560,6 +572,9 @@ const CLOCK_STEP_TIMEOUT: Duration = Duration::from_secs(90);
 /// A display frame, which a wait moves a manual clock by between two looks
 /// (the agent's frame).
 const FRAME: Duration = Duration::from_millis(16);
+/// How long a look takes on a paused clock, which a wait polling a
+/// condition takes between two looks: real time only.
+const PAUSED_LOOK: Duration = Duration::from_millis(50);
 
 /// An app on a real platform's host.
 pub(crate) struct Remote {
@@ -568,6 +583,9 @@ pub(crate) struct Remote {
     step: std::sync::Arc<std::sync::Mutex<String>>,
     /// The app runs on a manual clock (`open`'s `clock`).
     manual_clock: bool,
+    /// The test paused the manual clock (`clock.pause()`): only its explicit
+    /// steps move it until `clock.resume()`, as headless.
+    clock_held: bool,
 }
 
 impl Remote {
@@ -580,6 +598,7 @@ impl Remote {
             host,
             step,
             manual_clock,
+            clock_held: false,
         }
     }
 
@@ -682,6 +701,12 @@ fn step_name(step: &TestStep) -> Option<String> {
         TestStep::Clock {
             change: ClockChange::FastForward { ms },
         } => format!("clock.fastForward({ms})"),
+        TestStep::Clock {
+            change: ClockChange::Pause,
+        } => "clock.pause()".to_owned(),
+        TestStep::Clock {
+            change: ClockChange::Resume,
+        } => "clock.resume()".to_owned(),
         TestStep::WaitFor {
             selector,
             gone: false,
@@ -843,10 +868,11 @@ impl Driver for Remote {
     fn forward(&mut self) -> Result<(), String> {
         self.action(TestStep::Forward)
     }
-    // On a manual clock the app's time passes too, as headless.
+    // On a manual clock the app's time passes too, as headless, but not on
+    // one the test paused: that wait is real time only.
     fn wait(&mut self, time: Duration) -> Result<(), String> {
         self.action(TestStep::Wait { ms: ms(time) })?;
-        if self.manual_clock {
+        if self.manual_clock && !self.clock_held {
             self.action(TestStep::Clock {
                 change: ClockChange::RunFor { ms: ms(time) },
             })?;
@@ -876,6 +902,13 @@ impl Driver for Remote {
         if !self.manual_clock {
             return self.next_change(timeout).map(|()| Duration::ZERO);
         }
+        // A paused clock does not move: a short look in real time, so a
+        // condition polled between looks is looked at often.
+        if self.clock_held {
+            return self
+                .next_change(timeout.min(PAUSED_LOOK))
+                .map(|()| Duration::ZERO);
+        }
         // A whole millisecond at least: the wait's time runs out.
         let by = ms(timeout.min(FRAME)).max(1);
         self.action(TestStep::NextFrame { ms: by })?;
@@ -904,6 +937,18 @@ impl Driver for Remote {
             Err(before) => -before.duration().as_secs_f64() * 1000.0,
         };
         self.clock("setSystemTime", ClockChange::SetSystemTime { unix_ms })
+    }
+    // (The platform decides whether it can hold its animations to the clock:
+    // the app's side answers with an error where it cannot.)
+    fn pause_clock(&mut self) -> Result<(), String> {
+        self.clock("pause", ClockChange::Pause)?;
+        self.clock_held = true;
+        Ok(())
+    }
+    fn resume_clock(&mut self) -> Result<(), String> {
+        self.clock("resume", ClockChange::Resume)?;
+        self.clock_held = false;
+        Ok(())
     }
     fn pending_dialog(&mut self) -> Option<AlertDialogRequest> {
         self.query(TestStep::PendingDialog).ok().flatten()
@@ -951,6 +996,9 @@ impl Driver for Remote {
             background_color: s.background_color,
             opacity: s.opacity,
             effective_opacity: s.effective_opacity,
+            corner_radii: s.corner_radii.map(nsh_core::Points),
+            border_widths: s.border_widths.map(nsh_core::Points),
+            border_colors: s.border_colors,
         }))
     }
     fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String> {

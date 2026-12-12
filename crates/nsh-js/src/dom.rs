@@ -113,6 +113,9 @@ pub(crate) struct Dom {
     /// open or not (reset by `mount`): one that starts closed is still the
     /// app's window, not a plain root.
     declared_windows: Cell<u32>,
+    /// The node data of a template's instance being made, by template
+    /// index (empty between instances; kept for its capacity).
+    template_nodes: Cell<Vec<*mut NodeData>>,
 }
 
 #[derive(Clone, Copy)]
@@ -122,6 +125,7 @@ struct Classes {
     each_handle: qjs::JSClassID,
     shown: qjs::JSClassID,
     context: qjs::JSClassID,
+    template: qjs::JSClassID,
 }
 
 struct NodeData {
@@ -153,6 +157,10 @@ struct NodeData {
     pan_gated: bool,
     /// It was given a `selectionMenu`, whose functions go with it.
     selection_menu: bool,
+    /// The keys its platform props (`ios={{…}}`, …) last set, each with
+    /// whether a base prop has set the same name since: an unchanged
+    /// platform key is skipped only while nothing else wrote over it.
+    platform_keys: Vec<(Box<str>, bool)>,
     /// Values of props that may hold native animation nodes (`style`,
     /// `pan`, ...), kept alive with the view (owned).
     retained: Vec<(std::borrow::Cow<'static, str>, JsValue)>,
@@ -303,6 +311,25 @@ pub(crate) fn with_str<R>(cx: *mut JsContext, v: JsValue, f: impl FnOnce(&str) -
     }
 }
 
+/// `f` with the name of property key `atom`, borrowed (all of it: a NUL
+/// in a name does not end it); `None` when making it threw.
+fn with_atom_str<R>(cx: *mut JsContext, atom: qjs::JSAtom, f: impl FnOnce(&str) -> R) -> Option<R> {
+    let mut len: qjs::size_t = 0;
+    // SAFETY: a live atom; the C string is freed after `f`.
+    unsafe {
+        let p = qjs::JS_AtomToCStringLen(cx, &mut len, atom);
+        if p.is_null() {
+            return None;
+        }
+        let r = f(&String::from_utf8_lossy(std::slice::from_raw_parts(
+            p.cast::<u8>(),
+            len as usize,
+        )));
+        qjs::JS_FreeCString(cx, p);
+        Some(r)
+    }
+}
+
 impl Dom {
     pub(crate) fn new(raw: *mut JsContext, shared: Rc<Shared>) -> Dom {
         // SAFETY: registering classes on the context's runtime.
@@ -334,6 +361,12 @@ impl Dom {
                     Some(each_call),
                 ),
                 shown: class(c"Shown", Some(shown_finalize), Some(shown_mark), None),
+                template: class(
+                    c"Template",
+                    Some(template_finalize),
+                    Some(template_mark),
+                    None,
+                ),
                 context: class(
                     c"Context",
                     Some(context_finalize),
@@ -386,6 +419,7 @@ impl Dom {
             pending_rows: RefCell::new(FxHashMap::default()),
             dev: crate::dev_source::DevSource::new(),
             declared_windows: Cell::new(0),
+            template_nodes: Cell::new(Vec::new()),
         }
     }
 
@@ -441,19 +475,44 @@ impl Dom {
         let mut ops = self.shared.ops.borrow_mut();
         if ops.len() >= self.shared.limits.max_op_values {
             drop(ops);
-            let reason = format!(
-                "the app made more than {} changes at once and was stopped",
-                self.shared.limits.max_op_values
-            );
-            self.shared.stop(reason.clone());
-            // SAFETY: throws on a live context.
-            return Err(unsafe {
-                let message = std::ffi::CString::new(reason).unwrap_or_default();
-                qjs::JS_ThrowRangeError(cx, c"%s".as_ptr(), message.as_ptr())
-            });
+            return Err(self.stop(
+                cx,
+                format!(
+                    "the app made more than {} changes at once and was stopped",
+                    self.shared.limits.max_op_values
+                ),
+            ));
         }
         ops.push(op);
         Ok(())
+    }
+
+    /// The id for a new JS node; `Err` (with a thrown error, the VM
+    /// stopped) once the even `u32` ids are used up. Ids are never reused,
+    /// so only an app that keeps recreating its views reaches this.
+    fn next_id(&self, cx: *mut JsContext) -> Result<NodeId, JsValue> {
+        let id = self.next_id.get();
+        // 0 is never handed out: the counter is parked there once it runs out.
+        if id == 0 {
+            return Err(self.stop(
+                cx,
+                "the app created more than 2147483647 views and was stopped: NSH node ids \
+                 ran out. A list or insert is probably recreating its views on every frame"
+                    .to_string(),
+            ));
+        }
+        self.next_id.set(id.checked_add(2).unwrap_or(0));
+        Ok(id)
+    }
+
+    /// Stops the VM for `reason` and throws it as a `RangeError`.
+    fn stop(&self, cx: *mut JsContext, reason: String) -> JsValue {
+        self.shared.stop(reason.clone());
+        // SAFETY: throws on a live context.
+        unsafe {
+            let message = std::ffi::CString::new(reason).unwrap_or_default();
+            qjs::JS_ThrowRangeError(cx, c"%s".as_ptr(), message.as_ptr())
+        }
     }
 
     /// The live node `id`, or null. Only that node: JS's ids are even and
@@ -816,6 +875,7 @@ fn new_node(cx: *mut JsContext, id: NodeId, text: bool, tag: Option<Tag>) -> JsV
         touch: Vec::new(),
         pan_gated: false,
         selection_menu: false,
+        platform_keys: Vec::new(),
         retained: Vec::new(),
         parent_ptr: ptr::null_mut(),
         first_child: ptr::null_mut(),
@@ -926,6 +986,47 @@ fn retain_in(
     }
 }
 
+/// Replaces the animated-value JS handles retained for `node`'s `style`
+/// prop: empty for plain styles so plain style objects are never pinned and
+/// `NodeData::retained` does not even allocate.
+fn retain_style(cx: *mut JsContext, p: *mut NodeData, animated: &[Value<'_>]) {
+    // SAFETY: live node data; no JS runs while mutating `retained`. New
+    // handles are dup'd before old ones are freed so an animated value kept
+    // across style updates never transiently drops to refcount 0.
+    let old = unsafe {
+        let retained = &mut (*p).retained;
+        if retained.is_empty() && animated.is_empty() {
+            return;
+        }
+        let mut old = Vec::new();
+        let mut i = 0;
+        while i < retained.len() {
+            if retained[i].0 == "style" {
+                old.push(retained.swap_remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        for v in animated {
+            let raw = v.as_raw();
+            if qjs::JS_IsObject(raw)
+                && !retained
+                    .iter()
+                    .any(|(k, kept)| *k == "style" && same(*kept, raw))
+            {
+                retained.push((
+                    std::borrow::Cow::Borrowed("style"),
+                    qjs::JS_DupValue(cx, raw),
+                ));
+            }
+        }
+        old
+    };
+    if !old.is_empty() {
+        free_values(cx, old);
+    }
+}
+
 /// The host's shared state.
 pub(crate) fn shared(cx: *mut JsContext) -> Rc<Shared> {
     dom(cx).shared.clone()
@@ -949,7 +1050,7 @@ pub(crate) fn push_op(cx: *mut JsContext, op: Op) -> Result<(), JsValue> {
 
 /// A new host element (owned).
 pub(crate) fn create_element(cx: *mut JsContext, tag: Tag) -> Result<JsValue, JsValue> {
-    let id = next_id(cx);
+    let id = next_id(cx)?;
     dom(cx).push(cx, Op::Create { id, tag })?;
     Ok(new_node(cx, id, false, Some(tag)))
 }
@@ -1067,17 +1168,20 @@ pub(crate) fn spread_except(
     props: JsValue,
     skip: &[&str],
 ) -> Result<(), JsValue> {
-    let mut keys: Vec<JsValue> = skip
-        .iter()
-        // SAFETY: new strings the array takes.
-        .map(|k| unsafe { qjs::JS_NewStringLen(cx, k.as_ptr().cast(), k.len() as _) })
-        .collect();
-    let skip = unsafe { qjs::JS_NewArrayFrom(cx, keys.len() as c_int, keys.as_mut_ptr()) };
-    let mut data = [node, props, skip];
-    // SAFETY: the function keeps dups of `data`; ours is freed.
-    let func =
-        unsafe { qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 1, 3, data.as_mut_ptr()) };
-    unsafe { qjs::JS_FreeValue(cx, skip) };
+    let func = if skip.is_empty() {
+        let mut data = [node, props];
+        // SAFETY: the function keeps dups of `data`.
+        unsafe { qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 0, 2, data.as_mut_ptr()) }
+    } else {
+        let skip = skip_set(cx, skip)?;
+        let mut data = [node, props, skip];
+        // SAFETY: the function keeps dups of `data`; ours is freed.
+        unsafe {
+            let func = qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 1, 3, data.as_mut_ptr());
+            qjs::JS_FreeValue(cx, skip);
+            func
+        }
+    };
     let r = reactive::render_effect(cx, func);
     unsafe { qjs::JS_FreeValue(cx, r) };
     let r = reactive::finish_value(cx, UNDEFINED);
@@ -1085,6 +1189,44 @@ pub(crate) fn spread_except(
         Err(r)
     } else {
         Ok(())
+    }
+}
+
+/// The keys `keys` as the own properties of a new object with no
+/// prototype (owned): a spread run looks each key it lists up there by
+/// its atom, making no name and finding nothing inherited.
+fn skip_set(cx: *mut JsContext, keys: &[&str]) -> Result<JsValue, JsValue> {
+    // SAFETY: a new object and keys defined on it; every value made is
+    // freed or taken.
+    unsafe {
+        let set = qjs::JS_NewObjectProto(cx, qjs::JS_NULL);
+        if qjs::JS_IsException(set) {
+            return Err(set);
+        }
+        for key in keys {
+            // Through a string, decoded as UTF-8: `JS_NewAtomLen` can match
+            // UTF-8 bytes to a Latin-1 atom of the same bytes.
+            let name = new_string(cx, key);
+            let atom = qjs::JS_ValueToAtom(cx, name);
+            qjs::JS_FreeValue(cx, name);
+            if atom == qjs::JS_ATOM_NULL {
+                qjs::JS_FreeValue(cx, set);
+                return Err(qjs::JS_EXCEPTION);
+            }
+            let defined = qjs::JS_DefinePropertyValue(
+                cx,
+                set,
+                atom,
+                qjs::JS_TRUE,
+                qjs::JS_PROP_C_W_E as c_int,
+            );
+            qjs::JS_FreeAtom(cx, atom);
+            if defined < 0 {
+                qjs::JS_FreeValue(cx, set);
+                return Err(qjs::JS_EXCEPTION);
+            }
+        }
+        Ok(set)
     }
 }
 
@@ -1157,11 +1299,14 @@ pub(crate) fn insert_node(
 /// at most (a dialog removed before it was presented never gets one).
 const MAX_DISMISSED: usize = 16;
 
-fn next_id(cx: *mut JsContext) -> NodeId {
-    let d = dom(cx);
-    let id = d.next_id.get();
-    d.next_id.set(id + 2);
-    id
+fn next_id(cx: *mut JsContext) -> Result<NodeId, JsValue> {
+    dom(cx).next_id(cx)
+}
+
+/// Sets the next JS node id (tests: reaching the end of the ids).
+#[cfg(test)]
+pub(crate) fn set_next_id(cx: *mut JsContext, id: NodeId) {
+    dom(cx).next_id.set(id);
 }
 
 unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
@@ -1496,7 +1641,7 @@ fn scroll_content(cx: *mut JsContext, node: JsValue) -> Result<JsValue, JsValue>
     if existing != DETACHED {
         return Ok(content_of(cx, node, UNDEFINED));
     }
-    let id = next_id(cx);
+    let id = next_id(cx)?;
     dom(cx).push(cx, Op::Create { id, tag: Tag::View })?;
     let content = new_node(cx, id, false, Some(Tag::View));
     // The children so far move in, in order (dups held while they move).
@@ -1649,6 +1794,19 @@ fn collect_ids(cx: *mut JsContext, node: JsValue, ids: &mut Vec<NodeId>) {
 
 // --- Elements, text, props -----------------------------------------------------
 
+/// The tag of host element `name`; an unknown one is a view (with a
+/// warning).
+fn tag_named(cx: *mut JsContext, name: &str) -> Tag {
+    Tag::from_name(name).unwrap_or_else(|| {
+        dom(cx)
+            .shared
+            .warnings
+            .borrow_mut()
+            .warn(format!("unknown element <{name}>, rendering it as <view>"));
+        Tag::View
+    })
+}
+
 /// `element(tag)`: a new host element.
 unsafe extern "C" fn element(
     cx: *mut JsContext,
@@ -1656,18 +1814,13 @@ unsafe extern "C" fn element(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let Some(name) = to_string(cx, arg(argc, argv, 0)) else {
+    let Some(tag) = with_str(cx, arg(argc, argv, 0), |name| tag_named(cx, name)) else {
         return qjs::JS_EXCEPTION;
     };
-    let tag = Tag::from_name(&name).unwrap_or_else(|| {
-        dom(cx)
-            .shared
-            .warnings
-            .borrow_mut()
-            .warn(format!("unknown element <{name}>, rendering it as <view>"));
-        Tag::View
-    });
-    let id = next_id(cx);
+    let id = match next_id(cx) {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
     if let Err(e) = dom(cx).push(cx, Op::Create { id, tag }) {
         return e;
     }
@@ -1679,7 +1832,7 @@ unsafe extern "C" fn element(
 
 /// A new text node showing `text`.
 fn text_node(cx: *mut JsContext, text: String) -> Result<JsValue, JsValue> {
-    let id = next_id(cx);
+    let id = next_id(cx)?;
     dom(cx).push(cx, Op::CreateText { id, text })?;
     Ok(new_node(cx, id, true, None))
 }
@@ -1713,8 +1866,431 @@ unsafe extern "C" fn append(
     result.err().unwrap_or(UNDEFINED)
 }
 
+// --- Static templates ---------------------------------------------------------
+
+/// A static subtree of `nsh:rt`'s `template` (the opaque of its object):
+/// what the JSX compiler packed of host elements whose props and children
+/// are all literals, `[tag, props, ...children]` (`props` an object or
+/// `null`; a child a nested array, or a string: raw text), decoded on its
+/// first instance.
+struct TemplateData {
+    /// The compiler's description (owned).
+    desc: JsValue,
+    /// What it decoded to (`None`: no instance yet).
+    packed: Option<Packed>,
+}
+
+/// How a template's instances are made.
+enum Packed {
+    /// One [`Op::CreateTemplate`] of these nodes, decoded once.
+    Ops(Rc<nsh_core::Template>),
+    /// Node by node, as `element`, `prop`, `text` and `append` make
+    /// them: the description holds what only they do (a prop
+    /// [`packs`] leaves out, an animated style, an element other than a
+    /// view or a text, text outside a text).
+    Nodes,
+}
+
+unsafe extern "C" fn template_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
+    // SAFETY: the opaque of a template object is its boxed data.
+    let p = unsafe { qjs::JS_GetOpaque(obj, qjs::JS_GetClassID(obj)) } as *mut TemplateData;
+    if p.is_null() {
+        return;
+    }
+    let data = unsafe { Box::from_raw(p) };
+    // SAFETY: the description the template owned.
+    unsafe { qjs::JS_FreeValueRT(rt, data.desc) };
+}
+
+unsafe extern "C" fn template_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs::JS_MarkFunc) {
+    // SAFETY: as in the finalizer; marking reads only.
+    let p = unsafe { qjs::JS_GetOpaque(obj, qjs::JS_GetClassID(obj)) } as *const TemplateData;
+    if !p.is_null() {
+        unsafe { qjs::JS_MarkValue(rt, (*p).desc, mark) };
+    }
+}
+
+/// `template(desc)`: a static subtree the compiler packed (module-level:
+/// one per subtree in the bundle), made with `clone`.
+unsafe extern "C" fn template(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let desc = arg(argc, argv, 0);
+    // SAFETY: an inline check of a borrowed value.
+    if !unsafe { qjs::JS_IsArray(desc) } {
+        return throw_type(cx, "nsh: a template is an array");
+    }
+    // SAFETY: a registered class owning its boxed data, which holds a dup
+    // of the description.
+    unsafe {
+        let obj = qjs::JS_NewObjectClass(cx, dom(cx).classes.template as _);
+        if qjs::JS_IsException(obj) {
+            return obj;
+        }
+        let data = TemplateData {
+            desc: qjs::JS_DupValue(cx, desc),
+            packed: None,
+        };
+        qjs::JS_SetOpaque(obj, Box::into_raw(Box::new(data)) as *mut c_void);
+        obj
+    }
+}
+
+/// `clone(template)`: a new detached instance of a template, its root
+/// node.
+unsafe extern "C" fn clone(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let t = arg(argc, argv, 0);
+    // SAFETY: reads the opaque pointer only for objects of the template
+    // class. `t` is the caller's, alive through this call: decoding may run
+    // JS but cannot free its data.
+    let p = unsafe { qjs::JS_GetOpaque(t, dom(cx).classes.template) } as *mut TemplateData;
+    if p.is_null() {
+        return throw_type(cx, "nsh: not a template");
+    }
+    let desc = unsafe { (*p).desc };
+    if unsafe { (*p).packed.is_none() } {
+        let packed = match pack(cx, desc) {
+            Ok(packed) => packed,
+            Err(e) => return e,
+        };
+        unsafe { (*p).packed = Some(packed) };
+    }
+    // SAFETY: as above.
+    let packed = match unsafe { &(*p).packed } {
+        Some(Packed::Ops(template)) => Some(template.clone()),
+        _ => None,
+    };
+    match packed {
+        Some(template) => instantiate(cx, template),
+        None => build(cx, desc, 0),
+    }
+    .unwrap_or_else(|e| e)
+}
+
+/// Decodes a template's description (borrowed) once for all its
+/// instances.
+fn pack(cx: *mut JsContext, desc: JsValue) -> Result<Packed, JsValue> {
+    let mut template = nsh_core::Template::new();
+    let mut budget = MAX_ARRAY_ITEMS;
+    Ok(
+        if pack_node(cx, desc, None, &mut template, &mut budget, 0)? {
+            Packed::Ops(Rc::new(template))
+        } else {
+            Packed::Nodes
+        },
+    )
+}
+
+/// A property of `desc` (borrowed), owned; `Err` when reading threw.
+fn item(cx: *mut JsContext, desc: JsValue, i: u32) -> Result<JsValue, JsValue> {
+    // SAFETY: a property read of a live value.
+    let v = unsafe { qjs::JS_GetPropertyUint32(cx, desc, i) };
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(v) } {
+        Err(v)
+    } else {
+        Ok(v)
+    }
+}
+
+/// Adds node `desc` (borrowed) of a description under `parent` (its index
+/// and tag); `false` when it holds what only node by node makes.
+fn pack_node(
+    cx: *mut JsContext,
+    desc: JsValue,
+    parent: Option<(u32, Tag)>,
+    template: &mut nsh_core::Template,
+    budget: &mut u32,
+    depth: u32,
+) -> Result<bool, JsValue> {
+    if depth > MAX_DEPTH {
+        return Ok(false);
+    }
+    // SAFETY: inline checks of a borrowed value.
+    if unsafe { qjs::JS_IsString(desc) } {
+        // Raw text shows in a text only; elsewhere `append` reports it.
+        let Some((parent, Tag::Text)) = parent else {
+            return Ok(false);
+        };
+        let text = to_string(cx, desc).ok_or(qjs::JS_EXCEPTION)?;
+        template.push_text(parent, text);
+        return Ok(true);
+    }
+    if !unsafe { qjs::JS_IsArray(desc) } {
+        return Ok(false);
+    }
+    let len = take_len(cx, desc, budget).ok_or(qjs::JS_EXCEPTION)?;
+    let name = item(cx, desc, 0)?;
+    let tag = with_str(cx, name, Tag::from_name);
+    // SAFETY: the value read.
+    unsafe { qjs::JS_FreeValue(cx, name) };
+    let tag = match tag.ok_or(qjs::JS_EXCEPTION)? {
+        Some(tag @ (Tag::View | Tag::Text)) => tag,
+        _ => return Ok(false),
+    };
+    let props = item(cx, desc, 1)?;
+    let packed = pack_props(cx, props, tag);
+    // SAFETY: the value read.
+    unsafe { qjs::JS_FreeValue(cx, props) };
+    let Some(props) = packed? else {
+        return Ok(false);
+    };
+    let index = template.push_element(parent.map(|(p, _)| p), tag, props);
+    for i in 2..len {
+        let child = item(cx, desc, i)?;
+        let packed = pack_node(cx, child, Some((index, tag)), template, budget, depth + 1);
+        // SAFETY: the value read.
+        unsafe { qjs::JS_FreeValue(cx, child) };
+        if !packed? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `set_prop` sets prop `name` of a `tag` element by its decoded
+/// op alone, which a template can then send for every instance: not the
+/// props its branches handle otherwise (refs, handlers, platform props,
+/// part styles and classes, values kept with the view...).
+fn packs(name: &str, tag: Tag) -> bool {
+    !(matches!(
+        name,
+        "children"
+            | "ref"
+            | "component"
+            | "componentSlot"
+            | "ios"
+            | "android"
+            | "macos"
+            | "windows"
+            | "desktop"
+            | "tv"
+            | "web"
+            | "contentStyle"
+            | "contentClass"
+            | "tooltip"
+            | "selectionMenu"
+            | "headerLeftItems"
+            | "headerRightItems"
+            | "panActivation"
+            | "pan"
+            | "pinch"
+            | "rotation"
+            | "scrollValue"
+            | "pullValue"
+            | "stickyHeaderOffset"
+            | "uniforms"
+    ) || name.starts_with('$')
+        || (name.len() > 2 && name.starts_with("on") && name.as_bytes()[2].is_ascii_uppercase())
+        || nsh_core::js::host::style_patch_prop(name).is_some()
+        || nsh_core::js::host::part_class_prop(name, Some(tag)).is_some()
+        || crate::touch::touch_prop(name).is_some())
+}
+
+/// The props of a `tag` element of a description (`props`, borrowed),
+/// decoded as `set_prop` decodes them; `None` when one is not
+/// [`packs`]'s or its style is animated.
+fn pack_props(
+    cx: *mut JsContext,
+    props: JsValue,
+    tag: Tag,
+) -> Result<Option<Vec<nsh_core::TemplateProp>>, JsValue> {
+    use nsh_core::TemplateProp;
+    let mut out = Vec::new();
+    // SAFETY: inline tag checks.
+    if unsafe { qjs::JS_IsNull(props) || qjs::JS_IsUndefined(props) } {
+        return Ok(Some(out));
+    }
+    if !unsafe { qjs::JS_IsObject(props) } {
+        return Ok(None);
+    }
+    let keys = OwnKeys::of(cx, props)?;
+    // SAFETY: a context reference for the decoders, which read the values.
+    let js_cx = unsafe { Ctx::from_raw(std::ptr::NonNull::new_unchecked(cx)) };
+    for atom in keys.atoms() {
+        let packed = with_atom_str(cx, atom, |name| -> Result<bool, JsValue> {
+            if !packs(name, tag) {
+                return Ok(false);
+            }
+            // SAFETY: a property read of a live object.
+            let value = unsafe { qjs::JS_GetProperty(cx, props, atom) };
+            if unsafe { qjs::JS_IsException(value) } {
+                return Err(value);
+            }
+            // SAFETY: takes the value read.
+            let v = unsafe { Value::from_raw(js_cx.clone(), value) };
+            // Decoding may run JS (getters): no borrow is held meanwhile.
+            let mut warnings = crate::protocol::Warnings::deferred();
+            // `Ok(None)`: the prop sends nothing; `Err(())`: not packed.
+            let decoded = if name == "style" {
+                crate::protocol::decode_style_prop(&v, &mut warnings).map(
+                    |(style, patch, animated)| {
+                        if animated.is_empty() {
+                            Ok(Some(TemplateProp::Style(style, patch)))
+                        } else {
+                            Err(())
+                        }
+                    },
+                )
+            } else {
+                crate::protocol::decode_prop(DETACHED, Some(tag), name, v, &mut warnings).map(
+                    |op| match op {
+                        Some(Op::SetProp { prop, .. }) => Ok(Some(TemplateProp::Prop(prop))),
+                        Some(_) => Err(()),
+                        None => Ok(None),
+                    },
+                )
+            };
+            dom(cx).shared.warnings.borrow_mut().merge(warnings);
+            match decoded {
+                Ok(Ok(prop)) => {
+                    out.extend(prop);
+                    Ok(true)
+                }
+                Ok(Err(())) => Ok(false),
+                Err(rquickjs::Error::Exception) => Err(qjs::JS_EXCEPTION),
+                Err(e) => Err(throw_type(cx, &format!("nsh: prop `{name}`: {e}"))),
+            }
+        })
+        .unwrap_or(Err(qjs::JS_EXCEPTION))?;
+        if !packed {
+            return Ok(None);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// A new instance of `template`: one op for the core, and the nodes'
+/// objects linked as `append` links them (owned root).
+fn instantiate(cx: *mut JsContext, template: Rc<nsh_core::Template>) -> Result<JsValue, JsValue> {
+    let d = dom(cx);
+    // Ids are handed out two apart, so the instance's are `id + 2 * i`.
+    let id = next_id(cx)?;
+    for _ in 1..template.len() {
+        next_id(cx)?;
+    }
+    d.push(
+        cx,
+        Op::CreateTemplate {
+            id,
+            template: template.clone(),
+        },
+    )?;
+    let mut nodes = d.template_nodes.take();
+    let mut root = UNDEFINED;
+    for (i, (parent, tag)) in template.nodes().enumerate() {
+        let obj = new_node(cx, id + 2 * i as NodeId, tag.is_none(), tag);
+        let p = node_ptr(cx, obj);
+        match parent {
+            // SAFETY: live, distinct node data (the parent came first, the
+            // node is new and detached); the parent takes the new object's
+            // reference, as `insert_before` takes a dup.
+            Some(parent) => unsafe { link_before(nodes[parent as usize], p, None) },
+            None => root = obj,
+        }
+        nodes.push(p);
+    }
+    nodes.clear();
+    d.template_nodes.set(nodes);
+    Ok(root)
+}
+
+/// A new instance of description `desc` (borrowed) made node by node, as
+/// compiled code without templates makes it: the element and its props,
+/// its children, then their appends (owned root).
+fn build(cx: *mut JsContext, desc: JsValue, depth: u32) -> Result<JsValue, JsValue> {
+    if depth > MAX_DEPTH {
+        return Err(throw_type(cx, "nsh: a template nests too deep"));
+    }
+    // SAFETY: inline checks of a borrowed value.
+    if unsafe { qjs::JS_IsString(desc) } {
+        let text = to_string(cx, desc).ok_or(qjs::JS_EXCEPTION)?;
+        return text_node(cx, text);
+    }
+    if !unsafe { qjs::JS_IsArray(desc) } {
+        return Err(throw_type(
+            cx,
+            "nsh: a template's node is an array or a string",
+        ));
+    }
+    let len = checked_len(cx, desc).ok_or(qjs::JS_EXCEPTION)?;
+    let name = item(cx, desc, 0)?;
+    let tag = with_str(cx, name, |name| tag_named(cx, name));
+    // SAFETY: the value read.
+    unsafe { qjs::JS_FreeValue(cx, name) };
+    let node = create_element(cx, tag.ok_or(qjs::JS_EXCEPTION)?)?;
+    let filled = fill(cx, node, desc, len, depth);
+    if let Err(e) = filled {
+        // SAFETY: the node made here.
+        unsafe { qjs::JS_FreeValue(cx, node) };
+        return Err(e);
+    }
+    Ok(node)
+}
+
+/// Sets the props of `node` and appends its children, from description
+/// `desc` of `len` items (all borrowed).
+fn fill(
+    cx: *mut JsContext,
+    node: JsValue,
+    desc: JsValue,
+    len: u32,
+    depth: u32,
+) -> Result<(), JsValue> {
+    let props = item(cx, desc, 1)?;
+    let set = (|| {
+        let keys = OwnKeys::of(cx, props)?;
+        for atom in keys.atoms() {
+            // SAFETY: a property read of a live object.
+            let value = unsafe { qjs::JS_GetProperty(cx, props, atom) };
+            if unsafe { qjs::JS_IsException(value) } {
+                return Err(value);
+            }
+            let r = with_atom_str(cx, atom, |name| set_prop(cx, node, name, value, UNDEFINED))
+                .unwrap_or(Err(qjs::JS_EXCEPTION));
+            // SAFETY: the value read.
+            unsafe { qjs::JS_FreeValue(cx, value) };
+            r?;
+        }
+        Ok(())
+    })();
+    // SAFETY: the value read.
+    unsafe { qjs::JS_FreeValue(cx, props) };
+    set?;
+    let mut children = Vec::with_capacity(len.saturating_sub(2) as usize);
+    let made = (|| {
+        for i in 2..len {
+            let child = item(cx, desc, i)?;
+            let made = build(cx, child, depth + 1);
+            // SAFETY: the value read.
+            unsafe { qjs::JS_FreeValue(cx, child) };
+            children.push(made?);
+        }
+        Ok(())
+    })();
+    let mut result = made;
+    for child in children {
+        if result.is_ok() {
+            result = insert_before(cx, node, child, None);
+        }
+        // SAFETY: the child made here (its parent holds a dup).
+        unsafe { qjs::JS_FreeValue(cx, child) };
+    }
+    result
+}
+
 /// Sets prop `name` of node `node` to `value` (all borrowed): an event
 /// handler, the platform props, the ref, or a host prop the core decodes.
+/// A prop of a branch here other than the decoded op's is one templates
+/// leave to this path ([`packs`]).
 fn set_prop(
     cx: *mut JsContext,
     node: JsValue,
@@ -1728,6 +2304,15 @@ fn set_prop(
     }
     // SAFETY: live node data.
     let id = unsafe { (*p).id };
+    // A write of a name a platform prop set: the platform prop sets it again
+    // even when unchanged (`platform_props` marks its own writes fresh).
+    // SAFETY: live node data.
+    if let Some(entry) = unsafe { &mut (*p).platform_keys }
+        .iter_mut()
+        .find(|(key, _)| **key == *name)
+    {
+        entry.1 = true;
+    }
     match name {
         "children" => return Ok(()),
         "ref" => {
@@ -1816,10 +2401,28 @@ fn set_prop(
     {
         return set_event(cx, p, event, value);
     }
+    if name == "style" {
+        // SAFETY: a context reference for the decoder, which reads `value`.
+        let js_cx = unsafe { Ctx::from_raw(std::ptr::NonNull::new_unchecked(cx)) };
+        let v = unsafe { Value::from_raw(js_cx, qjs::JS_DupValue(cx, value)) };
+        // Decoding may run JS (getters): no borrow is held meanwhile.
+        let mut warnings = crate::protocol::Warnings::deferred();
+        let decoded = crate::protocol::decode_style_prop(&v, &mut warnings);
+        dom(cx).shared.warnings.borrow_mut().merge(warnings);
+        return match decoded {
+            Ok((style, patch, animated)) => {
+                // Keep only the animated-value handles actually referenced by
+                // this style, releasing any previous style's handles.
+                retain_style(cx, p, &animated);
+                dom(cx).push(cx, Op::SetStyle { id, style, patch })
+            }
+            Err(rquickjs::Error::Exception) => Err(qjs::JS_EXCEPTION),
+            Err(e) => Err(throw_type(cx, &format!("nsh: prop `{name}`: {e}"))),
+        };
+    }
     // Native animation nodes these props use (a shader's `uniforms`
     // hold them inside), and a `tooltip`'s element, stay alive with the view.
     if let Some(&key) = [
-        "style",
         "pan",
         "pinch",
         "rotation",
@@ -2012,6 +2615,63 @@ pub(crate) fn is_ancestor_of(cx: *mut JsContext, node: NodeId, of: NodeId) -> bo
     is_ancestor(cx, node, of)
 }
 
+/// The own enumerable string keys of an object (none for other values),
+/// as QuickJS lists them; the table goes with this.
+pub(crate) struct OwnKeys {
+    cx: *mut JsContext,
+    tab: *mut qjs::JSPropertyEnum,
+    len: u32,
+}
+
+impl OwnKeys {
+    /// `Err` (an exception pending) when listing threw (a Proxy's
+    /// `ownKeys`, or the descriptor reads the enumerable filter makes).
+    pub(crate) fn of(cx: *mut JsContext, obj: JsValue) -> Result<OwnKeys, JsValue> {
+        let mut keys = OwnKeys {
+            cx,
+            tab: ptr::null_mut(),
+            len: 0,
+        };
+        // SAFETY: an inline tag check.
+        if !unsafe { qjs::JS_IsObject(obj) } {
+            return Ok(keys);
+        }
+        // SAFETY: a listing of a live object; when it throws it leaves the
+        // table null and empty, which dropping `keys` frees as nothing.
+        if unsafe {
+            qjs::JS_GetOwnPropertyNames(
+                cx,
+                &mut keys.tab,
+                &mut keys.len,
+                obj,
+                (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY) as c_int,
+            )
+        } < 0
+        {
+            return Err(qjs::JS_EXCEPTION);
+        }
+        Ok(keys)
+    }
+
+    /// How many keys there are.
+    pub(crate) fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// The keys' atoms (the table's), in the order listed.
+    pub(crate) fn atoms(&self) -> impl Iterator<Item = qjs::JSAtom> + '_ {
+        // SAFETY: the table has `len` entries.
+        (0..self.len as usize).map(|i| unsafe { (*self.tab.add(i)).atom })
+    }
+}
+
+impl Drop for OwnKeys {
+    fn drop(&mut self) {
+        // SAFETY: the table QuickJS listed (null and empty when none).
+        unsafe { qjs::JS_FreePropertyEnum(self.cx, self.tab, self.len) }
+    }
+}
+
 /// `ios={{…}}` / `android={{…}}` / `macos={{…}}` / `windows={{…}}` /
 /// `web={{…}}` / `desktop={{…}}` / `tv={{…}}`: the props of this platform
 /// only, each set (or cleared) on its own. Desktop props apply on the
@@ -2033,62 +2693,85 @@ fn platform_props(
     if !applies {
         return Ok(());
     }
-    // SAFETY: property reads of live values; every value got is freed.
-    unsafe {
-        let keys = |obj: JsValue| -> Vec<String> {
-            let mut out = Vec::new();
-            if !qjs::JS_IsObject(obj) {
-                return out;
-            }
-            let mut tab: *mut qjs::JSPropertyEnum = ptr::null_mut();
-            let mut len: u32 = 0;
-            if qjs::JS_GetOwnPropertyNames(
-                cx,
-                &mut tab,
-                &mut len,
-                obj,
-                (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY) as c_int,
-            ) != 0
-            {
-                return out;
-            }
-            for i in 0..len as usize {
-                let atom = (*tab.add(i)).atom;
-                let s = qjs::JS_AtomToCStringLen(cx, std::ptr::null_mut(), atom);
-                if !s.is_null() {
-                    out.push(CStr::from_ptr(s).to_string_lossy().into_owned());
-                    qjs::JS_FreeCString(cx, s);
-                }
-            }
-            qjs::JS_FreePropertyEnum(cx, tab, len);
-            out
-        };
-        let get = |obj: JsValue, key: &str| -> JsValue {
+    // Keys are compared and read by atom: a name is made only to set it.
+    let next_keys = OwnKeys::of(cx, value)?;
+    let prev_keys = OwnKeys::of(cx, prev)?;
+    let get = |obj: JsValue, atom: qjs::JSAtom| -> JsValue {
+        // SAFETY: an inline tag check, then a property read of a live
+        // object.
+        unsafe {
             if !qjs::JS_IsObject(obj) {
                 return UNDEFINED;
             }
-            let k = std::ffi::CString::new(key).unwrap_or_default();
-            qjs::JS_GetPropertyStr(cx, obj, k.as_ptr())
-        };
-        let set = |key: &str, value, old| {
-            if name == "windows" {
-                set_prop(cx, node, &format!("windows.{key}"), value, old)
+            qjs::JS_GetProperty(cx, obj, atom)
+        }
+    };
+    let p = node_ptr(cx, node);
+    // Every `windows.` name is made in this one buffer.
+    let mut windows_name = String::new();
+    let mut set = |atom: qjs::JSAtom, value: JsValue, old: JsValue| {
+        // An unchanged value is set again only when [`followed`], which only
+        // a function can be, or when a base prop of the same name wrote over
+        // it, as in `style={{ padding: t() }} ios={{ style, testID: t() }}`:
+        // otherwise an unchanged `style` object is not decoded and sent
+        // again when another key changes.
+        // SAFETY: inline checks of borrowed values.
+        let same = unsafe { qjs::JS_IsStrictEqual(cx, old, value) };
+        with_atom_str(cx, atom, |key| {
+            let full = if name == "windows" {
+                windows_name.clear();
+                windows_name.push_str("windows.");
+                windows_name.push_str(key);
+                windows_name.as_str()
             } else {
-                set_prop(cx, node, key, value, old)
+                key
+            };
+            // SAFETY: live node data (`set_prop` checked the node).
+            let keys = unsafe { &mut (*p).platform_keys };
+            let at = keys.iter().position(|(k, _)| **k == *full);
+            let shadowed = at.is_none_or(|i| keys[i].1);
+            if same && !shadowed && !followed(cx, key, value) {
+                return Ok(());
             }
-        };
-        let next_keys = keys(value);
-        for key in keys(prev) {
-            if !next_keys.contains(&key) {
-                let old = get(prev, &key);
-                let r = set(&key, UNDEFINED, old);
+            set_prop(cx, node, full, value, old)?;
+            // SAFETY: as above; `set_prop` may have marked the entry.
+            let keys = unsafe { &mut (*p).platform_keys };
+            match (at, unsafe { qjs::JS_IsUndefined(value) }) {
+                (Some(i), true) => {
+                    keys.swap_remove(i);
+                }
+                (Some(i), false) => keys[i].1 = false,
+                (None, true) => {}
+                (None, false) => keys.push((full.into(), false)),
+            }
+            Ok(())
+        })
+        .unwrap_or(Err(qjs::JS_EXCEPTION))
+    };
+    // SAFETY: checks and frees of the values got.
+    unsafe {
+        for atom in prev_keys.atoms() {
+            if !next_keys.atoms().any(|a| a == atom) {
+                let old = get(prev, atom);
+                if qjs::JS_IsException(old) {
+                    return Err(old);
+                }
+                let r = set(atom, UNDEFINED, old);
                 qjs::JS_FreeValue(cx, old);
                 r?;
             }
         }
-        for key in next_keys {
-            let (v, old) = (get(value, &key), get(prev, &key));
-            let r = set(&key, v, old);
+        for atom in next_keys.atoms() {
+            let v = get(value, atom);
+            if qjs::JS_IsException(v) {
+                return Err(v);
+            }
+            let old = get(prev, atom);
+            if qjs::JS_IsException(old) {
+                qjs::JS_FreeValue(cx, v);
+                return Err(old);
+            }
+            let r = set(atom, v, old);
             qjs::JS_FreeValue(cx, v);
             qjs::JS_FreeValue(cx, old);
             r?;
@@ -2104,12 +2787,13 @@ unsafe extern "C" fn prop(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let Some(name) = to_string(cx, arg(argc, argv, 1)) else {
-        return qjs::JS_EXCEPTION;
-    };
-    set_prop(cx, arg(argc, argv, 0), &name, arg(argc, argv, 2), UNDEFINED)
-        .err()
-        .unwrap_or(UNDEFINED)
+    let (node, value) = (arg(argc, argv, 0), arg(argc, argv, 2));
+    with_str(cx, arg(argc, argv, 1), |name| {
+        set_prop(cx, node, name, value, UNDEFINED)
+    })
+    .unwrap_or(Err(qjs::JS_EXCEPTION))
+    .err()
+    .unwrap_or(UNDEFINED)
 }
 
 /// A prop `name` of `node` following `get()` (all borrowed).
@@ -2163,18 +2847,21 @@ unsafe extern "C" fn bind_prop_run(
     if unsafe { qjs::JS_IsException(next) } {
         return next;
     }
-    // The name is read only for an unchanged function ([`followed`]).
-    if unsafe { qjs::JS_IsStrictEqual(cx, prev, next) }
-        && !(unsafe { qjs::JS_IsFunction(cx, next) }
-            && to_string(cx, name).is_some_and(|name| followed(cx, &name, next)))
-    {
+    // An unchanged value is set again only when [`followed`], which only
+    // a function can be: no other needs the name read.
+    // SAFETY: inline checks of live values.
+    let same = unsafe { qjs::JS_IsStrictEqual(cx, prev, next) };
+    if same && !unsafe { qjs::JS_IsFunction(cx, next) } {
         return next;
     }
-    let Some(name) = to_string(cx, name) else {
-        unsafe { qjs::JS_FreeValue(cx, next) };
-        return qjs::JS_EXCEPTION;
-    };
-    match set_prop(cx, node, &name, next, prev) {
+    let set = with_str(cx, name, |name| {
+        if same && !followed(cx, name, next) {
+            Ok(())
+        } else {
+            set_prop(cx, node, name, next, prev)
+        }
+    });
+    match set.unwrap_or(Err(qjs::JS_EXCEPTION)) {
         Ok(()) => next,
         Err(e) => {
             unsafe { qjs::JS_FreeValue(cx, next) };
@@ -2214,48 +2901,40 @@ unsafe extern "C" fn spread_run(
     // (`spread_except`); every value got is freed.
     unsafe {
         let (node, props) = (*data, *data.add(1));
-        // A third value: keys to leave out (`spread_except`).
-        let skip: Vec<String> = if magic == 1 {
-            own_items(cx, *data.add(2))
-                .into_iter()
-                .map(|k| {
-                    let s = to_string(cx, k).unwrap_or_default();
-                    qjs::JS_FreeValue(cx, k);
-                    s
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // A third value: the keys to leave out ([`skip_set`]).
+        let skip = if magic == 1 { Some(*data.add(2)) } else { None };
         let prev = arg(argc, argv, 0);
         let next = qjs::JS_NewObject(cx);
+        if qjs::JS_IsException(next) || !qjs::JS_IsObject(props) {
+            return next;
+        }
         let mut tab: *mut qjs::JSPropertyEnum = ptr::null_mut();
         let mut len: u32 = 0;
-        if !qjs::JS_IsObject(props)
-            || qjs::JS_GetOwnPropertyNames(
-                cx,
-                &mut tab,
-                &mut len,
-                props,
-                (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY) as c_int,
-            ) != 0
+        // A Proxy's `ownKeys` (or the descriptor reads the enumerable filter
+        // makes) can throw: the run fails with it rather than leaving it
+        // pending behind a value.
+        if qjs::JS_GetOwnPropertyNames(
+            cx,
+            &mut tab,
+            &mut len,
+            props,
+            (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY) as c_int,
+        ) < 0
         {
-            return next;
+            qjs::JS_FreeValue(cx, next);
+            return qjs::JS_EXCEPTION;
         }
         let mut failed = None;
         for i in 0..len as usize {
             let atom = (*tab.add(i)).atom;
-            let name = qjs::JS_AtomToCStringLen(cx, std::ptr::null_mut(), atom);
-            if name.is_null() {
-                failed = Some(qjs::JS_EXCEPTION);
-                break;
-            }
-            let name_str = CStr::from_ptr(name).to_string_lossy().into_owned();
-            qjs::JS_FreeCString(cx, name);
             // Left-out keys are never read: `children` is a getter that
             // builds the content, which the component renders itself (and a
             // read here would also make this effect track the content).
-            if skip.contains(&name_str) {
+            // Looked up by atom in an object of ours with plain values: the
+            // lookup cannot throw.
+            if let Some(skip) = skip
+                && qjs::JS_GetOwnProperty(cx, ptr::null_mut(), skip, atom) > 0
+            {
                 continue;
             }
             let v = qjs::JS_GetProperty(cx, props, atom);
@@ -2268,15 +2947,36 @@ unsafe extern "C" fn spread_run(
             } else {
                 UNDEFINED
             };
-            let r = if qjs::JS_IsStrictEqual(cx, old, v) && !followed(cx, &name_str, v) {
+            if qjs::JS_IsException(old) {
+                qjs::JS_FreeValue(cx, v);
+                failed = Some(old);
+                break;
+            }
+            // An unchanged value is set again only when [`followed`], which
+            // only a function can be: no other needs its name made.
+            let same = qjs::JS_IsStrictEqual(cx, old, v);
+            let r = if same && !qjs::JS_IsFunction(cx, v) {
                 Ok(())
             } else {
-                set_prop(cx, node, &name_str, v, old)
+                with_atom_str(cx, atom, |name| {
+                    if same && !followed(cx, name, v) {
+                        Ok(())
+                    } else {
+                        set_prop(cx, node, name, v, old)
+                    }
+                })
+                .unwrap_or(Err(qjs::JS_EXCEPTION))
             };
             qjs::JS_FreeValue(cx, old);
-            qjs::JS_SetProperty(cx, next, atom, v);
             if let Err(e) = r {
+                qjs::JS_FreeValue(cx, v);
                 failed = Some(e);
+                break;
+            }
+            // Takes `v`; a setter inherited from `Object.prototype` can
+            // throw.
+            if qjs::JS_SetProperty(cx, next, atom, v) < 0 {
+                failed = Some(qjs::JS_EXCEPTION);
                 break;
             }
         }
@@ -2789,7 +3489,10 @@ unsafe extern "C" fn item_run(
     // branch of its own, `{cond ? a : b}{props.children}`): each gets a memo
     // too, as `insert_run` gives them, or the array's effect would call
     // them all, and make their nodes again, when any one of them changes.
+    // Not the outputs of an `<Each>`'s rows: the rows own memos of the
+    // functions they render (`own_row_output`), which the effect reads.
     if unsafe { qjs::JS_IsArray(r) }
+        && each_handle(cx, unsafe { *data }).is_null()
         && let Some(memos) = memoize_run(cx, r)
     {
         // SAFETY: the copy holds what it needs of `r`.
@@ -2986,7 +3689,10 @@ fn show_each(
         mark_each_shared(cx, p);
         unsafe { qjs::JS_FreeValue(cx, rows_obj) };
         let arr = new_array(cx, outputs);
-        let r = insert_items(cx, parent, marker, arr, shown);
+        // The rows own memos of the functions they render
+        // (`own_row_output`): the effect reads them, with no memos of its
+        // own (`insert_items`).
+        let r = insert_effect(cx, insert_items_run, [parent, marker, arr, shown]);
         unsafe { qjs::JS_FreeValue(cx, arr) };
         return r;
     }
@@ -3344,22 +4050,32 @@ unsafe extern "C" fn merge(
                 qjs::JS_FreeValue(cx, target);
                 return qjs::JS_EXCEPTION;
             }
-            for j in 0..len as usize {
-                copy_property(cx, target, source, (*tab.add(j)).atom);
-            }
+            let copied = (0..len as usize)
+                .try_for_each(|j| copy_property(cx, target, source, (*tab.add(j)).atom));
             qjs::JS_FreePropertyEnum(cx, tab, len);
+            if copied.is_err() {
+                qjs::JS_FreeValue(cx, target);
+                return qjs::JS_EXCEPTION;
+            }
         }
         target
     }
 }
 
 /// Defines `source`'s own property `atom` on `target` as it is: a getter
-/// stays a getter (props keep following what they read).
+/// stays a getter (props keep following what they read). A property gone
+/// since it was listed is skipped; `Err` (an exception pending) when
+/// reading or defining it threw (a Proxy's `getOwnPropertyDescriptor`).
 ///
 /// # Safety
 ///
 /// Live objects and atom.
-unsafe fn copy_property(cx: *mut JsContext, target: JsValue, source: JsValue, atom: qjs::JSAtom) {
+unsafe fn copy_property(
+    cx: *mut JsContext,
+    target: JsValue,
+    source: JsValue,
+    atom: qjs::JSAtom,
+) -> Result<(), ()> {
     // SAFETY: per the contract; descriptor values are freed after use.
     unsafe {
         let mut desc = qjs::JSPropertyDescriptor {
@@ -3368,8 +4084,11 @@ unsafe fn copy_property(cx: *mut JsContext, target: JsValue, source: JsValue, at
             getter: UNDEFINED,
             setter: UNDEFINED,
         };
-        if qjs::JS_GetOwnProperty(cx, &mut desc, source, atom) <= 0 {
-            return;
+        // Below zero the descriptor was not filled in: nothing to free.
+        match qjs::JS_GetOwnProperty(cx, &mut desc, source, atom) {
+            r if r < 0 => return Err(()),
+            0 => return Ok(()),
+            _ => {}
         }
         let is_getset = desc.flags
             & (qjs::JS_PROP_GETSET | qjs::JS_PROP_HAS_GET | qjs::JS_PROP_HAS_SET) as c_int
@@ -3382,7 +4101,7 @@ unsafe fn copy_property(cx: *mut JsContext, target: JsValue, source: JsValue, at
             | qjs::JS_PROP_ENUMERABLE
             | qjs::JS_PROP_HAS_CONFIGURABLE
             | qjs::JS_PROP_CONFIGURABLE;
-        qjs::JS_DefineProperty(
+        let defined = qjs::JS_DefineProperty(
             cx,
             target,
             atom,
@@ -3394,6 +4113,7 @@ unsafe fn copy_property(cx: *mut JsContext, target: JsValue, source: JsValue, at
         qjs::JS_FreeValue(cx, desc.value);
         qjs::JS_FreeValue(cx, desc.getter);
         qjs::JS_FreeValue(cx, desc.setter);
+        if defined < 0 { Err(()) } else { Ok(()) }
     }
 }
 
@@ -3407,8 +4127,13 @@ pub(crate) unsafe extern "C" fn split(
 ) -> JsValue {
     let (source, keys) = (arg(argc, argv, 0), arg(argc, argv, 1));
     // SAFETY: reads and definitions on live objects; what is made is
-    // returned or freed.
+    // returned or freed, the atoms of `names` on every path.
     unsafe {
+        let free_names = |names: Vec<qjs::JSAtom>| {
+            for atom in names {
+                qjs::JS_FreeAtom(cx, atom);
+            }
+        };
         let mut names = Vec::new();
         if qjs::JS_IsArray(keys) {
             // Read natively: a sparse array is as long as it says.
@@ -3416,9 +4141,18 @@ pub(crate) unsafe extern "C" fn split(
                 return qjs::JS_EXCEPTION;
             };
             for i in 0..n {
+                // A getter on the array or a key's `toString` can throw.
                 let k = qjs::JS_GetPropertyUint32(cx, keys, i);
+                if qjs::JS_IsException(k) {
+                    free_names(names);
+                    return k;
+                }
                 let atom = qjs::JS_ValueToAtom(cx, k);
                 qjs::JS_FreeValue(cx, k);
+                if atom == qjs::JS_ATOM_NULL {
+                    free_names(names);
+                    return qjs::JS_EXCEPTION;
+                }
                 names.push(atom);
             }
         }
@@ -3427,26 +4161,36 @@ pub(crate) unsafe extern "C" fn split(
         names.sort_unstable();
         let picked = qjs::JS_NewObject(cx);
         let rest = qjs::JS_NewObject(cx);
-        if qjs::JS_IsObject(source) {
+        let mut copied = Ok(());
+        if qjs::JS_IsException(picked) || qjs::JS_IsException(rest) {
+            copied = Err(());
+        } else if qjs::JS_IsObject(source) {
             let mut tab: *mut qjs::JSPropertyEnum = ptr::null_mut();
             let mut len: u32 = 0;
             let flags = (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_SYMBOL_MASK | qjs::JS_GPN_ENUM_ONLY)
                 as c_int;
-            if qjs::JS_GetOwnPropertyNames(cx, &mut tab, &mut len, source, flags) == 0 {
-                for j in 0..len as usize {
+            // A Proxy's `ownKeys` (or the descriptor reads the enumerable
+            // filter makes) can throw: nothing is listed then.
+            if qjs::JS_GetOwnPropertyNames(cx, &mut tab, &mut len, source, flags) < 0 {
+                copied = Err(());
+            } else {
+                copied = (0..len as usize).try_for_each(|j| {
                     let atom = (*tab.add(j)).atom;
                     let target = if names.binary_search(&atom).is_ok() {
                         picked
                     } else {
                         rest
                     };
-                    copy_property(cx, target, source, atom);
-                }
+                    copy_property(cx, target, source, atom)
+                });
                 qjs::JS_FreePropertyEnum(cx, tab, len);
             }
         }
-        for atom in names {
-            qjs::JS_FreeAtom(cx, atom);
+        free_names(names);
+        if copied.is_err() {
+            qjs::JS_FreeValue(cx, picked);
+            qjs::JS_FreeValue(cx, rest);
+            return qjs::JS_EXCEPTION;
         }
         let mut items = [picked, rest];
         qjs::JS_NewArrayFrom(cx, 2, items.as_mut_ptr())
@@ -4045,6 +4789,42 @@ fn update_reused_row(cx: *mut JsContext, row: &mut Row, item: JsValue, i: usize)
     }
 }
 
+/// What a row keeps as its output (owned; takes `output`), made under the
+/// row's root: a function that makes nodes (an `<If>` whose branch is an
+/// expression, a component's `children` shown by one) gets an
+/// [`item_memo`], and so does each function of an array, at any depth.
+/// Whoever calls such a function owns the nodes it makes: called by the
+/// parent's effect, or by memos the parent made anew on each structural
+/// run, it would make them again whenever a row came or went or a sibling
+/// of the list changed. The parent reads these memos as they are
+/// ([`item_run`], [`show_each`]). Nodes, and `<Each>` handles, whose rows
+/// own their outputs, stay as they are.
+fn own_row_output(cx: *mut JsContext, output: JsValue, depth: u32) -> JsValue {
+    // SAFETY: inline checks of a live value.
+    if unsafe { qjs::JS_IsFunction(cx, output) } {
+        if node_ptr(cx, output).is_null() && each_handle(cx, output).is_null() {
+            return item_memo(cx, output);
+        }
+        return output;
+    }
+    if !is_dynamic(cx, output, depth) {
+        return output;
+    }
+    let Some(items) = array_items(cx, output) else {
+        // Too long: left as it is, and rendering it reports the error.
+        // SAFETY: frees the pending exception.
+        unsafe { qjs::JS_FreeValue(cx, qjs::JS_GetException(cx)) };
+        return output;
+    };
+    // SAFETY: the copy holds what it needs of `output`.
+    unsafe { qjs::JS_FreeValue(cx, output) };
+    let items = items
+        .into_iter()
+        .map(|v| own_row_output(cx, v, depth + 1))
+        .collect();
+    new_array(cx, items)
+}
+
 /// Creates a new row (placeholder when lazy past [`EAGER_ROWS`], otherwise
 /// rendered eagerly); takes ownership of `key_value`.
 #[allow(clippy::too_many_arguments)]
@@ -4080,7 +4860,8 @@ fn create_each_row(
         let (owner, output) = reactive::with_root(cx, || {
             let mut args = [item_signal, index_signal];
             // SAFETY: call of the live render function.
-            unsafe { qjs::JS_Call(cx, render, UNDEFINED, 2, args.as_mut_ptr()) }
+            let output = unsafe { qjs::JS_Call(cx, render, UNDEFINED, 2, args.as_mut_ptr()) };
+            own_row_output(cx, output, 0)
         });
         let row = Row {
             key,
@@ -4594,7 +5375,8 @@ fn render_pending(cx: *mut JsContext, each: JsValue, id: NodeId) -> Result<bool,
         reactive::with_root_under(cx, owner, || {
             let mut args = [item_signal, index_signal];
             // SAFETY: a call of the live render function.
-            unsafe { qjs::JS_Call(cx, render, UNDEFINED, 2, args.as_mut_ptr()) }
+            let output = unsafe { qjs::JS_Call(cx, render, UNDEFINED, 2, args.as_mut_ptr()) };
+            own_row_output(cx, output, 0)
         })
     });
     unsafe { qjs::JS_FreeValue(cx, render) };
@@ -5279,6 +6061,9 @@ unsafe extern "C" fn read_prop(
             return UNDEFINED;
         }
         let key = qjs::JS_ValueToAtom(cx, *data.add(1));
+        if key == qjs::JS_ATOM_NULL {
+            return qjs::JS_EXCEPTION;
+        }
         let v = qjs::JS_GetProperty(cx, *data, key);
         qjs::JS_FreeAtom(cx, key);
         v
@@ -5604,6 +6389,8 @@ pub(crate) const RT_EXPORTS: &[crate::modules::Item] = &[
     ),
     ("font", Export::Function(font, 2), Ts::Internal),
     ("metaUrl", Export::Function(meta_url, 1), Ts::Internal),
+    ("template", Export::Function(template, 1), Ts::Internal),
+    ("clone", Export::Function(clone, 1), Ts::Internal),
     ("ref", Export::Function(ref_, 3), Ts::Internal),
     (
         "anchor",
@@ -5753,6 +6540,11 @@ mod tests {
     fn ops(host: &Host, all: bool) -> Vec<String> {
         let mut out = Vec::new();
         host.take_ops(&mut out);
+        format_ops(out, all)
+    }
+
+    /// `ops` of the ops `out`.
+    fn format_ops(out: Vec<Op>, all: bool) -> Vec<String> {
         out.into_iter()
             .filter(|op| {
                 all || !matches!(
@@ -5916,6 +6708,35 @@ mod tests {
         let inserted = third.iter().filter(|o| o.ends_with("into 1")).count();
         let removed = third.iter().filter(|o| o.starts_with("remove")).count();
         assert_eq!(inserted - removed, 0, "{third:?}");
+    }
+
+    /// An effect a module's top-level code made has no owner: the next run
+    /// of the module disposes it, so the old version stops reacting.
+    #[test]
+    fn hot_updates_dispose_the_effects_a_module_made_at_its_top_level() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import "nsh:hot";
+            import {{ effect, signal }} from "nsh";
+            globalThis.count = signal(0);
+            globalThis.log = [];
+            globalThis.report = report;
+            const entry = (version) => (module, exports, require) => {{
+                effect(() => log.push(version + count()));
+            }};
+            globalThis.entry = entry;
+            __nsh_hot.define("main", entry("a"), false);
+            __nsh_hot.start("main", {{}});
+            "#
+        ))
+        .unwrap();
+        host.eval_source(
+            r#"__nsh_hot.update({ main: entry("b") }); count.set(1); globalThis.report(log);"#,
+        )
+        .unwrap();
+        // The old version's effect does not run for the write.
+        assert_eq!(reported(&host), [r#"["a0","b0","b1"]"#]);
     }
 
     #[test]
@@ -6936,6 +7757,501 @@ mod tests {
             .collect()
     }
 
+    /// `split` throws what a Proxy trap, an item getter or a key's
+    /// `toString` threw (nothing left pending behind a value), and still
+    /// keeps getters lazy and enumerable symbols.
+    #[test]
+    fn split_throws_what_reading_its_arguments_threw() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            &[
+                REPORT,
+                r#"
+            import { split } from "nsh";
+            const log = [];
+            const thrower = (message) => () => { throw new Error(message); };
+            const fail = (what, f) => {
+                try { f(); log.push(`${what} returned`); }
+                catch (e) { log.push(`${what}: ${e.message}`); }
+            };
+            fail("ownKeys", () => split(new Proxy({ a: 1 }, { ownKeys: thrower("ownKeys") }), ["a"]));
+            fail("listed", () => split(
+                new Proxy({ a: 1 }, { getOwnPropertyDescriptor: thrower("listed") }),
+                ["a"],
+            ));
+            // Listed fine, thrown when copied.
+            let calls = 0;
+            fail("copied", () => split(new Proxy({ a: 1, b: 2 }, {
+                getOwnPropertyDescriptor(target, key) {
+                    if (++calls > 2) throw new Error("copied");
+                    return Reflect.getOwnPropertyDescriptor(target, key);
+                },
+            }), ["a"]));
+            fail("key", () => split({ a: 1 }, ["a", { toString: thrower("key") }]));
+            const keys = ["a"];
+            Object.defineProperty(keys, 1, { get: thrower("item"), enumerable: true });
+            fail("item", () => split({ a: 1 }, keys));
+            let reads = 0;
+            const sym = Symbol("s");
+            const props = { get a() { reads++; return 1; }, b: 2, [sym]: 3 };
+            Object.defineProperty(props, "hidden", { value: 4, enumerable: false });
+            const [picked, rest] = split(props, ["a", sym]);
+            log.push(
+                reads,
+                typeof Object.getOwnPropertyDescriptor(picked, "a").get,
+                picked[sym],
+                Object.keys(rest).join(),
+                "hidden" in rest,
+                picked.a,
+                reads,
+            );
+            report(log);
+            "#,
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                r#"["ownKeys: ownKeys","listed: listed","copied: copied","key: key","item: item",0,"function",3,"b",false,1,1]"#
+            ]
+        );
+    }
+
+    /// A spread run fails with what listing the props (a Proxy trap) or
+    /// keeping their values (a setter on `Object.prototype`) threw, and the
+    /// next spread runs as usual.
+    #[test]
+    fn spread_throws_what_listing_or_keeping_its_props_threw() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            &[
+                REPORT,
+                r#"
+            import { element, spread } from "nsh:rt";
+            const log = [];
+            const thrower = (message) => () => { throw new Error(message); };
+            const fail = (what, f) => {
+                try { f(); log.push(`${what} returned`); }
+                catch (e) { log.push(`${what}: ${e.message}`); }
+            };
+            fail("ownKeys", () => spread(
+                element("view"),
+                new Proxy({ testID: "a" }, { ownKeys: thrower("ownKeys") }),
+            ));
+            fail("listed", () => spread(
+                element("view"),
+                new Proxy({ testID: "a" }, { getOwnPropertyDescriptor: thrower("listed") }),
+            ));
+            Object.defineProperty(Object.prototype, "testID", {
+                set: thrower("setter"),
+                configurable: true,
+            });
+            fail("setter", () => spread(element("view"), { testID: "a" }));
+            delete Object.prototype.testID;
+            fail("plain", () => spread(element("view"), { testID: "a" }));
+            report(log);
+            "#,
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [r#"["ownKeys: ownKeys","listed: listed","setter: setter","plain returned"]"#]
+        );
+    }
+
+    /// A component's spread never reads the keys it leaves out (`Video`
+    /// renders no children, so `children` stays unread on every run), and a
+    /// spread's key is its whole name: one with a NUL in it is not `testID`.
+    #[test]
+    fn spread_leaves_its_keys_out_unread_and_names_keys_whole() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { signal, Video } from "nsh";
+            import { component, element, spread } from "nsh:rt";
+            const id = signal("a");
+            let reads = 0;
+            component(Video, {
+                get children() { reads++; return element("view"); },
+                get testID() { return id(); },
+            });
+            spread(element("view"), { "testID\u0000x": "b" });
+            id.set("c");
+            if (reads !== 0) throw new Error(`children read ${reads} times`);
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let ids: Vec<String> = ops
+            .into_iter()
+            .filter_map(|o| match o {
+                Op::SetProp {
+                    prop: nsh_core::Prop::TestId(id),
+                    ..
+                } => Some(format!("{id:?}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, [r#"Some("a")"#, r#"Some("c")"#]);
+    }
+
+    /// A bound prop reads its name once in a run that sets the value (an
+    /// unchanged tooltip memo is set again: [`followed`]) and not at all in
+    /// one whose value is unchanged.
+    #[test]
+    fn a_bound_prop_reads_its_name_once_per_run_that_sets_it() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { computed, signal } from "nsh";
+            import { bindProp, element } from "nsh:rt";
+            let tooltipReads = 0;
+            let labelReads = 0;
+            const tooltip = { toString() { tooltipReads++; return "tooltip"; } };
+            const label = { toString() { labelReads++; return "accessibilityLabel"; } };
+            const tip = computed(() => element("view"));
+            const id = signal(0);
+            bindProp(element("view"), tooltip, () => (id(), tip));
+            bindProp(element("view"), label, () => (id(), "same"));
+            id.set(1);
+            id.set(2);
+            if (tooltipReads !== 3 || labelReads !== 1) {
+                throw new Error(`names read ${tooltipReads} and ${labelReads} times`);
+            }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(tooltips(&host).len(), 3);
+    }
+
+    /// Platform props clear the keys gone first, then set every key there,
+    /// each by its whole name (a NUL in one does not end it), and Windows'
+    /// own props go by their `windows.` names.
+    #[test]
+    fn platform_props_clear_keys_gone_first_and_name_keys_whole() {
+        use nsh_core::platform::{Environment, Idiom, Os};
+
+        let ids = |host: &Host| -> Vec<String> {
+            let mut ops = Vec::new();
+            host.take_ops(&mut ops);
+            ops.into_iter()
+                .filter_map(|o| match o {
+                    Op::SetProp {
+                        prop: nsh_core::Prop::TestId(id),
+                        ..
+                    } => Some(format!("testID {id:?}")),
+                    Op::SetProp {
+                        prop: nsh_core::Prop::NativeId(id),
+                        ..
+                    } => Some(format!("nativeID {id:?}")),
+                    Op::SetProp {
+                        prop: nsh_core::Prop::WindowsBackdrop(b),
+                        ..
+                    } => Some(format!("backdrop {}", b.is_some())),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let host = Host::new().unwrap();
+        host.set_environment(&Environment {
+            os: Os::Ios,
+            idiom: Idiom::Phone,
+            ..Environment::default()
+        });
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { bindProp, element } from "nsh:rt";
+            const p = signal({ nativeID: "n", testID: "t", "testID\u0000x": "x" });
+            bindProp(element("view"), "ios", () => p());
+            p.set({ testID: "u" });
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            ids(&host),
+            [
+                r#"nativeID Some("n")"#,
+                r#"testID Some("t")"#,
+                "nativeID None",
+                r#"testID Some("u")"#,
+            ]
+        );
+
+        let host = Host::new().unwrap();
+        host.set_environment(&Environment {
+            os: Os::Windows,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        });
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { bindProp, element } from "nsh:rt";
+            const w = signal({ backdrop: { material: "blur" } });
+            bindProp(element("view"), "windows", () => w());
+            w.set({});
+            "#,
+        )
+        .unwrap();
+        assert_eq!(ids(&host), ["backdrop true", "backdrop false"]);
+    }
+
+    /// The ops of `ops` with each `CreateTemplate` expanded into the ops
+    /// it stands for, as `ops` formats them, sorted: the per-op path sends
+    /// the same ones in another order (inserts as it goes).
+    fn expanded(host: &Host) -> Vec<String> {
+        let mut out = Vec::new();
+        host.take_ops(&mut out);
+        expand(out)
+    }
+
+    fn expand(out: Vec<Op>) -> Vec<String> {
+        let mut flat = Vec::new();
+        for op in out {
+            match op {
+                Op::CreateTemplate { id, template } => {
+                    assert!(template.for_each_op(id, |op| flat.push(op)));
+                }
+                op => flat.push(op),
+            }
+        }
+        let mut lines = format_ops(flat, false);
+        lines.sort();
+        lines
+    }
+
+    /// A packed template's instance is one op whose nodes are the ones
+    /// `element`, `prop`, `text` and `append` make, ids included, and
+    /// its nodes go with it when JS lets go of it.
+    #[test]
+    fn template_instances_are_what_their_ops_make() {
+        const DESC: &str = r#"["view", { testID: "card", class: "flex-1", style: { padding: 8, flexDirection: "row" } },
+            ["text", { numberOfLines: 2 }, "Hi ", "there"], ["view", null]]"#;
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"
+            import {{ mount }} from "nsh";
+            import {{ template, clone, element, append }} from "nsh:rt";
+            const t = template({DESC});
+            mount(() => {{
+                const a = clone(t), b = clone(t);
+                const root = element("view");
+                append(root, a);
+                append(root, b);
+                return root;
+            }});
+            "#
+        ))
+        .unwrap();
+        let mut sent = Vec::new();
+        host.take_ops(&mut sent);
+        let templates: Vec<_> = sent
+            .iter()
+            .filter_map(|op| match op {
+                Op::CreateTemplate { id, template } => Some((*id, template.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(templates, [(2, 5), (12, 5)], "{sent:?}");
+        let by_template = expand(sent);
+
+        let by_ops = Host::new().unwrap();
+        by_ops
+            .eval_source(
+                r#"
+            import { mount } from "nsh";
+            import { element, prop, text, append } from "nsh:rt";
+            const make = () => {
+                const v = element("view");
+                prop(v, "testID", "card");
+                prop(v, "class", "flex-1");
+                prop(v, "style", { padding: 8, flexDirection: "row" });
+                const t = element("text");
+                prop(t, "numberOfLines", 2);
+                const a = text("Hi "), b = text("there");
+                append(t, a);
+                append(t, b);
+                const w = element("view");
+                append(v, t);
+                append(v, w);
+                return v;
+            };
+            mount(() => {
+                const a = make(), b = make();
+                const root = element("view");
+                append(root, a);
+                append(root, b);
+                return root;
+            });
+            "#,
+            )
+            .unwrap();
+        assert_eq!(by_template, expanded(&by_ops));
+
+        // Unmounted and collected: every node of both instances goes.
+        let gone = Host::new().unwrap();
+        gone.eval_source(&format!(
+            r#"
+            import {{ template, clone }} from "nsh:rt";
+            const t = template({DESC});
+            clone(t);
+            "#
+        ))
+        .unwrap();
+        gone.collect_garbage();
+        let mut released: Vec<String> = ops(&gone, true)
+            .into_iter()
+            .filter(|op| op.starts_with("release"))
+            .collect();
+        released.sort();
+        assert_eq!(
+            released,
+            [
+                "release 10",
+                "release 2",
+                "release 4",
+                "release 6",
+                "release 8"
+            ]
+        );
+    }
+
+    /// A template holding what only setting props one by one does (a
+    /// handler here) makes its instances node by node, as compiled code
+    /// without templates does: the same ops in the same order.
+    #[test]
+    fn templates_with_handlers_make_their_nodes_one_by_one() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { template, clone } from "nsh:rt";
+            globalThis.pressed = 0;
+            const t = template(["view", { testID: "a", onPress: () => globalThis.pressed++ }, ["text", null, "x"]]);
+            mount(() => clone(t));
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            ops(&host, false),
+            [
+                "create 2 View",
+                "SetProp { id: 2, prop: TestId(Some(\"a\")) }",
+                "listen 2 Press true",
+                "create 4 Text",
+                "text 6 \"x\"",
+                "insert 6 into 4",
+                "insert 4 into 2",
+                "insert 2 into 1",
+            ]
+        );
+        host.dispatch_event(2, EventKind::Press, &EventPayload::None);
+    }
+
+    #[test]
+    fn unchanged_style_object_is_not_sent_again() {
+        use nsh_core::platform::{Environment, Idiom, Os};
+
+        let styles = |host: &Host| {
+            let mut ops = Vec::new();
+            host.take_ops(&mut ops);
+            ops.iter()
+                .filter(|o| matches!(o, Op::SetStyle { .. }))
+                .count()
+        };
+
+        // A platform prop skips its unchanged keys, as a spread does: the
+        // same style object is not sent again, a new one is.
+        let host = Host::new().unwrap();
+        host.set_environment(&Environment {
+            os: Os::Ios,
+            idiom: Idiom::Phone,
+            ..Environment::default()
+        });
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { bindProp, element } from "nsh:rt";
+            const s = { padding: 4 };
+            const p = signal({ style: s, testID: "a" });
+            globalThis.p = p;
+            globalThis.s = s;
+            bindProp(element("view"), "ios", () => p());
+            bindProp(element("scroll"), "ios", () => ({ contentStyle: p().style }));
+            "#,
+        )
+        .unwrap();
+        assert_eq!(styles(&host), 2);
+        host.eval_script("same.js", "p.set({ style: s, testID: 'b' });")
+            .unwrap();
+        assert_eq!(styles(&host), 0, "the same style object is not sent again");
+        host.eval_script("new.js", "p.set({ style: { padding: 8 }, testID: 'b' });")
+            .unwrap();
+        assert_eq!(styles(&host), 2, "a new style object is sent");
+        host.eval_script("gone.js", "p.set({ testID: 'b' });")
+            .unwrap();
+        assert_eq!(styles(&host), 2, "a removed style is cleared");
+
+        // A base prop of the same name wrote over the platform one: the
+        // platform prop sets its unchanged object again, and still wins.
+        let host = Host::new().unwrap();
+        host.set_environment(&Environment {
+            os: Os::Ios,
+            idiom: Idiom::Phone,
+            ..Environment::default()
+        });
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { bindProp, element } from "nsh:rt";
+            const t = signal(0.1);
+            globalThis.t = t;
+            const ios = { opacity: 0.9 };
+            const n = element("view");
+            bindProp(n, "style", () => ({ opacity: t() }));
+            bindProp(n, "ios", () => ({ style: ios, testID: "x" + t() }));
+            "#,
+        )
+        .unwrap();
+        let last = |host: &Host| {
+            let mut ops = Vec::new();
+            host.take_ops(&mut ops);
+            ops.iter().rev().find_map(|o| match o {
+                Op::SetStyle { style, .. } => Some(style.view.opacity),
+                _ => None,
+            })
+        };
+        assert_eq!(last(&host), Some(0.9));
+        host.eval_script("t.js", "t.set(0.2);").unwrap();
+        assert_eq!(last(&host), Some(0.9), "the platform style wins again");
+        host.eval_script("t2.js", "t.set(0.3);").unwrap();
+        assert_eq!(last(&host), Some(0.9), "and again");
+
+        // `prop` knows no previous value: each call is sent, and
+        // `undefined` clears.
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            const n = element("view");
+            const s = { padding: 4 };
+            prop(n, "style", s);
+            prop(n, "style", s);
+            prop(n, "style", undefined);
+            prop(n, "style", undefined);
+            "#,
+        )
+        .unwrap();
+        assert_eq!(styles(&host), 4);
+    }
+
     #[test]
     fn collected_nodes_are_released() {
         let host = Host::new().unwrap();
@@ -7247,6 +8563,106 @@ mod tests {
         host.deliver(nsh_core::element::JsEvent::Rows(vec![ph[1]]));
         replay_tree(&host, &mut children, &mut texts);
         assert_eq!(row_texts(view, &children, &texts), ["caught:lazy-boom"]);
+    }
+
+    /// A row whose `<If>` branch is an expression (the branch gives a
+    /// function that makes the nodes) makes them once, whether the row was
+    /// made with the list or later in place of its placeholder: rows that
+    /// come after leave them (`own_row_output`).
+    #[test]
+    fn a_rows_branch_expression_is_made_once() {
+        use std::collections::HashMap;
+
+        let host = Host::new().unwrap();
+        host.set_lazy_rows(true);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ mount, signal }} from "nsh";
+            import {{ cond, element, insert, each }} from "nsh:rt";
+            const items = signal(Array.from({{ length: 34 }}, (_, i) => i));
+            const made = [];
+            globalThis.add = () => items.set([...items(), items().length]);
+            globalThis.check = () => report(Array.from(items(), (n) => made[n] ?? 0).join(""));
+            mount(() => {{
+                const v = element("view");
+                insert(v, each(() => items(), (item) => {{
+                    const n = item();
+                    return cond(() => true, () => () => {{
+                        made[n] = (made[n] ?? 0) + 1;
+                        return element("view");
+                    }});
+                }}));
+                return v;
+            }});
+            "#
+        ))
+        .unwrap();
+        let mut children = HashMap::new();
+        let mut texts = HashMap::new();
+        let ph = replay_tree(&host, &mut children, &mut texts);
+        assert_eq!(ph.len(), 2); // rows 32 and 33
+        host.deliver(nsh_core::element::JsEvent::Rows(vec![ph[1]]));
+        replay_tree(&host, &mut children, &mut texts);
+        host.eval_script("add.js", "add(); add();").unwrap();
+        replay_tree(&host, &mut children, &mut texts);
+        host.eval_script("check.js", "check()").unwrap();
+        // Rows 32, 34 and 35 are placeholders still.
+        assert_eq!(reported(&host), [format!("\"{}0100\"", "1".repeat(32))]);
+    }
+
+    /// The parent of an `<Each>` whose rows render functions reads the memos
+    /// the rows own (`own_row_output`) as they are, whether the list is in
+    /// a run of children (`item_run`), alone in its parent (`show_each`) or
+    /// read straight by the parent's effect (`resolve_each`, rows that came
+    /// after mount): the same reactive nodes, none made per row by the
+    /// parent.
+    #[test]
+    fn a_lists_parent_reads_the_memos_its_rows_own_as_they_are() {
+        let slots_in_use = |alone: bool, later: bool| {
+            let host = Host::new().unwrap();
+            host.eval_source(&format!(
+                r#"
+                import {{ mount, signal }} from "nsh";
+                import {{ cond, each, element, insert, text }} from "nsh:rt";
+                const rows = Array.from({{ length: 100 }}, (_, i) => i);
+                const items = signal({initial});
+                const other = signal(false);
+                globalThis.change = () => {{
+                    items.set(rows);
+                    items.set([...items(), items().length]);
+                    other.set(!other());
+                }};
+                mount(() => {{
+                    const v = element("view");
+                    const list = each(() => items(), () => cond(() => true, () => element("view")));
+                    {insert};
+                    return v;
+                }});
+                "#,
+                initial = if later { "[]" } else { "rows" },
+                insert = if alone {
+                    "insert(v, list)"
+                } else {
+                    r#"insert(v, [list, () => (other() ? text("other") : null)])"#
+                },
+            ))
+            .unwrap();
+            host.eval_script("change.js", "change()").unwrap();
+            host.collect_garbage();
+            // SAFETY: the host's state; no JS runs meanwhile.
+            host.with_raw(|cx| unsafe { crate::reactive::graph(cx) }.slots().0)
+        };
+        let read_by_the_effect = slots_in_use(false, true);
+        let in_a_run = slots_in_use(false, false);
+        let alone = slots_in_use(true, false);
+        assert!(
+            in_a_run.abs_diff(read_by_the_effect) < 10,
+            "{in_a_run} vs {read_by_the_effect}"
+        );
+        assert!(
+            alone.abs_diff(read_by_the_effect) < 10,
+            "{alone} vs {read_by_the_effect}"
+        );
     }
 
     /// Tests `<Each>` prefix/suffix fast paths (same-key update without
@@ -7646,6 +9062,481 @@ mod tests {
             println!(
                 "lazy n={n}: mount={mount_ms:.2}ms scroll_25x20={scroll_total_ms:.2}ms ({per_batch_ms:.3}ms/batch) clear={clear_ms:.2}ms"
             );
+        }
+    }
+
+    #[test]
+    fn plain_style_does_not_retain_js_objects() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r##"
+            import { element, prop } from "nsh:rt";
+            const n = element("view");
+            prop(n, "style", {
+                padding: 8,
+                backgroundColor: "#112233",
+                transform: [{ translateX: 4 }],
+                translate: [2, 3],
+            });
+            prop(n, "style", [{ padding: 4 }, { margin: 8 }]);
+            globalThis.node = n;
+            "##,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        let (len, cap) = host.with_raw(|raw| {
+            let p = super::dom(raw).by_id(id);
+            assert!(!p.is_null());
+            // SAFETY: live node data inspected in test.
+            unsafe { ((*p).retained.len(), (*p).retained.capacity()) }
+        });
+        assert_eq!(len, 0, "plain styles must not retain JS objects");
+        assert_eq!(cap, 0, "plain styles must not allocate NodeData::retained");
+
+        // Repeated plain style updates must be freed immediately by QuickJS
+        // reference counting without needing cycle GC.
+        host.eval_source(
+            r#"
+            import { prop } from "nsh:rt";
+            globalThis.churnStyles = (n) => {
+                for (let i = 0; i < n; i++) {
+                    prop(globalThis.node, "style", { padding: i % 16, opacity: 0.9 });
+                }
+            };
+            churnStyles(1);
+            "#,
+        )
+        .unwrap();
+        host.take_ops(&mut ops);
+        let before = host.object_count();
+        host.eval_script("churn.js", "churnStyles(1000);").unwrap();
+        host.take_ops(&mut ops);
+        let after = host.object_count();
+        assert!(
+            after <= before + 10,
+            "plain styles leaked JS objects without GC: {before} -> {after}"
+        );
+    }
+
+    #[test]
+    fn animated_style_retains_handles_until_replaced_or_unmounted() {
+        use nsh_core::animation::AnimationOp;
+
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r##"
+            import { AnimatedValue, signal } from "nsh";
+            import { bindProp, element, prop } from "nsh:rt";
+            const n = element("view");
+            globalThis.node = n;
+            prop(n, "style", [
+                { opacity: new AnimatedValue(0.5), color: new AnimatedValue(0).interpolate({
+                    inputRange: [0, 1],
+                    outputRange: ["#111111", "#222222"],
+                }) },
+                {
+                    opacity: new AnimatedValue(1),
+                    backgroundColor: new AnimatedValue(0).interpolate({
+                        inputRange: [0, 1],
+                        outputRange: ["#000000", "#ffffff"],
+                    }),
+                    borderColor: new AnimatedValue(0).interpolate({
+                        inputRange: [0, 1],
+                        outputRange: ["#333333", "#444444"],
+                    }),
+                    transform: [{ translateX: new AnimatedValue(0) }],
+                    translate: [new AnimatedValue(0), 10],
+                    scale: new AnimatedValue(1),
+                },
+            ]);
+            const showExtra = signal(true);
+            globalThis.showExtra = showExtra;
+            const b = element("view");
+            globalThis.boundNode = b;
+            bindProp(b, "style", () => {
+                if (showExtra() === "plain") {
+                    return { padding: 12 };
+                }
+                return { opacity: new AnimatedValue(0.8) };
+            });
+            "##,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let ids: Vec<_> = ops
+            .iter()
+            .filter_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        let id = ids[0];
+        let bound_id = ids[1];
+        let releases = |ops: &[Op]| {
+            ops.iter()
+                .filter(|o| matches!(o, Op::Animation(AnimationOp::Release { .. })))
+                .count()
+        };
+        let initial_releases = releases(&ops);
+        // Force GC: the overwritten `opacity` AnimatedValue is released
+        // (either immediately by refcounting or during GC), while all 7 bound
+        // animated handles on `n` and 1 on `b` stay alive.
+        host.collect_garbage();
+        ops.clear();
+        host.take_ops(&mut ops);
+        assert_eq!(
+            initial_releases + releases(&ops),
+            1,
+            "only the overwritten animated value should be released: {ops:?}"
+        );
+        let retained_len = host.with_raw(|raw| {
+            let p = super::dom(raw).by_id(id);
+            // SAFETY: live node data inspected in test.
+            unsafe { (*p).retained.len() }
+        });
+        assert_eq!(
+            retained_len, 7,
+            "all 7 bound animated handles must be retained"
+        );
+
+        // Replacing the bound style with a plain style releases its animated handle.
+        host.eval_script("plain.js", r#"showExtra.set("plain");"#)
+            .unwrap();
+        ops.clear();
+        host.take_ops(&mut ops);
+        let plain_releases = releases(&ops);
+        host.collect_garbage();
+        ops.clear();
+        host.take_ops(&mut ops);
+        assert!(
+            plain_releases + releases(&ops) >= 1,
+            "switching to plain style must release the bound animated handle: {ops:?}"
+        );
+        let retained_after = host.with_raw(|raw| {
+            let p = super::dom(raw).by_id(bound_id);
+            // SAFETY: live node data inspected in test.
+            unsafe { (*p).retained.len() }
+        });
+        assert_eq!(
+            retained_after, 0,
+            "plain style must clear previous style retentions"
+        );
+
+        // Unmounting a node with an animated style releases its animated handle.
+        host.eval_source(
+            r#"
+            import { AnimatedValue } from "nsh";
+            import { element, prop } from "nsh:rt";
+            {
+                const temp = element("view");
+                prop(temp, "style", { opacity: new AnimatedValue(0.5) });
+            }
+            "#,
+        )
+        .unwrap();
+        ops.clear();
+        host.take_ops(&mut ops);
+        let unmount_releases = releases(&ops);
+        host.collect_garbage();
+        ops.clear();
+        host.take_ops(&mut ops);
+        assert!(
+            unmount_releases + releases(&ops) >= 1,
+            "collecting a node must release its retained animated style handles: {ops:?}"
+        );
+    }
+
+    /// Micro-benchmark for plain style retention, unhandled event dispatch, and
+    /// touch event cycles (`cargo test --release -p nsh-js --lib
+    /// bench_style_retention_and_events -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn bench_style_retention_and_events() {
+        use std::time::Instant;
+
+        use nsh_core::{
+            MouseEvent, PointerType, TouchEvent, TouchPhase, TouchPoint,
+            geometry::{point, px},
+        };
+
+        // 1. Mount 5,000 styled views and inspect QuickJS heap_usage().
+        {
+            let host = Host::new().unwrap();
+            let t0 = Instant::now();
+            host.eval_source(
+                r##"
+                import { mount } from "nsh";
+                import { append, element, prop } from "nsh:rt";
+                mount(() => {
+                    const root = element("view");
+                    for (let i = 0; i < 5000; i++) {
+                        const v = element("view");
+                        prop(v, "style", {
+                            padding: 8,
+                            margin: 4,
+                            backgroundColor: "#112233",
+                            borderRadius: 6,
+                            opacity: 0.9,
+                        });
+                        append(root, v);
+                    }
+                    return root;
+                });
+                "##,
+            )
+            .unwrap();
+            let mount_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let mut ops = Vec::new();
+            host.take_ops(&mut ops);
+            let (bytes_before_gc, objs_before_gc) = host.heap_usage();
+            host.collect_garbage();
+            let (bytes_after_gc, objs_after_gc) = host.heap_usage();
+            println!(
+                "5000 styled views: mount={mount_ms:.2}ms heap_before_gc=({bytes_before_gc}B, {objs_before_gc} objs) heap_after_gc=({bytes_after_gc}B, {objs_after_gc} objs)"
+            );
+        }
+
+        // 2. Dispatch 10,000 unhandled MouseMove events.
+        {
+            let host = Host::new().unwrap();
+            host.eval_source(
+                r#"
+                import { element } from "nsh:rt";
+                globalThis.v = element("view");
+                "#,
+            )
+            .unwrap();
+            let mut ops = Vec::new();
+            host.take_ops(&mut ops);
+            let id = ops
+                .iter()
+                .find_map(|o| match *o {
+                    Op::Create { id, .. } => Some(id),
+                    _ => None,
+                })
+                .unwrap();
+            let payload = EventPayload::Mouse(MouseEvent::new(
+                point(px(12.0), px(34.0)),
+                point(px(112.0), px(134.0)),
+                Default::default(),
+                None,
+            ));
+            let (bytes_before, objs_before) = host.heap_usage();
+            let t0 = Instant::now();
+            for _ in 0..10_000 {
+                host.dispatch_event(id, EventKind::MouseMove, &payload);
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let (bytes_after, objs_after) = host.heap_usage();
+            println!(
+                "10000 unhandled mousemove: {elapsed_ms:.2}ms ({:.2}us/ev) objs={objs_before}->{objs_after} bytes={bytes_before}->{bytes_after}",
+                elapsed_ms * 1000.0 / 10_000.0,
+            );
+        }
+
+        // 3. Dispatch 10,000 touch move events (no GC between dispatches).
+        {
+            let host = Host::new().unwrap();
+            host.eval_source(
+                r#"
+                import { element, spread } from "nsh:rt";
+                const v = element("view");
+                globalThis.moves = 0;
+                spread(v, {
+                    onTouchMove: (e) => {
+                        if (e.nativeEvent !== e) throw new Error("nativeEvent mismatch");
+                        globalThis.moves += 1;
+                    },
+                });
+                globalThis.v = v;
+                "#,
+            )
+            .unwrap();
+            let mut ops = Vec::new();
+            host.take_ops(&mut ops);
+            let id = ops
+                .iter()
+                .find_map(|o| match *o {
+                    Op::Create { id, .. } => Some(id),
+                    _ => None,
+                })
+                .unwrap();
+            let touch_payload = |phase: TouchPhase, x: f32, t: f64| {
+                EventPayload::Touch(Box::new(TouchEvent {
+                    phase,
+                    timestamp: t,
+                    modifiers: Default::default(),
+                    activated: None,
+                    window_id: None,
+                    points: vec![TouchPoint {
+                        id: 1,
+                        target: id,
+                        path: vec![id],
+                        page: point(px(x), px(20.0)),
+                        screen: None,
+                        location: point(px(x), px(20.0)),
+                        changed: true,
+                        pointer_type: PointerType::Touch,
+                        pressure: 0.5,
+                        tilt_x: 0.0,
+                        tilt_y: 0.0,
+                        coalesced: Vec::new(),
+                        eraser: false,
+                        barrel: false,
+                    }],
+                }))
+            };
+            host.dispatch_event(
+                id,
+                EventKind::Touch,
+                &touch_payload(TouchPhase::Start, 0.0, 0.0),
+            );
+            host.dispatch_event(
+                id,
+                EventKind::Touch,
+                &touch_payload(TouchPhase::Move, 1.0, 1.0),
+            );
+            let (bytes_before, objs_before) = host.heap_usage();
+            let t0 = Instant::now();
+            for i in 0..10_000 {
+                let p = touch_payload(TouchPhase::Move, i as f32, i as f64);
+                host.dispatch_event(id, EventKind::Touch, &p);
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let (bytes_after, objs_after) = host.heap_usage();
+            host.dispatch_event(
+                id,
+                EventKind::Touch,
+                &touch_payload(TouchPhase::End, 0.0, 10_001.0),
+            );
+            println!(
+                "10000 touch moves (no GC): {elapsed_ms:.2}ms ({:.2}us/ev) objs={objs_before}->{objs_after} bytes={bytes_before}->{bytes_after}",
+                elapsed_ms * 1000.0 / 10_000.0,
+            );
+        }
+    }
+
+    /// Micro-benchmark for the prop name paths: static props, bound props, a
+    /// spread whose values mostly stay the same, a component's spread with
+    /// a key left out, and platform props (`cargo test --release -p nsh-js
+    /// --lib bench_prop_names -- --ignored --nocapture`). It uses only `nsh`
+    /// and `nsh:rt`, so the same function runs on a base without borrowed
+    /// names for a before/after comparison.
+    #[test]
+    #[ignore]
+    fn bench_prop_names() {
+        use std::time::Instant;
+
+        use nsh_core::platform::{Environment, Idiom, Os};
+
+        const PRELUDE: &str = r#"
+            import { signal, Video } from "nsh";
+            import { bindProp, component, element, prop, spread } from "nsh:rt";
+            const n = signal(0);
+            const press = () => {};
+            const runs = () => { for (let i = 1; i <= 5000; i++) n.set(i); };
+        "#;
+        let cases: [(&str, &str); 5] = [
+            (
+                "prop: 3 static props x 5,000 views",
+                r#"
+                globalThis.run = () => {
+                    for (let i = 0; i < 5000; i++) {
+                        const v = element("view");
+                        prop(v, "testID", "a");
+                        prop(v, "nativeID", "b");
+                        prop(v, "onPress", press);
+                    }
+                };
+                "#,
+            ),
+            (
+                "bindProp: 4 changed + 4 unchanged handlers x 5,000 runs",
+                r#"
+                const v = element("view");
+                bindProp(v, "testID", () => `t${n()}`);
+                bindProp(v, "nativeID", () => `n${n()}`);
+                bindProp(v, "accessibilityLabel", () => `l${n()}`);
+                bindProp(v, "accessibilityHint", () => `h${n()}`);
+                bindProp(v, "onPress", () => (n(), press));
+                bindProp(v, "onLongPress", () => (n(), press));
+                bindProp(v, "onPressIn", () => (n(), press));
+                bindProp(v, "onPressOut", () => (n(), press));
+                globalThis.run = runs;
+                "#,
+            ),
+            (
+                "spread: 1 changed of 10 keys x 5,000 runs",
+                r#"
+                spread(element("view"), {
+                    get testID() { return `t${n()}`; },
+                    nativeID: "n",
+                    accessibilityLabel: "l",
+                    accessibilityHint: "h",
+                    onPress: press,
+                    onLongPress: press,
+                    onPressIn: press,
+                    onPressOut: press,
+                    onFocus: press,
+                    onBlur: press,
+                });
+                globalThis.run = runs;
+                "#,
+            ),
+            (
+                "component spread (children left out): 1 changed of 8 keys x 5,000 runs",
+                r#"
+                component(Video, {
+                    get children() { return null; },
+                    get testID() { return `t${n()}`; },
+                    nativeID: "n",
+                    accessibilityLabel: "l",
+                    accessibilityHint: "h",
+                    onPress: press,
+                    onLongPress: press,
+                    onPressIn: press,
+                });
+                globalThis.run = runs;
+                "#,
+            ),
+            (
+                "ios={{4 keys}} x 5,000 runs",
+                r#"
+                bindProp(element("view"), "ios", () => ({
+                    testID: `t${n()}`,
+                    nativeID: "n",
+                    accessibilityLabel: "l",
+                    accessibilityHint: "h",
+                }));
+                globalThis.run = runs;
+                "#,
+            ),
+        ];
+        for (label, setup) in cases {
+            let host = Host::new().unwrap();
+            host.set_environment(&Environment {
+                os: Os::Ios,
+                idiom: Idiom::Phone,
+                ..Environment::default()
+            });
+            host.eval_source(&[PRELUDE, setup].concat()).unwrap();
+            let mut ops = Vec::new();
+            host.take_ops(&mut ops);
+            let t0 = Instant::now();
+            host.eval_source("globalThis.run();").unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            ops.clear();
+            host.take_ops(&mut ops);
+            println!("{label}: {ms:.2}ms ({} ops)", ops.len());
         }
     }
 }

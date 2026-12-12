@@ -323,11 +323,11 @@ final class TextLayouts {
     }
 
     // Span ints: start, end, weight, flags, color, decoration color, family,
-    // font variant bits, decoration style, background color, background
+    // feature settings index, decoration style, background color, background
     // node. Floats: size, line height, letter spacing, decoration thickness,
     // underline offset, background radius.
     private static final int SPAN_INTS = 11;
-    private static final int SPAN_FLOATS = 8;
+    private static final int SPAN_FLOATS = 9;
     private static final int ITALIC = 1;
     private static final int UNDERLINE = 2;
     private static final int STRIKE = 4;
@@ -352,6 +352,13 @@ final class TextLayouts {
         float lineHeightPx;
         /** Natural width (px), computed once. */
         private int desired = -1;
+        /** The last {@link TextLayouts#measure} answers, by pixel width: the
+         * layout measures a text a few times at the same width (its natural
+         * one, a box as wide or wider), and a batch measures it once ahead
+         * (`prepare_batch`). */
+        private final int[] measuredWidths = {-1, -1};
+        private final long[] measuredSizes = new long[2];
+        private int nextMeasured;
         /** Recent layouts by width: measuring and the final layout reuse them. */
         private final StaticLayout[] layouts = new StaticLayout[4];
         private int next;
@@ -408,6 +415,34 @@ final class TextLayouts {
 
         private boolean singleParagraph() {
             return TextUtils.indexOf(text, '\n') < 0;
+        }
+
+        /** Whether {@link #lineWidth} reads the measured widths (-1: not known yet). */
+        private int measuredLines = -1;
+
+        /**
+         * The width of line {@code line} of {@code l}, a layout of this text,
+         * as {@code getLineWidth}. That shapes the line again, a whole
+         * paragraph's worth on every key while it is edited (#4999); a
+         * {@code PrecomputedText} (Android 10 on) has the widths already. Its
+         * sum of advances is the line's extent where nothing else moves the
+         * line's ends: no first-line margin, tab, justification, letter
+         * spacing (trimmed at a line's edges) or ellipsis.
+         */
+        float lineWidth(Layout l, int line) {
+            if (measuredLines < 0) measuredLines = measuresLines() ? 1 : 0;
+            if (measuredLines == 0 || l.getEllipsisCount(line) > 0) return l.getLineWidth(line);
+            return ((PrecomputedText) text).getWidth(l.getLineStart(line), l.getLineEnd(line));
+        }
+
+        private boolean measuresLines() {
+            if (android.os.Build.VERSION.SDK_INT < 29 || !(text instanceof PrecomputedText)) return false;
+            if (justify || indent != 0 || !singleParagraph() || TextUtils.indexOf(text, '\t') >= 0) return false;
+            if (paint.getLetterSpacing() != 0) return false;
+            Spanned spanned = (Spanned) text;
+            if (spanned.getSpans(0, text.length(), LeadingMarginSpan.class).length > 0) return false;
+            for (FontSpan f : spanned.getSpans(0, text.length(), FontSpan.class)) if (f.spacingPx != 0) return false;
+            return true;
         }
 
         StaticLayout layout(int widthPx) {
@@ -564,7 +599,7 @@ final class TextLayouts {
         return owner.length == 0 || owner[0].prepared == null ? l : owner[0].prepared.geometry(l);
     }
 
-    static Object prepare(String text, int[] ints, float[] floats, String[] families, int align,
+    static Object prepare(String text, int[] ints, float[] floats, String[] strings, int align,
                           int maxLines, int ellipsize, float density, float indent, int shadowColor,
                           float shadowDx, float shadowDy, float shadowRadius, float[] attachments,
                           String strutFamily, int strutWeight, boolean strutItalic, float strutSize,
@@ -590,22 +625,26 @@ final class TextLayouts {
             int start = ints[o], end = Math.min(ints[o + 1], text.length());
             if (start >= end) continue;
             int weight = ints[o + 2], flags = ints[o + 3], color = ints[o + 4];
-            String family = ints[o + 6] >= 0 ? families[ints[o + 6]] : null;
+            String family = ints[o + 6] >= 0 ? strings[ints[o + 6]] : null;
+            String features = ints[o + 7] >= 0 ? strings[ints[o + 7]] : null;
             float size = floats[i * SPAN_FLOATS] * density;
             float lineHeight = floats[i * SPAN_FLOATS + 1] * density;
             float spacing = floats[i * SPAN_FLOATS + 2] * density;
             float thickness = floats[i * SPAN_FLOATS + 3] * density;
             float offset = floats[i * SPAN_FLOATS + 4] * density;
+            // `verticalAlign` on the spans it is in: its baseline raised by it (negative: lowered).
+            int shift = Math.round(floats[i * SPAN_FLOATS + 8] * density);
             Typeface typeface = typeface(family, weight, (flags & ITALIC) != 0);
             if (i == 0) {
                 // Base metrics (empty lines, ellipsis) follow the first run.
                 paint.setTextSize(size);
                 paint.setTypeface(typeface);
+                paint.setFontFeatureSettings(features);
             }
             int f = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
             s.setSpan(new AbsoluteSizeSpan(Math.round(size)), start, end, f);
             s.setSpan(new ForegroundColorSpan(color), start, end, f);
-            s.setSpan(new FontSpan(typeface, spacing, features(ints[o + 7])), start, end, f);
+            s.setSpan(new FontSpan(typeface, spacing, features), start, end, f);
             if (lineHeight > 0) s.setSpan(new ExactLineHeight(lineHeight), start, end, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
             runStarts[runs] = start;
             runEnds[runs] = end;
@@ -615,13 +654,16 @@ final class TextLayouts {
             // TextBox draws these.
             if ((flags & (UNDERLINE | STRIKE)) != 0) {
                 s.setSpan(new Decoration((flags & UNDERLINE) != 0, (flags & STRIKE) != 0, ints[o + 5], size,
-                        ints[o + 8], thickness, offset), start, end, f);
+                        ints[o + 8], thickness, offset, shift), start, end, f);
             }
             if ((flags & HIDDEN) != 0) s.setSpan(new Hidden(), start, end, f);
             if ((flags & BACKGROUND) != 0) {
                 measure.setTypeface(typeface);
                 measure.setTextSize(size);
                 measure.getFontMetrics(metrics);
+                // A shifted run's box goes with its glyphs.
+                metrics.ascent -= shift;
+                metrics.descent -= shift;
                 float radius = floats[i * SPAN_FLOATS + 5] * density;
                 float top = floats[i * SPAN_FLOATS + 6] * density;
                 float bottom = floats[i * SPAN_FLOATS + 7] * density;
@@ -637,6 +679,20 @@ final class TextLayouts {
             }
         }
         if (background != null) s.setSpan(background, backgroundStart, backgroundEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        // Shifted runs, after every other line height span (the strut's
+        // too, below): each grows the lines it is on to hold it.
+        java.util.ArrayList<Object[]> shifts = new java.util.ArrayList<>();
+        for (int i = 0; i < spans; i++) {
+            int o = i * SPAN_INTS;
+            int start = ints[o], end = Math.min(ints[o + 1], text.length());
+            int shift = Math.round(floats[i * SPAN_FLOATS + 8] * density);
+            if (start >= end || shift == 0) continue;
+            measure.setTypeface(typeface(ints[o + 6] >= 0 ? strings[ints[o + 6]] : null, ints[o + 2],
+                    (ints[o + 3] & ITALIC) != 0));
+            measure.setTextSize(Math.round(floats[i * SPAN_FLOATS] * density));
+            Paint.FontMetricsInt font = measure.getFontMetricsInt();
+            shifts.add(new Object[] {new Shift(shift, font.ascent, font.descent), start, end});
+        }
         float strutHeight = strutLineHeight * density;
         if (strutHeight > 0 && text.length() > 0) {
             // After the runs' line heights: it chooses last.
@@ -647,16 +703,20 @@ final class TextLayouts {
             s.setSpan(new Strut(font.ascent, font.descent, strutHeight, strutPx, runs, runStarts, runEnds, runSizes),
                     0, text.length(), Spanned.SPAN_INCLUSIVE_INCLUSIVE);
         }
+        for (Object[] shift : shifts) {
+            s.setSpan(shift[0], (int) shift[1], (int) shift[2], Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
         // Attachments (offset, width, height in dp, vertical alignment, how
-        // far below its top its own baseline is in dp or a negative number):
-        // placeholders of their size, placed in their line.
-        for (int i = 0; i + 4 < attachments.length; i += 5) {
+        // far below its top its own baseline is in dp or a negative number,
+        // how far the baseline it stands on is raised in dp): placeholders
+        // of their size, placed in their line.
+        for (int i = 0; i + 5 < attachments.length; i += 6) {
             int at = (int) attachments[i];
             if (at < 0 || at >= text.length()) continue;
             float baseline = attachments[i + 4];
             s.setSpan(new Attachment(Math.round(attachments[i + 1] * density), Math.round(attachments[i + 2] * density),
-                    (int) attachments[i + 3], baseline < 0 ? -1 : Math.round(baseline * density)), at, at + 1,
-                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    (int) attachments[i + 3], baseline < 0 ? -1 : Math.round(baseline * density),
+                    Math.round(attachments[i + 5] * density)), at, at + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         // `encode` packs the writing direction, layout direction, textBoxTrim
         // and textBoxEdge in.
@@ -778,13 +838,24 @@ final class TextLayouts {
             // Text that fits lays out as at its natural width: same layout.
             width = Math.min(width, toPixels(maxWidthDp, p.density, false));
         }
+        for (int i = 0; i < p.measuredWidths.length; i++) {
+            if (p.measuredWidths[i] == width) return p.measuredSizes[i];
+        }
+        long size = measureAt(p, width);
+        p.measuredWidths[p.nextMeasured] = width;
+        p.measuredSizes[p.nextMeasured] = size;
+        p.nextMeasured = (p.nextMeasured + 1) % p.measuredWidths.length;
+        return size;
+    }
+
+    private static long measureAt(Prepared p, int width) {
         StaticLayout layout = p.layout(width);
         // Without an ellipsis StaticLayout ignores maxLines: count the lines
         // here (the view clips the rest).
         int lines = layout.getLineCount();
         if (p.maxLines > 0) lines = Math.min(lines, p.maxLines);
         float max = 0;
-        for (int i = 0; i < lines; i++) max = Math.max(max, layout.getLineWidth(i));
+        for (int i = 0; i < lines; i++) max = Math.max(max, p.lineWidth(layout, i));
         // The negative letter spacing `desired()` adds back is not in the
         // lines' widths: without it the box is too narrow for the line, and
         // the final layout breaks it.
@@ -1172,7 +1243,7 @@ final class TextLayouts {
                 for (int i = at; i < next; i++) {
                     char c = text.charAt(i);
                     if (c != '\uFFFC') {
-                        out.append(c);
+                        if (c != '\u2060' || !isPaddingGlue(spanned, text, i)) out.append(c);
                         continue;
                     }
                     int copy = java.util.Arrays.binarySearch(copyAt, i);
@@ -1185,9 +1256,34 @@ final class TextLayouts {
     }
 
     /**
+     * Whether the character at {@code index} is the glue of a span's
+     * padding: a U+2060 WORD JOINER beside an empty attachment, as
+     * `AttributedText::is_padding_glue` in nsh-core. The whole text answers,
+     * not only the copied range: a range can start or end between the glue
+     * and its attachment.
+     */
+    private static boolean isPaddingGlue(Spanned spanned, CharSequence text, int index) {
+        return spanned != null && text.charAt(index) == '\u2060'
+                && (emptyAttachmentAt(spanned, index - 1) || emptyAttachmentAt(spanned, index + 1));
+    }
+
+    /** Whether an empty attachment's placeholder is at {@code index}. */
+    private static boolean emptyAttachmentAt(Spanned spanned, int index) {
+        if (index < 0 || index >= spanned.length()) return false;
+        for (Attachment attachment : spanned.getSpans(index, index + 1, Attachment.class)) {
+            if (attachment.height <= 0 && spanned.getSpanStart(attachment) == index
+                    && spanned.getSpanEnd(attachment) == index + 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * The characters {@code start..end} of a laid out text as a screen
-     * reader takes them: without hidden runs and attachments' placeholders
-     * (the inline views are read on their own).
+     * reader takes them: without hidden runs, attachments' placeholders
+     * (the inline views are read on their own) and the glue of spans'
+     * padding.
      */
     static String shown(CharSequence text, int start, int end) {
         return copied(text, start, end, NO_COPIES, NO_COPY_TEXTS);
@@ -1202,6 +1298,8 @@ final class TextLayouts {
         /** `verticalAlign`: on the baseline, at the font's top, at its bottom, in the middle. */
         static final int BASELINE = 0, TEXT_TOP = 1, TEXT_BOTTOM = 2, MIDDLE = 3;
         final int width, height, align;
+        /** How far the baseline it stands on is raised above the line's (px; negative: lowered). */
+        final int shift;
         /** How far its top is above the baseline (px; negative: below), set by {@link #getSize}. */
         int ascent;
         /** The ascent and descent of the font around it (px, as {@link Paint.FontMetricsInt}), set by {@link #getSize}. */
@@ -1210,13 +1308,14 @@ final class TextLayouts {
         /**
          * `baseline`: how far below its top its own baseline is (px), which
          * stands on the line's (the first baseline of the text in it); negative: it has none, and
-         * stands on its bottom edge.
+         * stands on its bottom edge. `shift`: how far the baseline it stands on is raised (px).
          */
-        Attachment(int width, int height, int align, int baseline) {
+        Attachment(int width, int height, int align, int baseline, int shift) {
             this.width = width;
             this.height = height;
             this.align = align;
-            this.ascent = baseline < 0 ? height : Math.min(baseline, height);
+            this.shift = shift;
+            this.ascent = (baseline < 0 ? height : Math.min(baseline, height)) + shift;
         }
 
         @Override
@@ -1238,6 +1337,7 @@ final class TextLayouts {
                         break;
                     }
                 }
+                ascent += shift;
             }
             Paint.FontMetricsInt own = paint.getFontMetricsInt();
             fontAscent = own.ascent;
@@ -1269,9 +1369,11 @@ final class TextLayouts {
         final float thicknessPx;
         /** Px below the baseline; NaN is the font's. */
         final float offsetPx;
+        /** Px the run's baseline is raised ({@link Shift}): its lines go with its glyphs. */
+        final int shiftPx;
 
         Decoration(boolean underline, boolean strike, int color, float sizePx, int style, float thicknessPx,
-                   float offsetPx) {
+                   float offsetPx, int shiftPx) {
             this.underline = underline;
             this.strike = strike;
             this.color = color;
@@ -1279,6 +1381,52 @@ final class TextLayouts {
             this.style = style;
             this.thicknessPx = thicknessPx;
             this.offsetPx = offsetPx;
+            this.shiftPx = shiftPx;
+        }
+    }
+
+    /**
+     * `verticalAlign` on a nested text (`sub`, `super`, a length): its run's
+     * baseline raised by {@code shiftPx} (negative: lowered). TextLine draws
+     * the glyphs off the baseline by {@link TextPaint#baselineShift}, which
+     * no line metric counts, so as a {@link LineHeightSpan} it grows each
+     * line it is on to hold the run's font where it moved it (set after the
+     * other line height spans, so it chooses last), as CSS grows a line box
+     * for a shifted inline box.
+     */
+    static final class Shift extends MetricAffectingSpan implements LineHeightSpan {
+        final int shiftPx;
+        /** The run's font, as {@link Paint.FontMetricsInt} (ascent negative). */
+        private final int fontAscent, fontDescent;
+
+        Shift(int shiftPx, int fontAscent, int fontDescent) {
+            this.shiftPx = shiftPx;
+            this.fontAscent = fontAscent;
+            this.fontDescent = fontDescent;
+        }
+
+        @Override
+        public void updateMeasureState(TextPaint paint) {
+            paint.baselineShift -= shiftPx;
+        }
+
+        @Override
+        public void updateDrawState(TextPaint paint) {
+            paint.baselineShift -= shiftPx;
+        }
+
+        @Override
+        public void chooseHeight(CharSequence text, int start, int end, int spanstartv, int v,
+                                 Paint.FontMetricsInt fm) {
+            // StaticLayout asks every line height span of the paragraph.
+            if (text instanceof Spanned) {
+                Spanned spanned = (Spanned) text;
+                if (spanned.getSpanEnd(this) <= start || spanned.getSpanStart(this) >= end) return;
+            }
+            fm.ascent = Math.min(fm.ascent, fontAscent - shiftPx);
+            fm.top = Math.min(fm.top, fm.ascent);
+            fm.descent = Math.max(fm.descent, fontDescent - shiftPx);
+            fm.bottom = Math.max(fm.bottom, fm.descent);
         }
     }
 

@@ -49,11 +49,13 @@
 //!   footnotes are numbered by their first reference. The text is still
 //!   parsed once: a tree read from the text's start is the whole text's and
 //!   is converted as it is; a definition first seen in a tail drops what
-//!   was kept, so the reads after it start there. A tail with a line that
-//!   looks like a definition (`may_define`) is not read at all: the text
-//!   is read from its start at once. That is a guess to save the tail's
-//!   tree, narrow because `]:` is all over code (`if seen[key]:`); the
-//!   tree alone says whether there is a definition;
+//!   was kept, so the reads after it start there. Such a text read whole
+//!   keeps where its blocks came from (`Edit`): a change of it, more text
+//!   at its end included, is read around the change. A tail with a line
+//!   that looks like a definition (`may_define`) is not read at all: the
+//!   text is read from its start at once. That is a guess to save the
+//!   tail's tree, narrow because `]:` is all over code (`if seen[key]:`);
+//!   the tree alone says whether there is a definition;
 //! - plugins that turn a construct on or off (`MarkdownPlugin::configure`),
 //!   declared `:::` containers (cut out of the whole source before
 //!   parsing) and MDX;
@@ -96,14 +98,16 @@ use markdown::mdast::Node;
 use nsh_core::element::SharedString;
 
 use super::{
-    Converter, Tree, is_element, latex, matching_close, parse_whole_in,
+    Converter, Tree,
+    container::{fence_closes, is_blank_line},
+    is_element, latex, matching_close, parse_whole_in,
     streaming::{blank_lines, repair_tail},
     tree, unclosed_element,
 };
 use crate::text_view::{
     Parser,
     common::Slugger,
-    document::{Block, ColumnAlign, Document, Footnote, Table, TableCell},
+    document::{Block, ColumnAlign, Document, Footnote, ListItem, Table, TableCell},
     extension::ConversionId,
 };
 
@@ -116,6 +120,13 @@ pub(crate) struct SharedBlock(Rc<Block>);
 impl SharedBlock {
     fn new(block: Block) -> Self {
         Self(Rc::new(block))
+    }
+
+    /// Whether `a` and `b` are the same allocation. The block is never
+    /// changed once shared (nothing hands out `&mut Block`), so this is
+    /// what equality of the rows a view keeps needs.
+    pub(crate) fn ptr_eq(a: &Self, b: &Self) -> bool {
+        Rc::ptr_eq(&a.0, &b.0)
     }
 }
 
@@ -401,6 +412,8 @@ struct Prefix {
     code: Option<CodePrefix>,
     /// A cached fenced block proved not to be the strict tail block.
     code_failed: bool,
+    /// Items of the open tight list that a later item closed.
+    list: Option<ListPrefix>,
 }
 
 impl Incremental {
@@ -448,11 +461,10 @@ impl Incremental {
             self.text = text.clone();
             return parse_whole_in(parser, &text, conversion).into();
         }
-        // A text that does not start with the last one, read whole last
-        // time (it defines a link or a footnote): only the blocks around
-        // what changed are read (`Edit`).
-        if !grew
-            && parser.plugins.is_empty()
+        // A text read whole last time (it defines a link or a footnote):
+        // only the blocks around what changed are read (`Edit`), more text
+        // at its end as a change there.
+        if parser.plugins.is_empty()
             && self.parser.as_ref().is_some_and(|p| same(p, parser))
             && let Some(edit) = &edit
             && let Some((parsed, next)) = edit.apply(parser, conversion, text.as_str())
@@ -478,13 +490,17 @@ impl Incremental {
         let whole = (!parser.plugins.is_empty() && self.text.len() > 2 * step)
             .then(|| super::prepare(parser, Cow::Borrowed(self.text.as_str())));
         let whole = whole.as_deref();
-        if !self.prefix.whole {
-            self.prefix
-                .advance(parser, conversion, &self.text, whole, read, step);
-            if let Some(parsed) = self.prefix.read(parser, conversion, &self.text, whole) {
-                self.edit = self.prefix.edit.take();
-                return parsed;
-            }
+        // A text read whole for its definitions is read from its start
+        // again, which keeps what the next change needs (`Edit`): a text
+        // read whole without it would have every append after it read whole.
+        if self.prefix.whole {
+            self.prefix = Prefix::default();
+        }
+        self.prefix
+            .advance(parser, conversion, &self.text, whole, read, step);
+        if let Some(parsed) = self.prefix.read(parser, conversion, &self.text, whole) {
+            self.edit = self.prefix.edit.take();
+            return parsed;
         }
         parse_whole_in(parser, &self.text, conversion).into()
     }
@@ -774,6 +790,272 @@ impl TablePrefix {
     }
 }
 
+/// The items of a tight list that is the whole tail, closed by the start
+/// of a later item, so that a list growing at its end is parsed from its
+/// last item on and not from its first.
+///
+/// An item ends where a line at column 0 starts the next item of the same
+/// list: that line closes all that is open in the item before it (code,
+/// HTML, a nested list, a quote: what they hold is indented, and the line
+/// is not), it interrupts the item's paragraph, and no later line reaches
+/// back into it. What ties the items of a list together is what the strict
+/// shape below excludes:
+///
+/// - a blank line anywhere makes the list loose, every item of it: a list
+///   with one is read whole;
+/// - a line that is not indented to the item's content and does not start
+///   an item (a lazy line, or the end of the list) is read whole, as are
+///   tabs before the text of a line (columns);
+/// - a heading in an item takes an anchor that depends on the headings
+///   before it;
+/// - a definition anywhere has the whole text read already (`may_define`);
+/// - `$`, the private markers and entities of them, as for tables.
+///
+/// The parser still decides what each line is: the items before the last
+/// item's line are kept only when the parse of the text from the list's
+/// start or from the last kept item gives one list with an item for every
+/// such line. Only lines the streaming repair left as written are kept.
+struct ListPrefix {
+    /// The list's text up to the start of the line of its last item.
+    source: String,
+    marker: ListMarker,
+    ordered: bool,
+    start: u32,
+    /// The items before that line.
+    items: Vec<ListItem>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListMarker {
+    /// `-`, `*` or `+`.
+    Bullet(u8),
+    /// `.` or `)` after the number.
+    Ordered(u8),
+}
+
+impl ListMarker {
+    /// The marker of the item `line` starts at column 0, and where the
+    /// item's content starts: one space after the marker, then text that is
+    /// not a rule.
+    fn read(line: &str) -> Option<(Self, usize)> {
+        let bytes = line.as_bytes();
+        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        let (marker, width) = match (digits, bytes.first()?) {
+            (0, &c @ (b'-' | b'*' | b'+')) => (Self::Bullet(c), 1),
+            (1..=9, _) => match bytes.get(digits)? {
+                &c @ (b'.' | b')') => (Self::Ordered(c), digits + 1),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let content = line.get(width + 1..)?;
+        if bytes.get(width) != Some(&b' ')
+            || content.starts_with([' ', '\t'])
+            || is_blank_line(content)
+            || content
+                .bytes()
+                .all(|b| matches!(b, b'-' | b'*' | b'_' | b' ' | b'\t' | b'\n'))
+        {
+            return None;
+        }
+        Some((marker, width + 1))
+    }
+}
+
+impl ListPrefix {
+    /// `source` read as one tight list, with its items before the line of
+    /// the last one kept. `None` when the general parser must read it.
+    fn parse(
+        parser: &Parser,
+        conversion: ConversionId,
+        source: &str,
+        unchanged: usize,
+    ) -> Option<(Block, Self)> {
+        let first = source.split_inclusive('\n').next()?;
+        let (marker, _) = ListMarker::read(first)?;
+        let starts = Self::shape(source, marker)?;
+        let last = *starts.last()?;
+        if last > unchanged {
+            return None;
+        }
+        let (ordered, start, loose, items) =
+            Self::parse_items(parser, conversion, source, &starts)?;
+        let kept = starts.len() - 1;
+        let cache = Self {
+            source: source[..last].to_owned(),
+            marker,
+            ordered,
+            start,
+            items: items[..kept].to_vec(),
+        };
+        let list = Block::List {
+            ordered,
+            start,
+            loose,
+            items,
+        };
+        Some((list, cache))
+    }
+
+    /// The list grown to `source`, its kept items reused: the text from the
+    /// last kept item's line on is parsed alone.
+    fn append(
+        &mut self,
+        parser: &Parser,
+        conversion: ConversionId,
+        source: &str,
+        unchanged: usize,
+    ) -> Option<Block> {
+        if self.source.len() > unchanged {
+            return None;
+        }
+        let suffix = source.strip_prefix(self.source.as_str())?;
+        let starts = Self::shape(suffix, self.marker)?;
+        let (ordered, _, loose, parsed) = Self::parse_items(parser, conversion, suffix, &starts)?;
+        if ordered != self.ordered {
+            return None;
+        }
+        let last = *starts.last()?;
+        let kept = starts.len() - 1;
+        let mut items = Vec::with_capacity(self.items.len() + parsed.len());
+        items.extend_from_slice(&self.items);
+        items.extend_from_slice(&parsed);
+        if kept > 0 && self.source.len() + last <= unchanged {
+            self.items.extend(parsed.into_iter().take(kept));
+            self.source.push_str(&suffix[..last]);
+        }
+        Some(Block::List {
+            ordered,
+            start: self.start,
+            loose,
+            items,
+        })
+    }
+
+    /// Where the lines of `source` that start an item with `marker` start,
+    /// from its first line, which must be one, to its last line that has
+    /// ended; `None` when a line that has ended is outside the shape (the
+    /// type's documentation). The line that has not ended is the parser's.
+    fn shape(source: &str, marker: ListMarker) -> Option<Vec<usize>> {
+        if !TablePrefix::local(source) {
+            return None;
+        }
+        let mut starts = Vec::new();
+        let mut content = 0;
+        let mut at = 0;
+        for line in source.split_inclusive('\n') {
+            let here = at;
+            at += line.len();
+            if !line.ends_with('\n') {
+                break;
+            }
+            let rest = match ListMarker::read(line) {
+                Some((m, width)) if m == marker => {
+                    starts.push(here);
+                    content = width;
+                    &line[width..]
+                }
+                Some(_) => return None,
+                None => {
+                    let indent = line.bytes().take_while(|&b| b == b' ').count();
+                    if starts.is_empty() || indent < content || is_blank_line(line) {
+                        return None;
+                    }
+                    &line[indent..]
+                }
+            };
+            if Self::heading(rest) {
+                return None;
+            }
+        }
+        (!starts.is_empty()).then_some(starts)
+    }
+
+    /// Whether `line`, the content of an item's line, may hold a heading
+    /// (inside the quotes and items it starts), or a tab before its text.
+    fn heading(line: &str) -> bool {
+        let mut rest = line;
+        loop {
+            if rest.starts_with('\t') {
+                return true;
+            }
+            let trimmed = rest.trim_start_matches(' ');
+            if trimmed.starts_with('\t') {
+                return true;
+            }
+            if let Some(quoted) = trimmed.strip_prefix('>') {
+                rest = quoted;
+            } else if let Some(marked) = list_marker(trimmed) {
+                rest = marked;
+            } else {
+                return trimmed.starts_with('#');
+            }
+        }
+    }
+
+    /// `source` parsed as one list with an item for each line of `starts`
+    /// (and perhaps one for the line that has not ended).
+    fn parse_items(
+        parser: &Parser,
+        conversion: ConversionId,
+        source: &str,
+        starts: &[usize],
+    ) -> Option<(bool, u32, bool, Vec<ListItem>)> {
+        let tree = tree(parser, source, false);
+        let nodes = tree.root.children()?.as_slice();
+        let [Node::List(list)] = nodes else {
+            return None;
+        };
+        // Every line found to start an item starts one, at its first
+        // column. Lines, not offsets: the parse may insert private markers.
+        let (mut line, mut from) = (1, 0);
+        let numbers = starts.iter().map(|&at| {
+            line += source[from..at].bytes().filter(|&b| b == b'\n').count();
+            from = at;
+            line
+        });
+        let lines = list
+            .children
+            .iter()
+            .map(|item| item.position().map(|p| (p.start.line, p.start.column)))
+            .collect::<Option<Vec<_>>>()?;
+        if lines.len() < starts.len() || !numbers.zip(&lines).all(|(n, &l)| l == (n, 1)) {
+            return None;
+        }
+        let mut converter = Converter::new(parser, std::slice::from_ref(&tree), conversion);
+        converter.source = tree.source;
+        let mut blocks = Vec::new();
+        converter.blocks_into(nodes, &mut blocks);
+        match blocks.pop() {
+            Some(Block::List {
+                ordered,
+                start,
+                loose: false,
+                items,
+            }) if blocks.is_empty()
+                && items.len() == lines.len()
+                && !items.iter().any(|item| has_heading(&item.children)) =>
+            {
+                Some((ordered, start, false, items))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Whether `blocks` hold a heading at any depth, however it was written
+/// (`#`, an underline, HTML): its anchor depends on the headings before it.
+fn has_heading(blocks: &[Block]) -> bool {
+    blocks.iter().any(|block| match block {
+        Block::Heading { .. } => true,
+        Block::List { items, .. } => items.iter().any(|item| has_heading(&item.children)),
+        Block::Blockquote { children, .. } | Block::Details { children, .. } => {
+            has_heading(children)
+        }
+        _ => false,
+    })
+}
+
 /// The opening line of a fenced code block, read with the strict shape the
 /// incremental scanner can reproduce exactly.
 struct FenceOpen {
@@ -955,7 +1237,7 @@ impl CodePrefix {
         for part in suffix.split_inclusive('\n') {
             let line = part.strip_suffix('\n').unwrap_or(part);
             if scan_closed {
-                if !blank(line) {
+                if !is_blank_line(line) {
                     return None;
                 }
             } else if fence_closes(line, self.marker, self.fence) {
@@ -972,7 +1254,7 @@ impl CodePrefix {
             let line = &suffix[at..end];
             let mut stripped = None;
             if closed {
-                if !blank(line) {
+                if !is_blank_line(line) {
                     return None;
                 }
             } else if fence_closes(line, self.marker, self.fence) {
@@ -1030,26 +1312,6 @@ impl CodePrefix {
         }
         Some(block)
     }
-}
-
-/// Whether `line` closes a fence of `len` characters `ch`: up to three
-/// spaces, the same character at least `len` times, then spaces or tabs only.
-/// A tab before the sequence expands past three spaces, so the line is
-/// content.
-fn fence_closes(line: &str, ch: u8, len: usize) -> bool {
-    let bytes = line.as_bytes();
-    let indent = bytes.iter().take_while(|&&b| b == b' ').count();
-    if indent > 3 || bytes.get(indent) != Some(&ch) {
-        return false;
-    }
-    let rest = &bytes[indent..];
-    let run = rest.iter().take_while(|&&b| b == ch).count();
-    run >= len && rest[run..].iter().all(|&b| matches!(b, b' ' | b'\t'))
-}
-
-/// Whether `line` is blank in Markdown: spaces and tabs at most.
-fn blank(line: &str) -> bool {
-    line.bytes().all(|b| matches!(b, b' ' | b'\t'))
 }
 
 /// Whether `text` holds a numeric character reference that Markdown decodes
@@ -1318,6 +1580,21 @@ impl Prefix {
                 self.table = Some(cache);
                 return Some(Read::Open(vec![Block::Table(table)]));
             }
+            if open {
+                let mut cached_list = self.list.take();
+                if let Some(cache) = &mut cached_list
+                    && let Some(list) = cache.append(parser, conversion, &source, unchanged)
+                {
+                    self.list = cached_list;
+                    return Some(Read::Open(vec![list]));
+                }
+                if let Some((list, cache)) =
+                    ListPrefix::parse(parser, conversion, &source, unchanged)
+                {
+                    self.list = Some(cache);
+                    return Some(Read::Open(vec![list]));
+                }
+            }
         }
         let mut tree = tree(parser, &source, first);
         let nodes = tree.root.children().map_or(&[][..], Vec::as_slice);
@@ -1425,15 +1702,17 @@ impl Prefix {
 }
 
 /// A text read whole because it defines a link or a footnote, kept so that
-/// a text that replaces a part of it (an edit, not more text at the end) is
+/// a text that changes a part of it (an edit, or more text at the end) is
 /// read only around what changed: the top-level blocks from the paragraph
 /// before the change to the paragraph after it, with the document's
 /// definitions after them, as a part a container cut apart is read
 /// (`super::parse_whole_in`). The blocks around them stay when what they
 /// depend on did not change: the region defines nothing, before or after
 /// the change, its headings have the same texts (the anchors of the
-/// headings after it) and it refers to the same footnotes in the same order
-/// (their numbers). Otherwise the text is read whole, as before.
+/// headings after it; a region that reaches the end has none after it, so
+/// its headings may be new, unless the footnotes have headings, which are
+/// slugged after every block's) and it refers to the same footnotes in the
+/// same order (their numbers). Otherwise the text is read whole, as before.
 struct Edit {
     /// The text as parsed (`super::prepare`).
     source: String,
@@ -1451,6 +1730,9 @@ struct Edit {
     notes: Vec<String>,
     /// The footnotes' identifiers in the order of their first reference.
     order: Vec<String>,
+    /// Whether its footnotes have headings: slugged after every block's,
+    /// their anchors change with a heading added anywhere.
+    noted_headings: bool,
 }
 
 /// A top-level node of an [`Edit`]'s text: where it is, and how many blocks,
@@ -1521,7 +1803,14 @@ impl Edit {
             .iter()
             .map(|id| (*id).to_owned())
             .collect();
+        // The footnotes' headings are slugged after every block's
+        // (`Edit::apply`).
+        converter.trace = Some(super::Trace::default());
         let footnotes = converter.footnotes();
+        let noted_headings = converter
+            .trace
+            .take()
+            .is_some_and(|trace| !trace.headings.is_empty());
         let edit = Edit {
             source: source.to_owned(),
             spans,
@@ -1532,6 +1821,7 @@ impl Edit {
             headings: trace.headings,
             notes: trace.notes.into_iter().map(str::to_owned).collect(),
             order,
+            noted_headings,
         };
         Some((Document { blocks, footnotes }, edit))
     }
@@ -1673,7 +1963,11 @@ impl Edit {
             });
         }
         let trace = converter.trace.take().unwrap_or_default();
-        if trace.headings[..] != self.headings[headings]
+        // A region that reaches the end (more text at the end) has no blocks
+        // after it whose anchors its headings would change: they may be
+        // new, unless the footnotes, slugged after every block, have some.
+        let new_headings = last == spans.len() && !self.noted_headings;
+        if (!new_headings && trace.headings[..] != self.headings[headings.clone()])
             || !trace
                 .notes
                 .iter()
@@ -1703,6 +1997,13 @@ impl Edit {
             blocks: next_blocks.clone(),
             footnotes: self.footnotes.clone(),
         };
+        let next_headings = if new_headings {
+            let mut kept = self.headings[..headings.start].to_vec();
+            kept.extend(trace.headings);
+            kept
+        } else {
+            self.headings.clone()
+        };
         let next = Edit {
             source: new.into_owned(),
             spans: next_spans,
@@ -1710,9 +2011,10 @@ impl Edit {
             footnotes: self.footnotes.clone(),
             definitions: self.definitions.clone(),
             defined: self.defined,
-            headings: self.headings.clone(),
+            headings: next_headings,
             notes: self.notes.clone(),
             order: self.order.clone(),
+            noted_headings: self.noted_headings,
         };
         Some((parsed, next))
     }
@@ -1759,8 +2061,8 @@ fn boundary(
         // start of what it parses, so cutting there would change the line.
         let end = at + tail[at..].find('\n')?;
         let line = &tail[at..end];
-        if !blank.trim().is_empty()
-            || line.trim().is_empty()
+        if !is_blank_line(blank)
+            || is_blank_line(line)
             || line.starts_with('\u{feff}')
             || end >= unchanged
         {
@@ -1914,7 +2216,7 @@ fn table_reaches(text: &str, at: usize, before: usize) -> bool {
     while at < before && at < text.len() {
         let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
         let line = &text[at..end];
-        if blank(line) || !line.starts_with('|') {
+        if is_blank_line(line) || !line.starts_with('|') {
             return false;
         }
         at = (end + 1).min(text.len());
@@ -1948,7 +2250,7 @@ fn block_probe(text: &str, from: usize, before: usize) -> Option<usize> {
             }
             fence = Some((open, opener_next));
         }
-        if blank(line) {
+        if is_blank_line(line) {
             blank_before = true;
             at = next;
             continue;
@@ -2210,6 +2512,120 @@ mod tests {
             }
         }
         source
+    }
+
+    /// Lists that a stream grows item by item: every prefix, in steps that
+    /// cut lines and markers anywhere, read as one parse reads it.
+    #[test]
+    fn growing_lists_match_whole_parses() {
+        let items = |n: usize, item: &dyn Fn(usize) -> String| {
+            let mut text = String::from("Intro.\n\n");
+            for i in 0..n {
+                text.push_str(&item(i));
+            }
+            text
+        };
+        let sources = [
+            items(40, &|i| {
+                format!("- `item_{i}`: calls `foo()` then **bar**\n")
+            }),
+            items(30, &|i| format!("{}. step {i} with *emphasis\n", i + 3)),
+            items(30, &|i| format!("{}) step {i}\n", i + 1)),
+            items(20, &|i| {
+                format!("* a {i}\n  continued line {i}\n  - nested {i}\n    - deeper\n")
+            }),
+            items(20, &|i| {
+                format!("+ [{}] task {i}\n", if i % 2 == 0 { " " } else { "x" })
+            }),
+            items(12, &|i| {
+                format!("- code {i}\n  ```rust\n  let a = {i};\n  ```\n")
+            }),
+            items(12, &|i| {
+                format!("- quote {i}\n  > quoted\n  > # head {i}\n")
+            }),
+            items(12, &|i| format!("- lazy {i}\ncontinues here\n")),
+            items(12, &|i| format!("- spaced {i}\n\n")),
+            items(12, &|i| {
+                format!("- {i} https://example.com/{i} and www.example.org\n")
+            }),
+            items(12, &|i| format!("- 中文 **重点：**{i}，下一句\n")),
+            items(12, &|i| format!("- a {i}\n* b {i}\n")),
+            items(12, &|i| format!("- a {i}\n- - -\n- ---\n")),
+            items(12, &|i| format!("- <div>html {i}\n  </div>\n- `open {i}\n")),
+            items(12, &|i| format!("- a {i}\n-\n- b\n")),
+            items(12, &|i| format!("- # heading {i}\n- text\n")),
+            items(12, &|i| format!("- a\n  ---\n- a {i}\n  ===\n")),
+            items(12, &|i| format!("- <h2>a</h2>\n- b {i}\n  > a\n  > ---\n")),
+            String::from("# a\n\n") + &items(12, &|i| format!("- a\n  ---\n- b {i}\n")),
+            items(12, &|i| format!("- $x_{i}$ math\n")),
+            items(12, &|i| format!("- a {i}\n\tb\n")),
+            items(12, &|i| format!("- [link {i}][r]\n")) + "\n[r]: /x\n",
+            items(12, &|i| format!("- item {i}\n")) + "\nAfter the list.\n\n- again\n",
+            items(12, &|i| format!("- item {i}\n")) + "```\ncode\n```\n",
+            items(12, &|i| format!("- item {i}\n")) + "# Heading\n",
+        ];
+        for streaming in [true, false] {
+            let p = parser(streaming);
+            for source in &sources {
+                for step in [1, 5, 23] {
+                    grow_whole(&p, source, step);
+                }
+            }
+        }
+    }
+
+    /// The parse of a 400-item list streamed 24 bytes at a time, its own
+    /// cost alone: the mean of the first and the last tenth of the updates.
+    /// `cargo test --release -p nsh-base --lib bench_list_stream_parse --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_list_stream_parse() {
+        let p = parser(true);
+        let mut source = String::from("Intro.\n\n");
+        for n in 0..400 {
+            source.push_str(&format!("- `item_{n}`: calls `foo()` then `bar()`\n"));
+        }
+        let mut read = Incremental::default();
+        let mut times = Vec::new();
+        let mut end = 0;
+        while end < source.len() {
+            end = (end + 24).min(source.len());
+            let text = shared(&source[..end]);
+            let start = std::time::Instant::now();
+            std::hint::black_box(read.parse(&p, &text));
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        let tenth = times.len() / 10;
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+        println!(
+            "{} updates, total {:.1} ms, mean first/last tenth {:.3} / {:.3} ms",
+            times.len(),
+            times.iter().sum::<f64>(),
+            mean(&times[..tenth]),
+            mean(&times[times.len() - tenth..])
+        );
+    }
+
+    /// A long tight list keeps the items a later item closed.
+    #[test]
+    fn growing_lists_keep_closed_items() {
+        let p = parser(true);
+        let shapes: [&dyn Fn(usize) -> String; 4] = [
+            &|i| format!("- `item_{i}`: calls `foo()`\n"),
+            &|i| format!("{}. step {i} at https://example.com/{i}\n", i + 1),
+            &|i| format!("* a {i}\n  more\n  - nested {i}\n"),
+            &|i| format!("- code {i}\n  ```\n  x\n  ```\n"),
+        ];
+        for item in shapes {
+            let mut source = String::from("Intro.\n\n");
+            for i in 0..50 {
+                source.push_str(&item(i));
+            }
+            let read = grow_whole(&p, &source, 7);
+            let kept = read.prefix.list.as_ref().map_or(0, |l| l.items.len());
+            assert_eq!(kept, 49, "{source}");
+        }
     }
 
     #[test]
@@ -2603,6 +3019,8 @@ mod tests {
             "\u{feff}```rust\na\n```\n",
             "```rust\r\na\r\n b\r\n```\r\n",
             "```rust\na\n```\n\u{00a0}\n",
+            "```\na\n```\u{a0}\n\\(x\\) **b\n```\n",
+            "```\na\n```\u{3000}\n\\(x\\) **b\n```\n",
         ];
         for source in cases {
             for streaming in [false, true] {
@@ -4471,6 +4889,65 @@ mod tests {
         }
     }
 
+    /// More text at the end of a long text with definitions is read around
+    /// the end (`Edit`), a new heading included, not the whole text on every
+    /// update.
+    #[test]
+    fn appends_after_definitions_parse_around_the_end() {
+        use super::super::LONGEST_PARSE;
+        let section = "## Part\n\nSome **bold** text with `code`, [docs] and a note[^a].\n\n";
+        let body = section.repeat(40_000 / section.len() + 1);
+        let source =
+            format!("[docs]: https://example.com/guide\n\n[^a]: A note with [docs].\n\n{body}");
+        let more =
+            "## Late part\n\nMore text about [docs], arriving a few bytes at a time.\n\nThe end.";
+        for streaming in [true, false] {
+            let parser = parser(streaming);
+            let mut incremental = Incremental::default();
+            incremental.parse(&parser, &shared(&source));
+            let mut end = 0;
+            while end < more.len() {
+                end = (end + 5).min(more.len());
+                let text = format!("{source}{}", &more[..end]);
+                LONGEST_PARSE.with(|longest| longest.set(0));
+                let read = incremental.parse(&parser, &shared(&text)).document();
+                let longest = LONGEST_PARSE.with(|longest| longest.get());
+                assert!(
+                    longest < 1_000,
+                    "one parse read {longest} of {} bytes at {end}",
+                    text.len()
+                );
+                assert_eq!(read, parser.markdown(&text), "{:?}", &more[..end]);
+            }
+        }
+    }
+
+    /// A footnote's headings are slugged after every block's: a heading
+    /// added at the end changes their anchors, so the text is read whole.
+    #[test]
+    fn appended_headings_renumber_the_footnotes_headings() {
+        let source = "See the note[^a].\n\n[^a]: # Part\n\n    Its text.\n\nText.\n\n";
+        for streaming in [true, false] {
+            let parser = parser(streaming);
+            let mut incremental = Incremental::default();
+            for more in [
+                "",
+                "# Pa",
+                "# Part",
+                "# Part\n\nAfter.",
+                "# Part\n\nAfter.\n\n## Part",
+            ] {
+                let text = format!("{source}{more}");
+                assert_eq!(
+                    incremental.parse(&parser, &shared(&text)).document(),
+                    parser.markdown(&text),
+                    "{text:?}"
+                );
+            }
+        }
+        grows(&format!("{source}# Part\n\nAfter.\n\n## Part\n\nEnd."));
+    }
+
     #[test]
     fn random_documents() {
         let (reads, moved, _) = random(0x9E37_79B9_7F4A_7C15, 400);
@@ -4719,6 +5196,10 @@ mod tests {
         for (name, source) in [
             ("typical, 20 KB", reply(20_000)),
             ("typical, 40 KB", reply(40_000)),
+            (
+                "a definition first, 40 KB",
+                format!("[docs]: https://example.com/guide\n\n{}", reply(40_000)),
+            ),
             ("`]:` in its code, 20 KB", python(20_000)),
             ("`]:` in its code, 40 KB", python(40_000)),
             ("ends in a 400-row table", table(400)),

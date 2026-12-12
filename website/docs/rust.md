@@ -256,10 +256,10 @@ fn open_notes() {
 
 ## Signing in on the web
 
-Sign-in sessions (an OAuth 2 authorization page that redirects back to the app) moved out of NSH core into the [nsh-oauth2](https://github.com/longbridge/nsh-oauth2) nshm. It works from Rust and TSX: iOS shows `ASWebAuthenticationSession`, Android a Custom Tab, the desktops the system browser.
+Sign-in sessions (an OAuth 2 authorization page that redirects back to the app) moved out of NSH core into the [nsh-oauth2](https://github.com/native-shell/nsh-oauth2) nshm. It works from Rust and TSX: iOS shows `ASWebAuthenticationSession`, Android a Custom Tab, the desktops the system browser.
 
 ```sh
-nsh add github:longbridge/nsh-oauth2
+nsh add github:native-shell/nsh-oauth2
 ```
 
 `nsh_core::element::open_auth_session` and `close_auth_session` were removed from core. Use `nsh_oauth2::open_auth_session` and `nsh_oauth2::close_auth_session`, which take the same `AuthSessionRequest` and answer with the same outcome and error types.
@@ -445,7 +445,9 @@ when what called `on` goes (a component, or the module's run under hot reload). 
 (a session, a sync engine's status) is a `Signal<T>` or `Memo<T>` a function with `cx` (or an `async` one) returns,
 often `global::<T>()`: TSX gets `Accessor<T>` (`const copies = await Ledger.copies()`), a read-only `() => T` its
 reactive graph tracks, so `{copies().count}` updates when Rust sets it, one JS turn later; TSX writes through the
-module's functions. An event's handler gets one object: a variant's value is its field `value`, which
+module's functions. High-frequency numeric streams (audio meters, shader uniforms, smooth progress) can bypass JS
+turns entirely with `AnimatedRef` (accepting a TSX `AnimatedValue` and calling `.set(v)` / `.stop()` directly on
+the core from `cx` or `async` tasks) or by returning a Rust `AnimatedValue` from a `cx` or `async` function. An event's handler gets one object: a variant's value is its field `value`, which
 `#[args(price)]` on the variant names (`onSelect({ price })`), and `#[args(open, reason)]` names the fields of a
 variant of several. An argument of
 the wrong type throws a `TypeError` in the call, or rejects the Promise of one that returns a Promise; an `Err`
@@ -1004,8 +1006,9 @@ The rest of the function (tokens, setups, files, modules, any other code) is kep
 even for its effects only. A component registered another way (in a loop, a helper function, a block or under a
 `cfg`) is kept the same way, so a component that Rust code makes by name (`ComponentElement::by_name`) and the app
 never imports can be registered inside a block. Components that only code loaded with `import()` uses are downloaded
-with that code ([Split bundles](./web.md#split-bundles)). Native runners, and a Rust app's root (`"root"`), link the
-whole set.
+with that code ([Split bundles](./web.md#split-bundles)). A Rust app's root (`"root"`) on the web registers the set
+in the same parts: a component it makes only by name (`ComponentElement::by_name`) is downloaded the first time it is
+made, and the rest is in `nsh.wasm` ([Rust apps](./web.md#rust-apps)). Native runners link the whole set.
 
 The split is checked on the machine that builds the app: when `nsh` describes the app, it makes the set both ways,
 from the function as written and from its parts, and links the set whole if they register anything differently

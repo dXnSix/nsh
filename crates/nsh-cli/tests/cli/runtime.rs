@@ -188,6 +188,8 @@ fn run_coverage_runner(root: &Path, messages: &str, exit: i32) -> Output {
             component_types: vec![],
             primitives: vec![],
         }],
+        contracts: vec![],
+        view_models: vec![],
     };
     executable(
         &root.join("nsh-app-fixture-describe"),

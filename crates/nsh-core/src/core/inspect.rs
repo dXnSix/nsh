@@ -487,6 +487,13 @@ impl<M: TextEngine> Core<M> {
         let key = self.key(id).ok()?;
         let node = &self.nodes[key as usize];
         let layout = match node.layout {
+            Some(_) if node.contents_active => DevBox {
+                location: node.frame.origin,
+                size: node.frame.size,
+                padding: DevEdges::default(),
+                border: DevEdges::default(),
+                margin: DevEdges::default(),
+            },
             Some(layout) => {
                 let l = self.layout.unrounded_layout(layout);
                 DevBox {
@@ -647,18 +654,27 @@ impl<M: TextEngine> Core<M> {
                 && page.x < at.x + size.width
                 && page.y < at.y + size.height);
         let clips = !root
+            && !node.contents_active
             && (node.view_style.overflow_hidden
                 || matches!(node.kind, Kind::Scroll | Kind::List | Kind::Stack));
         if !inside && clips {
             return;
         }
         // Children in a scroll view's content: where the content is now.
-        let content = match node.scroll.as_deref() {
-            Some(scroll) => point(
-                Points(at.x.0 - scroll.offset.0),
-                Points(at.y.0 - scroll.offset.1),
-            ),
-            None => at,
+        // A `display: contents` node has no coordinate frame of its own: its
+        // children live in the nearest non-contents ancestor's coordinates
+        // (`origin`), while `at` / `size` are the union bounds of those
+        // children for picking the contents node itself.
+        let content = if node.contents_active {
+            origin
+        } else {
+            match node.scroll.as_deref() {
+                Some(scroll) => point(
+                    Points(at.x.0 - scroll.offset.0),
+                    Points(at.y.0 - scroll.offset.1),
+                ),
+                None => at,
+            }
         };
         let mut children: Vec<Key> = node
             .children
