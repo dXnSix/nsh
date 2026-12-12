@@ -1140,6 +1140,9 @@ impl<'a> Compiler<'a, '_> {
                 return None;
             };
             let name = id.name.as_str();
+            if name == "designName" {
+                continue;
+            }
             if !packable(name) || names.contains(&name) {
                 return None;
             }
@@ -1257,6 +1260,9 @@ impl<'a> Compiler<'a, '_> {
                     let Some(name) = self.attr_name(&a.name) else {
                         continue;
                     };
+                    if name == "designName" {
+                        continue;
+                    }
                     if name == "children" && has_children {
                         continue;
                     }
@@ -1649,6 +1655,9 @@ impl<'a> Compiler<'a, '_> {
                     let Some(name) = self.attr_name(&a.name) else {
                         continue;
                     };
+                    if name == "designName" {
+                        continue;
+                    }
                     let k = key(&name);
                     match a.value {
                         None => props.push(format!("{k}: true")),
@@ -1750,6 +1759,9 @@ impl<'a> Compiler<'a, '_> {
                     let Some(name) = self.attr_name(&a.name) else {
                         continue;
                     };
+                    if name == "designName" {
+                        continue;
+                    }
                     if !allowed.contains(&name.as_str()) {
                         self.error(
                             format!(
@@ -2803,6 +2815,48 @@ mod tests {
                 "set_prop handles {name}, packs allows it"
             );
         }
+    }
+
+    #[test]
+    fn design_name_is_stripped_from_hosts_components_static_templates_and_flow() {
+        let code = flat(
+            &compile(
+                r#"import { View, Text } from "nsh";
+            declare const Card: any, on: () => boolean, rest: Record<string, unknown>;
+            export const staticTree = (
+                <View designName="Header" class="p-2">
+                    <Text designName="Title">Hello</Text>
+                </View>
+            );
+            export const bare = <View designName="Bare" />;
+            export const dynamicHost = <View designName="Dyn" accessible onPress={() => {}} />;
+            export const comp = <Card designName="HeroCard" title="Hi" />;
+            export const compOnly = <Card designName="EmptyCard" />;
+            export const compSpread = <Card {...rest} designName="SpreadCard" />;
+            export const guarded = <If designName="Guard" when={on()}><Text>ok</Text></If>;"#,
+            )
+            .unwrap(),
+        );
+        assert!(!code.contains("designName"), "{code}");
+        assert!(!code.contains("Header"), "{code}");
+        assert!(!code.contains("Title"), "{code}");
+        assert!(!code.contains("Bare"), "{code}");
+        assert!(!code.contains("Dyn"), "{code}");
+        assert!(!code.contains("HeroCard"), "{code}");
+        assert!(!code.contains("EmptyCard"), "{code}");
+        assert!(!code.contains("SpreadCard"), "{code}");
+        assert!(!code.contains("Guard"), "{code}");
+        // Static subtree still packs as a template without designName.
+        assert!(
+            code.contains(r#"_$template([ "view", { class: "p-2" }, [ "text", null, "Hello" ] ])"#),
+            "{code}"
+        );
+        assert!(
+            code.contains(r#"_$component(Card, { title: "Hi" })"#),
+            "{code}"
+        );
+        assert!(code.contains("_$component(Card, {})"), "{code}");
+        assert!(code.contains("_$component(Card, rest)"), "{code}");
     }
 }
 
