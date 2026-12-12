@@ -231,6 +231,10 @@ export declare namespace JSX {
   interface ElementChildrenAttribute {
     children: {};
   }
+  interface IntrinsicAttributes {
+    /** Optional design-time display name for visual trees and canvases; stripped at compile time. */
+    designName?: string;
+  }
   /** None: every tag is a component in scope (`View` from "nsh", ...), or
    * the global `If` / `Each`. */
   interface IntrinsicElements {}
@@ -1959,5 +1963,17 @@ declare const text: "export default ignored";
         assert!(!ts.contains("setTheme("), "{ts}");
         assert!(!ts.contains("updateTheme("), "{ts}");
         assert!(!ts.contains("setModifier<"), "{ts}");
+    }
+
+    #[test]
+    fn jsx_intrinsic_attributes_declares_design_name() {
+        let (_, types) = type_definitions(&[])
+            .into_iter()
+            .find(|(path, _)| path == "nsh/types.d.ts")
+            .expect("nsh/types.d.ts");
+        assert!(
+            types.contains("interface IntrinsicAttributes {\n    /** Optional design-time display name for visual trees and canvases; stripped at compile time. */\n    designName?: string;\n  }"),
+            "{types}"
+        );
     }
 }
