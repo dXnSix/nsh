@@ -1957,6 +1957,7 @@ impl HotCache {
                 &entry_canon,
                 &cwd_root,
                 context,
+                allow_design_modules,
                 changed_files,
                 start,
             )?
@@ -2038,6 +2039,7 @@ impl HotCache {
         entry: &std::path::Path,
         cwd_root: &std::path::Path,
         context: Option<&nsh_core::element::BuildContext>,
+        allow_design_modules: bool,
         changed_files: &[PathBuf],
         start: Instant,
     ) -> Result<Option<HotBundle>, BundleError> {
@@ -2117,18 +2119,33 @@ impl HotCache {
             rolldown::ModuleType::Tsx | rolldown::ModuleType::Jsx
         );
         let mut searched = Vec::new();
-        let globbed = crate::glob::expand(
+        let globbed = match crate::glob::expand(
             &source,
             source_type,
             changed_path,
             &prev_hot.asset_root,
             &mut searched,
-        )
-        .map_err(|detail| BundleError::other(format!("{}\n{detail}", prev_cached.rel)))?;
+        ) {
+            Ok(globbed) => globbed,
+            Err(detail) => {
+                if allow_design_modules {
+                    self.transform_cache
+                        .lock()
+                        .expect("transform cache lock")
+                        .entries
+                        .remove(changed_path);
+                    return Ok(None);
+                }
+                return Err(BundleError::other(format!(
+                    "{}\n{detail}",
+                    prev_cached.rel
+                )));
+            }
+        };
         if !searched.is_empty() {
             return Ok(None);
         }
-        let compiled = compile::compile_native(
+        let compiled = match compile::compile_native(
             changed_path,
             source_type,
             globbed.as_deref().unwrap_or(&source),
@@ -2139,8 +2156,23 @@ impl HotCache {
             Some(&prev_cached.rel),
             modules,
             jsx_module.then_some(&setup.tailwind.theme),
-        )
-        .map_err(|detail| BundleError::other(format!("{}\n{detail}", prev_cached.rel)))?;
+        ) {
+            Ok(compiled) => compiled,
+            Err(detail) => {
+                if allow_design_modules {
+                    self.transform_cache
+                        .lock()
+                        .expect("transform cache lock")
+                        .entries
+                        .remove(changed_path);
+                    return Ok(None);
+                }
+                return Err(BundleError::other(format!(
+                    "{}\n{detail}",
+                    prev_cached.rel
+                )));
+            }
+        };
         for u in &compiled.unknown_classes {
             log::warn!(
                 target: "nsh::build",
@@ -5871,6 +5903,505 @@ mod design_isolation_and_build_config {
             "treeshake: smallest must keep virtual:nsh-app prologue:\n{}",
             smallest.code
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod design_resilient_tests {
+    use std::path::PathBuf;
+
+    use nsh_core::element::description::{ExportDescription, ExportKind, SetDescription};
+
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-design-resilient-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn tinto_primitives_set() -> SetDescription {
+        SetDescription {
+            specifier: "tinto/primitives".into(),
+            entry: 0,
+            exports: vec![
+                ExportDescription {
+                    name: "Row".into(),
+                    kind: ExportKind::Component,
+                },
+                ExportDescription {
+                    name: "Col".into(),
+                    kind: ExportKind::Component,
+                },
+            ],
+            declarations: String::new(),
+            reexported_values: Vec::new(),
+            reexported_types: Vec::new(),
+            native_values: Vec::new(),
+            assets: Vec::new(),
+            undocumented: Vec::new(),
+            class_extensions: Vec::new(),
+            class_types: Vec::new(),
+            component_types: Vec::new(),
+            primitives: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resilient_broken_jsx_in_lazy_meta_isolates_and_recovers_via_hot_cache() {
+        let dir = temp_dir("broken-jsx");
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "ResilientApp" }"#).unwrap();
+        let good_path = dir.join("Good.meta.tsx");
+        let broken_path = dir.join("Broken.meta.tsx");
+        let stage_path = dir.join("Stage.tsx");
+
+        std::fs::write(
+            &good_path,
+            "import { Text, View } from \"nsh\";\n\
+             export default function GoodCard() { return <View><Text>healthy-v1</Text></View>; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &broken_path,
+            "import { Text, View } from \"nsh\";\n\
+             export function BrokenCard() { return <View><Text>unclosed\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &stage_path,
+            "export const loaders = {\n\
+               good: () => import(\"./Good.meta.tsx\"),\n\
+               broken: () => import(\"./Broken.meta.tsx\"),\n\
+             };\n",
+        )
+        .unwrap();
+
+        let opts = HotOptions {
+            entry: stage_path.clone(),
+            allow_design_modules: true,
+            ..Default::default()
+        };
+        let mut cache = HotCache::new().unwrap();
+
+        // 1. Initial build succeeds despite broken JSX in Broken.meta.tsx.
+        let b1 = cache.bundle_with_options(&opts, &[]).unwrap();
+        let good_mod = b1
+            .modules
+            .iter()
+            .find(|m| m.id.contains("Good.meta"))
+            .expect("Good.meta chunk");
+        assert!(good_mod.code.contains("healthy-v1"), "{}", good_mod.code);
+        assert!(
+            !good_mod.code.contains("[nsh-design-compile-error]"),
+            "{}",
+            good_mod.code
+        );
+
+        let broken_mod = b1
+            .modules
+            .iter()
+            .find(|m| m.id.contains("Broken.meta"))
+            .expect("Broken.meta chunk");
+        assert!(
+            broken_mod.code.contains("function __nshDesignCompileError()"),
+            "{}",
+            broken_mod.code
+        );
+        assert!(
+            broken_mod
+                .code
+                .contains("[nsh-design-compile-error] Broken.meta.tsx:"),
+            "{}",
+            broken_mod.code
+        );
+        assert!(
+            broken_mod.code.contains("BrokenCard"),
+            "scanned named export should be re-exported on stub:\n{}",
+            broken_mod.code
+        );
+
+        // 2. Break Good.meta.tsx via single-module hot update: fast path must fall
+        //    back cleanly instead of aborting with Err, and must not leave a stale
+        //    healthy TransformCache entry behind.
+        let healthy_v1 = std::fs::read_to_string(&good_path).unwrap();
+        std::fs::write(
+            &good_path,
+            "import { Text, View } from \"nsh\";\n\
+             export default function GoodCard() { return <View><Text>mid-edit\n",
+        )
+        .unwrap();
+        let b2 = cache
+            .bundle_with_options(&opts, std::slice::from_ref(&good_path))
+            .unwrap();
+        let good_broken = b2
+            .modules
+            .iter()
+            .find(|m| m.id.contains("Good.meta"))
+            .expect("Good.meta broken chunk");
+        assert!(
+            good_broken
+                .code
+                .contains("[nsh-design-compile-error] Good.meta.tsx:"),
+            "{}",
+            good_broken.code
+        );
+
+        // 3. Revert Good.meta.tsx to exact previous healthy bytes: must recover
+        //    immediately (proving no stale cache/fast-path return of stubbed prev_hot).
+        std::fs::write(&good_path, &healthy_v1).unwrap();
+        let b3 = cache
+            .bundle_with_options(&opts, std::slice::from_ref(&good_path))
+            .unwrap();
+        let good_recovered = b3
+            .modules
+            .iter()
+            .find(|m| m.id.contains("Good.meta"))
+            .expect("Good.meta recovered chunk");
+        assert!(
+            good_recovered.code.contains("healthy-v1")
+                && !good_recovered.code.contains("[nsh-design-compile-error]"),
+            "{}",
+            good_recovered.code
+        );
+
+        // 4. Fix Broken.meta.tsx: recovers immediately to real compiled component.
+        std::fs::write(
+            &broken_path,
+            "import { Text, View } from \"nsh\";\n\
+             export function BrokenCard() { return <View><Text>recovered-marker</Text></View>; }\n",
+        )
+        .unwrap();
+        let b4 = cache
+            .bundle_with_options(&opts, std::slice::from_ref(&broken_path))
+            .unwrap();
+        let broken_fixed = b4
+            .modules
+            .iter()
+            .find(|m| m.id.contains("Broken.meta"))
+            .expect("Broken.meta fixed chunk");
+        assert!(
+            broken_fixed.code.contains("recovered-marker")
+                && !broken_fixed.code.contains("[nsh-design-compile-error]"),
+            "{}",
+            broken_fixed.code
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resilient_invalid_native_import_isolates_without_aborting_bundle() {
+        let dir = temp_dir("invalid-native");
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "NativeIsoApp" }"#).unwrap();
+        std::fs::write(
+            dir.join("Good.meta.tsx"),
+            "import { Text } from \"nsh\";\nexport default function Good() { return <Text>ok</Text>; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("BadNative.meta.tsx"),
+            "import { Stack } from \"tinto/primitives\";\n\
+             export function BadPanel() { return <Stack />; }\n",
+        )
+        .unwrap();
+        let stage = dir.join("Stage.tsx");
+        std::fs::write(
+            &stage,
+            "export const loaders = {\n\
+               good: () => import(\"./Good.meta.tsx\"),\n\
+               bad: () => import(\"./BadNative.meta.tsx\"),\n\
+             };\n",
+        )
+        .unwrap();
+
+        let ui_sets = vec![tinto_primitives_set()];
+        let hot = bundle_hot_with_options(&HotOptions {
+            entry: stage,
+            ui_sets,
+            allow_design_modules: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let good_mod = hot
+            .modules
+            .iter()
+            .find(|m| m.id.contains("Good.meta"))
+            .expect("Good.meta");
+        assert!(!good_mod.code.contains("[nsh-design-compile-error]"));
+
+        let bad_mod = hot
+            .modules
+            .iter()
+            .find(|m| m.id.contains("BadNative.meta"))
+            .expect("BadNative.meta");
+        assert!(
+            bad_mod
+                .code
+                .contains("[nsh-design-compile-error] BadNative.meta.tsx:")
+                && bad_mod.code.contains("Stack")
+                && bad_mod.code.contains("BadPanel"),
+            "{}",
+            bad_mod.code
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resilient_unresolved_relative_import_stubs_and_recovers_on_file_creation() {
+        let dir = temp_dir("missing-rel");
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "MissingRelApp" }"#).unwrap();
+        std::fs::write(
+            dir.join("Good.meta.tsx"),
+            "import { Text } from \"nsh\";\nexport default function Good() { return <Text>good-ok</Text>; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Card.meta.tsx"),
+            "import { View } from \"nsh\";\n\
+             import { FutureBadge } from \"./FutureBadge\";\n\
+             export default function Card() { return <View><FutureBadge /></View>; }\n",
+        )
+        .unwrap();
+        let stage = dir.join("Stage.tsx");
+        std::fs::write(
+            &stage,
+            "export const loaders = {\n\
+               good: () => import(\"./Good.meta.tsx\"),\n\
+               card: () => import(\"./Card.meta.tsx\"),\n\
+             };\n",
+        )
+        .unwrap();
+
+        let opts = HotOptions {
+            entry: stage,
+            allow_design_modules: true,
+            ..Default::default()
+        };
+        let mut cache = HotCache::new().unwrap();
+
+        // 1. FutureBadge.tsx does not exist yet -> isolated via \0nsh-missing: stub.
+        let b1 = cache.bundle_with_options(&opts, &[]).unwrap();
+        let missing_chunk = b1
+            .modules
+            .iter()
+            .find(|m| m.embedded && m.code.contains("[nsh-design-missing-module]"))
+            .expect("expected virtual missing-module stub chunk");
+        assert!(
+            missing_chunk
+                .code
+                .contains("[nsh-design-missing-module] ./FutureBadge (imported by Card.meta.tsx)"),
+            "{}",
+            missing_chunk.code
+        );
+        assert!(
+            missing_chunk.code.contains("FutureBadge"),
+            "{}",
+            missing_chunk.code
+        );
+        assert!(
+            b1.modules
+                .iter()
+                .any(|m| m.id.contains("Good.meta") && m.code.contains("good-ok"))
+        );
+
+        // 2. Create FutureBadge.tsx on disk and rebuild -> resolves to real module.
+        let future_badge = dir.join("FutureBadge.tsx");
+        std::fs::write(
+            &future_badge,
+            "import { Text } from \"nsh\";\n\
+             export function FutureBadge() { return <Text>real-badge-ok</Text>; }\n",
+        )
+        .unwrap();
+        let b2 = cache
+            .bundle_with_options(&opts, std::slice::from_ref(&future_badge))
+            .unwrap();
+        assert!(
+            !b2.modules
+                .iter()
+                .any(|m| m.code.contains("[nsh-design-missing-module]")),
+            "missing-module stub should disappear once FutureBadge.tsx exists"
+        );
+        assert!(
+            b2.modules
+                .iter()
+                .any(|m| m.id.contains("FutureBadge") && m.code.contains("real-badge-ok")),
+            "real FutureBadge chunk should be bundled"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resilient_barrel_reexport_keeps_healthy_siblings_working() {
+        let dir = temp_dir("barrel");
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "BarrelApp" }"#).unwrap();
+        std::fs::write(
+            dir.join("Broken.tsx"),
+            "import { View } from \"nsh\";\nexport function Broken() { return <View><unclosed\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Healthy.tsx"),
+            "import { Text } from \"nsh\";\nexport function Healthy() { return <Text>sibling-ok</Text>; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("index.tsx"),
+            "export { Broken } from \"./Broken\";\nexport { Healthy } from \"./Healthy\";\n",
+        )
+        .unwrap();
+        let stage = dir.join("Stage.tsx");
+        std::fs::write(
+            &stage,
+            "import { Broken, Healthy } from \"./index.tsx\";\nconsole.log(Broken, Healthy);\n",
+        )
+        .unwrap();
+
+        let hot = bundle_hot_with_options(&HotOptions {
+            entry: stage,
+            allow_design_modules: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            hot.modules
+                .iter()
+                .any(|m| m.id.contains("Healthy") && m.code.contains("sibling-ok"))
+        );
+        let broken_mod = hot
+            .modules
+            .iter()
+            .find(|m| m.id.contains("Broken"))
+            .expect("Broken chunk");
+        assert!(
+            broken_mod.code.contains("[nsh-design-compile-error]")
+                && broken_mod.code.contains("const Broken = __nshDesignCompileError")
+                && broken_mod.code.contains("exports.Broken = Broken"),
+            "{}",
+            broken_mod.code
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resilient_never_stubs_entry_files_or_composition_roots() {
+        let dir = temp_dir("entry-protected");
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "EntryProtectedApp" }"#).unwrap();
+
+        // 1. Broken entry Stage.tsx fails hard even with allow_design_modules = true.
+        let stage = dir.join("Stage.tsx");
+        std::fs::write(&stage, "export default function Stage() { return <View><Text>broken\n")
+            .unwrap();
+        let err = bundle_hot_with_options(&HotOptions {
+            entry: stage.clone(),
+            allow_design_modules: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(!err.plain.is_empty());
+
+        // 2. Broken App.design.ts composition root imported by Stage.tsx fails hard.
+        std::fs::write(&stage, "import \"./App.design.ts\";\n").unwrap();
+        std::fs::write(dir.join("App.design.ts"), "export const x = (\n").unwrap();
+        let err = bundle_hot_with_options(&HotOptions {
+            entry: stage.clone(),
+            allow_design_modules: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(err.plain.contains("App.design.ts"), "{}", err.plain);
+
+        // 3. Broken App.ts composition root imported by Stage.tsx fails hard.
+        std::fs::write(&stage, "import \"./App.ts\";\n").unwrap();
+        std::fs::write(dir.join("App.ts"), "export const x = (\n").unwrap();
+        let err = bundle_hot_with_options(&HotOptions {
+            entry: stage,
+            allow_design_modules: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(err.plain.contains("App.ts"), "{}", err.plain);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resilient_strict_safety_gate_fails_fast_when_not_design_hot() {
+        let dir = temp_dir("safety-gate");
+        std::fs::write(dir.join("nsh.json"), r#"{ "name": "StrictGateApp" }"#).unwrap();
+        let stage = dir.join("App.tsx");
+        let ui_sets = vec![tinto_primitives_set()];
+
+        for (label, child_code) in [
+            (
+                "broken JSX",
+                "import { View } from \"nsh\";\nexport default function C() { return <View><Text>unclosed\n",
+            ),
+            (
+                "invalid native export",
+                "import { Stack } from \"tinto/primitives\";\nexport default function C() { return <Stack />;\n}\n",
+            ),
+            (
+                "unresolved relative import",
+                "import { FutureBadge } from \"./FutureBadge\";\nexport default function C() { return FutureBadge(); }\n",
+            ),
+            (
+                "unknown nsh/ builtin",
+                "import { Nope } from \"nsh/nonexistent\";\nexport default function C() { return Nope(); }\n",
+            ),
+        ] {
+            std::fs::write(dir.join("Child.tsx"), child_code).unwrap();
+            std::fs::write(
+                &stage,
+                "export const load = () => import(\"./Child.tsx\");\n",
+            )
+            .unwrap();
+
+            // 1. Hot build with allow_design_modules: false (normal `nsh dev`/`nsh run`) MUST fail.
+            let hot_disallowed = bundle_hot_with_options(&HotOptions {
+                entry: stage.clone(),
+                ui_sets: ui_sets.clone(),
+                allow_design_modules: false,
+                ..Default::default()
+            });
+            assert!(
+                hot_disallowed.is_err(),
+                "{label}: hot build with allow_design_modules=false must fail hard"
+            );
+
+            // 2. Release/prod bundle() with allow_design_modules: false MUST fail.
+            let release = bundle(&BundleOptions {
+                entry: stage.clone(),
+                ui_sets: ui_sets.clone(),
+                allow_design_modules: false,
+                ..Default::default()
+            });
+            assert!(
+                release.is_err(),
+                "{label}: release bundle() must fail hard"
+            );
+
+            // 3. Non-hot bundle() with allow_design_modules: true (`nsh test`) MUST fail.
+            let nsh_test = bundle(&BundleOptions {
+                entry: stage.clone(),
+                ui_sets: ui_sets.clone(),
+                allow_design_modules: true,
+                ..Default::default()
+            });
+            assert!(
+                nsh_test.is_err(),
+                "{label}: non-hot bundle() with allow_design_modules=true (nsh test) must fail hard"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

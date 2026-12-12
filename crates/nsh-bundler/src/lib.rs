@@ -29,6 +29,8 @@ pub mod nshm;
 mod plugin;
 mod props;
 #[cfg(feature = "bundle")]
+mod resilient;
+#[cfg(feature = "bundle")]
 mod split;
 #[cfg(feature = "bundle")]
 mod types;

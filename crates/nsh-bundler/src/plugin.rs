@@ -575,6 +575,99 @@ impl NshPlugin {
         !self.allow_design_modules && self.strict_design_isolation
     }
 
+    /// Per-module fault isolation is enabled ONLY for live design-host hot
+    /// builds (`hot && allow_design_modules`). Release/production builds,
+    /// `nsh run`, and `nsh test` remain 100% fail-fast.
+    fn design_resilient(&self) -> bool {
+        self.hot && self.allow_design_modules
+    }
+
+    /// Whether `path` is the entry module or a root composition-root file
+    /// (`Stage.tsx`, `App.ts`, `App.design.ts`) that must never be stubbed.
+    fn is_protected_entry(&self, path: &Path) -> bool {
+        if path == self.entry || path == self.entry_import {
+            return true;
+        }
+        if let Ok(canon) = dunce::canonicalize(path)
+            && canon == self.entry
+        {
+            return true;
+        }
+        let is_in_root = path
+            .parent()
+            .and_then(|p| dunce::canonicalize(p).ok())
+            .is_some_and(|dir| {
+                dir == self.root
+                    || dir == self.asset_root
+                    || self.entry.parent().is_some_and(|p| dir == p)
+            });
+        if is_in_root
+            && let Some(file) = path.file_name().and_then(|f| f.to_str())
+        {
+            return matches!(
+                file.to_ascii_lowercase().as_str(),
+                "stage.tsx" | "app.ts" | "app.design.ts"
+            );
+        }
+        false
+    }
+
+    /// Returns the importer path if design-mode missing-module isolation
+    /// applies to this import (design-resilient mode, real non-entry importer).
+    fn design_resilient_importer<'a>(&self, importer: Option<&'a str>) -> Option<&'a str> {
+        if !self.design_resilient() {
+            return None;
+        }
+        let imp = importer?;
+        if imp.starts_with('\0') || self.is_protected_entry(Path::new(imp)) {
+            return None;
+        }
+        Some(imp)
+    }
+
+    /// Resolves an unresolvable import from a non-entry module in design mode
+    /// to a deterministic `\0nsh-missing:...` virtual module stub.
+    fn resolve_missing_stub(&self, spec: &str, importer: &str) -> HookResolveIdOutput {
+        let importer_path = Path::new(importer);
+        let importer_rel = self.rel(importer_path);
+        let names = std::fs::read_to_string(importer_path)
+            .map(|src| crate::resilient::scan_named_imports_for(&src, spec))
+            .unwrap_or_default();
+        log::warn!(
+            target: "nsh::build",
+            "[design-resilient] unresolved import `{spec}` from {importer_rel}"
+        );
+        let id = crate::resilient::encode_missing_module_id(spec, &importer_rel, &names);
+        HookResolveIdOutput::from_id(id)
+    }
+
+    /// Emits a fault-isolated ESM error stub for a broken non-entry module in
+    /// design mode and ensures no stale entry remains in `transform_cache`.
+    fn design_compile_error_stub(
+        &self,
+        path: &Path,
+        source: &str,
+        detail: &str,
+    ) -> HookTransformOutput {
+        if let Some(cache) = &self.transform_cache {
+            let mut cache = cache.lock().expect("transform cache lock");
+            cache.entries.remove(path);
+            if let Ok(canon) = dunce::canonicalize(path) {
+                cache.entries.remove(&canon);
+            }
+        }
+        let rel = self.rel(path);
+        let concise = crate::resilient::concise_detail(detail);
+        log::warn!(target: "nsh::build", "[design-resilient] {rel}: {concise}");
+        let exported = crate::resilient::scan_exported_names(source);
+        let stub = crate::resilient::build_compile_error_stub(&rel, &concise, &exported);
+        HookTransformOutput {
+            code: Some(stub),
+            module_type: Some(ModuleType::Js),
+            ..Default::default()
+        }
+    }
+
     fn refuse_design_module(&self, importer: Option<&str>, target: &str) -> anyhow::Error {
         let from = importer
             .map(|i| format!("{}: ", self.rel(Path::new(i))))
@@ -737,6 +830,9 @@ impl Plugin for NshPlugin {
         args: &HookResolveIdArgs<'_>,
     ) -> HookResolveIdReturn {
         let spec = args.specifier;
+        if spec.starts_with(crate::resilient::MISSING_MODULE_ID_PREFIX) {
+            return Ok(Some(HookResolveIdOutput::from_id(spec)));
+        }
         if spec == I18N_MODULE && self.tailwind.i18n.is_some() {
             return Ok(Some(HookResolveIdOutput::from_id(I18N_ID)));
         }
@@ -838,15 +934,30 @@ impl Plugin for NshPlugin {
             )));
         }
         if spec == "solid-js" || spec.starts_with("solid-js/") {
+            if let Some(imp) = self.design_resilient_importer(args.importer) {
+                return Ok(Some(self.resolve_missing_stub(spec, imp)));
+            }
             return Err(self.refuse(format!(
                 "{from}`{spec}` is not part of nsh apps: import signal, computed, effect, batch, untracked, cleanup, context and mount from \"nsh\""
             )));
         }
         // A file a UI set ships (`asset:/@<package>/<path>`).
         if spec.starts_with(set_assets::PREFIX) {
-            return self.resolve_set_asset(spec, &from).map(Some);
+            return match self.resolve_set_asset(spec, &from) {
+                Ok(out) => Ok(Some(out)),
+                Err(err) => {
+                    if let Some(imp) = self.design_resilient_importer(args.importer) {
+                        Ok(Some(self.resolve_missing_stub(spec, imp)))
+                    } else {
+                        Err(err)
+                    }
+                }
+            };
         }
         if spec.starts_with("nsh/") {
+            if let Some(imp) = self.design_resilient_importer(args.importer) {
+                return Ok(Some(self.resolve_missing_stub(spec, imp)));
+            }
             // Named as nsh's modules are, and none of them: name the ones
             // there are.
             let modules: Vec<String> = self.modules.nsh().map(|m| format!("`{m}`")).collect();
@@ -874,11 +985,17 @@ impl Plugin for NshPlugin {
                     .unwrap_or(&self.root);
                 dir.join(file)
             } else {
+                if let Some(imp) = self.design_resilient_importer(args.importer) {
+                    return Ok(Some(self.resolve_missing_stub(spec, imp)));
+                }
                 return Err(self.refuse(format!(
                     "{from}`{spec}`: a `{URL_SUFFIX}` import names its file by a relative path"
                 )));
             };
             if !path.is_file() {
+                if let Some(imp) = self.design_resilient_importer(args.importer) {
+                    return Ok(Some(self.resolve_missing_stub(spec, imp)));
+                }
                 return Err(self.refuse(format!("{from}`{spec}`: no such file")));
             }
             let path = dunce::canonicalize(&path).unwrap_or(path);
@@ -896,6 +1013,9 @@ impl Plugin for NshPlugin {
             || spec.starts_with("@nsh/llrt-types/")
             || spec.starts_with("nsh:")
         {
+            if let Some(imp) = self.design_resilient_importer(args.importer) {
+                return Ok(Some(self.resolve_missing_stub(spec, imp)));
+            }
             return Err(self.refuse(format!("{from}nsh has no module `{spec}`")));
         }
         if self.enforce_design_isolation()
@@ -918,10 +1038,44 @@ impl Plugin for NshPlugin {
             let target = self.rel(Path::new(clean));
             return Err(self.refuse_design_module(args.importer, &target));
         }
+        if !spec.starts_with('\0')
+            && let Some(imp) = self.design_resilient_importer(args.importer)
+        {
+            let resolved = cx
+                .resolve(
+                    spec,
+                    args.importer,
+                    Some(rolldown::plugin::PluginContextResolveOptions {
+                        import_kind: args.kind,
+                        is_entry: args.is_entry,
+                        skip_self: true,
+                        ..Default::default()
+                    }),
+                )
+                .await;
+            let missing = match resolved {
+                Ok(Ok(id)) => id.external.is_external(),
+                Ok(Err(_)) | Err(_) => true,
+            };
+            if missing {
+                return Ok(Some(self.resolve_missing_stub(spec, imp)));
+            }
+        }
         Ok(None)
     }
 
     async fn load(&self, _cx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        if let Some((spec, importer_rel, names)) =
+            crate::resilient::decode_missing_module_id(args.id)
+        {
+            let code =
+                crate::resilient::build_missing_module_stub(&spec, &importer_rel, &names);
+            return Ok(Some(HookLoadOutput {
+                code: code.into(),
+                module_type: Some(ModuleType::Js),
+                ..Default::default()
+            }));
+        }
         if let Some(module) = self.load_set_asset(args.id) {
             return module.map(Some);
         }
@@ -1116,8 +1270,16 @@ impl Plugin for NshPlugin {
                     ModuleType::Ts => SourceType::ts(),
                     _ => SourceType::mjs(),
                 };
-                crate::compile::check_module(source_type, args.code, &self.modules)
-                    .map_err(|detail| self.fail(path, &detail))?;
+                if let Err(detail) =
+                    crate::compile::check_module(source_type, args.code, &self.modules)
+                {
+                    if self.design_resilient() && !self.is_protected_entry(path) {
+                        return Ok(Some(
+                            self.design_compile_error_stub(path, args.code, &detail),
+                        ));
+                    }
+                    return Err(self.fail(path, &detail));
+                }
             }
             return Ok(None);
         }
@@ -1157,14 +1319,23 @@ impl Plugin for NshPlugin {
         }
         // `import.meta.glob` calls become literal imports first.
         let mut searched = Vec::new();
-        let globbed = crate::glob::expand(
+        let globbed = match crate::glob::expand(
             args.code,
             source_type,
             path,
             &self.asset_root,
             &mut searched,
-        )
-        .map_err(|detail| self.fail(path, &detail))?;
+        ) {
+            Ok(globbed) => globbed,
+            Err(detail) => {
+                if self.design_resilient() && !self.is_protected_entry(path) {
+                    return Ok(Some(
+                        self.design_compile_error_stub(path, args.code, &detail),
+                    ));
+                }
+                return Err(self.fail(path, &detail));
+            }
+        };
         let uses_glob = !searched.is_empty();
         self.globs.lock().expect("globs lock").extend(searched);
         let rel = self.rel(path);
@@ -1183,7 +1354,7 @@ impl Plugin for NshPlugin {
                 hot_key: hot_key.as_deref(),
             },
         };
-        let compiled = compile_native(
+        let compiled = match compile_native(
             path,
             source_type,
             globbed.as_deref().unwrap_or(args.code),
@@ -1193,8 +1364,17 @@ impl Plugin for NshPlugin {
             &self.modules,
             // A JSX module's classes, checked on its one parse.
             jsx_module.then_some(&self.tailwind.theme),
-        )
-        .map_err(|detail| self.fail(path, &detail))?;
+        ) {
+            Ok(compiled) => compiled,
+            Err(detail) => {
+                if self.design_resilient() && !self.is_protected_entry(path) {
+                    return Ok(Some(
+                        self.design_compile_error_stub(path, args.code, &detail),
+                    ));
+                }
+                return Err(self.fail(path, &detail));
+            }
+        };
         if let (Some((coverage, path)), Some(specifier)) = (covered, specifier) {
             coverage.add(specifier, &path, &points);
         }
