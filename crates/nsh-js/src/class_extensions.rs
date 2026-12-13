@@ -431,3 +431,100 @@ fn a_host_given_two_sets_adding_one_name_to_a_class_refuses_to_start() {
         )
     );
 }
+
+#[test]
+fn dynamic_js_class_extension_attaches_to_native_class_with_this_and_callback() {
+    let mut dyn_ext = Registry::ui_set("test/ext-dyn");
+    dyn_ext.js_class_extension(
+        "Builder",
+        "addCustom",
+        "function(fn) { this.addStorage(); return fn(42); }",
+    );
+    let host = host(vec![app_set(), i18n_set(), dyn_ext]);
+    let shown = run(
+        &host,
+        r#"
+        const d = Object.getOwnPropertyDescriptor(Builder.prototype, "addCustom");
+        show([typeof d.value, d.writable, d.configurable, d.enumerable].join(" "));
+        const b = new Builder();
+        show(String(b.addCustom((x) => x + 1)));
+        show(b.services);
+        show(String(Builder.make().addCustom((x) => x * 2)));
+        // Existing static extension still works alongside dynamic JS extensions.
+        show(b.addI18n().services);
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        shown,
+        [
+            "function true true false",
+            "43",
+            "storage",
+            "84",
+            "storage,i18n:en"
+        ]
+    );
+}
+
+#[test]
+fn dynamic_js_class_extension_rejects_duplicate_and_member_collisions() {
+    // 1. Two sets registering conflicting dynamic JS extensions panic when starting the host.
+    let mut ext_a = Registry::ui_set("test/ext-dyn-a");
+    ext_a.js_class_extension("Builder", "addCustom", "function() { return 1; }");
+    let mut ext_b = Registry::ui_set("test/ext-dyn-b");
+    ext_b.js_class_extension("Builder", "addCustom", "function() { return 2; }");
+    let sets = vec![app_set(), ext_a.clone(), ext_b];
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _ = Host::with_options(HostOptions {
+            ui_sets: sets,
+            ..HostOptions::default()
+        });
+    }))
+    .expect_err("conflicting dynamic JS class extensions panic");
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default();
+    assert!(
+        message.contains("dynamic JS class extensions") && message.contains("`addCustom`"),
+        "{message}"
+    );
+
+    // 2. Dynamic JS extension colliding with a static #[class_extension] panics on host start.
+    let mut clash_static = Registry::ui_set("test/ext-dyn-static-clash");
+    clash_static.js_class_extension("Builder", "addI18n", "function() { return this; }");
+    let sets = vec![app_set(), i18n_set(), clash_static];
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _ = Host::with_options(HostOptions {
+            ui_sets: sets,
+            ..HostOptions::default()
+        });
+    }))
+    .expect_err("dynamic JS extension colliding with static extension panics");
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default();
+    assert!(message.contains("`addI18n`"), "{message}");
+
+    // 3. Dynamic JS extension colliding with the class's own member fails deterministically.
+    let mut clash_own = Registry::ui_set("test/ext-dyn-own-clash");
+    clash_own.js_class_extension("Builder", "addStorage", "function() { return this; }");
+    let err = run(&host(vec![app_set(), clash_own]), "new Builder();").unwrap_err();
+    assert!(
+        err.contains("Builder.addStorage") && err.contains("clashes with a member"),
+        "{err}"
+    );
+
+    // 4. Non-function fn_source fails with a TypeError.
+    let mut bad_fn = Registry::ui_set("test/ext-dyn-nonfn");
+    bad_fn.js_class_extension("Builder", "addBroken", "123");
+    let err = run(&host(vec![app_set(), bad_fn]), "new Builder();").unwrap_err();
+    assert!(
+        err.contains("Builder.addBroken") && err.contains("did not evaluate to a function"),
+        "{err}"
+    );
+}
