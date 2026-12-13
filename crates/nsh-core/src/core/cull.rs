@@ -551,6 +551,7 @@ impl<M: TextEngine> Core<M> {
                 }
             };
             let mut last_created_rank0 = 0u32;
+            let mut all_absolute_parent: Option<bool> = None;
             for &(start, end) in &ranges[..range_count] {
                 let mut next_anchor: Option<Option<usize>> = None;
                 let mut i = start;
@@ -654,6 +655,22 @@ impl<M: TextEngine> Core<M> {
                         || near
                         || self.never_culled(child);
                     if !shows {
+                        // A container whose rendered children are all
+                        // `Position::Absolute` leaves pending in-flow
+                        // `Op::Placeholder` children stacked at `y = 0`.
+                        // Once scrolled past the top of the container, their
+                        // bogus in-flow frames never meet `window`; ask for
+                        // their rows immediately instead of stranding them.
+                        if c.placeholder
+                            && !c.row_asked
+                            && *all_absolute_parent
+                                .get_or_insert_with(|| self.all_rendered_children_absolute(parent))
+                        {
+                            if let Some(owner) = settle_owner {
+                                settle_candidates.insert(owner, false);
+                            }
+                            self.ask_row(child);
+                        }
                         continue;
                     }
                     if self.nodes[child as usize].placeholder {
@@ -801,6 +818,12 @@ impl<M: TextEngine> Core<M> {
     /// Whether `parent`'s children form a monotonic [`Column`] along
     /// `scroll_horizontal` (or the perpendicular axis if not).
     fn find_column(&self, parent: Key, scroll_horizontal: bool) -> Column {
+        // An all-absolute container with pending in-flow placeholders cannot
+        // be pruned by monotonic frame order: its placeholders sit at `y = 0`
+        // regardless of where their rendered absolute rows will land.
+        if !self.placeholders.is_empty() && self.all_rendered_children_absolute(parent) {
+            return Column::Walked;
+        }
         if let Some(col) = self.find_column_axis(parent, scroll_horizontal) {
             return col;
         }
@@ -1449,6 +1472,30 @@ impl<M: TextEngine> Core<M> {
                 (height / count as f32).round(),
             )
         })
+    }
+
+    /// Whether `parent` has at least one rendered `Position::Absolute` child
+    /// and zero in-flow rendered children.
+    ///
+    /// Normal in-flow containers return `false` on their first rendered child.
+    fn all_rendered_children_absolute(&self, parent: Key) -> bool {
+        let mut has_absolute = false;
+        for &child in &self.nodes[parent as usize].children {
+            let node = &self.nodes[child as usize];
+            if node.placeholder || node.decoration || node.is_layout_root() || node.is_overlay() {
+                continue;
+            }
+            let Some(layout) = node.layout else { continue };
+            if self.layout.displays_none(layout) {
+                continue;
+            }
+            if self.layout.style(layout).position == Position::Absolute {
+                has_absolute = true;
+            } else {
+                return false;
+            }
+        }
+        has_absolute
     }
 }
 

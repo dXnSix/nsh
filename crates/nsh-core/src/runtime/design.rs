@@ -2454,6 +2454,11 @@ pub(crate) mod layers {
                 node.test_id.hash(&mut hasher);
                 node.text.hash(&mut hasher);
                 node.place.as_ref().map(|p| &p.name).hash(&mut hasher);
+                if let Some(given) = &node.given {
+                    given.slot.hash(&mut hasher);
+                    given.renderer.hash(&mut hasher);
+                    given.render_key.hash(&mut hasher);
+                }
                 let page = node.page.unwrap_or(node.frame.origin);
                 for value in [
                     page.x,
@@ -2594,7 +2599,7 @@ pub(crate) mod layers {
                 }
                 let source = facts.get(&node.id).and_then(|f| f.source.as_ref());
                 let page = node.page.unwrap_or(node.frame.origin);
-                out.push(json!({
+                let mut layer = json!({
                     "id": u64::from(node.id),
                     "parent": layer_parent,
                     "kind": match node.component {
@@ -2615,7 +2620,16 @@ pub(crate) mod layers {
                     "overridden": source.is_some_and(|s| wanted.contains(&key(s))),
                     "slot": node.given.as_ref().and_then(|g| g.slot.as_deref()),
                     "place": node.place.as_ref().map(|p| &*p.name),
-                }));
+                });
+                if let Some(given) = node.given.as_ref().filter(|g| g.renderer)
+                    && let Some(obj) = layer.as_object_mut()
+                {
+                    obj.insert("renderer".to_owned(), Value::Bool(true));
+                    if let Some(render_key) = given.render_key.as_deref() {
+                        obj.insert("renderKey".to_owned(), Value::String(render_key.to_owned()));
+                    }
+                }
+                out.push(layer);
             }
             out
         }
@@ -2897,6 +2911,140 @@ pub(crate) mod layers {
                 assert_eq!(modules, vec!["src/Card.tsx"]);
                 assert_eq!(tree_calls.load(Ordering::SeqCst), 2);
                 assert_eq!(facts_calls.load(Ordering::SeqCst), 2);
+            }
+
+            #[test]
+            fn design_layers_emit_renderer_metadata_and_omit_on_static_slots() {
+                use crate::inspect::{DevGiven, DevPlace};
+
+                let bounds = Bounds::new(
+                    point(Points(0.0), Points(0.0)),
+                    size(Points(100.0), Points(40.0)),
+                );
+                let node = |id: NodeId, parent: Option<NodeId>, children: Vec<NodeId>| DevNode {
+                    id,
+                    kind: "view",
+                    parent,
+                    children,
+                    component: None,
+                    given: None,
+                    place: None,
+                    class: None,
+                    test_id: None,
+                    text: None,
+                    frame: bounds,
+                    page: Some(point(Points(0.0), Points(0.0))),
+                    flags: DevFlags::default(),
+                };
+
+                let root = node(1, None, vec![2]);
+                let mut host = node(2, Some(1), vec![4, 6, 8, 9, 10]);
+                host.component = Some(Arc::from("DataTable"));
+                host.flags.host = true;
+
+                // Renderer callback holder with label (Contract A).
+                let mut cell_holder = node(4, Some(2), vec![]);
+                cell_holder.given = Some(DevGiven {
+                    host: 2,
+                    slot: Some(Arc::from("renderCell")),
+                    renderer: true,
+                    render_key: Some(Arc::from("Row 1 · Title")),
+                });
+
+                // Renderer callback holder without render_key.
+                let mut unkeyed_renderer = node(6, Some(2), vec![]);
+                unkeyed_renderer.given = Some(DevGiven {
+                    host: 2,
+                    slot: Some(Arc::from("renderEmpty")),
+                    renderer: true,
+                    render_key: None,
+                });
+
+                // Static named slot holder.
+                let mut static_slot = node(8, Some(2), vec![]);
+                static_slot.given = Some(DevGiven {
+                    host: 2,
+                    slot: Some(Arc::from("header")),
+                    renderer: false,
+                    render_key: None,
+                });
+
+                // Static `<Slot>` marker drawn by the host's own view (odd id).
+                let mut slot_marker = node(9, Some(2), vec![]);
+                slot_marker.place = Some(DevPlace {
+                    name: Arc::from("footer"),
+                    of: Some(2),
+                });
+
+                // Plain JSX child of the host.
+                let mut jsx_child = node(10, Some(2), vec![]);
+                jsx_child.given = Some(DevGiven {
+                    host: 2,
+                    slot: None,
+                    renderer: false,
+                    render_key: None,
+                });
+
+                let tree = DevTree {
+                    root: 1,
+                    nodes: vec![
+                        root,
+                        host,
+                        cell_holder,
+                        unkeyed_renderer,
+                        static_slot,
+                        slot_marker,
+                        jsx_child,
+                    ],
+                };
+
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                let (layers, _, _) = rt
+                    .block_on(window_with(
+                        1,
+                        None,
+                        move || {
+                            let tree = tree.clone();
+                            async move { tree }
+                        },
+                        |_ids| async { HashMap::new() },
+                        |_nodes, _facts| async { false },
+                    ))
+                    .expect("root exists");
+
+                let by_id = |id: u64| {
+                    layers
+                        .iter()
+                        .find(|l| l["id"] == id)
+                        .unwrap_or_else(|| panic!("missing layer {id}"))
+                };
+
+                let cell = by_id(4);
+                assert_eq!(cell["slot"], "renderCell");
+                assert_eq!(cell["renderer"], true);
+                assert_eq!(cell["renderKey"], "Row 1 · Title");
+
+                let unkeyed = by_id(6);
+                assert_eq!(unkeyed["slot"], "renderEmpty");
+                assert_eq!(unkeyed["renderer"], true);
+                assert!(unkeyed.get("renderKey").is_none());
+
+                let header = by_id(8);
+                assert_eq!(header["slot"], "header");
+                assert!(header.get("renderer").is_none());
+                assert!(header.get("renderKey").is_none());
+
+                let marker = by_id(9);
+                assert_eq!(marker["place"], "footer");
+                assert!(marker.get("renderer").is_none());
+                assert!(marker.get("renderKey").is_none());
+
+                let plain = by_id(10);
+                assert!(plain["slot"].is_null());
+                assert!(plain.get("renderer").is_none());
+                assert!(plain.get("renderKey").is_none());
             }
         }
     }

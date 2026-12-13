@@ -1579,27 +1579,56 @@ fn cell(
         // renders the new row into it. A row whose fields change renders
         // again though its cell's text stays: the app's function reads its
         // row past that text.
-        let key: SharedString = format!("cell:{}", next_cell_key()).into();
+        //
+        // In design mode, append a human-readable `Row N · <Column>` label
+        // after U+001E so dev tools / Studio can label cells while keeping
+        // the `cell:<id>` prefix unique across duplicate column titles.
+        let cell_id = next_cell_key();
+        let stable_key: SharedString = format!("cell:{cell_id}").into();
         Renderer::render_into(el, move || {
             let render = props.render_cell.get()?;
             let (row, def) = (row.get()?, def.get()?);
-            let value = {
+            let in_design = design_mode();
+            let (value, col_label) = {
                 render_dt.data_rev.get();
+                if in_design {
+                    render_dt.layout_rev.get();
+                }
                 let st = render_dt.st.borrow();
-                DataTableCell {
+                let col = st.defs.get(def)?;
+                let col_label = in_design.then(|| {
+                    col.title
+                        .as_ref()
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or(&col.key)
+                        .clone()
+                });
+                let value = DataTableCell {
                     row: row as u32,
                     column: def as u32,
-                    key: st.defs.get(def)?.key.clone(),
+                    key: col.key.clone(),
                     text: SharedString::default(),
                     selected: matches!(st.selection, Selection::Row(r) if r == row)
                         || st.selection == Selection::Cell(row, def),
+                };
+                (value, col_label)
+            };
+            let key = match col_label {
+                Some(label) if !label.is_empty() => {
+                    SharedString::from(format!("cell:{cell_id}\u{1e}Row {} · {label}", row + 1))
                 }
+                Some(_) => SharedString::from(format!(
+                    "cell:{cell_id}\u{1e}Row {} · Col {}",
+                    row + 1,
+                    def + 1
+                )),
+                None => stable_key.clone(),
             };
             let value = DataTableCell {
                 text: render_dt.cell_text(row, def),
                 ..value
             };
-            Some((render, key.clone(), value, row_hash.get()))
+            Some((render, key, value, row_hash.get()))
         })
         .into_element()
     } else {
@@ -2104,19 +2133,26 @@ fn title_content(
         if custom {
             dynamic(move || {
                 let render = props.render_header_cell.get()?;
+                let title = dt.title(def);
+                let col_key = dt.st.borrow().defs.get(def)?.key.clone();
+                let label = if !title.is_empty() {
+                    title.as_str()
+                } else {
+                    col_key.as_str()
+                };
+                let render_key = if design_mode() && !label.is_empty() {
+                    format!("head:{def}\u{1e}{label}")
+                } else {
+                    format!("head:{def}")
+                };
                 let value = DataTableHeaderCell {
                     column: def as u32,
-                    key: dt.st.borrow().defs.get(def)?.key.clone(),
-                    title: dt.title(def),
+                    key: col_key,
+                    title,
                     sort: sorted.get(),
                     selected: selected.get(),
                 };
-                Some(
-                    render
-                        .render(format!("head:{def}"), value)
-                        .flex_1()
-                        .min_w(px(0.0)),
-                )
+                Some(render.render(render_key, value).flex_1().min_w(px(0.0)))
             })
             .into_element()
         } else {

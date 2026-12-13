@@ -94,6 +94,13 @@ pub struct DevGiven {
     /// slot's or the rows' holder (the glue's node, not the app's), or what
     /// a render function rendered. `None` for a JSX child.
     pub slot: Option<Arc<str>>,
+    /// `true` when the node holds the output of a `PropKind::Renderer`
+    /// callback (such as `DataTable`'s `renderCell`), `false` for static
+    /// named slots, rows holders, and JSX children.
+    pub renderer: bool,
+    /// Optional human-readable key/label for a renderer callback holder
+    /// (e.g. `"Row 1 · Title"` for `DataTable` cells).
+    pub render_key: Option<Arc<str>>,
 }
 
 /// What the host of a slot marker component marks
