@@ -1048,6 +1048,10 @@ pub(crate) fn install(cx: &Ctx<'_>, table: *const ModuleTable) {
     assert!(cx.store_userdata(ModuleTablePtr(table)).is_ok());
 }
 
+/// Internal C-string-safe specifier prefix for the native backing C module of a
+/// hybrid UI set that provides both native Rust exports and `Registry::js_module_source`.
+const NATIVE_BACKING_PREFIX: &str = "__nsh_native__:";
+
 pub(crate) struct Resolver;
 impl rquickjs::loader::Resolver for Resolver {
     fn resolve<'js>(
@@ -1057,6 +1061,9 @@ impl rquickjs::loader::Resolver for Resolver {
         name: &str,
         _attributes: Option<rquickjs::loader::ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
+        if name.starts_with(NATIVE_BACKING_PREFIX) {
+            return Ok(name.to_owned());
+        }
         if let Some(name) = crate::standard::normalize(name) {
             return Ok(name.to_owned());
         }
@@ -1104,12 +1111,16 @@ impl rquickjs::loader::Loader for Loader {
         // Framework typed registries own their native exports, including
         // standard names migrated from handwritten adapters. LLRT providers
         // remain on their original ModuleDef path in this same VM.
+        let lookup_name = name.strip_prefix(NATIVE_BACKING_PREFIX).unwrap_or(name);
         let registered = cx
             .userdata::<ModuleTablePtr>()
             // SAFETY: `install`'s owner (the VM state or the bytecode
             // compiler) keeps the table alive while the context loads.
-            .is_some_and(|table| unsafe { (&*table.0).exports(name).is_some() });
-        if !registered && let Some(name) = crate::standard::normalize(name) {
+            .is_some_and(|table| unsafe { (&*table.0).exports(lookup_name).is_some() });
+        if !registered
+            && !name.starts_with(NATIVE_BACKING_PREFIX)
+            && let Some(name) = crate::standard::normalize(name)
+        {
             return crate::standard::load(cx, name);
         }
         // SAFETY: the thunk uses this live context's registered table and
@@ -1155,11 +1166,43 @@ unsafe extern "C" fn load(
     // one `install` registered for this context.
     let (cname, table) = unsafe { (CStr::from_ptr(name), &*(opaque as *const ModuleTable)) };
     let name_str = cname.to_str().ok();
+    if let Some(base) = name_str.and_then(|n| n.strip_prefix(NATIVE_BACKING_PREFIX)) {
+        let Some(exports) = table.export_names(base) else {
+            // SAFETY: throws on a live context; `%s` keeps the name literal.
+            unsafe {
+                qjs::JS_ThrowReferenceError(
+                    cx,
+                    c"could not load native backing module '%s'".as_ptr(),
+                    name,
+                )
+            };
+            return std::ptr::null_mut();
+        };
+        // SAFETY: a new C module declaring the native exports of `base` (set by `init`).
+        return unsafe { new_c_module(cx, name, &exports) };
+    }
     let exports = name_str.and_then(|n| table.export_names(n));
     let has_native_exports = exports.as_ref().is_some_and(|e| !e.is_empty());
-    if !has_native_exports && let Some(source) = name_str.and_then(|n| table.module_js_source(n)) {
+    if let Some(n) = name_str
+        && let Some(source) = table.module_js_source(n)
+    {
+        let full_source = if has_native_exports {
+            let backing = format!("{NATIVE_BACKING_PREFIX}{n}");
+            let has_default = exports
+                .as_ref()
+                .is_some_and(|e| e.iter().any(|export| export == "default"));
+            if has_default && !source.contains("export default") {
+                format!(
+                    "export * from {backing:?};\nexport {{ default }} from {backing:?};\n{source}"
+                )
+            } else {
+                format!("export * from {backing:?};\n{source}")
+            }
+        } else {
+            source.to_owned()
+        };
         // SAFETY: a live context; `source` is trusted as the host's Registry API requires.
-        return unsafe { compile_chunk(cx, name, ChunkCode::Source(source.to_owned())) };
+        return unsafe { compile_chunk(cx, name, ChunkCode::Source(full_source)) };
     }
     // Taken first: compiling it loads its imports, here again.
     let chunk = match (&exports, name_str) {
@@ -1188,12 +1231,25 @@ unsafe extern "C" fn load(
         return std::ptr::null_mut();
     };
     // SAFETY: a new C module declaring its exports (set by `init`).
+    unsafe { new_c_module(cx, name, &exports) }
+}
+
+/// Allocates a native C module declaring `exports` (populated lazily by `init`).
+///
+/// # Safety
+///
+/// `cx` is live and `name` is a NUL-terminated C string.
+unsafe fn new_c_module(
+    cx: *mut JsContext,
+    name: *const c_char,
+    exports: &[String],
+) -> *mut qjs::JSModuleDef {
     unsafe {
         let m = qjs::JS_NewCModule(cx, name, Some(init));
         if m.is_null() {
             return m;
         }
-        for export in &exports {
+        for export in exports {
             let export = CString::new(export.as_str()).unwrap_or_default();
             qjs::JS_AddModuleExport(cx, m, export.as_ptr());
         }
@@ -1263,8 +1319,12 @@ unsafe extern "C" fn init(cx: *mut JsContext, m: *mut qjs::JSModuleDef) -> c_int
             return -1;
         }
         let state = crate::state::state(cx);
-        let module_name = CStr::from_ptr(name).to_string_lossy().into_owned();
+        let raw_name = CStr::from_ptr(name).to_string_lossy().into_owned();
         qjs::JS_FreeCString(cx, name);
+        let module_name = raw_name
+            .strip_prefix(NATIVE_BACKING_PREFIX)
+            .unwrap_or(&raw_name)
+            .to_owned();
         let Some(exports) = (*state).modules.exports(&module_name) else {
             return -1;
         };
@@ -1669,6 +1729,108 @@ mod tests {
                 )
                 .unwrap()
             );
+        }
+    }
+
+    #[test]
+    fn hybrid_native_and_dynamic_js_module_exports_both_in_source_and_bytecode() {
+        use nsh_core::{
+            element::description::{ExportDescription, ExportKind, SetDescription},
+            prelude::*,
+        };
+
+        /// A native Rust class exported by a hybrid UI set.
+        #[class]
+        struct HybridCounter {
+            value: i64,
+        }
+
+        #[class]
+        impl HybridCounter {
+            /// Creates a counter starting at `start`.
+            pub(crate) fn new(start: i64) -> Self {
+                Self { value: start }
+            }
+
+            /// Adds `delta` and returns the updated value.
+            pub(crate) fn add(&mut self, delta: i64) -> i64 {
+                self.value += delta;
+                self.value
+            }
+        }
+
+        let mut helper = Registry::ui_set("test/hybrid-helper");
+        helper.js_module_source(
+            "export class SharedHelper { static tag() { return 'from-helper'; } }",
+        );
+
+        let mut hybrid = Registry::ui_set("test/hybrid-mod");
+        hybrid
+            .class::<HybridCounter>()
+            .js_class_extension(
+                "HybridCounter",
+                "doubleAdd",
+                "function(n) { return this.add(n * 2); }",
+            )
+            .js_module_source(
+                r#"
+                export const EXTRA = 42;
+                export { SharedHelper } from "test/hybrid-helper";
+                "#,
+            );
+
+        let entry = r#"
+            import { HybridCounter, EXTRA, SharedHelper } from "test/hybrid-mod";
+            import { SharedHelper as DirectHelper } from "test/hybrid-helper";
+            const c = new HybridCounter(10);
+            globalThis.sum = c.add(5);
+            globalThis.doubled = c.doubleAdd(3);
+            globalThis.extra = EXTRA;
+            globalThis.tag = SharedHelper.tag();
+            globalThis.sameHelper = SharedHelper === DirectHelper;
+        "#;
+
+        let check = "globalThis.sum === 15 && globalThis.doubled === 21 && globalThis.extra === 42 && globalThis.tag === 'from-helper' && globalThis.sameHelper === true";
+
+        // 1. Raw JS source execution.
+        let host = crate::Host::with_options(crate::HostOptions {
+            ui_sets: vec![helper.clone(), hybrid.clone()],
+            ..crate::HostOptions::default()
+        })
+        .unwrap();
+        host.eval_source(entry).unwrap();
+        assert!(host.eval_script("check", check).unwrap());
+
+        // 2. Compiled bytecode (.nshc) linking against SetDescription exports.
+        let mut helper_desc = SetDescription::of(&helper).unwrap();
+        helper_desc.exports = vec![ExportDescription {
+            name: "SharedHelper".to_owned(),
+            kind: ExportKind::Class,
+        }];
+        let mut hybrid_desc = SetDescription::of(&hybrid).unwrap();
+        hybrid_desc.exports.push(ExportDescription {
+            name: "EXTRA".to_owned(),
+            kind: ExportKind::Value,
+        });
+        hybrid_desc.exports.push(ExportDescription {
+            name: "SharedHelper".to_owned(),
+            kind: ExportKind::Class,
+        });
+
+        for strip in [crate::Strip::Nothing, crate::Strip::All] {
+            let bytecode = crate::compile_bytecode_with(
+                entry,
+                strip,
+                &[helper_desc.clone(), hybrid_desc.clone()],
+            )
+            .unwrap();
+            let host = crate::Host::with_options(crate::HostOptions {
+                ui_sets: vec![helper.clone(), hybrid.clone()],
+                ..crate::HostOptions::default()
+            })
+            .unwrap();
+            host.eval_bytecode(&bytecode).unwrap();
+            assert!(host.eval_script("check", check).unwrap());
         }
     }
 }
