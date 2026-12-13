@@ -82,6 +82,11 @@ pub trait Host {
     fn initialize(&self, services: Services) -> Result<(), String>;
     /// Take operations queued by completed JavaScript calls.
     fn take_ops(&self, out: &mut Vec<Op>);
+    /// Whether completed JavaScript calls have operations queued for
+    /// [`Host::take_ops`].
+    fn has_ops(&self) -> bool {
+        false
+    }
     /// Deliver a native input event.
     fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload);
     /// Deliver typed Rust results, component events and render requests.
@@ -388,6 +393,9 @@ impl Script {
     }
     pub(crate) fn take_ops(&self, out: &mut Vec<Op>) {
         self.0.take_ops(out);
+    }
+    pub(crate) fn has_ops(&self) -> bool {
+        self.0.has_ops()
     }
     pub(crate) fn run_posted(&self) {
         self.0.run_posted();

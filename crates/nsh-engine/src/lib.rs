@@ -4929,6 +4929,7 @@ impl<M: TextEngine> State<M> {
         !self.events.is_empty()
             || self.core.has_due_answers()
             || script.is_some_and(Script::has_posted)
+            || script.is_some_and(Script::has_ops)
     }
 
     /// Asks the platform for a frame when JS or a component's task waits
@@ -5184,6 +5185,10 @@ impl<M: TextEngine> State<M> {
             let host = self.host_requests();
             // Posts the ops queued (in program order) run in another round.
             let posted = script.is_some_and(Script::has_posted);
+            // Ops enqueued synchronously by JS callbacks (such as `JsSignal::set`
+            // invoked from Rust effects during `core.apply`) must also drain in
+            // this turn instead of waiting for an unrelated future turn.
+            let pending_ops = script.is_some_and(Script::has_ops);
             // New tokens (the app's theme, the embedding app's) reach what
             // read them in JS, whose ops come in another round.
             let retheme = match script {
@@ -5234,6 +5239,7 @@ impl<M: TextEngine> State<M> {
             if self.binds.is_empty()
                 && self.events.is_empty()
                 && !posted
+                && !pending_ops
                 && !retheme
                 && !remodifiers
                 && !reappear

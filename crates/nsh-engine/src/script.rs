@@ -496,6 +496,10 @@ mod imp {
             }
         }
 
+        pub(crate) fn has_ops(&self) -> bool {
+            self.host.has_ops() || self.exit_requested.get()
+        }
+
         pub(crate) fn run_posted(&self) {
             self.host.run_posted();
         }
@@ -705,6 +709,10 @@ mod stub {
         }
 
         pub(crate) fn take_ops(&self, _: &mut Vec<Op>) {
+            match *self {}
+        }
+
+        pub(crate) fn has_ops(&self) -> bool {
             match *self {}
         }
 

@@ -78,6 +78,9 @@ impl Host for Runtime {
     fn take_ops(&self, out: &mut Vec<Op>) {
         out.append(&mut self.bindings.ops.borrow_mut());
     }
+    fn has_ops(&self) -> bool {
+        !self.bindings.ops.borrow().is_empty()
+    }
     fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload) {
         self.event(
             "event",

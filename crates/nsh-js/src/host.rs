@@ -960,6 +960,13 @@ impl Host {
         );
     }
 
+    /// Whether JS has ops or node/animation releases queued for [`Host::take_ops`].
+    pub fn has_ops(&self) -> bool {
+        !self.shared.ops.borrow().is_empty()
+            || !self.shared.releases.borrow().is_empty()
+            || !self.shared.animation_releases.borrow().is_empty()
+    }
+
     /// Sets native system permissions and the app-specific trusted data directory.
     /// Process and file access require explicit grants, including in standalone apps.
     pub fn set_system_access(
