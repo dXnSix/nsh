@@ -960,6 +960,13 @@ impl Host {
         );
     }
 
+    /// Whether JS has ops or node/animation releases queued for [`Host::take_ops`].
+    pub fn has_ops(&self) -> bool {
+        !self.shared.ops.borrow().is_empty()
+            || !self.shared.releases.borrow().is_empty()
+            || !self.shared.animation_releases.borrow().is_empty()
+    }
+
     /// Sets native system permissions and the app-specific trusted data directory.
     /// Process and file access require explicit grants, including in standalone apps.
     pub fn set_system_access(
@@ -1393,6 +1400,17 @@ impl Host {
         self.guarded(Phase::Call, || {
             self.cx.with(|cx| {
                 crate::env::set_tokens(cx.as_raw().as_ptr(), tokens);
+            });
+            self.run_jobs();
+        });
+    }
+
+    /// Publishes the surface's active theme modifiers to JS (`themeModifiers()`
+    /// / `themeModifier()` of `nsh`).
+    pub fn set_modifiers(&self, modifiers: nsh_core::element::ScopeModifiers) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                crate::env::set_modifiers(cx.as_raw().as_ptr(), modifiers);
             });
             self.run_jobs();
         });

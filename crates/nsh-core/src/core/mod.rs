@@ -8146,7 +8146,7 @@ impl<M: TextEngine> Core<M> {
         ) && let Some(list) = self.nodes[key as usize].list.as_mut().filter(|l| l.parent)
         {
             list.ignored |= match prop {
-                Prop::Scroll(ScrollProp::RefreshIndicator(None)) => 0,
+                Prop::Scroll(ScrollProp::RefreshIndicator(None) | ScrollProp::Enabled(true)) => 0,
                 Prop::Scroll(ScrollProp::RefreshIndicator(Some(_))) | Prop::PullValue(Some(_)) => {
                     list::ignored::REFRESH
                 }
@@ -8251,6 +8251,7 @@ impl<M: TextEngine> Core<M> {
                     let zoomed = scroll.behavior.zooms();
                     let b = &mut scroll.behavior;
                     match prop {
+                        ScrollProp::Enabled(on) => b.enabled = on,
                         ScrollProp::Paging(on) => b.paging = on,
                         ScrollProp::SnapInterval(v) => b.snap_interval = v.max(Points::ZERO),
                         ScrollProp::SnapOffsets(v) => b.snap_offsets = v,
@@ -8630,6 +8631,10 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::UiTokens(tokens) => {
                 self.set_tokens(tokens);
+                return Ok(());
+            }
+            Prop::UiModifiers(modifiers) => {
+                self.set_modifiers(modifiers);
                 return Ok(());
             }
             Prop::SnapToWindowMargin(margin) => {

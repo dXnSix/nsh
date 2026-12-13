@@ -50,6 +50,12 @@ pub(crate) struct Ambient {
     /// [`super::ThemeScope`] ([`token`], [`super::TokenKey::get`]),
     /// set when that token's value changes.
     token_signals: FxHashMap<Box<str>, Signal<()>>,
+    /// The surface's active DTCG theme modifiers ([`surface_modifiers`],
+    /// [`set_surface_modifiers`]).
+    modifiers: Option<Signal<super::ScopeModifiers>>,
+    /// A signal per modifier name read via [`active_modifier`] outside a
+    /// [`super::ThemeScope`], notified only when that modifier's value changes.
+    modifier_signals: FxHashMap<Box<str>, Signal<()>>,
     globals: FxHashMap<TypeId, Box<dyn Any>>,
     /// The insets of the screens or modals components are on, by host.
     insets: FxHashMap<NodeId, Signal<EdgeInsets>>,
@@ -122,6 +128,10 @@ struct EnvSignals {
     accent_color: Memo<Option<AdaptiveColor>>,
     font_scale: Memo<f32>,
     reduce_motion: Memo<bool>,
+    high_contrast: Memo<bool>,
+    bold_text: Memo<bool>,
+    invert_colors: Memo<bool>,
+    system_gesture_insets: Memo<EdgeInsets>,
     screen_reader: Memo<bool>,
     rtl: Memo<bool>,
     pixel_ratio: Memo<f32>,
@@ -171,6 +181,10 @@ impl EnvSignals {
                 accent_color: part!(accent_color),
                 font_scale: part!(font_scale),
                 reduce_motion: part!(reduce_motion),
+                high_contrast: part!(high_contrast),
+                bold_text: part!(bold_text),
+                invert_colors: part!(invert_colors),
+                system_gesture_insets: part!(system_gesture_insets),
                 screen_reader: part!(screen_reader),
                 rtl: part!(rtl),
                 pixel_ratio: part!(pixel_ratio),
@@ -340,6 +354,12 @@ impl super::Runtime {
         });
     }
 
+    /// The surface's active theme modifiers now: what read them runs again.
+    pub(crate) fn set_modifiers(&self, modifiers: super::ScopeModifiers) {
+        let _entered = self.enter();
+        update_ambient_modifiers(modifiers);
+    }
+
     /// The hosts whose insets components read.
     pub(crate) fn inset_hosts(&self) -> Vec<NodeId> {
         let _entered = self.enter();
@@ -405,6 +425,7 @@ fn write_theme(action: Action) {
         let prop = match action {
             Action::Appearance(appearance) => crate::Prop::Appearance(appearance),
             Action::SetTokens(tokens) => crate::Prop::UiTokens(tokens),
+            Action::SetModifiers(modifiers) => crate::Prop::UiModifiers(modifiers),
             action => return act(action),
         };
         calls.push_op(crate::Op::SetProp {
@@ -506,6 +527,27 @@ pub fn font_scale() -> f32 {
 /// The user asked for less motion (TS: `reduceMotion()`).
 pub fn reduce_motion() -> bool {
     env(|e| e.reduce_motion)
+}
+
+/// The user asked for higher visual contrast (TS: `highContrast()`).
+pub fn high_contrast() -> bool {
+    env(|e| e.high_contrast)
+}
+
+/// The user asked for bolder text (TS: `boldText()`).
+pub fn bold_text() -> bool {
+    env(|e| e.bold_text)
+}
+
+/// The user enabled display color inversion (TS: `invertColors()`).
+pub fn invert_colors() -> bool {
+    env(|e| e.invert_colors)
+}
+
+/// Insets reserved for OS edge swipe / navigation gestures (TS:
+/// `systemGestureInsets()`).
+pub fn system_gesture_insets() -> EdgeInsets {
+    env(|e| e.system_gesture_insets)
 }
 
 /// A screen reader runs (TS: `screenReaderEnabled()`).
@@ -852,6 +894,107 @@ fn update_ambient_tokens(tokens: Arc<super::ResolvedTokens>, changed: Option<&[S
             signal.set(());
         }
     });
+}
+
+/// Returns or lazily initializes the reactive signal holding surface-level
+/// [`super::ScopeModifiers`].
+fn surface_modifiers_signal() -> Signal<super::ScopeModifiers> {
+    if let Some(signal) = with_data(|d| d.ambient.modifiers) {
+        return signal;
+    }
+    let signal = Owner::detached().run(|| super::signal(super::ScopeModifiers::default()));
+    with_data(|d| d.ambient.modifiers = Some(signal));
+    signal
+}
+
+/// The surface's active theme modifiers, whatever [`super::ThemeScope`] is
+/// around. Reading subscribes to surface-level modifier updates.
+pub fn surface_modifiers() -> super::ScopeModifiers {
+    surface_modifiers_signal().get()
+}
+
+/// [`surface_modifiers`], subscribing to nothing.
+fn surface_modifiers_untracked() -> super::ScopeModifiers {
+    with_data(|d| d.ambient.modifiers)
+        .map(|signal| signal.get_untracked())
+        .unwrap_or_default()
+}
+
+/// Subscribes what runs to the signal of modifier `name` at the surface level.
+fn track_modifier(name: &str) {
+    let signal = match with_data(|d| d.ambient.modifier_signals.get(name).copied()) {
+        Some(signal) => signal,
+        None => {
+            let signal = Owner::detached().run(|| signal_with((), SignalEquals::Never));
+            with_data(|d| d.ambient.modifier_signals.insert(name.into(), signal));
+            signal
+        }
+    };
+    signal.with(|_| ());
+}
+
+/// Updates the ambient surface modifiers signal and any per-key modifier
+/// signals whose value changed.
+fn update_ambient_modifiers(modifiers: super::ScopeModifiers) {
+    let old = surface_modifiers_untracked();
+    if old == modifiers {
+        return;
+    }
+    let signal = surface_modifiers_signal();
+    super::batch(|| {
+        signal.set(modifiers.clone());
+        let changed: Vec<Signal<()>> = with_data(|d| {
+            d.ambient
+                .modifier_signals
+                .iter()
+                .filter(|(name, _)| old.get(name) != modifiers.get(name))
+                .map(|(_, sig)| *sig)
+                .collect()
+        });
+        for sig in changed {
+            sig.set(());
+        }
+    });
+}
+
+/// Sets the surface's active theme modifiers, notifying reactive readers of
+/// [`surface_modifiers`], [`active_modifiers`], [`active_modifier`], enclosing
+/// [`super::ThemeScope`]s, and JS `themeModifiers()` / `themeModifier()`.
+pub fn set_surface_modifiers(modifiers: super::ScopeModifiers) {
+    if let Some(executor) = try_executor() {
+        update_ambient_modifiers(modifiers.clone());
+        executor.act(Action::SetModifiers(modifiers));
+        return;
+    }
+    if let Some(calls) = super::engine_thread::in_call() {
+        calls.push_op(crate::Op::SetProp {
+            id: crate::ROOT_ID,
+            prop: crate::Prop::UiModifiers(modifiers),
+        });
+        return;
+    }
+    if super::reactive::try_with_data(|_| ()).is_some() {
+        update_ambient_modifiers(modifiers);
+        return;
+    }
+    act(Action::SetModifiers(modifiers));
+}
+
+/// The effective active theme modifiers where read (TS: `themeModifiers()`):
+/// the nearest [`super::ThemeScope`]'s merged modifiers, else the surface's.
+pub fn active_modifiers() -> super::ScopeModifiers {
+    super::theme_scope::ScopeActiveModifiers::nearest().unwrap_or_else(surface_modifiers)
+}
+
+/// The active context for modifier `name` where read (TS:
+/// `themeModifier(name)`): the nearest [`super::ThemeScope`]'s merged value,
+/// else the surface's. Outside a scope, subscribes only to `name`.
+pub fn active_modifier(name: &str) -> Option<String> {
+    if let Some(scope) = super::theme_scope::ScopeActiveModifiers::nearest() {
+        return scope.get(name).map(str::to_owned);
+    }
+    track_modifier(name);
+    surface_modifiers_untracked().get(name).map(str::to_owned)
 }
 
 /// The width of `text` on one line in `font` (the CSS `font` shorthand; an

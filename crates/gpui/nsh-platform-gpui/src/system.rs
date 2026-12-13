@@ -159,6 +159,8 @@ fn with_watched<R>(key: u64, f: impl FnOnce(&mut Watched) -> R) -> Option<R> {
 struct Settings {
     font_scale: f32,
     reduce_motion: bool,
+    high_contrast: bool,
+    invert_colors: bool,
     rtl: bool,
     screen_reader: bool,
     locale: Locale,
@@ -424,6 +426,10 @@ fn update(surface: &Surface) {
     env.locale_settings = settings.locale_settings;
     env.font_scale = settings.font_scale;
     env.reduce_motion = settings.reduce_motion;
+    env.high_contrast = settings.high_contrast;
+    env.bold_text = false;
+    env.invert_colors = settings.invert_colors;
+    env.system_gesture_insets = Edges::default();
     env.rtl = settings.rtl;
     env.screen_reader = settings.screen_reader;
     env.os_version = settings.os_version;
@@ -639,6 +645,8 @@ mod os {
         Settings {
             font_scale: desktop.font_scale,
             reduce_motion: desktop.reduce_motion,
+            high_contrast: false,
+            invert_colors: false,
             rtl: rtl_language(locale.as_str()),
             screen_reader: desktop.screen_reader,
             locale,
@@ -842,6 +850,8 @@ mod tv {
         Settings {
             font_scale: 1.0,
             reduce_motion: false,
+            high_contrast: false,
+            invert_colors: false,
             rtl: rtl_language(locale.as_str()),
             screen_reader: false,
             locale,
@@ -979,6 +989,12 @@ mod os {
             )),
             // Animation effects off is Windows' reduce motion.
             reduce_motion: spi_bool(SPI_GETCLIENTAREAANIMATION) == Some(false),
+            high_contrast: spi_high_contrast(),
+            invert_colors: reg_dword("Software\\Microsoft\\ColorFiltering", "Active") == Some(1)
+                && matches!(
+                    reg_dword("Software\\Microsoft\\ColorFiltering", "FilterType"),
+                    Some(1 | 2)
+                ),
             rtl: ui_language().is_some_and(|l| rtl_language(&l)),
             screen_reader: spi_bool(SPI_GETSCREENREADER) == Some(true),
             locale,
@@ -1168,6 +1184,32 @@ mod os {
         (ok != 0).then_some(value != 0)
     }
 
+    fn spi_high_contrast() -> bool {
+        #[repr(C)]
+        struct HighContrastW {
+            cb_size: u32,
+            dw_flags: u32,
+            lpsz_default_scheme: *mut u16,
+        }
+        const SPI_GETHIGHCONTRAST: u32 = 0x0042;
+        const HCF_HIGHCONTRASTON: u32 = 0x0001;
+        let mut hc = HighContrastW {
+            cb_size: std::mem::size_of::<HighContrastW>() as u32,
+            dw_flags: 0,
+            lpsz_default_scheme: std::ptr::null_mut(),
+        };
+        // SAFETY: `cb_size` is initialized as `SPI_GETHIGHCONTRAST` requires.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETHIGHCONTRAST,
+                hc.cb_size,
+                (&mut hc as *mut HighContrastW).cast(),
+                0,
+            )
+        };
+        ok != 0 && (hc.dw_flags & HCF_HIGHCONTRASTON) != 0
+    }
+
     /// The user's regional format (`de-DE`), if the system has one.
     fn user_locale_name() -> Option<String> {
         let mut buf = [0u16; 85];
@@ -1286,6 +1328,8 @@ mod os {
         Settings {
             font_scale: 1.0,
             reduce_motion: universal_access(c"reduceMotion"),
+            high_contrast: universal_access(c"increaseContrast"),
+            invert_colors: universal_access(c"whiteOnBlack"),
             rtl: rtl_language(locale.as_str()),
             screen_reader: universal_access(c"voiceOverOnOffKey"),
             locale,

@@ -496,6 +496,10 @@ mod imp {
             }
         }
 
+        pub(crate) fn has_ops(&self) -> bool {
+            self.host.has_ops() || self.exit_requested.get()
+        }
+
         pub(crate) fn run_posted(&self) {
             self.host.run_posted();
         }
@@ -546,6 +550,10 @@ mod imp {
 
         pub(crate) fn set_tokens(&self, tokens: Arc<nsh_core::element::Tokens>) {
             self.host.set_tokens(tokens);
+        }
+
+        pub(crate) fn set_modifiers(&self, modifiers: nsh_core::element::ScopeModifiers) {
+            self.host.set_modifiers(modifiers);
         }
 
         pub(crate) fn set_appearance(&self, appearance: nsh_core::platform::Appearance) -> bool {
@@ -704,6 +712,10 @@ mod stub {
             match *self {}
         }
 
+        pub(crate) fn has_ops(&self) -> bool {
+            match *self {}
+        }
+
         pub(crate) fn run_posted(&self) {
             match *self {}
         }
@@ -753,6 +765,10 @@ mod stub {
         }
 
         pub(crate) fn set_tokens(&self, _: Arc<nsh_core::element::Tokens>) {
+            match *self {}
+        }
+
+        pub(crate) fn set_modifiers(&self, _: nsh_core::element::ScopeModifiers) {
             match *self {}
         }
 

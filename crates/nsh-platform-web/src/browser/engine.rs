@@ -78,6 +78,9 @@ impl Host for Runtime {
     fn take_ops(&self, out: &mut Vec<Op>) {
         out.append(&mut self.bindings.ops.borrow_mut());
     }
+    fn has_ops(&self) -> bool {
+        !self.bindings.ops.borrow().is_empty()
+    }
     fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload) {
         self.event(
             "event",
@@ -391,7 +394,10 @@ pub(super) fn environment_data(e: &Environment) -> serde_json::Value {
         "keyboard":{"height":e.keyboard_height.0,"duration":e.keyboard_duration},
         "colorScheme":if e.color_scheme==nsh_engine::ColorScheme::Dark {"dark"}else{"light"},
         "accentColor":e.accent_color.map(|c| serde_json::json!({"light":c.light.to_hex(),"dark":c.dark.to_hex()})),
-        "fontScale":e.font_scale,"rtl":e.rtl,"reduceMotion":e.reduce_motion,"pixelRatio":e.pixel_ratio,
+        "fontScale":e.font_scale,"rtl":e.rtl,"reduceMotion":e.reduce_motion,
+        "highContrast":e.high_contrast,"boldText":e.bold_text,"invertColors":e.invert_colors,
+        "systemGestureInsets":{"top":e.system_gesture_insets.top.0,"right":e.system_gesture_insets.right.0,"bottom":e.system_gesture_insets.bottom.0,"left":e.system_gesture_insets.left.0},
+        "pixelRatio":e.pixel_ratio,
         "screenReader":e.screen_reader,"locale":e.locale.as_str(),"host":e.host,"lifecycle":e.lifecycle.name(),
         "shaders":e.shaders,"wakeCount":e.wake_count,
         "network":{

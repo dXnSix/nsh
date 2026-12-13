@@ -35,6 +35,11 @@ pub trait ScopeTokenResolver: Send + Sync + 'static {
         base: &Arc<ResolvedTokens>,
         modifiers: &[(String, String)],
     ) -> Arc<ResolvedTokens>;
+
+    /// Optional color-scheme derivation when modifiers include a color-mode axis.
+    fn appearance_for(&self, _modifiers: &[(String, String)]) -> Option<ColorScheme> {
+        None
+    }
 }
 
 /// Sized wrapper around `Arc<dyn ScopeTokenResolver>` for storage in
@@ -107,6 +112,17 @@ pub(crate) fn resolve_scoped_tokens(
     resolver.resolve_scope(base, &pairs)
 }
 
+/// Resolves the [`ColorScheme`] implied by `modifiers` via the registered
+/// [`ScopeTokenResolver::appearance_for`], if any.
+pub fn resolve_scope_appearance(modifiers: &ScopeModifiers) -> Option<ColorScheme> {
+    if modifiers.0.is_empty() {
+        return None;
+    }
+    let resolver = scope_token_resolver()?;
+    let pairs = modifiers.to_pairs();
+    resolver.appearance_for(&pairs)
+}
+
 impl ResolvedTokens {
     /// Resolves the tokens a [`ThemeScope`] with optional `modifiers` picks
     /// and optional direct `tokens` override draws with inside `self`.
@@ -159,6 +175,56 @@ impl ScopeModifiers {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    /// Returns whether no modifier contexts are selected.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Returns the number of modifier picks.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Looks up the active context for modifier `name`.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(k, _)| &**k == name)
+            .map(|(_, v)| &**v)
+    }
+
+    /// Iterates over `(modifier, context)` pairs.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(k, v)| (&**k, &**v))
+    }
+
+    /// Merges `overrides` on top of `self`: keys present in `overrides` replace
+    /// inherited values; omitted keys are inherited from `self`.
+    #[must_use]
+    pub fn merge(&self, overrides: &ScopeModifiers) -> ScopeModifiers {
+        if overrides.0.is_empty() {
+            return self.clone();
+        }
+        let mut picks: Vec<(Box<str>, Box<str>)> =
+            Vec::with_capacity(self.0.len() + overrides.0.len());
+        for (name, ctx) in self.0.iter() {
+            if let Some(existing) = picks.iter_mut().find(|(k, _)| *k == *name) {
+                existing.1 = ctx.clone();
+            } else {
+                picks.push((name.clone(), ctx.clone()));
+            }
+        }
+        for (name, ctx) in overrides.0.iter() {
+            if let Some(existing) = picks.iter_mut().find(|(k, _)| *k == *name) {
+                existing.1 = ctx.clone();
+            } else {
+                picks.push((name.clone(), ctx.clone()));
+            }
+        }
+        ScopeModifiers(picks.into())
     }
 }
 
@@ -315,6 +381,23 @@ impl ScopeTokens {
     }
 }
 
+/// The effective DTCG modifiers of the nearest [`ThemeScope`] (merging
+/// ancestor scopes and surface root modifiers), for code reading
+/// [`super::active_modifiers`] / [`super::active_modifier`].
+#[derive(Clone, Copy)]
+pub(crate) struct ScopeActiveModifiers(Memo<ScopeModifiers>);
+
+impl ScopeActiveModifiers {
+    /// The nearest scope's effective modifiers, if a scope is around the
+    /// current owner. Reading them subscribes.
+    pub(crate) fn nearest() -> Option<ScopeModifiers> {
+        if !with_data(|d| d.ambient.scoped()) {
+            return None;
+        }
+        use_context::<ScopeActiveModifiers>().map(|scope| scope.0.get())
+    }
+}
+
 /// A view that shows itself and everything in it in an appearance of its
 /// own, with scoped modifier overrides (resolved via [`ScopeTokenResolver`]),
 /// or with direct [`ResolvedTokens`] overrides, whatever the surface shows.
@@ -323,14 +406,28 @@ impl ScopeTokens {
 pub fn ThemeScope(props: ThemeScopeProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let outer = use_context::<ScopeAppearance>();
     let appearance = props.appearance;
-    let dark = computed(move || match appearance.get() {
+    let modifiers = props.modifiers;
+    let effective_appearance = computed(move || {
+        appearance
+            .get()
+            .or_else(|| modifiers.get().as_ref().and_then(resolve_scope_appearance))
+    });
+    let dark = computed(move || match effective_appearance.get() {
         Some(ColorScheme::Dark) => true,
         Some(ColorScheme::Light) => false,
         None => outer.map_or_else(super::ambient::surface_dark, |scope| scope.0.get()),
     });
+    let parent_modifiers = use_context::<ScopeActiveModifiers>();
+    let effective_modifiers = computed(move || {
+        let base =
+            parent_modifiers.map_or_else(super::ambient::surface_modifiers, |scope| scope.0.get());
+        match modifiers.get() {
+            Some(own) if !own.is_empty() => base.merge(&own),
+            _ => base,
+        }
+    });
     let around = use_context::<ScopeTokens>();
     let direct = props.tokens;
-    let modifiers = props.modifiers;
     let own = computed(move || {
         let (direct, modifiers) = (direct.get(), modifiers.get());
         if direct.is_none() && modifiers.is_none() {
@@ -351,13 +448,14 @@ pub fn ThemeScope(props: ThemeScopeProps, _cx: Scope<NoEvent>) -> impl IntoEleme
     with_data(|d| d.ambient.set_scoped());
     provide_context(ScopeAppearance(dark));
     provide_context(ScopeTokens(tokens));
+    provide_context(ScopeActiveModifiers(effective_modifiers));
     let mut scope = view();
     scope.node().bind_attr(
         move || own.get(),
         |attrs, tokens| attrs.rare_mut().scope_tokens = tokens,
     );
     scope.node().bind_attr(
-        move || appearance.get(),
+        move || effective_appearance.get(),
         |attrs, appearance| {
             attrs.rare_mut().appearance = match appearance {
                 Some(ColorScheme::Dark) => Appearance::Dark,
@@ -429,5 +527,151 @@ mod tests {
         assert!(Arc::ptr_eq(&direct, &override_tokens));
 
         set_scope_token_resolver(None);
+    }
+
+    #[test]
+    fn scope_modifiers_merge_inherits_and_overrides() {
+        let base = ScopeModifiers::new([("colorMode", "light"), ("density", "comfortable")]);
+        let child = ScopeModifiers::new([("density", "compact"), ("accent", "sky")]);
+        let merged = base.merge(&child);
+        assert_eq!(merged.get("colorMode"), Some("light"));
+        assert_eq!(merged.get("density"), Some("compact"));
+        assert_eq!(merged.get("accent"), Some("sky"));
+        assert_eq!(merged.len(), 3);
+    }
+
+    #[test]
+    fn scope_token_resolver_appearance_for_default_and_custom() {
+        let mods = ScopeModifiers::new([("colorMode", "dark")]);
+
+        // Default trait method returns None.
+        set_scope_token_resolver(Some(Arc::new(AccentResolver)));
+        assert_eq!(resolve_scope_appearance(&mods), None);
+
+        struct ModeResolver;
+        impl ScopeTokenResolver for ModeResolver {
+            fn resolve_scope(
+                &self,
+                base: &Arc<ResolvedTokens>,
+                _modifiers: &[(String, String)],
+            ) -> Arc<ResolvedTokens> {
+                Arc::clone(base)
+            }
+
+            fn appearance_for(&self, modifiers: &[(String, String)]) -> Option<ColorScheme> {
+                modifiers
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == "colorMode")
+                    .and_then(|(_, v)| match v.as_str() {
+                        "dark" => Some(ColorScheme::Dark),
+                        "light" => Some(ColorScheme::Light),
+                        _ => None,
+                    })
+            }
+        }
+
+        set_scope_token_resolver(Some(Arc::new(ModeResolver)));
+        assert_eq!(resolve_scope_appearance(&mods), Some(ColorScheme::Dark));
+        assert_eq!(
+            resolve_scope_appearance(&ScopeModifiers::new([("density", "compact")])),
+            None
+        );
+        set_scope_token_resolver(None);
+    }
+
+    #[test]
+    fn nested_theme_scope_inherits_and_overrides_modifiers_reactively() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use crate::element::{
+            Runtime, active_modifier, active_modifiers, create_root, effect, set_surface_modifiers,
+            signal, surface_modifiers,
+        };
+
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        runtime.set_environment(crate::element::Environment::default());
+        set_surface_modifiers(ScopeModifiers::new([
+            ("colorMode", "light"),
+            ("density", "comfortable"),
+            ("os", "macos"),
+        ]));
+
+        let root_density_runs = Rc::new(Cell::new(0u32));
+        let root_density_value = Rc::new(RefCell::new(None::<String>));
+        let outer_mods = Rc::new(RefCell::new(ScopeModifiers::default()));
+        let inner_mods = Rc::new(RefCell::new(ScopeModifiers::default()));
+        let inner_density = signal(ScopeModifiers::new([("density", "compact")]));
+
+        let _root = create_root(|| {
+            // Surface-level granular subscription to `density`.
+            let runs = Rc::clone(&root_density_runs);
+            let value = Rc::clone(&root_density_value);
+            effect(move || {
+                runs.set(runs.get() + 1);
+                *value.borrow_mut() = active_modifier("density");
+            });
+
+            // Outer scope overrides `colorMode`, inherits `density` and `os`.
+            let _outer = create_root(|| {
+                let outer_base = computed(move || {
+                    surface_modifiers().merge(&ScopeModifiers::new([("colorMode", "dark")]))
+                });
+                with_data(|d| d.ambient.set_scoped());
+                provide_context(ScopeActiveModifiers(outer_base));
+
+                let out_ref = Rc::clone(&outer_mods);
+                effect(move || {
+                    *out_ref.borrow_mut() = active_modifiers();
+                });
+
+                // Inner scope overrides `density` reactively and adds `accent`,
+                // inheriting `colorMode: dark` from outer and `os: macos` from surface.
+                let _inner = create_root(|| {
+                    let parent = use_context::<ScopeActiveModifiers>();
+                    let merged = computed(move || {
+                        let base = parent.map_or_else(surface_modifiers, |s| s.0.get());
+                        base.merge(&inner_density.get())
+                    });
+                    provide_context(ScopeActiveModifiers(merged));
+                    let in_ref = Rc::clone(&inner_mods);
+                    effect(move || {
+                        *in_ref.borrow_mut() = active_modifiers();
+                    });
+                });
+            });
+        });
+
+        assert_eq!(root_density_runs.get(), 1);
+        assert_eq!(root_density_value.borrow().as_deref(), Some("comfortable"));
+        assert_eq!(outer_mods.borrow().get("colorMode"), Some("dark"));
+        assert_eq!(outer_mods.borrow().get("density"), Some("comfortable"));
+        assert_eq!(outer_mods.borrow().get("os"), Some("macos"));
+        assert_eq!(inner_mods.borrow().get("colorMode"), Some("dark"));
+        assert_eq!(inner_mods.borrow().get("density"), Some("compact"));
+        assert_eq!(inner_mods.borrow().get("os"), Some("macos"));
+
+        // Changing an unrelated surface modifier (`os`) does NOT re-run the
+        // granular `active_modifier("density")` subscriber at the root, while
+        // both nested scopes see the new inherited `os` value.
+        set_surface_modifiers(ScopeModifiers::new([
+            ("colorMode", "light"),
+            ("density", "comfortable"),
+            ("os", "windows"),
+        ]));
+        assert_eq!(root_density_runs.get(), 1);
+        assert_eq!(outer_mods.borrow().get("os"), Some("windows"));
+        assert_eq!(inner_mods.borrow().get("os"), Some("windows"));
+
+        // Updating the inner scope's reactive modifier signal updates only the inner scope.
+        inner_density.set(ScopeModifiers::new([
+            ("density", "spacious"),
+            ("accent", "sky"),
+        ]));
+        assert_eq!(outer_mods.borrow().get("density"), Some("comfortable"));
+        assert_eq!(inner_mods.borrow().get("density"), Some("spacious"));
+        assert_eq!(inner_mods.borrow().get("accent"), Some("sky"));
     }
 }

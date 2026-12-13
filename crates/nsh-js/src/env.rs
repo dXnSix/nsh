@@ -46,6 +46,10 @@ enum Part {
     FontScale,
     ScreenReader,
     ReduceMotion,
+    HighContrast,
+    BoldText,
+    InvertColors,
+    SystemGestureInsets,
     PixelRatio,
     TitleBar,
     Locale,
@@ -64,7 +68,7 @@ enum Part {
     InputModality,
 }
 
-const PARTS: usize = 24;
+const PARTS: usize = 28;
 
 /// The environment's part of a context's state.
 pub(crate) struct Env {
@@ -82,9 +86,15 @@ pub(crate) struct Env {
     /// renders ([`provide_scope_tokens`]), as [`Env::scope_key`] names its
     /// appearance.
     scope_tokens_key: Cell<JsValue>,
+    /// What names a `ThemeScope`'s merged DTCG modifiers in the context of what
+    /// it renders ([`provide_scope_modifiers`]).
+    scope_modifiers_key: Cell<JsValue>,
     /// The tokens each live `ThemeScope` draws with, by its slot
     /// ([`new_scope_slot`]); `None`: a free slot, or not made yet.
     scope_tokens: RefCell<Vec<Option<Arc<Tokens>>>>,
+    /// The merged effective modifiers each live `ThemeScope` provides, by its
+    /// slot (`(version, modifiers)`).
+    scope_modifiers: RefCell<Vec<Option<(u32, ScopeModifiers)>>>,
     /// Set on every change of the surface's tokens, for the scopes: a
     /// scope's tokens are made over all of them, whichever `token()` reads
     /// by name. Made with the first scope.
@@ -94,6 +104,16 @@ pub(crate) struct Env {
     /// Counts the times a scope's tokens were made: its memo's value is new
     /// each time, so what read `token()` in it runs again.
     scope_versions: Cell<u32>,
+    /// Counts the times a scope's effective modifiers changed.
+    scope_modifiers_versions: Cell<u32>,
+    /// Surface-level active theme modifiers ([`set_modifiers`]).
+    surface_modifiers: RefCell<ScopeModifiers>,
+    /// Reactive signal bumped when [`Env::surface_modifiers`] changes.
+    surface_modifiers_signal: Cell<JsValue>,
+    surface_modifiers_version: Cell<u32>,
+    /// Per-modifier signals for granular `themeModifier(name)` tracking at the
+    /// surface level.
+    modifier_signals: RefCell<FxHashMap<Box<str>, JsValue>>,
     /// The app's appearance (`nsh.json`, `setColorScheme`, Rust's
     /// `set_color_scheme`).
     appearance: Cell<Appearance>,
@@ -195,10 +215,17 @@ impl Default for Env {
             accessors: std::array::from_fn(|_| Cell::new(UNDEFINED)),
             scope_key: Cell::new(UNDEFINED),
             scope_tokens_key: Cell::new(UNDEFINED),
+            scope_modifiers_key: Cell::new(UNDEFINED),
             scope_tokens: RefCell::default(),
+            scope_modifiers: RefCell::default(),
             scopes_signal: Cell::new(UNDEFINED),
             scope_free: RefCell::default(),
             scope_versions: Cell::new(0),
+            scope_modifiers_versions: Cell::new(0),
+            surface_modifiers: RefCell::default(),
+            surface_modifiers_signal: Cell::new(UNDEFINED),
+            surface_modifiers_version: Cell::new(0),
+            modifier_signals: RefCell::default(),
             appearance: Cell::new(Appearance::System),
             appearance_in_call: Cell::new(None),
             insets: Cell::new(UNDEFINED),
@@ -298,7 +325,12 @@ impl Env {
             qjs::JS_FreeValue(raw, self.insets.replace(UNDEFINED));
             qjs::JS_FreeValue(raw, self.scope_key.replace(UNDEFINED));
             qjs::JS_FreeValue(raw, self.scope_tokens_key.replace(UNDEFINED));
+            qjs::JS_FreeValue(raw, self.scope_modifiers_key.replace(UNDEFINED));
             qjs::JS_FreeValue(raw, self.scopes_signal.replace(UNDEFINED));
+            qjs::JS_FreeValue(raw, self.surface_modifiers_signal.replace(UNDEFINED));
+            for (_, signal) in self.modifier_signals.get_mut().drain() {
+                qjs::JS_FreeValue(raw, signal);
+            }
             qjs::JS_FreeValue(raw, self.tokens_signal.replace(UNDEFINED));
             qjs::JS_FreeValue(raw, self.shape_signal.replace(UNDEFINED));
             qjs::JS_FreeValue(raw, self.overflow_signal.replace(UNDEFINED));
@@ -347,6 +379,8 @@ pub(crate) fn init(cx: *mut JsContext) {
     e.tokens_signal.set(reactive::new_signal(cx, number(0.0)));
     e.shape_signal.set(reactive::new_signal(cx, number(0.0)));
     e.overflow_signal.set(reactive::new_signal(cx, number(0.0)));
+    e.surface_modifiers_signal
+        .set(reactive::new_signal(cx, number(0.0)));
 }
 
 /// How many names no theme has get a signal of their own
@@ -361,6 +395,135 @@ const TOKEN_SIGNALS: usize = 1024;
 pub(crate) fn set_tokens(cx: *mut JsContext, tokens: Arc<Tokens>) {
     install(cx, tokens);
 }
+
+/// Takes in the surface's active theme modifiers: what read `themeModifiers()`
+/// or `themeModifier(name)` for a changed modifier runs again.
+pub(crate) fn set_modifiers(cx: *mut JsContext, modifiers: ScopeModifiers) {
+    let e = env(cx);
+    let old = e.surface_modifiers.replace(modifiers.clone());
+    if old == modifiers {
+        return;
+    }
+    let version = e.surface_modifiers_version.get().wrapping_add(1);
+    e.surface_modifiers_version.set(version);
+    let changed: Vec<JsValue> = {
+        let signals = e.modifier_signals.borrow();
+        signals
+            .iter()
+            .filter(|(name, _)| old.get(name) != modifiers.get(name))
+            .map(|(_, sig)| *sig)
+            .collect()
+    };
+    reactive::batch_with(cx, || {
+        reactive::set_signal(cx, e.surface_modifiers_signal.get(), number(version as f32));
+        for signal in changed {
+            reactive::set_signal(cx, signal, number(version as f32));
+        }
+    });
+}
+
+/// The per-modifier signal for `name` (borrowed) at the surface level.
+fn modifier_signal(cx: *mut JsContext, e: &Env, name: &str) -> JsValue {
+    if let Some(signal) = e.modifier_signals.borrow().get(name) {
+        return *signal;
+    }
+    if e.modifier_signals.borrow().len() >= TOKEN_SIGNALS {
+        return e.surface_modifiers_signal.get();
+    }
+    let signal = reactive::new_signal(cx, number(e.surface_modifiers_version.get() as f32));
+    e.modifier_signals.borrow_mut().insert(name.into(), signal);
+    signal
+}
+
+/// Converts `modifiers` into a plain JS object `{ [modifier]: context }`.
+fn scope_modifiers_to_js(cx: *mut JsContext, modifiers: &ScopeModifiers) -> JsValue {
+    // SAFETY: creates a fresh object and populates own string properties.
+    unsafe {
+        let obj = qjs::JS_NewObject(cx);
+        for (name, value) in modifiers.iter() {
+            let Ok(cname) = std::ffi::CString::new(name) else {
+                continue;
+            };
+            qjs::JS_SetPropertyStr(cx, obj, cname.as_ptr(), string(cx, value));
+        }
+        obj
+    }
+}
+
+/// `themeModifiers()`: the effective active theme modifiers at this point in
+/// the component tree (nearest `ThemeScope` merged over ancestors and surface
+/// root), reactive.
+unsafe extern "C" fn theme_modifiers(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+) -> JsValue {
+    let e = env(cx);
+    let scoped = match scope_modifiers(cx) {
+        Ok(scoped) => scoped,
+        Err(exception) => return exception,
+    };
+    let mods = match scoped {
+        Some(mods) => mods,
+        None => {
+            reactive::track(cx, e.surface_modifiers_signal.get());
+            e.surface_modifiers.borrow().clone()
+        }
+    };
+    scope_modifiers_to_js(cx, &mods)
+}
+
+/// `themeModifier(name)`: the active context for modifier `name` at this point
+/// in the component tree (nearest `ThemeScope` merged over ancestors and
+/// surface root), or `undefined` when unset. Reactive.
+unsafe extern "C" fn theme_modifier(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let name = crate::dom::string_arg(cx, arg(argc, argv, 0));
+    let e = env(cx);
+    let scoped = match scope_modifiers(cx) {
+        Ok(scoped) => scoped,
+        Err(exception) => return exception,
+    };
+    if let Some(mods) = scoped {
+        return match name.as_deref().and_then(|n| mods.get(n)) {
+            Some(v) => string(cx, v),
+            None => UNDEFINED,
+        };
+    }
+    let Some(name) = name else {
+        return UNDEFINED;
+    };
+    reactive::track(cx, modifier_signal(cx, e, &name));
+    match e.surface_modifiers.borrow().get(&name) {
+        Some(v) => string(cx, v),
+        None => UNDEFINED,
+    }
+}
+
+/// `themeModifiers` of `nsh`.
+pub(crate) const THEME_MODIFIERS_EXPORT: crate::modules::Item = (
+    "themeModifiers",
+    Export::Function(theme_modifiers, 0),
+    Ts::function(
+        "The effective active DTCG theme modifier contexts at this point in the\ntree (nearest `ThemeScope` merged over ancestors and the surface root),\nreactive.",
+        &["(): Readonly<Record<string, string>>"],
+    ),
+);
+
+/// `themeModifier` of `nsh`.
+pub(crate) const THEME_MODIFIER_EXPORT: crate::modules::Item = (
+    "themeModifier",
+    Export::Function(theme_modifier, 1),
+    Ts::function(
+        "The active context for DTCG theme modifier `name` at this point in the\ntree (nearest `ThemeScope` merged over ancestors and the surface root),\nor `undefined` when unset. Reactive.",
+        &["(name: string): string | undefined"],
+    ),
+);
 
 /// Makes `tokens` what `token()` reads: what read a token whose value
 /// changed runs again, once however many of the tokens it read changed.
@@ -803,8 +966,33 @@ pub(crate) fn provide_scope_tokens(cx: *mut JsContext, accessor: JsValue) {
     reactive::provide(cx, e.scope_tokens_key.get(), accessor);
 }
 
-/// A slot for a new `ThemeScope`'s tokens ([`free_scope_slot`] gives it
-/// back).
+/// The accessor of the merged DTCG modifiers the nearest `ThemeScope` around
+/// the current owner provides (owned), if there is one.
+pub(crate) fn scope_modifiers_accessor(cx: *mut JsContext) -> Option<JsValue> {
+    let key = env(cx).scope_modifiers_key.get();
+    // SAFETY: a value the environment owns.
+    if unsafe { qjs::JS_IsUndefined(key) } {
+        return None;
+    }
+    reactive::lookup(cx, key)
+}
+
+/// What the current owner makes from now on is in a `ThemeScope` providing the
+/// merged DTCG modifiers `accessor` (borrowed: [`make_scope_modifiers`]'s memo)
+/// names.
+pub(crate) fn provide_scope_modifiers(cx: *mut JsContext, accessor: JsValue) {
+    let e = env(cx);
+    // SAFETY: a new object the environment keeps, as the scopes' key.
+    unsafe {
+        if qjs::JS_IsUndefined(e.scope_modifiers_key.get()) {
+            e.scope_modifiers_key.set(qjs::JS_NewObject(cx));
+        }
+    }
+    reactive::provide(cx, e.scope_modifiers_key.get(), accessor);
+}
+
+/// A slot for a new `ThemeScope`'s tokens and modifiers ([`free_scope_slot`]
+/// gives it back).
 pub(crate) fn new_scope_slot(cx: *mut JsContext) -> usize {
     let e = env(cx);
     // SAFETY: a value the environment owns; the signal borrows the number.
@@ -819,6 +1007,7 @@ pub(crate) fn new_scope_slot(cx: *mut JsContext) -> usize {
     }
     let mut slots = e.scope_tokens.borrow_mut();
     slots.push(None);
+    e.scope_modifiers.borrow_mut().push(None);
     slots.len() - 1
 }
 
@@ -826,10 +1015,117 @@ pub(crate) fn new_scope_slot(cx: *mut JsContext) -> usize {
 /// scope made later.
 pub(crate) fn free_scope_slot(cx: *mut JsContext, slot: usize) {
     let e = env(cx);
+    if let Some(mods) = e.scope_modifiers.borrow_mut().get_mut(slot) {
+        *mods = None;
+    }
     if let Some(tokens) = e.scope_tokens.borrow_mut().get_mut(slot) {
         *tokens = None;
         e.scope_free.borrow_mut().push(slot);
     }
+}
+
+/// The merged modifiers the memo value `named` (borrowed: a scope's
+/// modifiers accessor's) names.
+fn scope_modifiers_named(cx: *mut JsContext, named: JsValue) -> Option<ScopeModifiers> {
+    let mut value = 0f64;
+    // SAFETY: a number conversion of a live value.
+    if unsafe { qjs::JS_ToFloat64(cx, &mut value, named) } != 0 || !value.is_finite() {
+        return None;
+    }
+    let slot = (value % SCOPE_SLOTS) as usize;
+    env(cx)
+        .scope_modifiers
+        .borrow()
+        .get(slot)
+        .and_then(|entry| entry.as_ref().map(|(_, m)| m.clone()))
+}
+
+/// The merged modifiers the nearest `ThemeScope` around the current owner
+/// provides, tracked; `None` when outside any `ThemeScope`.
+fn scope_modifiers(cx: *mut JsContext) -> Result<Option<ScopeModifiers>, JsValue> {
+    let Some(accessor) = scope_modifiers_accessor(cx) else {
+        return Ok(None);
+    };
+    // SAFETY: calls the scope's accessor, ours until freed.
+    unsafe {
+        let named = qjs::JS_Call(cx, accessor, UNDEFINED, 0, ptr::null_mut());
+        qjs::JS_FreeValue(cx, accessor);
+        if qjs::JS_IsException(named) {
+            return Err(named);
+        }
+        let mods = scope_modifiers_named(cx, named);
+        qjs::JS_FreeValue(cx, named);
+        Ok(mods)
+    }
+}
+
+/// Computes the merged effective modifiers of the `ThemeScope` at `slot`:
+/// parent scope's effective modifiers (or surface root modifiers) merged with
+/// `modifiers` prop. Returns a memo-stable number that changes only when the
+/// merged modifier set actually changes.
+pub(crate) fn make_scope_modifiers(
+    cx: *mut JsContext,
+    slot: usize,
+    modifiers: JsValue,
+    outer: JsValue,
+) -> JsValue {
+    let e = env(cx);
+    // SAFETY: inline tag checks.
+    let has_outer = unsafe { qjs::JS_IsFunction(cx, outer) };
+    let has_modifiers = unsafe { qjs::JS_IsObject(modifiers) };
+    let around = if has_outer {
+        // SAFETY: calls the outer scope's accessor; its value is ours.
+        unsafe {
+            let named = qjs::JS_Call(cx, outer, UNDEFINED, 0, ptr::null_mut());
+            if qjs::JS_IsException(named) {
+                return named;
+            }
+            let mods = scope_modifiers_named(cx, named);
+            qjs::JS_FreeValue(cx, named);
+            mods
+        }
+    } else {
+        None
+    };
+    let base = around.unwrap_or_else(|| {
+        reactive::track(cx, e.surface_modifiers_signal.get());
+        e.surface_modifiers.borrow().clone()
+    });
+    let merged = if has_modifiers {
+        let json = match to_json(cx, modifiers) {
+            Ok(json) => json,
+            Err(exception) => return exception,
+        };
+        let picks: Vec<(String, String)> = json
+            .as_object()
+            .map(|o| {
+                o.iter()
+                    .filter_map(|(n, c)| Some((n.clone(), c.as_str()?.to_owned())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if picks.is_empty() {
+            base
+        } else {
+            base.merge(&ScopeModifiers::new(picks))
+        }
+    } else {
+        base
+    };
+    let mut slots = e.scope_modifiers.borrow_mut();
+    let Some(held) = slots.get_mut(slot) else {
+        return UNDEFINED;
+    };
+    let version = match held {
+        Some((ver, existing)) if *existing == merged => *ver,
+        _ => {
+            let ver = e.scope_modifiers_versions.get().wrapping_add(1);
+            e.scope_modifiers_versions.set(ver);
+            *held = Some((ver, merged));
+            ver
+        }
+    };
+    qjs::JS_NewFloat64(f64::from(version) * SCOPE_SLOTS + slot as f64)
 }
 
 /// The tokens the memo value `named` (borrowed: a scope's accessor's)
@@ -1251,6 +1547,21 @@ pub(crate) fn set_environment(cx: *mut JsContext, next: &Environment) -> Result<
     }
     if changed(&|p| p.reduce_motion == next.reduce_motion) {
         writes.push((Part::ReduceMotion, boolean(next.reduce_motion)));
+    }
+    if changed(&|p| p.high_contrast == next.high_contrast) {
+        writes.push((Part::HighContrast, boolean(next.high_contrast)));
+    }
+    if changed(&|p| p.bold_text == next.bold_text) {
+        writes.push((Part::BoldText, boolean(next.bold_text)));
+    }
+    if changed(&|p| p.invert_colors == next.invert_colors) {
+        writes.push((Part::InvertColors, boolean(next.invert_colors)));
+    }
+    if changed(&|p| p.system_gesture_insets == next.system_gesture_insets) {
+        writes.push((
+            Part::SystemGestureInsets,
+            object(cx, &insets(&next.system_gesture_insets)),
+        ));
     }
     if changed(&|p| p.pixel_ratio == next.pixel_ratio) {
         writes.push((Part::PixelRatio, number(next.pixel_ratio)));
@@ -1807,6 +2118,14 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
             "Accessor<boolean>",
         ),
     ),
+    (
+        "systemGestureInsets",
+        Export::Value(|cx| accessor(cx, Part::SystemGestureInsets)),
+        Ts::value(
+            "Insets reserved for OS edge swipe / navigation gestures, in points\n(reactive): Android's `WindowInsets.Type.systemGestures()`, iOS's\nsafe/edge gesture insets, and zero on desktops and web.",
+            "Accessor<Edges>",
+        ),
+    ),
 ];
 
 /// `nsh/device`'s types.
@@ -1994,6 +2313,30 @@ pub(crate) const ACCESSIBILITY_EXPORTS: &[Item] = &[
         Export::Value(|cx| accessor(cx, Part::ScreenReader)),
         Ts::value(
             "Whether a screen reader (VoiceOver, TalkBack) runs (reactive).",
+            "Accessor<boolean>",
+        ),
+    ),
+    (
+        "highContrast",
+        Export::Value(|cx| accessor(cx, Part::HighContrast)),
+        Ts::value(
+            "Whether the user asked for higher visual contrast (reactive): macOS\nIncrease Contrast, Windows High Contrast, Linux XDG portal contrast, iOS\nDarker System Colors, Android high text contrast, web\n`prefers-contrast: more`.",
+            "Accessor<boolean>",
+        ),
+    ),
+    (
+        "boldText",
+        Export::Value(|cx| accessor(cx, Part::BoldText)),
+        Ts::value(
+            "Whether the user asked for bolder text (reactive): iOS Bold Text,\nAndroid `fontWeightAdjustment > 0`.",
+            "Accessor<boolean>",
+        ),
+    ),
+    (
+        "invertColors",
+        Export::Value(|cx| accessor(cx, Part::InvertColors)),
+        Ts::value(
+            "Whether display color inversion is enabled (reactive): macOS Invert\nColors, Windows inverted color filter, iOS Invert Colors, Android\ndisplay inversion, web `inverted-colors: inverted`.",
             "Accessor<boolean>",
         ),
     ),

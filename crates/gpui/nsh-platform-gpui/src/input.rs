@@ -1299,12 +1299,25 @@ pub(crate) fn wheel_event(
         |v| shown(v) && v.state().events.contains(EventKind::Wheel),
         || {
             let hit = pick(&surface.input_root(), x, y, true)?;
-            let (view, takes) = input::wheel_listener(
+            let (view, takes) = input::wheel_listener_with_handoff(
                 chain(&hit.view),
                 |v| v.state().events.contains(EventKind::Wheel),
                 // A multiline field scrolls its own lines.
-                |v| matches!(v.kind(), ViewKind::Scroll | ViewKind::Input),
+                |v| {
+                    v.kind() == ViewKind::Input
+                        || (v.kind() == ViewKind::Scroll
+                            && v.state()
+                                .scroll
+                                .as_ref()
+                                .is_some_and(|s| s.behavior.enabled))
+                },
+                |v| match v.kind() {
+                    ViewKind::Scroll => crate::scroll::can_scroll(v, dx, dy),
+                    ViewKind::Input => dy.abs() > dx.abs() && crate::text_input::can_scroll(v, dy),
+                    _ => false,
+                },
                 |_| false,
+                |v| v.state().props.pan_scroll_handoff,
                 mod_held,
             )?;
             let along = input::wheel_along(
@@ -2249,7 +2262,10 @@ fn down(
             s.events,
             s.tracked,
             gesture_values(surface, v, s.id),
-            s.scroll.as_ref().map(|scroll| scroll.horizontal),
+            s.scroll
+                .as_ref()
+                .filter(|scroll| scroll.behavior.enabled)
+                .map(|scroll| scroll.horizontal),
             s.props.pan_activation,
         );
         grab.add(v, &link, options);
@@ -2380,13 +2396,23 @@ fn motion(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64) {
         // While the gate decides, or a pan's `panActivation`, the candidates
         // around wait (the pointer stays idle and they are asked again on
         // the next move).
-        if !input::waits(&p.candidates, p.gate.as_ref(), Points(tx), Points(ty)) {
+        let candidates = input::handoff_candidates(
+            &p.candidates,
+            Points(tx),
+            Points(ty),
+            |v, horizontal| {
+                crate::scroll::can_scroll(v, -tx, -ty)
+                    || (!horizontal && ty > 0.0 && v.state().events.contains(EventKind::Refresh))
+            },
+            |v| v.state().props.pan_scroll_handoff,
+        );
+        if !input::waits(&candidates, p.gate.as_ref(), Points(tx), Points(ty)) {
             p.mode = Mode::Free;
         }
         let started = if surface.input.js_block.get() {
             None
         } else {
-            input::startable(&p.candidates, p.gate.as_ref(), Points(tx), Points(ty)).cloned()
+            input::startable(&candidates, p.gate.as_ref(), Points(tx), Points(ty)).cloned()
         };
         match started {
             Some((view, Candidate::Pan { .. })) => {

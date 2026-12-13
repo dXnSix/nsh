@@ -924,11 +924,26 @@ public class NshView extends FrameLayout {
     private void publishEnvironment(WindowInsets insets) {
         if (handle == 0) return;
         float top = 0, right = 0, bottom = 0, left = 0, ime = 0;
+        float gestTop = 0, gestRight = 0, gestBottom = 0, gestLeft = 0;
         if (insets != null) {
             int[] bars = SafeInsets.from(insets);
             int keyboardBottom = Build.VERSION.SDK_INT >= 30
                     ? insets.getInsets(WindowInsets.Type.ime()).bottom
                     : 0;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets sg = insets.getInsets(WindowInsets.Type.systemGestures());
+                gestTop = sg.top;
+                gestRight = sg.right;
+                gestBottom = sg.bottom;
+                gestLeft = sg.left;
+            } else if (Build.VERSION.SDK_INT >= 29) {
+                @SuppressWarnings("deprecation")
+                android.graphics.Insets sg = insets.getSystemGestureInsets();
+                gestTop = sg.top;
+                gestRight = sg.right;
+                gestBottom = sg.bottom;
+                gestLeft = sg.left;
+            }
             int[] gaps = gaps();
             int gapLeft = gaps[0], gapTop = gaps[1], gapRight = gaps[2], gapBottom = gaps[3];
             top = Math.max(0, bars[0] - gapTop);
@@ -967,11 +982,17 @@ public class NshView extends FrameLayout {
         java.util.Locale locale = hostLocale != null ? hostLocale : java.util.Locale.getDefault();
         float fontScale = hostFontScale > 0 && !Float.isInfinite(hostFontScale) ? hostFontScale : c.fontScale;
         float reported = modalKeyboard > 0 ? modalKeyboard : ime;
+        android.content.ContentResolver cr = getContext().getContentResolver();
+        boolean highContrast = android.provider.Settings.Secure.getInt(
+                cr, "high_text_contrast_enabled", 0) != 0;
+        boolean boldText = Build.VERSION.SDK_INT >= 31 && c.fontWeightAdjustment > 0;
+        boolean invertColors = android.provider.Settings.Secure.getInt(
+                cr, "accessibility_display_inversion_enabled", 0) != 0;
         Native.environment(handle, new float[] {
             top / density, right / density, bottom / density, left / density, reported / density, (float) keyboardDuration, fontScale,
             android.text.TextUtils.getLayoutDirectionFromLocale(java.util.Locale.getDefault()) == LAYOUT_DIRECTION_RTL ? 1 : 0,
             // "Remove animations" sets the animator scale to 0.
-            android.provider.Settings.Global.getFloat(getContext().getContentResolver(),
+            android.provider.Settings.Global.getFloat(cr,
                     android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0 ? 1 : 0,
             density,
             accessibility().isTouchExplorationEnabled() ? 1 : 0,
@@ -983,6 +1004,8 @@ public class NshView extends FrameLayout {
             android.text.format.DateFormat.is24HourFormat(getContext()) ? 1 : 0,
             // `network()`: the process's default network.
             network.kind, network.expensive ? 1 : 0, network.constrained ? 1 : 0,
+            highContrast ? 1 : 0, boldText ? 1 : 0, invertColors ? 1 : 0,
+            gestTop / density, gestRight / density, gestBottom / density, gestLeft / density,
         }, dark, locale.toLanguageTag(), timeZone,
                 // The user's list (an app's own language first, Android 13's
                 // per-app language included), after the embedding app's own.

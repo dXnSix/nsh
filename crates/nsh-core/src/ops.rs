@@ -2155,6 +2155,10 @@ pub enum ImageProp {
 /// A behavior property of a scroll view or list.
 #[derive(Debug, Clone, PartialEq, HostProps)]
 pub enum ScrollProp {
+    /// `scrollEnabled`: the user can scroll it (default true; programmatic
+    /// `scrollTo` still moves it while false).
+    #[prop(js = "scrollEnabled", default = true, on = SCROLLING)]
+    Enabled(bool),
     /// `pagingEnabled`: stops at multiples of the viewport.
     #[prop(js = "pagingEnabled", on = SCROLLING)]
     Paging(bool),
@@ -4059,9 +4063,11 @@ pub enum Prop {
     PanActivation(Option<crate::props::PanActivation>),
     /// Whether native pans may start or update their bound values. Rust
     /// components use this to retain gesture state across permission changes.
+    #[prop(js = "panEnabled", default = true)]
     PanEnabled(bool),
-    /// A vertical pan cooperates with descendant scroll views on iOS:
+    /// A vertical pan cooperates with descendant scroll views:
     /// scrolling consumes the drag until its top, then the pan follows.
+    #[prop(js = "panScrollHandoff")]
     PanScrollHandoff(bool),
     /// An Android bottom sheet with detents shares a drag with its vertical scroll view.
     #[doc(hidden)]
@@ -4170,6 +4176,9 @@ pub enum Prop {
     TailwindTheme(Box<str>),
     /// Installs resolved design tokens on the root ([`crate::Core::set_tokens`]).
     UiTokens(std::sync::Arc<crate::element::ResolvedTokens>),
+    /// Installs active surface-level theme modifiers on the root
+    /// ([`crate::Core::set_modifiers`]).
+    UiModifiers(crate::element::ScopeModifiers),
     /// The distance overlays without a `margin` keep from the window's
     /// edges (`setSnapToWindowMargin`), on the root.
     #[prop(js = "snapToWindowMargin", with = crate::js::host_values::snap_to_window_margin, internal)]

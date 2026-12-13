@@ -3359,12 +3359,14 @@ impl<M: TextEngine + 'static> Driver<M> {
             }
         }
         let js_tokens = core.tokens().clone();
+        let js_modifiers = core.modifiers().clone();
         let js_appearance = core.appearance();
         let state = State {
             core,
             late_fonts,
             published_content_height: None,
             js_tokens,
+            js_modifiers,
             js_appearance,
             frame_requested: false,
             leftover_turns: 0,
@@ -4171,6 +4173,7 @@ struct State<M: TextEngine> {
     /// The design tokens JS has (`token()`): the core's when they were
     /// last sent.
     js_tokens: Arc<nsh_core::element::Tokens>,
+    js_modifiers: nsh_core::element::ScopeModifiers,
     /// The app's appearance JS has (`colorScheme()`): the core's when it
     /// was last sent.
     js_appearance: nsh_core::platform::Appearance,
@@ -4926,6 +4929,7 @@ impl<M: TextEngine> State<M> {
         !self.events.is_empty()
             || self.core.has_due_answers()
             || script.is_some_and(Script::has_posted)
+            || script.is_some_and(Script::has_ops)
     }
 
     /// Asks the platform for a frame when JS or a component's task waits
@@ -5181,12 +5185,24 @@ impl<M: TextEngine> State<M> {
             let host = self.host_requests();
             // Posts the ops queued (in program order) run in another round.
             let posted = script.is_some_and(Script::has_posted);
+            // Ops enqueued synchronously by JS callbacks (such as `JsSignal::set`
+            // invoked from Rust effects during `core.apply`) must also drain in
+            // this turn instead of waiting for an unrelated future turn.
+            let pending_ops = script.is_some_and(Script::has_ops);
             // New tokens (the app's theme, the embedding app's) reach what
             // read them in JS, whose ops come in another round.
             let retheme = match script {
                 Some(script) if !Arc::ptr_eq(self.core.tokens(), &self.js_tokens) => {
                     self.js_tokens = self.core.tokens().clone();
                     script.set_tokens(self.js_tokens.clone());
+                    true
+                }
+                _ => false,
+            };
+            let remodifiers = match script {
+                Some(script) if *self.core.modifiers() != self.js_modifiers => {
+                    self.js_modifiers = self.core.modifiers().clone();
+                    script.set_modifiers(self.js_modifiers.clone());
                     true
                 }
                 _ => false,
@@ -5223,7 +5239,9 @@ impl<M: TextEngine> State<M> {
             if self.binds.is_empty()
                 && self.events.is_empty()
                 && !posted
+                && !pending_ops
                 && !retheme
+                && !remodifiers
                 && !reappear
                 && !relocale
                 && !more_paced
@@ -5323,6 +5341,10 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         accent_color: env.accent_color,
         font_scale: env.font_scale,
         reduce_motion: env.reduce_motion,
+        high_contrast: env.high_contrast,
+        bold_text: env.bold_text,
+        invert_colors: env.invert_colors,
+        system_gesture_insets: env.system_gesture_insets,
         screen_reader: env.screen_reader,
         reads_active_descendants: env.reads_active_descendants,
         rtl: env.rtl,

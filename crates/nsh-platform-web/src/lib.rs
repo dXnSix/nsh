@@ -1003,6 +1003,23 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
     env.rtl = flag("rtl").unwrap_or(env.rtl);
     env.apple_keyboard = flag("appleKeyboard").unwrap_or(env.apple_keyboard);
     env.reduce_motion = flag("reduceMotion").unwrap_or(env.reduce_motion);
+    env.high_contrast = flag("highContrast").unwrap_or(env.high_contrast);
+    env.bold_text = flag("boldText").unwrap_or(env.bold_text);
+    env.invert_colors = flag("invertColors").unwrap_or(env.invert_colors);
+    if let Some([top, right, bottom, left]) = value
+        .get("systemGestureInsets")
+        .and_then(|v| v.as_array())
+        .filter(|a| a.len() == 4)
+        .map(|a| [0, 1, 2, 3].map(|i| a[i].as_f64().unwrap_or(0.0) as f32))
+    {
+        env.system_gesture_insets = nsh_core::Edges {
+            top,
+            right,
+            bottom,
+            left,
+        }
+        .map(|&v| nsh_core::Points(v));
+    }
     if let Some(accent) = value.get("accentColor") {
         let shade = |scheme: &str| {
             accent
@@ -1058,6 +1075,10 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.rtl = env.rtl;
         e.apple_keyboard = env.apple_keyboard;
         e.reduce_motion = env.reduce_motion;
+        e.high_contrast = env.high_contrast;
+        e.bold_text = env.bold_text;
+        e.invert_colors = env.invert_colors;
+        e.system_gesture_insets = env.system_gesture_insets;
         e.accent_color = env.accent_color;
         e.font_scale = env.font_scale;
         let rescaled = e.pixel_ratio != env.pixel_ratio;

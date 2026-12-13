@@ -125,12 +125,13 @@ use windows::{
             },
         },
         UI::{
+            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
             Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW},
             WindowsAndMessaging::{
                 GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-                IsWindowVisible, PostMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETSCREENREADER,
-                SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-                SystemParametersInfoW, WM_CLOSE,
+                IsWindowVisible, PostMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST,
+                SPI_GETSCREENREADER, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION,
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WM_CLOSE,
             },
         },
     },
@@ -182,6 +183,8 @@ struct Settings {
     dark: bool,
     font_scale: f32,
     reduce_motion: bool,
+    high_contrast: bool,
+    invert_colors: bool,
     rtl: bool,
     screen_reader: bool,
     locale: Locale,
@@ -297,6 +300,8 @@ fn settings() -> Settings {
         )),
         // Animation effects off is Windows' reduce motion.
         reduce_motion: spi_bool(SPI_GETCLIENTAREAANIMATION) == Some(false),
+        high_contrast: spi_high_contrast(),
+        invert_colors: color_filter_inverted(),
         rtl: ui_language_rtl(),
         screen_reader: spi_bool(SPI_GETSCREENREADER) == Some(true),
         locale,
@@ -499,6 +504,10 @@ fn update(surface: &Surface, settings: Settings) {
     env.locale_settings.time_zone = time_zone();
     env.font_scale = settings.font_scale;
     env.reduce_motion = settings.reduce_motion;
+    env.high_contrast = settings.high_contrast;
+    env.bold_text = false;
+    env.invert_colors = settings.invert_colors;
+    env.system_gesture_insets = Edges::default();
     env.rtl = settings.rtl;
     env.screen_reader = settings.screen_reader;
     if !surface.hwnd().is_invalid() {
@@ -600,6 +609,41 @@ fn spi_bool(action: SYSTEM_PARAMETERS_INFO_ACTION) -> Option<bool> {
     }
     .ok()
     .map(|()| value.as_bool())
+}
+
+/// Whether Windows High Contrast mode is active (`SPI_GETHIGHCONTRAST`).
+fn spi_high_contrast() -> bool {
+    let mut hc = HIGHCONTRASTW {
+        cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `cbSize` is initialized as `SPI_GETHIGHCONTRAST` requires.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            Some(&mut hc as *mut HIGHCONTRASTW as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok()
+        && (hc.dwFlags & HCF_HIGHCONTRASTON).0 != 0
+}
+
+/// Whether Windows Color Filters is active with an inverted filter (FilterType
+/// 1 = Inverted, 2 = Grayscale Inverted).
+fn color_filter_inverted() -> bool {
+    let active = reg_dword(
+        HKEY_CURRENT_USER,
+        w!("Software\\Microsoft\\ColorFiltering"),
+        w!("Active"),
+    ) == Some(1);
+    let kind = reg_dword(
+        HKEY_CURRENT_USER,
+        w!("Software\\Microsoft\\ColorFiltering"),
+        w!("FilterType"),
+    );
+    active && matches!(kind, Some(1 | 2))
 }
 
 /// The text scale of `TextScaleFactor` (percent; unset means 100). Values

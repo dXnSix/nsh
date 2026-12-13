@@ -599,6 +599,10 @@ impl RootView {
             font_scale: (body / 17.0) as f32,
             rtl: preferred_language_rtl(),
             reduce_motion: objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled(),
+            high_contrast: objc2_ui_kit::UIAccessibilityDarkerSystemColorsEnabled(),
+            bold_text: objc2_ui_kit::UIAccessibilityIsBoldTextEnabled(),
+            invert_colors: objc2_ui_kit::UIAccessibilityIsInvertColorsEnabled(),
+            system_gesture_insets: self.safe_area(),
             pixel_ratio: scale as f32,
             screen_reader: objc2_ui_kit::UIAccessibilityIsVoiceOverRunning(),
             os: nsh_engine::Os::Ios,
@@ -884,6 +888,9 @@ impl RootView {
             [
                 objc2_ui_kit::UIAccessibilityReduceMotionStatusDidChangeNotification,
                 objc2_ui_kit::UIAccessibilityVoiceOverStatusDidChangeNotification,
+                objc2_ui_kit::UIAccessibilityDarkerSystemColorsStatusDidChangeNotification,
+                objc2_ui_kit::UIAccessibilityBoldTextStatusDidChangeNotification,
+                objc2_ui_kit::UIAccessibilityInvertColorsStatusDidChangeNotification,
             ]
         };
         for name in settings_names {
