@@ -39,8 +39,8 @@ use nsh_core::{
     JsonValue,
     element::{
         CallbackHandle, ClassDef, ClassExtensionDef, ClassInstance, Exception, JsCall, JsClass,
-        JsHost, JsIn, JsKind, JsRaw, JsTarget, Member, MemberCall, MemberKind, Posts, PropError,
-        RowField, RustCall, RustOp, SharedString, SyncCall, Thrown, Tracer,
+        JsClassExtension, JsHost, JsIn, JsKind, JsRaw, JsTarget, Member, MemberCall, MemberKind,
+        Posts, PropError, RowField, RustCall, RustOp, SharedString, SyncCall, Thrown, Tracer,
     },
 };
 use rquickjs::qjs;
@@ -366,11 +366,48 @@ fn make(cx: Ctx, def: &'static ClassDef) -> R<(V, V)> {
         }
     }
     // The methods the served sets' extensions add (`#[class_extension]`).
-    for ext in extensions_of(cx, def) {
+    let static_extensions = extensions_of(cx, def);
+    for ext in &static_extensions {
         for (index, member) in ext.members.iter().enumerate() {
             let f = extension_method(cx, ext, index)?;
             define_method(cx, proto.raw(), member.name, f)?;
         }
+    }
+    // Dynamic JS prototype methods registered via `Registry::js_class_extension`.
+    let mut dynamic_names: Vec<String> = Vec::new();
+    for ext in js_extensions_of(cx, def) {
+        let clashes_own = ext.method_name == "constructor"
+            || ext.method_name == "dispose"
+            || def.members.iter().any(|m| {
+                matches!(
+                    m.kind,
+                    MemberKind::Method | MemberKind::Getter | MemberKind::Setter
+                ) && m.name == ext.method_name
+            });
+        if clashes_own {
+            return Err(js::type_error(
+                cx,
+                &format!(
+                    "{}.{}: dynamic JS class extension clashes with a member of `{}`",
+                    def.name, ext.method_name, def.name
+                ),
+            ));
+        }
+        let clashes_static = static_extensions
+            .iter()
+            .any(|s| s.members.iter().any(|m| m.name == ext.method_name));
+        if clashes_static || dynamic_names.iter().any(|n| n == &ext.method_name) {
+            return Err(js::type_error(
+                cx,
+                &format!(
+                    "{}.{}: duplicate class extension method on `{}`",
+                    def.name, ext.method_name, def.name
+                ),
+            ));
+        }
+        let f = eval_js_extension(cx, def, &ext)?;
+        define_method(cx, proto.raw(), &ext.method_name, f)?;
+        dynamic_names.push(ext.method_name);
     }
     for (name, get, set) in accessors {
         let cname = CString::new(name).unwrap_or_default();
@@ -427,6 +464,49 @@ fn extensions_of(cx: Ctx, def: &ClassDef) -> Vec<&'static ClassExtensionDef> {
         .copied()
         .filter(|e| (e.class.type_id)() == id)
         .collect()
+}
+
+/// The dynamic JS extensions of class `def` that the context's sets register.
+fn js_extensions_of(cx: Ctx, def: &ClassDef) -> Vec<JsClassExtension> {
+    // SAFETY: a projection of the state's field, by shared reference.
+    let modules = unsafe { &(*crate::state::state(cx)).modules };
+    modules
+        .js_extensions
+        .iter()
+        .filter(|e| e.target_class == def.name)
+        .cloned()
+        .collect()
+}
+
+/// Evaluates `ext.fn_source` as a JS expression producing a callable function.
+fn eval_js_extension(cx: Ctx, def: &ClassDef, ext: &JsClassExtension) -> R<V> {
+    let trimmed = ext.fn_source.trim();
+    let expr = trimmed.strip_suffix(';').unwrap_or(trimmed);
+    let mut source = format!("(\n{expr}\n)");
+    let len = source.len();
+    source.push('\0');
+    let filename = CString::new(format!("<js-extension:{}.{}>", def.name, ext.method_name))
+        .unwrap_or_else(|_| CString::new("<js-extension>").unwrap());
+    // SAFETY: a NUL-terminated script evaluated in the live context.
+    let val = V::checked(cx, unsafe {
+        qjs::JS_Eval(
+            cx,
+            source.as_ptr().cast(),
+            len as _,
+            filename.as_ptr(),
+            qjs::JS_EVAL_TYPE_GLOBAL as c_int,
+        )
+    })?;
+    if !js::is_function(cx, val.raw()) {
+        return Err(js::type_error(
+            cx,
+            &format!(
+                "{}.{}: dynamic JS class extension source did not evaluate to a function",
+                def.name, ext.method_name
+            ),
+        ));
+    }
+    Ok(val)
 }
 
 /// The function of method `index` of extension `ext`, calling

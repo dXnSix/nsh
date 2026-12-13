@@ -24,8 +24,8 @@ use std::{
 use nsh_core::{
     decl,
     element::{
-        ClassExtensionDef, ComponentSpec, DECLARATIONS, ModuleSpec, PrimitiveKind, Registry,
-        description::SetDescription,
+        ClassExtensionDef, ComponentSpec, DECLARATIONS, JsClassExtension, ModuleSpec,
+        PrimitiveKind, Registry, description::SetDescription,
     },
     host_channel::ModuleFake,
 };
@@ -689,6 +689,9 @@ pub(crate) struct ModuleTable {
     /// The class extensions the registries register: the methods the
     /// classes' prototypes get (`classes.rs`'s `make`).
     pub(crate) extensions: Vec<&'static ClassExtensionDef>,
+    /// The dynamic JS class extensions the registries register: prototype
+    /// methods compiled from JS source (`classes.rs`'s `make`).
+    pub(crate) js_extensions: Vec<JsClassExtension>,
 }
 
 /// The code of a chunk.
@@ -721,13 +724,9 @@ impl ModuleTable {
         let host = registries.len();
         // Every set's, a set without a specifier's too; two adding one name
         // to one class panic, as the core's merged registry does.
-        let extensions = Registry::class_extensions_in(
-            &registries
-                .iter()
-                .chain(ui_sets)
-                .cloned()
-                .collect::<Vec<_>>(),
-        );
+        let all_sets: Vec<Registry> = registries.iter().chain(ui_sets).cloned().collect();
+        let extensions = Registry::class_extensions_in(&all_sets);
+        let js_extensions = Registry::js_class_extensions_in(&all_sets);
         registries.extend(
             Registry::served_sets(ui_sets)
                 .into_iter()
@@ -742,6 +741,7 @@ impl ModuleTable {
             objects: RefCell::default(),
             shared: RefCell::default(),
             extensions,
+            js_extensions,
         }
     }
 
@@ -866,7 +866,16 @@ impl ModuleTable {
             shared: RefCell::default(),
             // The compiler runs no class.
             extensions: Vec::new(),
+            js_extensions: Vec::new(),
         }
+    }
+
+    /// Raw ES module source attached to a registered UI set for `name`, if any.
+    fn module_js_source(&self, name: &str) -> Option<&str> {
+        self.registries
+            .iter()
+            .filter(|r| r.specifier() == Some(name))
+            .find_map(Registry::module_js_source)
     }
 
     /// The names module `name` exports, if it is one: what the loader
@@ -1145,10 +1154,16 @@ unsafe extern "C" fn load(
     // SAFETY: QuickJS passes a NUL-terminated module name; the table is the
     // one `install` registered for this context.
     let (cname, table) = unsafe { (CStr::from_ptr(name), &*(opaque as *const ModuleTable)) };
-    let exports = cname.to_str().ok().and_then(|n| table.export_names(n));
+    let name_str = cname.to_str().ok();
+    let exports = name_str.and_then(|n| table.export_names(n));
+    let has_native_exports = exports.as_ref().is_some_and(|e| !e.is_empty());
+    if !has_native_exports && let Some(source) = name_str.and_then(|n| table.module_js_source(n)) {
+        // SAFETY: a live context; `source` is trusted as the host's Registry API requires.
+        return unsafe { compile_chunk(cx, name, ChunkCode::Source(source.to_owned())) };
+    }
     // Taken first: compiling it loads its imports, here again.
-    let chunk = match (&exports, cname.to_str()) {
-        (None, Ok(id)) => table.chunks.borrow_mut().code.remove(id).map(|c| (id, c)),
+    let chunk = match (&exports, name_str) {
+        (None, Some(id)) => table.chunks.borrow_mut().code.remove(id).map(|c| (id, c)),
         _ => None,
     };
     if let Some((id, code)) = chunk {
@@ -1582,6 +1597,79 @@ mod tests {
         let compiling = super::ModuleTable::compiling(&[]);
         assert!(compiling.export_names("nsh/base").is_none());
         assert!(compiling.export_names("nsh").is_some());
+    }
+
+    #[test]
+    fn dynamic_js_module_imports_in_source_and_bytecode() {
+        use nsh_core::element::{
+            Registry,
+            description::{ExportDescription, ExportKind, SetDescription},
+        };
+
+        let mut helper = Registry::ui_set("test/dyn-helper");
+        helper.js_module_source("export const prefix = 'hello';");
+
+        let mut dyn_mod = Registry::ui_set("test/dyn-mod");
+        dyn_mod.js_module_source(
+            r#"
+            import { prefix } from "test/dyn-helper";
+            export class Greeter {
+                constructor(name) { this.name = name; }
+                greet() { return `${prefix}, ${this.name}!`; }
+            }
+            export function answer() { return 42; }
+            "#,
+        );
+
+        let entry = r#"
+            import { Greeter, answer } from "test/dyn-mod";
+            globalThis.greeting = new Greeter("world").greet();
+            globalThis.answer = answer();
+        "#;
+
+        // 1. Raw JS source execution.
+        let host = crate::Host::with_options(crate::HostOptions {
+            ui_sets: vec![helper.clone(), dyn_mod.clone()],
+            ..crate::HostOptions::default()
+        })
+        .unwrap();
+        host.eval_source(entry).unwrap();
+        assert!(
+            host.eval_script(
+                "check",
+                "globalThis.greeting === 'hello, world!' && globalThis.answer === 42"
+            )
+            .unwrap()
+        );
+
+        // 2. Compiled bytecode (.nshc) linking against SetDescription exports.
+        let mut set_desc = SetDescription::of(&dyn_mod).unwrap();
+        set_desc.exports = vec![
+            ExportDescription {
+                name: "Greeter".to_owned(),
+                kind: ExportKind::Class,
+            },
+            ExportDescription {
+                name: "answer".to_owned(),
+                kind: ExportKind::Function,
+            },
+        ];
+        for strip in [crate::Strip::Nothing, crate::Strip::All] {
+            let bytecode = crate::compile_bytecode_with(entry, strip, &[set_desc.clone()]).unwrap();
+            let host = crate::Host::with_options(crate::HostOptions {
+                ui_sets: vec![helper.clone(), dyn_mod.clone()],
+                ..crate::HostOptions::default()
+            })
+            .unwrap();
+            host.eval_bytecode(&bytecode).unwrap();
+            assert!(
+                host.eval_script(
+                    "check",
+                    "globalThis.greeting === 'hello, world!' && globalThis.answer === 42"
+                )
+                .unwrap()
+            );
+        }
     }
 }
 

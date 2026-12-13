@@ -1143,6 +1143,18 @@ pub struct PrimitiveSpec {
     pub kind: PrimitiveKind,
 }
 
+/// A dynamic JS prototype method added to a registered class at runtime
+/// ([`Registry::js_class_extension`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsClassExtension {
+    /// The JS name of the target class (e.g. `"AppBuilder"`).
+    pub target_class: String,
+    /// The prototype method name to define on `target_class`.
+    pub method_name: String,
+    /// JS expression evaluating to a function `function(...args) { ... }` bound with `this` as receiver.
+    pub fn_source: String,
+}
+
 /// What a UI set exports to JS: its components and modules, and what it
 /// passes on from the runtime. Cheap to clone.
 #[derive(Clone, Default)]
@@ -1159,6 +1171,12 @@ pub struct Registry {
     /// The methods it adds to classes of other crates or sets
     /// ([`Registry::class_extension`]), in the order registered.
     extensions: Arc<Vec<&'static ClassExtensionDef>>,
+    /// Raw ES module source for this UI set's specifier
+    /// ([`Registry::js_module_source`]), compiled on demand by `nsh-js`.
+    js_module_source: Option<Arc<String>>,
+    /// Dynamic JS prototype methods registered on this set
+    /// ([`Registry::js_class_extension`]), in the order registered.
+    js_class_extensions: Arc<Vec<JsClassExtension>>,
     /// The TypeScript type aliases its declarations export, by name
     /// ([`Registry::ts_alias`]).
     aliases: Arc<FxHashMap<&'static str, super::TsAlias>>,
@@ -1459,6 +1477,20 @@ impl Registry {
                     of_set(set),
                 );
             }
+            if self
+                .js_class_extensions
+                .iter()
+                .any(|e| e.target_class == class.name && e.method_name == method.name)
+            {
+                panic!(
+                    "class extension `{}` and dynamic JS class extension both add `{}` to class `{}` (`{}`){}: rename one",
+                    (def.type_name)(),
+                    method.name,
+                    class.name,
+                    (class.type_name)(),
+                    of_set(set),
+                );
+            }
         }
         Arc::make_mut(&mut self.extensions).push(def);
         // What its methods name, but not its class: the extension adds to
@@ -1492,6 +1524,13 @@ impl Registry {
     /// code, caught when the host starts.
     #[track_caller]
     pub fn class_extensions_in(sets: &[Registry]) -> Vec<&'static ClassExtensionDef> {
+        let defs = Self::collect_class_extensions(sets);
+        let _ = Self::collect_js_class_extensions(sets, &defs);
+        defs
+    }
+
+    #[track_caller]
+    fn collect_class_extensions(sets: &[Registry]) -> Vec<&'static ClassExtensionDef> {
         let mut out: Vec<(&'static ClassExtensionDef, Option<&'static str>)> = Vec::new();
         for set in Self::served_sets(sets) {
             for &def in set.extensions.iter() {
@@ -1520,6 +1559,127 @@ impl Registry {
         let mut defs: Vec<_> = out.into_iter().map(|(def, _)| def).collect();
         sort_extensions(&mut defs);
         defs
+    }
+
+    /// Attaches raw ES module source for this UI set's specifier, compiled on demand by `nsh-js`.
+    pub fn js_module_source(&mut self, source: impl Into<String>) -> &mut Self {
+        self.js_module_source = Some(Arc::new(source.into()));
+        self
+    }
+
+    /// The raw ES module source attached to this set ([`Registry::js_module_source`]), if any.
+    pub fn module_js_source(&self) -> Option<&str> {
+        self.js_module_source.as_deref().map(String::as_str)
+    }
+
+    /// Attaches a dynamic JS prototype method onto `target_class` (e.g. `"AppBuilder"`).
+    ///
+    /// Registering an identical `(target_class, method_name, fn_source)` entry again does nothing.
+    ///
+    /// # Panics
+    ///
+    /// When this set already registers a different dynamic JS extension or a static
+    /// [`Registry::class_extension`] adding `method_name` to `target_class`.
+    #[track_caller]
+    pub fn js_class_extension(
+        &mut self,
+        target_class: impl Into<String>,
+        method_name: impl Into<String>,
+        fn_source: impl Into<String>,
+    ) -> &mut Self {
+        let target_class = target_class.into();
+        let method_name = method_name.into();
+        let fn_source = fn_source.into();
+        let set = self.ui_set.or(self.namespace);
+        if let Some(existing) = self
+            .js_class_extensions
+            .iter()
+            .find(|e| e.target_class == target_class && e.method_name == method_name)
+        {
+            if existing.fn_source == fn_source {
+                return self;
+            }
+            panic!(
+                "dynamic JS class extensions both add `{method_name}` to class `{target_class}`{}: rename one",
+                of_set(set),
+            );
+        }
+        if let Some(other) = self.extensions.iter().find(|e| {
+            e.class.name == target_class && e.members.iter().any(|m| m.name == method_name)
+        }) {
+            panic!(
+                "class extension `{}` and dynamic JS class extension both add `{method_name}` to class `{target_class}`{}: rename one",
+                (other.type_name)(),
+                of_set(set),
+            );
+        }
+        Arc::make_mut(&mut self.js_class_extensions).push(JsClassExtension {
+            target_class,
+            method_name,
+            fn_source,
+        });
+        self
+    }
+
+    /// The dynamic JS class extensions registered on this set
+    /// ([`Registry::js_class_extension`]); a [`Registry::merged`] registry's are every
+    /// merged set's ([`Registry::js_class_extensions_in`]).
+    pub fn js_class_extensions(&self) -> &[JsClassExtension] {
+        &self.js_class_extensions
+    }
+
+    /// The dynamic JS class extensions of `sets`, their submodules and the sets they serve
+    /// ([`Registry::served_sets`]), deduplicated for identical entries.
+    ///
+    /// # Panics
+    ///
+    /// When two different dynamic JS class extensions, or a static class extension and a
+    /// dynamic JS class extension, add the same method name to the same target class across
+    /// `sets`.
+    #[track_caller]
+    pub fn js_class_extensions_in(sets: &[Registry]) -> Vec<JsClassExtension> {
+        let static_exts = Self::collect_class_extensions(sets);
+        Self::collect_js_class_extensions(sets, &static_exts)
+    }
+
+    #[track_caller]
+    fn collect_js_class_extensions(
+        sets: &[Registry],
+        static_exts: &[&'static ClassExtensionDef],
+    ) -> Vec<JsClassExtension> {
+        let mut out: Vec<(JsClassExtension, Option<&'static str>)> = Vec::new();
+        for set in Self::served_sets(sets) {
+            for ext in set.js_class_extensions.iter() {
+                if let Some((existing, existing_set)) = out.iter().find(|(e, _)| {
+                    e.target_class == ext.target_class && e.method_name == ext.method_name
+                }) {
+                    if existing.fn_source == ext.fn_source {
+                        continue;
+                    }
+                    panic!(
+                        "dynamic JS class extensions (in {} and {}) both add `{}` to class `{}`: rename one",
+                        set_name(*existing_set),
+                        set_name(set.specifier()),
+                        ext.method_name,
+                        ext.target_class,
+                    );
+                }
+                if let Some(other) = static_exts.iter().find(|e| {
+                    e.class.name == ext.target_class
+                        && e.members.iter().any(|m| m.name == ext.method_name)
+                }) {
+                    panic!(
+                        "class extension `{}` and dynamic JS class extension (in {}) both add `{}` to class `{}`: rename one",
+                        (other.type_name)(),
+                        set_name(set.specifier()),
+                        ext.method_name,
+                        ext.target_class,
+                    );
+                }
+                out.push((ext.clone(), set.specifier()));
+            }
+        }
+        out.into_iter().map(|(ext, _)| ext).collect()
     }
 
     /// Registers interface `I` (`#[interface]` on a trait; `I` is its
@@ -1783,6 +1943,7 @@ impl Registry {
     pub fn merged(sets: &[Registry]) -> Self {
         let mut out = Self {
             extensions: Arc::new(Self::class_extensions_in(sets)),
+            js_class_extensions: Arc::new(Self::js_class_extensions_in(sets)),
             ..Self::default()
         };
         // The set that registered each component, for the message of a
@@ -2032,6 +2193,8 @@ impl Registry {
             && *self.native_values == *other.native_values
             && *self.view_models == *other.view_models
             && *self.contracts == *other.contracts
+            && self.js_module_source == other.js_module_source
+            && *self.js_class_extensions == *other.js_class_extensions
     }
 
     /// What the set and its submodules register that their description
@@ -2043,7 +2206,16 @@ impl Registry {
             let fakes: Vec<_> = set.fakes.iter().map(|(name, _)| *name).collect();
             let renderers: Vec<_> = set.gpu_renderers.iter().map(|(name, _)| *name).collect();
             let sources = set.scrollbars.is_some();
-            (fakes, renderers, set.setups.len(), sources)
+            let has_js_module = set.js_module_source.is_some();
+            let js_exts = set.js_class_extensions.len();
+            (
+                fakes,
+                renderers,
+                set.setups.len(),
+                sources,
+                has_js_module,
+                js_exts,
+            )
         });
         format!("{:?}", Vec::from_iter(sets))
     }
@@ -3541,6 +3713,60 @@ mod tests {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Registry::merged(&[a, c])));
         let message = *twice.unwrap_err().downcast::<String>().unwrap();
         assert_eq!(message, "two fakes are named `test/mic`, by two UI sets");
+    }
+
+    #[test]
+    fn js_module_source_and_js_class_extensions_preserve_across_clone_served_and_merged() {
+        let mut a = Registry::ui_set("test/dyn-a");
+        a.js_module_source("export const x = 1;")
+            .js_class_extension("Builder", "addAlpha", "function() { return this; }")
+            // Identical registration is idempotent.
+            .js_class_extension("Builder", "addAlpha", "function() { return this; }");
+
+        let cloned = a.clone();
+        assert_eq!(cloned.module_js_source(), Some("export const x = 1;"));
+        assert_eq!(
+            cloned.js_class_extensions(),
+            &[JsClassExtension {
+                target_class: "Builder".to_owned(),
+                method_name: "addAlpha".to_owned(),
+                fn_source: "function() { return this; }".to_owned(),
+            }]
+        );
+
+        let mut b = Registry::ui_set("test/dyn-b");
+        b.js_class_extension("Builder", "addBeta", "function(v) { return v; }");
+
+        // Identical duplicate set in served_sets deduplicates cleanly.
+        let sets = [a.clone(), cloned.clone(), b.clone()];
+        let served = Registry::served_sets(&sets);
+        assert_eq!(served.len(), 2);
+        assert_eq!(served[0].module_js_source(), Some("export const x = 1;"));
+
+        // `merged` preserves all dynamic JS class extensions across sets.
+        let merged = Registry::merged(&[a.clone(), b.clone()]);
+        assert_eq!(merged.js_class_extensions().len(), 2);
+        assert_eq!(merged.js_class_extensions()[0].method_name, "addAlpha");
+        assert_eq!(merged.js_class_extensions()[1].method_name, "addBeta");
+
+        // Differing dynamic JS module source under the same specifier panics in served_sets.
+        let mut a_other = Registry::ui_set("test/dyn-a");
+        a_other.js_module_source("export const x = 2;");
+        let msg = panic_of(|| {
+            Registry::served_sets(&[a.clone(), a_other]);
+        });
+        assert!(msg.contains("imported as `test/dyn-a`"), "{msg}");
+
+        // Conflicting dynamic JS class extensions across sets panic in merged.
+        let mut c = Registry::ui_set("test/dyn-c");
+        c.js_class_extension("Builder", "addAlpha", "function() { return 2; }");
+        let msg = panic_of(|| {
+            Registry::merged(&[a, c]);
+        });
+        assert!(
+            msg.contains("dynamic JS class extensions") && msg.contains("`addAlpha`"),
+            "{msg}"
+        );
     }
 }
 
