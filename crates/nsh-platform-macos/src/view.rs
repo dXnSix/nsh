@@ -1329,7 +1329,7 @@ define_class!(
         // The root sets NSH's cursor; other views pass it up to it.
         #[unsafe(method(cursorUpdate:))]
         fn cursor_update(&self, event: &NSEvent) {
-            if self.ignores_mouse_events() {
+            if self.drops_design_os_event() || self.ignores_mouse_events() {
                 return;
             }
             let main = self.surface();
@@ -2242,6 +2242,25 @@ impl ViewObj {
         native.hitTest(q).unwrap_or_else(me)
     }
 
+    /// Whether an unsolicited AppKit pointer, tracking, or cursor event must
+    /// be dropped in design mode because it did not originate from
+    /// [`crate::design`]'s synthetic delivery or an active native control's
+    /// modal mouse loop.
+    fn drops_design_os_event(&self) -> bool {
+        #[cfg(feature = "dev")]
+        {
+            should_drop_design_os_event(
+                crate::design::active(),
+                crate::design::delivering(),
+                crate::design::tracking(),
+            )
+        }
+        #[cfg(not(feature = "dev"))]
+        {
+            false
+        }
+    }
+
     /// An AppKit tracking area can still get events when its window lets
     /// the pointer through. A design tool gives its windows, which ignore
     /// the system's mouse, the tool's own ([`crate::input::follows_pointer`]).
@@ -2251,12 +2270,18 @@ impl ViewObj {
     }
 
     fn tracking_pointer(&self, event: &NSEvent) {
+        if self.drops_design_os_event() {
+            return;
+        }
         if !self.ignores_mouse_events() {
             self.pointer(event);
         }
     }
 
     fn pointer(&self, event: &NSEvent) {
+        if self.drops_design_os_event() {
+            return;
+        }
         // Under `nsh test --target macos` the agent's mouse is the only
         // one: the user's (and the enters and exits AppKit derives from
         // where it really is) would change what a test hovers with where it
@@ -2294,6 +2319,12 @@ impl ViewObj {
 
     /// Mouse moves, enters and exits over the root (hover, cursors).
     fn install_tracking(&self) {
+        // Design-mode windows receive synthetic pointer input from the tool
+        // rather than real physical-cursor `ActiveAlways` tracking areas.
+        #[cfg(feature = "dev")]
+        if crate::design::active() {
+            return;
+        }
         let mut root = self.ivars().root.borrow_mut();
         let r = root.get_or_insert_with(Box::default);
         if std::mem::replace(&mut r.tracking, true) {
@@ -2318,6 +2349,15 @@ impl ViewObj {
         };
         self.addTrackingArea(&area);
     }
+}
+
+/// Whether an AppKit pointer, tracking, or cursor event should be ignored
+/// because design mode is active and the event did not originate from
+/// [`crate::design`]'s synthetic delivery or an active native control's modal
+/// mouse-tracking loop.
+#[cfg(feature = "dev")]
+fn should_drop_design_os_event(active: bool, delivering: bool, tracking: bool) -> bool {
+    active && !delivering && !tracking
 }
 
 /// Ivars of [`Container`].
@@ -5792,6 +5832,20 @@ mod tests {
         state.style_box_mut().hidden = true;
         assert!(state.style.is_some());
         assert!(state.style().hidden);
+    }
+
+    #[cfg(feature = "dev")]
+    #[test]
+    fn design_os_event_guard_drops_unsolicited_events_and_allows_synthetic_delivery() {
+        // Normal (non-design) apps never drop AppKit pointer/tracking events.
+        assert!(!should_drop_design_os_event(false, false, false));
+        // Design mode drops unsolicited OS mouseMoved / mouseEntered / cursorUpdate.
+        assert!(should_drop_design_os_event(true, false, false));
+        // Design mode allows synthetic design::pointer / design::wheel delivery.
+        assert!(!should_drop_design_os_event(true, true, false));
+        // Design mode allows drag/up re-posted inside a native control's modal loop.
+        assert!(!should_drop_design_os_event(true, false, true));
+        assert!(!should_drop_design_os_event(true, true, true));
     }
 
     #[test]

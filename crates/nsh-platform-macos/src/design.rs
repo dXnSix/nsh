@@ -30,13 +30,7 @@ use std::{
 };
 
 use nsh_core::runtime::design::{self as core, DesignWindow};
-use objc2::{
-    MainThreadMarker,
-    encode::{Encoding, RefEncode},
-    msg_send,
-    rc::Retained,
-    runtime::AnyObject,
-};
+use objc2::{MainThreadMarker, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventType, NSView, NSWindow,
 };
@@ -51,16 +45,6 @@ pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
-/// A `CGEventRef`'s target.
-#[repr(C)]
-struct CgEvent {
-    _private: [u8; 0],
-}
-// SAFETY: an opaque CoreGraphics type, passed by pointer.
-unsafe impl RefEncode for CgEvent {
-    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__CGEvent", &[]));
-}
-
 /// A `CFRunLoopSourceContext` (version 0): only `perform` is used.
 #[repr(C)]
 struct SourceContext {
@@ -70,22 +54,8 @@ struct SourceContext {
     perform: extern "C" fn(*mut c_void),
 }
 
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    fn CGEventCreateScrollWheelEvent2(
-        source: *const c_void,
-        units: u32,
-        count: u32,
-        wheel1: i32,
-        wheel2: i32,
-        wheel3: i32,
-    ) -> *mut CgEvent;
-    fn CGEventSetLocation(event: *mut CgEvent, location: NSPoint);
-}
-
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
-    fn CFRelease(object: *const c_void);
     fn CFRunLoopGetMain() -> *mut c_void;
     fn CFRunLoopSourceCreate(
         allocator: *const c_void,
@@ -202,10 +172,98 @@ thread_local! {
     /// loop of its own, which takes the drags and the release from the
     /// app's event queue.
     static TRACKING: Cell<bool> = const { Cell::new(false) };
+    /// True while [`pointer`] or [`wheel`] is delivering synthetic design-tool
+    /// input; unsolicited AppKit tracking/pointer events are dropped in design
+    /// mode so the real OS cursor never collides with the synthetic pointer.
+    static DELIVERING: Cell<bool> = const { Cell::new(false) };
+    /// Sub-pixel remainder carried across continuous synthetic wheel events so
+    /// fractional deltas (`|dx|, |dy| < 1.0`) accumulate cleanly into integer
+    /// CoreGraphics `PointDeltaAxis1/2` steps instead of rounding to zero.
+    static WHEEL_REMAINDER: Cell<WheelRemainder> = const { Cell::new(WheelRemainder::ZERO) };
     /// Coalesced one-shot retry counter when a newly live window's `CAContext`
     /// has not been assigned by Core Animation's first commit yet.
     static CONTEXT_RETRY_ARMED: Cell<bool> = const { Cell::new(false) };
     static CONTEXT_RETRIES: Cell<u8> = const { Cell::new(0) };
+}
+
+/// Accumulates sub-pixel scroll deltas across continuous design wheel events.
+///
+/// On macOS, CoreGraphics stores `kCGScrollWheelEventPointDeltaAxis1/2` (which
+/// `NSEvent.scrollingDeltaY/X` reads when `hasPreciseScrollingDeltas` is true)
+/// as a 32-bit integer, so fractional deltas (`|dx|, |dy| < 1.0`, e.g. gentle
+/// trackpad gestures or zoomed canvas scrolls) would otherwise be lost on every
+/// tick. Carrying the fractional remainder forward preserves exact travel with
+/// zero overshoot or drift.
+#[derive(Clone, Copy, Default)]
+struct WheelRemainder {
+    x: f64,
+    y: f64,
+    last_at: f64,
+}
+
+impl WheelRemainder {
+    const ZERO: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        last_at: 0.0,
+    };
+
+    /// Resets stale remainders after the 200 ms latch idle window and returns
+    /// the whole-point scroll step to dispatch for `(dx, dy)` at `at` (seconds).
+    fn take(&mut self, dx: f64, dy: f64, at: f64) -> (i32, i32) {
+        fn take_whole(total: f64) -> (i32, f64) {
+            let nearest = total.round();
+            let step = if (total - nearest).abs() <= 1e-9 {
+                nearest as i32
+            } else {
+                total.trunc() as i32
+            };
+            let rem = total - f64::from(step);
+            (step, if rem.abs() <= 1e-9 { 0.0 } else { rem })
+        }
+        if !dx.is_finite() || !dy.is_finite() {
+            *self = Self::ZERO;
+            return (0, 0);
+        }
+        if self.last_at > 0.0 && (at < self.last_at || at - self.last_at > 0.2) {
+            self.x = 0.0;
+            self.y = 0.0;
+        }
+        self.last_at = at;
+        let (step_x, rem_x) = take_whole(self.x + dx);
+        let (step_y, rem_y) = take_whole(self.y + dy);
+        self.x = rem_x;
+        self.y = rem_y;
+        (step_x, step_y)
+    }
+}
+
+/// Whether design mode is currently delivering synthetic pointer or wheel input
+/// on this thread.
+pub(crate) fn delivering() -> bool {
+    DELIVERING.get()
+}
+
+/// Whether a native AppKit control is currently tracking a synthetic mouse
+/// press inside its own modal run loop (`postEvent:atStart:` re-posts).
+pub(crate) fn tracking() -> bool {
+    TRACKING.get()
+}
+
+/// Nesting-safe RAII guard marking synthetic design-tool delivery in progress
+/// (restores the previous state on drop, including early returns and panics).
+struct DeliveryGuard(bool);
+
+impl DeliveryGuard {
+    fn enter() -> Self {
+        Self(DELIVERING.replace(true))
+    }
+}
+
+impl Drop for DeliveryGuard {
+    fn drop(&mut self) {
+        DELIVERING.set(self.0);
+    }
 }
 
 /// Whether design window `id` is an offscreen picture-pool window (`picture:*`)
@@ -636,6 +694,7 @@ fn set_window_live(mtm: MainThreadMarker, id: &str, active: bool) {
             if !TRACKING.get() {
                 PRESSED.set(None);
             }
+            WHEEL_REMAINDER.set(WheelRemainder::ZERO);
             let surface = crate::surface::Surface::showing(&content);
             if let Some(surface) = surface.as_ref() {
                 for view in root_views(&content) {
@@ -743,9 +802,9 @@ fn viewport(content: &NSView, frame: NSRect, body: &Value) {
     }
 }
 
-/// The window point and the view under (`x`, `y`), measured from the
-/// content's top left.
-fn locate(content: &NSView, frame: NSRect, x: f64, y: f64) -> (NSPoint, Option<Retained<NSView>>) {
+/// The window point corresponding to (`x`, `y`), measured from the content's
+/// top left.
+fn window_point(content: &NSView, frame: NSRect, x: f64, y: f64) -> NSPoint {
     let local = NSPoint::new(
         x,
         if content.isFlipped() {
@@ -754,7 +813,13 @@ fn locate(content: &NSView, frame: NSRect, x: f64, y: f64) -> (NSPoint, Option<R
             frame.size.height - y
         },
     );
-    let in_window = content.convertPoint_toView(local, None);
+    content.convertPoint_toView(local, None)
+}
+
+/// The window point and the view under (`x`, `y`), measured from the
+/// content's top left.
+fn locate(content: &NSView, frame: NSRect, x: f64, y: f64) -> (NSPoint, Option<Retained<NSView>>) {
+    let in_window = window_point(content, frame, x, y);
     // SAFETY: the view's superview, read on the main thread.
     let parent = unsafe { content.superview() };
     let in_parent = parent.map_or(in_window, |parent| {
@@ -801,6 +866,7 @@ fn pointer(
     x: f64,
     y: f64,
 ) {
+    let _delivering = DeliveryGuard::enter();
     let (in_window, hit) = locate(content, frame, x, y);
     if kind == "leave" {
         let Some(event) = leave_event(in_window, window.windowNumber()) else {
@@ -874,38 +940,58 @@ fn pointer(
     }
 }
 
+/// Builds a synthetic continuous/pixel `ScrollWheel` event at `in_window`
+/// stamped `at` (seconds since system startup), with `-dy` / `-dx` matching
+/// AppKit's content-movement sign convention.
+fn wheel_event(
+    screen_height: f64,
+    in_window: NSPoint,
+    dx: i32,
+    dy: i32,
+    at: f64,
+) -> Option<Retained<NSEvent>> {
+    use objc2_core_graphics::{CGEvent, CGScrollEventUnit};
+    // AppKit's deltas move the content (positive: down / right); design
+    // deltas move the scroll offset (positive `dy`: content moves up).
+    let event = CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, -dy, -dx, 0)?;
+    // An event with no window reads its screen point as its window point:
+    // place it so that the two are the same.
+    CGEvent::set_location(
+        Some(&event),
+        objc2_core_foundation::CGPoint::new(in_window.x, screen_height - in_window.y),
+    );
+    // Nanoseconds since system startup, as `NSEvent.timestamp` reads it.
+    CGEvent::set_timestamp(Some(&event), (at * 1e9) as u64);
+    NSEvent::eventWithCGEvent(&event)
+}
+
 /// A scroll of (`dx`, `dy`) points (content moves up for a positive `dy`),
 /// given to the view under the point.
 fn wheel(mtm: MainThreadMarker, content: &NSView, frame: NSRect, x: f64, y: f64, dx: f64, dy: f64) {
-    let (in_window, hit) = locate(content, frame, x, y);
-    let Some(hit) = hit else { return };
-    // SAFETY: a scroll event made and released here; its location is set
-    // before AppKit wraps it.
-    unsafe {
-        let event = CGEventCreateScrollWheelEvent2(
-            std::ptr::null(),
-            0,
-            2,
-            (-dy).round() as i32,
-            (-dx).round() as i32,
-            0,
-        );
-        if event.is_null() {
-            return;
-        }
-        // An event with no window reads its screen point as its window
-        // point: place it so that the two are the same.
-        let height = objc2_app_kit::NSScreen::screens(mtm)
-            .firstObject()
-            .map_or(frame.size.height, |s| s.frame().size.height);
-        CGEventSetLocation(event, NSPoint::new(in_window.x, height - in_window.y));
-        let ns: Option<Retained<NSEvent>> =
-            msg_send![objc2::class!(NSEvent), eventWithCGEvent: event];
-        if let Some(ns) = ns {
+    let at = now();
+    let (step_x, step_y) = WHEEL_REMAINDER.with(|rem| {
+        let mut state = rem.get();
+        let step = state.take(dx, dy, at);
+        rem.set(state);
+        step
+    });
+    if step_x == 0 && step_y == 0 {
+        return;
+    }
+    let in_window = window_point(content, frame, x, y);
+    let screen_height = objc2_app_kit::NSScreen::screens(mtm)
+        .firstObject()
+        .map_or(frame.size.height, |s| s.frame().size.height);
+    let Some(ns) = wheel_event(screen_height, in_window, step_x, step_y, at) else {
+        return;
+    };
+    let _delivering = DeliveryGuard::enter();
+    crate::view::scripted(&ns, || {
+        let (_, hit) = locate(content, frame, x, y);
+        if let Some(hit) = hit {
             hit.scrollWheel(&ns);
         }
-        CFRelease(event as *const c_void);
-    }
+    });
 }
 
 /// A key, as the DOM names it, given to the window, whose focused view
@@ -981,5 +1067,109 @@ mod tests {
         let event = leave_event(NSPoint::new(-10_000.0, -10_000.0), 0)
             .expect("synthetic MouseExited tracking event");
         assert_eq!(event.r#type(), NSEventType::MouseExited);
+    }
+
+    #[test]
+    fn wheel_event_has_monotonic_timestamp_and_exact_sign() {
+        let t0 = now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let t1 = now();
+        let e0 = wheel_event(900.0, NSPoint::new(100.0, 200.0), 3, -5, t0)
+            .expect("synthetic ScrollWheel event 0");
+        let e1 = wheel_event(900.0, NSPoint::new(100.0, 200.0), -12, 42, t1)
+            .expect("synthetic ScrollWheel event 1");
+
+        assert_eq!(e0.r#type(), NSEventType::ScrollWheel);
+        assert!(e0.hasPreciseScrollingDeltas());
+        assert!(e0.timestamp() > 0.0, "timestamp must be non-zero");
+        assert!(
+            (e0.timestamp() - t0).abs() < 1e-3,
+            "timestamp should match systemUptime: {} vs {t0}",
+            e0.timestamp()
+        );
+        assert!(
+            e1.timestamp() > e0.timestamp(),
+            "timestamp must advance monotonically: {} vs {}",
+            e0.timestamp(),
+            e1.timestamp()
+        );
+        // AppKit scrollingDeltaY/X move content (-dy / -dx).
+        assert_eq!(e0.scrollingDeltaY(), 5.0);
+        assert_eq!(e0.scrollingDeltaX(), -3.0);
+        assert_eq!(e1.scrollingDeltaY(), -42.0);
+        assert_eq!(e1.scrollingDeltaX(), 12.0);
+    }
+
+    #[test]
+    fn wheel_remainder_preserves_subpixel_deltas_and_resets_after_idle() {
+        let mut rem = WheelRemainder::ZERO;
+        // Continuous sub-pixel stream: 4 × 0.25 horizontal and 10 × -0.3 vertical.
+        let mut total_x = 0;
+        let mut total_y = 0;
+        for i in 0..4 {
+            let (sx, _) = rem.take(0.25, 0.0, 10.0 + f64::from(i) * 0.016);
+            total_x += sx;
+        }
+        assert_eq!(total_x, 1, "4 × 0.25 must accumulate to 1pt");
+
+        for i in 0..10 {
+            let (_, sy) = rem.take(0.0, -0.3, 10.1 + f64::from(i) * 0.016);
+            total_y += sy;
+        }
+        assert_eq!(total_y, -3, "10 × -0.3 must accumulate to -3pt");
+
+        // Stale sub-pixel remainder clears after > 200 ms idle gap.
+        let mut stale = WheelRemainder::ZERO;
+        assert_eq!(stale.take(0.0, 0.7, 1.0), (0, 0));
+        // 300 ms later: stale 0.7 is dropped, so +0.4 does not cross 1.0.
+        assert_eq!(stale.take(0.0, 0.4, 1.3), (0, 0));
+        // Within 16 ms: 0.4 + 0.6 crosses 1.0 cleanly.
+        assert_eq!(stale.take(0.0, 0.6, 1.316), (0, 1));
+    }
+
+    #[test]
+    fn wheel_event_timestamps_release_scroll_latch_after_idle() {
+        let t0 = now();
+        let e0 =
+            wheel_event(900.0, NSPoint::new(100.0, 200.0), 0, 10, t0).expect("first wheel event");
+        // 50 ms later: same direction stays latched (< 200 ms).
+        let e_same = wheel_event(900.0, NSPoint::new(100.0, 200.0), 0, 10, t0 + 0.05)
+            .expect("second wheel event");
+        // 250 ms later: past the 200 ms latch window, cursor can switch scroll targets.
+        let e_after = wheel_event(900.0, NSPoint::new(100.0, 200.0), 0, 10, t0 + 0.25)
+            .expect("third wheel event");
+
+        let ms0 = crate::input::event_time(&e0);
+        let ms_same = crate::input::event_time(&e_same);
+        let ms_after = crate::input::event_time(&e_after);
+        assert!(ms0 > 0.0);
+        assert!(ms_same - ms0 < 200.0);
+        assert!(ms_after - ms0 >= 200.0);
+    }
+
+    #[test]
+    fn delivery_guard_nests_and_restores_on_drop_and_unwind() {
+        assert!(!delivering());
+        {
+            let _outer = DeliveryGuard::enter();
+            assert!(delivering());
+            {
+                let _inner = DeliveryGuard::enter();
+                assert!(delivering());
+            }
+            // Inner drop must NOT clear outer guard (e.g. re-entrant drag/up
+            // inside an AppKit control's modal mouse loop).
+            assert!(delivering());
+        }
+        assert!(!delivering());
+
+        // Panic unwind restores DELIVERING to false.
+        let result = std::panic::catch_unwind(|| {
+            let _guard = DeliveryGuard::enter();
+            assert!(delivering());
+            panic!("simulated panic during synthetic delivery");
+        });
+        assert!(result.is_err());
+        assert!(!delivering());
     }
 }

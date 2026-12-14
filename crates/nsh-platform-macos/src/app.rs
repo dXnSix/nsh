@@ -970,7 +970,7 @@ define_class!(
         }
 
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
-        fn should_handle_reopen(&self, _app: &NSApplication, _visible: bool) -> bool {
+        fn should_handle_reopen(&self, _app: &NSApplication, visible: bool) -> bool {
             let running = RUNNING.with(|running| {
                 running
                     .borrow()
@@ -978,8 +978,8 @@ define_class!(
                     .map(|running| (running.window.clone(), running.view.surface().clone()))
             });
             if let Some((_window, surface)) = running {
-                // The app opens or focuses the window it wants: there is no
-                // privileged main window to show.
+                // Keep emitting `WindowEvent::Reopen` so apps listening to
+                // `Application.on("reopen", ...)` still handle Dock clicks.
                 surface.event(
                     nsh_core::ROOT_ID,
                     nsh_core::EventKind::Window,
@@ -987,6 +987,9 @@ define_class!(
                         nsh_core::desktop::WindowEvent::Reopen,
                     )),
                 );
+                if !visible {
+                    crate::window::restore_minimized(&surface);
+                }
             }
             false
         }
