@@ -61,6 +61,19 @@ impl Font {
 /// ([`face_font`]).
 pub(crate) type MeasureFont = Rc<dyn Fn(&Font) -> Rc<dyn Fn(&str) -> Points>>;
 
+/// Whether a decoration's `line_style` sets a line height.
+fn decoration_has_line_height(d: &EditorDecoration) -> bool {
+    d.line_style.as_ref().is_some_and(|style| {
+        style.decls().iter().any(|decl| {
+            matches!(
+                decl,
+                nsh_core::StyleDecl::Set(nsh_core::StyleKey::LineHeight, _)
+                    | nsh_core::StyleDecl::Default(nsh_core::StyleKey::LineHeight, _)
+            )
+        })
+    })
+}
+
 /// The font of a decoration's text (`family` and / or `size` set, the
 /// editor's `base` otherwise), as drawn: its size grown by the user's text
 /// size (`scale`) as the editor's is. A row with larger text is taller in
@@ -298,6 +311,8 @@ pub(crate) struct State {
     measure_font: MeasureFont,
     /// A decoration sets a font.
     has_fonts: bool,
+    /// A decoration's `line_style` sets a line height.
+    has_line_height: bool,
     pub(crate) diagnostics: Vec<Mark<EditorDiagnostic>>,
     /// Which diagnostics are long: a row looks for the short ones over it
     /// by start, through the long ones one by one.
@@ -379,6 +394,8 @@ pub(crate) struct State {
     pub(crate) reported_pending: bool,
     /// The selections last reported (`onSelectionChange`).
     pub(crate) reported_selections: Vec<EditorSelection>,
+    /// Whether the last reported selection change was during an active drag.
+    pub(crate) reported_dragging: bool,
     /// What a search in the selection searches, carried through edits
     /// (`select::set_search`).
     pub(crate) search_scope: Option<Vec<Mark<()>>>,
@@ -424,6 +441,7 @@ impl State {
             font_scale: 1.0,
             measure_font,
             has_fonts: false,
+            has_line_height: false,
             diagnostics: Vec::new(),
             tag_reach: app_highlight::Reach::default(),
             decorations: Vec::new(),
@@ -454,6 +472,7 @@ impl State {
             echoes: false,
             reported_pending: false,
             reported_selections: Vec::new(),
+            reported_dragging: false,
             search_scope: None,
         }
     }
@@ -1396,11 +1415,13 @@ impl State {
     }
 
     /// Sets the decorations, resolved (`marks`) and as the app gave them.
+    /// Returns whether text layout changed (fonts, inline labels, or
+    /// decoration line-height) and rows must be re-laid out.
     pub(crate) fn set_decorations(
         &mut self,
         marks: Vec<Mark<usize>>,
         items: Vec<EditorDecoration>,
-    ) {
+    ) -> bool {
         self.decoration_reach = app_highlight::Reach::of(&marks);
         // A labeled decoration the app gives again (its range and look)
         // keeps the width its box was laid out at.
@@ -1440,13 +1461,17 @@ impl State {
         self.has_fonts = items
             .iter()
             .any(|d| d.font_family.is_some() || valid_size(d.font_size).is_some());
+        let had_line_height = self.has_line_height;
+        self.has_line_height = items.iter().any(decoration_has_line_height);
         self.decoration_items = items;
-        if self.has_fonts || had_fonts {
+        let fonts_changed = self.has_fonts || had_fonts;
+        if fonts_changed {
             self.update_fonts();
         }
         // After the fonts: a label is drawn in the font around it.
         self.labels_dirty = true;
-        self.sync_labels();
+        let labels_changed = self.sync_labels();
+        fonts_changed || labels_changed || self.has_line_height || had_line_height
     }
 
     /// Sets the app's blocks (`blocks`): the first of each id. Whether
@@ -3814,5 +3839,115 @@ mod tests {
             let _ = st.gutter_row(row);
         }
         assert!(st.fold_candidates.is_none());
+    }
+
+    #[test]
+    fn set_decorations_reports_layout_change_only_for_fonts_labels_or_line_height() {
+        use super::super::EditorRange;
+
+        let mut st = state("alpha beta\ngamma delta\n");
+        let apply = |st: &mut State, items: Vec<EditorDecoration>| {
+            let indexes: Vec<usize> = (0..items.len()).collect();
+            let marks = diagnostics::resolve(&st.buffer, &indexes, |i| items[*i].range);
+            st.set_decorations(marks, items)
+        };
+
+        // Pure highlight / line_class / gutter / overview_ruler / non-line-height line_style
+        // decorations must NOT trigger a text layout bump.
+        let non_layout = vec![EditorDecoration {
+            range: EditorRange::new(EditorPosition::new(0, 0), EditorPosition::new(0, 5)),
+            class: Some("bg-amber-200".into()),
+            line_class: Some("bg-muted".into()),
+            line_style: Some(nsh_core::element::Style::default().with(
+                nsh_core::StyleKey::BackgroundColor,
+                nsh_core::PropertyValue::Color(Some(nsh_core::Color::rgba(255, 0, 0, 50))),
+            )),
+            gutter: Some(super::super::EditorGutterMark {
+                class: Some("bg-green-500".into()),
+                ..Default::default()
+            }),
+            overview_ruler: Some(super::super::EditorOverviewRulerMark {
+                class: Some("bg-blue-500".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        assert!(
+            !apply(&mut st, non_layout),
+            "pure visual/gutter/ruler decorations must not signal layout_changed"
+        );
+        // Clearing pure visual decorations also does not change layout.
+        assert!(!apply(&mut st, Vec::new()));
+
+        // Font size / family decorations DO change layout when added and when removed.
+        let with_font = vec![EditorDecoration {
+            range: EditorRange::new(EditorPosition::new(0, 0), EditorPosition::new(0, 5)),
+            font_size: Some(px(24.0)),
+            ..Default::default()
+        }];
+        assert!(
+            apply(&mut st, with_font),
+            "adding a font decoration must signal layout_changed"
+        );
+        assert!(
+            apply(&mut st, Vec::new()),
+            "removing a font decoration must signal layout_changed"
+        );
+
+        // Inline label decorations DO change layout when added and when removed.
+        let with_label = vec![EditorDecoration {
+            range: EditorRange::new(EditorPosition::new(0, 0), EditorPosition::new(0, 5)),
+            label: Some("pill".into()),
+            ..Default::default()
+        }];
+        assert!(
+            apply(&mut st, with_label),
+            "adding an inline label decoration must signal layout_changed"
+        );
+        assert!(
+            apply(&mut st, Vec::new()),
+            "removing an inline label decoration must signal layout_changed"
+        );
+
+        // line_style with LineHeight DOES change layout when added and when removed.
+        let with_line_height = vec![EditorDecoration {
+            range: EditorRange::new(EditorPosition::new(0, 0), EditorPosition::new(0, 5)),
+            line_style: Some(nsh_core::element::Style::default().with(
+                nsh_core::StyleKey::LineHeight,
+                nsh_core::PropertyValue::LineHeight(nsh_core::LineHeight::from(px(32.0))),
+            )),
+            ..Default::default()
+        }];
+        assert!(
+            apply(&mut st, with_line_height),
+            "adding a line_style with LineHeight must signal layout_changed"
+        );
+        assert!(
+            apply(&mut st, Vec::new()),
+            "removing a line_style with LineHeight must signal layout_changed"
+        );
+    }
+
+    #[test]
+    fn visible_rows_trims_excess_spare_slots_and_empties_when_hidden() {
+        use super::super::view::plan_visible_row_slots;
+
+        // Materialize 80 rows.
+        let slots = plan_visible_row_slots(&[], 0..80, 200);
+        assert_eq!(slots.len(), 80);
+
+        // Shrink visible window to 10 rows: retain at most 10 + 16 = 26 slots.
+        let shrunk = plan_visible_row_slots(&slots, 10..20, 200);
+        assert_eq!(shrunk.len(), 26);
+        for row in 10..20 {
+            assert!(
+                shrunk.iter().any(|&(_, r)| r == row),
+                "active row {row} must stay assigned"
+            );
+        }
+
+        // Empty visible window (e.g. Display::None or empty text) releases all slots.
+        let hidden = plan_visible_row_slots(&shrunk, 0..0, 200);
+        assert!(hidden.is_empty());
     }
 }

@@ -197,6 +197,8 @@ fn gutter(ed: Ed, pointer: GutterPointer) -> impl IntoElement {
     // again for each.
     let number_width = {
         let ed = ed.clone();
+        let cached_zero: std::cell::RefCell<Option<(SharedString, u32, u32, Points)>> =
+            std::cell::RefCell::new(None);
         let width = computed(move || {
             ed.text_rev.get();
             if !props.line_numbers.get() {
@@ -204,7 +206,25 @@ fn gutter(ed: Ed, pointer: GutterPointer) -> impl IntoElement {
             }
             let st = ed.st.borrow();
             let digits = st.buffer.line_count().max(1).ilog10() as usize + 1;
-            let zero = super::controller::text_width(&st.font.css(), "0");
+            let size_bits = st.font.size.0.to_bits();
+            let scale_bits = st.font_scale.to_bits();
+            let zero = {
+                let mut cache = cached_zero.borrow_mut();
+                match &*cache {
+                    Some((family, size, scale, zero))
+                        if *family == st.font.family
+                            && *size == size_bits
+                            && *scale == scale_bits =>
+                    {
+                        *zero
+                    }
+                    _ => {
+                        let zero = super::controller::text_width(&st.font.css(), "0");
+                        *cache = Some((st.font.family.clone(), size_bits, scale_bits, zero));
+                        zero
+                    }
+                }
+            };
             // Whole points: the text engines of AppKit, UIKit and Win32 round
             // a measured width up, so a number laid out in the exact width
             // of its digits is a fraction too wide and shows as "…".
@@ -725,6 +745,54 @@ fn chevron(size: Points, folded: bool) -> impl IntoElement {
 /// Rows staying keep their slots, so in slot order they keep their order.
 /// Slots no row takes keep the row they had, out of view, rather than go:
 /// the window shrinks near the text's ends and grows again past them.
+/// Maximum number of spare row slots kept warm beyond the active visible window.
+const MAX_SPARE_ROWS: usize = 16;
+
+/// Plans the `(slot, row)` assignments for the visible display rows `rows`,
+/// reusing slots across scrolls while trimming excess spare slots beyond
+/// `rows.len() + MAX_SPARE_ROWS` (and releasing all slots when `rows` is empty).
+pub(crate) fn plan_visible_row_slots(
+    last: &[(usize, usize)],
+    rows: std::ops::Range<usize>,
+    count: usize,
+) -> Vec<(usize, usize)> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut free: Vec<(usize, usize)> = Vec::new();
+    let mut kept = std::collections::HashMap::with_capacity(last.len());
+    for &(slot, row) in last {
+        if rows.contains(&row) {
+            kept.insert(row, slot);
+        } else {
+            free.push((slot, row));
+        }
+    }
+    // Freed slots in descending order so `pop()` takes the lowest slot first.
+    free.sort_unstable_by(|a, b| b.cmp(a));
+    let mut next = last.iter().map(|s| s.0 + 1).max().unwrap_or(0);
+    let mut slots: Vec<(usize, usize)> = rows
+        .map(|row| {
+            let slot = kept.get(&row).copied().or_else(|| free.pop().map(|f| f.0));
+            let slot = slot.unwrap_or_else(|| {
+                next += 1;
+                next - 1
+            });
+            (slot, row)
+        })
+        .collect();
+    // Keep at most `MAX_SPARE_ROWS` valid spare slots (lowest slot ids first)
+    // so hidden or shrunk editors do not permanently retain high-water-mark rows.
+    slots.extend(
+        free.into_iter()
+            .rev()
+            .filter(|&(_, row)| row < count)
+            .take(MAX_SPARE_ROWS),
+    );
+    slots.sort_unstable();
+    slots
+}
+
 fn visible_rows(ed: Ed) -> Memo<Vec<(usize, usize)>> {
     let last = std::cell::RefCell::new(Vec::<(usize, usize)>::new());
     computed(move || {
@@ -732,31 +800,7 @@ fn visible_rows(ed: Ed) -> Memo<Vec<(usize, usize)>> {
         let rows = ed.visible_rows();
         let count = ed.st.borrow().display.row_count();
         let mut last = last.borrow_mut();
-        let mut free: Vec<(usize, usize)> = Vec::new();
-        let mut kept = std::collections::HashMap::with_capacity(last.len());
-        for &(slot, row) in last.iter() {
-            if rows.contains(&row) {
-                kept.insert(row, slot);
-            } else {
-                free.push((slot, row));
-            }
-        }
-        // Freed slots in order, the lowest taken first.
-        free.sort_unstable_by(|a, b| b.cmp(a));
-        let mut next = last.iter().map(|s| s.0 + 1).max().unwrap_or(0);
-        let mut slots: Vec<(usize, usize)> = rows
-            .map(|row| {
-                let slot = kept.get(&row).copied().or_else(|| free.pop().map(|f| f.0));
-                let slot = slot.unwrap_or_else(|| {
-                    next += 1;
-                    next - 1
-                });
-                (slot, row)
-            })
-            .collect();
-        // Spare slots: their rows, while the text still has them.
-        slots.extend(free.into_iter().filter(|&(_, row)| row < count));
-        slots.sort_unstable();
+        let slots = plan_visible_row_slots(&last, rows, count);
         last.clone_from(&slots);
         slots
     })
@@ -1192,7 +1236,6 @@ fn match_rects(ed: Ed) -> impl IntoElement {
         ed.text_rev.get();
         ed.marks_rev.get();
         ed.current_match_rev.get();
-        ed.sel_rev.get();
         ed.composing.with(|_| ());
         let rows = ed.visible_rows();
         let rects = ed.st.borrow().match_rects(rows);
@@ -1762,7 +1805,7 @@ fn sink(ed: Ed) -> impl IntoElement {
         // The native field is only a keyboard sink; its semantic value is
         // the document, including off-screen rows and external updates.
         .accessibility_value(move || {
-            content.text_rev.get();
+            content.content_rev.get();
             Some(nsh_core::AccessibilityValue {
                 text: Some(content.text().into()),
                 ..Default::default()

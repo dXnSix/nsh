@@ -110,6 +110,9 @@ pub(crate) struct Ed {
     pub(crate) cx: Scope<EditorEvent>,
     /// The text or its layout changed: rows' content and positions.
     pub(crate) text_rev: Signal<u64>,
+    /// The buffer's text content changed (actual text mutations only, not
+    /// layout, wrapping, font, or decoration updates).
+    pub(crate) content_rev: Signal<u64>,
     /// Highlighting progressed (tokens of rows changed).
     pub(crate) hl_rev: Signal<u64>,
     /// The selections changed.
@@ -229,6 +232,7 @@ impl Ed {
             props,
             cx,
             text_rev: signal(0),
+            content_rev: signal(0),
             hl_rev: signal(0),
             sel_rev: signal(0),
             marks_rev: signal(0),
@@ -430,14 +434,16 @@ impl Ed {
         let ed = self.clone();
         effect(move || {
             let items = ed.props.decorations.get();
-            {
+            let layout_changed = {
                 let mut st = ed.st.borrow_mut();
                 let indexes: Vec<usize> = (0..items.len()).collect();
                 let marks = diagnostics::resolve(&st.buffer, &indexes, |i| items[*i].range);
-                st.set_decorations(marks, items);
-            }
+                st.set_decorations(marks, items)
+            };
             ed.marks_rev.update(|r| *r += 1);
-            ed.bump_text();
+            if layout_changed {
+                ed.bump_text();
+            }
         });
         let ed = self.clone();
         effect(move || {
@@ -504,6 +510,7 @@ impl Ed {
         };
         if !changes.is_empty() {
             self.end_snippet();
+            self.bump_content();
             self.bump_text();
             self.bump_selection();
             self.schedule_highlight();
@@ -514,6 +521,10 @@ impl Ed {
 
     pub(crate) fn bump_text(&self) {
         self.text_rev.update(|r| *r += 1);
+    }
+
+    pub(crate) fn bump_content(&self) {
+        self.content_rev.update(|r| *r += 1);
     }
 
     /// The selections changed: a label they now touch or no longer touch
@@ -650,6 +661,7 @@ impl Ed {
                     st.reveal(head);
                     self.sel_history.borrow_mut().reset(&st.selections);
                 }
+                self.bump_content();
                 self.bump_text();
                 self.bump_selection();
                 self.marks_rev.update(|r| *r += 1);
@@ -881,6 +893,7 @@ impl Ed {
                 st.changed(&changes);
                 self.sel_history.borrow_mut().reset(&st.selections);
             }
+            self.bump_content();
             self.bump_text();
             self.bump_selection();
             self.marks_rev.update(|r| *r += 1);
@@ -1249,17 +1262,25 @@ impl Ed {
         let Some(drag) = self.drag.get() else { return };
         let at = page + drag.shift + (self.scroll_offset() - drag.scroll);
         if let Some(from) = drag.block {
-            {
+            let changed = {
                 let mut st = self.st.borrow_mut();
                 let block = st.block_selection(from, at);
-                st.selections = block;
+                if st.selections == block {
+                    false
+                } else {
+                    st.selections = block;
+                    true
+                }
+            };
+            if !changed {
+                return;
             }
             self.bump_selection();
             self.report_selections();
             self.show_caret();
             return;
         }
-        {
+        let changed = {
             let mut st = self.st.borrow_mut();
             let offset = st.offset_at(at);
             let word_chars = st.language.word_chars;
@@ -1284,7 +1305,17 @@ impl Ed {
             let index = st.selections.primary_index();
             let mut all = st.selections.all().to_vec();
             all[index] = selection;
-            st.selections = Selections::new(all, index);
+            let next = Selections::new(all, index);
+            if st.selections == next {
+                false
+            } else {
+                st.selections = next;
+                true
+            }
+        };
+        if !changed {
+            self.follow_drag_edge(page);
+            return;
         }
         self.bump_selection();
         self.report_selections();
@@ -1298,8 +1329,11 @@ impl Ed {
         self.autoscroll.borrow_mut().stop();
         if self.drag.take().is_some() {
             // What the drag selected is a step `undoSelection` goes back from.
-            let st = self.st.borrow();
-            self.sel_history.borrow_mut().record(&st.selections);
+            {
+                let st = self.st.borrow();
+                self.sel_history.borrow_mut().record(&st.selections);
+            }
+            self.report_selections();
         }
     }
 
@@ -1409,6 +1443,7 @@ impl Ed {
             changes
         };
         if !changes.is_empty() {
+            self.bump_content();
             self.bump_text();
             self.bump_selection();
             self.report_text();
@@ -1651,16 +1686,19 @@ impl Ed {
     }
 
     pub(crate) fn report_selections(&self) {
+        let dragging = self.drag.get().is_some();
         let selections = {
             let mut st = self.st.borrow_mut();
             let selections = st.editor_selections();
-            if st.reported_selections == selections {
+            if st.reported_selections == selections && st.reported_dragging == dragging {
                 return;
             }
             st.reported_selections = selections.clone();
+            st.reported_dragging = dragging;
             selections
         };
-        self.cx.emit(EditorEvent::SelectionChange(selections));
+        self.cx
+            .emit(EditorEvent::SelectionChange(selections, dragging));
     }
 
     fn report_search(&self) {

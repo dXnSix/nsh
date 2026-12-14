@@ -13,7 +13,7 @@ use std::{
 
 use nsh_base::editor::{
     Editor, EditorApi, EditorCodeActionRequest, EditorCommand, EditorDefinitionRequest,
-    EditorDefinitionTrigger, EditorPosition, EditorRange, EditorSelection, editor,
+    EditorDefinitionTrigger, EditorEvent, EditorPosition, EditorRange, editor,
 };
 use nsh_core::{
     Cursor, EventKind, EventPayload, MountItem, MouseEvent, NodeId, PressEvent, Size,
@@ -110,12 +110,14 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                 }
             ))
         })
-        .on_selection_change(move |s: &Vec<EditorSelection>| {
-            let text: Vec<String> = s
-                .iter()
-                .map(|s| format!("{}>{}", position(s.anchor), position(s.head)))
-                .collect();
-            selections.set(text.join(","));
+        .on_selection_change(move |e: &EditorEvent| {
+            if let EditorEvent::SelectionChange(s, _) = e {
+                let text: Vec<String> = s
+                    .iter()
+                    .map(|s| format!("{}>{}", position(s.anchor), position(s.head)))
+                    .collect();
+                selections.set(text.join(","));
+            }
         })
         .component_ref(&ed)
         .size_full();

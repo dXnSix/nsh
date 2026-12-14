@@ -9,8 +9,8 @@ use std::time::Duration;
 use nsh_base::editor::{
     Editor, EditorApi, EditorCommand, EditorCompletionAcceptEvent, EditorCompletionItem,
     EditorCompletionKind, EditorCompletionRequest, EditorCompletionTrigger, EditorDecoration,
-    EditorEdit, EditorInlineCompletionRequest, EditorInsertTextFormat, EditorPosition, EditorRange,
-    EditorSelection, EditorToken, editor,
+    EditorEdit, EditorEvent, EditorInlineCompletionRequest, EditorInsertTextFormat, EditorPosition,
+    EditorRange, EditorSelection, EditorToken, editor,
 };
 use nsh_core::{
     PayloadValue, Size,
@@ -138,7 +138,11 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .completion_trigger_characters(vec![SharedString::from(".")])
         .inline_completion_delay(50.0)
         .on_change(move |text: &SharedString| value.set(text.to_string()))
-        .on_selection_change(move |all: &Vec<EditorSelection>| selected.set(selections_text(all)))
+        .on_selection_change(move |e: &EditorEvent| {
+            if let EditorEvent::SelectionChange(all, _) = e {
+                selected.set(selections_text(all));
+            }
+        })
         .on_completion_request(move |e: &EditorCompletionRequest| {
             requests.update(|n| *n += 1);
             last_id.set(e.id);

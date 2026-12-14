@@ -242,9 +242,11 @@ pub enum EditorEvent {
     /// The text changed (the whole new text).
     #[args(value)]
     Change(SharedString),
-    /// The selections changed: every one, the primary (newest) last.
-    #[args(selections)]
-    SelectionChange(Vec<EditorSelection>),
+    /// The selections changed: every one, the primary (newest) last; `dragging`
+    /// is true while a pointer drag is still extending the selection and flips
+    /// to false when the drag ends.
+    #[args(selections, dragging)]
+    SelectionChange(Vec<EditorSelection>, bool),
     /// The editor took the focus.
     Focus,
     /// The editor lost the focus.
