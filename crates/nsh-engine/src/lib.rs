@@ -4807,13 +4807,18 @@ impl<M: TextEngine> State<M> {
         }
     }
 
-    /// Sends the pending touch move.
+    /// Sends the pending touch move: to the Rust components first, then to JS
+    /// unless a component consumed it.
     fn dispatch_touch_move(&mut self, script: Option<&Script>) {
-        if let Some((id, mut touch)) = self.touch_move.take()
-            && let Some(script) = script
-        {
+        if let Some((id, mut touch)) = self.touch_move.take() {
             self.core.stamp_touch_window(&mut touch);
-            script.dispatch_event(id, EventKind::Touch, &EventPayload::Touch(touch));
+            let payload = EventPayload::Touch(touch);
+            if self.core.component_event(id, EventKind::Touch, &payload) {
+                return;
+            }
+            if let Some(script) = script {
+                script.dispatch_event(id, EventKind::Touch, &payload);
+            }
         }
     }
 
@@ -5575,12 +5580,33 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 }
                 return true;
             }
-            // Events earlier input queued for JS go before this one's.
-            state.deliver_queued_events(script);
-            if !matches!(&payload, EventPayload::Touch(t) if t.phase == nsh_core::TouchPhase::Move)
-            {
-                state.dispatch_mouse_moves(script);
+            // Touch moves coalesce across the batch before Rust component
+            // dispatch or JS event delivery, mirroring MouseMove.
+            if let EventPayload::Touch(mut touch) = payload {
+                if touch.phase == nsh_core::TouchPhase::Move {
+                    state.core.stamp_touch_window(&mut touch);
+                    match &mut state.touch_move {
+                        Some((pending_id, pending)) if *pending_id == id => {
+                            pending.merge_move(*touch);
+                        }
+                        _ => {
+                            state.dispatch_touch_move(script);
+                            state.touch_move = Some((id, touch));
+                        }
+                    }
+                    return true;
+                }
+                payload = EventPayload::Touch(touch);
             }
+            // Events earlier input queued for JS go before pending moves and
+            // before this event.
+            state.deliver_queued_events(script);
+            // Any non-Move event (including Touch Start/End/Cancel, presses,
+            // keys, etc.) comes strictly after pending touch and mouse moves.
+            state.dispatch_touch_move(script);
+            state.dispatch_mouse_moves(script);
+            // Deliver anything the flushed moves queued for JS before this event.
+            state.deliver_queued_events(script);
             // The core tracks input text for layout and to recognize stale
             // values (from JS and from Rust components alike).
             if let (EventKind::ChangeText, EventPayload::Text { text, count }) = (event, &payload) {
@@ -5622,7 +5648,10 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             }
             // A built-in menu yields to the app's around it, to a JS
             // listener as to a Rust one.
-            let (id, payload) = state.core.event_target(id, event, payload);
+            let (id, mut payload) = state.core.event_target(id, event, payload);
+            if let EventPayload::Touch(touch) = &mut payload {
+                state.core.stamp_touch_window(touch);
+            }
             // Key transitions bubble to the focused view's enabled
             // ancestors within its window, for Rust and JS listeners
             // alike, from this one platform event.
@@ -5641,17 +5670,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             if state.core.component_event(id, event, &payload) {
                 return true;
             }
-            if let EventPayload::Touch(mut touch) = payload {
-                state.core.stamp_touch_window(&mut touch);
-                if touch.phase == nsh_core::TouchPhase::Move {
-                    match &mut state.touch_move {
-                        Some((_, pending)) => pending.merge_move(*touch),
-                        None => state.touch_move = Some((id, touch)),
-                    }
-                    return true;
-                }
-                // Moves before a start, end or cancel go first.
-                state.dispatch_touch_move(script);
+            if let EventPayload::Touch(touch) = payload {
                 if let Some(script) = script {
                     script.dispatch_event(id, event, &EventPayload::Touch(touch));
                 }

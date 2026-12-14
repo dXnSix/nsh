@@ -113,7 +113,11 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             value.set(text.to_string());
             changes.update(|n| *n += 1);
         })
-        .on_selection_change(move |all: &Vec<EditorSelection>| selections.set(selections_text(all)))
+        .on_selection_change(move |e: &EditorEvent| {
+            if let EditorEvent::SelectionChange(all, _) = e {
+                selections.set(selections_text(all));
+            }
+        })
         .on_search_change(move |r: &EditorSearchResult| {
             let current = r.current.map_or("-".to_string(), |c| c.to_string());
             matches.set(format!("{} {current}", r.count));
@@ -828,8 +832,10 @@ fn ReplaceHarness(props: ReplaceProps) -> impl IntoElement {
                         value.set(text.to_string());
                         changes.update(|n| *n += 1);
                     })
-                    .on_selection_change(move |all: &Vec<EditorSelection>| {
-                        selections.set(selections_text(all));
+                    .on_selection_change(move |e: &EditorEvent| {
+                        if let EditorEvent::SelectionChange(all, _) = e {
+                            selections.set(selections_text(all));
+                        }
                     })
                     .on_search_change(move |r: &EditorSearchResult| {
                         let current = r.current.map_or("-".to_string(), |c| c.to_string());
@@ -1683,8 +1689,10 @@ fn a_block_holds_the_apps_content_between_two_lines() {
                                 .on_press(move || pressed.update(|n| *n += 1))
                                 .child(text(format!("Figure {}", b.id)))
                         })
-                        .on_selection_change(move |all: &Vec<EditorSelection>| {
-                            selections.set(selections_text(all))
+                        .on_selection_change(move |e: &EditorEvent| {
+                            if let EditorEvent::SelectionChange(all, _) = e {
+                                selections.set(selections_text(all));
+                            }
                         })
                         .size_full(),
                 ),
@@ -1733,8 +1741,10 @@ fn a_press_or_drag_over_a_blank_block_lands_on_the_line_beside_it() {
                             EditorBlock::below("gap", 0, px(60.0)),
                             EditorBlock::above("lid", 2, px(40.0)),
                         ])
-                        .on_selection_change(move |all: &Vec<EditorSelection>| {
-                            selections.set(selections_text(all))
+                        .on_selection_change(move |e: &EditorEvent| {
+                            if let EditorEvent::SelectionChange(all, _) = e {
+                                selections.set(selections_text(all));
+                            }
                         })
                         .size_full(),
                 ),
@@ -2593,4 +2603,166 @@ fn turning_soft_wrap_on_after_a_sideways_scroll_keeps_the_text_boxes_on_the_text
     box_meets_row(&mut app, "line 0");
     app.press("id:wrap").unwrap();
     box_meets_row(&mut app, "line 0");
+}
+
+/// Pointer drag emits `SelectionChange(selections, true)` during the drag,
+/// skips duplicate emissions on sub-character jitter, and emits a settled
+/// `SelectionChange(selections, false)` on pointer release even when the
+/// pointer stopped moving before mouse-up.
+#[test]
+fn pointer_drag_reports_dragging_state_deduplicates_and_settles_on_release() {
+    #[component]
+    fn DragSelectionHarness() -> impl IntoElement {
+        let log = signal(Vec::<String>::new());
+        view()
+            .child(
+                view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+                    editor()
+                        .default_value("abcdefghij\n0123456789")
+                        .line_height(px(20.0))
+                        .on_selection_change(move |e: &EditorEvent| {
+                            if let EditorEvent::SelectionChange(all, dragging) = e {
+                                log.update(|items| {
+                                    items.push(format!("{}:{dragging}", selections_text(all)));
+                                });
+                            }
+                        })
+                        .size_full(),
+                ),
+            )
+            .child(text(move || format!("Log {}", log.get().join("|"))))
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(700.0), px(300.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DragSelectionHarness>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:abcdefghij").unwrap();
+
+    // Plain click presses (dragging: true) and releases (dragging: false).
+    app.press_at("text:abcdefghij", point(px(1.0), px(10.0)))
+        .unwrap();
+    app.wait_until("click settled", Duration::from_secs(5), |s| {
+        s.texts()
+            .iter()
+            .any(|t| t.starts_with("Log ") && t.ends_with(":false"))
+    })
+    .unwrap();
+
+    // Drag right across several characters from the middle of line 0.
+    app.wait(Duration::from_secs(1)).unwrap();
+    app.drag(
+        "text:abcdefghij",
+        point(px(40.0), px(0.0)),
+        nsh_testing::DragOptions::default(),
+    )
+    .unwrap();
+
+    app.wait_until("drag settled", Duration::from_secs(5), |s| {
+        s.texts()
+            .iter()
+            .any(|t| t.starts_with("Log ") && t.contains(":true|") && t.ends_with(":false"))
+    })
+    .unwrap();
+
+    let log = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("Log "))
+        .unwrap();
+    let entries: Vec<&str> = log
+        .strip_prefix("Log ")
+        .unwrap()
+        .split('|')
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.contains('-') && e.ends_with(":true")),
+        "expected non-empty drag selection with dragging=true in {entries:?}"
+    );
+    let last = entries.last().copied().unwrap_or("");
+    assert!(
+        last.contains('-') && last.ends_with(":false"),
+        "expected final settled non-empty selection with dragging=false, got {entries:?}"
+    );
+    // No two consecutive entries should ever be identical (deduplication).
+    for pair in entries.windows(2) {
+        assert_ne!(
+            pair[0], pair[1],
+            "duplicate consecutive SelectionChange emitted: {entries:?}"
+        );
+    }
+}
+
+/// Pure visual decorations update marks without recomputing `accessibility_value`,
+/// while actual text edits do update `accessibility_value`.
+#[test]
+fn non_layout_decorations_do_not_churn_accessibility_value() {
+    use nsh_base::editor::{EditorDecoration, EditorPosition, EditorRange};
+
+    #[component]
+    fn DecoHarness() -> impl IntoElement {
+        let decos = signal(Vec::<EditorDecoration>::new());
+        let ed = component_ref::<Editor>();
+        view()
+            .child(
+                view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+                    editor()
+                        .default_value("alpha beta\ngamma delta")
+                        .decorations(move || decos.get())
+                        .component_ref(&ed)
+                        .size_full(),
+                ),
+            )
+            .child(
+                view()
+                    .test_id("highlight")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || {
+                        let mut d = EditorDecoration::default();
+                        d.range =
+                            EditorRange::new(EditorPosition::new(0, 0), EditorPosition::new(0, 5));
+                        d.class = Some("bg-amber-200".into());
+                        decos.set(vec![d]);
+                    }),
+            )
+            .child(
+                view()
+                    .test_id("edit")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || {
+                        if let Some(api) = ed.api::<EditorApi>() {
+                            api.set_value("edited text".into());
+                        }
+                    }),
+            )
+    }
+
+    let mut app = start_component::<DecoHarness>("alpha beta");
+    // Initial accessibility value reflects the buffer text.
+    let has_a11y = |s: &Screen, expected: &str| {
+        let tree = s.accessibility(None).unwrap().expect("accessibility tree");
+        format!("{tree:?}").contains(&format!("value: Some({expected:?})"))
+    };
+    assert!(has_a11y(&app.screen(), "alpha beta\ngamma delta"));
+
+    // Apply a pure highlight decoration: buffer text & accessibility value stay intact.
+    app.press("id:highlight").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(has_a11y(&app.screen(), "alpha beta\ngamma delta"));
+
+    // Actual text edit bumps content_rev and updates accessibility_value.
+    app.press("id:edit").unwrap();
+    app.wait_until("a11y updated", Duration::from_secs(5), |s| {
+        has_a11y(s, "edited text")
+    })
+    .unwrap();
 }
