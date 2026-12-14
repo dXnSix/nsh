@@ -84645,3 +84645,6 @@ mod text_alignment_tests;
 
 #[path = "display_contents_tests.rs"]
 mod display_contents_tests;
+
+#[path = "nested_theme_scope_tests.rs"]
+mod nested_theme_scope_tests;
