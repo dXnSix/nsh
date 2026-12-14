@@ -8,12 +8,10 @@ use std::{sync::Arc, time::Duration};
 
 use super::*;
 use crate::{
-    BoxShadow,
+    Blur, BlurKind, Border, BoxShadow, CubicBezier, ResolvedTokens, Token, TransitionToken,
+    Typography,
     color::rgb,
     effects::{ColorStop, Filter, Gradient, GradientKind},
-    element::{
-        Blur, BlurKind, Border, CubicBezier, ResolvedTokens, Token, TransitionToken, Typography,
-    },
     geometry::{DefiniteLength, Percentage, deg, px},
     style::{BorderStyle, Color, FontFamily, LineHeight, Style},
 };

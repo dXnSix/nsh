@@ -894,13 +894,13 @@ fn style_transition(t: &LayoutTransition) -> Transition {
         LayoutCurve::Spring(s) => (Transition::EASE, Some(s)),
         _ => ([0.42, 0.0, 0.58, 1.0], None),
     };
-    Transition {
-        properties: TransitionProps(TransitionProps::OPACITY | TransitionProps::SHAPE),
-        duration: t.run_ms(),
-        delay: t.delay_ms,
-        easing,
-        spring,
-    }
+    let mut tr = Transition::default();
+    tr.properties = TransitionProps(TransitionProps::OPACITY | TransitionProps::SHAPE);
+    tr.duration = t.run_ms();
+    tr.delay = t.delay_ms;
+    tr.easing = easing;
+    tr.spring = spring;
+    tr
 }
 
 /// How long a move with `transition` lasts, in milliseconds, delay

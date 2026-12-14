@@ -2227,12 +2227,6 @@ impl From<Points> for CanvasArg {
     }
 }
 
-impl From<Point<Points>> for Point<CanvasArg> {
-    fn from(point: Point<Points>) -> Self {
-        point.map(Into::into)
-    }
-}
-
 /// An angle (arcs, rotations).
 impl From<Radians> for CanvasArg {
     fn from(n: Radians) -> Self {
@@ -2518,11 +2512,11 @@ impl Painter {
     /// Each coordinate can be a constant or an animated value.
     pub fn quadratic_curve_to(
         mut self,
-        control: impl Into<Point<CanvasArg>>,
-        to: impl Into<Point<CanvasArg>>,
+        control: Point<impl Into<CanvasArg>>,
+        to: Point<impl Into<CanvasArg>>,
     ) -> Self {
-        let (control, to) = (control.into(), to.into());
-        let coords = [control.x, control.y, to.x, to.y].map(|v| self.num(v));
+        let coords =
+            [control.x.into(), control.y.into(), to.x.into(), to.y.into()].map(|v| self.num(v));
         self.path(PathOp::QuadTo(coords))
     }
 
@@ -2530,12 +2524,19 @@ impl Painter {
     /// Each coordinate can be a constant or an animated value.
     pub fn bezier_curve_to(
         mut self,
-        c1: impl Into<Point<CanvasArg>>,
-        c2: impl Into<Point<CanvasArg>>,
-        to: impl Into<Point<CanvasArg>>,
+        c1: Point<impl Into<CanvasArg>>,
+        c2: Point<impl Into<CanvasArg>>,
+        to: Point<impl Into<CanvasArg>>,
     ) -> Self {
-        let (c1, c2, to) = (c1.into(), c2.into(), to.into());
-        let coords = [c1.x, c1.y, c2.x, c2.y, to.x, to.y].map(|v| self.num(v));
+        let coords = [
+            c1.x.into(),
+            c1.y.into(),
+            c2.x.into(),
+            c2.y.into(),
+            to.x.into(),
+            to.y.into(),
+        ]
+        .map(|v| self.num(v));
         self.path(PathOp::CubicTo(coords))
     }
 

@@ -346,7 +346,8 @@ impl Runtime {
                             .filter_map(|(n, c)| Some((n.as_str(), c.as_str()?))),
                     )
                 });
-                let tokens = around.scoped(picks.as_ref(), None);
+                let tokens =
+                    nsh_core::element::resolve_scoped_tokens(&around, None, picks.as_ref());
                 let mut slots = self.scope_tokens.borrow_mut();
                 let Some(held) = slots.get_mut(slot) else {
                     return Ok(Value(0));

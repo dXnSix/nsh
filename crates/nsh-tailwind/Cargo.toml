@@ -1,0 +1,25 @@
+[package]
+name = "nsh-tailwind"
+description = "Pure-Rust CSS, Tailwind v4, design tokens, colors, geometry, and style engine for nsh."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+readme.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Keeps TypeScript declaration metadata for style properties (`STYLE_TYPES`, `OBJECT_STYLE_TYPES`).
+declarations = []
+
+[dependencies]
+taffy.workspace = true
+rustc-hash.workspace = true
+ordered-float.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true

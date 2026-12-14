@@ -13,6 +13,7 @@ use nsh_core::{
     EventKind, EventPayload, NodeId, Op, PayloadValue, TouchPhase, js::Limits,
     platform::Environment, selection::ListItemKey, time::Instant,
 };
+use nsh_script_sandbox::{self as sandbox, Budget, Phase};
 use rquickjs::{
     AsyncRuntime, CatchResultExt, Ctx, Function, Module, Persistent, Promise, Value, function::Opt,
     qjs,
@@ -24,7 +25,6 @@ use crate::{
     net::{FetchEvent, NetworkQueue, RequestId},
     protocol::Warnings,
     rejections::Rejections,
-    sandbox::{self, Budget, Phase},
     standard::scheduler::{Context, Scheduler},
     timers::Timers,
     web,
@@ -87,7 +87,7 @@ impl BetweenTurns {
             log::error!(target: "js", "a read between JS's turns: {trip}");
         }
         if self.exhausted.load(Ordering::Relaxed) && self.shared.fatal.borrow().is_none() {
-            let reason = out_of_memory(self.budget.limits());
+            let reason = out_of_memory(&self.shared.limits);
             log::error!(target: "js", "{reason}");
             self.shared.stop(reason);
         }
@@ -278,7 +278,7 @@ impl Host {
         scheduler.ready(rt.set_loader(crate::modules::Resolver, crate::modules::Loader));
         // The engine thread is spawned with a larger stack; keep a margin.
         scheduler.ready(rt.set_max_stack_size(limits.stack_bytes));
-        let budget = Budget::new(limits);
+        let budget = Budget::new(limits.load_budget, limits.call_budget);
         scheduler.ready(rt.set_interrupt_handler(Some(budget.interrupt_handler(None))));
         let cx = Context::full(&rt, scheduler.clone())?;
         let shared = Rc::new(Shared {
@@ -363,7 +363,7 @@ impl Host {
 
     /// The VM's limits.
     pub fn limits(&self) -> &Limits {
-        self.budget.limits()
+        &self.shared.limits
     }
 
     /// Runs `f` (a call into JS) within the budget of `phase`; `None` once
@@ -452,7 +452,7 @@ impl Host {
         if let Some(trip) = self.budget.take_trip() {
             err.message = format!("{trip}\n{}", err.message);
         } else if self.exhausted.load(Ordering::Relaxed) {
-            let reason = out_of_memory(self.budget.limits());
+            let reason = out_of_memory(&self.shared.limits);
             self.shared.stop(reason.clone());
             err.message = format!("{reason}\n{}", err.message);
         }

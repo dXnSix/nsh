@@ -3300,6 +3300,8 @@ fn tizen_patches() -> String {
 /// checkout, `[patch.crates-io]` sends them to it).
 pub(crate) const NSH_CRATES: &[&str] = &[
     "nsh-macros",
+    "nsh-tailwind",
+    "nsh-script-sandbox",
     "nsh-core",
     "nsh-base",
     "nsh-package",

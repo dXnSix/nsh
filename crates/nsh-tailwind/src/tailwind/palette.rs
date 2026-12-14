@@ -2,10 +2,12 @@
 //! sRGB (out-of-gamut channels clamped). Generated; do not edit.
 
 /// Shades, in this order.
-pub(crate) const SHADES: [u16; 11] = [50, 100, 200, 300, 400, 500, 600, 700, 800, 900, 950];
+#[doc(hidden)]
+pub const SHADES: [u16; 11] = [50, 100, 200, 300, 400, 500, 600, 700, 800, 900, 950];
 
 /// Color names and their shades as `0xRRGGBBAA`.
-pub(crate) static PALETTE: [(&str, [u32; 11]); 26] = [
+#[doc(hidden)]
+pub static PALETTE: [(&str, [u32; 11]); 26] = [
     (
         "red",
         [

@@ -3,23 +3,26 @@
 
 use std::{marker::PhantomData, sync::Arc, time::Duration};
 
-use super::{
-    Blur, Border, CubicBezier, ResolvedTokens, Token, TokenKind, TransitionToken, Typography,
+use crate::{
+    BoxShadow,
+    color::Hsla,
+    effects::Gradient,
+    geometry::Points,
+    theme_values::{Blur, Border, TransitionToken, Typography},
+    tokens::{CubicBezier, ResolvedTokens, Token, TokenKind},
 };
-use crate::{BoxShadow, color::Hsla, effects::Gradient, geometry::Points};
 
 /// A design token by exact path, with the Rust type of its value (`Hsla` for a
 /// color, `f32` or `Points` for a number, `Arc<str>` for a font, etc.).
 ///
 /// ```
-/// use nsh_core::{
-///     element::{ResolvedTokens, Token, TokenKey, Typography},
-///     geometry::px,
+/// use nsh_tailwind::{
+///     ResolvedTokens, Token, TokenKey, Typography, color::Hsla, geometry::px,
 /// };
 ///
 /// const RADIUS: TokenKey<f32> = TokenKey::new("theme.dimensions.radius.card");
 /// const TITLE: TokenKey<Typography> = TokenKey::new("theme.styles.text.title");
-/// const INK: TokenKey<nsh_core::color::Hsla> = TokenKey::new("theme.colors.ink");
+/// const INK: TokenKey<Hsla> = TokenKey::new("theme.colors.ink");
 ///
 /// let mut tokens = ResolvedTokens::new();
 /// tokens.insert("theme.dimensions.radius.card", Token::Number(12.0));
@@ -48,15 +51,6 @@ impl<V> TokenKey<V> {
     /// Its token's path.
     pub const fn name(self) -> &'static str {
         self.name
-    }
-}
-
-impl<V: TokenValue> TokenKey<V> {
-    /// Its token's value where it is read: the nearest [`super::ThemeScope`]'s,
-    /// as [`super::token`] reads it. Reading it subscribes to that token alone
-    /// outside a scope, and to the scope's tokens inside one.
-    pub fn get(self) -> Option<V> {
-        super::ambient::with_token(self.name, |token| token.and_then(V::from_token))
     }
 }
 

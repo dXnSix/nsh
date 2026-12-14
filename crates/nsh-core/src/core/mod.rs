@@ -1562,14 +1562,12 @@ struct Inherited {
 /// The part of `style`'s transition that eases colors, which the texts
 /// inside take for the color they inherit.
 fn color_transition(style: &ViewStyle) -> Option<crate::effects::Transition> {
-    let t = style.transition?;
-    use crate::effects::{Transition, TransitionProps};
-    t.properties
-        .has(TransitionProps::COLORS)
-        .then_some(Transition {
-            properties: TransitionProps(TransitionProps::COLORS),
-            ..t
-        })
+    let mut t = style.transition?;
+    use crate::effects::TransitionProps;
+    t.properties.has(TransitionProps::COLORS).then(|| {
+        t.properties = TransitionProps(TransitionProps::COLORS);
+        t
+    })
 }
 
 /// Whether lines wrap, whether text is selectable, the selection's

@@ -1045,32 +1045,7 @@ fn lerp_points(a: Points, b: Points, t: f32) -> Points {
     Points(lerp(a.0, b.0, t))
 }
 
-/// Interpolates colors in premultiplied RGBA, as CSS does, so that
-/// transparent ends do not pass through black.
-pub(crate) fn lerp_color(a: Color, b: Color, t: f32) -> Color {
-    if a == b {
-        return a;
-    }
-    let t = t.clamp(0.0, 1.0);
-    let parts = |c: Color| {
-        let (r, g, b, a) = c.to_f64();
-        let a = a as f32;
-        [r as f32 * a, g as f32 * a, b as f32 * a, a]
-    };
-    let (pa, pb) = (parts(a), parts(b));
-    let p: [f32; 4] = std::array::from_fn(|i| lerp(pa[i], pb[i], t));
-    let alpha = p[3];
-    if alpha <= 0.0 {
-        return Color::TRANSPARENT;
-    }
-    let channel = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
-    Color::rgba(
-        channel(p[0] / alpha),
-        channel(p[1] / alpha),
-        channel(p[2] / alpha),
-        channel(alpha),
-    )
-}
+pub(crate) use nsh_tailwind::lerp_color;
 
 /// Total `(tx, ty)` when `t` evaluates to a pure 2D translation (no scale,
 /// rotation, skew, perspective, or unresolved size fractions).
@@ -1707,15 +1682,15 @@ mod tests {
         let styled = |scale: f32| {
             let mut transform = Transform::IDENTITY;
             let _ = transform.push(crate::transform::TransformKind::Scale, scale);
+            let mut tr = Transition::default();
+            tr.properties = TransitionProps(TransitionProps::TRANSFORM);
+            tr.duration = 200.0;
+            tr.delay = 0.0;
+            tr.easing = easing;
+            tr.spring = spring;
             ViewStyle {
                 transform,
-                transition: Some(Transition {
-                    properties: TransitionProps(TransitionProps::TRANSFORM),
-                    duration: 200.0,
-                    delay: 0.0,
-                    easing,
-                    spring,
-                }),
+                transition: Some(tr),
                 ..ViewStyle::default()
             }
         };
@@ -1889,13 +1864,12 @@ mod tests {
         let ms = (shown.len() - 1) * 10;
         assert!((380..=390).contains(&ms), "{ms}");
         // Its exit waits as long.
-        let t = Transition {
-            properties: TransitionProps(TransitionProps::ALL),
-            duration: 200.0,
-            delay: 20.0,
-            easing: Transition::EASE,
-            spring: Some(spring),
-        };
+        let mut t = Transition::default();
+        t.properties = TransitionProps(TransitionProps::ALL);
+        t.duration = 200.0;
+        t.delay = 20.0;
+        t.easing = Transition::EASE;
+        t.spring = Some(spring);
         assert!((t.run_ms() - spring.settle_ms()).abs() < f32::EPSILON);
     }
 
@@ -2250,14 +2224,14 @@ mod tests {
     }
 
     fn transitioning(properties: u8) -> ViewStyle {
+        let mut tr = crate::Transition::default();
+        tr.properties = TransitionProps(properties);
+        tr.duration = 150.0;
+        tr.delay = 0.0;
+        tr.easing = [0.0, 0.0, 1.0, 1.0];
+        tr.spring = None;
         ViewStyle {
-            transition: Some(crate::Transition {
-                properties: TransitionProps(properties),
-                duration: 150.0,
-                delay: 0.0,
-                easing: [0.0, 0.0, 1.0, 1.0],
-                spring: None,
-            }),
+            transition: Some(tr),
             ..ViewStyle::default()
         }
     }
@@ -2363,15 +2337,15 @@ mod tests {
 
     #[test]
     fn pure_translation_accepts_only_pure_2d_translation_tracks() {
+        let mut tr = Transition::default();
+        tr.properties = TransitionProps(TransitionProps::ALL);
+        tr.duration = 200.0;
+        tr.delay = 0.0;
+        tr.easing = [0.0, 0.0, 1.0, 1.0];
+        tr.spring = None;
         let mut from_style = ViewStyle {
             background_color: Color::rgba(255, 255, 255, 255),
-            transition: Some(Transition {
-                properties: TransitionProps(TransitionProps::ALL),
-                duration: 200.0,
-                delay: 0.0,
-                easing: [0.0, 0.0, 1.0, 1.0],
-                spring: None,
-            }),
+            transition: Some(tr),
             ..ViewStyle::default()
         };
         let _ = from_style.transform.push(TransformKind::TranslateX, 0.0);

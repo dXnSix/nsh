@@ -23,7 +23,8 @@
 //! `nsh:tailwind-theme` and pushed as a root prop at startup.
 
 mod describe;
-pub(crate) mod palette;
+#[doc(hidden)]
+pub mod palette;
 pub mod reflect;
 mod theme;
 mod utilities;
@@ -37,13 +38,14 @@ pub use self::{
     describe::{ClassInfo, ClassResolution, ClassTarget, describe, describe_resolved},
     theme::{Theme, ThemeError},
 };
-pub(crate) use self::{
+#[doc(hidden)]
+pub use self::{
     theme::ClassTokens,
-    utilities::{Decl, Len, Part, PropDecl},
+    utilities::{ColorSlot, Decl, Len, Part, PropDecl},
 };
 use crate::{
+    PointerEvents,
     geometry::{Points, Size},
-    props::PointerEvents,
     style::{Color, EllipsizeMode, PropertyValue, Style, TextShadow},
 };
 
@@ -98,7 +100,8 @@ pub mod state {
     pub(super) const INTERACTION: u16 = PRESSED | HOVERED | FOCUSED | FOCUS_WITHIN | FOCUS_VISIBLE;
     /// The states the core sets from the accessibility state, which the
     /// platforms never report.
-    pub(crate) const ACCESSIBILITY: u16 =
+    #[doc(hidden)]
+    pub const ACCESSIBILITY: u16 =
         SELECTED | CHECKED | INDETERMINATE | EXPANDED | ARIA_PRESSED | BUSY | INVALID;
 }
 
@@ -158,17 +161,21 @@ pub mod deps {
 
 /// CSS's `ch` where no font is known ([`ClassList::apply`]): half a `rem`,
 /// so `max-w-prose` is 520 points there.
-pub(crate) const DEFAULT_CH: f32 = 8.0;
+#[doc(hidden)]
+pub const DEFAULT_CH: f32 = 8.0;
 
 /// What CSS's `currentColor` is for a node: its own text color (its
 /// inline style's, else its classes'), else the one it inherits, else
 /// black, React Native's default.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(crate) struct CurrentColor {
+pub struct CurrentColor {
     /// The text color the node inherits.
-    pub(crate) inherited: Option<Color>,
+    #[doc(hidden)]
+    pub inherited: Option<Color>,
     /// The color its inline style sets.
-    pub(crate) inline: Option<Color>,
+    #[doc(hidden)]
+    pub inline: Option<Color>,
 }
 
 /// The platform classes run on (`ios:`, `android:`, `web:`).
@@ -241,17 +248,22 @@ pub struct Context<'a> {
 /// [`Tree::container`] is the content width of the nearest ancestor
 /// `@container` with this name (`""`: any), `None` without one: what
 /// `@md:` and `@[480px]:` compare against. Only the core has the layout.
-pub(crate) struct Tree<'a> {
-    pub(crate) data: &'a dyn Fn(Option<&str>, &str) -> bool,
-    pub(crate) container: &'a dyn Fn(&str) -> Option<f32>,
+#[doc(hidden)]
+pub struct Tree<'a> {
+    #[doc(hidden)]
+    pub data: &'a dyn Fn(Option<&str>, &str) -> bool,
+    #[doc(hidden)]
+    pub container: &'a dyn Fn(&str) -> Option<f32>,
 }
 
 /// What a node's tree gives its classes ([`Tree`]).
-pub(crate) type Data<'a> = &'a Tree<'a>;
+#[doc(hidden)]
+pub type Data<'a> = &'a Tree<'a>;
 
 /// No `data-*` attribute and no container: what classes resolved outside
 /// a tree see.
-pub(crate) const NO_TREE: Tree<'static> = Tree {
+#[doc(hidden)]
+pub const NO_TREE: Tree<'static> = Tree {
     data: &|_, _| false,
     container: &|_| None,
 };
@@ -408,8 +420,9 @@ impl Condition {
     }
 }
 
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Rule {
+pub struct Rule {
     cond: Condition,
     decls: Rc<[Decl]>,
     /// Variant order: plain utilities first, then by Tailwind's order.
@@ -423,8 +436,9 @@ pub(crate) struct Rule {
 /// One variant's place in Tailwind's variant order (Tailwind sorts the
 /// variants it registers, the compound ones by their inner variant and
 /// then by their modifier, the breakpoints by unit and then by value).
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Key {
+pub struct Key {
     /// The variant's (or for `group-*` the group's) place.
     order: u16,
     /// A breakpoint's unit (its index in [`BREAKPOINT_UNITS`]).
@@ -463,19 +477,22 @@ const BREAKPOINT_UNITS: [&str; 4] = ["", "pt", "px", "rem"];
 /// their variants' places, so the highest variant decides, then the next
 /// highest, and a rule with one more variant comes later. Plain
 /// utilities have none and come first.
+#[doc(hidden)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Rank(Vec<Key>);
+pub struct Rank(Vec<Key>);
 
 impl Rank {
     /// Adds `key`, keeping the keys highest first.
-    pub(crate) fn add(&mut self, key: Key) {
+    #[doc(hidden)]
+    pub fn add(&mut self, key: Key) {
         if let Err(i) = self.0.binary_search_by(|k| key.cmp(k)) {
             self.0.insert(i, key);
         }
     }
 
     /// The group variant of `inner` (a [`rank`] key) on group `name`.
-    pub(crate) fn add_group(&mut self, inner: &Key, name: &str) {
+    #[doc(hidden)]
+    pub fn add_group(&mut self, inner: &Key, name: &str) {
         self.add(Key {
             order: rank::GROUP,
             unit: 0,
@@ -493,70 +510,72 @@ impl From<Key> for Rank {
 
 /// The places of the variants (Tailwind's order, as [`variant`] gives
 /// them).
-pub(crate) mod rank {
+#[doc(hidden)]
+pub mod rank {
     use super::Key;
 
     /// `group-*`: before the pseudo-elements and `first:` ... `even:`.
-    pub(crate) const GROUP: u16 = 1;
-    pub(crate) const SELECTION: Key = Key::new(10);
-    pub(crate) const PLACEHOLDER: Key = Key::new(11);
-    pub(crate) const FIRST: Key = Key::new(20);
-    pub(crate) const LAST: Key = Key::new(21);
-    pub(crate) const ONLY: Key = Key::new(22);
-    pub(crate) const ODD: Key = Key::new(23);
-    pub(crate) const EVEN: Key = Key::new(24);
-    pub(crate) const CHECKED: Key = Key::new(30);
-    pub(crate) const INDETERMINATE: Key = Key::new(31);
+    pub const GROUP: u16 = 1;
+    pub const SELECTION: Key = Key::new(10);
+    pub const PLACEHOLDER: Key = Key::new(11);
+    pub const FIRST: Key = Key::new(20);
+    pub const LAST: Key = Key::new(21);
+    pub const ONLY: Key = Key::new(22);
+    pub const ODD: Key = Key::new(23);
+    pub const EVEN: Key = Key::new(24);
+    pub const CHECKED: Key = Key::new(30);
+    pub const INDETERMINATE: Key = Key::new(31);
     /// NSH's (Tailwind has `aria-selected:`).
-    pub(crate) const SELECTED: Key = Key::new(32);
-    pub(crate) const FOCUS_WITHIN: Key = Key::new(33);
-    pub(crate) const HOVER: Key = Key::new(34);
-    pub(crate) const FOCUS: Key = Key::new(35);
-    pub(crate) const FOCUS_VISIBLE: Key = Key::new(36);
-    pub(crate) const ACTIVE: Key = Key::new(37);
-    pub(crate) const ENABLED: Key = Key::new(38);
-    pub(crate) const DISABLED: Key = Key::new(39);
+    pub const SELECTED: Key = Key::new(32);
+    pub const FOCUS_WITHIN: Key = Key::new(33);
+    pub const HOVER: Key = Key::new(34);
+    pub const FOCUS: Key = Key::new(35);
+    pub const FOCUS_VISIBLE: Key = Key::new(36);
+    pub const ACTIVE: Key = Key::new(37);
+    pub const ENABLED: Key = Key::new(38);
+    pub const DISABLED: Key = Key::new(39);
     /// Tailwind's `aria-*` variants come after the pseudo-classes, in the
     /// order of their names.
-    pub(crate) const ARIA_BUSY: Key = Key::new(40);
-    pub(crate) const ARIA_CHECKED: Key = Key::new(41);
-    pub(crate) const EXPANDED: Key = Key::new(42);
-    pub(crate) const ARIA_INVALID: Key = Key::new(43);
-    pub(crate) const ARIA_PRESSED: Key = Key::new(44);
-    pub(crate) const ARIA_SELECTED: Key = Key::new(45);
+    pub const ARIA_BUSY: Key = Key::new(40);
+    pub const ARIA_CHECKED: Key = Key::new(41);
+    pub const EXPANDED: Key = Key::new(42);
+    pub const ARIA_INVALID: Key = Key::new(43);
+    pub const ARIA_PRESSED: Key = Key::new(44);
+    pub const ARIA_SELECTED: Key = Key::new(45);
     /// `data-*`, after `aria-*` as Tailwind registers them, in the order
     /// of their names ([`Key::data`]).
-    pub(crate) const DATA: u16 = 46;
-    pub(crate) const MOTION_SAFE: Key = Key::new(47);
-    pub(crate) const MOTION_REDUCE: Key = Key::new(48);
+    pub const DATA: u16 = 46;
+    pub const MOTION_SAFE: Key = Key::new(47);
+    pub const MOTION_REDUCE: Key = Key::new(48);
     /// `max-*` breakpoints, widest first.
-    pub(crate) const MAX: u16 = 50;
+    pub const MAX: u16 = 50;
     /// Breakpoints and `min-*`, narrowest first.
-    pub(crate) const MIN: u16 = 51;
+    pub const MIN: u16 = 51;
     /// `@max-*` container queries, widest first (Tailwind registers them
     /// after the breakpoints).
-    pub(crate) const CONTAINER_MAX: u16 = 52;
+    pub const CONTAINER_MAX: u16 = 52;
     /// `@*` and `@min-*` container queries, narrowest first.
-    pub(crate) const CONTAINER_MIN: u16 = 53;
-    pub(crate) const PORTRAIT: Key = Key::new(60);
-    pub(crate) const LANDSCAPE: Key = Key::new(61);
-    pub(crate) const LTR: Key = Key::new(62);
-    pub(crate) const RTL: Key = Key::new(63);
-    pub(crate) const DARK: Key = Key::new(64);
+    pub const CONTAINER_MIN: u16 = 53;
+    pub const PORTRAIT: Key = Key::new(60);
+    pub const LANDSCAPE: Key = Key::new(61);
+    pub const LTR: Key = Key::new(62);
+    pub const RTL: Key = Key::new(63);
+    pub const DARK: Key = Key::new(64);
     /// Tailwind's pointer variants, after `dark:` as it registers them.
-    pub(crate) const POINTER_COARSE: Key = Key::new(65);
-    pub(crate) const POINTER_FINE: Key = Key::new(66);
+    pub const POINTER_COARSE: Key = Key::new(65);
+    pub const POINTER_FINE: Key = Key::new(66);
     /// NSH's platform variants, after Tailwind's.
-    pub(crate) const IOS: Key = Key::new(70);
-    pub(crate) const ANDROID: Key = Key::new(71);
-    pub(crate) const WEB: Key = Key::new(72);
-    pub(crate) const TERMINAL: Key = Key::new(73);
+    pub const IOS: Key = Key::new(70);
+    pub const ANDROID: Key = Key::new(71);
+    pub const WEB: Key = Key::new(72);
+    pub const TERMINAL: Key = Key::new(73);
 }
 
 impl Rule {
     /// A rule applying `decls` while the node is in all of [`state`]
     /// `states`, ordered by `rank`.
-    pub(crate) fn new(states: u16, rank: impl Into<Rank>, decls: Vec<Decl>) -> Self {
+    #[doc(hidden)]
+    pub fn new(states: u16, rank: impl Into<Rank>, decls: Vec<Decl>) -> Self {
         Self {
             cond: Condition {
                 states,
@@ -572,11 +591,8 @@ impl Rule {
     /// A state style (`activeStyle`, ...): `decls` while the node is in
     /// `states` (and, unless `disabled`, not disabled), applied over the
     /// inline style as `!` utilities are, ordered by `rank`.
-    pub(crate) fn state_style(
-        states: u16,
-        rank: impl Into<Rank>,
-        decls: Vec<crate::StyleDecl>,
-    ) -> Self {
+    #[doc(hidden)]
+    pub fn state_style(states: u16, rank: impl Into<Rank>, decls: Vec<crate::StyleDecl>) -> Self {
         // A style's defaults and its `currentColor` are the classes' own
         // kinds, applied before the rules and read with the text color.
         let decls = decls
@@ -597,7 +613,8 @@ impl Rule {
 
     /// [`Rule::new`], also requiring the nearest ancestor group `group`
     /// (`""`: unnamed) in its states, and dark appearance when `dark`.
-    pub(crate) fn with(
+    #[doc(hidden)]
+    pub fn with(
         states: u16,
         group: Option<(&str, u16)>,
         dark: bool,
@@ -672,7 +689,8 @@ impl Space {
     /// The margins of a child laid out in direction `rtl`: Tailwind's
     /// `margin-inline-end`, the right side left to right and the left side
     /// right to left (the start side when reversed).
-    pub(crate) fn apply(&self, style: &mut Style, important: bool, rtl: bool) {
+    #[doc(hidden)]
+    pub fn apply(&self, style: &mut Style, important: bool, rtl: bool) {
         use crate::style::StyleKey as K;
         if let Some(v) = &self.x
             && self.important_x == important
@@ -745,15 +763,19 @@ pub struct ClassList {
 
 /// What a view's `group-*:` variants read of the nearest ancestor group
 /// named [`GroupRead::name`] ([`ClassList::group_reads`]).
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct GroupRead {
+pub struct GroupRead {
     /// The group's name (`""`: an unnamed `group`).
-    pub(crate) name: Box<str>,
+    #[doc(hidden)]
+    pub name: Box<str>,
     /// The [`state`] bits its variants require (`group-hover/<name>:`).
-    pub(crate) states: u16,
+    #[doc(hidden)]
+    pub states: u16,
     /// Its variants read the group's `data-*` attributes
     /// (`group-data-<name>/<group>:`).
-    pub(crate) data: bool,
+    #[doc(hidden)]
+    pub data: bool,
 }
 
 /// Interaction states do not match a disabled view.
@@ -772,8 +794,9 @@ impl ClassList {
     }
 
     /// Whether its rules read one of the tokens `changed` says changed.
+    #[doc(hidden)]
     #[inline]
-    pub(crate) fn reads(&self, changed: &TokenChange) -> bool {
+    pub fn reads(&self, changed: &TokenChange) -> bool {
         match changed {
             TokenChange::All => true,
             TokenChange::Values(keys) => self.tokens.iter().any(|t| keys.contains(t)),
@@ -804,7 +827,8 @@ impl ClassList {
     /// Whether any rule writes native stacking. Rows with one can change
     /// stack rank when moving changes their position or joining a parent
     /// changes their group and direction.
-    pub(crate) fn may_set_stack_rank(&self) -> bool {
+    #[doc(hidden)]
+    pub fn may_set_stack_rank(&self) -> bool {
         self.rules
             .iter()
             .any(|rule| rule.decls.iter().any(Decl::affects_stack_rank))
@@ -816,7 +840,8 @@ impl ClassList {
     }
 
     /// What this view's `group-*:` variants read, by group name.
-    pub(crate) fn group_reads(&self) -> &[GroupRead] {
+    #[doc(hidden)]
+    pub fn group_reads(&self) -> &[GroupRead] {
         &self.group_reads
     }
 
@@ -862,8 +887,9 @@ impl ClassList {
 
     /// [`ClassList::apply`] in a tree, where `current` says what the
     /// node's `currentColor` comes from and `ch` is its font's `0` advance.
+    #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn apply_with(
+    pub fn apply_with(
         &self,
         cx: &Context<'_>,
         data: Data<'_>,
@@ -879,8 +905,9 @@ impl ClassList {
 
     /// [`ClassList::apply_with`] taking a precomputed `resolved_current` when
     /// the caller already resolved `current_color` for an inline style.
+    #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn apply_with_current(
+    pub fn apply_with_current(
         &self,
         cx: &Context<'_>,
         data: Data<'_>,
@@ -1034,12 +1061,8 @@ impl ClassList {
     /// CSS's `currentColor` of a node with these classes in `cx`: the text
     /// color of its `!` classes, its inline style, its classes, else the
     /// one it inherits, else black.
-    pub(crate) fn current_color(
-        &self,
-        cx: &Context<'_>,
-        data: Data<'_>,
-        current: CurrentColor,
-    ) -> Color {
+    #[doc(hidden)]
+    pub fn current_color(&self, cx: &Context<'_>, data: Data<'_>, current: CurrentColor) -> Color {
         let [plain, important] = self.text_colors(cx, data);
         important
             .or(current.inline)
@@ -1067,7 +1090,8 @@ impl ClassList {
 
     /// The rules of a Rust component's styles (already in order), on a
     /// view that is the groups `groups` (`""`: unnamed).
-    pub(crate) fn from_rules(rules: Vec<Rule>, groups: Vec<Box<str>>) -> Self {
+    #[doc(hidden)]
+    pub fn from_rules(rules: Vec<Rule>, groups: Vec<Box<str>>) -> Self {
         let mut list = ClassList::default();
         for rule in rules {
             list.add(rule);
@@ -1129,7 +1153,8 @@ impl ClassList {
 
     /// `self`, then `over`: at equal rank `over`'s rules win (the app's
     /// classes on a Rust component).
-    pub(crate) fn merged(&self, over: &ClassList) -> ClassList {
+    #[doc(hidden)]
+    pub fn merged(&self, over: &ClassList) -> ClassList {
         let mut list = self.clone();
         for rule in &over.rules {
             list.add(rule.clone());
@@ -1152,8 +1177,9 @@ impl ClassList {
 
 /// What a change of the design tokens changed for classes
 /// ([`Tailwind::set_tokens`]).
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum TokenChange {
+pub enum TokenChange {
     /// The values of these tokens ([`theme::token_key`]), or the roles
     /// that resolved to one of them or now do; the names are as they were.
     /// Only the classes that read one resolve again.
@@ -1268,7 +1294,8 @@ impl Tailwind {
     /// those that read a token whose value did when only values did
     /// ([`TokenChange::Values`]), else all (unknown classes may name new
     /// ones).
-    pub(crate) fn set_tokens(&mut self, theme: &crate::element::Tokens) -> Option<TokenChange> {
+    #[doc(hidden)]
+    pub fn set_tokens(&mut self, theme: &crate::Tokens) -> Option<TokenChange> {
         let tokens = ClassTokens::new(theme);
         let current = self.theme.tokens();
         if *current == tokens {
@@ -1301,7 +1328,8 @@ impl Tailwind {
 
     /// `classes` parsed with the design tokens `tokens` in place of the
     /// theme's (a scope's values); nothing is cached.
-    pub(crate) fn parse_with(&mut self, tokens: &Arc<ClassTokens>, classes: &str) -> ClassList {
+    #[doc(hidden)]
+    pub fn parse_with(&mut self, tokens: &Arc<ClassTokens>, classes: &str) -> ClassList {
         let own = self.theme.swap_tokens(Some(tokens.clone()));
         let parsed = parse(&self.theme, classes);
         self.theme.swap_tokens(own);
@@ -1311,7 +1339,8 @@ impl Tailwind {
     /// The tokens whose values in `tokens` are not the theme's: the classes
     /// that read one resolve to something else with `tokens`. Every class
     /// may when the names differ.
-    pub(crate) fn difference(&self, tokens: &ClassTokens) -> TokenChange {
+    #[doc(hidden)]
+    pub fn difference(&self, tokens: &ClassTokens) -> TokenChange {
         let own = self.theme.tokens();
         if own.same_names(tokens) {
             TokenChange::Values(own.changed(tokens))

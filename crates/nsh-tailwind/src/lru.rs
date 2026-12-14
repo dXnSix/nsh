@@ -23,7 +23,8 @@ enum Slot<K, V> {
 
 /// Bounded O(1) LRU cache with `Borrow`-based lookups and order-preserving
 /// [`Self::retain`].
-pub(crate) struct LruCache<K, V> {
+#[doc(hidden)]
+pub struct LruCache<K, V> {
     map: FxHashMap<K, u32>,
     slots: Vec<Slot<K, V>>,
     head: u32,
@@ -44,7 +45,8 @@ impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for LruCache<K, V> {
 
 impl<K, V> LruCache<K, V> {
     /// Creates an empty LRU cache with maximum capacity `cap`.
-    pub(crate) fn new(cap: usize) -> Self {
+    #[doc(hidden)]
+    pub fn new(cap: usize) -> Self {
         Self {
             map: FxHashMap::default(),
             slots: Vec::new(),
@@ -57,25 +59,26 @@ impl<K, V> LruCache<K, V> {
     }
 
     /// Number of entries currently stored.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
+    #[doc(hidden)]
+    pub fn len(&self) -> usize {
         self.len
     }
 
     /// Maximum number of entries retained before evicting the least-recently-used.
-    #[cfg(test)]
-    pub(crate) fn capacity(&self) -> usize {
+    #[doc(hidden)]
+    pub fn capacity(&self) -> usize {
         self.cap
     }
 
     /// Whether the cache holds no entries.
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     /// Removes all entries.
-    pub(crate) fn clear(&mut self) {
+    #[doc(hidden)]
+    pub fn clear(&mut self) {
         self.map.clear();
         self.slots.clear();
         self.head = NONE;
@@ -151,7 +154,8 @@ impl<K, V> LruCache<K, V> {
 impl<K: Eq + Hash, V> LruCache<K, V> {
     /// Returns whether `key` is cached without changing recency.
     #[cfg(test)]
-    pub(crate) fn contains_key<Q>(&self, key: &Q) -> bool
+    #[doc(hidden)]
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
         Q: ?Sized + Eq + Hash,
@@ -161,7 +165,8 @@ impl<K: Eq + Hash, V> LruCache<K, V> {
 
     /// Looks up `key` without changing recency.
     #[cfg(test)]
-    pub(crate) fn peek<Q>(&self, key: &Q) -> Option<&V>
+    #[doc(hidden)]
+    pub fn peek<Q>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
         Q: ?Sized + Eq + Hash,
@@ -171,7 +176,8 @@ impl<K: Eq + Hash, V> LruCache<K, V> {
     }
 
     /// Looks up `key` and promotes it to most-recently-used.
-    pub(crate) fn get<Q>(&mut self, key: &Q) -> Option<&V>
+    #[doc(hidden)]
+    pub fn get<Q>(&mut self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
         Q: ?Sized + Eq + Hash,
@@ -183,7 +189,8 @@ impl<K: Eq + Hash, V> LruCache<K, V> {
 
     /// Retains only entries matching `pred`, preserving the relative LRU order
     /// of surviving entries.
-    pub(crate) fn retain(&mut self, mut pred: impl FnMut(&K, &V) -> bool) {
+    #[doc(hidden)]
+    pub fn retain(&mut self, mut pred: impl FnMut(&K, &V) -> bool) {
         let mut cur = self.head;
         while cur != NONE {
             let next = self.entry(cur).next;
@@ -213,7 +220,8 @@ impl<K: Eq + Hash, V> LruCache<K, V> {
 impl<K: Clone + Eq + Hash, V> LruCache<K, V> {
     /// Inserts `(key, value)` as most-recently-used, evicting the
     /// least-recently-used entry if at capacity.
-    pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
+    #[doc(hidden)]
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         if self.cap == 0 {
             return None;
         }

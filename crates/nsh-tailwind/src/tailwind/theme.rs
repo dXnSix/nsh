@@ -15,9 +15,10 @@ use super::utilities::{Decl, Part};
 use crate::{
     css,
     effects::{BoxShadow, Filter},
-    element::{AdaptiveShadow, Token, TokenKind, Typography},
     geometry::px,
     style::{Color, PropertyValue, StyleDecl, StyleKey, StyleValue, TextShadow},
+    theme_values::Typography,
+    tokens::{Token, TokenKind},
 };
 
 /// Tailwind's design tokens.
@@ -26,7 +27,8 @@ pub struct Theme {
     /// Points per spacing step (`p-1`).
     pub(crate) spacing: f32,
     /// Points per `rem` (arbitrary values in `rem`).
-    pub(crate) rem: f32,
+    #[doc(hidden)]
+    pub rem: f32,
     /// Flat color names: `red-500`, `black`, `brand`.
     pub(crate) colors: FxHashMap<Box<str>, Color>,
     /// Breakpoints (`sm:`), ascending.
@@ -36,7 +38,8 @@ pub struct Theme {
     /// `max-w-sm` and friends.
     pub(crate) containers: FxHashMap<Box<str>, f32>,
     /// `text-lg`: size and line height (a multiple of the size).
-    pub(crate) text: FxHashMap<Box<str>, (f32, Option<f32>)>,
+    #[doc(hidden)]
+    pub text: FxHashMap<Box<str>, (f32, Option<f32>)>,
     /// `font-bold`.
     pub(crate) weights: FxHashMap<Box<str>, u16>,
     /// `font-sans`: the family (`None` is the system font).
@@ -48,13 +51,16 @@ pub struct Theme {
     /// `rounded-lg`.
     pub(crate) radius: FxHashMap<Box<str>, f32>,
     /// `shadow-md`.
-    pub(crate) shadows: FxHashMap<Box<str>, Vec<BoxShadow>>,
+    #[doc(hidden)]
+    pub shadows: FxHashMap<Box<str>, Vec<BoxShadow>>,
     /// `inset-shadow-sm`.
-    pub(crate) inset_shadows: FxHashMap<Box<str>, Vec<BoxShadow>>,
+    #[doc(hidden)]
+    pub inset_shadows: FxHashMap<Box<str>, Vec<BoxShadow>>,
     /// `drop-shadow-md` (offset x, y, blur, color per layer).
     pub(crate) drop_shadows: FxHashMap<Box<str>, Vec<BoxShadow>>,
     /// `text-shadow-md`.
-    pub(crate) text_shadows: FxHashMap<Box<str>, Vec<TextShadow>>,
+    #[doc(hidden)]
+    pub text_shadows: FxHashMap<Box<str>, Vec<TextShadow>>,
     /// `blur-md`.
     pub(crate) blur: FxHashMap<Box<str>, f32>,
     /// `perspective-near`.
@@ -62,7 +68,8 @@ pub struct Theme {
     /// `aspect-video`.
     pub(crate) aspect: FxHashMap<Box<str>, f32>,
     /// `ease-out`.
-    pub(crate) ease: FxHashMap<Box<str>, [f32; 4]>,
+    #[doc(hidden)]
+    pub ease: FxHashMap<Box<str>, [f32; 4]>,
     /// Default transition duration (ms) and curve.
     pub(crate) transition: (f32, [f32; 4]),
     /// The design tokens classes name (`None`: none).
@@ -289,8 +296,9 @@ fn unit(row: usize) -> &'static str {
 /// A class is parsed with the values of now, one rule each; when the tokens
 /// change, only the classes that read a changed token are parsed again
 /// ([`super::deps::THEME`]).
+#[doc(hidden)]
 #[derive(Debug, Clone)]
-pub(crate) struct ClassTokens {
+pub struct ClassTokens {
     /// The tokens by name.
     values: FxHashMap<Box<str>, Token>,
     /// Per row (each of [`NAMESPACES`], then [`COLOR`]): each class suffix `<n>`
@@ -321,12 +329,13 @@ impl PartialEq for ClassTokens {
 }
 
 static DEFAULT_TOKENS: LazyLock<Arc<ClassTokens>> =
-    LazyLock::new(|| Arc::new(ClassTokens::new(&crate::element::Tokens::default())));
+    LazyLock::new(|| Arc::new(ClassTokens::new(&crate::Tokens::default())));
 
 impl ClassTokens {
     /// The classes' view of `theme`: its tokens and the names each namespace
     /// serves directly by `ValueType`. Once per change, never per class.
-    pub(crate) fn new(theme: &crate::element::Tokens) -> Self {
+    #[doc(hidden)]
+    pub fn new(theme: &crate::Tokens) -> Self {
         let values: FxHashMap<Box<str>, Token> = theme
             .iter()
             .map(|(name, token)| (name.into(), token.clone()))
@@ -388,7 +397,8 @@ impl ClassTokens {
     /// Whether every class that names something in `self` names the same
     /// in `other` and the other way round: the same tokens with the same
     /// types and the same names in each row (only values may differ).
-    pub(crate) fn same_names(&self, other: &ClassTokens) -> bool {
+    #[doc(hidden)]
+    pub fn same_names(&self, other: &ClassTokens) -> bool {
         let same_tokens = self.values.len() == other.values.len()
             && self.values.iter().all(|(name, token)| {
                 other
@@ -410,7 +420,8 @@ impl ClassTokens {
     /// What a class may read differently in `other`, which has the same
     /// names ([`ClassTokens::same_names`]): the keys ([`token_key`]) of
     /// the tokens whose value differs.
-    pub(crate) fn changed(&self, other: &ClassTokens) -> FxHashSet<u64> {
+    #[doc(hidden)]
+    pub fn changed(&self, other: &ClassTokens) -> FxHashSet<u64> {
         let mut changed = FxHashSet::default();
         for (name, token) in &self.values {
             if other.values.get(name) != Some(token) {
@@ -554,11 +565,9 @@ impl ClassTokens {
                 read.push(token_key(token_name));
                 return Some(vec![
                     Decl::Part(Part::Duration(
-                        crate::element::theme_values::millis(t.duration) as f32,
+                        crate::theme_values::millis(t.duration) as f32
                     )),
-                    Decl::Part(Part::Delay(
-                        crate::element::theme_values::millis(t.delay) as f32
-                    )),
+                    Decl::Part(Part::Delay(crate::theme_values::millis(t.delay) as f32)),
                     Decl::Part(Part::Ease(t.easing.0)),
                 ]);
             }
@@ -630,7 +639,7 @@ impl ClassTokens {
                     .ok()?,
             )],
             Token::Duration(d) => {
-                let ms = crate::element::theme_values::millis(*d) as f32;
+                let ms = crate::theme_values::millis(*d) as f32;
                 vec![Decl::Part(match prefix {
                     "delay" => Part::Delay(ms),
                     _ => Part::Duration(ms),
@@ -716,7 +725,7 @@ impl ClassTokens {
                     out.push_str(&g.css().replace(' ', "_"));
                 }
                 Token::Shadow(layers) if hint.is_none() => {
-                    let css = AdaptiveShadow::from(layers.iter().copied()).css(false);
+                    let css = shadow_layers_css(layers);
                     out.push_str(&css.replace(' ', "_"));
                 }
                 Token::Font(f) if hint == Some("family-name") => {
@@ -755,7 +764,7 @@ fn number(token: &Token) -> Option<f32> {
     match token {
         Token::Number(n) => Some(*n),
         Token::Typography(style) => Some(style.size.0),
-        Token::Duration(d) => Some(crate::element::theme_values::millis(*d) as f32),
+        Token::Duration(d) => Some(crate::theme_values::millis(*d) as f32),
         Token::Blur(b) => Some(b.radius.0),
         _ => None,
     }
@@ -1539,7 +1548,7 @@ impl Theme {
 
     /// Takes design tokens `theme`, which classes such as `bg-primary`
     /// name. Without them classes name none.
-    pub fn set_tokens(&mut self, theme: &crate::element::Tokens) {
+    pub fn set_tokens(&mut self, theme: &crate::Tokens) {
         self.tokens = Some(Arc::new(ClassTokens::new(theme)));
     }
 
@@ -1561,6 +1570,26 @@ impl Theme {
     ) -> Option<Arc<ClassTokens>> {
         std::mem::replace(&mut self.tokens, tokens)
     }
+}
+
+/// Formats `BoxShadow` layers as CSS (`0px 1px 2px 0px #0000001a`,
+/// comma-separated; `"none"` when empty).
+fn shadow_layers_css(layers: &[BoxShadow]) -> String {
+    if layers.is_empty() {
+        return "none".into();
+    }
+    let layer = |l: &BoxShadow| {
+        format!(
+            "{}{}px {}px {}px {}px #{:08x}",
+            if l.inset { "inset " } else { "" },
+            l.offset_x.0,
+            l.offset_y.0,
+            l.blur.0,
+            l.spread.0,
+            l.color.to_srgb_u32()
+        )
+    };
+    layers.iter().map(layer).collect::<Vec<_>>().join(", ")
 }
 
 #[cfg(test)]

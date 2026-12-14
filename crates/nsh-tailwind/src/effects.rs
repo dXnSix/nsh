@@ -419,18 +419,6 @@ impl<P: Into<DefiniteLength>> From<(Hsla, P)> for ColorStop {
     }
 }
 
-impl<T: Into<ColorStop>, const N: usize> crate::element::IntoReactive<Vec<ColorStop>> for [T; N] {
-    fn into_reactive(self) -> crate::element::Reactive<Vec<ColorStop>> {
-        crate::element::Reactive::Static(self.into_iter().map(Into::into).collect())
-    }
-}
-
-impl<T: Into<ColorStop>> crate::element::IntoReactive<Vec<ColorStop>> for Vec<T> {
-    fn into_reactive(self) -> crate::element::Reactive<Vec<ColorStop>> {
-        crate::element::Reactive::Static(self.into_iter().map(Into::into).collect())
-    }
-}
-
 impl Gradient {
     /// The gradient as CSS writes one (`linear-gradient(90deg, #7c3aedff,
     /// #db2777ff 50%)`): its geometry, then its stops as they are, colors
@@ -575,7 +563,7 @@ impl Gradient {
                     _ => return None,
                 };
                 Some(ColorStop {
-                    color: crate::transition::lerp_color(a.color, b.color, t),
+                    color: crate::lerp_color(a.color, b.color, t),
                     position,
                 })
             })
@@ -750,10 +738,8 @@ fn repeat_stops(stops: &[(Color, Percentage)], reach: f32) -> Option<Vec<(Color,
 /// `stops` (ascending positions) cut to `0..=reach`: those inside as they
 /// are, and at each end the color there, between the stops around it (at
 /// a hard edge, two stops at one position, the later one's).
-pub(crate) fn cut_stops(
-    stops: &[(Color, Percentage)],
-    reach: Percentage,
-) -> Vec<(Color, Percentage)> {
+#[doc(hidden)]
+pub fn cut_stops(stops: &[(Color, Percentage)], reach: Percentage) -> Vec<(Color, Percentage)> {
     let color_at = |t: f32| {
         let Some(i) = stops.iter().rposition(|s| s.1.0 <= t) else {
             return stops.first().map_or(Color::TRANSPARENT, |s| s.0);
@@ -986,7 +972,7 @@ pub fn blur_radius(filters: &[Filter]) -> Points {
 ///
 /// Read on iOS, where it picks the material; the blur's radius still sets
 /// how strongly it is applied, as an approximation rather than a Gaussian radius.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, crate::element::PropEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackdropMaterial {
     /// The thinnest material, the most of what is behind coming through.
     #[default]
@@ -1058,7 +1044,7 @@ pub struct MacOsBackdrop {
 /// The roles AppKit still documents: the newer content and under-window
 /// roles, and the older named roles apps still use (which AppKit marks
 /// deprecated in favor of the newer ones).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, crate::element::PropEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MacOsBackdropMaterial {
     /// The title bar's material.
     Titlebar,
@@ -1092,7 +1078,7 @@ pub enum MacOsBackdropMaterial {
 }
 
 /// `NSVisualEffectBlendingMode`: what a [`MacOsBackdrop`] blurs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, crate::element::PropEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MacOsBackdropBlending {
     /// What is in the view's window behind it.
     #[default]
@@ -1104,7 +1090,7 @@ pub enum MacOsBackdropBlending {
 
 /// `NSVisualEffectState`: whether a [`MacOsBackdrop`] follows the window's
 /// active state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, crate::element::PropEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MacOsBackdropState {
     /// Active while the window is, inactive otherwise.
     FollowsWindowActiveState,
@@ -1127,7 +1113,7 @@ pub struct WindowsBackdrop {
 }
 
 /// The material of a [`WindowsBackdrop`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, crate::element::PropEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum WindowsBackdropMaterial {
     /// The system's blur of what is behind the window, with no tint of its
@@ -1514,11 +1500,11 @@ pub struct Transition {
     /// A spring's physics it runs on instead of `easing`
     /// (`transitionTimingFunction: "spring(stiffness, damping, mass)"`),
     /// released at rest: it times itself, lasting until it settles
-    /// ([`Spring::settle_ms`](crate::element::Spring::settle_ms)), so
+    /// ([`Spring::settle_ms`](crate::Spring::settle_ms)), so
     /// `duration` is not used, nor the spring's `velocity` and
     /// `frame_rate`. A change that arrives mid-way starts again from what
     /// is on screen, at rest.
-    pub spring: Option<crate::element::Spring>,
+    pub spring: Option<crate::Spring>,
 }
 
 impl Default for Transition {
@@ -1659,7 +1645,8 @@ impl Effects {
 }
 
 /// [`Effects`] behind a cheap shared pointer (`None` when empty).
-pub(crate) fn shared(effects: Effects) -> Option<Arc<Effects>> {
+#[doc(hidden)]
+pub fn shared(effects: Effects) -> Option<Arc<Effects>> {
     (!effects.is_empty()).then(|| Arc::new(effects))
 }
 

@@ -1256,7 +1256,7 @@ pub(crate) fn make_scope_tokens(
     } else {
         None
     };
-    let tokens = around.scoped(picks.as_ref(), direct.as_ref());
+    let tokens = nsh_core::element::resolve_scoped_tokens(&around, direct.as_ref(), picks.as_ref());
     let mut slots = e.scope_tokens.borrow_mut();
     let Some(held) = slots.get_mut(slot) else {
         return UNDEFINED;

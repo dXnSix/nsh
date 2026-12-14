@@ -72,6 +72,7 @@ mod once;
 mod outline_binding;
 pub mod palette;
 mod prop;
+mod prop_enums;
 pub(crate) mod quit;
 pub mod reactive;
 pub(crate) mod renderer;
@@ -86,9 +87,6 @@ mod style;
 mod system;
 pub(crate) mod task;
 mod theme_scope;
-pub(crate) mod theme_values;
-mod token_info;
-mod token_keys;
 pub mod tokens;
 mod ts_alias;
 #[cfg(test)]
@@ -252,13 +250,13 @@ pub use self::{
         DialogReply, ImageSize, Task,
     },
     theme_scope::{
-        ModifierContext, ScopeModifiers, ScopeTokenResolver, ThemeScope, ThemeScopeElement,
-        ThemeScopeProps, resolve_scope_appearance, set_scope_token_resolver, theme_scope,
+        ModifierContext, ResolvedTokensScopeExt, ScopeModifiers, ScopeTokenResolver, ThemeScope,
+        ThemeScopeElement, ThemeScopeProps, resolve_scope_appearance, resolve_scoped_tokens,
+        set_scope_token_resolver, theme_scope,
     },
-    theme_values::{Blur, BlurKind, Border, TransitionToken, Typography, token_ts_type},
-    token_info::TokenInfo,
-    token_keys::{TokenError, TokenKey, TokenValue},
-    tokens::{CubicBezier, FONT_MONO, FONT_SANS, ResolvedTokens, Token, TokenKind, Tokens},
+    tokens::{
+        CubicBezier, FONT_MONO, FONT_SANS, ResolvedTokens, Token, TokenKeyExt, TokenKind, Tokens,
+    },
     ts_alias::TsAlias,
     value::{
         InContext, JsValue, NodeRef, PropEnum, PropError, SharedString, TsType, TsTypes,
@@ -308,6 +306,11 @@ pub use crate::{
         Weekday,
     },
     style::Color,
+};
+pub use nsh_tailwind::{
+    theme_values::{Blur, BlurKind, Border, TransitionToken, Typography, token_ts_type},
+    token_info::TokenInfo,
+    token_keys::{TokenError, TokenKey, TokenValue},
 };
 
 /// What the macros' code and nsh's generated workspace name.

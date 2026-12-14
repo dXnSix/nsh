@@ -15,10 +15,9 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use nsh_core::js::Limits;
 use rquickjs::{
     CatchResultExt, CaughtError, Context, Ctx, Exception, Function, Object, Persistent, Promise,
     Runtime, Value,
@@ -30,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     console,
     sandbox::{self, Budget, HeapAllocator, Phase},
+    time::Instant,
 };
 
 /// Upper bound applied to [`SandboxLimits::wall_budget`].
@@ -190,14 +190,7 @@ impl ScriptSandbox {
 
         rt.set_max_stack_size(limits.stack_bytes);
 
-        let nsh_limits = Limits {
-            memory_bytes: limits.memory_bytes,
-            stack_bytes: limits.stack_bytes,
-            load_budget: wall_budget,
-            call_budget: wall_budget,
-            ..Limits::default()
-        };
-        let budget = Budget::new(nsh_limits);
+        let budget = Budget::new(wall_budget, wall_budget);
         let cancelled_tripped = Rc::new(Cell::new(false));
         let wall_timed_out = Rc::new(Cell::new(false));
 

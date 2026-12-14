@@ -1,3 +1,5 @@
+//! Style properties, layout, text, paint, and view styles.
+
 use std::{
     collections::{BTreeMap, HashMap},
     rc::Rc,
@@ -31,8 +33,9 @@ pub enum Display {
 }
 
 impl Display {
+    #[doc(hidden)]
     #[inline]
-    pub(crate) const fn to_taffy(self) -> taffy::Display {
+    pub const fn to_taffy(self) -> taffy::Display {
         match self {
             Display::Block => taffy::Display::Block,
             Display::FlowRoot => taffy::Display::FlowRoot,
@@ -50,7 +53,6 @@ use crate::{
         Gradient, KeyframeAnimation, Keyframes, MacOsBackdrop, Outline, Transition,
         TransitionProps,
     },
-    element::PropEnum,
     geometry::{
         AbsoluteLength, Corners, DefiniteLength, Edges, Percentage, Point, Points, REM_SIZE, Rems,
         Size, percentage, point, px,
@@ -666,7 +668,8 @@ fn resolve_escaped_family<'a>(
 
 /// Whether `name` is a CSS generic family (CSS Fonts 4) or system font keyword
 /// that stays bare unless originally quoted.
-pub(crate) fn is_css_generic_keyword(name: &str) -> bool {
+#[doc(hidden)]
+pub fn is_css_generic_keyword(name: &str) -> bool {
     const KEYWORDS: [&str; 15] = [
         "serif",
         "sans-serif",
@@ -909,7 +912,7 @@ impl TextTransform {
 }
 
 /// Where text that does not fit `numberOfLines` is cut (`textOverflow`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum EllipsizeMode {
     /// "Lorem ips…" (default).
     #[default]
@@ -1708,7 +1711,8 @@ impl ViewStyle {
     /// Drops the gradient backgrounds, so the background color shows: what
     /// press feedback and animated background colors do (a gradient is
     /// drawn over the color and would hide them).
-    pub(crate) fn clear_background_images(&mut self) {
+    #[doc(hidden)]
+    pub fn clear_background_images(&mut self) {
         if let Some(e) = self
             .effects
             .as_deref()
@@ -1747,7 +1751,8 @@ impl Default for ViewStyle {
 
 impl ViewStyle {
     /// [`Default::default`], as a constant.
-    pub(crate) const DEFAULT: Self = Self {
+    #[doc(hidden)]
+    pub const DEFAULT: Self = Self {
         background_color: Color::TRANSPARENT,
         border_radius: Points::ZERO,
         corner_radius: Corners {
@@ -1889,7 +1894,8 @@ pub struct TextStyle {
 
 impl TextStyle {
     /// [`Default::default`], as a constant.
-    pub(crate) const DEFAULT: Self = Self {
+    #[doc(hidden)]
+    pub const DEFAULT: Self = Self {
         color: None,
         font_size: None,
         font_weight: None,
@@ -2012,7 +2018,7 @@ pub struct Style {
     pub paint: PaintStyle,
     /// Visual properties driven by native animation nodes; they override
     /// the static values while bound.
-    pub animated: Vec<(crate::animation::AnimationProp, crate::animation::NodeId)>,
+    pub animated: Vec<(crate::AnimationProp, crate::NodeId)>,
     /// `zIndex`: stacking order among siblings (higher on top).
     pub z_index: i32,
     /// `verticalAlign`: where the element sits in its line when it is
@@ -2024,7 +2030,8 @@ pub struct Style {
     /// Start / end properties, placed by the resolved direction.
     pub logical: Logical,
     /// Values that only show together with another property.
-    pub(crate) pending: Pending,
+    #[doc(hidden)]
+    pub pending: Pending,
     /// CSS's `perspective` (`perspective-*`, `Styled::perspective`): the
     /// depth the view gives its children's 3D transforms, seen from its
     /// center; the core composes it into their transforms.
@@ -2037,8 +2044,9 @@ pub struct Style {
 /// `borderStyle: "none"` (no outline, no border, as in CSS),
 /// `animationDuration` and the other `animation*` keys before
 /// `animationName`.
+#[doc(hidden)]
 #[derive(Clone, Default)]
-pub(crate) struct Pending {
+pub struct Pending {
     /// `outlineWidth` as set.
     outline_width: Points,
     /// `outlineStyle: "none"` / `"hidden"`.
@@ -2050,13 +2058,16 @@ pub(crate) struct Pending {
     /// `borderStyle: "none"` / `"hidden"`: every used width is 0.
     border_hidden: bool,
     /// `position: "fixed"`: laid out and mounted in its root view's box.
-    pub(crate) fixed_position: bool,
+    #[doc(hidden)]
+    pub fixed_position: bool,
     /// `position: "sticky"`: laid out as `relative`, its insets where it
     /// sticks in the viewport of the scroll view around it.
-    pub(crate) sticky_position: bool,
+    #[doc(hidden)]
+    pub sticky_position: bool,
     /// `display: "contents"`: layout- and mount-transparent container whose
     /// children participate directly in its nearest non-contents ancestor.
-    pub(crate) display_contents: bool,
+    #[doc(hidden)]
+    pub display_contents: bool,
     /// `animationDuration`.
     animation_duration: Option<f32>,
     /// `animationDelay`.
@@ -2069,20 +2080,26 @@ pub(crate) struct Pending {
     animation_frame_rate: Option<Option<f32>>,
     /// The `env()` terms of the padding and margin, added by the core to
     /// the lengths their declarations set.
-    pub(crate) env: EnvEdges,
+    #[doc(hidden)]
+    pub env: EnvEdges,
     /// `objectFit`: how an image or a video fits its box (`None`: the
     /// element's default).
-    pub(crate) object_fit: Option<crate::ResizeMode>,
+    #[doc(hidden)]
+    pub object_fit: Option<crate::ResizeMode>,
     /// `numberOfLines`: the most lines of a text (`Some(0)`, `none`: no clamp
     /// over a class's).
-    pub(crate) number_of_lines: Option<u32>,
+    #[doc(hidden)]
+    pub number_of_lines: Option<u32>,
     /// `textOverflow`: where a clamped text is cut.
-    pub(crate) text_overflow: Option<EllipsizeMode>,
+    #[doc(hidden)]
+    pub text_overflow: Option<EllipsizeMode>,
     /// `userSelect`: whether a text can be selected (`None`, `auto`: the
     /// view's around it, else the platform's).
-    pub(crate) user_select: Option<bool>,
+    #[doc(hidden)]
+    pub user_select: Option<bool>,
     /// `pointerEvents`: which touches the view and the views in it take.
-    pub(crate) pointer_events: Option<crate::props::PointerEvents>,
+    #[doc(hidden)]
+    pub pointer_events: Option<crate::PointerEvents>,
     /// The `boxShadow` layers (by index) that name no color: CSS's
     /// `currentColor`, filled in by [`Style::apply_current_color`].
     current_shadows: u64,
@@ -2172,7 +2189,8 @@ pub enum EnvVar {
 
 impl EnvVar {
     /// The variable named `name`, if NSH has it.
-    pub(crate) fn parse(name: &str) -> Option<Self> {
+    #[doc(hidden)]
+    pub fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "safe-area-inset-top" => Self::SafeAreaInsetTop,
             "safe-area-inset-right" => Self::SafeAreaInsetRight,
@@ -2186,17 +2204,21 @@ impl EnvVar {
 
 /// The `env()` terms of a node's padding and margin by physical edge (top,
 /// right, bottom, left).
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct EnvEdges {
+pub struct EnvEdges {
     /// The padding's.
-    pub(crate) padding: [Option<EnvVar>; 4],
+    #[doc(hidden)]
+    pub padding: [Option<EnvVar>; 4],
     /// The margin's.
-    pub(crate) margin: [Option<EnvVar>; 4],
+    #[doc(hidden)]
+    pub margin: [Option<EnvVar>; 4],
 }
 
 impl EnvEdges {
     /// Whether no edge has a term.
-    pub(crate) fn is_empty(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
 }
@@ -2355,7 +2377,8 @@ fn set_side<T>(rect: &mut taffy::Rect<T>, left: bool, value: T) {
 /// CSS's `normal` for grids, whose auto tracks then stretch to fill the
 /// container. (`justifyContent`'s `normal` is already `flex-start` in
 /// flex containers.)
-pub(crate) fn resolve_normal_alignment(layout: &mut taffy::Style) {
+#[doc(hidden)]
+pub fn resolve_normal_alignment(layout: &mut taffy::Style) {
     if layout.display != taffy::Display::Grid && layout.align_content == AlignContent::NORMAL {
         layout.align_content = AlignContent::FLEX_START;
     }
@@ -2363,7 +2386,8 @@ pub(crate) fn resolve_normal_alignment(layout: &mut taffy::Style) {
 
 /// The layout style of a view that nothing styles: React Native's defaults
 /// ([`Style::default`]'s) with `alignContent` resolved.
-pub(crate) fn unstyled_layout() -> taffy::Style {
+#[doc(hidden)]
+pub fn unstyled_layout() -> taffy::Style {
     let mut layout = Style::default().layout;
     resolve_normal_alignment(&mut layout);
     layout
@@ -2372,7 +2396,8 @@ pub(crate) fn unstyled_layout() -> taffy::Style {
 /// Lays a node out in direction `rtl`: its left and right properties keep
 /// their sides, as in CSS, and its start / end ones take the sides the
 /// direction gives them.
-pub(crate) fn apply_direction(
+#[doc(hidden)]
+pub fn apply_direction(
     layout: &mut taffy::Style,
     view: &mut ViewStyle,
     logical: &Logical,
@@ -2462,8 +2487,9 @@ impl Default for Style {
 
 /// Which TypeScript style interface a property belongs to (each extends
 /// the one before: layout, then views, then text or images).
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StyleGroup {
+pub enum StyleGroup {
     Layout,
     View,
     Text,
@@ -2472,22 +2498,29 @@ pub(crate) enum StyleGroup {
 }
 
 /// A style property's TypeScript declaration (`js::style`).
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct StyleType {
-    pub(crate) name: &'static str,
-    pub(crate) group: StyleGroup,
-    pub(crate) ts: &'static str,
-    pub(crate) doc: Option<&'static str>,
+pub struct StyleType {
+    #[doc(hidden)]
+    pub name: &'static str,
+    #[doc(hidden)]
+    pub group: StyleGroup,
+    #[doc(hidden)]
+    pub ts: &'static str,
+    #[doc(hidden)]
+    pub doc: Option<&'static str>,
 }
 
 /// The style properties the JS bridge decodes itself (objects and lists,
 /// `crates/nsh-js/src/protocol.rs`), for the TypeScript declarations.
-pub(crate) const OBJECT_STYLE_TYPES: &[StyleType] = &[];
+#[doc(hidden)]
+pub const OBJECT_STYLE_TYPES: &[StyleType] = &[];
 
 macro_rules! style_keys {
     ($($key:ident = $name:literal: $group:ident $ts:literal $($doc:literal)?),* $(,)?) => {
         /// The style properties' TypeScript declarations, in order.
-        pub(crate) const STYLE_TYPES: &[StyleType] = if crate::element::DECLARATIONS {
+        #[doc(hidden)]
+        pub const STYLE_TYPES: &[StyleType] = if crate::DECLARATIONS {
             &[$(StyleType {
                 name: $name,
                 group: StyleGroup::$group,
@@ -2808,7 +2841,7 @@ pub enum PropertyValue {
     /// `objectPosition`.
     ObjectPosition(ObjectPosition),
     /// A transform property's steps, each with its animated value if any.
-    Transform(Box<[(TransformKind, f32, Option<crate::animation::NodeId>)]>),
+    Transform(Box<[(TransformKind, f32, Option<crate::NodeId>)]>),
     /// `transformOrigin`.
     TransformOrigin(TransformOrigin),
     /// `fontWeight`.
@@ -2857,7 +2890,7 @@ pub enum PropertyValue {
     /// A timing function's cubic Bézier control points.
     Easing([OrderedFloat<f32>; 4]),
     /// `transitionTimingFunction`'s `spring(stiffness, damping, mass)`.
-    Spring(crate::element::Spring),
+    Spring(crate::Spring),
     /// `animationName`.
     Keyframes(Option<Keyframes>),
     /// `animationIterationCount` (`None`: forever).
@@ -2880,7 +2913,7 @@ pub enum PropertyValue {
     /// `textOverflow`.
     TextOverflow(Option<EllipsizeMode>),
     /// `pointerEvents`.
-    PointerEvents(Option<crate::props::PointerEvents>),
+    PointerEvents(Option<crate::PointerEvents>),
     /// `textDecorationStyle`.
     DecorationStyle(Option<DecorationStyle>),
     /// `fontSmoothing`.
@@ -2899,7 +2932,8 @@ pub enum PropertyValue {
 
 impl PropertyValue {
     /// A grid template's value.
-    pub(crate) fn grid_template(template: grid::Template) -> Self {
+    #[doc(hidden)]
+    pub fn grid_template(template: grid::Template) -> Self {
         PropertyValue::GridTemplate(GridTemplateValue(Rc::new(template)))
     }
 }
@@ -3025,13 +3059,13 @@ pub enum StyleDecl {
     /// bound): the steps of other properties stay.
     SetTransform(
         TransformProperty,
-        Box<[(TransformKind, f32, Option<crate::animation::NodeId>)]>,
+        Box<[(TransformKind, f32, Option<crate::NodeId>)]>,
     ),
     /// Appends a transform step after every property's, driven by an
     /// animated value when given (a Rust component's `bind_transform`).
-    Transform(TransformKind, f32, Option<crate::animation::NodeId>),
+    Transform(TransformKind, f32, Option<crate::NodeId>),
     /// A property driven by a native animation node.
-    Animated(crate::animation::AnimationProp, crate::animation::NodeId),
+    Animated(crate::AnimationProp, crate::NodeId),
     /// A value the property takes unless a class or the style itself sets
     /// it (`display: "flex"`'s row, as CSS's): applied before the classes
     /// ([`StylePatch::apply_defaults`]), never by [`StyleDecl::apply`].
@@ -3066,7 +3100,7 @@ impl StyleDecl {
                 if let Some(node) = node {
                     style
                         .animated
-                        .push((crate::animation::AnimationProp::Transform(index), *node));
+                        .push((crate::AnimationProp::Transform(index), *node));
                 }
                 Ok(())
             }
@@ -3089,7 +3123,6 @@ pub struct StylePatch {
 
 impl StylePatch {
     /// Its declarations as written, in order (dev tools).
-    #[cfg(feature = "inspect")]
     pub fn declarations(&self) -> &[StyleDecl] {
         &self.decls
     }
@@ -3561,7 +3594,8 @@ fn number(v: StyleValue<'_>, default: f32) -> Result<f32, StyleError> {
 
 /// A frame rate in Hz as an animation asks for one: a positive, finite
 /// number (anything else asks for none: the screen's highest).
-pub(crate) fn frame_rate(hz: Option<f32>) -> Option<f32> {
+#[doc(hidden)]
+pub fn frame_rate(hz: Option<f32>) -> Option<f32> {
     hz.filter(|hz| hz.is_finite() && *hz > 0.0)
 }
 
@@ -3753,7 +3787,7 @@ fn timing_function(v: StyleValue<'_>) -> Result<[f32; 4], StyleError> {
 /// timing function past CSS's: `None` for any other value, an error for a
 /// spring that cannot settle (a stiffness, damping or mass that is not
 /// positive).
-fn spring_function(s: &str) -> Option<Result<crate::element::Spring, StyleError>> {
+fn spring_function(s: &str) -> Option<Result<crate::Spring, StyleError>> {
     let args = s.trim().strip_prefix("spring(")?.strip_suffix(')')?;
     let n: Option<Vec<f32>> = args.split(',').map(css::number).collect();
     let spring = match n.as_deref() {
@@ -3766,17 +3800,16 @@ fn spring_function(s: &str) -> Option<Result<crate::element::Spring, StyleError>
 
 /// A spring of `(stiffness, damping, mass)` that settles: each positive
 /// and finite.
-pub(crate) fn spring_of(
-    (stiffness, damping, mass): (f32, f32, f32),
-) -> Option<crate::element::Spring> {
+#[doc(hidden)]
+pub fn spring_of((stiffness, damping, mass): (f32, f32, f32)) -> Option<crate::Spring> {
     [stiffness, damping, mass]
         .iter()
         .all(|v| v.is_finite() && *v > 0.0)
-        .then(|| crate::element::Spring {
+        .then(|| crate::Spring {
             stiffness,
             damping,
             mass,
-            ..crate::element::Spring::default()
+            ..crate::Spring::default()
         })
 }
 
@@ -4322,7 +4355,7 @@ impl StyleKey {
                 Some(_) => return Err(StyleError::InvalidValue),
             }),
             K::PointerEvents => {
-                use crate::props::PointerEvents as P;
+                use crate::PointerEvents as P;
                 PropertyValue::PointerEvents(match keyword(value)? {
                     None => None,
                     Some("auto") => Some(P::Auto),
@@ -4576,7 +4609,8 @@ fn line_height(value: StyleValue<'_>) -> Result<LineHeight, StyleError> {
 impl Style {
     /// Gives the shadow layers a style wrote without a color the node's
     /// text color, `current` (CSS's `currentColor`).
-    pub(crate) fn apply_current_color(&mut self, current: Color) {
+    #[doc(hidden)]
+    pub fn apply_current_color(&mut self, current: Color) {
         if !self.pending.current_values.is_empty() {
             // Taken out while they apply: setting a key drops its entry.
             let values = std::mem::take(&mut self.pending.current_values);
@@ -4621,7 +4655,8 @@ impl Style {
 
     /// What the style says of the node's own props: `numberOfLines`,
     /// `textOverflow`, `userSelect` and `pointerEvents`, into `props`.
-    pub(crate) fn node_props(&self, props: &mut crate::tailwind::ClassProps) {
+    #[doc(hidden)]
+    pub fn node_props(&self, props: &mut crate::tailwind::ClassProps) {
         let p = &self.pending;
         props.number_of_lines = p.number_of_lines;
         props.ellipsize = p.text_overflow;
@@ -4641,9 +4676,9 @@ impl Style {
     pub fn set_transform(
         &mut self,
         property: TransformProperty,
-        steps: &[(TransformKind, f32, Option<crate::animation::NodeId>)],
+        steps: &[(TransformKind, f32, Option<crate::NodeId>)],
     ) -> Result<(), StyleError> {
-        use crate::animation::AnimationProp;
+        use crate::AnimationProp;
         let part = property as usize;
         let counts = self.pending.transform_counts;
         let start: usize = counts[..part].iter().map(|&c| usize::from(c)).sum();
@@ -4763,7 +4798,8 @@ impl Style {
 
     /// Sets color property `key` (`borderColor`, `outlineColor`) to `color`;
     /// other keys are left as they are.
-    pub(crate) fn set_color(&mut self, key: StyleKey, color: Color) {
+    #[doc(hidden)]
+    pub fn set_color(&mut self, key: StyleKey, color: Color) {
         if let Some(bits) = current_bits(key) {
             self.pending.current_colors &= !bits;
         }
@@ -5428,10 +5464,6 @@ mod tests {
             let expected = decoded_families(raw);
             let css_list = css_font_families(raw);
             assert_eq!(decoded_families(&css_list), expected, "{raw}");
-            let shorthand = format!("13px {css_list}");
-            let parsed = crate::canvas::CanvasFont::parse(&shorthand).expect("valid CSS font");
-            let text_family = parsed.text_style().font_family.expect("has font_family");
-            assert_eq!(decoded_families(&text_family.name()), expected, "{raw}");
         }
         assert_eq!(
             font_families("'A\"B', serif").collect::<Vec<_>>(),
@@ -5486,7 +5518,7 @@ mod tests {
     fn transform_properties_keep_css_order_and_their_bindings() {
         use TransformKind::*;
 
-        use crate::animation::AnimationProp::Transform as Step;
+        use crate::AnimationProp::Transform as Step;
         let kinds = |s: &Style| {
             s.view
                 .transform
@@ -5894,24 +5926,6 @@ mod tests {
         ] {
             assert!(FontFeatureSettings::parse(invalid).is_none(), "{invalid}");
         }
-        let base = crate::ResolvedTextStyle::default();
-        let changed = base.inherit(&TextStyle {
-            font_feature_settings: Some(settings),
-            ..Default::default()
-        });
-        assert_eq!(
-            changed.inherit(&TextStyle::default()).font_feature_settings,
-            settings
-        );
-        assert_eq!(
-            changed
-                .inherit(&TextStyle {
-                    font_feature_settings: Some(Default::default()),
-                    ..Default::default()
-                })
-                .font_feature_settings,
-            Default::default()
-        );
     }
 
     #[test]
@@ -6992,15 +7006,6 @@ mod tests {
         assert_eq!(
             s.set("width", StyleValue::Str("NaNrem")),
             Err(StyleError::InvalidValue)
-        );
-
-        // Generated TypeScript declarations expose `${number}rem`.
-        let dts = crate::js::style::declarations();
-        assert!(dts.contains(
-            r#"export type DimensionValue = number | `${number}%` | `${number}rem` | "auto";"#
-        ));
-        assert!(
-            dts.contains(r#"export type LengthValue = number | `${number}%` | `${number}rem`;"#)
         );
     }
 }

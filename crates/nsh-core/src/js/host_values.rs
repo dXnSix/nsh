@@ -188,11 +188,13 @@ impl HostValue for MacOsBackdrop {
         if !input.is_object() {
             return None;
         }
-        Some(MacOsBackdrop {
-            material: field::<MacOsBackdropMaterial, _>(input, "material", cx).unwrap_or_default(),
-            blending: field::<MacOsBackdropBlending, _>(input, "blending", cx).unwrap_or_default(),
-            state: field::<MacOsBackdropState, _>(input, "state", cx).unwrap_or_default(),
-        })
+        let mut backdrop = MacOsBackdrop::default();
+        backdrop.material =
+            field::<MacOsBackdropMaterial, _>(input, "material", cx).unwrap_or_default();
+        backdrop.blending =
+            field::<MacOsBackdropBlending, _>(input, "blending", cx).unwrap_or_default();
+        backdrop.state = field::<MacOsBackdropState, _>(input, "state", cx).unwrap_or_default();
+        Some(backdrop)
     }
 
     fn ts_type(types: &mut TsTypes) -> String {
@@ -237,9 +239,9 @@ impl HostValue for WindowsBackdrop {
         if !input.is_object() {
             return None;
         }
-        Some(Self {
-            material: field(input, "material", cx)?,
-        })
+        let mut backdrop = Self::default();
+        backdrop.material = field(input, "material", cx)?;
+        Some(backdrop)
     }
 
     fn ts_type(types: &mut TsTypes) -> String {

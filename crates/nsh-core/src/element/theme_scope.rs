@@ -93,7 +93,7 @@ pub(crate) fn scope_token_resolver() -> Option<Arc<dyn ScopeTokenResolver>> {
 
 /// Resolves scoped tokens for a [`ThemeScope`] from `around`, optional direct
 /// `tokens` override, and optional `modifiers` overrides.
-pub(crate) fn resolve_scoped_tokens(
+pub fn resolve_scoped_tokens(
     around: &Arc<ResolvedTokens>,
     direct: Option<&Arc<ResolvedTokens>>,
     modifiers: Option<&ScopeModifiers>,
@@ -123,12 +123,21 @@ pub fn resolve_scope_appearance(modifiers: &ScopeModifiers) -> Option<ColorSchem
     resolver.appearance_for(&pairs)
 }
 
-impl ResolvedTokens {
+/// Extension trait resolving scoped tokens for a [`ThemeScope`].
+pub trait ResolvedTokensScopeExt {
     /// Resolves the tokens a [`ThemeScope`] with optional `modifiers` picks
     /// and optional direct `tokens` override draws with inside `self`.
     /// Falls back to `self` (or `direct`) when no [`ScopeTokenResolver`] is
     /// registered.
-    pub fn scoped(
+    fn scoped(
+        self: &Arc<Self>,
+        modifiers: Option<&ScopeModifiers>,
+        direct: Option<&Arc<Self>>,
+    ) -> Arc<Self>;
+}
+
+impl ResolvedTokensScopeExt for ResolvedTokens {
+    fn scoped(
         self: &Arc<Self>,
         modifiers: Option<&ScopeModifiers>,
         direct: Option<&Arc<Self>>,
@@ -505,12 +514,12 @@ mod tests {
 
         // Without resolver: falls back to parent tokens.
         set_scope_token_resolver(None);
-        let unresolved = base.scoped(Some(&mods), None);
+        let unresolved = resolve_scoped_tokens(&base, None, Some(&mods));
         assert!(Arc::ptr_eq(&unresolved, &base));
 
         // With resolver: invokes ScopeTokenResolver::resolve_scope.
         set_scope_token_resolver(Some(Arc::new(AccentResolver)));
-        let resolved = base.scoped(Some(&mods), None);
+        let resolved = resolve_scoped_tokens(&base, None, Some(&mods));
         assert_eq!(
             resolved.color("theme.colors.intents.primary.bg"),
             Some(rgb(0x0284c7).into())
@@ -523,7 +532,7 @@ mod tests {
             Token::Color(rgb(0x18181b).into()),
         );
         let override_tokens = Arc::new(override_tokens);
-        let direct = base.scoped(None, Some(&override_tokens));
+        let direct = resolve_scoped_tokens(&base, Some(&override_tokens), None);
         assert!(Arc::ptr_eq(&direct, &override_tokens));
 
         set_scope_token_resolver(None);

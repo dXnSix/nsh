@@ -1387,8 +1387,9 @@ mod pick_tests {
 mod override_tests {
     use super::super::tests::{apply, core, style_op};
     use crate::{
-        NodeId, Op, Prop, ROOT_ID, Style, StylePatch, StyleValue, Tag, geometry::Points,
-        inspect::DevOverride, prelude::*, tailwind::state,
+        NodeId, Op, Prop, ROOT_ID, Style, StylePatch, StyleValue, Tag,
+        element::tokens::ResolvedTokensTestExt as _, geometry::Points, inspect::DevOverride,
+        prelude::*, tailwind::state,
     };
 
     type TestCore = crate::core::Core<super::super::tests::FakeEngine>;

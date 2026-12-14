@@ -2,8 +2,10 @@
 //! dynamically (TS's `tokens.get`, `tokens.kind`, `tokens.names`, and
 //! `tokens.entries`).
 
-use super::{ResolvedTokens, Token};
-use crate::JsonValue;
+use crate::{
+    JsonValue,
+    tokens::{ResolvedTokens, Token},
+};
 
 /// A token as [`ResolvedTokens::infos`] lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
