@@ -719,6 +719,26 @@ impl JsValue for crate::keymap::Modifiers {
     }
 }
 
+/// The kind of pointer behind an event: TS's `PointerType`
+/// (`"mouse" | "pen" | "touch"`).
+impl JsValue for crate::PointerType {
+    fn ts_type(_types: &mut TsTypes) -> String {
+        "PointerType".into()
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        let name = value
+            .as_string()
+            .ok_or_else(|| value.expected("a pointer type (\"mouse\", \"pen\", or \"touch\")"))?;
+        Self::from_name(&name)
+            .ok_or_else(|| value.expected("a pointer type (\"mouse\", \"pen\", or \"touch\")"))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        Ok(JsOwned::new(host, host.new_string(self.name())?))
+    }
+}
+
 impl JsValue for SharedString {
     fn ts_type(_types: &mut TsTypes) -> String {
         "string".into()
@@ -1229,5 +1249,26 @@ mod tests {
         assert_eq!(percent("50px"), None);
         assert_eq!(percent("%"), None);
         assert_eq!(percent("NaN%"), None);
+    }
+
+    #[test]
+    fn pointer_type_round_trips_through_js_value() {
+        use crate::{PointerType, element::TsTypes};
+        let host = JsonHost::default();
+        assert_eq!(PointerType::ts_type(&mut TsTypes::default()), "PointerType");
+        for (ty, expected) in [
+            (PointerType::Mouse, "mouse"),
+            (PointerType::Pen, "pen"),
+            (PointerType::Touch, "touch"),
+        ] {
+            let written = host.read(ty.to_js(&host).unwrap()).unwrap();
+            assert_eq!(written, serde_json::json!(expected));
+            let parsed = PointerType::from_js(JsIn::new(&host, host.value(written))).unwrap();
+            assert_eq!(parsed, ty);
+        }
+        assert!(
+            PointerType::from_js(JsIn::new(&host, host.value(serde_json::json!("stylus"))))
+                .is_err()
+        );
     }
 }

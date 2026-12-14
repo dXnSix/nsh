@@ -1135,3 +1135,111 @@ fn a_cached_copy_is_not_served_past_a_redirect_no_longer_granted() {
         crate::image::Lookup::Miss
     ));
 }
+
+#[test]
+fn loopback_hosts_allow_higher_concurrency_while_external_hosts_stay_at_per_host() {
+    assert!(is_loopback_host("127.0.0.1"));
+    assert!(is_loopback_host("127.0.0.2"));
+    assert!(is_loopback_host("localhost"));
+    assert!(is_loopback_host("LOCALHOST"));
+    assert!(is_loopback_host("::1"));
+    assert!(is_loopback_host("[::1]"));
+    assert!(!is_loopback_host("example.com"));
+    assert!(!is_loopback_host("10.0.0.2"));
+    assert!(!is_loopback_host(""));
+
+    let mut reads = Reads::default();
+    let job = |host: &str, seq| ReadJob {
+        location: Location::Url(format!("http://{host}/{seq}")),
+        context: Context::default(),
+        host: host.into(),
+        priority: Priority::Normal,
+        seq,
+        running: false,
+        cancelled: Arc::default(),
+        waiters: Vec::new(),
+    };
+    reads.jobs.insert("local".into(), job("127.0.0.1", 1));
+    reads.hosts.insert("127.0.0.1".into(), PER_HOST);
+    reads.running = PER_HOST;
+    reads.loopback_running = PER_HOST;
+    assert_eq!(next_read(&reads).as_deref(), Some("local"));
+
+    reads
+        .hosts
+        .insert("127.0.0.1".into(), PER_HOST_LOOPBACK - 1);
+    reads.running = PER_HOST_LOOPBACK - 1;
+    reads.loopback_running = PER_HOST_LOOPBACK - 1;
+    assert_eq!(next_read(&reads).as_deref(), Some("local"));
+
+    reads.hosts.insert("127.0.0.1".into(), PER_HOST_LOOPBACK);
+    reads.running = PER_HOST_LOOPBACK;
+    reads.loopback_running = PER_HOST_LOOPBACK;
+    assert_eq!(next_read(&reads), None);
+
+    // End-to-end: 12 concurrent loopback fetches run simultaneously without
+    // stalling at PER_HOST (4) or DOWNLOADS (6).
+    struct BarrierTransport {
+        concurrent: AtomicUsize,
+        peak: AtomicUsize,
+        target: usize,
+        ready: Mutex<usize>,
+        cvar: Condvar,
+    }
+    impl Transport for BarrierTransport {
+        fn get(&self, _get: Get<'_>) -> Result<crate::image::Fetched, String> {
+            let now = self.concurrent.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            let mut arrived = self.ready.lock().unwrap();
+            *arrived += 1;
+            if *arrived >= self.target {
+                self.cvar.notify_all();
+            } else {
+                let (guard, _) = self
+                    .cvar
+                    .wait_timeout_while(arrived, Duration::from_secs(5), |n| *n < self.target)
+                    .unwrap();
+                drop(guard);
+            }
+            self.concurrent.fetch_sub(1, Ordering::SeqCst);
+            Ok(crate::image::Fetched::new(
+                200,
+                Default::default(),
+                b"ok".to_vec(),
+            ))
+        }
+    }
+
+    let burst = 12;
+    assert!(burst > DOWNLOADS && burst <= PER_HOST_LOOPBACK);
+    let loader = own_loader();
+    let transport = Arc::new(BarrierTransport {
+        concurrent: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        target: burst,
+        ready: Mutex::new(0),
+        cvar: Condvar::new(),
+    });
+    let context = Context {
+        transport: Some(transport.clone()),
+        ..Context::default()
+    };
+    let (tx, rx) = mpsc::channel();
+    let tickets: Vec<Ticket> = (0..burst)
+        .map(|i| {
+            let tx = tx.clone();
+            loader.read(
+                Location::Url(format!("http://127.0.0.1:18080/asset-{i}.png")),
+                &context,
+                Priority::Visible,
+                None,
+                Box::new(move |res| tx.send(res.is_ok()).unwrap()),
+            )
+        })
+        .collect();
+    for _ in 0..burst {
+        assert!(next(&rx));
+    }
+    drop(tickets);
+    assert_eq!(transport.peak.load(Ordering::SeqCst), burst);
+}

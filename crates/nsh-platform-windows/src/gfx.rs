@@ -881,6 +881,10 @@ impl SwapChain {
         // first present so the second back buffer is drawn whole before
         // partial dirty-rect updates begin.
         let was_shown = self.shown;
+        #[cfg(feature = "dev")]
+        let first_shared_design = self.shared.is_some() && !was_shown;
+        #[cfg(not(feature = "dev"))]
+        let first_shared_design = false;
         let result = match &changed {
             Some(rects) if was_shown && !rects.is_empty() => {
                 let mut rects = rects.clone();
@@ -894,8 +898,29 @@ impl SwapChain {
                 // outlive it and lie in the buffer.
                 unsafe { self.swap.Present1(1, DXGI_PRESENT(0), &params).ok() }
             }
-            // SAFETY: a COM call on a live swap chain.
-            _ => unsafe { self.swap.Present(1, DXGI_PRESENT(0)).ok() },
+            _ => {
+                // Frame 1 of a newly created design-mode shared swap chain presents
+                // immediately (`sync_interval = 0`) and flushes the D3D11 immediate
+                // context so the first frame is ready in DWM before `Commit` +
+                // `WaitForCommitCompletion` and before the shared handle is reported.
+                let sync_interval = u32::from(!first_shared_design);
+                // SAFETY: a COM call on a live swap chain.
+                let res = unsafe { self.swap.Present(sync_interval, DXGI_PRESENT(0)).ok() };
+                if res.is_ok() && first_shared_design {
+                    // SAFETY: plain COM queries on the live swap chain's D3D11
+                    // device on this thread.
+                    unsafe {
+                        if let Ok(d3d) = self.swap.GetDevice::<ID3D11Device>()
+                            && let Ok(ctx) = d3d.GetImmediateContext()
+                        {
+                            ctx.Flush();
+                        }
+                    }
+                    #[cfg(all(test, feature = "dev"))]
+                    crate::design::record_live_sync_step("present_immediate_flush");
+                }
+                res
+            }
         };
         if result.is_ok() {
             // The token went with the presented frame.

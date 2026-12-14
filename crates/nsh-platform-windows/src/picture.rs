@@ -58,7 +58,12 @@ fn settle(ask: core::SettleAsk, settling: Option<core::Settling>) {
     };
     let now = Instant::now();
     let mut settling = settling.unwrap_or_else(|| core::Settling::new(now, surface.applied()));
-    match settling.step(now, surface.applied(), surface.animating()) {
+    match settling.step_with_images(
+        now,
+        surface.applied(),
+        surface.animating(),
+        surface.has_pending_images(),
+    ) {
         Some(settled) => ask.reply.send(Ok(settled)),
         None => crate::input::after_precise(core::SETTLE_POLL, move || settle(ask, Some(settling))),
     }

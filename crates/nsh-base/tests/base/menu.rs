@@ -1427,7 +1427,7 @@ fn RowMenu(props: RowMenuProps) -> impl IntoElement {
         .pl(px(40.0))
         .child(
             menu.on_open_change(move |e: &ContextMenuEvents| {
-                if let ContextMenuEvents::OpenChange(next, _) = e {
+                if let ContextMenuEvents::OpenChange(next, ..) = e {
                     open.set(*next);
                     changes.update(|c| c.push(if *next { 'o' } else { 'c' }));
                 }
@@ -1567,7 +1567,7 @@ fn ShownMenu() -> impl IntoElement {
             context_menu()
                 .open(move || Some(open.get()))
                 .on_open_change(move |e: &ContextMenuEvents| {
-                    if let ContextMenuEvents::OpenChange(next, _) = e {
+                    if let ContextMenuEvents::OpenChange(next, ..) = e {
                         open.set(*next);
                     }
                 })
@@ -1791,7 +1791,7 @@ fn SystemMenuRow() -> impl IntoElement {
                 ])
                 .title("Notes.txt")
                 .on_open_change(move |e: &ContextMenuEvents| {
-                    if let ContextMenuEvents::OpenChange(open, reason) = e {
+                    if let ContextMenuEvents::OpenChange(open, reason, ..) = e {
                         hear(format!("{open}:{reason:?}"));
                     }
                 })
@@ -1912,7 +1912,7 @@ fn AppClosedSystemMenu() -> impl IntoElement {
                 .items(vec![MenuButtonItem::new("rename", "Rename")])
                 .open(move || Some(open.get()))
                 .on_open_change(move |e: &ContextMenuEvents| {
-                    if let ContextMenuEvents::OpenChange(next, reason) = e {
+                    if let ContextMenuEvents::OpenChange(next, reason, ..) = e {
                         open.set(*next);
                         hear(format!("{next}:{reason:?}"));
                     }
@@ -2085,7 +2085,7 @@ fn PreviewMenuRow() -> impl IntoElement {
             context_menu()
                 .items(vec![MenuButtonItem::new("rename", "Rename")])
                 .on_open_change(move |e: &ContextMenuEvents| {
-                    if let ContextMenuEvents::OpenChange(open, reason) = e {
+                    if let ContextMenuEvents::OpenChange(open, reason, ..) = e {
                         hear(&format!("{open}:{reason:?}"));
                     }
                 })
@@ -2566,4 +2566,97 @@ fn a_context_menu_without_a_trigger_warns_and_one_with_does_not() {
         before + 1,
         "a menu without a trigger warns once"
     );
+}
+
+#[component]
+fn PayloadRecordingMenu() -> impl IntoElement {
+    let last = signal(String::from("none"));
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            context_menu()
+                .on_open_change(move |e: &ContextMenuEvents| {
+                    if let ContextMenuEvents::OpenChange(open, reason, pos, mods, ptype) = e {
+                        let pos_s = match pos {
+                            Some(p) => format!("{:.0},{:.0}", p.x.0, p.y.0),
+                            None => "none".into(),
+                        };
+                        let shift_s = match mods {
+                            Some(m) => format!("shift={}", m.shift),
+                            None => "none".into(),
+                        };
+                        let ptype_s = match ptype {
+                            Some(t) => t.name(),
+                            None => "none",
+                        };
+                        last.set(format!("{open}|{reason:?}|{pos_s}|{shift_s}|{ptype_s}"));
+                    }
+                })
+                .trigger(
+                    view()
+                        .test_id("row")
+                        .w(px(200.0))
+                        .h(px(40.0))
+                        .child(text("Row")),
+                )
+                .child(menu_item().child(text("Rename"))),
+        )
+        .child(text(move || format!("payload:{}", last.get())))
+}
+
+#[test]
+fn context_menu_open_change_carries_pointer_position_modifiers_and_pointer_type() {
+    let mut app = start_on(
+        nsh_testing::windowed_root::<PayloadRecordingMenu>(),
+        Os::Windows,
+    );
+    let id = app.seen.lock().unwrap().test_ids["row"];
+
+    // 1. Secondary mouse click with Shift held reports exact trigger-local position,
+    //    modifiers, and PointerType::Mouse.
+    let mut shift_mods = nsh_core::keymap::Modifiers::default();
+    shift_mods.shift = true;
+    app.app.engine().control().dispatch_event(
+        id,
+        EventKind::ContextMenu,
+        EventPayload::ContextMenu(ContextMenuEvent::new(
+            point(px(37.0), px(19.0)),
+            point(px(77.0), px(119.0)),
+            shift_mods,
+            Some(PointerType::Mouse),
+        )),
+    );
+    app.app.settle();
+    app.app.wait_for("Rename").unwrap();
+    app.app
+        .wait_for("text:payload:true|ContextMenu|37,19|shift=true|mouse")
+        .unwrap();
+
+    // 2. Closing via Escape emits (false, Cancel, None, None, None).
+    app.app.press_key("Escape").unwrap();
+    app.app
+        .wait_for_gone("Rename", std::time::Duration::from_secs(5))
+        .unwrap();
+    app.app
+        .wait_for("text:payload:false|Cancel|none|none|none")
+        .unwrap();
+
+    // 3. Keyboard context menu trigger (`Shift+F10` / Menu key: pointer_type == None)
+    //    emits position = None, modifiers = Some(...), pointerType = None.
+    app.app.engine().control().dispatch_event(
+        id,
+        EventKind::ContextMenu,
+        EventPayload::ContextMenu(ContextMenuEvent::new(
+            point(px(0.0), px(40.0)),
+            point(px(40.0), px(140.0)),
+            shift_mods,
+            None,
+        )),
+    );
+    app.app.settle();
+    app.app.wait_for("Rename").unwrap();
+    app.app
+        .wait_for("text:payload:true|ContextMenu|none|shift=true|none")
+        .unwrap();
 }

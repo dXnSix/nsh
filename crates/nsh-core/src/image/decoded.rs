@@ -159,12 +159,20 @@ impl<V> Clone for Images<V> {
     }
 }
 
+struct SourceMeta {
+    natural: Natural,
+    /// Resident `(longest, frames)` buckets kept in `memory` for this source
+    /// (with duplicate entries briefly during in-place key replacement until
+    /// `on_evict` removes the superseded bucket).
+    buckets: Vec<(u32, Frames)>,
+}
+
 struct Shared<V> {
     decoder: Box<Decoder<V>>,
     /// Decodes running, by key: who waits for them.
     pending: Mutex<HashMap<Key, Pending<V>>>,
-    /// Natural sizes and the number of decoded entries that keep them.
-    naturals: Arc<Mutex<HashMap<String, (Natural, usize)>>>,
+    /// Natural sizes and resident decoded buckets per source.
+    naturals: Arc<Mutex<HashMap<String, SourceMeta>>>,
     waiters: AtomicU64,
 }
 
@@ -207,14 +215,18 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
         + 'static,
         on_evict: impl Fn(&V) + Send + Sync + 'static,
     ) -> Self {
-        let naturals = Arc::new(Mutex::new(HashMap::<String, (Natural, usize)>::new()));
+        let naturals = Arc::new(Mutex::new(HashMap::<String, SourceMeta>::new()));
         let retained = naturals.clone();
         let memory = MemoryCache::with_on_evict(budget, move |key: &Key, d: &Decoded<V>| {
             {
                 let mut naturals = lock(&retained);
-                if let Some((_, entries)) = naturals.get_mut(&key.source) {
-                    *entries -= 1;
-                    if *entries == 0 {
+                if let Some(meta) = naturals.get_mut(&key.source) {
+                    if let Some(pos) = meta.buckets.iter().position(|&(longest, frames)| {
+                        longest == key.longest && frames == key.frames
+                    }) {
+                        meta.buckets.swap_remove(pos);
+                    }
+                    if meta.buckets.is_empty() {
                         naturals.remove(&key.source);
                     }
                 }
@@ -249,7 +261,7 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
     pub fn natural(&self, source: &str) -> Option<Natural> {
         lock(&self.shared.naturals)
             .get(source)
-            .map(|(natural, _)| *natural)
+            .map(|meta| meta.natural)
     }
 
     /// The key `request` is decoded by, once its natural size is known.
@@ -278,12 +290,51 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
         self.key(request, &request.location.key(), Some(natural)).0
     }
 
-    /// The decoded image `request` asks for, when it is in memory.
+    /// Looks up `exact` in the decoded cache, falling back to the smallest
+    /// larger resident bucket for the same `(source, frames)` when `exact` is
+    /// absent. Never reuses a smaller bucket so a growing view still decodes
+    /// at full crispness.
+    fn cached_for_key(&self, exact: &Key) -> Option<(Decoded<V>, Lease)> {
+        if let Some(hit) = self.memory.get(exact) {
+            return Some(hit);
+        }
+        if exact.longest == 0 {
+            return None;
+        }
+        let candidates: Vec<u32> = {
+            let naturals = lock(&self.shared.naturals);
+            let meta = naturals.get(&exact.source)?;
+            let mut larger: Vec<u32> = meta
+                .buckets
+                .iter()
+                .filter_map(|&(longest, frames)| {
+                    (frames == exact.frames && longest > exact.longest).then_some(longest)
+                })
+                .collect();
+            larger.sort_unstable();
+            larger.dedup();
+            larger
+        };
+        for longest in candidates {
+            let fallback = Key {
+                source: exact.source.clone(),
+                longest,
+                frames: exact.frames,
+            };
+            if let Some(hit) = self.memory.get(&fallback) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    /// The decoded image `request` asks for, when it (or a larger bucket of
+    /// the same source and frames) is in memory.
     pub fn cached(&self, request: &Request) -> Option<(Decoded<V>, Lease)> {
         let source = request.location.key();
         let natural = self.natural(&source)?;
-        self.memory
-            .get(&self.key(request, &source, Some(natural)).0)
+        let exact = self.key(request, &source, Some(natural)).0;
+        self.cached_for_key(&exact)
     }
 
     /// Loads `request`'s image and calls `done` with it: here and now when
@@ -348,7 +399,7 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
             }
             let read = s.read.take();
             let mut pending = lock(&self.shared.pending);
-            if let Some(hit) = self.memory.get(&key) {
+            if let Some(hit) = self.cached_for_key(&key) {
                 (read, Some((done, hit)))
             } else {
                 s.decode = Some(key.clone());
@@ -393,9 +444,14 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
                 // only that entry's hold, including concurrent replacements.
                 {
                     let mut naturals = lock(&self.shared.naturals);
-                    let entry = naturals.entry(key.source.clone()).or_insert((natural, 0));
-                    entry.0 = natural;
-                    entry.1 += 1;
+                    let entry = naturals
+                        .entry(key.source.clone())
+                        .or_insert_with(|| SourceMeta {
+                            natural,
+                            buckets: Vec::new(),
+                        });
+                    entry.natural = natural;
+                    entry.buckets.push((key.longest, key.frames));
                 }
                 let lease = if transient {
                     self.memory
@@ -493,7 +549,7 @@ mod tests {
         images.decoded(small.clone(), Ok((1, natural, 4)), false);
         images.decoded(large.clone(), Ok((2, natural, 16)), false);
         images.decoded(small.clone(), Ok((3, natural, 4)), false);
-        assert_eq!(lock(&images.shared.naturals)["photo"].1, 2);
+        assert_eq!(lock(&images.shared.naturals)["photo"].buckets.len(), 2);
         images.memory.remove(&small);
         assert_eq!(images.natural("photo"), Some(natural));
         images.memory.remove(&large);
@@ -593,5 +649,72 @@ mod tests {
                     .contains(&key(&format!("asset:/icon-{i}.png"), 4))
             );
         }
+    }
+
+    #[test]
+    fn cached_reuses_smallest_larger_bucket_synchronously_and_preserves_leases() {
+        let budget = Budget::new(4096);
+        let images = Images::new(&budget, |_, _| unreachable!("must hit cache"));
+        let source = "http://127.0.0.1:8790/hero.png";
+        let natural = Natural::Pixels(1024, 1024);
+
+        // Insert 512px and 1024px buckets for the same source.
+        images.decoded(
+            Key {
+                source: source.into(),
+                longest: 1024,
+                frames: Frames::All,
+            },
+            Ok((1024_u32, natural, 1024)),
+            false,
+        );
+        images.decoded(
+            Key {
+                source: source.into(),
+                longest: 512,
+                frames: Frames::All,
+            },
+            Ok((512_u32, natural, 512)),
+            false,
+        );
+
+        let request_for = |side: f32, frames: Frames| Request {
+            location: Location::Url(source.into()),
+            context: Context::default(),
+            declared: None,
+            want: Want {
+                size: crate::geometry::size(Points(side), Points(side)),
+                scale: 1.0,
+                mode: ResizeMode::Contain,
+            },
+            frames,
+            priority: Priority::Visible,
+            progress: None,
+        };
+
+        // Requesting 128px (exact bucket 128 missing) reuses the smallest
+        // larger resident bucket (512, not 1024) synchronously.
+        let (hit, lease_512) = images
+            .cached(&request_for(128.0, Frames::All))
+            .expect("should reuse larger bucket 512");
+        assert_eq!(hit.value, 512);
+        assert_eq!(hit.natural, natural);
+
+        // Frames::First does not cross-hit Frames::All.
+        assert!(images.cached(&request_for(128.0, Frames::First)).is_none());
+
+        // Clearing budget evicts unleased 1024 but keeps leased 512!
+        budget.clear();
+        assert_eq!(budget.used(), 512);
+        assert_eq!(images.natural(source), Some(natural));
+
+        // Requesting 1024px when only 512px is resident must NOT reuse smaller bucket.
+        assert!(images.cached(&request_for(1024.0, Frames::All)).is_none());
+
+        // Releasing the lease allows 512 to clear and cleans up metadata.
+        drop(lease_512);
+        budget.clear();
+        assert_eq!(budget.used(), 0);
+        assert_eq!(images.natural(source), None);
     }
 }

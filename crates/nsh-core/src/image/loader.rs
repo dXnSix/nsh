@@ -49,11 +49,39 @@ use std::{
 use super::{DiskCache, ImageData};
 use crate::{ImageSource, access::Access};
 
-/// Downloads and reads at once.
+/// Downloads and reads at once (non-loopback hosts and local files/assets).
 pub const DOWNLOADS: usize = 6;
 
-/// Downloads to one host at once.
+/// Downloads to one external host at once.
 pub const PER_HOST: usize = 4;
+
+/// Downloads to one loopback host (`127.0.0.1`, `localhost`, `::1`) at once.
+pub const PER_HOST_LOOPBACK: usize = 24;
+
+/// Total concurrent reads/downloads allowed when loopback hosts are active.
+pub const DOWNLOADS_LOOPBACK: usize = 24;
+
+/// Whether a parsed URL host names this machine (`localhost`, `127.0.0.0/8`, `::1`).
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let trimmed = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn host_limit(host: &str) -> usize {
+    if is_loopback_host(host) {
+        PER_HOST_LOOPBACK
+    } else {
+        PER_HOST
+    }
+}
 
 /// Reads waiting at most: past it, the lowest priority is turned away.
 pub const MAX_QUEUED: usize = 512;
@@ -453,6 +481,7 @@ pub struct Loader {
     encoded: Mutex<Encoded>,
     failures: Mutex<HashMap<String, (Instant, String)>>,
     started: OnceLock<()>,
+    started_loopback: OnceLock<()>,
     seq: AtomicU64,
 }
 
@@ -472,6 +501,7 @@ impl Default for Loader {
             encoded: Mutex::new(Encoded::new(ENCODED_BYTES)),
             failures: Mutex::default(),
             started: OnceLock::new(),
+            started_loopback: OnceLock::new(),
             seq: AtomicU64::new(0),
         }
     }
@@ -488,6 +518,8 @@ struct Reads {
     /// Running reads per host.
     hosts: HashMap<String, usize>,
     running: usize,
+    /// Running reads targeting loopback hosts (`127.0.0.1`, `localhost`, `::1`).
+    loopback_running: usize,
     /// Read waiters added so far (their ids).
     waiters: u64,
 }
@@ -537,6 +569,16 @@ impl Loader {
         });
     }
 
+    /// Lazily spawns the extra IO threads used for high-concurrency local dev
+    /// server (`127.0.0.1` / `localhost` / `::1`) bursts.
+    fn start_loopback(&'static self) {
+        self.started_loopback.get_or_init(|| {
+            for i in DOWNLOADS..DOWNLOADS_LOOPBACK {
+                spawn_thread(format!("nsh-image-io-{i}"), move || self.read_loop());
+            }
+        });
+    }
+
     /// Reads `location`'s bytes through `context` and calls `done` with
     /// them (on a loader thread, or here when they are in memory, in L3 or
     /// failed recently); `progress` hears a download's progress.
@@ -562,6 +604,10 @@ impl Loader {
             return Ticket::done();
         }
         self.start();
+        let host = location.host();
+        if is_loopback_host(&host) {
+            self.start_loopback();
+        }
         let mut reads = lock(&self.reads);
         // A read of the key may have ended since: it kept its bytes (or its
         // failure) before it left the jobs.
@@ -602,7 +648,7 @@ impl Loader {
             reads.jobs.insert(
                 key.clone(),
                 ReadJob {
-                    host: location.host(),
+                    host,
                     location,
                     context: context.clone(),
                     priority,
@@ -698,6 +744,9 @@ impl Loader {
                             job.cancelled.clone(),
                         );
                         reads.running += 1;
+                        if is_loopback_host(&host) {
+                            reads.loopback_running += 1;
+                        }
                         *reads.hosts.entry(host).or_default() += 1;
                         break picked;
                     }
@@ -739,6 +788,9 @@ impl Loader {
             let waiters = {
                 let mut reads = lock(&self.reads);
                 reads.running -= 1;
+                if is_loopback_host(&host) {
+                    reads.loopback_running = reads.loopback_running.saturating_sub(1);
+                }
                 if let Some(n) = reads.hosts.get_mut(&host) {
                     *n -= 1;
                     if *n == 0 {
@@ -847,15 +899,21 @@ impl Loader {
 /// The read to start next: the highest priority (the oldest of equals)
 /// whose host has room, when a thread is free.
 fn next_read(reads: &Reads) -> Option<String> {
-    if reads.running >= DOWNLOADS {
+    if reads.running >= DOWNLOADS_LOOPBACK {
         return None;
     }
+    let non_loopback_running = reads.running.saturating_sub(reads.loopback_running);
     reads
         .jobs
         .iter()
         .filter(|(_, j)| !j.running && !j.cancelled.load(Ordering::Relaxed))
         .filter(|(_, j)| {
-            j.host.is_empty() || reads.hosts.get(&j.host).copied().unwrap_or(0) < PER_HOST
+            let loopback = is_loopback_host(&j.host);
+            if !loopback && non_loopback_running >= DOWNLOADS {
+                return false;
+            }
+            j.host.is_empty()
+                || reads.hosts.get(&j.host).copied().unwrap_or(0) < host_limit(&j.host)
         })
         .max_by_key(|(_, j)| (j.priority, Reverse(j.seq)))
         .map(|(k, _)| k.clone())

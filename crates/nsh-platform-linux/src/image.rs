@@ -390,9 +390,19 @@ pub(crate) struct Load {
     ticket: Option<Ticket>,
     /// Its callback and progress listener.
     ids: (u64, u64),
+    /// Keeps `Surface::in_flight_images` incremented while an `<Image>` view
+    /// awaits this load.
+    pending: Option<crate::surface::PendingImageGuard>,
 }
 
 impl Load {
+    /// Marks this load as an in-flight `<Image>` view load counted by
+    /// [`Surface::has_pending_images`].
+    fn track(mut self, surface: &Surface) -> Self {
+        self.pending = Some(surface.track_pending_image());
+        self
+    }
+
     /// Lets it run to its end, callback included.
     fn detach(mut self) {
         if let Some(ticket) = self.ticket.take() {
@@ -462,6 +472,7 @@ fn fetch(
         Some(Load {
             ticket: Some(ticket),
             ids: (id, listener),
+            pending: None,
         })
     } else {
         ticket.detach();
@@ -609,6 +620,8 @@ pub(crate) struct ImageState {
     placeholder_load: Option<Load>,
     /// Its loads wait for the view's first frame.
     deferred: bool,
+    /// Keeps `Surface::in_flight_images` incremented while `deferred` is true.
+    deferred_guard: Option<crate::surface::PendingImageGuard>,
     /// Bumped on every source change: older source loads are stale.
     generation: u64,
     /// Bumped on every placeholder change: older placeholder loads are stale.
@@ -841,9 +854,10 @@ pub(crate) fn set(
         frame.width.0 > 0.0 || frame.height.0 > 0.0
     };
     if laid_out {
-        if let Some(image) = view.state_mut().image.as_mut() {
+        let _prev_guard = view.state_mut().image.as_mut().and_then(|image| {
             image.deferred = false;
-        }
+            image.deferred_guard.take()
+        });
         start(surface, view);
         return;
     }
@@ -852,19 +866,37 @@ pub(crate) fn set(
     // decode at the size it shows them.
     {
         let mut s = view.state_mut();
-        let Some(image) = s.image.as_mut().filter(|i| !i.deferred) else {
+        let Some(image) = s.image.as_mut() else {
             return;
         };
+        let wants_load = (image.source.is_some() && image.image.is_none() && image.load.is_none())
+            || (image.options.placeholder.is_some()
+                && image.image.is_none()
+                && image.placeholder.is_none()
+                && image.placeholder_load.is_none());
+        if !wants_load {
+            image.deferred = false;
+            image.deferred_guard = None;
+            return;
+        }
+        if image.deferred {
+            if image.deferred_guard.is_none() {
+                image.deferred_guard = Some(surface.track_pending_image());
+            }
+            return;
+        }
         image.deferred = true;
+        image.deferred_guard = Some(surface.track_pending_image());
     }
     let (surface, weak) = (Rc::downgrade(surface), view.downgrade());
     glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
         if let (Some(surface), Some(view)) = (surface.upgrade(), weak.upgrade()) {
-            let should_start = view
+            let (should_start, _deferred_guard) = view
                 .state_mut()
                 .image
                 .as_mut()
-                .is_some_and(|i| std::mem::take(&mut i.deferred));
+                .map(|i| (std::mem::take(&mut i.deferred), i.deferred_guard.take()))
+                .unwrap_or((false, None));
             if should_start {
                 start(&surface, &view);
             }
@@ -939,7 +971,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             if let Some(i) = view.state_mut().image.as_mut()
                 && i.generation == generation
             {
-                i.load = Some(load);
+                i.load = Some(load.track(surface));
             }
             if events.contains(EventKind::LoadStart) {
                 surface.event(id, EventKind::LoadStart, EventPayload::None);
@@ -1001,7 +1033,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             && let Some(i) = view.state_mut().image.as_mut()
             && i.placeholder_epoch == placeholder_epoch
         {
-            i.placeholder_load = Some(load);
+            i.placeholder_load = Some(load.track(surface));
         }
     }
 }
@@ -1080,7 +1112,7 @@ pub(crate) fn resized(surface: &Surface, view: &NshView) {
         && let Some(i) = view.state_mut().image.as_mut()
         && i.generation == generation
     {
-        i.load = Some(load);
+        i.load = Some(load.track(surface));
     }
 }
 
@@ -1142,10 +1174,14 @@ fn loaded(
                     serial: 0,
                 });
                 hook = image.playback.is_some() && !std::mem::replace(&mut image.hooked, true);
+                #[cfg(feature = "dev")]
+                let allow_fade = !crate::design::active() || view.is_mapped();
+                #[cfg(not(feature = "dev"))]
+                let allow_fade = true;
                 let ms = image.options.fade_ms.unwrap_or(0.0);
                 image.alpha = 1.0;
                 image.fade = None;
-                if waited && ms > 0.0 {
+                if allow_fade && waited && ms > 0.0 {
                     image.alpha = 0.0;
                     image.fade = Some(Fade {
                         start: None,
@@ -1209,6 +1245,7 @@ fn fade_tick(view: &NshView, now: i64) -> glib::ControlFlow {
         image.alpha = t;
         if t >= 1.0 {
             image.fade = None;
+            image.placeholder_load = None;
         }
         t < 1.0
     };

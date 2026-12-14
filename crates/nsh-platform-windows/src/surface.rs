@@ -309,6 +309,21 @@ pub(crate) fn cancel_retry(hwnd: HWND, attempts: &Cell<u8>, armed: &Cell<bool>) 
     attempts.set(0);
 }
 
+/// RAII guard for one pending `<Image>` load or deferred start on a [`Surface`].
+/// Dropping it decrements the surface's in-flight counter (saturating at 0),
+/// preventing leaks or underflow across completion, failure, source changes,
+/// cancellation, and view destruction.
+pub(crate) struct PendingImageGuard {
+    counter: Rc<Cell<usize>>,
+}
+
+impl Drop for PendingImageGuard {
+    fn drop(&mut self) {
+        let prev = self.counter.get();
+        self.counter.set(prev.saturating_sub(1));
+    }
+}
+
 /// One engine and its views.
 pub(crate) struct Surface {
     key: u64,
@@ -458,6 +473,9 @@ pub(crate) struct Surface {
     pub(crate) audio: crate::audio::Speaker,
     /// The disk cache of downloaded images ([`crate::image::set_disk_cache`]).
     pub(crate) image_cache: RefCell<Option<nsh_core::image::DiskCache>>,
+    /// Number of in-flight `<Image>` loads (including deferred 0x0 starts and
+    /// active source/placeholder loads) on this surface.
+    in_flight_images: Rc<Cell<usize>>,
     /// The roots the app's `<Image>` files are read under
     /// ([`nsh_engine::Engine::media_files`]).
     pub(crate) media_files: RefCell<Arc<nsh_core::access::MediaFiles>>,
@@ -580,6 +598,7 @@ impl Surface {
             asset_base: RefCell::new(None),
             audio: Default::default(),
             image_cache: RefCell::new(None),
+            in_flight_images: Rc::new(Cell::new(0)),
             media_files: RefCell::default(),
             native: Default::default(),
             keymap: Default::default(),
@@ -1864,6 +1883,26 @@ impl Surface {
     #[cfg(feature = "dev")]
     pub(crate) fn applied(&self) -> u64 {
         self.applied.get()
+    }
+
+    /// Tracks an in-flight `<Image>` load or deferred start on this surface
+    /// until the returned guard is dropped.
+    pub(crate) fn track_pending_image(&self) -> PendingImageGuard {
+        let counter = self.in_flight_images.clone();
+        counter.set(counter.get().saturating_add(1));
+        PendingImageGuard { counter }
+    }
+
+    /// Whether one or more `<Image>` loads are currently pending on this surface.
+    #[cfg(any(feature = "dev", test))]
+    pub(crate) fn has_pending_images(&self) -> bool {
+        self.in_flight_images.get() > 0
+    }
+
+    /// Exact count of pending `<Image>` loads tracked on this surface.
+    #[cfg(test)]
+    pub(crate) fn in_flight_images_count(&self) -> usize {
+        self.in_flight_images.get()
     }
 
     /// Whether mounted view `id` is effectively visible in the live tree.
