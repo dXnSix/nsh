@@ -117,7 +117,7 @@ impl Seen {
     }
 }
 
-fn start() -> (Engine, mpsc::Receiver<MountBatch>, std::path::PathBuf) {
+fn start_with(app: &str) -> (Engine, mpsc::Receiver<MountBatch>, std::path::PathBuf) {
     static APPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = crate::temporary_root().join(format!(
         "nsh-lazy-each-{}-{}",
@@ -126,7 +126,7 @@ fn start() -> (Engine, mpsc::Receiver<MountBatch>, std::path::PathBuf) {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
-    std::fs::write(&entry, APP).unwrap();
+    std::fs::write(&entry, app).unwrap();
     let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
@@ -148,6 +148,10 @@ fn start() -> (Engine, mpsc::Receiver<MountBatch>, std::path::PathBuf) {
     let _ = control.set(engine.control());
     engine.control().frame();
     (engine, rx, dir)
+}
+
+fn start() -> (Engine, mpsc::Receiver<MountBatch>, std::path::PathBuf) {
+    start_with(APP)
 }
 
 #[test]
@@ -195,5 +199,101 @@ fn each_in_a_culling_scroll_view_renders_rows_as_they_come_near() {
     assert_eq!(seen.y("item 1501"), Some(1500.0 * 50.0));
     assert_eq!(seen.y("item 1500"), Some(1501.0 * 50.0));
     assert!(seen.rendered < 300, "{}", seen.rendered);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Virtualized container inside `<Scroll>` whose `<Each>` rows are all
+/// `position: "absolute"`: once scrolled past `viewportHeight`, newly created
+/// rows past `EAGER_ROWS` (32) start as in-flow `Op::Placeholder` children at
+/// `y = 0`, and must still materialize instead of starving off-screen.
+const ABSOLUTE_VIRTUALIZED_APP: &str = r#"
+import { mount, Scroll, signal, Text, View } from "nsh";
+interface Row { id: string; y: number; }
+const rows = signal<Row[]>(
+  Array.from({ length: 16 }, (_, i) => ({ id: `init ${i}`, y: i * 24 }))
+);
+const rendered = signal(0);
+let expanded = false;
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <Text>{`rendered ${rendered()}`}</Text>
+      <Scroll
+        style={{ flex: 1 }}
+        onScroll={(e) => {
+          if (expanded || e.offset.y < 1900) return;
+          expanded = true;
+          rows.set(
+            Array.from({ length: 70 }, (_, i) => ({
+              id: `abs ${i}`,
+              y: 1800 + i * 24,
+            }))
+          );
+        }}
+      >
+        <View style={{ position: "relative", height: 6000 }}>
+          <Each of={rows()} key={(r) => r.id}>
+            {(item) => {
+              rendered.update((n) => n + 1);
+              return (
+                <View
+                  style={{
+                    position: "absolute",
+                    left: 0,
+                    right: 0,
+                    top: item().y,
+                    height: 24,
+                  }}
+                >
+                  <Text>{item().id}</Text>
+                </View>
+              );
+            }}
+          </Each>
+        </View>
+      </Scroll>
+    </View>
+  );
+}
+mount(App);
+"#;
+
+#[test]
+fn each_in_all_absolute_container_materializes_placeholders_when_scrolled() {
+    let (engine, rx, dir) = start_with(ABSOLUTE_VIRTUALIZED_APP);
+    let mut seen = Seen::default();
+    seen.take(&rx);
+    assert_eq!(seen.rendered, 16);
+    assert!(seen.view("init 0").is_some());
+    let scroll = seen.scroll.expect("a scroll view");
+
+    // Scroll well past viewportHeight (500): window.top = 2000 - 500 = 1500,
+    // which triggers replacing `rows` with 70 absolute-positioned items
+    // (> EAGER_ROWS = 32 and > COLUMN_MIN = 64) positioned at y = 1800..3480.
+    let to = |y: f32| nsh_core::geometry::point(px(0.0), px(y));
+    engine.control().scroll(scroll, to(2000.0), u32::MAX);
+    seen.take(&rx);
+
+    // Every new row (indices 0..70, including 32..70 that started as
+    // Op::Placeholder at y = 0) must materialize with zero stranded placeholders.
+    assert_eq!(
+        seen.rendered,
+        16 + 70,
+        "all 70 absolute rows must materialize without stranding placeholders"
+    );
+    assert!(seen.view("abs 0").is_some());
+    assert!(seen.view("abs 31").is_some());
+    assert!(
+        seen.view("abs 32").is_some(),
+        "first post-EAGER_ROWS row must render"
+    );
+    assert!(
+        seen.view("abs 45").is_some(),
+        "scrolled-into-view post-EAGER_ROWS row must render"
+    );
+    assert!(
+        seen.view("abs 49").is_some(),
+        "near-bottom viewport post-EAGER_ROWS row must render"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

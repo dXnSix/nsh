@@ -350,10 +350,24 @@ impl<M: TextEngine> Core<M> {
 /// What dev tools ask about renders (`core/inspect.rs`).
 #[cfg(feature = "inspect")]
 impl<M: TextEngine> Core<M> {
-    /// The prop whose render function rendered into holder `id`.
-    pub(super) fn dev_render_prop(&self, id: NodeId) -> Option<Arc<str>> {
+    /// The prop and human-readable render key of the render function that
+    /// rendered into holder `id`.
+    ///
+    /// A render slot is formatted as `"{prop}\u{1f}{key}"` (`RenderPlace::slot`).
+    /// Components that carry a unique reconciliation prefix alongside a
+    /// human-readable label (e.g. `DataTable` cells) may format `key` as
+    /// `"{unique}\u{1e}{label}"`, in which case `{label}` is returned as the
+    /// render key.
+    pub(super) fn dev_render_info(&self, id: NodeId) -> Option<(Arc<str>, Option<Arc<str>>)> {
         let (slot, _) = self.components.renders.holders.get(&id)?;
         // The prop, U+001F, the key (`RenderPlace::slot`).
-        slot.split('\u{1f}').next().map(Arc::from)
+        let mut parts = slot.splitn(2, '\u{1f}');
+        let prop = Arc::from(parts.next()?);
+        let raw_key = parts.next().unwrap_or("");
+        let label = raw_key
+            .rsplit_once('\u{1e}')
+            .map_or(raw_key, |(_, label)| label);
+        let render_key = (!label.is_empty()).then(|| Arc::from(label));
+        Some((prop, render_key))
     }
 }

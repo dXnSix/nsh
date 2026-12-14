@@ -10,9 +10,8 @@ use crate::{
     NodeId,
     geometry::{Point, Points, point, size_pt},
     inspect::{
-        DevBox, DevComponent, DevDetail, DevEdges, DevEventSpec, DevFlags, DevGiven, DevList,
-        DevNode, DevOverride, DevPlace, DevPropSpec, DevScroll, DevState, DevTree, NodeDev,
-        Request,
+        DevBox, DevComponent, DevDetail, DevEdges, DevEventSpec, DevFlags, DevList, DevNode,
+        DevOverride, DevPlace, DevPropSpec, DevScroll, DevState, DevTree, NodeDev, Request,
     },
     text::TextEngine,
 };
@@ -400,10 +399,7 @@ impl<M: TextEngine> Core<M> {
             // script's, given to the component.
             let scripted = node.id.is_multiple_of(2);
             if let Some(host) = within.filter(|_| scripted) {
-                dev.given = Some(DevGiven {
-                    host,
-                    slot: self.dev_given_as(node.id),
-                });
+                dev.given = Some(self.dev_given(host, node.id));
             }
             // A view starts at a host the script made (or one in no view):
             // the components its view nests are part of it.
@@ -935,6 +931,52 @@ mod tree_tests {
         c.commit();
         assert!(!c.inspected());
         assert!(c.dev.is_none());
+    }
+
+    #[test]
+    fn dev_given_distinguishes_renderer_holders_from_static_slots() {
+        let mut c = sample();
+        // Static named slot holder.
+        c.set_slot_name(10, std::sync::Arc::from("header"));
+        // Renderer holder with unique reconciliation prefix + U+001E display label.
+        c.set_render_holder(
+            12,
+            std::sync::Arc::from("renderCell\u{1f}cell:0\u{1e}Row 1 · Title"),
+        );
+        // Renderer holder with plain key.
+        c.set_render_holder(14, std::sync::Arc::from("renderItem\u{1f}item-7"));
+        // Renderer holder with empty key.
+        c.set_render_holder(16, std::sync::Arc::from("renderEmpty\u{1f}"));
+
+        let static_slot = c.dev_given(2, 10);
+        assert_eq!(static_slot.host, 2);
+        assert_eq!(static_slot.slot.as_deref(), Some("header"));
+        assert!(!static_slot.renderer);
+        assert_eq!(static_slot.render_key, None);
+
+        let labeled_cell = c.dev_given(2, 12);
+        assert_eq!(labeled_cell.host, 2);
+        assert_eq!(labeled_cell.slot.as_deref(), Some("renderCell"));
+        assert!(labeled_cell.renderer);
+        assert_eq!(labeled_cell.render_key.as_deref(), Some("Row 1 · Title"));
+
+        let plain_renderer = c.dev_given(2, 14);
+        assert_eq!(plain_renderer.host, 2);
+        assert_eq!(plain_renderer.slot.as_deref(), Some("renderItem"));
+        assert!(plain_renderer.renderer);
+        assert_eq!(plain_renderer.render_key.as_deref(), Some("item-7"));
+
+        let empty_key_renderer = c.dev_given(2, 16);
+        assert_eq!(empty_key_renderer.host, 2);
+        assert_eq!(empty_key_renderer.slot.as_deref(), Some("renderEmpty"));
+        assert!(empty_key_renderer.renderer);
+        assert_eq!(empty_key_renderer.render_key, None);
+
+        let plain_child = c.dev_given(2, 18);
+        assert_eq!(plain_child.host, 2);
+        assert_eq!(plain_child.slot, None);
+        assert!(!plain_child.renderer);
+        assert_eq!(plain_child.render_key, None);
     }
 }
 

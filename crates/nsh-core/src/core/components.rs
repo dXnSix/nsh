@@ -11003,15 +11003,33 @@ impl<M: TextEngine> Core<M> {
         places
     }
 
-    /// The prop whose content the script's node `id` holds in a host: a
-    /// named slot's or the rows' holder, or what a render function
-    /// rendered.
-    pub(super) fn dev_given_as(&self, id: NodeId) -> Option<Arc<str>> {
-        self.components
-            .slot_names
-            .get(&id)
-            .cloned()
-            .or_else(|| self.dev_render_prop(id))
+    /// How the script's node `id` was given to component `host`: a static
+    /// named slot / rows holder (`renderer: false`), a `PropKind::Renderer`
+    /// callback holder (`renderer: true`, with `render_key`), or a plain JSX
+    /// child (`slot: None`, `renderer: false`).
+    pub(super) fn dev_given(&self, host: NodeId, id: NodeId) -> crate::inspect::DevGiven {
+        if let Some(slot) = self.components.slot_names.get(&id).cloned() {
+            return crate::inspect::DevGiven {
+                host,
+                slot: Some(slot),
+                renderer: false,
+                render_key: None,
+            };
+        }
+        if let Some((prop, render_key)) = self.dev_render_info(id) {
+            return crate::inspect::DevGiven {
+                host,
+                slot: Some(prop),
+                renderer: true,
+                render_key,
+            };
+        }
+        crate::inspect::DevGiven {
+            host,
+            slot: None,
+            renderer: false,
+            render_key: None,
+        }
     }
 
     /// The authored `class` and `classList` on host `id`, joined by a space.
