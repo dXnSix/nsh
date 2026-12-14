@@ -809,7 +809,7 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
     // `restoreBounds`: where its last run left it (the engine keeps it
     // as it changes), fitted on the displays there are.
     let kept = match app {
-        Some(app) if launch.restore_bounds => {
+        Some(app) if launch.restore_bounds.unwrap_or(true) => {
             let mut config = EngineConfig::new(app);
             config.support_dir = nsh_engine::support_dir();
             config.data_dir = options.data_dir.clone();
@@ -880,12 +880,11 @@ pub(crate) fn show_main(surface: &Rc<Surface>, hwnd: HWND) {
     crate::window::set_cloaked(hwnd, true);
     crate::window::fill_background(surface, hwnd);
     surface.paint();
-    crate::window::show_as_it_is(hwnd);
+    crate::window::show(hwnd);
     crate::window::set_cloaked(hwnd, false);
     // The show's own messages worked the state out while the window was
     // still cloaked, and uncloaking sends the window none.
     crate::system::lifecycle_changed(surface);
-    crate::window_state::enter_held_mode(hwnd);
 }
 
 /// The content size of `hwnd` in points.

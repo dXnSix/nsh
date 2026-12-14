@@ -692,8 +692,10 @@ pub struct WindowOptions {
     pub default_mode: Option<WindowMode>,
     /// Opens where the user left it: the core keeps its placement under its
     /// id in the app's data, and fits it on the displays there are when it
-    /// opens again.
-    pub restore_bounds: bool,
+    /// opens again. `None` inherits `MainWindowOptions::restore_bounds`
+    /// (defaulting to `true`) for the first admitted app window and defaults
+    /// to `false` for secondary windows; `Some(false)` opts out explicitly.
+    pub restore_bounds: Option<bool>,
     /// Its attributes (over its kind's defaults).
     pub attributes: WindowAttributes,
     /// One of NSH's own windows (the update prompt of `nsh/updater`), not
@@ -737,8 +739,9 @@ pub struct MainWindowOptions {
     pub display: Option<DisplayId>,
     /// The mode it opens in.
     pub default_mode: Option<WindowMode>,
-    /// Opens where the user left it (the runner keeps its placement).
-    pub restore_bounds: bool,
+    /// Opens where the user left it (the runner keeps its placement). `None`
+    /// defaults to `true` for the first/main window; `Some(false)` opts out.
+    pub restore_bounds: Option<bool>,
     /// The attributes the app sets (the platform's main window keeps its
     /// own for the rest: the app's name as its title, ...).
     pub attributes: WindowAttributes,
@@ -757,7 +760,7 @@ impl MainWindowOptions {
         storage: &dyn crate::storage::StorageBackend,
         displays: &[super::Display],
     ) -> Option<WindowPlacement> {
-        if !self.restore_bounds {
+        if !self.restore_bounds.unwrap_or(true) {
             return None;
         }
         let entries = storage
@@ -829,7 +832,7 @@ impl MainWindowOptions {
             default_position: typed("defaultPosition", read("defaultPosition"))?,
             display: typed("display", read("display"))?,
             default_mode: typed("defaultMode", read("defaultMode"))?,
-            restore_bounds: typed("restoreBounds", read("restoreBounds"))?.unwrap_or(false),
+            restore_bounds: typed("restoreBounds", read("restoreBounds"))?,
             attributes: own,
         };
         if let Some(size) = options.default_size
@@ -956,7 +959,7 @@ impl JsValue for WindowOptions {
             default_position: get(value, "defaultPosition")?,
             display: get(value, "display")?,
             default_mode: get(value, "defaultMode")?,
-            restore_bounds: get(value, "restoreBounds")?.unwrap_or(false),
+            restore_bounds: get(value, "restoreBounds")?,
             attributes: WindowAttributes::from_js(value)?,
             ..WindowOptions::default()
         };
@@ -1003,11 +1006,9 @@ impl JsValue for WindowOptions {
         if let Some(v) = self.default_mode {
             host.set_field(object, "defaultMode", v.to_js(host)?.into_raw())?;
         }
-        host.set_field(
-            object,
-            "restoreBounds",
-            self.restore_bounds.to_js(host)?.into_raw(),
-        )?;
+        if let Some(v) = self.restore_bounds {
+            host.set_field(object, "restoreBounds", v.to_js(host)?.into_raw())?;
+        }
         Ok(owned)
     }
 }
@@ -1321,6 +1322,10 @@ pub(crate) struct WindowRecord {
     /// Whether this is one of NSH's own windows
     /// ([`WindowOptions::builtin`]).
     pub(crate) builtin: bool,
+    /// Whether this window has reported `visible: true` at least once.
+    /// Mirrors `Core::main_shown` for `ROOT_ID` so pre-first-show hidden
+    /// state reports never overwrite saved `"nsh.window:<id>"` placement.
+    pub(crate) shown: bool,
 }
 
 impl WindowRecord {
@@ -1338,6 +1343,7 @@ impl WindowRecord {
             size,
             implicit,
             builtin,
+            shown: false,
         }
     }
 
@@ -1454,19 +1460,40 @@ mod tests {
             r#"{"mode":"maximized","bounds":{"origin":{"x":-3000,"y":0},"size":{"width":800,"height":600}}}"#
                 .into(),
         );
+        let expected = Some(WindowPlacement::new(
+            WindowMode::Maximized,
+            Bounds::new(point(px(320.0), px(162.5)), size(px(800.0), px(600.0))),
+        ));
         let mut options = MainWindowOptions::default();
+        // Missing `restoreBounds` defaults to on for the main window.
+        assert_eq!(
+            options.kept_placement(&kept, std::slice::from_ref(&display)),
+            expected
+        );
+        options.restore_bounds = Some(false);
         assert_eq!(
             options.kept_placement(&kept, std::slice::from_ref(&display)),
             None
         );
-        options.restore_bounds = true;
+        options.restore_bounds = Some(true);
         // On a display that is gone: centered on the one there is.
+        assert_eq!(options.kept_placement(&kept, &[display]), expected);
+    }
+
+    #[test]
+    fn main_window_options_restore_bounds_json_is_tri_state() {
+        let read = |json: &str| {
+            MainWindowOptions::from_json(&serde_json::from_str::<crate::JsonValue>(json).unwrap())
+                .unwrap()
+        };
+        assert_eq!(read(r#"{}"#).restore_bounds, None);
         assert_eq!(
-            options.kept_placement(&kept, &[display]),
-            Some(WindowPlacement::new(
-                WindowMode::Maximized,
-                Bounds::new(point(px(320.0), px(162.5)), size(px(800.0), px(600.0)))
-            ))
+            read(r#"{"restoreBounds": true}"#).restore_bounds,
+            Some(true)
+        );
+        assert_eq!(
+            read(r#"{"restoreBounds": false}"#).restore_bounds,
+            Some(false)
         );
     }
 

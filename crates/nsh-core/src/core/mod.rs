@@ -2969,7 +2969,7 @@ impl<M: TextEngine> Core<M> {
     /// without a window, a phone's, takes no attributes.
     pub fn set_main_window(&mut self, options: &crate::desktop::MainWindowOptions) {
         self.main_window_options = Some(options.clone());
-        self.keep_main_placement = options.restore_bounds;
+        self.keep_main_placement = options.restore_bounds.unwrap_or(true);
         self.main_shown |= options.visible_at_launch();
         if let Some(state) = self.components.environment.window_state {
             self.keep_window_placement(crate::ROOT_ID, &state);
@@ -4348,7 +4348,9 @@ impl<M: TextEngine> Core<M> {
                 // invisible, so those defaults describe the window the app
                 // shows first. A later window after every one closed opens
                 // as it asked, not as the launch defaults say.
-                if !self.launch_defaults_applied {
+                let is_first = !self.launch_defaults_applied;
+                let mut inherited_restore_bounds = None;
+                if is_first {
                     if let Some(defaults) = self.main_window_options.clone() {
                         if options.default_size.is_none() {
                             options.default_size = defaults.default_size;
@@ -4362,9 +4364,7 @@ impl<M: TextEngine> Core<M> {
                         if options.default_mode.is_none() {
                             options.default_mode = defaults.default_mode;
                         }
-                        if !options.restore_bounds {
-                            options.restore_bounds = defaults.restore_bounds;
-                        }
+                        inherited_restore_bounds = defaults.restore_bounds;
                         let mut attributes = defaults.attributes;
                         attributes.merge(&options.attributes);
                         options.attributes = attributes;
@@ -4400,6 +4400,18 @@ impl<M: TextEngine> Core<M> {
                 // A refused first window does not consume the launch
                 // defaults: the next admitted window still gets them.
                 self.launch_defaults_applied = true;
+                // First admitted app window restores bounds by default (unless
+                // opted out by the window or `nsh.json "window.restoreBounds"`);
+                // secondary windows stay opt-in.
+                let restore_bounds = if is_first {
+                    options
+                        .restore_bounds
+                        .or(inherited_restore_bounds)
+                        .unwrap_or(true)
+                } else {
+                    options.restore_bounds.unwrap_or(false)
+                };
+                options.restore_bounds = Some(restore_bounds);
                 options.attributes.sanitize();
                 options.attributes =
                     crate::desktop::WindowAttributes::resolve(options.kind, &options.attributes);
@@ -4409,7 +4421,7 @@ impl<M: TextEngine> Core<M> {
                     .parent
                     .as_deref()
                     .and_then(|parent| self.window_ids.get(parent).map(|(node, _)| *node));
-                if options.restore_bounds {
+                if restore_bounds {
                     let _entered = self.components.runtime.enter();
                     open.placement = crate::storage::Storage::get_item(&placement_key(&options.id))
                         .and_then(|json| serde_json::from_str::<WindowPlacement>(&json).ok())
@@ -4429,7 +4441,7 @@ impl<M: TextEngine> Core<M> {
                     ),
                 );
                 self.window_ids
-                    .insert(options.id.clone(), (id, options.restore_bounds));
+                    .insert(options.id.clone(), (id, restore_bounds));
                 self.window_order.retain(|&w| w != id);
                 self.window_order.push(id);
                 if id != ROOT_ID
@@ -4733,9 +4745,20 @@ impl<M: TextEngine> Core<M> {
         id: NodeId,
         state: &crate::desktop::WindowState,
     ) {
+        if state.minimized {
+            return;
+        }
         if id == crate::ROOT_ID {
             self.main_shown |= state.visible;
             if !self.main_shown {
+                return;
+            }
+        } else {
+            let Some(record) = self.windows.get_mut(&id) else {
+                return;
+            };
+            record.shown |= state.visible;
+            if !record.shown {
                 return;
             }
         }

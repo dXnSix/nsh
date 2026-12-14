@@ -1118,7 +1118,7 @@ fn a_rust_apps_main_window_takes_its_launch_options() {
         .cloned()
         .expect("the window's options");
     assert_eq!(options.attributes.title.as_deref(), Some("Notes"));
-    assert!(options.restore_bounds);
+    assert_eq!(options.restore_bounds, Some(true));
     for (os, idiom) in [
         (Os::MacOs, Idiom::Desktop),
         (Os::Web, Idiom::Desktop),

@@ -98,6 +98,8 @@ pub(crate) struct Watch {
     full_screen_on_show: Cell<bool>,
     /// Counts moves and resizes, so only the last one of a burst reports.
     settle: Cell<u64>,
+    /// True while a `SETTLE_MS` timer is pending for a move or resize.
+    settle_pending: Cell<bool>,
     /// True while a live native window move drag (`WindowEvent::MoveDrag`) is active.
     move_dragging: Cell<bool>,
     /// Generation counter for [`poll_move_drag_end`].
@@ -114,6 +116,8 @@ impl Watch {
             // SAFETY: an observer token of the default center.
             unsafe { center.removeObserver(observer.as_ref()) };
         }
+        self.settle.set(self.settle.get().wrapping_add(1));
+        self.settle_pending.set(false);
         self.move_dragging.set(false);
         self.move_drag_gen
             .set(self.move_drag_gen.get().wrapping_add(1));
@@ -376,7 +380,10 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
     let changed_block = RcBlock::new(move |_: NonNull<NSNotification>| {
         if let Some(surface) = Surface::with_key(key) {
             if let Target::Own(_) = target {
-                with_watch(&surface, target, |w| w.settle.set(w.settle.get() + 1));
+                with_watch(&surface, target, |w| {
+                    w.settle.set(w.settle.get() + 1);
+                    w.settle_pending.set(false);
+                });
             }
             // Ordered in where nothing said so (an embedding app showing
             // its own window): a full screen held meanwhile begins.
@@ -479,14 +486,23 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
             Target::Main => report(&surface, target),
             Target::Own(_) => {
                 let Some(generation) = with_watch(&surface, target, |w| {
-                    w.settle.set(w.settle.get() + 1);
-                    w.settle.get()
+                    let next = w.settle.get() + 1;
+                    w.settle.set(next);
+                    w.settle_pending.set(true);
+                    next
                 }) else {
                     return;
                 };
                 crate::surface::after(SETTLE_MS, move || {
                     if let Some(surface) = Surface::with_key(key)
-                        && with_watch(&surface, target, |w| w.settle.get()) == Some(generation)
+                        && with_watch(&surface, target, |w| {
+                            if w.settle.get() == generation {
+                                w.settle_pending.set(false);
+                                true
+                            } else {
+                                false
+                            }
+                        }) == Some(true)
                     {
                         report(&surface, target);
                     }
@@ -749,6 +765,22 @@ pub(crate) fn report(surface: &Surface, target: Target) {
     }
     // Its overlays' area (its screen's) and their panels follow it.
     crate::popup::window_moved(surface);
+}
+
+/// Synchronously flushes any pending `SETTLE_MS` move/resize state report for
+/// `target` before close or delegate/observer teardown.
+pub(crate) fn flush_settle(surface: &Surface, target: Target) {
+    let pending = with_watch(surface, target, |w| {
+        if w.settle_pending.replace(false) {
+            w.settle.set(w.settle.get() + 1);
+            true
+        } else {
+            false
+        }
+    });
+    if pending == Some(true) {
+        report(surface, target);
+    }
 }
 
 /// The main window changed: the environment gets its state. Its title

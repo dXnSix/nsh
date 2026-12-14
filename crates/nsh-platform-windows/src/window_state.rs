@@ -202,13 +202,17 @@ fn outset(rect: RECT, (l, t, r, b): Margins) -> RECT {
     inset(rect, (-l, -t, -r, -b))
 }
 
+fn is_tool_window(hwnd: HWND) -> bool {
+    // SAFETY: a plain query.
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    ex & WS_EX_TOOLWINDOW.0 != 0
+}
+
 /// `WINDOWPLACEMENT`'s rectangles are in workspace coordinates (from the
 /// work area's corner) for windows that are not tool windows: the offset
 /// to screen pixels on `screen`.
 fn workspace_offset(hwnd: HWND, screen: &Screen) -> (i32, i32) {
-    // SAFETY: a plain query.
-    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-    if ex & WS_EX_TOOLWINDOW.0 != 0 {
+    if is_tool_window(hwnd) {
         (0, 0)
     } else {
         (
@@ -216,6 +220,25 @@ fn workspace_offset(hwnd: HWND, screen: &Screen) -> (i32, i32) {
             screen.work.top - screen.native.top,
         )
     }
+}
+
+/// Converts a `WINDOWPLACEMENT::rcNormalPosition` (in workspace coordinates
+/// for non-tool windows) to visible screen pixels using the workspace offset
+/// of the monitor containing `rc_normal` (falling back to `fallback`).
+fn normal_rect_from_placement(
+    screens: &Screens,
+    rc_normal: RECT,
+    fallback: &Screen,
+    tool_window: bool,
+    normal_margins: Margins,
+) -> RECT {
+    let on = screens.native_screen(rc_normal).unwrap_or(fallback);
+    let ws_offset = if tool_window {
+        (0, 0)
+    } else {
+        (on.work.left - on.native.left, on.work.top - on.native.top)
+    };
+    inset(offset(rc_normal, ws_offset), normal_margins)
 }
 
 fn offset(rect: RECT, (dx, dy): (i32, i32)) -> RECT {
@@ -265,18 +288,21 @@ pub(crate) fn state(hwnd: HWND) -> Option<WindowState> {
         // A hidden window is in the mode it shows in.
         let mode = window::held_mode(hwnd).filter(|_| !shown).unwrap_or(mode);
         // Where it is, or returns to, in the normal mode.
+        let tool_window = is_tool_window(hwnd);
         let normal = match window::windowed(hwnd) {
-            Some(windowed) if full => {
-                let on = screens
-                    .native_screen(windowed.rcNormalPosition)
-                    .cloned()
-                    .unwrap_or_else(|| screen.clone());
-                let rect = offset(windowed.rcNormalPosition, workspace_offset(hwnd, &on));
-                inset(rect, normal_margins)
-            }
+            Some(windowed) if full => normal_rect_from_placement(
+                screens,
+                windowed.rcNormalPosition,
+                &screen,
+                tool_window,
+                normal_margins,
+            ),
             _ if !minimized && !maximized && !full => rect,
-            _ => inset(
-                offset(placement.rcNormalPosition, workspace_offset(hwnd, &screen)),
+            _ => normal_rect_from_placement(
+                screens,
+                placement.rcNormalPosition,
+                &screen,
+                tool_window,
                 normal_margins,
             ),
         };
@@ -322,7 +348,7 @@ fn zoomed(hwnd: HWND) -> bool {
 /// moves until they settle).
 pub(crate) fn report_main(surface: &Surface) {
     let hwnd = surface.hwnd();
-    if !top_level(hwnd) {
+    if !top_level(hwnd) || window::entering_held_mode(hwnd) {
         return;
     }
     let state = state(hwnd);
@@ -1068,5 +1094,96 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn normal_rect_from_placement_uses_rc_normal_monitor_workspace_offset() {
+        use windows::Win32::Graphics::Gdi::HMONITOR;
+
+        // Monitor A (primary): top+left taskbar -> workspace offset (60, 40).
+        let monitor_a = Screen {
+            monitor: HMONITOR(1 as _),
+            native: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            work: RECT {
+                left: 60,
+                top: 40,
+                right: 1920,
+                bottom: 1080,
+            },
+            scale: 1.0,
+            display: Display::new(DisplayId(1), Bounds::default(), Bounds::default(), true),
+        };
+        // Monitor B (secondary, to the right): bottom taskbar -> workspace offset (0, 0).
+        let monitor_b = Screen {
+            monitor: HMONITOR(2 as _),
+            native: RECT {
+                left: 1920,
+                top: 0,
+                right: 3840,
+                bottom: 1080,
+            },
+            work: RECT {
+                left: 1920,
+                top: 0,
+                right: 3840,
+                bottom: 1040,
+            },
+            scale: 1.0,
+            display: Display::new(DisplayId(2), Bounds::default(), Bounds::default(), false),
+        };
+        let screens = Screens::layout(vec![monitor_a, monitor_b]);
+        let primary = &screens.0[0];
+        let secondary = &screens.0[1];
+
+        // Window currently maximized on Monitor A (`fallback = primary`),
+        // but `rcNormalPosition` sits on Monitor B: must use Monitor B's (0, 0) offset,
+        // NOT Monitor A's (60, 40) offset.
+        let rc_on_b = RECT {
+            left: 2020,
+            top: 100,
+            right: 2820,
+            bottom: 700,
+        };
+        let resolved_on_b =
+            normal_rect_from_placement(&screens, rc_on_b, primary, false, (7, 0, 7, 7));
+        assert_eq!(
+            resolved_on_b,
+            RECT {
+                left: 2027,
+                top: 100,
+                right: 2813,
+                bottom: 693,
+            }
+        );
+
+        // Window currently maximized on Monitor B (`fallback = secondary`),
+        // but `rcNormalPosition` sits on Monitor A: must use Monitor A's (60, 40) offset.
+        let rc_on_a = RECT {
+            left: 100,
+            top: 80,
+            right: 900,
+            bottom: 680,
+        };
+        let resolved_on_a =
+            normal_rect_from_placement(&screens, rc_on_a, secondary, false, (7, 0, 7, 7));
+        assert_eq!(
+            resolved_on_a,
+            RECT {
+                left: 167,
+                top: 120,
+                right: 953,
+                bottom: 713,
+            }
+        );
+
+        // Tool windows use screen coordinates directly (zero workspace offset).
+        let tool_on_a =
+            normal_rect_from_placement(&screens, rc_on_a, secondary, true, (0, 0, 0, 0));
+        assert_eq!(tool_on_a, rc_on_a);
     }
 }

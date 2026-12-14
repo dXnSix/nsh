@@ -774,7 +774,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
         // `restoreBounds`: where its last run left it (the engine keeps it
         // as it changes), fitted on the displays there are.
         let kept = match &app_of {
-            Ok(app) if launch.restore_bounds => {
+            Ok(app) if launch.restore_bounds.unwrap_or(true) => {
                 let mut config = EngineConfig::new(app.clone());
                 config.support_dir = nsh_engine::support_dir();
                 config.data_dir = options.data_dir.clone();

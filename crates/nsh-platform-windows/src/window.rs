@@ -156,6 +156,10 @@ struct WindowData {
     /// ([`crate::window_state::set_mode`]): Windows changes a window's mode
     /// by showing it.
     held_mode: Cell<Option<nsh_core::desktop::WindowMode>>,
+    /// True while [`show`] is transitioning a hidden window into its held mode
+    /// so intermediate `WM_WINDOWPOSCHANGED` messages do not emit a spurious
+    /// `Normal` state before the held mode applies.
+    entering_held_mode: Cell<bool>,
     /// What it holds of the app's window API ([`crate::shell`]).
     shell: crate::shell::Shell,
     /// The embedding app's root window an embedded surface's window
@@ -273,6 +277,7 @@ pub(crate) fn create(
         windowed: Cell::new(None),
         windowed_style: Cell::new(0),
         held_mode: Cell::new(None),
+        entering_held_mode: Cell::new(false),
         shell: crate::shell::Shell::new(nsh_core::desktop::WindowKind::Normal),
         root: Cell::new(None),
         window: None,
@@ -393,6 +398,7 @@ pub(crate) fn create_app_window(
         windowed: Cell::new(None),
         windowed_style: Cell::new(0),
         held_mode: Cell::new(None),
+        entering_held_mode: Cell::new(false),
         shell,
         root: Cell::new(None),
         window: Some(id),
@@ -534,6 +540,18 @@ pub(crate) fn held_mode(hwnd: HWND) -> Option<nsh_core::desktop::WindowMode> {
 pub(crate) fn hold_mode(hwnd: HWND, mode: Option<nsh_core::desktop::WindowMode>) {
     if let Some(data) = data(hwnd) {
         data.held_mode.set(mode);
+    }
+}
+
+/// Whether `hwnd` is mid-transition inside [`show`] between revealing the
+/// window and entering its held mode.
+pub(crate) fn entering_held_mode(hwnd: HWND) -> bool {
+    data(hwnd).is_some_and(|d| d.entering_held_mode.get())
+}
+
+fn set_entering_held_mode(hwnd: HWND, entering: bool) {
+    if let Some(data) = data(hwnd) {
+        data.entering_held_mode.set(entering);
     }
 }
 
@@ -705,8 +723,36 @@ fn toggle_full_screen_inner(hwnd: HWND) {
 /// the taskbar if it is. A background app's shows without activating, the
 /// window that would have the keyboard.
 pub(crate) fn show(hwnd: HWND) {
+    let activate = shell(hwnd).is_none_or(|s| {
+        let a = s.attrs();
+        a.activate && a.focusable
+    });
+    let background = in_background();
+    if held_mode(hwnd) == Some(nsh_core::desktop::WindowMode::Maximized) && activate && !background
+    {
+        hold_mode(hwnd, None);
+        // SAFETY: plain calls on a live window. `SW_SHOWMAXIMIZED` shows and
+        // maximizes in one step while preserving `rcNormalPosition`, avoiding
+        // a normal-size flash and any spurious `WindowMode::Normal` state.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+            let _ = UpdateWindow(hwnd);
+        }
+        crate::shell::shown(hwnd);
+        return;
+    }
+    let has_held = held_mode(hwnd).is_some();
+    if has_held {
+        set_entering_held_mode(hwnd, true);
+    }
     show_as_it_is(hwnd);
+    if has_held {
+        set_entering_held_mode(hwnd, false);
+    }
     crate::window_state::enter_held_mode(hwnd);
+    if has_held {
+        report_state(hwnd);
+    }
 }
 
 /// [`show`] without the mode held for it, which the caller enters

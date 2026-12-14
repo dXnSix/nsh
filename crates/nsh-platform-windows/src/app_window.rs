@@ -163,6 +163,8 @@ pub(crate) struct AppWindow {
     closed: Cell<bool>,
     /// The state last reported.
     state: Cell<Option<WindowState>>,
+    /// True while [`STATE_TIMER`] is armed for a debounced move/resize report.
+    state_timer_armed: Cell<bool>,
 }
 
 impl AppWindow {
@@ -1012,6 +1014,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         closed: Cell::new(false),
         hidden: Cell::new(false),
         state: Cell::new(None),
+        state_timer_armed: Cell::new(false),
     });
     let weak = Rc::downgrade(&window);
     view.set_invalidate(Rc::new(move |target| {
@@ -1861,6 +1864,7 @@ pub(crate) fn close_press(surface: &Surface, id: NodeId, reason: CloseReason) {
     let Some(window) = get(surface, id) else {
         return;
     };
+    flush_pending_state(surface, &window);
     let closes = crate::window::shell(window.hwnd).is_none_or(|s| s.attrs().close_on_press);
     report(surface, id, WindowEvent::ClosePress { reason });
     if closes {
@@ -1877,6 +1881,7 @@ pub(crate) fn closed(surface: &Surface, id: NodeId, cause: WindowCloseCause) {
     if window.closed.replace(true) {
         return;
     }
+    flush_pending_state(surface, &window);
     release_children(surface, window.hwnd, true);
     release_owner(surface, &window);
     // SAFETY: a plain call on the window, alive while listed.
@@ -1965,6 +1970,9 @@ pub(crate) fn state_changed(surface: &Surface, id: NodeId) {
         return;
     }
     let hwnd = window.hwnd;
+    if crate::window::entering_held_mode(hwnd) {
+        return;
+    }
     if crate::window::shell(hwnd).is_some_and(|s| s.sizing.get()) {
         return;
     }
@@ -1980,6 +1988,7 @@ pub(crate) fn state_changed(surface: &Surface, id: NodeId) {
             && last.scale_factor == next.scale_factor
     });
     if settled {
+        window.state_timer_armed.set(true);
         // SAFETY: a timer on a live window, restarted by each change.
         unsafe { SetTimer(Some(hwnd), STATE_TIMER, STATE_WAIT_MS, None) };
     } else {
@@ -1987,7 +1996,20 @@ pub(crate) fn state_changed(surface: &Surface, id: NodeId) {
     }
 }
 
+/// Synchronously flushes any pending debounced [`STATE_TIMER`] report before
+/// close or teardown so a move/resize immediately preceding close is persisted.
+fn flush_pending_state(surface: &Surface, window: &AppWindow) {
+    if window.is_opened()
+        && window.state_timer_armed.get()
+        // SAFETY: plain validity query before reading window state.
+        && unsafe { IsWindow(Some(window.hwnd)).as_bool() }
+    {
+        report_now(surface, window);
+    }
+}
+
 fn report_now(surface: &Surface, window: &AppWindow) {
+    window.state_timer_armed.set(false);
     // SAFETY: the timer of this window, if it runs.
     let _ = unsafe { KillTimer(Some(window.hwnd), STATE_TIMER) };
     // Its title bar's area, before its first state.
@@ -2267,6 +2289,7 @@ pub(crate) fn close_all(surface: &Surface) {
 }
 
 fn destroy(surface: &Surface, window: &AppWindow) {
+    flush_pending_state(surface, window);
     crate::window::unregister_app_window(surface.hwnd(), window.hwnd);
     window.closed.set(true);
     release_owner(surface, window);
@@ -2376,6 +2399,7 @@ mod tests {
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),
+            state_timer_armed: Cell::new(false),
         }));
         // Its attributes, as `open` sets them.
         let mut resolved = crate::shell::Attrs::of_kind(WindowKind::Normal);
@@ -2471,6 +2495,7 @@ mod tests {
                 closed: Cell::new(false),
                 hidden: Cell::new(false),
                 state: Cell::new(None),
+                state_timer_armed: Cell::new(false),
             }));
             (hwnd, view)
         };
@@ -2704,6 +2729,7 @@ mod tests {
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),
+            state_timer_armed: Cell::new(false),
         }));
         let registered = |hwnd: HWND| {
             // SAFETY: reads the property OLE's RegisterDragDrop sets.
@@ -2769,6 +2795,7 @@ mod tests {
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),
+            state_timer_armed: Cell::new(false),
         }));
         assert_eq!(activation_target(surface, surface.hwnd()), None);
         // SAFETY: the test's own window.
@@ -3740,6 +3767,7 @@ mod tests {
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),
+            state_timer_armed: Cell::new(false),
         });
         surface.windows.borrow_mut().push(window.clone());
 
@@ -4346,5 +4374,253 @@ mod tests {
         close_all(surface);
         // SAFETY: destroying the test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn window_state_maximized_first_show_enters_maximized_without_normal_event() {
+        use nsh_core::{
+            desktop::{WindowMode, WindowOptions, WindowPlacement},
+            geometry::{point, px, size},
+        };
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        std::thread::spawn(|| {
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            surface.record_events();
+
+            let normal_bounds =
+                Bounds::new(point(px(140.0), px(110.0)), size(px(620.0), px(420.0)));
+            let mut open = OpenWindow::default();
+            open.options = WindowOptions::new("max-launch");
+            open.options.attributes = WindowAttributes::for_kind(WindowKind::Normal);
+            open.placement = Some(WindowPlacement::new(WindowMode::Maximized, normal_bounds));
+
+            {
+                let mut m = surface.mounter.borrow_mut();
+                m.apply(
+                    surface,
+                    &nsh_core::MountItem::Create {
+                        id: 41,
+                        kind: ViewKind::Modal,
+                    },
+                );
+                m.apply(
+                    surface,
+                    &nsh_core::MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 41,
+                        before: None,
+                    },
+                );
+                m.apply(
+                    surface,
+                    &nsh_core::MountItem::Command {
+                        id: 41,
+                        command: nsh_core::Command::Desktop(Box::new(DesktopCommand::OpenWindow(
+                            Box::new(open),
+                        ))),
+                    },
+                );
+                m.end_batch(surface);
+            }
+
+            let window = get(surface, 41).expect("opened app window");
+            let hwnd = window.hwnd;
+            assert_eq!(
+                crate::window::held_mode(hwnd),
+                Some(WindowMode::Maximized),
+                "hidden window should hold Maximized until first show"
+            );
+
+            first_show(surface, &window);
+
+            assert_eq!(
+                crate::window::held_mode(hwnd),
+                None,
+                "held_mode must be consumed on show"
+            );
+            let final_state = crate::window_state::state(hwnd).expect("window state");
+            assert_eq!(final_state.mode, WindowMode::Maximized);
+            assert_eq!(final_state.placement.mode, WindowMode::Maximized);
+            assert!(
+                (final_state.placement.bounds.origin.x.0 - normal_bounds.origin.x.0).abs() < 2.0
+                    && (final_state.placement.bounds.origin.y.0 - normal_bounds.origin.y.0).abs()
+                        < 2.0
+                    && (final_state.placement.bounds.size.width.0 - normal_bounds.size.width.0)
+                        .abs()
+                        < 2.0
+                    && (final_state.placement.bounds.size.height.0 - normal_bounds.size.height.0)
+                        .abs()
+                        < 2.0,
+                "rcNormalPosition must preserve restored normal bounds: got {:?}, expected {:?}",
+                final_state.placement.bounds,
+                normal_bounds
+            );
+
+            let emitted_modes: Vec<WindowMode> = surface
+                .take_events()
+                .into_iter()
+                .filter_map(|(id, _, payload)| {
+                    if id != 41 {
+                        return None;
+                    }
+                    match payload {
+                        EventPayload::Window(ev) => match ev.as_ref() {
+                            WindowEvent::State(s) => Some(s.mode),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                })
+                .collect();
+            assert!(
+                !emitted_modes.is_empty(),
+                "expected at least one WindowEvent::State on first show"
+            );
+            assert!(
+                emitted_modes.iter().all(|&m| m == WindowMode::Maximized),
+                "maximized first show emitted spurious non-Maximized state: {emitted_modes:?}"
+            );
+
+            close_all(surface);
+            // SAFETY: destroying the test app host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn window_state_close_flushes_pending_debounced_bounds() {
+        use nsh_core::geometry::{point, px, size};
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        std::thread::spawn(|| {
+            crate::window::run_in_background();
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            surface.record_events();
+
+            let hwnd = open_test_window(surface, 42, None);
+            let window = get(surface, 42).expect("opened app window");
+            first_show(surface, &window);
+
+            // Clear initial show events, then move the window to arm STATE_TIMER.
+            let _ = surface.take_events();
+            let moved_bounds = Bounds::new(point(px(190.0), px(155.0)), size(px(520.0), px(380.0)));
+            crate::window_state::set_placement(
+                hwnd,
+                nsh_core::desktop::WindowPlacement::new(
+                    nsh_core::desktop::WindowMode::Normal,
+                    moved_bounds,
+                ),
+            );
+            // Moving triggers state_changed -> arms STATE_TIMER without immediate emission.
+            assert!(
+                window.state_timer_armed.get(),
+                "move on an opened window should arm STATE_TIMER"
+            );
+            let before_close_states = surface
+                .take_events()
+                .into_iter()
+                .filter(|(id, _, p)| {
+                    *id == 42
+                        && matches!(
+                            p,
+                            EventPayload::Window(ev) if matches!(ev.as_ref(), WindowEvent::State(_))
+                        )
+                })
+                .count();
+            assert_eq!(
+                before_close_states, 0,
+                "debounced move should wait for STATE_TIMER"
+            );
+
+            // Closing immediately (before STATE_TIMER fires) must synchronously flush the new bounds.
+            close_press(surface, 42, CloseReason::CloseButton);
+            assert!(
+                !window.state_timer_armed.get(),
+                "close_press must clear armed STATE_TIMER"
+            );
+
+            let flushed = surface
+                .take_events()
+                .into_iter()
+                .find_map(|(id, _, p)| {
+                    if id != 42 {
+                        return None;
+                    }
+                    match p {
+                        EventPayload::Window(ev) => match ev.as_ref() {
+                            WindowEvent::State(s) => Some(*s.as_ref()),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                })
+                .expect("close_press must synchronously flush pending WindowEvent::State");
+            assert!(
+                (flushed.placement.bounds.origin.x.0 - moved_bounds.origin.x.0).abs() < 2.0
+                    && (flushed.placement.bounds.origin.y.0 - moved_bounds.origin.y.0).abs() < 2.0
+                    && (flushed.placement.bounds.size.width.0 - moved_bounds.size.width.0).abs()
+                        < 2.0
+                    && (flushed.placement.bounds.size.height.0 - moved_bounds.size.height.0).abs()
+                        < 2.0,
+                "flushed bounds {:?} did not match moved bounds {:?}",
+                flushed.placement.bounds,
+                moved_bounds
+            );
+
+            // Also verify direct destroy() (without WM_CLOSE) flushes pending debounced state.
+            let hwnd2 = open_test_window(surface, 43, None);
+            let window2 = get(surface, 43).expect("opened second app window");
+            first_show(surface, &window2);
+            let _ = surface.take_events();
+            let moved_bounds2 =
+                Bounds::new(point(px(230.0), px(175.0)), size(px(480.0), px(340.0)));
+            crate::window_state::set_placement(
+                hwnd2,
+                nsh_core::desktop::WindowPlacement::new(
+                    nsh_core::desktop::WindowMode::Normal,
+                    moved_bounds2,
+                ),
+            );
+            assert!(window2.state_timer_armed.get());
+            close_all(surface);
+            let flushed2 = surface
+                .take_events()
+                .into_iter()
+                .find_map(|(id, _, p)| {
+                    if id != 43 {
+                        return None;
+                    }
+                    match p {
+                        EventPayload::Window(ev) => match ev.as_ref() {
+                            WindowEvent::State(s) => Some(*s.as_ref()),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                })
+                .expect(
+                    "destroy() must flush pending WindowEvent::State before killing STATE_TIMER",
+                );
+            assert!(
+                (flushed2.placement.bounds.origin.x.0 - moved_bounds2.origin.x.0).abs() < 2.0
+                    && (flushed2.placement.bounds.size.width.0 - moved_bounds2.size.width.0).abs()
+                        < 2.0,
+                "destroy() flushed bounds {:?} did not match {:?}",
+                flushed2.placement.bounds,
+                moved_bounds2
+            );
+
+            // SAFETY: destroying the test app host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+        })
+        .join()
+        .unwrap();
     }
 }
