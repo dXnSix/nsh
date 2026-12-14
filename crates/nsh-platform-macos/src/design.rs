@@ -520,7 +520,12 @@ fn settle(ask: core::SettleAsk, mut settling: core::Settling) {
         return;
     };
     let now = std::time::Instant::now();
-    match settling.step(now, surface.applied(), surface.animating()) {
+    match settling.step_with_images(
+        now,
+        surface.applied(),
+        surface.animating(),
+        surface.has_pending_images(),
+    ) {
         Some(settled) => ask.reply.send(Ok(settled)),
         None => crate::surface::after(core::SETTLE_POLL.as_millis() as u64, move || {
             settle(ask, settling)

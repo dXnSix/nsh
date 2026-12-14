@@ -511,6 +511,26 @@ impl Composition {
         }
     }
 
+    /// Commits pending DirectComposition visual updates to DWM and blocks
+    /// until DWM has processed the commit batch (`WaitForCommitCompletion`).
+    /// Used before publishing a newly created shared design-mode swap chain
+    /// handle so the design tool never duplicates an uncommitted blank frame.
+    #[cfg(feature = "dev")]
+    pub(crate) fn commit_and_wait(&self) {
+        // SAFETY: plain calls on the live device, on its thread.
+        unsafe {
+            if let Err(err) = self.device.Commit() {
+                log::warn!("compose: commit failed: {err}");
+                return;
+            }
+            if let Err(err) = self.device.WaitForCommitCompletion() {
+                log::warn!("compose: WaitForCommitCompletion failed: {err}");
+            }
+        }
+        #[cfg(test)]
+        crate::design::record_live_sync_step("commit_and_wait");
+    }
+
     /// Shows `swap` (a transparent window's own swap chain, made again
     /// after a device loss) at the bottom of the tree, below the web views
     /// and their layers.

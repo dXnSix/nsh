@@ -634,30 +634,39 @@ pub mod codes {
 }
 
 /// How long a window must have been quiet to be settled ([`Settling`]):
-/// no batch applied and no animation that ends by itself running.
+/// no batch applied, no animation that ends by itself running, and no
+/// in-flight `<Image>` load pending.
 pub const SETTLE_QUIET: Duration = Duration::from_millis(50);
-/// How long [`settled`] waits at most, then answers that it timed out.
+/// How long [`settled`] waits at most for non-image activity, then answers
+/// that it timed out.
 pub const SETTLE_LIMIT: Duration = Duration::from_millis(1000);
+/// Extended ceiling for [`settled`] when one or more `<Image>` loads are
+/// in flight on the window's surface.
+pub const SETTLE_IMAGE_LIMIT: Duration = Duration::from_millis(4000);
 /// How often a platform looks at its windows while one settles.
 pub const SETTLE_POLL: Duration = Duration::from_millis(5);
 
 /// The settle rule, which each platform applies to what it knows on its
 /// main thread: a window is settled once, since the question, no batch has
-/// been applied and no animation that ends by itself has run for
-/// [`SETTLE_QUIET`]; animations that loop with no end (a spinner) do not
-/// count, or nothing that shows one would settle. Past [`SETTLE_LIMIT`]
-/// it is given up ([`Settled::timed_out`]).
+/// been applied, no animation that ends by itself has run, and no in-flight
+/// `<Image>` load has been pending for [`SETTLE_QUIET`]; animations that loop
+/// with no end (a spinner) do not count, or nothing that shows one would
+/// settle. Past [`SETTLE_LIMIT`] (or [`SETTLE_IMAGE_LIMIT`] once any pending
+/// image load was observed) it is given up ([`Settled::timed_out`]).
 #[derive(Debug, Clone, Copy)]
 pub struct Settling {
     started: Instant,
     batches: u64,
     quiet_since: Instant,
+    saw_pending_images: bool,
+    last_pending_images: bool,
 }
 
 /// How [`settled`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settled {
-    /// It was still busy at [`SETTLE_LIMIT`].
+    /// It was still busy at [`SETTLE_LIMIT`] (or [`SETTLE_IMAGE_LIMIT`] when
+    /// image loads were in flight).
     pub timed_out: bool,
 }
 
@@ -669,6 +678,8 @@ impl Settling {
             started: now,
             batches,
             quiet_since: now,
+            saw_pending_images: false,
+            last_pending_images: false,
         }
     }
 
@@ -676,14 +687,36 @@ impl Settling {
     /// animation that ends by itself runs or batches wait for a frame
     /// (`busy`). `Some` once it is settled or given up.
     pub fn step(&mut self, now: Instant, batches: u64, busy: bool) -> Option<Settled> {
-        if batches != self.batches || busy {
+        self.step_with_images(now, batches, busy, false)
+    }
+
+    /// Like [`Settling::step`], also holding settle while `pending_images` is
+    /// `true` and raising the hard timeout from [`SETTLE_LIMIT`] to
+    /// [`SETTLE_IMAGE_LIMIT`] once pending images have been observed.
+    pub fn step_with_images(
+        &mut self,
+        now: Instant,
+        batches: u64,
+        busy: bool,
+        pending_images: bool,
+    ) -> Option<Settled> {
+        if pending_images {
+            self.saw_pending_images = true;
+        }
+        if batches != self.batches || busy || pending_images || self.last_pending_images {
             self.batches = batches;
             self.quiet_since = now;
         }
+        self.last_pending_images = pending_images;
         if now.duration_since(self.quiet_since) >= SETTLE_QUIET {
             return Some(Settled { timed_out: false });
         }
-        (now.duration_since(self.started) >= SETTLE_LIMIT).then_some(Settled { timed_out: true })
+        let limit = if self.saw_pending_images {
+            SETTLE_IMAGE_LIMIT
+        } else {
+            SETTLE_LIMIT
+        };
+        (now.duration_since(self.started) >= limit).then_some(Settled { timed_out: true })
     }
 }
 
@@ -3250,7 +3283,10 @@ mod format_tests {
             ),
             scale: 1.75,
         };
-        assert_eq!(surface_line(&base, &[], None, &[])["surface"]["scale"], 1.75);
+        assert_eq!(
+            surface_line(&base, &[], None, &[])["surface"]["scale"],
+            1.75
+        );
         for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let w = DesignWindow {
                 scale: invalid,
@@ -3770,5 +3806,69 @@ mod format_tests {
         let lines = collect_report_lines(&mut told, &[(&window, &extra, None, &[])]);
         assert_eq!(lines.len(), 1);
         assert!(lines[0]["surface"].get("popups").is_none());
+    }
+
+    #[test]
+    fn settling_waits_for_pending_images_and_uses_extended_limit() {
+        let t0 = Instant::now();
+        let mut s = Settling::new(t0, 1);
+
+        // Pending images keep settling open well past SETTLE_QUIET and SETTLE_LIMIT.
+        assert_eq!(
+            s.step_with_images(t0 + Duration::from_millis(60), 1, false, true),
+            None
+        );
+        assert_eq!(
+            s.step_with_images(t0 + Duration::from_millis(1200), 1, false, true),
+            None
+        );
+
+        // Once images finish at t = 1500ms, the extended limit stays in effect
+        // so the trailing SETTLE_QUIET window does not falsely time out at 1000ms.
+        assert_eq!(
+            s.step_with_images(t0 + Duration::from_millis(1500), 1, false, false),
+            None
+        );
+        assert_eq!(
+            s.step_with_images(t0 + Duration::from_millis(1549), 1, false, false),
+            None
+        );
+        assert_eq!(
+            s.step_with_images(t0 + Duration::from_millis(1550), 1, false, false),
+            Some(Settled { timed_out: false })
+        );
+    }
+
+    #[test]
+    fn settling_times_out_at_image_limit_when_images_never_finish() {
+        let t0 = Instant::now();
+        let mut s = Settling::new(t0, 1);
+        assert_eq!(
+            s.step_with_images(
+                t0 + SETTLE_IMAGE_LIMIT - Duration::from_millis(1),
+                1,
+                false,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            s.step_with_images(t0 + SETTLE_IMAGE_LIMIT, 1, false, true),
+            Some(Settled { timed_out: true })
+        );
+    }
+
+    #[test]
+    fn settling_without_pending_images_keeps_standard_limit() {
+        let t0 = Instant::now();
+        let mut s = Settling::new(t0, 1);
+        assert_eq!(
+            s.step_with_images(t0 + SETTLE_LIMIT - Duration::from_millis(1), 1, true, false),
+            None
+        );
+        assert_eq!(
+            s.step_with_images(t0 + SETTLE_LIMIT, 1, true, false),
+            Some(Settled { timed_out: true })
+        );
     }
 }

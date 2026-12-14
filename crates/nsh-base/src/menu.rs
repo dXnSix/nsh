@@ -2288,9 +2288,20 @@ pub enum MenuEvent {
 pub enum ContextMenuEvents {
     /// It opened or closed (a secondary click or a held finger, a press
     /// outside or on the backdrop, Escape or back, an item chosen), with
-    /// why: set `open` to follow it.
-    #[args(open, reason)]
-    OpenChange(bool, OpenChangeReason),
+    /// why: set `open` to follow it. On a pointer secondary click,
+    /// `position` carries trigger-local points, `modifiers` carries the
+    /// held modifiers, and `pointerType` names the pointer (`"mouse"`,
+    /// `"pen"`, or `"touch"`). On keyboard open (`Shift+F10` / Menu key),
+    /// `position` and `pointerType` are `None` while `modifiers` carries
+    /// the held modifiers. On close, all three are `None`.
+    #[args(open, reason, position, modifiers, pointerType)]
+    OpenChange(
+        bool,
+        OpenChangeReason,
+        Option<Point<Points>>,
+        Option<nsh_core::keymap::Modifiers>,
+        Option<PointerType>,
+    ),
     /// It is shown (a sheet once it came in).
     Open,
     /// It is gone (a sheet once it went, a popup after its exit; also when
@@ -2317,7 +2328,7 @@ pub enum ContextMenuEvents {
 impl From<MenuEvent> for ContextMenuEvents {
     fn from(event: MenuEvent) -> Self {
         match event {
-            MenuEvent::OpenChange(open, reason) => Self::OpenChange(open, reason),
+            MenuEvent::OpenChange(open, reason) => Self::OpenChange(open, reason, None, None, None),
             MenuEvent::Open => Self::Open,
             MenuEvent::Close => Self::Close,
             MenuEvent::Cancel => Self::Cancel,
@@ -2638,19 +2649,39 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
     // first enabled item once they are there.
     let keyed = stored(None::<Keyed>);
     let why = Why::new();
-    let change: Rc<dyn Fn(bool, OpenChangeReason)> = Rc::new(move |next, reason| {
-        if !next {
-            keyed.replace(None);
-        }
-        if next && props.disabled.get_untracked() {
-            return;
-        }
-        why.stamp(reason);
-        // The reason a close keeps says where the keyboard goes (`surface`).
-        open.request_for(next, reason, || {
-            cx.emit(ContextMenuEvents::OpenChange(next, reason))
+    type OpenChangeFn = Rc<
+        dyn Fn(
+            bool,
+            OpenChangeReason,
+            Option<Point<Points>>,
+            Option<nsh_core::keymap::Modifiers>,
+            Option<PointerType>,
+        ),
+    >;
+    let change_with: OpenChangeFn =
+        Rc::new(move |next, reason, position, modifiers, pointer_type| {
+            if !next {
+                keyed.replace(None);
+            }
+            if next && props.disabled.get_untracked() {
+                return;
+            }
+            why.stamp(reason);
+            // The reason a close keeps says where the keyboard goes (`surface`).
+            open.request_for(next, reason, || {
+                cx.emit(ContextMenuEvents::OpenChange(
+                    next,
+                    reason,
+                    position,
+                    modifiers,
+                    pointer_type,
+                ))
+            });
         });
-    });
+    let change: Rc<dyn Fn(bool, OpenChangeReason)> = {
+        let change_with = change_with.clone();
+        Rc::new(move |next, reason| change_with(next, reason, None, None, None))
+    };
     // Where the pointer asked for it; none when the app opened it.
     let point = signal(None::<Point<Points>>);
     let anchor = element_ref();
@@ -2702,7 +2733,7 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
         grabber_accessibility_label: props.grabber_accessibility_label,
     };
     let hold = stored(None::<(Spawned<()>, Point<Points>)>);
-    let opener = change.clone();
+    let opener = change_with.clone();
     let disabled = props.disabled;
     view()
         .child(props.trigger.place(move |trigger| {
@@ -2728,7 +2759,18 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
                     // an assistive technology, placed at the trigger by the
                     // platform.
                     keyed.replace(e.pointer_type.is_none().then_some(Keyed::First));
-                    on_menu(true, OpenChangeReason::ContextMenu);
+                    let (position, pointer_type) = if e.pointer_type.is_some() {
+                        (Some(e.position), e.pointer_type)
+                    } else {
+                        (None, None)
+                    };
+                    on_menu(
+                        true,
+                        OpenChangeReason::ContextMenu,
+                        position,
+                        Some(e.modifiers),
+                        pointer_type,
+                    );
                 })
                 // Observed, never claimed: the trigger's presses and the
                 // scroll views around it go on.
@@ -2765,6 +2807,7 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
                         TouchPhase::Start if takes && !opens_itself() => {
                             let on_hold = on_hold.clone();
                             let page = at.unwrap_or_default();
+                            let hold_pointer = e.points[0].pointer_type;
                             let task = set_timeout(HOLD, move || {
                                 hold.replace(None);
                                 // The finger went to the menu: lifting it
@@ -2774,7 +2817,13 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
                                 anchor.cancel_press();
                                 keyed.replace(None);
                                 point.set(Some(page));
-                                on_hold(true, OpenChangeReason::LongPress);
+                                on_hold(
+                                    true,
+                                    OpenChangeReason::LongPress,
+                                    None,
+                                    None,
+                                    Some(hold_pointer),
+                                );
                             });
                             if let Some((old, _)) = hold.replace(Some((task, page))) {
                                 old.cancel();

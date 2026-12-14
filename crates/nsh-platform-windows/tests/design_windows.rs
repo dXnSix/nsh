@@ -53,7 +53,7 @@ fn main() {}
 
 /// The app's script.
 #[cfg(windows)]
-const APP: &str = r##"import { Animated, createAnimatedValue, mount, nativeComponent, reduceMotion, signal, Text, View, type KeyEvent, type NativeComponentRef, type ViewRef } from "nsh";
+const APP: &str = r##"import { Animated, createAnimatedValue, Image, mount, nativeComponent, reduceMotion, signal, Text, View, type KeyEvent, type NativeComponentRef, type ViewRef } from "nsh";
 import { Input } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { design } from "nsh/design";
@@ -67,6 +67,7 @@ const tick = signal(0);
 const faded = signal(1);
 const value = signal("");
 const shift = signal(0);
+const imageSrc = signal("");
 const log: string[] = [];
 let probe: NativeComponentRef | undefined;
 let logView: ViewRef | undefined;
@@ -162,6 +163,11 @@ const contents: Record<string, () => unknown> = {
       </View>
     </View>
   ),
+  image: () => (
+    <View style={{ width: 80, height: 80 }}>
+      <Image src={imageSrc()} fadeDuration={500} style={{ width: 80, height: 80 }} />
+    </View>
+  ),
 };
 
 const windows: Record<string, { close(): void }> = {};
@@ -253,6 +259,13 @@ const steps: Record<string, (m: any) => Promise<unknown>> = {
     } finally {
       clearInterval(busy);
     }
+  },
+  settleImage: async (m) => {
+    imageSrc.set(m.url);
+    windows["image"] = Window.open(contents["image"] as any, { id: "image", title: "image", ...WINDOW });
+    const t = Date.now();
+    const r = await opened("image");
+    return { timedOut: r.timedOut, ms: Date.now() - t };
   },
   codes: async (m) => ({
     pictureWindow: await code(design.picture("nope", { scale: 1, path: m.dir + "/x.raw" })),
@@ -549,7 +562,9 @@ mod app {
             .unwrap_or_else(|e| panic!("the app does not bundle: {}", e.plain));
         let (code, map) = bundle.script();
         let mut bundle = Bundle::source(code)
-            .with_capabilities_json(Some(r#"{ "windows": true }"#))
+            .with_capabilities_json(Some(
+                r#"{ "windows": true, "network": { "http": [{ "host": "127.0.0.1" }] } }"#,
+            ))
             .unwrap();
         if let Some(map) = map {
             bundle = bundle.with_source_map(map);
@@ -1621,6 +1636,58 @@ mod tool {
         assert!(!is_cloaked(box_hwnd), "box must uncloak on live: true");
     }
 
+    /// `design.settled()` waits for pending `<Image>` fetches beyond the 50 ms
+    /// quiet window and `design.picture()` renders the loaded image at full
+    /// opacity even when `fadeDuration` is set.
+    fn settle_image(app: &mut App) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind image test server");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept image request");
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            // Delay longer than SETTLE_QUIET (50 ms) so a non-image-aware
+            // settle would resolve prematurely and capture a blank frame.
+            std::thread::sleep(Duration::from_millis(180));
+            let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80"><rect width="80" height="80" fill="#ff0000"/></svg>"##;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                svg.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(svg).unwrap();
+        });
+
+        let url = format!("http://127.0.0.1:{port}/delayed.svg");
+        let res = app.ask("settleImage", json!({ "url": url }));
+        assert_eq!(res["timedOut"].as_bool(), Some(false), "{res}");
+        assert!(
+            res["ms"].as_u64().unwrap_or(0) >= 150,
+            "design.settled resolved before delayed image finished: {res}"
+        );
+
+        let (pic, pixels) = app.picture("image", "settle-image", json!({ "scale": 1 }));
+        assert_eq!(
+            (pic["width"].as_u64(), pic["height"].as_u64()),
+            (Some(80), Some(80))
+        );
+        assert_eq!(
+            pixel(&pixels, 80, 40, 40),
+            [255, 0, 0, 255],
+            "picture after settle must show full-opacity red image (ignoring fadeDuration)"
+        );
+
+        app.ask("close", json!({ "id": "image" }));
+        server.join().unwrap();
+    }
+
     /// Whether `rect` lies wholly out of `screen`.
     fn outside(rect: &RECT, screen: &RECT) -> bool {
         rect.right <= screen.left
@@ -1745,10 +1812,11 @@ mod tool {
             RandomState::new().hash_one(std::process::id())
         });
         let mut ran = 0;
-        let cases: [Case; 15] = [
+        let cases: [Case; 16] = [
             ("pictures", pictures),
             ("picture-batch", picture_batch),
             ("settle", settle),
+            ("settle-image", settle_image),
             ("loops", loops),
             ("keyframes", keyframes),
             ("shadows", shadows),

@@ -661,9 +661,19 @@ pub(crate) struct Load {
     ticket: Option<Ticket>,
     /// Its callback and progress listener.
     ids: (u64, u64),
+    /// Keeps `Surface::in_flight_images` incremented while an `<Image>` view
+    /// awaits this load.
+    pending: Option<crate::surface::PendingImageGuard>,
 }
 
 impl Load {
+    /// Marks this load as an in-flight `<Image>` view load counted by
+    /// [`Surface::has_pending_images`].
+    fn track(mut self, surface: &Surface) -> Self {
+        self.pending = Some(surface.track_pending_image());
+        self
+    }
+
     /// Lets it run to its end, callback included.
     fn detach(mut self) {
         if let Some(ticket) = self.ticket.take() {
@@ -752,6 +762,7 @@ fn fetch(
     Some(Load {
         ticket: Some(ticket),
         ids: (id, listener),
+        pending: None,
     })
 }
 
@@ -940,6 +951,8 @@ pub(crate) struct ImageState {
     placeholder_load: Option<Load>,
     /// Its loads wait for the view's first frame.
     deferred: bool,
+    /// Keeps `Surface::in_flight_images` incremented while `deferred` is true.
+    deferred_guard: Option<crate::surface::PendingImageGuard>,
     /// Bumped on every source change: older source loads are stale.
     generation: u64,
     /// Bumped on every placeholder change: older placeholder loads are stale.
@@ -1237,9 +1250,10 @@ pub(crate) fn set(
         frame.width.0 > 0.0 || frame.height.0 > 0.0
     };
     if laid_out {
-        if let Some(image) = view.state_mut().image.as_mut() {
+        let _prev_guard = view.state_mut().image.as_mut().and_then(|image| {
             image.deferred = false;
-        }
+            image.deferred_guard.take()
+        });
         start(surface, view);
         return;
     }
@@ -1248,21 +1262,39 @@ pub(crate) fn set(
     // decode at the size it shows them.
     let owner = {
         let mut s = view.state_mut();
-        let Some(image) = s.image.as_mut().filter(|i| !i.deferred) else {
+        let Some(image) = s.image.as_mut() else {
             return;
         };
+        let wants_load = (image.source.is_some() && image.image.is_none() && image.load.is_none())
+            || (image.options.placeholder.is_some()
+                && image.image.is_none()
+                && image.placeholder.is_none()
+                && image.placeholder_load.is_none());
+        if !wants_load {
+            image.deferred = false;
+            image.deferred_guard = None;
+            return;
+        }
+        if image.deferred {
+            if image.deferred_guard.is_none() {
+                image.deferred_guard = Some(surface.track_pending_image());
+            }
+            return;
+        }
         image.deferred = true;
+        image.deferred_guard = Some(surface.track_pending_image());
         image.owner
     };
     surface.ui_thread().invoke(move || {
         let (Some(surface), Some(view)) = (Surface::by_key(owner.0), owner_view(owner)) else {
             return;
         };
-        let should_start = view
+        let (should_start, _deferred_guard) = view
             .state_mut()
             .image
             .as_mut()
-            .is_some_and(|i| std::mem::take(&mut i.deferred));
+            .map(|i| (std::mem::take(&mut i.deferred), i.deferred_guard.take()))
+            .unwrap_or((false, None));
         if should_start {
             start(&surface, &view);
         }
@@ -1343,7 +1375,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             if let Some(i) = view.state_mut().image.as_mut()
                 && i.generation == generation
             {
-                i.load = Some(load);
+                i.load = Some(load.track(surface));
             }
             if events.contains(EventKind::LoadStart) {
                 surface.event(id, EventKind::LoadStart, EventPayload::None);
@@ -1406,7 +1438,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             && let Some(i) = view.state_mut().image.as_mut()
             && i.placeholder_epoch == placeholder_epoch
         {
-            i.placeholder_load = Some(load);
+            i.placeholder_load = Some(load.track(surface));
         }
     }
 }
@@ -1474,7 +1506,7 @@ pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
         && let Some(i) = view.state_mut().image.as_mut()
         && i.generation == generation
     {
-        i.load = Some(load);
+        i.load = Some(load.track(surface));
     }
 }
 
@@ -1503,10 +1535,14 @@ fn loaded(
                 if let Some(p) = image.playback.as_mut() {
                     p.advance(owner);
                 }
+                #[cfg(feature = "dev")]
+                let allow_fade = !crate::design::active() || is_view_in_live_design_window(view);
+                #[cfg(not(feature = "dev"))]
+                let allow_fade = true;
                 let ms = image.options.fade_ms.unwrap_or(0.0);
                 image.alpha = 1.0;
                 image.fade = None;
-                if waited && ms > 0.0 {
+                if allow_fade && waited && ms > 0.0 {
                     image.alpha = 0.0;
                     image.fade = Some(Fade {
                         start: None,
@@ -1569,6 +1605,7 @@ fn fade_tick(surface: &Rc<Surface>, id: NodeId, generation: u64, now: f64) -> bo
         image.alpha = t;
         if t >= 1.0 {
             image.fade = None;
+            image.placeholder_load = None;
         }
         t < 1.0
     };
@@ -1858,10 +1895,24 @@ fn draw_through(
     }
 }
 
+/// Whether `view` lives under a design window that is currently live-composited.
+/// Non-live offscreen pool windows (`picture:*`) never pump `on_draw_frame`, so
+/// starting a fade-in on them would stall `Surface::animating()` and draw blank.
+#[cfg(feature = "dev")]
+fn is_view_in_live_design_window(view: &NshView) -> bool {
+    let mut cur = view.clone();
+    while let Some(parent) = cur.parent_view() {
+        cur = parent;
+    }
+    crate::design::is_node_live(cur.id())
+}
+
 /// Draws an image view's picture.
 pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
     let Some(image) = &state.image else { return };
-    let fading = image.fade.is_some();
+    // Offscreen captures (`picture`, `picture_bgra`, `snapshot`) render loaded
+    // images at full opacity immediately, ignoring interactive fade-in ramps.
+    let fading = !cx.offscreen && image.fade.is_some();
     if let Some(placeholder) = &image.placeholder
         && (image.image.is_none() || fading)
     {
@@ -2892,5 +2943,228 @@ mod tests {
         })
         .join()
         .expect("isolated image trim thread panicked");
+    }
+
+    #[test]
+    fn in_flight_images_lifecycle_is_balanced_across_deferred_load_error_and_drop() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        use nsh_core::{
+            MountItem, ViewKind,
+            geometry::{Bounds, Points, Size},
+        };
+
+        let surface = Surface::new(Default::default());
+        assert_eq!(surface.in_flight_images_count(), 0);
+        assert!(!surface.has_pending_images());
+
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &MountItem::Create {
+                id: 10,
+                kind: ViewKind::Image,
+            },
+        );
+        let view = surface.view(10).unwrap();
+
+        let source = |uri: &str| ImageSource {
+            uri: uri.into(),
+            ..Default::default()
+        };
+
+        // 1. Unsized (0x0) view with a source defers and increments in_flight_images.
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/pending-deferred-a.svg")),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        assert_eq!(surface.in_flight_images_count(), 1);
+        assert!(surface.has_pending_images());
+
+        // 2. Clearing source while still 0x0 drops deferred_guard immediately -> 0.
+        set(
+            &surface,
+            &view,
+            None,
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        assert_eq!(surface.in_flight_images_count(), 0);
+        assert!(!surface.has_pending_images());
+
+        // 3. Laid-out view fetching a delayed local HTTP SVG stays pending while
+        //    in flight and drops cleanly to 0 on completion, replacement, error, and drop.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (started_tx, started_rx) = mpsc::channel::<String>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            for i in 0..2 {
+                if stop_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let mut drained = String::new();
+                loop {
+                    drained.clear();
+                    if reader.read_line(&mut drained).unwrap_or(0) == 0 || drained.trim().is_empty()
+                    {
+                        break;
+                    }
+                }
+                let _ = started_tx.send(line.clone());
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                if i == 0 {
+                    let body = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#0f0"/></svg>"##;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let pump_ui = || {
+            let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+            // SAFETY: dispatching messages posted to this test thread's queue.
+            unsafe {
+                while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                    &mut msg,
+                    None,
+                    0,
+                    0,
+                    windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+                )
+                .as_bool()
+                {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
+                    windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
+                }
+            }
+        };
+
+        view.state_mut().frame = Bounds::new(
+            nsh_core::Point::new(Points(0.0), Points(0.0)),
+            Size::new(Points(32.0), Points(32.0)),
+        );
+        let ok_url = format!("http://127.0.0.1:{port}/ok.svg");
+        set(
+            &surface,
+            &view,
+            Some(&source(&ok_url)),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        assert_eq!(surface.in_flight_images_count(), 1);
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("HTTP ok request started");
+        assert_eq!(surface.in_flight_images_count(), 1);
+        release_tx.send(()).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while surface.has_pending_images() && std::time::Instant::now() < deadline {
+            pump_ui();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(surface.in_flight_images_count(), 0);
+        assert!(view.state().image.as_ref().unwrap().image.is_some());
+
+        // 4. Failed (404) request also decrements cleanly back to 0.
+        let err_url = format!("http://127.0.0.1:{port}/missing.svg");
+        set(
+            &surface,
+            &view,
+            Some(&source(&err_url)),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        assert_eq!(surface.in_flight_images_count(), 1);
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("HTTP error request started");
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while surface.has_pending_images() && std::time::Instant::now() < deadline {
+            pump_ui();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(surface.in_flight_images_count(), 0);
+
+        // 5. Dropping a view while deferred decrements cleanly to 0 (never leaks).
+        {
+            let temp = NshView::new(11, ViewKind::Image);
+            set(
+                &surface,
+                &temp,
+                Some(&source("asset:/dropped-before-start.svg")),
+                ResizeMode::Contain,
+                &ImageOptions::default(),
+            );
+            assert_eq!(surface.in_flight_images_count(), 1);
+        }
+        assert_eq!(surface.in_flight_images_count(), 0);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn offscreen_picture_ignores_fade_ms() {
+        use nsh_core::{
+            ViewKind,
+            geometry::{Bounds, Points, Size},
+        };
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let surface = Surface::new(Default::default());
+        let root = NshView::new(1, ViewKind::View);
+        let img = NshView::new(2, ViewKind::Image);
+        let full = Bounds::new(
+            nsh_core::Point::new(Points(0.0), Points(0.0)),
+            Size::new(Points(32.0), Points(32.0)),
+        );
+        root.state_mut().frame = full;
+        img.state_mut().frame = full;
+        let mut state = ImageState::loaded_for_test(32, 32.0);
+        // Simulate a newly loaded image at the start of a 500ms fade-in (alpha = 0).
+        state.alpha = 0.0;
+        state.fade = Some(Fade {
+            start: None,
+            duration: 0.5,
+        });
+        img.state_mut().image = Some(state);
+        img.insert_before(&root, None);
+
+        let pixels = crate::render::picture_bgra(&surface, &root, 1.0, (0.0, 0.0), (32, 32))
+            .expect("offscreen picture capture");
+        let mid = (16 * 32 + 16) * 4;
+        assert_eq!(
+            &pixels[mid..mid + 4],
+            &[255, 255, 255, 255],
+            "offscreen picture must draw loaded image at alpha = 1.0 even while fade is active"
+        );
     }
 }

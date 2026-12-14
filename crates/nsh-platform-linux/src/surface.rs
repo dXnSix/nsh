@@ -240,6 +240,19 @@ impl MountSink for Sink {
 /// Called when the app reports a fatal error (development hosts show it).
 pub(crate) type ErrorHandler = Box<dyn Fn(&str)>;
 
+/// RAII guard for one pending `<Image>` load or deferred start on a [`Surface`].
+/// Dropping it decrements the surface's in-flight counter (saturating at 0).
+pub(crate) struct PendingImageGuard {
+    counter: Rc<Cell<usize>>,
+}
+
+impl Drop for PendingImageGuard {
+    fn drop(&mut self) {
+        let prev = self.counter.get();
+        self.counter.set(prev.saturating_sub(1));
+    }
+}
+
 /// One engine and its views.
 pub(crate) struct Surface {
     key: u64,
@@ -355,6 +368,9 @@ pub(crate) struct Surface {
     pub(crate) asset_base: RefCell<Option<crate::image::AssetBase>>,
     /// The disk cache of downloaded images ([`crate::image::set_disk_cache`]).
     pub(crate) image_cache: RefCell<Option<nsh_core::image::DiskCache>>,
+    /// Number of in-flight `<Image>` loads (including deferred 0x0 starts and
+    /// active source/placeholder loads) on this surface.
+    in_flight_images: Rc<Cell<usize>>,
     /// The roots the app's `<Image>` files are read under
     /// ([`nsh_engine::Engine::media_files`]).
     pub(crate) media_files: RefCell<Arc<nsh_core::access::MediaFiles>>,
@@ -476,6 +492,7 @@ impl Surface {
             audio: Default::default(),
             asset_base: RefCell::new(None),
             image_cache: RefCell::new(None),
+            in_flight_images: Rc::new(Cell::new(0)),
             media_files: RefCell::default(),
             access: RefCell::new(Arc::default()),
             native: Default::default(),
@@ -578,6 +595,20 @@ impl Surface {
     #[cfg(feature = "dev")]
     pub(crate) fn applied(&self) -> u64 {
         self.applied.get()
+    }
+
+    /// Tracks an in-flight `<Image>` load or deferred start on this surface
+    /// until the returned guard is dropped.
+    pub(crate) fn track_pending_image(&self) -> PendingImageGuard {
+        let counter = self.in_flight_images.clone();
+        counter.set(counter.get().saturating_add(1));
+        PendingImageGuard { counter }
+    }
+
+    /// Whether one or more `<Image>` loads are currently pending on this surface.
+    #[cfg(any(feature = "dev", test))]
+    pub(crate) fn has_pending_images(&self) -> bool {
+        self.in_flight_images.get() > 0
     }
 
     /// Whether a native animation runs: the graph's (not one looping

@@ -1143,9 +1143,19 @@ pub(crate) struct Load {
     ticket: Option<Ticket>,
     /// Its callback and progress listener.
     ids: (u64, u64),
+    /// Keeps `Surface::in_flight_images` incremented while an `<Image>` view
+    /// awaits this load.
+    pending: Option<crate::surface::PendingImageGuard>,
 }
 
 impl Load {
+    /// Marks this load as an in-flight `<Image>` view load counted by
+    /// [`Surface::has_pending_images`].
+    fn track(mut self, surface: &Surface) -> Self {
+        self.pending = Some(surface.track_pending_image());
+        self
+    }
+
     /// Lets it run to its end, callback included.
     fn detach(mut self) {
         if let Some(ticket) = self.ticket.take() {
@@ -1284,6 +1294,7 @@ fn fetch(
     Some(Load {
         ticket: Some(ticket),
         ids: (id, listener),
+        pending: None,
     })
 }
 
@@ -1684,6 +1695,8 @@ pub(crate) struct ImageState {
     placeholder_load: Option<Load>,
     /// Waiting for a size to decode at.
     pending: bool,
+    /// Keeps `Surface::in_flight_images` incremented while `pending` is true.
+    pending_guard: Option<crate::surface::PendingImageGuard>,
     /// The surface's key ([`Surface::with_key`]).
     surface: u64,
 }
@@ -1724,6 +1737,7 @@ pub(crate) fn set(
             image.placeholder_load = None;
             image.source = source.cloned();
             image.pending = image.source.is_some() || image.options.placeholder.is_some();
+            image.pending_guard = image.pending.then(|| surface.track_pending_image());
             s.decor_mut().set_image(None, 0.0);
             true
         }
@@ -1751,6 +1765,7 @@ pub(crate) fn filters_changed(view: &NshView) {
         image.generation += 1;
         image.load = None;
         image.pending = true;
+        image.pending_guard = Surface::with_key(image.surface).map(|s| s.track_pending_image());
     }
     resume(view);
 }
@@ -1824,7 +1839,7 @@ fn want(view: &NshView) -> (Want, Look) {
 /// Requests the view's image (and placeholder) at its current size.
 fn start(surface: &Rc<Surface>, view: &NshView) {
     let (want, look) = want(view);
-    let (generation, epoch, source, placeholder, events, id) = {
+    let (generation, epoch, source, placeholder, events, id, _prev_guard) = {
         let mut guard = view.state_mut();
         let s = &mut *guard;
         let (events, id) = (s.events, s.id);
@@ -1832,6 +1847,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             return;
         };
         image.pending = false;
+        let prev_guard = image.pending_guard.take();
         let placeholder = image
             .options
             .placeholder
@@ -1844,6 +1860,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             placeholder,
             events,
             id,
+            prev_guard,
         )
     };
     let weak = Weak::from_retained(&Retained::from(&**view as &ViewObj));
@@ -1901,7 +1918,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             if let Some(i) = view.state_mut().image.as_mut()
                 && i.generation == generation
             {
-                i.load = Some(load);
+                i.load = Some(load.track(surface));
             }
             if events.contains(EventKind::LoadStart) {
                 surface.event(id, EventKind::LoadStart, EventPayload::None);
@@ -1926,21 +1943,31 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
                 {
                     let mut guard = view.state_mut();
                     let s = &mut *guard;
-                    let Some(image) = s
-                        .image
-                        .as_mut()
-                        .filter(|i| i.placeholder_epoch == epoch && i.image.is_none())
+                    let Some(image) = s.image.as_mut().filter(|i| i.placeholder_epoch == epoch)
                     else {
                         return;
                     };
-                    image.placeholder_lease = lease;
                     image.placeholder_load = None;
+                    if image.image.is_some() {
+                        return;
+                    }
+                    image.placeholder_lease = lease;
                     let natural = natural(picture.natural, image.options.placeholder.as_ref());
                     s.decor_mut().set_image(Some((&picture, natural)), 0.0);
                 }
                 view.changed();
             }
-            Err(message) => log::warn!("image placeholder failed: {message}"),
+            Err(message) => {
+                if let Some(image) = view
+                    .state_mut()
+                    .image
+                    .as_mut()
+                    .filter(|i| i.placeholder_epoch == epoch)
+                {
+                    image.placeholder_load = None;
+                }
+                log::warn!("image placeholder failed: {message}");
+            }
         }
     };
     let load = fetch(
@@ -1957,7 +1984,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
         && let Some(i) = view.state_mut().image.as_mut()
         && i.placeholder_epoch == epoch
     {
-        i.placeholder_load = Some(load);
+        i.placeholder_load = Some(load.track(surface));
     }
 }
 
@@ -2035,7 +2062,7 @@ fn resized(surface: &Surface, view: &NshView) {
         && let Some(i) = view.state_mut().image.as_mut()
         && i.generation == generation
     {
-        i.load = Some(load);
+        i.load = Some(load.track(surface));
     }
 }
 

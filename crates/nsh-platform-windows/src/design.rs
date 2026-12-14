@@ -97,6 +97,33 @@ thread_local! {
     static HELD: Cell<u8> = const { Cell::new(0) };
     /// Whether a one-shot retired-swap-chain GC timer is currently armed.
     static RETIRED_GC_SCHEDULED: Cell<bool> = const { Cell::new(false) };
+    /// Optional test trace recording live-activation sync steps in order.
+    #[cfg(test)]
+    static LIVE_SYNC_TRACE: RefCell<Option<Vec<&'static str>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn record_live_sync_step(step: &'static str) {
+    LIVE_SYNC_TRACE.with_borrow_mut(|trace| {
+        if let Some(steps) = trace.as_mut() {
+            steps.push(step);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn set_live_sync_trace(trace: Option<Vec<&'static str>>) -> Option<Vec<&'static str>> {
+    LIVE_SYNC_TRACE.with_borrow_mut(|slot| std::mem::replace(slot, trace))
+}
+
+#[cfg(test)]
+pub(crate) fn set_active_for_test(active: bool) -> bool {
+    ACTIVE.replace(active)
+}
+
+#[cfg(test)]
+pub(crate) fn set_window_live_for_test(id: &str, active: bool) {
+    set_window_live(id, active);
 }
 
 /// Thread-safe mirror of HWNDs currently in [`LIVE_WINDOWS`], read by the
@@ -466,6 +493,8 @@ type Shown = (
 /// cropped/scaled live viewport currently presented, and any open
 /// `beyond_root` overlay popups.
 fn tick() {
+    #[cfg(test)]
+    record_live_sync_step("report");
     let mut shown: Vec<Shown> = Vec::new();
     let named: Vec<(String, NodeId)> =
         NAMED.with_borrow(|named| named.iter().map(|(k, v)| (k.clone(), *v)).collect());
@@ -553,11 +582,16 @@ fn set_window_live(id: &str, active: bool) {
         LIVE_WINDOWS.with_borrow_mut(|live| {
             live.insert(id.to_owned());
         });
-        if let Some((surface, root)) = find(id) {
+        let reported = if let Some((surface, root)) = find(id) {
             if let Some(hwnd) = crate::app_window::hwnd_of(&surface, root) {
                 set_hwnd_live(hwnd, true);
             }
-            crate::app_window::activate_design_live(&surface, root);
+            crate::app_window::activate_design_live(&surface, root)
+        } else {
+            false
+        };
+        if !reported {
+            tick();
         }
     } else {
         LIVE_WINDOWS.with_borrow_mut(|live| {
@@ -569,8 +603,8 @@ fn set_window_live(id: &str, active: bool) {
             }
             crate::app_window::deactivate_design_live(&surface, root);
         }
+        tick();
     }
-    tick();
 }
 
 pub(crate) fn input(message: &Value) {

@@ -1145,6 +1145,10 @@ fn release_owner(surface: &Surface, window: &AppWindow) {
 /// The first frame was drawn (or did not come in time): the window shows,
 /// in the mode it opens in.
 fn first_show(surface: &Rc<Surface>, window: &Rc<AppWindow>) {
+    first_show_inner(surface, window, true);
+}
+
+fn first_show_inner(surface: &Rc<Surface>, window: &Rc<AppWindow>, report_design: bool) {
     // SAFETY: the timer of this window, if it runs.
     let _ = unsafe { KillTimer(Some(window.hwnd), SHOW_TIMER) };
     let ShowState::Waiting { focus } = window.show_state.get() else {
@@ -1181,7 +1185,7 @@ fn first_show(surface: &Rc<Surface>, window: &Rc<AppWindow>) {
     if crate::design::active() && !crate::design::is_node_live(window.id) {
         crate::gfx::set_cloaked(window.hwnd, true);
     }
-    paint(surface, window);
+    paint_with_report(surface, window, report_design);
     let focus = matches!(
         window.show_state.replace(ShowState::Opened),
         ShowState::Opening { focus: true }
@@ -1552,12 +1556,13 @@ pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, mut rect: RECT, 
 }
 
 /// Uncloaks `MOUNT_WINDOW` for live interactive compositing, synchronously
-/// paints and commits its shared DirectComposition surface at the current
-/// mounted size, and wakes the frame ticker if animations are running.
+/// paints Frame 1, flushes and waits for DirectComposition commit completion,
+/// then reports the ready shared surface handle once to the design tool.
+/// Returns `true` when the window existed and was reported.
 #[cfg(feature = "dev")]
-pub(crate) fn activate_design_live(surface: &Rc<Surface>, id: NodeId) {
+pub(crate) fn activate_design_live(surface: &Rc<Surface>, id: NodeId) -> bool {
     let Some(window) = get(surface, id) else {
-        return;
+        return false;
     };
     if window.composition.borrow().is_none() {
         match crate::compose::Composition::new(window.hwnd) {
@@ -1566,7 +1571,7 @@ pub(crate) fn activate_design_live(surface: &Rc<Surface>, id: NodeId) {
         }
     }
     if !window.is_opened() && !window.closed.get() && !window.hidden.get() {
-        first_show(surface, &window);
+        first_show_inner(surface, &window, false);
     }
     // Show the HWND (`SW_SHOWNOACTIVATE`) strictly while live and uncloak it.
     crate::window::show(window.hwnd);
@@ -1581,12 +1586,14 @@ pub(crate) fn activate_design_live(surface: &Rc<Surface>, id: NodeId) {
     }
     surface.drain();
     window.damage.whole();
-    paint(surface, &window);
+    paint_with_report(surface, &window, false);
     if let Some(composition) = window.composition.borrow().clone() {
-        composition.commit();
+        composition.commit_and_wait();
     }
+    crate::design::report_now();
     crate::window::wake_ticker(surface.hwnd());
     surface.ensure_ticking();
+    true
 }
 
 /// Re-cloaks and hides `MOUNT_WINDOW` (`WS_VISIBLE == 0`) when leaving live
@@ -1646,6 +1653,12 @@ fn retry_timer_fired(surface: &Rc<Surface>, window: &AppWindow) {
 
 /// Draws `window` (`WM_PAINT`, and at once when resized).
 fn paint(surface: &Rc<Surface>, window: &AppWindow) {
+    paint_with_report(surface, window, true);
+}
+
+fn paint_with_report(surface: &Rc<Surface>, window: &AppWindow, report_design: bool) {
+    #[cfg(not(feature = "dev"))]
+    let _ = report_design;
     if window.painting.get() {
         return;
     }
@@ -1782,7 +1795,14 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
                     .as_ref()
                     .and_then(|s| s.shared_handle());
                 let shared_changed = now_shared != prev_shared && now_shared.is_some();
-                if (vp_changed || scale_changed || shared_changed) && crate::design::active() {
+                if report_design
+                    && (vp_changed || scale_changed || shared_changed)
+                    && crate::design::active()
+                {
+                    if shared_changed && let Some(composition) = window.composition.borrow().clone()
+                    {
+                        composition.commit_and_wait();
+                    }
                     crate::design::report_now();
                 }
             }
@@ -4251,5 +4271,80 @@ mod tests {
             resolve_ordered_windows_back_to_front(&[], &ours),
             vec![ROOT_ID, 2, 3, 4]
         );
+    }
+
+    #[cfg(feature = "dev")]
+    #[test]
+    fn activate_design_live_presents_commits_and_reports_once_in_order() {
+        struct DesignStateGuard {
+            prev_active: bool,
+            prev_trace: Option<Vec<&'static str>>,
+        }
+        impl Drop for DesignStateGuard {
+            fn drop(&mut self) {
+                crate::design::set_live_sync_trace(self.prev_trace.take());
+                crate::design::set_active_for_test(self.prev_active);
+            }
+        }
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let sec_hwnd = open_test_window(surface, 198, None);
+        let sec = get(surface, 198).expect("test app window");
+        sec.show_state.set(ShowState::Opened);
+        sec.positioned.set(true);
+        sec.pixels.set((120, 80));
+        sec.view.state_mut().frame = Bounds::new(
+            nsh_core::Point::new(Points(0.0), Points(0.0)),
+            Size::new(Points(120.0), Points(80.0)),
+        );
+
+        let _guard = DesignStateGuard {
+            prev_active: crate::design::set_active_for_test(true),
+            prev_trace: crate::design::set_live_sync_trace(Some(Vec::new())),
+        };
+        crate::design::name_window("mounted-sync-test", 198, sec_hwnd);
+
+        // Activate live compositing: must synchronously present Frame 1
+        // immediately + flush, wait for DirectComposition commit completion,
+        // and emit a single report strictly afterwards.
+        crate::design::set_window_live_for_test("mounted-sync-test", true);
+        let steps = crate::design::set_live_sync_trace(Some(Vec::new())).unwrap_or_default();
+        assert_eq!(
+            steps,
+            vec!["present_immediate_flush", "commit_and_wait", "report"],
+            "activate_design_live must present+flush, commit_and_wait, then report once"
+        );
+        {
+            let swap = sec.swap.borrow();
+            let chain = swap
+                .as_ref()
+                .expect("shared swap chain created on activation");
+            assert!(chain.shows_a_frame(), "Frame 1 must be presented");
+            assert!(
+                chain.shared_handle().is_some(),
+                "shared surface handle must exist before report"
+            );
+        }
+
+        // Deactivating tears down the shared swap chain and reports once.
+        crate::design::set_window_live_for_test("mounted-sync-test", false);
+        let deactivate_steps = crate::design::set_live_sync_trace(None).unwrap_or_default();
+        assert!(
+            sec.swap.borrow().is_none(),
+            "deactivate_design_live must detach and retire the shared swap chain"
+        );
+        assert_eq!(
+            deactivate_steps,
+            vec!["report"],
+            "deactivate_design_live must report once"
+        );
+
+        close_all(surface);
+        // SAFETY: destroying the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
 }
