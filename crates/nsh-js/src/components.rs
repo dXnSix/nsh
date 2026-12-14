@@ -2107,4 +2107,181 @@ mount(() => component(ProbeSlot, {
             );
         }
     }
+
+    #[test]
+    fn nested_theme_scope_inside_stage_drawn_inherits_outer_accent() {
+        use nsh_core::{
+            color::rgb,
+            element::{
+                ResolvedTokens, ScopeTokenResolver, ThemeScope, Token, set_scope_token_resolver,
+            },
+        };
+        use std::sync::{Arc, Mutex};
+
+        // Mimics ThinScopeTokenResolver: looks up `base` by Arc::ptr_eq in a cache!
+        struct CachingScopeResolver {
+            entries: Mutex<Vec<(Arc<ResolvedTokens>, Vec<(String, String)>)>>,
+            calls: Mutex<Vec<Vec<(String, String)>>>,
+        }
+
+        impl ScopeTokenResolver for CachingScopeResolver {
+            fn resolve_scope(
+                &self,
+                base: &Arc<ResolvedTokens>,
+                modifiers: &[(String, String)],
+            ) -> Arc<ResolvedTokens> {
+                let mut entries = self.entries.lock().unwrap();
+                let mut merged = entries
+                    .iter()
+                    .find(|(arc, _)| Arc::ptr_eq(arc, base))
+                    .map(|(_, sel)| sel.clone())
+                    .unwrap_or_default();
+                for (k, v) in modifiers {
+                    if let Some(pos) = merged.iter().position(|(mk, _)| mk == k) {
+                        merged[pos].1 = v.clone();
+                    } else {
+                        merged.push((k.clone(), v.clone()));
+                    }
+                }
+                self.calls.lock().unwrap().push(merged.clone());
+                let mut next = ResolvedTokens::new();
+                next.insert("brand.accent", Token::Color(rgb(0x1db954).into()));
+                next.insert("spacing.unit", Token::Number(4.0));
+                for (k, v) in &merged {
+                    if k == "accent" && v == "wrappedViolet" {
+                        next.insert("brand.accent", Token::Color(rgb(0x8b5cf6).into()));
+                    } else if k == "density" && v == "desktop" {
+                        next.insert("spacing.unit", Token::Number(8.0));
+                    }
+                }
+                let arc = Arc::new(next);
+                entries.push((Arc::clone(&arc), merged));
+                arc
+            }
+        }
+
+        let resolver = Arc::new(CachingScopeResolver {
+            entries: Mutex::new(Vec::new()),
+            calls: Mutex::new(Vec::new()),
+        });
+        set_scope_token_resolver(Some(resolver.clone()));
+
+        let mut base = ResolvedTokens::new();
+        base.insert("brand.accent", Token::Color(rgb(0x1db954).into()));
+        base.insert("spacing.unit", Token::Number(4.0));
+        let base = Arc::new(base);
+
+        let mut registry = Registry::ui_set("test/theme");
+        registry.register::<ThemeScope>();
+        use nsh_core::element::CallCx;
+        #[nsh_core::prelude::module]
+        pub(crate) struct FakeDrawn;
+        #[nsh_core::prelude::module(flat)]
+        impl FakeDrawn {
+            pub(crate) fn touch_owner(cx: CallCx) {
+                cx.with_owner(|| {
+                    let _ = nsh_core::element::use_context::<u32>();
+                });
+            }
+            pub(crate) fn provide_service(cx: CallCx) {
+                cx.with_owner(|| {
+                    nsh_core::element::provide_context(42u32);
+                });
+            }
+        }
+        registry.module::<FakeDrawn>();
+
+        let mut core = Core::new(ApproxTextEngine, size(px(1440.0), px(900.0)));
+        core.set_components(registry.clone());
+        core.set_tokens(Arc::clone(&base));
+
+        let host = Host::with_options(HostOptions {
+            ui_sets: vec![registry],
+            ..HostOptions::default()
+        })
+        .unwrap();
+        host.set_rust_runtime(Some(core.runtime_handle()));
+        host.set_tokens(Arc::clone(&base));
+
+        host.eval_source(
+            r#"
+import { component, element, prop, insert, cond } from "nsh:rt";
+import { mount, signal, computed } from "nsh";
+import { ThemeScope, touchOwner, provideService } from "test/theme";
+
+const accent = signal("spotifyGreen");
+const width = signal(1440);
+globalThis.__setAccent = (a) => accent.set(a);
+
+function ResponsiveThemeScope(props) {
+    // Mimics createMediaMatcher -> useMediaSize() calling a Rust hook under the component owner!
+    touchOwner();
+    const eff = computed(() => width() >= 768 ? { density: "desktop" } : { density: "touch" });
+    return component(ThemeScope, {
+        get modifiers() { return eff(); },
+        get children() { return props.children; },
+    });
+}
+
+function SpotifyShell() {
+    // Mimics useViewModel() calling useServices() under component owner!
+    touchOwner();
+    const renderTree = () => ResponsiveThemeScope({
+        get children() {
+            const leaf = element("view");
+            prop(leaf, "testID", "brand-mark");
+            prop(leaf, "class", "bg-(--brand.accent)");
+            return leaf;
+        },
+    });
+    return cond(() => false, () => renderTree(), () => renderTree());
+}
+
+mount(() => {
+    const outer = element("view");
+    insert(outer, () => {
+        const a = accent();
+        // Mimics <Drawn> calling provideServices() BEFORE wrapThemeScope
+        provideService();
+        if (a === "spotifyGreen") return SpotifyShell();
+        return component(ThemeScope, {
+            modifiers: { accent: a },
+            get children() {
+                return SpotifyShell();
+            },
+        });
+    });
+    return outer;
+});
+"#,
+        )
+        .unwrap();
+
+        drain_into_core(&host, &mut core);
+        resolver.calls.lock().unwrap().clear();
+        host.eval_script("switch", r#"globalThis.__setAccent("wrappedViolet"); true"#)
+            .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let ops_dbg: Vec<String> = ops.iter().map(|o| format!("{o:?}")).collect();
+        for op in ops {
+            core.apply(op).expect("apply op");
+        }
+        let _batch = core.commit();
+        let calls = resolver.calls.lock().unwrap().clone();
+        set_scope_token_resolver(None);
+        assert!(
+            calls.iter().any(|c| {
+                c.contains(&("accent".to_owned(), "wrappedViolet".to_owned()))
+                    && c.contains(&("density".to_owned(), "desktop".to_owned()))
+            }),
+            "nested ThemeScope must resolve with both outer accent and inner density: calls={calls:?}, ops={ops_dbg:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| { c.len() == 1 && c[0] == ("density".to_owned(), "desktop".to_owned()) }),
+            "nested ThemeScope must never drop outer accent and resolve density alone: calls={calls:?}"
+        );
+    }
 }

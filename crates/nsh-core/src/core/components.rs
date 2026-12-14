@@ -3747,7 +3747,8 @@ impl<M: TextEngine> Core<M> {
 
     /// Whether `host` is a component that runs once, made by JS (no owner
     /// placed it) or passed by a view as a nested component's content
-    /// (`joined`), whose view is not made yet, out of the tree: the view
+    /// (`joined`), whose view is not made yet, out of the tree — or whose
+    /// ancestor component in the tree has not rendered its view yet: the view
     /// that places it gives its context.
     fn waits_for_tree(&self, host: NodeId) -> bool {
         let Some(inst) = self.components.instances.get(&host) else {
@@ -3756,9 +3757,35 @@ impl<M: TextEngine> Core<M> {
         let Inner::Component(inner) = &inst.inner else {
             return false;
         };
-        inst.root.is_none()
-            && (inst.joined || !inner.failure_owner().is_live())
-            && !self.id_in_tree(host)
+        if inst.root.is_some() {
+            return false;
+        }
+        if self.has_unrendered_ancestor(host) {
+            return true;
+        }
+        (inst.joined || !inner.failure_owner().is_live()) && !self.id_in_tree(host)
+    }
+
+    /// Whether any component above `host` in the node tree has not rendered
+    /// its view yet (`inst.root.is_none()`), so `host` must wait to inherit
+    /// its context.
+    fn has_unrendered_ancestor(&self, host: NodeId) -> bool {
+        let mut key = self.key(host).ok();
+        while let Some(k) = key {
+            let parent = self.nodes[k as usize].parent;
+            if parent == NO_KEY {
+                break;
+            }
+            key = Some(parent);
+            let id = self.base_of(self.nodes[parent as usize].id);
+            if let Some(inst) = self.components.instances.get(&id)
+                && matches!(inst.inner, Inner::Component(_))
+                && inst.root.is_none()
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether node `id` is in the root's tree.
@@ -3826,7 +3853,7 @@ impl<M: TextEngine> Core<M> {
             if !self.components.instances.contains_key(&host) {
                 continue;
             }
-            if self.id_in_tree(host) {
+            if self.id_in_tree(host) && !self.has_unrendered_ancestor(host) {
                 self.components.mark(host);
                 woke = true;
             } else {
