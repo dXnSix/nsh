@@ -317,7 +317,7 @@ fn make_window(
             rect,
             style,
             focusable,
-            false,
+            design_keep_size(),
             in_background(mtm),
             false,
         )
@@ -352,6 +352,20 @@ pub(crate) fn new_window(
         ]
     };
     Retained::into_super(window)
+}
+
+/// Whether newly opened `NshWindow`s keep their requested content size
+/// unconstrained by the display's visible frame (prevents AppKit from clamping
+/// tall design roots such as `1440×1024` on smaller laptop screens).
+fn design_keep_size() -> bool {
+    #[cfg(feature = "dev")]
+    {
+        crate::design::active()
+    }
+    #[cfg(not(feature = "dev"))]
+    {
+        false
+    }
 }
 
 /// Sets whether `window` may become key, when it is one of NSH's.
@@ -2423,6 +2437,66 @@ fn show(surface: &Surface, id: NodeId, window: &NSWindow, focus: bool) {
     with_target_watch(surface, id, |watch| {
         crate::window_state::shown(watch, window)
     });
+}
+
+/// Candidate app window considered when the Dock icon is clicked with no
+/// visible app windows (`applicationShouldHandleReopen:hasVisibleWindows:`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReopenCandidate<Id> {
+    id: Id,
+    is_normal: bool,
+    minimized: bool,
+    hidden_with_parent: bool,
+    opened: u64,
+}
+
+/// Orders minimized app windows back-to-front for Dock reopen restoration so
+/// non-normal windows restore first and the oldest normal window restores last
+/// to receive key focus. Hidden/ordered-out windows and children hidden with a
+/// miniaturized parent are skipped (`parent_deminiaturized` restores them once
+/// their parent deminiaturizes).
+fn reopen_restore_order<Id: Copy>(candidates: &[ReopenCandidate<Id>]) -> Vec<Id> {
+    let mut minimized: Vec<ReopenCandidate<Id>> = candidates
+        .iter()
+        .copied()
+        .filter(|c| c.minimized && !c.hidden_with_parent)
+        .collect();
+    minimized.sort_by_key(|c| (c.is_normal, std::cmp::Reverse(c.opened)));
+    minimized.into_iter().map(|c| c.id).collect()
+}
+
+/// Restores minimized app windows in `surface.windows` when the Dock icon is
+/// clicked with no visible app windows. Never reveals the hidden `ROOT_ID` host
+/// window or any ordered-out/hidden window.
+pub(crate) fn restore_minimized(surface: &Surface) {
+    let targets: Vec<(NodeId, Retained<NSWindow>, bool)> = {
+        let Ok(windows) = surface.windows.try_borrow() else {
+            return;
+        };
+        let candidates: Vec<ReopenCandidate<NodeId>> = windows
+            .iter()
+            .filter(|(id, _)| **id != ROOT_ID)
+            .map(|(&id, w)| ReopenCandidate {
+                id,
+                is_normal: w.kind == WindowKind::Normal,
+                minimized: w.window.isMiniaturized(),
+                hidden_with_parent: w.hidden_with_parent.get(),
+                opened: w.opened,
+            })
+            .collect();
+        reopen_restore_order(&candidates)
+            .into_iter()
+            .filter_map(|id| {
+                let w = windows.get(&id)?;
+                Some((id, w.window.clone(), w.held.activate.get()))
+            })
+            .collect()
+    };
+    let last = targets.len().saturating_sub(1);
+    for (index, (id, window, activate)) in targets.into_iter().enumerate() {
+        let make_key = index == last && window.canBecomeKeyWindow();
+        order_front(surface, id, &window, activate, make_key, true);
+    }
 }
 
 /// Whether a minimized key-capable window needs its restore and key steps
@@ -4767,5 +4841,45 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn design_keep_size_follows_design_mode_state() {
+        // Outside design mode, windows keep standard AppKit screen constraints.
+        assert!(!design_keep_size());
+    }
+
+    #[test]
+    fn reopen_restore_order_deminiaturizes_minimized_windows_and_skips_hidden() {
+        let win = |id, is_normal, minimized, hidden_with_parent, opened| ReopenCandidate {
+            id,
+            is_normal,
+            minimized,
+            hidden_with_parent,
+            opened,
+        };
+
+        // Ordered-out / hidden windows are never restored on Dock reopen.
+        assert_eq!(
+            reopen_restore_order(&[
+                win("hidden-main", true, false, false, 1),
+                win("hidden-dialog", false, false, false, 2),
+                win("hidden-with-parent", false, true, true, 3),
+            ]),
+            Vec::<&str>::new()
+        );
+
+        // Minimized windows restore back-to-front with the oldest normal window
+        // last so it becomes frontmost and key; non-minimized/hidden ones stay untouched.
+        assert_eq!(
+            reopen_restore_order(&[
+                win("main", true, true, false, 1),
+                win("hidden-palette", false, false, false, 2),
+                win("settings", true, true, false, 3),
+                win("tool", false, true, false, 4),
+                win("child-hidden", false, true, true, 5),
+            ]),
+            vec!["tool", "settings", "main"]
+        );
     }
 }

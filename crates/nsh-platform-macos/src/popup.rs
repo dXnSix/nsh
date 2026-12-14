@@ -932,6 +932,10 @@ impl PopupHost {
                 initWithFrame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0))
             ]
         };
+        #[cfg(feature = "dev")]
+        if crate::design::active() {
+            return host;
+        }
         // Moves, enters and exits over the panel, as over the root view.
         let options = NSTrackingAreaOptions::MouseMoved
             | NSTrackingAreaOptions::MouseEnteredAndExited
