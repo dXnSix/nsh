@@ -878,7 +878,7 @@ impl Window {
     /// Opens where the user left it: the core keeps its placement under its
     /// id and fits it on the displays there are when it opens again.
     pub fn restore_bounds(mut self, restore: bool) -> Self {
-        self.options.restore_bounds = restore;
+        self.options.restore_bounds = Some(restore);
         self
     }
 

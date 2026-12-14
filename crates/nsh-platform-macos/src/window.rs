@@ -2232,6 +2232,20 @@ fn schedule_requests(surface: &Surface) {
     });
 }
 
+thread_local! {
+    /// True while [`apply_waiting`] is executing the front entry of
+    /// `surface.window_requests`, so [`flush_waiting_for`] leaves index 0 alone.
+    static APPLYING_WAITING: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ApplyingWaitingGuard(bool);
+
+impl Drop for ApplyingWaitingGuard {
+    fn drop(&mut self) {
+        APPLYING_WAITING.with(|flag| flag.set(self.0));
+    }
+}
+
 /// Applies the waiting requests in order. Each stays first in line while it
 /// applies, so a request asked for meanwhile (a batch applied in its
 /// animation's run loop) waits behind it.
@@ -2244,8 +2258,51 @@ fn apply_waiting(surface: &Rc<Surface>) {
         let Some((id, request)) = surface.window_requests.borrow().front().cloned() else {
             return;
         };
+        let prev = APPLYING_WAITING.with(|flag| flag.replace(true));
+        let _guard = ApplyingWaitingGuard(prev);
         apply_request(surface, id, &request);
+        drop(_guard);
         surface.window_requests.borrow_mut().pop_front();
+    }
+}
+
+/// Synchronously applies any queued requests for hidden window `id` (such as
+/// mount-time `SetPlacement` or `SetMode` deferred by [`leaves_batch`]) while
+/// it is still in `Showing::Waiting`, before [`first_frame`] calls
+/// [`order_front`].
+fn flush_waiting_for(surface: &Surface, id: NodeId) {
+    if surface.mounter.try_borrow_mut().is_err() {
+        return;
+    }
+    let Some(surface_rc) = Surface::with_key(surface.key()) else {
+        return;
+    };
+    loop {
+        let still_waiting = surface.windows.try_borrow().is_ok_and(|windows| {
+            windows
+                .get(&id)
+                .is_some_and(|w| matches!(w.showing.get(), Showing::Waiting(_)))
+        });
+        if !still_waiting {
+            break;
+        }
+        let start = usize::from(APPLYING_WAITING.with(Cell::get));
+        let next = {
+            let Ok(mut waiting) = surface.window_requests.try_borrow_mut() else {
+                break;
+            };
+            waiting
+                .iter()
+                .enumerate()
+                .skip(start)
+                .find(|(_, (req_id, _))| *req_id == id)
+                .map(|(idx, _)| idx)
+                .and_then(|idx| waiting.remove(idx))
+        };
+        let Some((_, req)) = next else {
+            break;
+        };
+        apply_request(&surface_rc, id, &req);
     }
 }
 
@@ -2941,6 +2998,18 @@ fn opening_position(
 /// once one laid out at their size is in.
 pub(crate) fn batch_applied(surface: &Surface) {
     crate::box_none::batch_applied(surface);
+    let waiting_ids: Vec<NodeId> = {
+        let Ok(windows) = surface.windows.try_borrow() else {
+            return;
+        };
+        windows
+            .iter()
+            .filter_map(|(id, w)| matches!(w.showing.get(), Showing::Waiting(_)).then_some(*id))
+            .collect()
+    };
+    for id in waiting_ids {
+        flush_waiting_for(surface, id);
+    }
     let ready: Vec<NodeId> = {
         let Ok(windows) = surface.windows.try_borrow() else {
             return;
@@ -2987,6 +3056,7 @@ pub(crate) fn laid_out(surface: &Surface, id: NodeId, size: Size<Points>) {
 /// Window `id` has its first frame (or waited long enough): it shows, in
 /// the mode it opens in.
 fn first_frame(surface: &Surface, id: NodeId) {
+    flush_waiting_for(surface, id);
     let Some((window, activate, focus, owned_parent)) =
         surface.windows.try_borrow().ok().and_then(|windows| {
             let w = windows.get(&id)?;
@@ -3501,6 +3571,7 @@ fn close_press(surface: &Rc<Surface>, id: NodeId, window: &NSWindow) -> bool {
         return main_close_press(surface, reason);
     }
     let close = with_held(surface, id, |h| h.close_on_press.get()).unwrap_or(true);
+    crate::window_state::flush_settle(surface, Target::Own(id));
     send(surface, id, WindowEvent::ClosePress { reason });
     if close {
         dismiss(surface, id, WindowCloseCause::ClosePress);
@@ -3667,6 +3738,7 @@ fn resigned_key(surface: &Surface, blur: PendingBlur) {
 /// owns close. Whether it had one.
 pub(crate) fn removed(surface: &Surface, view: &NshView) -> bool {
     let id = view.id();
+    crate::window_state::flush_settle(surface, Target::Own(id));
     let Some(w) = surface.windows.borrow_mut().remove(&id) else {
         return false;
     };
@@ -3695,6 +3767,10 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) -> bool {
 /// windows go with it.
 pub(crate) fn close_all(surface: &Surface) {
     crate::popup::clear(surface);
+    let ids: Vec<NodeId> = surface.windows.borrow().keys().copied().collect();
+    for id in ids {
+        crate::window_state::flush_settle(surface, Target::Own(id));
+    }
     let windows: Vec<(NodeId, AppWindow)> = surface.windows.borrow_mut().drain().collect();
     for (id, w) in windows {
         dock::set(surface.key(), id, None);
@@ -3990,6 +4066,14 @@ define_class!(
                     resigned_key(&surface, blur);
                 }
             });
+        }
+
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _notification: &objc2_foundation::NSNotification) {
+            let (key, id) = *self.ivars();
+            if let Some(surface) = Surface::with_key(key) {
+                crate::window_state::flush_settle(&surface, Target::Own(id));
+            }
         }
     }
 );

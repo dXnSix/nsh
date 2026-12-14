@@ -38621,7 +38621,7 @@ mod rust_windows {
         use crate::desktop::{MainWindowOptions, WindowMode, WindowPlacement, WindowState};
         let mut c = core();
         c.set_main_window(&MainWindowOptions {
-            restore_bounds: true,
+            restore_bounds: Some(true),
             ..Default::default()
         });
         let bounds =
@@ -38668,7 +38668,7 @@ mod rust_windows {
         // placement of the last run stays.
         report(&mut c, state(0.0, WindowMode::Normal, false));
         c.set_main_window(&MainWindowOptions {
-            restore_bounds: true,
+            restore_bounds: Some(true),
             ..Default::default()
         });
         report(&mut c, state(10.0, WindowMode::Normal, false));
@@ -38688,12 +38688,222 @@ mod rust_windows {
         // under its own id.
         let mut c = core();
         c.set_main_window(&MainWindowOptions {
-            restore_bounds: true,
+            restore_bounds: Some(true),
             ..Default::default()
         });
         let hidden = state(80.0, WindowMode::Normal, false);
         report(&mut c, hidden);
         assert_eq!(kept(&c), None);
+    }
+
+    #[test]
+    fn first_window_defaults_restore_bounds_on_with_opt_out_and_secondary_defaults_off() {
+        use crate::desktop::{
+            DesktopCommand, MainWindowOptions, OpenWindow, WindowMode, WindowPlacement,
+        };
+        let saved_main = WindowPlacement::new(
+            WindowMode::Maximized,
+            crate::geometry::Bounds::new(point(px(120.0), px(90.0)), size(px(900.0), px(640.0))),
+        );
+        let saved_secondary = WindowPlacement::new(
+            WindowMode::Normal,
+            crate::geometry::Bounds::new(point(px(200.0), px(150.0)), size(px(500.0), px(400.0))),
+        );
+
+        let seed = |c: &Core<FakeEngine>| {
+            let _entered = c.components.runtime.enter();
+            let _ = crate::storage::Storage::set_item(
+                "nsh.window:main",
+                serde_json::to_string(&saved_main).unwrap(),
+            );
+            let _ = crate::storage::Storage::set_item(
+                "nsh.window:secondary",
+                serde_json::to_string(&saved_secondary).unwrap(),
+            );
+        };
+        let open_win = |c: &mut Core<FakeEngine>,
+                        id: NodeId,
+                        key: &str,
+                        restore_bounds: Option<bool>|
+         -> OpenWindow {
+            let mut open = OpenWindow::default();
+            open.options.id = key.into();
+            open.options.restore_bounds = restore_bounds;
+            c.apply(Op::Create {
+                id,
+                tag: Tag::Modal,
+            })
+            .unwrap();
+            c.apply(Op::Insert {
+                parent: crate::ROOT_ID,
+                child: id,
+                before: None,
+            })
+            .unwrap();
+            c.apply(Op::Command {
+                id,
+                command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+            })
+            .unwrap();
+            let batch = c.commit().unwrap();
+            batch
+                .items
+                .into_iter()
+                .find_map(|item| match item {
+                    MountItem::Command {
+                        id: cmd_id,
+                        command: Command::Desktop(cmd),
+                    } if cmd_id == id => match *cmd {
+                        DesktopCommand::OpenWindow(open) => Some(*open),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("OpenWindow command")
+        };
+
+        // 1. First window with omitted restoreBounds defaults to on; secondary defaults to off.
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::Windows,
+            ..Default::default()
+        });
+        seed(&c);
+        let first = open_win(&mut c, 2, "main", None);
+        assert_eq!(first.options.restore_bounds, Some(true));
+        assert_eq!(first.placement, Some(saved_main));
+        let second = open_win(&mut c, 3, "secondary", None);
+        assert_eq!(second.options.restore_bounds, Some(false));
+        assert_eq!(second.placement, None);
+        // Secondary explicitly opting in still restores.
+        let third = open_win(&mut c, 4, "secondary", Some(true));
+        assert_eq!(third.options.restore_bounds, Some(true));
+        assert_eq!(third.placement, Some(saved_secondary));
+
+        // 2. First window explicitly passing restoreBounds=false opts out.
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::Windows,
+            ..Default::default()
+        });
+        seed(&c);
+        let opted_out = open_win(&mut c, 2, "main", Some(false));
+        assert_eq!(opted_out.options.restore_bounds, Some(false));
+        assert_eq!(opted_out.placement, None);
+
+        // 3. nsh.json `"window": { "restoreBounds": false }` opts out first window unless overridden.
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::Windows,
+            ..Default::default()
+        });
+        c.set_main_window(&MainWindowOptions {
+            restore_bounds: Some(false),
+            ..Default::default()
+        });
+        seed(&c);
+        let from_config = open_win(&mut c, 2, "main", None);
+        assert_eq!(from_config.options.restore_bounds, Some(false));
+        assert_eq!(from_config.placement, None);
+
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::Windows,
+            ..Default::default()
+        });
+        c.set_main_window(&MainWindowOptions {
+            restore_bounds: Some(false),
+            ..Default::default()
+        });
+        seed(&c);
+        let overridden = open_win(&mut c, 2, "main", Some(true));
+        assert_eq!(overridden.options.restore_bounds, Some(true));
+        assert_eq!(overridden.placement, Some(saved_main));
+    }
+
+    #[test]
+    fn explicit_window_keep_placement_ignores_pre_first_show_and_minimized() {
+        use crate::desktop::{
+            DesktopCommand, OpenWindow, WindowEvent, WindowMode, WindowPlacement, WindowState,
+        };
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::Windows,
+            ..Default::default()
+        });
+        let saved = WindowPlacement::new(
+            WindowMode::Maximized,
+            crate::geometry::Bounds::new(point(px(80.0), px(70.0)), size(px(1024.0), px(768.0))),
+        );
+        {
+            let _entered = c.components.runtime.enter();
+            let _ = crate::storage::Storage::set_item(
+                "nsh.window:main",
+                serde_json::to_string(&saved).unwrap(),
+            );
+        }
+        let mut open = OpenWindow::default();
+        open.options.id = "main".into();
+        c.apply(Op::Create {
+            id: 2,
+            tag: Tag::Modal,
+        })
+        .unwrap();
+        c.apply(Op::Insert {
+            parent: crate::ROOT_ID,
+            child: 2,
+            before: None,
+        })
+        .unwrap();
+        c.apply(Op::Command {
+            id: 2,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        })
+        .unwrap();
+        let _ = c.commit().unwrap();
+
+        let kept = |c: &Core<FakeEngine>| {
+            let _entered = c.components.runtime.enter();
+            crate::storage::Storage::get_item("nsh.window:main")
+                .map(|json| serde_json::from_str::<WindowPlacement>(&json).unwrap())
+        };
+        let make_state = |x: f32, mode: WindowMode, visible: bool, minimized: bool| {
+            let bounds =
+                crate::geometry::Bounds::new(point(px(x), px(60.0)), size(px(640.0), px(480.0)));
+            let mut state = WindowState::new(bounds, WindowPlacement::new(mode, bounds));
+            state.visible = visible;
+            state.minimized = minimized;
+            state
+        };
+        let send_state = |c: &mut Core<FakeEngine>, state: WindowState| {
+            c.component_event(
+                2,
+                EventKind::Window,
+                &EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
+            );
+        };
+
+        // Pre-first-show hidden report must NOT overwrite saved maximized placement.
+        send_state(&mut c, make_state(0.0, WindowMode::Normal, false, false));
+        assert_eq!(kept(&c), Some(saved));
+
+        // Minimized report before first show must NOT overwrite or mark shown.
+        send_state(&mut c, make_state(10.0, WindowMode::Normal, false, true));
+        assert_eq!(kept(&c), Some(saved));
+
+        // First visible report marks the window shown and keeps its placement.
+        let shown_maximized = make_state(120.0, WindowMode::Maximized, true, false);
+        send_state(&mut c, shown_maximized);
+        assert_eq!(kept(&c), Some(shown_maximized.placement));
+
+        // Minimizing after first show must NOT overwrite saved placement.
+        send_state(&mut c, make_state(15.0, WindowMode::Normal, false, true));
+        assert_eq!(kept(&c), Some(shown_maximized.placement));
+
+        // Non-minimized hidden report after first show (e.g. closing/hiding after resize) persists.
+        let resized_before_hide = make_state(220.0, WindowMode::Normal, false, false);
+        send_state(&mut c, resized_before_hide);
+        assert_eq!(kept(&c), Some(resized_before_hide.placement));
     }
 
     /// `nsh.json`'s `"window"` and the app's own `set` reach the main

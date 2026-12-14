@@ -1767,7 +1767,7 @@ impl EngineConfig {
         &self,
         displays: &[nsh_core::desktop::Display],
     ) -> Option<nsh_core::desktop::WindowPlacement> {
-        let options = self.app.main_window()?;
+        let options = self.app.main_window().cloned().unwrap_or_default();
         let storage = app_storage(self)?;
         options.kept_placement(&*storage, displays)
     }

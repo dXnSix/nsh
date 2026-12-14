@@ -1058,6 +1058,15 @@ define_class!(
 
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
+            let surface = RUNNING.with(|running| {
+                running
+                    .borrow()
+                    .as_ref()
+                    .map(|running| running.view.surface().clone())
+            });
+            if let Some(surface) = surface {
+                crate::window_state::changed(&surface);
+            }
             stop_running();
             // Leave AppKit's close callback before stopping its event loop,
             // including when the window closed while minimized.
@@ -1449,7 +1458,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     // app's storage as the window changes), fitted on the displays there
     // are now.
     let kept = match &loaded {
-        Some(app) if launch.restore_bounds => EngineConfig {
+        Some(app) if launch.restore_bounds.unwrap_or(true) => EngineConfig {
             support_dir: nsh_engine::support_dir(),
             data_dir: options.data_dir.clone(),
             storage: options.storage.clone(),
