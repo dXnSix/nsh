@@ -2740,14 +2740,14 @@ fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<Vec<(String, AppCrate)>> {
 /// [`stale_nsh_core`] for the workspace at `workspace`, `None` when Cargo
 /// cannot describe it.
 fn workspace_stale_nsh_core(workspace: &Path) -> Option<String> {
-    let output = Command::new(cargo())
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--offline",
-            "--manifest-path",
-        ])
+    let mut cmd = Command::new(cargo());
+    cmd.current_dir(workspace)
+        .args(["metadata", "--format-version", "1", "--offline"]);
+    if workspace.join("Cargo.lock").is_file() {
+        cmd.arg("--locked");
+    }
+    let output = cmd
+        .arg("--manifest-path")
         .arg(workspace.join("Cargo.toml"))
         .stderr(std::process::Stdio::null())
         .output()
@@ -6736,14 +6736,14 @@ impl RustApp {
         if !manifest.is_file() {
             return std::collections::BTreeMap::new();
         }
-        let Ok(output) = Command::new(cargo())
-            .args([
-                "metadata",
-                "--format-version",
-                "1",
-                "--offline",
-                "--manifest-path",
-            ])
+        let mut cmd = Command::new(cargo());
+        cmd.current_dir(&self.workspace)
+            .args(["metadata", "--format-version", "1", "--offline"]);
+        if self.workspace.join("Cargo.lock").is_file() {
+            cmd.arg("--locked");
+        }
+        let Ok(output) = cmd
+            .arg("--manifest-path")
             .arg(&manifest)
             .stderr(std::process::Stdio::null())
             .output()

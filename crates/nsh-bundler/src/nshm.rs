@@ -566,6 +566,33 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+/// Returns `true` when `manifest_dir` (or its enclosing Cargo workspace) already has a
+/// `Cargo.lock` so read-only `cargo metadata --offline` can pass `--locked` and never
+/// silently mutate a repository's tracked lockfile.
+fn workspace_has_cargo_lock(manifest_dir: &Path) -> bool {
+    if manifest_dir.join("Cargo.lock").is_file() {
+        return true;
+    }
+    if std::fs::read_to_string(manifest_dir.join("Cargo.toml"))
+        .is_ok_and(|text| text.contains("[workspace]"))
+    {
+        return false;
+    }
+    for ancestor in manifest_dir.ancestors().skip(1) {
+        let cargo_toml = ancestor.join("Cargo.toml");
+        if !cargo_toml.is_file() {
+            continue;
+        }
+        if ancestor.join("Cargo.lock").is_file() {
+            return true;
+        }
+        if std::fs::read_to_string(&cargo_toml).is_ok_and(|text| text.contains("[workspace]")) {
+            return false;
+        }
+    }
+    false
+}
+
 fn cargo_roots(app: &Path) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut push_unique = |dir: PathBuf| {
@@ -647,16 +674,18 @@ fn cargo_nshm_packages(app: &Path) -> Result<Vec<CargoNshmPackage>, String> {
     for root_dir in &roots {
         let manifest = root_dir.join("Cargo.toml");
         stamp_paths.insert(manifest.clone());
-        let output = Command::new(&cargo)
-            .args([
-                "metadata",
-                "--format-version",
-                "1",
-                "--offline",
-                "--manifest-path",
-            ])
-            .arg(&manifest)
-            .output();
+        let mut cmd = Command::new(&cargo);
+        // Run from the target crate's directory so Cargo loads `.cargo/config.toml`
+        // from that crate's own workspace hierarchy rather than an unrelated caller
+        // cwd (e.g. a nested preview directory with its own `[patch]` overrides),
+        // and pass `--locked` whenever a lockfile exists so read-only bundling
+        // never mutates a repository's `Cargo.lock`.
+        cmd.current_dir(root_dir)
+            .args(["metadata", "--format-version", "1", "--offline"]);
+        if workspace_has_cargo_lock(root_dir) {
+            cmd.arg("--locked");
+        }
+        let output = cmd.arg("--manifest-path").arg(&manifest).output();
         let Ok(output) = output else {
             continue;
         };
