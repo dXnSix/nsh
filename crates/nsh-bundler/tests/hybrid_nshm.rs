@@ -424,5 +424,31 @@ fn cargo_metadata_uses_manifest_dir_and_locked_without_mutating_workspace_lockfi
         "read-only cargo metadata discovery must never mutate Cargo.lock"
     );
 
+    // Also test a workspace-member app (`apps/studio`-style) whose own directory carries a
+    // `.cargo/config.toml` with unused patches while `Cargo.lock` lives at the workspace root.
+    fs::create_dir_all(module_dir.join(".cargo")).unwrap();
+    fs::write(
+        module_dir.join(".cargo/config.toml"),
+        format!("[patch.crates-io]\nunused_patch_pkg = {{ path = \"{patch_path_toml}\" }}\n"),
+    )
+    .unwrap();
+    fs::write(
+        module_dir.join("nsh.json"),
+        r#"{ "name": "Demo Mod App", "version": "0.1.0", "rust": "." }"#,
+    )
+    .unwrap();
+    let _cwd_guard2 = CwdGuard(std::env::current_dir().unwrap());
+    std::env::set_current_dir(&module_dir).unwrap();
+    let member_exports = nshm::exports(&module_dir)
+        .expect("workspace member with nested .cargo/config.toml should still discover nshms");
+    drop(_cwd_guard2);
+    assert_eq!(member_exports.len(), 1, "{member_exports:?}");
+    assert_eq!(member_exports[0].0, "helper/ui");
+    assert_eq!(
+        fs::read_to_string(&lock_path).expect("read Cargo.lock after member discovery"),
+        lock_before,
+        "workspace member discovery must never mutate workspace Cargo.lock"
+    );
+
     let _ = fs::remove_dir_all(&root);
 }

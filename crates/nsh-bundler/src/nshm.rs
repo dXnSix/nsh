@@ -566,17 +566,20 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// Returns `true` when `manifest_dir` (or its enclosing Cargo workspace) already has a
-/// `Cargo.lock` so read-only `cargo metadata --offline` can pass `--locked` and never
-/// silently mutate a repository's tracked lockfile.
-fn workspace_has_cargo_lock(manifest_dir: &Path) -> bool {
+/// Returns the directory containing the enclosing `Cargo.lock` for `manifest_dir` (either
+/// `manifest_dir` itself or its enclosing Cargo workspace root), if a lockfile already exists.
+///
+/// Running `cargo metadata --offline --locked` from the directory that owns `Cargo.lock` ensures
+/// Cargo loads that workspace's `.cargo/config.toml` (not a member/preview subdirectory's extra
+/// `[patch]` overrides) and never silently mutates the repository's tracked `Cargo.lock`.
+fn workspace_cargo_lock_dir(manifest_dir: &Path) -> Option<PathBuf> {
     if manifest_dir.join("Cargo.lock").is_file() {
-        return true;
+        return Some(manifest_dir.to_path_buf());
     }
     if std::fs::read_to_string(manifest_dir.join("Cargo.toml"))
         .is_ok_and(|text| text.contains("[workspace]"))
     {
-        return false;
+        return None;
     }
     for ancestor in manifest_dir.ancestors().skip(1) {
         let cargo_toml = ancestor.join("Cargo.toml");
@@ -584,13 +587,13 @@ fn workspace_has_cargo_lock(manifest_dir: &Path) -> bool {
             continue;
         }
         if ancestor.join("Cargo.lock").is_file() {
-            return true;
+            return Some(ancestor.to_path_buf());
         }
         if std::fs::read_to_string(&cargo_toml).is_ok_and(|text| text.contains("[workspace]")) {
-            return false;
+            return None;
         }
     }
-    false
+    None
 }
 
 fn cargo_roots(app: &Path) -> Vec<PathBuf> {
@@ -675,14 +678,15 @@ fn cargo_nshm_packages(app: &Path) -> Result<Vec<CargoNshmPackage>, String> {
         let manifest = root_dir.join("Cargo.toml");
         stamp_paths.insert(manifest.clone());
         let mut cmd = Command::new(&cargo);
-        // Run from the target crate's directory so Cargo loads `.cargo/config.toml`
-        // from that crate's own workspace hierarchy rather than an unrelated caller
-        // cwd (e.g. a nested preview directory with its own `[patch]` overrides),
-        // and pass `--locked` whenever a lockfile exists so read-only bundling
-        // never mutates a repository's `Cargo.lock`.
-        cmd.current_dir(root_dir)
+        // Run from the directory owning `Cargo.lock` (falling back to `root_dir` when no lockfile
+        // exists yet) so Cargo loads the workspace's own `.cargo/config.toml` rather than a
+        // member or preview subdirectory's extra `[patch]` overrides, and pass `--locked` whenever
+        // a lockfile exists so read-only bundling never mutates a repository's `Cargo.lock`.
+        let lock_dir = workspace_cargo_lock_dir(root_dir);
+        let run_dir = lock_dir.as_deref().unwrap_or(root_dir);
+        cmd.current_dir(run_dir)
             .args(["metadata", "--format-version", "1", "--offline"]);
-        if workspace_has_cargo_lock(root_dir) {
+        if lock_dir.is_some() {
             cmd.arg("--locked");
         }
         let output = cmd.arg("--manifest-path").arg(&manifest).output();
