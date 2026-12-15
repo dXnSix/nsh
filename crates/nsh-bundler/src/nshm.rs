@@ -677,22 +677,36 @@ fn cargo_nshm_packages(app: &Path) -> Result<Vec<CargoNshmPackage>, String> {
     for root_dir in &roots {
         let manifest = root_dir.join("Cargo.toml");
         stamp_paths.insert(manifest.clone());
-        let mut cmd = Command::new(&cargo);
         // Run from the directory owning `Cargo.lock` (falling back to `root_dir` when no lockfile
         // exists yet) so Cargo loads the workspace's own `.cargo/config.toml` rather than a
         // member or preview subdirectory's extra `[patch]` overrides, and pass `--locked` whenever
         // a lockfile exists so read-only bundling never mutates a repository's `Cargo.lock`.
+        // If a member crate's `.cargo/config.toml` previously updated the shared workspace
+        // `Cargo.lock` with member-scoped `[[patch.unused]]` entries, retrying `--locked` from
+        // `root_dir` succeeds without mutating `Cargo.lock` either.
         let lock_dir = workspace_cargo_lock_dir(root_dir);
-        let run_dir = lock_dir.as_deref().unwrap_or(root_dir);
-        cmd.current_dir(run_dir)
-            .args(["metadata", "--format-version", "1", "--offline"]);
-        if lock_dir.is_some() {
-            cmd.arg("--locked");
-        }
-        let output = cmd.arg("--manifest-path").arg(&manifest).output();
-        let Ok(output) = output else {
-            continue;
+        let run_metadata = |cwd: &Path, locked: bool| {
+            let mut cmd = Command::new(&cargo);
+            cmd.current_dir(cwd)
+                .args(["metadata", "--format-version", "1", "--offline"]);
+            if locked {
+                cmd.arg("--locked");
+            }
+            cmd.arg("--manifest-path").arg(&manifest).output()
         };
+        let run_dir = lock_dir.as_deref().unwrap_or(root_dir);
+        let mut output = match run_metadata(run_dir, lock_dir.is_some()) {
+            Ok(out) => out,
+            Err(_) => continue,
+        };
+        if !output.status.success()
+            && lock_dir.is_some()
+            && run_dir != root_dir
+            && let Ok(retry) = run_metadata(root_dir, true)
+            && retry.status.success()
+        {
+            output = retry;
+        }
         if !output.status.success() {
             log::debug!(
                 target: "nsh::nshm",
