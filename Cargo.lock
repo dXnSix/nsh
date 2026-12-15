@@ -3708,6 +3708,7 @@ dependencies = [
  "naga",
  "nsh-core",
  "nsh-macros",
+ "nsh-tailwind",
  "nsh-updater",
  "ordered-float",
  "percent-encoding",
@@ -3877,6 +3878,7 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-i18n",
+ "nsh-script-sandbox",
  "percent-encoding",
  "quickjs-jit",
  "quickjs-jit-stdlib",
@@ -4176,6 +4178,29 @@ dependencies = [
  "windows",
  "windows-core",
  "windows-numerics",
+]
+
+[[package]]
+name = "nsh-script-sandbox"
+version = "0.9.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "libc",
+ "quickjs-jit",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nsh-tailwind"
+version = "0.9.0"
+dependencies = [
+ "log",
+ "ordered-float",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "taffy",
 ]
 
 [[package]]

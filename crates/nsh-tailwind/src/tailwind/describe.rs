@@ -310,7 +310,7 @@ mod describe_tests {
 
     fn themed() -> Theme {
         let mut theme = Theme::default();
-        theme.set_tokens(&crate::element::tokens::sample());
+        theme.set_tokens(&crate::tokens::sample());
         theme
     }
 
@@ -361,7 +361,7 @@ mod describe_tests {
     /// none for a class of no token.
     #[test]
     fn the_tokens_a_class_reads_by_name() {
-        use crate::element::Tokens;
+        use crate::Tokens;
         let mut tokens = Tokens::default();
         tokens.set_color("primary", crate::color::rgb(0x111111));
         tokens.set_color("surface", crate::color::rgb(0xffffff));

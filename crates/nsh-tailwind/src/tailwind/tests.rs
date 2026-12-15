@@ -13,8 +13,8 @@ fn themed() -> Theme {
     theme
 }
 
-fn ui_theme() -> crate::element::Tokens {
-    crate::element::tokens::sample()
+fn ui_theme() -> crate::Tokens {
+    crate::tokens::sample()
 }
 
 fn cx(states: u16) -> (ClassEnvironment, u16) {
@@ -534,16 +534,10 @@ fn number_tokens_take_the_value_type_of_their_utility() {
 #[test]
 fn tailwind_config_colors_and_theme_tokens_make_classes() {
     let mut theme = Theme::from_json(r##"{ "colors": { "primary": "#ff0000" } }"##).unwrap();
-    let mut ui = crate::element::Tokens::default();
+    let mut ui = crate::Tokens::default();
     ui.set_number("radius-card", 10.0);
-    ui.set_color(
-        "chart-up",
-        crate::element::AdaptiveColor::rgb(0x00ff00, 0x008800),
-    );
-    ui.set_color(
-        "chart-grid",
-        crate::element::AdaptiveColor::rgb(0x0000ff, 0x0000ff),
-    );
+    ui.set_color("chart-up", crate::color::rgb(0x00ff00));
+    ui.set_color("chart-grid", crate::color::rgb(0x0000ff));
     theme.set_tokens(&ui);
     let group = |_: &str| 0;
     let apply = |classes: &str, dark: bool| {
@@ -1132,15 +1126,12 @@ fn duration_easing_and_typography_tokens_make_classes() {
     let mut tokens = ui_theme();
     tokens.insert(
         "duration-fast",
-        crate::element::Token::Duration(std::time::Duration::from_millis(120)),
+        crate::Token::Duration(std::time::Duration::from_millis(120)),
     );
-    tokens.set_easing(
-        "ease-snappy",
-        crate::element::CubicBezier([0.2, 0.0, 0.0, 1.0]),
-    );
+    tokens.set_easing("ease-snappy", crate::CubicBezier([0.2, 0.0, 0.0, 1.0]));
     tokens.set_typography(
         "text-title",
-        crate::element::Typography {
+        crate::Typography {
             font_family: None,
             size: crate::geometry::Points(24.0),
             line_height: Some(crate::LineHeight::Multiple(1.25)),
@@ -2196,14 +2187,8 @@ fn placeholder_and_props() {
         Some(Color::from_srgb_u32(0x2b7f_ffff))
     );
     assert_eq!(props.number_of_lines, Some(2));
-    assert_eq!(
-        props.pointer_events,
-        Some(crate::props::PointerEvents::None)
-    );
-    assert_eq!(
-        style.pending.object_fit,
-        Some(crate::ops::ResizeMode::Contain)
-    );
+    assert_eq!(props.pointer_events, Some(crate::PointerEvents::None));
+    assert_eq!(style.pending.object_fit, Some(crate::ResizeMode::Contain));
     assert_eq!(props.selectable, Some(false));
     // CSS's `object-fit: none` (natural size) and `scale-down`.
     let resize = |c| {
@@ -2212,10 +2197,10 @@ fn placeholder_and_props() {
             .pending
             .object_fit
     };
-    assert_eq!(resize("object-none"), Some(crate::ops::ResizeMode::Center));
+    assert_eq!(resize("object-none"), Some(crate::ResizeMode::Center));
     assert_eq!(
         resize("object-scale-down"),
-        Some(crate::ops::ResizeMode::ScaleDown)
+        Some(crate::ResizeMode::ScaleDown)
     );
     // `::selection`'s background is the highlight; the color of the
     // selected glyphs and the other properties of the pseudo-elements
@@ -2244,9 +2229,9 @@ fn font_tokens_are_tailwinds_sans_and_mono() {
         styled_in(&theme, "font-mono").text.font_family,
         Some(FontFamily::new("monospace"))
     );
-    let mut ui = crate::element::Tokens::default();
-    ui.set_font(crate::element::FONT_SANS, "Inter");
-    ui.set_font(crate::element::FONT_MONO, "JetBrains Mono");
+    let mut ui = crate::Tokens::default();
+    ui.set_font(crate::FONT_SANS, "Inter");
+    ui.set_font(crate::FONT_MONO, "JetBrains Mono");
     theme.set_tokens(&ui);
     assert_eq!(
         styled_in(&theme, "font-(--font-sans)").text.font_family,
@@ -2463,10 +2448,7 @@ fn object_positions() {
         (390.0, 844.0),
         0,
     );
-    assert_eq!(
-        style.pending.object_fit,
-        Some(crate::ops::ResizeMode::Cover)
-    );
+    assert_eq!(style.pending.object_fit, Some(crate::ResizeMode::Cover));
     assert_eq!(style.view.object_position, at("object-top"));
     let list = parse(
         &theme,
@@ -3056,8 +3038,8 @@ mod text_color_opacity {
 mod token_namespaces {
     use super::*;
 
-    fn tokens() -> crate::element::Tokens {
-        let mut t = crate::element::tokens::sample();
+    fn tokens() -> crate::Tokens {
+        let mut t = crate::tokens::sample();
         for (name, n) in [
             ("radius-card", 14.0),
             ("radius-lg", 99.0),
@@ -3072,15 +3054,12 @@ mod token_namespaces {
             t.set_number(name, n);
         }
         // shadcn's colors have names a namespaced token may have too.
-        t.set_color(
-            "card",
-            crate::element::AdaptiveColor::rgb(0xffffff, 0x000000),
-        );
+        t.set_color("card", crate::color::rgb(0xffffff));
         t
     }
 
     /// The style `classes` give with `tokens` in the appearance `dark`.
-    fn style(tokens: &crate::element::Tokens, classes: &str, dark: bool) -> Style {
+    fn style(tokens: &crate::Tokens, classes: &str, dark: bool) -> Style {
         let mut theme = Theme::default();
         theme.set_tokens(tokens);
         let list = parse(&theme, classes);
@@ -3112,7 +3091,7 @@ mod token_namespaces {
         same_with(&tokens(), named, arbitrary);
     }
 
-    fn same_with(t: &crate::element::Tokens, named: &str, arbitrary: &str) {
+    fn same_with(t: &crate::Tokens, named: &str, arbitrary: &str) {
         assert_eq!(
             format!("{:?}", style(t, named, false)),
             format!("{:?}", style(t, arbitrary, false)),
@@ -3180,7 +3159,7 @@ mod token_namespaces {
         same_with(&t, "rounded-lg p-4", "rounded-[99px] p-[99px]");
         same_with(&t, "rounded-t-lg mt-4", "rounded-t-[99px] mt-[99px]");
         // Without them, Tailwind's.
-        let plain = style(&crate::element::Tokens::default(), "rounded-lg", false);
+        let plain = style(&crate::Tokens::default(), "rounded-lg", false);
         assert_eq!(plain.view.border_radius, px(8.0));
         assert_eq!(style(&t, "rounded-lg", false).view.border_radius, px(99.0));
     }
@@ -3237,7 +3216,7 @@ mod token_namespaces {
 /// box shadows per appearance, and the classes naming them.
 mod shadow_tokens {
     use super::*;
-    use crate::element::{AdaptiveShadow, Token, Tokens};
+    use crate::{Token, Tokens};
 
     fn layer(y: f32, rgba: u32) -> crate::BoxShadow {
         crate::BoxShadow {
@@ -3248,8 +3227,8 @@ mod shadow_tokens {
         }
     }
 
-    fn raised() -> AdaptiveShadow {
-        AdaptiveShadow::new([layer(1.0, 0x0000_001a)], [layer(2.0, 0xffff_ff33)])
+    fn raised() -> std::sync::Arc<[crate::BoxShadow]> {
+        std::sync::Arc::from([layer(1.0, 0x0000_001a)])
     }
 
     /// The box shadows `classes` give with `tokens` in the appearance
@@ -3289,21 +3268,20 @@ mod shadow_tokens {
     #[test]
     fn tokens_hold_shadows_by_name() {
         let mut t = Tokens::default();
-        t.set_shadow("shadow-raised", raised());
-        assert_eq!(t.shadow("shadow-raised"), Some(&raised().light));
-        assert_eq!(t.get("shadow-raised"), Some(&Token::Shadow(raised().light)));
+        t.set_shadow("shadow-raised", raised().iter().copied());
+        assert_eq!(t.shadow("shadow-raised"), Some(&raised()));
+        assert_eq!(t.get("shadow-raised"), Some(&Token::Shadow(raised())));
         let mut top = Tokens::default();
         top.set_shadow("shadow-flat", [layer(0.0, 0)]);
         let t = top.over(&t);
         assert!(t.shadow("shadow-raised").is_some() && t.shadow("shadow-flat").is_some());
         assert!(!t.is_empty());
-        assert_eq!(raised().css(false), "0px 1px 2px 0px #0000001a");
     }
 
     #[test]
     fn a_shadow_token_is_its_class_and_wins_over_tailwinds() {
-        let mut t = crate::element::tokens::sample();
-        t.set_shadow("shadow-raised", raised());
+        let mut t = crate::tokens::sample();
+        t.set_shadow("shadow-raised", raised().iter().copied());
         // One value, whatever the appearance.
         for dark in [false, true] {
             assert_eq!(
@@ -3365,13 +3343,13 @@ mod shadow_tokens {
 /// numbers; once a namespaced number is among its tokens, its classes are.
 mod namespaced_numbers_lookup {
     use super::*;
-    use crate::element::{AdaptiveColor, Tokens};
+    use crate::Tokens;
 
     /// shadcn's kinds of tokens: colors and `radius`, no namespaced number.
     fn plain() -> Tokens {
         let mut t = Tokens::default();
-        t.set_color("primary", AdaptiveColor::rgb(0x171717, 0xfafafa));
-        t.set_color("card", AdaptiveColor::rgb(0xffffff, 0x0a0a0a));
+        t.set_color("primary", crate::color::rgb(0x171717));
+        t.set_color("card", crate::color::rgb(0xffffff));
         t.set_number("radius", 10.0);
         t
     }
@@ -3443,13 +3421,13 @@ mod tokens_by_name {
     use std::rc::Rc;
 
     use super::*;
-    use crate::element::{AdaptiveColor, AdaptiveShadow, Tokens};
+    use crate::Tokens;
 
     fn tokens() -> Tokens {
         let mut t = Tokens::default();
-        t.set_color("brand", AdaptiveColor::rgb(0x2563eb, 0x93c5fd));
-        t.set_color("accent", AdaptiveColor::rgb(0xf5f5f5, 0x262626));
-        t.set_color("card", AdaptiveColor::rgb(0xffffff, 0x171717));
+        t.set_color("brand", crate::color::rgb(0x2563eb));
+        t.set_color("accent", crate::color::rgb(0xf5f5f5));
+        t.set_color("card", crate::color::rgb(0xffffff));
         t.set_number("radius", 10.0);
         t.set_number("radius-card", 14.0);
         t.set_font("font-sans", "Inter");
@@ -3459,10 +3437,7 @@ mod tokens_by_name {
             color: Color::from_srgb_u32(0x0000_001a),
             ..Default::default()
         };
-        t.set_shadow(
-            "shadow-raised",
-            AdaptiveShadow::new([layer(1.0)], [layer(2.0)]),
-        );
+        t.set_shadow("shadow-raised", [layer(1.0)]);
         t
     }
 
@@ -3517,7 +3492,7 @@ mod tokens_by_name {
         let accent = tailwind.classes("p-2 bg-accent");
         let plain = tailwind.classes("p-2");
         let mut t = tokens();
-        t.set_color("brand", AdaptiveColor::rgb(0x16a34a, 0x4ade80));
+        t.set_color("brand", crate::color::rgb(0x16a34a));
         let changed = tailwind.set_tokens(&t).expect("a change");
         assert_ne!(changed, TokenChange::All);
         assert!(brand.reads(&changed));
@@ -3548,7 +3523,7 @@ mod tokens_by_name {
                 offset_y: px(8.0),
                 ..Default::default()
             };
-            t.set_shadow("shadow-raised", AdaptiveShadow::new([layer], [layer]));
+            t.set_shadow("shadow-raised", [layer]);
         });
         assert!(
             list("shadow-(--shadow-raised)").reads(&shadow) && !list("bg-brand").reads(&shadow)
@@ -3565,7 +3540,7 @@ mod tokens_by_name {
         let unknown = tailwind.classes("bg-extra");
         assert_eq!(unknown.unknown().len(), 1);
         let mut t = tokens();
-        t.set_color("extra", AdaptiveColor::rgb(0xff0000, 0xff0000));
+        t.set_color("extra", crate::color::rgb(0xff0000));
         let changed = tailwind.set_tokens(&t).expect("a change");
         assert_eq!(changed, TokenChange::All);
         assert!(accent.reads(&changed) && unknown.reads(&changed));
@@ -3580,14 +3555,14 @@ mod token_variables {
     use std::rc::Rc;
 
     use super::*;
-    use crate::element::{AdaptiveColor, Tokens};
+    use crate::Tokens;
 
     /// A design system with custom token names.
     fn brand() -> Tokens {
         let mut t = Tokens::default();
-        t.set_color("overlay", AdaptiveColor::rgb(0xfafafa, 0x262626));
-        t.set_color("caution", AdaptiveColor::rgb(0xb45309, 0xfbbf24));
-        t.set_color("brand/primary", AdaptiveColor::rgb(0x2563eb, 0x60a5fa));
+        t.set_color("overlay", crate::color::rgb(0xfafafa));
+        t.set_color("caution", crate::color::rgb(0xb45309));
+        t.set_color("brand/primary", crate::color::rgb(0x2563eb));
         t.set_number("corner", 6.0);
         t.set_number("acme.space.md", 16.0);
         t.set_font("font-code", "Berkeley Mono");
@@ -3682,7 +3657,7 @@ mod token_variables {
         let overlay = tailwind.classes("bg-(--overlay)");
         let other = tailwind.classes("bg-(--caution)");
         let mut next = brand();
-        next.set_color("overlay", AdaptiveColor::rgb(0xeeeeee, 0x333333));
+        next.set_color("overlay", crate::color::rgb(0xeeeeee));
         let changed = tailwind.set_tokens(&next).expect("a change");
         assert!(matches!(changed, TokenChange::Values(_)));
         assert!(overlay.reads(&changed) && !other.reads(&changed));
@@ -3697,25 +3672,33 @@ mod token_variables {
 mod gradient_tokens {
     use super::*;
     use crate::{
+        Token, Tokens,
         effects::{Gradient, GradientKind},
-        element::{AdaptiveColor, AdaptiveGradient, Token, Tokens},
     };
 
     fn css(css: &str) -> Vec<Gradient> {
         crate::css::gradients(css).unwrap()
     }
 
-    fn hero() -> AdaptiveGradient {
-        AdaptiveGradient::new(
-            css("linear-gradient(135deg, #7c3aed, #db2777)"),
-            css("linear-gradient(135deg, #a78bfa, #f472b6)"),
-        )
+    fn gradients_css(layers: &[Gradient]) -> String {
+        if layers.is_empty() {
+            return "none".into();
+        }
+        layers
+            .iter()
+            .map(Gradient::css)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn hero() -> Vec<Gradient> {
+        css("linear-gradient(135deg, #7c3aed, #db2777)")
     }
 
     fn themed() -> Tokens {
         let mut t = Tokens::default();
         t.set_gradient("background-image-hero", hero());
-        t.set_color("primary", AdaptiveColor::rgb(0x171717, 0xfafafa));
+        t.set_color("primary", crate::color::rgb(0x171717));
         t
     }
 
@@ -3757,10 +3740,10 @@ mod gradient_tokens {
     #[test]
     fn tokens_hold_gradients_by_name() {
         let t = themed();
-        assert_eq!(t.gradient("background-image-hero"), Some(&hero().light[0]));
+        assert_eq!(t.gradient("background-image-hero"), Some(&hero()[0]));
         assert_eq!(
             t.get("background-image-hero"),
-            Some(&Token::Gradient(hero().light[0].clone()))
+            Some(&Token::Gradient(hero()[0].clone()))
         );
         let mut top = Tokens::default();
         top.set_gradient(
@@ -3772,10 +3755,10 @@ mod gradient_tokens {
         assert!(t.gradient("background-image-scrim").is_some());
         assert!(!t.is_empty());
         assert_eq!(
-            hero().css(false),
+            gradients_css(&hero()),
             "linear-gradient(135deg, #7c3aedff, #db2777ff)"
         );
-        assert_eq!(AdaptiveGradient::default().css(true), "none");
+        assert_eq!(gradients_css(&[]), "none");
     }
 
     #[test]
@@ -3791,7 +3774,7 @@ mod gradient_tokens {
             "linear-gradient(in oklch, #7c3aed, #db2777)",
         ] {
             let read = css(written);
-            let again = AdaptiveGradient::from(read.clone()).css(false);
+            let again = gradients_css(&read);
             let round = css(&again);
             assert_eq!(round.len(), read.len(), "{written} written as {again}");
             for (g_round, g_read) in round.iter().zip(&read) {
@@ -3817,7 +3800,7 @@ mod gradient_tokens {
         }
         // Several, comma-separated.
         let two = css("linear-gradient(#000, #fff), radial-gradient(#f00, #00f)");
-        let again = AdaptiveGradient::from(two.clone()).css(false);
+        let again = gradients_css(&two);
         assert_eq!(css(&again), two, "{again}");
     }
 
@@ -3832,7 +3815,7 @@ mod gradient_tokens {
             for dark in [false, true] {
                 let (by_variable, unknown) = drawn(&t, class, dark);
                 assert!(unknown.is_empty(), "{class}: {unknown:?}");
-                assert_eq!(by_variable, hero().light.to_vec(), "{class}");
+                assert_eq!(by_variable, hero(), "{class}");
             }
         }
         // Under a variant.
@@ -3857,7 +3840,7 @@ mod gradient_tokens {
     fn a_color_comes_first_and_the_theme_over_tailwinds_own() {
         let mut t = themed();
         // A color `hero` is what `bg-hero` means.
-        t.set_color("hero", AdaptiveColor::rgb(0xff0000, 0xff0000));
+        t.set_color("hero", crate::color::rgb(0xff0000));
         let (images, unknown) = drawn(&t, "bg-hero", false);
         assert!(unknown.is_empty(), "{unknown:?}");
         assert_eq!(images, Vec::new());
@@ -3867,12 +3850,12 @@ mod gradient_tokens {
         for class in ["bg-black", "bg-none"] {
             let (images, unknown) = drawn(&t, class, false);
             assert!(unknown.is_empty(), "{unknown:?}");
-            assert_eq!(images, hero().light.to_vec(), "{class}");
+            assert_eq!(images, hero(), "{class}");
         }
         // And by its variable.
         t.set_gradient("background-image-black", hero());
         let (images, _) = drawn(&t, "bg-(image:--background-image-black)", false);
-        assert_eq!(images, hero().light.to_vec());
+        assert_eq!(images, hero());
     }
 
     #[test]
@@ -3890,7 +3873,7 @@ mod gradient_tokens {
         assert_eq!(changed.len(), 1);
         assert!(list.reads(&TokenChange::Values(changed)));
         let kind = |g: &[Gradient]| g[0].kind;
-        assert!(matches!(kind(&hero().light), GradientKind::Linear { .. }));
+        assert!(matches!(kind(&hero()), GradientKind::Linear { .. }));
     }
 }
 
@@ -3944,11 +3927,8 @@ fn background(theme: &Theme, list: &ClassList, dark: bool) -> Color {
 
 #[test]
 fn cached_tokens_follow_theme_token_generations() {
-    let mut tokens = crate::element::Tokens::default();
-    tokens.set_color(
-        "brand",
-        crate::element::AdaptiveColor::rgb(0x00ff00, 0x00ff00),
-    );
+    let mut tokens = crate::Tokens::default();
+    tokens.set_color("brand", crate::color::rgb(0x00ff00));
     let mut tailwind = Tailwind::new();
     tailwind.set_tokens(&tokens);
 
@@ -3960,10 +3940,7 @@ fn cached_tokens_follow_theme_token_generations() {
     let missing = tailwind.get("bg-other").0;
     assert_eq!(missing.unknown().len(), 1);
 
-    tokens.set_color(
-        "brand",
-        crate::element::AdaptiveColor::rgb(0xff0000, 0xff0000),
-    );
+    tokens.set_color("brand", crate::color::rgb(0xff0000));
     assert!(matches!(
         tailwind.set_tokens(&tokens),
         Some(TokenChange::Values(_))
@@ -3974,11 +3951,8 @@ fn cached_tokens_follow_theme_token_generations() {
     assert_eq!(after, Color::from(tokens.color("brand").unwrap()));
     assert_ne!(before, after);
 
-    let mut renamed = crate::element::Tokens::default();
-    renamed.set_color(
-        "other",
-        crate::element::AdaptiveColor::rgb(0x0000ff, 0x0000ff),
-    );
+    let mut renamed = crate::Tokens::default();
+    renamed.set_color("other", crate::color::rgb(0x0000ff));
     assert_eq!(tailwind.set_tokens(&renamed), Some(TokenChange::All));
     let list = tailwind.get("bg-other").0;
     assert!(list.unknown().is_empty(), "{:?}", list.unknown());
@@ -3986,7 +3960,7 @@ fn cached_tokens_follow_theme_token_generations() {
 
 #[test]
 fn token_values_reparse_previously_unknown_substitutions() {
-    let mut tokens = crate::element::Tokens::default();
+    let mut tokens = crate::Tokens::default();
     tokens.set_number("width", -1.0);
     let mut tailwind = Tailwind::new();
     tailwind.set_tokens(&tokens);
@@ -4007,7 +3981,7 @@ fn token_values_reparse_previously_unknown_substitutions() {
 
 #[test]
 fn merged_class_lists_keep_their_union_of_dependencies() {
-    let mut tokens = crate::element::Tokens::default();
+    let mut tokens = crate::Tokens::default();
     tokens.set_number("width", -1.0);
     let mut tailwind = Tailwind::new();
     tailwind.set_tokens(&tokens);
@@ -4022,12 +3996,9 @@ fn merged_class_lists_keep_their_union_of_dependencies() {
 
 #[test]
 fn a_token_change_drops_only_the_cached_classes_that_read_it() {
-    let mut tokens = crate::element::Tokens::default();
+    let mut tokens = crate::Tokens::default();
     tokens.set_number("width", -1.0);
-    tokens.set_color(
-        "brand",
-        crate::element::AdaptiveColor::rgb(0x00ff00, 0x00ff00),
-    );
+    tokens.set_color("brand", crate::color::rgb(0x00ff00));
     let mut tailwind = Tailwind::new();
     tailwind.set_tokens(&tokens);
     tailwind.get("p-4");
@@ -4040,10 +4011,7 @@ fn a_token_change_drops_only_the_cached_classes_that_read_it() {
         Some(Token::UnknownThemed)
     ));
 
-    tokens.set_color(
-        "brand",
-        crate::element::AdaptiveColor::rgb(0xff0000, 0xff0000),
-    );
+    tokens.set_color("brand", crate::color::rgb(0xff0000));
     assert!(matches!(
         tailwind.set_tokens(&tokens),
         Some(TokenChange::Values(_))

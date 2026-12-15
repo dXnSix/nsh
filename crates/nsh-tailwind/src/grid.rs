@@ -22,11 +22,13 @@ use crate::{
 /// lines, as taffy takes them (`grid_template_column_names`): one set per
 /// line between the components, a `repeat()` counting as one component,
 /// or none at all when no line is named.
-pub(crate) type Template = (Vec<GridTemplateComponent<String>>, Vec<Vec<String>>);
+#[doc(hidden)]
+pub type Template = (Vec<GridTemplateComponent<String>>, Vec<Vec<String>>);
 
 /// A template track list: `1fr 2fr`, `[a] 40px [b c] 1fr [d]`,
 /// `repeat(2, [col] 1fr)`; `none` is empty.
-pub(crate) fn template(s: &str) -> Option<Template> {
+#[doc(hidden)]
+pub fn template(s: &str) -> Option<Template> {
     let s = s.trim();
     if s == "none" || s.is_empty() {
         return Some((Vec::new(), Vec::new()));
@@ -112,7 +114,8 @@ fn ident(s: &str) -> Option<&str> {
 }
 
 /// Implicit track sizes (`grid-auto-rows`).
-pub(crate) fn auto_tracks(s: &str) -> Option<Vec<TrackSizingFunction>> {
+#[doc(hidden)]
+pub fn auto_tracks(s: &str) -> Option<Vec<TrackSizingFunction>> {
     track_list(s)
 }
 
@@ -195,7 +198,8 @@ fn track_length(s: &str) -> Option<DefiniteLength> {
 /// One end of a placement: `auto`, `3`, `-1`, `span 2`, a line name
 /// (`content-start`), its `n`th line (`2 col`, `-1 col`) or a span to a
 /// named line (`span col`, `span 2 col`); the parts in any order, as CSS.
-pub(crate) fn placement(s: &str) -> Option<GridPlacement<String>> {
+#[doc(hidden)]
+pub fn placement(s: &str) -> Option<GridPlacement<String>> {
     let s = s.trim();
     if s == "auto" {
         return Some(GridPlacement::Auto);
@@ -235,7 +239,8 @@ pub(crate) fn placement(s: &str) -> Option<GridPlacement<String>> {
 /// `grid-column` / `grid-row`: `start [/ end]`. A lone line name is both
 /// ends (CSS: the area of that name, else the track after the line); a
 /// lone span or line keeps `end` automatic.
-pub(crate) fn line(s: &str) -> Option<Line<GridPlacement<String>>> {
+#[doc(hidden)]
+pub fn line(s: &str) -> Option<Line<GridPlacement<String>>> {
     match s.split_once('/') {
         Some((a, b)) => Some(Line {
             start: placement(a)?,
@@ -247,7 +252,8 @@ pub(crate) fn line(s: &str) -> Option<Line<GridPlacement<String>>> {
 
 /// A placement given only its start (`grid-column: 3`): it ends where
 /// CSS ends it, at the same name for a named line, else `auto`.
-pub(crate) fn line_from(start: GridPlacement<String>) -> Line<GridPlacement<String>> {
+#[doc(hidden)]
+pub fn line_from(start: GridPlacement<String>) -> Line<GridPlacement<String>> {
     let end = match &start {
         GridPlacement::NamedLine(name, 0) => GridPlacement::NamedLine(name.clone(), 0),
         _ => GridPlacement::Auto,
@@ -256,12 +262,14 @@ pub(crate) fn line_from(start: GridPlacement<String>) -> Line<GridPlacement<Stri
 }
 
 /// Line `n` (1 is the first, -1 the last).
-pub(crate) fn line_number(n: i16) -> GridPlacement<String> {
+#[doc(hidden)]
+pub fn line_number(n: i16) -> GridPlacement<String> {
     GridPlacement::from_line_index(n)
 }
 
 /// `span n / span n`.
-pub(crate) fn span(n: u16) -> Line<GridPlacement<String>> {
+#[doc(hidden)]
+pub fn span(n: u16) -> Line<GridPlacement<String>> {
     Line {
         start: GridPlacement::from_span(n),
         end: GridPlacement::from_span(n),
@@ -269,7 +277,8 @@ pub(crate) fn span(n: u16) -> Line<GridPlacement<String>> {
 }
 
 /// `repeat(n, minmax(0, 1fr))`: `n` equal tracks.
-pub(crate) fn equal_tracks(n: u16) -> Template {
+#[doc(hidden)]
+pub fn equal_tracks(n: u16) -> Template {
     let track = TrackSizingFunction {
         min: Min::length(0.0),
         max: Max::fr(1.0),
@@ -283,7 +292,8 @@ pub(crate) fn equal_tracks(n: u16) -> Template {
 }
 
 /// `grid-auto-flow`.
-pub(crate) fn auto_flow(s: &str) -> Option<GridAutoFlow> {
+#[doc(hidden)]
+pub fn auto_flow(s: &str) -> Option<GridAutoFlow> {
     let w = words(s);
     let dense = w.contains(&"dense");
     let column = w.contains(&"column");

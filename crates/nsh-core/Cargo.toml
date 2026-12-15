@@ -18,6 +18,7 @@ workspace = true
 [dependencies]
 unicode-linebreak.workspace = true
 unicode-properties.workspace = true
+nsh-tailwind.workspace = true
 rustc-hash.workspace = true
 taffy.workspace = true
 serde.workspace = true
@@ -72,7 +73,7 @@ glsl = ["shader", "naga/glsl-out"]
 # this feature. `nsh`, the program describing an app's UI sets and the
 # headless runner turn it on. Apps and the web runtime go without
 # (`element::DECLARATIONS`).
-declarations = []
+declarations = ["nsh-tailwind/declarations"]
 # What dev tools ask the core about its nodes (`inspect`: the tree, a node's
 # detail, the nodes under a point). Every platform's `dev` feature turns it
 # on; release runners never do.

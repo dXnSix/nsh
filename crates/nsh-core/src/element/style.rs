@@ -197,6 +197,19 @@ impl<I: IntoIterator<Item = Gradient>> From<I> for AdaptiveGradient {
 }
 
 crate::static_reactive!(AdaptiveGradient: AdaptiveGradient);
+crate::static_reactive!(super::Typography: super::Typography);
+
+impl<T: Into<ColorStop>, const N: usize> IntoReactive<Vec<ColorStop>> for [T; N] {
+    fn into_reactive(self) -> Reactive<Vec<ColorStop>> {
+        Reactive::Static(self.into_iter().map(Into::into).collect())
+    }
+}
+
+impl<T: Into<ColorStop>> IntoReactive<Vec<ColorStop>> for Vec<T> {
+    fn into_reactive(self) -> Reactive<Vec<ColorStop>> {
+        Reactive::Static(self.into_iter().map(Into::into).collect())
+    }
+}
 
 /// A color for each appearance: the platform switches between them
 /// with nothing running. Theme colors are adaptive; an [`Hsla`] (or anything

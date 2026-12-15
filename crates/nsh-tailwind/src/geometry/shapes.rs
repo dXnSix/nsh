@@ -10,7 +10,7 @@ use super::units::{DevicePixels, Half, IsZero, Points, ScaledPixels};
 
 /// A direction in two dimensions (`"vertical"` or `"horizontal"` in JS:
 /// a prop that names one, a split's or a resizable group's).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, crate::element::PropEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Axis {
     /// Up and down.
     Vertical,
@@ -640,7 +640,8 @@ impl<T: PartialOrd + Default> Bounds<T> {
 impl Bounds<Points> {
     /// Bounds that never compare equal to real ones (NaN): a new view's
     /// first frame is sent whatever it is.
-    pub(crate) const UNSET: Self = Bounds {
+    #[doc(hidden)]
+    pub const UNSET: Self = Bounds {
         origin: Point::new(Points(f32::NAN), Points(f32::NAN)),
         size: Size::new(Points(f32::NAN), Points(f32::NAN)),
     };

@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     Color, EventKind, IMAGE_SCALES, ImageScales, StyleValue,
     animation::{AnimationOp, AnimationProp},
-    element::{input, modal, screen, stack},
+    element::{input, modal, screen, stack, tokens::ResolvedTokensTestExt as _},
     geometry::{point, px},
 };
 
@@ -11194,14 +11194,11 @@ fn macos_backdrop_decodes_and_survives_restyling() {
     };
     // Its fields default to AppKit's popover material, within the window,
     // active.
-    assert_eq!(
-        MacOsBackdrop::default(),
-        MacOsBackdrop {
-            material: MacOsBackdropMaterial::Popover,
-            blending: MacOsBackdropBlending::WithinWindow,
-            state: MacOsBackdropState::Active,
-        }
-    );
+    let mut expected_default = MacOsBackdrop::default();
+    expected_default.material = MacOsBackdropMaterial::Popover;
+    expected_default.blending = MacOsBackdropBlending::WithinWindow;
+    expected_default.state = MacOsBackdropState::Active;
+    assert_eq!(MacOsBackdrop::default(), expected_default);
     // Every material AppKit's roles name decodes from the API's camel case.
     for (name, material) in [
         ("titlebar", MacOsBackdropMaterial::Titlebar),
@@ -11232,14 +11229,9 @@ fn macos_backdrop_decodes_and_survives_restyling() {
             "material",
             HostTestValue::String(name),
         )]));
-        assert_eq!(
-            prop,
-            Prop::MacOsBackdrop(Some(MacOsBackdrop {
-                material,
-                ..MacOsBackdrop::default()
-            })),
-            "{name}"
-        );
+        let mut expected = MacOsBackdrop::default();
+        expected.material = material;
+        assert_eq!(prop, Prop::MacOsBackdrop(Some(expected)), "{name}");
     }
     for (name, blending) in [
         ("withinWindow", MacOsBackdropBlending::WithinWindow),
@@ -11249,15 +11241,9 @@ fn macos_backdrop_decodes_and_survives_restyling() {
             "blending",
             HostTestValue::String(name),
         )]));
-        assert_eq!(
-            prop,
-            Prop::MacOsBackdrop(Some(MacOsBackdrop {
-                material: MacOsBackdropMaterial::default(),
-                blending,
-                state: MacOsBackdropState::default(),
-            })),
-            "{name}"
-        );
+        let mut expected = MacOsBackdrop::default();
+        expected.blending = blending;
+        assert_eq!(prop, Prop::MacOsBackdrop(Some(expected)), "{name}");
     }
     for (name, state) in [
         (
@@ -11271,15 +11257,9 @@ fn macos_backdrop_decodes_and_survives_restyling() {
             "state",
             HostTestValue::String(name),
         )]));
-        assert_eq!(
-            prop,
-            Prop::MacOsBackdrop(Some(MacOsBackdrop {
-                material: MacOsBackdropMaterial::default(),
-                blending: MacOsBackdropBlending::default(),
-                state,
-            })),
-            "{name}"
-        );
+        let mut expected = MacOsBackdrop::default();
+        expected.state = state;
+        assert_eq!(prop, Prop::MacOsBackdrop(Some(expected)), "{name}");
     }
     // The host prop's object names AppKit's roles, blending and state.
     let prop = decode(HostTestValue::object([
@@ -11287,11 +11267,10 @@ fn macos_backdrop_decodes_and_survives_restyling() {
         ("blending", HostTestValue::String("behindWindow")),
         ("state", HostTestValue::String("followsWindowActiveState")),
     ]));
-    let backdrop = MacOsBackdrop {
-        material: MacOsBackdropMaterial::HudWindow,
-        blending: MacOsBackdropBlending::BehindWindow,
-        state: MacOsBackdropState::FollowsWindowActiveState,
-    };
+    let mut backdrop = MacOsBackdrop::default();
+    backdrop.material = MacOsBackdropMaterial::HudWindow;
+    backdrop.blending = MacOsBackdropBlending::BehindWindow;
+    backdrop.state = MacOsBackdropState::FollowsWindowActiveState;
     assert_eq!(prop, Prop::MacOsBackdrop(Some(backdrop)));
     // Left out fields take their defaults.
     assert_eq!(
@@ -11384,9 +11363,8 @@ fn windows_backdrop_decodes_and_clears() {
             .expect("a Windows backdrop prop")
             .expect("a value")
     };
-    let backdrop = WindowsBackdrop {
-        material: WindowsBackdropMaterial::Blur,
-    };
+    let mut backdrop = WindowsBackdrop::default();
+    backdrop.material = WindowsBackdropMaterial::Blur;
     let prop = decode(HostTestValue::object([(
         "material",
         HostTestValue::String("blur"),

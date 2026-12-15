@@ -130,30 +130,6 @@ desktop::window::capture_crop_rect(scale)                        # device pixels
 desktop::window_state::Display.refresh_rate                     # a refresh rate (Hz)
 desktop::window_state::Display.scale_factor                     # device pixels per point, a ratio
 desktop::window_state::WindowState.scale_factor                 # device pixels per point, a ratio
-effects::ClipInset::lerp(t)                                      # transition progress (easing curve coordinates, unit square)
-effects::Gradient::lerp(t)                                       # transition progress (easing curve coordinates, unit square)
-effects::Filter::Brightness.0                                    # a filter amount (1 leaves the image as it is)
-effects::Filter::Contrast.0                                      # a filter amount (1 leaves the image as it is)
-effects::Filter::Grayscale.0                                     # a filter amount (1 leaves the image as it is)
-effects::Filter::Invert.0                                        # a filter amount (1 leaves the image as it is)
-effects::Filter::Opacity.0                                       # an opacity, 0..1
-effects::Filter::Saturate.0                                      # a filter amount (1 leaves the image as it is)
-effects::Filter::Sepia.0                                         # a filter amount (1 leaves the image as it is)
-effects::Filter::color_matrix ->                                 # color components
-effects::KeyframeAnimation.delay                                 # time
-effects::KeyframeAnimation.duration                              # time
-effects::KeyframeAnimation.easing                                # easing curve coordinates (unit square)
-effects::KeyframeAnimation.frame_rate                            # a frame rate (Hz)
-effects::KeyframeAnimation::delay(ms)                            # time
-effects::KeyframeAnimation::duration(ms)                         # time
-effects::KeyframeAnimation::easing(curve)                        # easing curve coordinates (unit square)
-effects::KeyframeAnimation::frame_rate(hz)                       # a frame rate (Hz)
-effects::Transition.delay                                        # time
-effects::Transition.duration                                     # time
-effects::Transition.easing                                       # easing curve coordinates (unit square)
-effects::Transition::run_ms ->                                   # time
-effects::Transition::EASE                                        # easing curve coordinates (unit square)
-effects::compose_color_matrices ->                               # color components
 filesystem::FileMetadata.atime_ms                                # time (milliseconds since the epoch)
 filesystem::FileMetadata.birthtime_ms                            # time (milliseconds since the epoch)
 filesystem::FileMetadata.mtime_ms                                # time (milliseconds since the epoch)
@@ -308,69 +284,11 @@ shader::builtins(time)                                           # time
 shader::ShaderLayer.render_scale                                 # a fraction of the device's pixels per point, a ratio
 shader::ShaderLayer::with_render_scale(scale)                    # a fraction of the device's pixels per point, a ratio
 ops::Prop::ShaderRenderScale.0                                   # a fraction of the device's pixels per point, a ratio
-shape::SMOOTHING                                                 # a corner smoothing factor
-style::Color::alpha ->                                           # color components (straight alpha, 0..=1)
-style::Color::from_display_p3(a)                                 # color components
-style::Color::from_display_p3(b)                                 # color components
-style::Color::from_display_p3(g)                                 # color components
-style::Color::from_display_p3(r)                                 # color components
-style::Color::from_extended_srgb(a)                              # color components
-style::Color::from_extended_srgb(b)                              # color components
-style::Color::from_extended_srgb(g)                              # color components
-style::Color::from_extended_srgb(r)                              # color components
-style::Color::from_linear_srgb(a)                                # color components
-style::Color::from_linear_srgb(b)                                # color components
-style::Color::from_linear_srgb(g)                                # color components
-style::Color::from_linear_srgb(r)                                # color components
-style::Color::from_oklch(a)                                      # color components
-style::Color::from_oklch(c)                                      # color components
-style::Color::from_oklch(h_deg)                                  # color components (hue angle in degrees)
-style::Color::from_oklch(l)                                      # color components
-style::Color::from_srgb_f32(a)                                   # color components
-style::Color::from_srgb_f32(b)                                   # color components
-style::Color::from_srgb_f32(g)                                   # color components
-style::Color::from_srgb_f32(r)                                   # color components
-style::Color::to_display_p3_f32 ->                               # color components
-style::Color::to_extended_srgb_f32 ->                            # color components
-style::Color::to_extended_srgb_f64 ->                            # color components
-style::Color::to_f64 ->                                          # color components
-style::Color::to_linear_srgb_f32 ->                              # color components
-style::Color::with_alpha(factor)                                 # an opacity factor
-style::Color::with_alpha_value(alpha)                            # color components (straight alpha, 0..=1)
-style::LineHeight::Em.0                                          # a multiple of the element's font size
-style::LineHeight::Multiple.0                                    # a multiple of the font size
-style::PropertyValue::Easing.0                                   # easing curve coordinates (unit square)
-style::PropertyValue::Flex.0                                     # a flex grow factor
-style::PropertyValue::Flex.1                                     # a flex shrink factor
-style::PropertyValue::LetterSpacing.1                            # ems of the font size
-style::PropertyValue::FontSize.1                                 # a multiple of the inherited font size (em)
-style::PropertyValue::Ms.0                                       # time
-style::PropertyValue::Number.0                                   # a unitless style number (a flex factor, an opacity, a z-index)
-style::PropertyValue::OptNumber.0                                # an aspect ratio
-style::PropertyValue::TextIndent.1                               # ems of the font size
-style::PropertyValue::Transform.0                                # transform operands (any of their kinds' units)
-style::StyleKey::number_value(n)                                 # a style number as TSX writes it (points or a factor, by property)
-style::StyleDecl::Transform.1                                    # a transform operand (any of its kinds' units)
-style::StyleDecl::SetTransform.1                                 # transform operands (any of their kinds' units)
-style::Style::set_transform(steps)                               # transform operands (any of their kinds' units)
-style::StyleValue::Number.0                                      # a generic number (a JS value, a recorded slot)
-style::TextStyle.letter_spacing_em                               # a multiple of the font size (em)
-style::TextStyle.text_indent_em                                  # a multiple of the font size (em)
-style::TextStyle.font_size_em                                    # a multiple of the inherited font size (em)
-style::TextStyle.line_height_multiple                            # a multiple of the font's line height
-style::ViewStyle.opacity                                         # an opacity, 0..1
 svg::rasterize_scaled(scale)                                     # a scale factor (device pixels per point)
 svg_off::rasterize_scaled(_scale)                                # a scale factor (device pixels per point); the no-`svg` stub
 text::ResolvedTextStyle.line_height_multiple                     # a multiple of the font's line height
 time::Clock::unix_ms ->                                          # time (milliseconds since the epoch: `Date.now()`)
 time::unix_ms ->                                                 # time
-transform::Decomposed.scale                                      # a scale factor
-transform::Matrix.0                                              # a transform operand (any of its kinds' units)
-transform::Matrix::of(v)                                         # a transform operand (any of its kinds' units)
-transform::Transform::matrix(value)                              # a transform operand (any of its kinds' units)
-transform::Transform::push(value)                                # a transform operand (any of its kinds' units)
-transform::TransformKind::identity ->                            # a transform operand (any of its kinds' units)
-transform::TransformOp.value                                     # a transform operand (any of its kinds' units)
 transition::Extra.scale                                          # a scale factor
 transition::Live::opacity ->                                     # an opacity factor
 transition::Live::deadline ->                                    # time
@@ -417,18 +335,6 @@ element::animated::Animation::spring(to)                              # an anima
 element::animated::Animation::stagger(ms)                             # time
 element::animated::Animation::stagger_from(ms)                        # time
 element::animated::Animation::timing(to)                              # an animated value (any quantity)
-element::animated::Spring.damping                                     # a rate or a physical constant of an animation
-element::animated::Spring.frame_rate                             # a frame rate (Hz)
-element::animated::Spring::frame_rate(hz)                        # a frame rate (Hz)
-element::animated::Spring::new(response_ms)                      # time
-element::animated::Spring::from_stiffness(stiffness)             # a rate or a physical constant of an animation
-element::animated::Spring::damping_ratio(ratio)                  # a rate or a physical constant of an animation
-element::animated::Spring::progress(ms)                          # time
-element::animated::Spring::progress ->                           # easing curve coordinates (unit square)
-element::animated::Spring::settle_ms ->                          # time
-element::animated::Spring.mass                                        # a rate or a physical constant of an animation
-element::animated::Spring.stiffness                                   # a rate or a physical constant of an animation
-element::animated::Spring.velocity                                    # a rate or a physical constant of an animation
 element::animated::Timing.delay_ms                                    # time
 element::animated::Timing.duration_ms                                 # time
 element::animated::Timing.frame_rate                             # a frame rate (Hz)
@@ -524,11 +430,6 @@ element::style::Styled::scale_x(scale)                                # a scale 
 element::style::Styled::scale_y(scale)                                # a scale factor
 element::style::Styled::sepia(amount)                                 # a filter amount (1 leaves the image as it is)
 element::style::Styled::transform_step(amount)                        # a transform operand (any of its kinds' units)
-element::tokens::ResolvedTokens::number ->                            # a design token: a generic number (a radius, a size, a ratio)
-element::tokens::Token::Number.0                                      # a design token: a generic number (a radius, a size, a ratio)
-element::tokens::CubicBezier.0                                   # easing curve coordinates (unit square)
-element::theme_values::Typography.font_weight                    # a font weight (1..1000)
-element::theme_values::Typography::with_font_weight(weight)      # a font weight (1..1000)
 element::virtual_list::List::load_more_at_start_threshold(viewports)  # in viewport lengths (a ratio)
 element::virtual_list::List::load_more_threshold(viewports)  # in viewport lengths (a ratio)
 animation::animator::Animator::value ->                          # a generic animated value (any prop: opacity, a color channel, a length)
@@ -541,7 +442,6 @@ element::rows::RowAccessor::from_fn(f)                                # the app'
 element::rows::RowAccessor::values ->                                 # the app's data: numbers of any unit, which a component scales
 element::rows::RowAccessor::values_now ->                             # the app's data: numbers of any unit, which a component scales
 
-style::TextStyle.line_height_em                                  # a line-height length in multiples of the element font size
 inspect::DevProp::Number.0                                       # a JS number as the app passed it to a component (dev tools)
 runtime::design::PictureAsk.scale                                # pixels per point, a ratio
 runtime::design::PictureBatchAsk.scale                           # pixels per point, a ratio
@@ -563,5 +463,3 @@ runtime::design::DesignPopup.hit_x                               # wire JSON pop
 runtime::design::DesignPopup.hit_y                               # wire JSON popup hit rect origin y (points)
 runtime::design::DesignPopup.hit_width                           # wire JSON popup hit rect width (points)
 runtime::design::DesignPopup.hit_height                          # wire JSON popup hit rect height (points)
-tailwind::describe::ClassResolution.resolved_px                  # wire JSON point/pixel length resolved from a utility class
-tailwind::describe::ClassResolution.resolved_number              # unitless numeric value resolved from a utility class (opacity, font-weight, line-height multiple)

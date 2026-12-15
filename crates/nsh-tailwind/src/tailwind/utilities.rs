@@ -11,13 +11,12 @@ use rustc_hash::FxHashMap;
 
 use super::{ClassProps, Theme, deps};
 use crate::{
-    css,
+    PointerEvents, css,
     effects::{
         BoxShadow, ColorStop, Filter, Gradient, GradientKind, GradientSize, KeyframeAnimation,
         Keyframes, Transition, TransitionProps,
     },
     geometry::{DefiniteLength, Length, Points, REM_SIZE, Size, deg, percentage, point, px},
-    props::PointerEvents,
     style::{
         Color, EllipsizeMode, FontVariant, LineHeight, PropertyValue, Style, StyleDecl, StyleKey,
         StyleValue, TextShadow, TransformProperty,
@@ -26,15 +25,17 @@ use crate::{
 };
 
 /// A length that may be a fraction of the view's own size (translations).
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum Len {
+pub enum Len {
     Points(f32),
     Fraction(f32),
 }
 
 /// One contribution to a property several utilities build together.
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Part {
+pub enum Part {
     TranslateX(Len),
     TranslateY(Len),
     /// The `rotate` property (`rotate-*`).
@@ -113,7 +114,7 @@ pub(crate) enum Part {
     Duration(f32),
     Ease([f32; 4]),
     /// NSH's `ease-spring-[…]`: the transition runs on a spring.
-    Spring(crate::element::Spring),
+    Spring(crate::Spring),
     Delay(f32),
     TransitionNone,
     Animate(Option<Keyframes>),
@@ -125,8 +126,9 @@ pub(crate) enum Part {
 }
 
 /// A color of a part, which currentColor can give (`ring-current`).
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum ColorSlot {
+pub enum ColorSlot {
     Shadow,
     InsetShadow,
     TextShadow,
@@ -141,8 +143,9 @@ pub(crate) enum ColorSlot {
 }
 
 /// A node property set by a class.
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum PropDecl {
+pub enum PropDecl {
     NoWrap(bool),
     /// `text-pretty`: wraps, without a lone last word.
     Pretty,
@@ -154,8 +157,9 @@ pub(crate) enum PropDecl {
 }
 
 /// What one utility declares.
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Decl {
+pub enum Decl {
     Set(StyleKey, PropertyValue),
     /// A value the utility implies for another property, applied before
     /// every other rule so any utility of that property wins wherever it is
@@ -470,7 +474,7 @@ pub(crate) struct Parts {
     transition_props: Option<u8>,
     duration: Option<f32>,
     ease: Option<[f32; 4]>,
-    spring: Option<crate::element::Spring>,
+    spring: Option<crate::Spring>,
     delay: Option<f32>,
     transition_none: bool,
     animate: Option<Option<KeyframeAnimation>>,

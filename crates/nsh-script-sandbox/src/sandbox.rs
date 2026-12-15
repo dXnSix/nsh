@@ -9,7 +9,7 @@
 //! interprets, and returning `true` unwinds the call with an exception no
 //! `catch` can swallow. A long-lived app therefore never accumulates time
 //! toward a limit; only a single call that does not return in time is cut
-//! off. A call is charged the time its thread runs ([`charged_now`]): time
+//! off. A call is charged the time its thread runs (`charged_now`): time
 //! the system keeps the app frozen or suspended in the background is not
 //! the call's.
 //!
@@ -24,12 +24,13 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
-use nsh_core::js::Limits;
-#[cfg(not(unix))]
-use nsh_core::time::Instant;
 use rquickjs::{Ctx, allocator::Allocator};
+
+#[cfg(not(unix))]
+use crate::time::Instant;
 
 /// The VM's allocator: enforces the heap limit itself and records a refused
 /// allocation. QuickJS reports running out in several ways (an
@@ -40,7 +41,7 @@ use rquickjs::{Ctx, allocator::Allocator};
 /// It allocates as QuickJS does without one (the system's `malloc`, sizes
 /// from the allocator): no header per allocation, many of which are a few
 /// dozen bytes. WebAssembly has no such `malloc`; it uses Rust's.
-pub(crate) struct HeapAllocator {
+pub struct HeapAllocator {
     /// Bytes allocated, as `usable_size` counts them.
     used: usize,
     /// Most bytes allocated at once (0: no limit).
@@ -53,7 +54,7 @@ pub(crate) struct HeapAllocator {
 impl HeapAllocator {
     /// An allocator of at most `limit` bytes (0: no limit) and the flag it
     /// sets when it refuses an allocation.
-    pub(crate) fn new(limit: usize) -> (Self, Arc<AtomicBool>) {
+    pub fn new(limit: usize) -> (Self, Arc<AtomicBool>) {
         let exhausted = Arc::new(AtomicBool::new(false));
         let allocator = Self {
             used: 0,
@@ -183,7 +184,7 @@ unsafe impl Allocator for HeapAllocator {
 
 /// The kind of call into JS, which decides its budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Phase {
+pub enum Phase {
     /// Evaluating the bundle (or a development update).
     Load,
     /// Everything else.
@@ -194,8 +195,9 @@ pub(crate) enum Phase {
 /// (and, cloned, with the reads Rust makes between JS's turns: a clone
 /// shares the clock).
 #[derive(Clone)]
-pub(crate) struct Budget {
-    limits: Limits,
+pub struct Budget {
+    load_budget: Duration,
+    call_budget: Duration,
     /// Whether a call is running (nested calls share its budget).
     running: Rc<Cell<bool>>,
     /// When the running call must have returned, on the clock calls are
@@ -208,7 +210,7 @@ pub(crate) struct Budget {
 }
 
 /// A call's clock ([`Budget::run`]), stopped when it drops.
-pub(crate) struct Running<'a> {
+pub struct Running<'a> {
     budget: &'a Budget,
     started: bool,
 }
@@ -220,9 +222,12 @@ impl Drop for Running<'_> {
 }
 
 impl Budget {
-    pub(crate) fn new(limits: Limits) -> Self {
+    /// Creates a new per-call execution budget with separate limits for bundle
+    /// loading (`load_budget`) and regular JS calls (`call_budget`).
+    pub fn new(load_budget: Duration, call_budget: Duration) -> Self {
         Self {
-            limits,
+            load_budget,
+            call_budget,
             running: Rc::new(Cell::new(false)),
             deadline: Rc::default(),
             tripped: Rc::default(),
@@ -230,14 +235,10 @@ impl Budget {
         }
     }
 
-    pub(crate) fn limits(&self) -> &Limits {
-        &self.limits
-    }
-
     /// Starts the clock of a call, unless one is running (nested calls
     /// share the outermost call's budget), until the guard drops: an unwind
     /// out of the call stops it too.
-    pub(crate) fn run(&self, phase: Phase) -> Running<'_> {
+    pub fn run(&self, phase: Phase) -> Running<'_> {
         Running {
             budget: self,
             started: self.begin(phase),
@@ -249,8 +250,8 @@ impl Budget {
             return false;
         }
         let budget = match phase {
-            Phase::Load => self.limits.load_budget,
-            Phase::Call => self.limits.call_budget,
+            Phase::Load => self.load_budget,
+            Phase::Call => self.call_budget,
         };
         self.phase.set(phase);
         self.tripped.set(None);
@@ -267,11 +268,11 @@ impl Budget {
     }
 
     /// Why the last call was cut off, if it overran its budget.
-    pub(crate) fn take_trip(&self) -> Option<String> {
+    pub fn take_trip(&self) -> Option<String> {
         self.tripped.take().map(|phase| {
             let (what, budget) = match phase {
-                Phase::Load => ("loading the bundle", self.limits.load_budget),
-                Phase::Call => ("a call into JS", self.limits.call_budget),
+                Phase::Load => ("loading the bundle", self.load_budget),
+                Phase::Call => ("a call into JS", self.call_budget),
             };
             format!(
                 "the script was interrupted: {what} exceeded its budget of {} ms",
@@ -282,18 +283,12 @@ impl Budget {
 
     /// The runtime's interrupt handler: true once the running call is past
     /// its deadline or the engine is stopping.
-    pub(crate) fn interrupt_handler(
-        &self,
-        stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Box<dyn FnMut() -> bool> {
+    pub fn interrupt_handler(&self, stop: Option<Arc<AtomicBool>>) -> Box<dyn FnMut() -> bool> {
         let deadline = self.deadline.clone();
         let tripped = self.tripped.clone();
         let phase = self.phase.clone();
         Box::new(move || {
-            if stop
-                .as_ref()
-                .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
-            {
+            if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
                 return true;
             }
             match deadline.get() {
@@ -309,7 +304,7 @@ impl Budget {
 
 /// A reading of the clock calls are charged on ([`charged_now`]).
 #[cfg(unix)]
-type Charged = std::time::Duration;
+type Charged = Duration;
 #[cfg(not(unix))]
 type Charged = Instant;
 
@@ -411,7 +406,7 @@ const HARDEN: &str = r#"
 
 /// Installs the hardening. Runs after the host's own globals and before the
 /// bundle.
-pub(crate) fn harden(cx: &Ctx<'_>) -> rquickjs::Result<()> {
+pub fn harden(cx: &Ctx<'_>) -> rquickjs::Result<()> {
     cx.eval::<(), _>(HARDEN)
 }
 
@@ -421,7 +416,7 @@ mod tests {
 
     #[test]
     fn an_unwind_out_of_a_call_stops_its_clock() {
-        let budget = Budget::new(Limits::default());
+        let budget = Budget::new(Duration::from_secs(10), Duration::from_secs(2));
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _running = budget.run(Phase::Call);
             panic!("out of the call");
@@ -439,10 +434,7 @@ mod tests {
     fn a_call_is_charged_the_time_it_runs_not_the_time_it_is_stopped() {
         use std::time::{Duration, Instant};
 
-        let budget = Budget::new(Limits {
-            call_budget: Duration::from_millis(50),
-            ..Limits::default()
-        });
+        let budget = Budget::new(Duration::from_secs(10), Duration::from_millis(50));
         let mut interrupt = budget.interrupt_handler(None);
         let _running = budget.run(Phase::Call);
         std::thread::sleep(Duration::from_millis(200));
@@ -461,7 +453,7 @@ mod tests {
 
     #[test]
     fn calls_without_a_budget_are_never_interrupted() {
-        let budget = Budget::new(Limits::standalone());
+        let budget = Budget::new(Duration::MAX, Duration::MAX);
         let mut interrupt = budget.interrupt_handler(None);
         let outer = budget.run(Phase::Load);
         assert!(outer.started);

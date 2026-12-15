@@ -4054,4 +4054,27 @@ mod geometry_tests {
             5
         );
     }
+
+    #[test]
+    fn resolved_text_style_inherits_font_feature_settings() {
+        let settings = crate::FontFeatureSettings::parse("'liga' 0, 'ss01'").unwrap();
+        let base = ResolvedTextStyle::default();
+        let changed = base.inherit(&TextStyle {
+            font_feature_settings: Some(settings),
+            ..Default::default()
+        });
+        assert_eq!(
+            changed.inherit(&TextStyle::default()).font_feature_settings,
+            settings
+        );
+        assert_eq!(
+            changed
+                .inherit(&TextStyle {
+                    font_feature_settings: Some(Default::default()),
+                    ..Default::default()
+                })
+                .font_feature_settings,
+            Default::default()
+        );
+    }
 }

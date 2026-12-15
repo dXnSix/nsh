@@ -1,40 +1,8 @@
-/// Identifier of an animation node, assigned by JS.
-pub type NodeId = u32;
+pub use nsh_tailwind::{AnimationProp, NodeId};
 
 /// Identifier of one started animation, assigned by JS; reported back when
 /// the animation finishes.
 pub type AnimationId = u32;
-
-/// A view property that an animation node can drive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AnimationProp {
-    /// `opacity`, 0..1.
-    Opacity,
-    /// `backgroundColor`, from a color interpolation.
-    BackgroundColor,
-    /// `borderColor`: the color of every side.
-    BorderColor,
-    /// `color` of a text: the whole text takes it.
-    Color,
-    /// The value of entry `n` of the view's `transform` list (translations
-    /// in points, rotations and skews in degrees).
-    Transform(u8),
-    /// Animated value slot `n` of a canvas drawing, or of a shader's layer
-    /// ([`crate::shader::ShaderLayer::slots`]): the canvas or the shader
-    /// draws again with it (a number or a color).
-    CanvasArg(u16),
-    /// `top` of a `position: sticky` view: how far from the viewport's
-    /// start of a vertical scroll view it sticks. The core hands it to the
-    /// scroll view's sticky cells (`StickyCell::offset`), never to the
-    /// view's bindings.
-    StickyTop,
-    /// `left`: the same in a horizontal scroll view.
-    StickyLeft,
-    /// Animated prop slot `n` of a registered native component: the platform
-    /// hands the value to the component under the slot's name
-    /// ([`crate::mount::MountItem::ComponentPropSlots`]), a number or a color.
-    ComponentSlot(u16),
-}
 
 /// The value of a native component's animated prop
 /// ([`AnimationProp::ComponentSlot`]), as the platform hands it over.
@@ -71,21 +39,6 @@ impl From<super::AnimationValue> for AnimatedPropValue {
             super::AnimationValue::Color(rgba) => AnimatedPropValue::Color(rgba.rotate_right(8)),
             other => AnimatedPropValue::Number(f64::from(other.number())),
         }
-    }
-}
-
-impl AnimationProp {
-    /// Parses a style key (transform entries are addressed by position).
-    pub fn from_name(name: &str) -> Option<AnimationProp> {
-        Some(match name {
-            "opacity" => AnimationProp::Opacity,
-            "backgroundColor" => AnimationProp::BackgroundColor,
-            "borderColor" => AnimationProp::BorderColor,
-            "color" => AnimationProp::Color,
-            "top" => AnimationProp::StickyTop,
-            "left" => AnimationProp::StickyLeft,
-            _ => return None,
-        })
     }
 }
 

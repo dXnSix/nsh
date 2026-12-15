@@ -57,8 +57,6 @@ mod protocol;
 mod reactive;
 mod rejections;
 mod resource;
-mod sandbox;
-mod script_sandbox;
 mod standard;
 #[cfg(test)]
 mod start_task;
@@ -91,6 +89,10 @@ pub use nsh_core::{
     platform::{ColorScheme, Environment, Idiom, Os},
 };
 
+pub use nsh_script_sandbox::{
+    SandboxBridgeFn, SandboxError, SandboxLimits, SandboxLogEntry, SandboxRunOutput, ScriptSandbox,
+};
+
 pub use crate::{
     bytecode::{
         BUNDLE_NAME, BYTECODE_VERSION, Strip, compile_bytecode, compile_bytecode_with,
@@ -105,10 +107,6 @@ pub use crate::{
         ErrorHandler, ExtensionFailureHandler, Host, HostOptions, LineExtentMeasurer, TextMeasurer,
     },
     net::{FetchEvent, FetchOp, HttpBody, HttpHead, HttpRequest, NetworkQueue, RequestId},
-    script_sandbox::{
-        SandboxBridgeFn, SandboxError, SandboxLimits, SandboxLogEntry, SandboxRunOutput,
-        ScriptSandbox,
-    },
 };
 
 /// Marks an engine context to mount plain JS roots on the host's surface

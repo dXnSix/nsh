@@ -12,21 +12,7 @@ use crate::{
 /// Edge insets in points.
 pub type EdgeInsets = Edges<Points>;
 
-/// Which touches a view and its children receive (`pointerEvents`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
-pub enum PointerEvents {
-    /// The view and its children receive touches (default).
-    #[default]
-    Auto,
-    /// Neither the view nor its children receive touches.
-    None,
-    /// Only the children receive touches; the view itself is transparent to them.
-    #[prop(rename = "box-none")]
-    BoxNone,
-    /// Only the view receives touches, never its children.
-    #[prop(rename = "box-only")]
-    BoxOnly,
-}
+pub use nsh_tailwind::PointerEvents;
 
 /// What an element is, for assistive technologies (`role`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]

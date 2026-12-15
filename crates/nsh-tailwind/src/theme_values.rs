@@ -1,6 +1,6 @@
 //! The Rust types of resolved design tokens, their canonical JSON
 //! serialization, and their TypeScript types: the one mapping used by
-//! [`super::Token`], [`super::TokenKey`], and [`super::ResolvedTokens::get_as`].
+//! [`crate::Token`], [`crate::TokenKey`], and [`crate::ResolvedTokens::get_as`].
 //!
 //! | Value kind | Rust type |
 //! | --- | --- |
@@ -20,13 +20,13 @@
 
 use std::{sync::Arc, time::Duration};
 
-use super::{CubicBezier, Token, TokenKind};
 use crate::{
     Color, JsonValue,
     color::Hsla,
     effects::GradientKind,
     geometry::{DefiniteLength, Points},
     style::{BorderStyle, LineHeight},
+    tokens::{CubicBezier, Token, TokenKind},
 };
 
 /// The TypeScript type of a resolved value of `kind` as TS reads it
@@ -74,8 +74,7 @@ pub fn token_ts_type(kind: TokenKind) -> &'static str {
 }
 
 /// A text style as one token (`typography`): its font size with its font
-/// family, line height, letter spacing and weight, which
-/// [`super::Styled::typography`] sets together.
+/// family, line height, letter spacing and weight.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Typography {
     /// The font family (a CSS family list), when it sets one.
@@ -128,8 +127,6 @@ impl Typography {
         self
     }
 }
-
-crate::static_reactive!(Typography: Typography);
 
 /// What a [`Blur`] blurs.
 #[non_exhaustive]
@@ -230,7 +227,8 @@ impl Default for TransitionToken {
 }
 
 /// `d` in milliseconds.
-pub(crate) fn millis(d: Duration) -> f64 {
+#[doc(hidden)]
+pub fn millis(d: Duration) -> f64 {
     d.as_nanos() as f64 / 1e6
 }
 

@@ -1946,4 +1946,27 @@ mod tests {
         assert!(CanvasFont::parse("14px").is_none());
         assert!(CanvasFont::parse("14px , ").is_none());
     }
+
+    #[test]
+    fn css_font_families_round_trip_through_canvas_font() {
+        let decoded = |raw: &str| {
+            let mut out = Vec::new();
+            crate::for_each_font_family(raw, |f| out.push(format!("{f:?}")));
+            out
+        };
+        for raw in [
+            "'A\"B', serif",
+            "\"A\\\"B\", serif",
+            "'A\\\\B', monospace",
+            "a\\b, sans-serif",
+            "'Quote\\'s, Back\\\\slash', ui-rounded",
+        ] {
+            let expected = decoded(raw);
+            let css_list = crate::css_font_families(raw);
+            let shorthand = format!("13px {css_list}");
+            let parsed = CanvasFont::parse(&shorthand).expect("valid CSS font");
+            let text_family = parsed.text_style().font_family.expect("has font_family");
+            assert_eq!(decoded(&text_family.name()), expected, "{raw}");
+        }
+    }
 }

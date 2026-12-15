@@ -119,3 +119,19 @@ pub fn declarations() -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declarations_expose_rem_dimension_and_length_types() {
+        let dts = declarations();
+        assert!(dts.contains(
+            r#"export type DimensionValue = number | `${number}%` | `${number}rem` | "auto";"#
+        ));
+        assert!(
+            dts.contains(r#"export type LengthValue = number | `${number}%` | `${number}rem`;"#)
+        );
+    }
+}

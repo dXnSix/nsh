@@ -18,12 +18,11 @@ mod app_dirs;
 pub mod audio;
 pub mod canvas;
 pub mod clipboard;
-pub mod color;
+pub use nsh_tailwind::color;
 mod core;
-mod css;
-mod css_named;
+pub(crate) use nsh_tailwind::css;
 pub mod desktop;
-mod effects;
+pub(crate) use nsh_tailwind::effects;
 pub mod element;
 pub mod fake;
 pub mod file_dialog;
@@ -33,7 +32,7 @@ pub mod flatten;
 pub mod focus;
 pub mod geometry;
 pub mod gpu;
-mod grid;
+pub(crate) use nsh_tailwind::grid;
 pub mod host_channel;
 pub mod i18n;
 pub mod id_table;
@@ -46,7 +45,7 @@ pub mod keyboard;
 pub mod keymap;
 pub mod list_diff;
 pub mod log_file;
-mod lru;
+pub(crate) use nsh_tailwind::lru;
 pub mod main_thread;
 pub mod mobile;
 mod mount;
@@ -68,10 +67,10 @@ pub mod runtime_data;
 pub mod scroll;
 pub mod selection;
 pub mod shader;
-pub mod shape;
+pub use nsh_tailwind::shape;
 pub mod single_instance;
 pub mod storage;
-mod style;
+pub(crate) use nsh_tailwind::style;
 #[cfg(feature = "svg")]
 pub mod svg;
 /// SVG without the renderer: recognized, never drawn.
@@ -101,11 +100,11 @@ macro_rules! __require_svg {
         );
     };
 }
-pub mod tailwind;
+pub use nsh_tailwind::tailwind;
 mod text;
 pub mod text_edit;
 pub mod time;
-mod transform;
+pub(crate) use nsh_tailwind::transform;
 pub mod transition;
 /// The URL parser's slot, which a web runtime fills from the browser.
 #[doc(hidden)]

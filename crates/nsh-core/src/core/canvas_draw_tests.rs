@@ -179,13 +179,11 @@ fn view_paints_resolve_in_place_of_their_placeholders() {
         .line_width_from_view()
         .stroke_style_from_view(SvgPaint::CurrentColor)
         .finish();
-    let paint = crate::style::PaintStyle {
-        fill: Some(SvgPaint::Color(crate::style::Color::from_srgb_u32(
-            0x00ff_00ff,
-        ))),
-        stroke_width: Some(px(2.0)),
-        ..Default::default()
-    };
+    let mut paint = crate::style::PaintStyle::default();
+    paint.fill = Some(SvgPaint::Color(crate::style::Color::from_srgb_u32(
+        0x00ff_00ff,
+    )));
+    paint.stroke_width = Some(px(2.0));
     let current = crate::style::Color::from_srgb_u32(0xff00_00ff);
     let background = crate::style::Color::from_srgb_u32(0x0000_ffff);
     let painted = drawing.painted(&paint, current, background, &[], Size::default());

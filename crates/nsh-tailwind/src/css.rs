@@ -89,7 +89,8 @@ pub(crate) fn length_or_percent(s: &str) -> Option<DefiniteLength> {
 }
 
 /// An angle in degrees: `45deg`, `0.5turn`, `1rad`, `100grad`, `0`.
-pub(crate) fn angle(s: &str) -> Option<f32> {
+#[doc(hidden)]
+pub fn angle(s: &str) -> Option<f32> {
     let s = s.trim();
     if let Some(n) = s.strip_suffix("deg") {
         return number(n);
@@ -158,7 +159,8 @@ fn basis(w: &str) -> Option<&str> {
 
 /// Whether `s` is CSS's `currentColor` keyword (ASCII case insensitive, as
 /// CSS keywords are).
-pub(crate) fn is_current_color(s: &str) -> bool {
+#[doc(hidden)]
+pub fn is_current_color(s: &str) -> bool {
     s.trim().eq_ignore_ascii_case("currentcolor")
 }
 
@@ -206,7 +208,8 @@ pub(crate) fn with_current_color(s: &str, color: Color) -> String {
 }
 
 /// Parses a CSS Color 4 color.
-pub(crate) fn color(s: &str) -> Option<Color> {
+#[doc(hidden)]
+pub fn color(s: &str) -> Option<Color> {
     let s = s.trim();
     if let Some(hex) = s.strip_prefix('#') {
         return parse_hex(hex.as_bytes());
@@ -689,7 +692,8 @@ use crate::{
 };
 
 /// A `box-shadow` list (`none` is empty).
-pub(crate) fn box_shadows(s: &str) -> Option<Vec<BoxShadow>> {
+#[doc(hidden)]
+pub fn box_shadows(s: &str) -> Option<Vec<BoxShadow>> {
     Some(shadow_layers(s)?.into_iter().map(|(l, _)| l).collect())
 }
 
@@ -757,7 +761,8 @@ fn shadow_layer(s: &str) -> Option<(BoxShadow, bool)> {
 }
 
 /// A `background-image` list of gradients (`none` is empty).
-pub(crate) fn gradients(s: &str) -> Option<Vec<Gradient>> {
+#[doc(hidden)]
+pub fn gradients(s: &str) -> Option<Vec<Gradient>> {
     let s = s.trim();
     if s.is_empty() || s == "none" {
         return Some(Vec::new());
@@ -767,7 +772,8 @@ pub(crate) fn gradients(s: &str) -> Option<Vec<Gradient>> {
 
 /// `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`
 /// (and their `repeating-` forms).
-pub(crate) fn gradient(s: &str) -> Option<Gradient> {
+#[doc(hidden)]
+pub fn gradient(s: &str) -> Option<Gradient> {
     let s = s.trim();
     let open = s.find('(')?;
     let name = s[..open].trim();
