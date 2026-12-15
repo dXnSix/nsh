@@ -311,3 +311,118 @@ export function TsxBadge(props: { text: string }) {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cargo_metadata_uses_manifest_dir_and_locked_without_mutating_workspace_lockfile() {
+    let root = temp_dir("cargo-locked-no-mutate");
+    let module_dir = root.join("modules/ui/demo_mod");
+    let preview_dir = module_dir.join("preview");
+    let dep_dir = root.join("deps/helper_lib");
+    let unused_patch_dir = root.join("deps/unused_patch_pkg");
+    fs::create_dir_all(module_dir.join("src")).unwrap();
+    fs::create_dir_all(preview_dir.join(".cargo")).unwrap();
+    fs::create_dir_all(dep_dir.join("src")).unwrap();
+    fs::create_dir_all(unused_patch_dir.join("src")).unwrap();
+
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"modules/ui/demo_mod\", \"deps/helper_lib\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        module_dir.join("Cargo.toml"),
+        "[package]\nname = \"demo_mod\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nhelper_lib = { path = \"../../../deps/helper_lib\" }\n",
+    )
+    .unwrap();
+    fs::write(module_dir.join("src/lib.rs"), "pub fn init() {}\n").unwrap();
+
+    fs::write(
+        dep_dir.join("Cargo.toml"),
+        "[package]\nname = \"helper_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(dep_dir.join("src/lib.rs"), "pub fn helper() {}\n").unwrap();
+    fs::write(
+        dep_dir.join("nsh.json"),
+        r#"{
+  "name": "helper_lib",
+  "version": "0.1.0",
+  "exports": {
+    "helper/ui": "src/index.tsx"
+  }
+}"#,
+    )
+    .unwrap();
+    fs::write(dep_dir.join("src/index.tsx"), "export const X = 1;\n").unwrap();
+
+    // Standalone crate used only in preview/.cargo/config.toml's unused patch.
+    fs::write(
+        unused_patch_dir.join("Cargo.toml"),
+        "[package]\nname = \"unused_patch_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(unused_patch_dir.join("src/lib.rs"), "").unwrap();
+
+    // Generate the clean workspace Cargo.lock from workspace root.
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let status = std::process::Command::new(&cargo)
+        .current_dir(&root)
+        .args(["generate-lockfile", "--offline"])
+        .status()
+        .expect("generate workspace Cargo.lock");
+    assert!(status.success(), "cargo generate-lockfile failed");
+    let lock_path = root.join("Cargo.lock");
+    let lock_before = fs::read_to_string(&lock_path).expect("read initial Cargo.lock");
+    assert!(
+        !lock_before.contains("[[patch.unused]]"),
+        "initial lockfile should have no unused patches"
+    );
+
+    // Preview directory has its own `.cargo/config.toml` with an unused patch,
+    // mimicking `modules/ui/tinto-token-editor/preview/.cargo/config.toml`.
+    let patch_path_toml = unused_patch_dir.to_string_lossy().replace('\\', "/");
+    fs::write(
+        preview_dir.join(".cargo/config.toml"),
+        format!("[patch.crates-io]\nunused_patch_pkg = {{ path = \"{patch_path_toml}\" }}\n"),
+    )
+    .unwrap();
+    fs::write(
+        preview_dir.join("nsh.json"),
+        r#"{ "name": "Demo Mod Preview", "version": "0.1.0" }"#,
+    )
+    .unwrap();
+    fs::write(
+        preview_dir.join(nshm::LOCK),
+        r#"{
+  "version": 1,
+  "packages": [
+    { "name": "demo_mod", "version": "0.1.0", "path": "..", "module": "demo_mod/native" }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    // Run discovery while the process cwd is `preview_dir` (restored via Drop guard).
+    struct CwdGuard(std::path::PathBuf);
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+    let _cwd_guard = CwdGuard(std::env::current_dir().unwrap());
+    std::env::set_current_dir(&preview_dir).unwrap();
+    let discovered = nshm::exports(&preview_dir);
+    drop(_cwd_guard);
+
+    let found_exports = discovered.expect("cargo exports discovery should succeed with --locked");
+    assert_eq!(found_exports.len(), 1, "{found_exports:?}");
+    assert_eq!(found_exports[0].0, "helper/ui");
+
+    let lock_after = fs::read_to_string(&lock_path).expect("read Cargo.lock after discovery");
+    assert_eq!(
+        lock_after, lock_before,
+        "read-only cargo metadata discovery must never mutate Cargo.lock"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
