@@ -2125,12 +2125,14 @@ mod tests {
         }
         let make_style = |transform: Transform| ViewStyle {
             transform,
-            transition: Some(Transition {
-                properties: TransitionProps(TransitionProps::TRANSFORM),
-                duration: 200.0,
-                delay: 0.0,
-                easing: [0.0, 0.0, 1.0, 1.0],
-                spring: None,
+            transition: Some({
+                let mut t = Transition::default();
+                t.properties = TransitionProps(TransitionProps::TRANSFORM);
+                t.duration = 200.0;
+                t.delay = 0.0;
+                t.easing = [0.0, 0.0, 1.0, 1.0];
+                t.spring = None;
+                t
             }),
             ..ViewStyle::default()
         };
@@ -2655,12 +2657,14 @@ mod tests {
 
     fn style_with_transition(duration: f32, delay: f32, spring: Option<Spring>) -> ViewStyle {
         ViewStyle {
-            transition: Some(Transition {
-                properties: TransitionProps(TransitionProps::ALL),
-                duration,
-                delay,
-                easing: Transition::EASE,
-                spring,
+            transition: Some({
+                let mut t = Transition::default();
+                t.properties = TransitionProps(TransitionProps::ALL);
+                t.duration = duration;
+                t.delay = delay;
+                t.easing = Transition::EASE;
+                t.spring = spring;
+                t
             }),
             ..ViewStyle::default()
         }

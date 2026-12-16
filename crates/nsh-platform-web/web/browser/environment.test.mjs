@@ -104,12 +104,12 @@ test("setTheme and updateTheme hand the theme to the engine and return its diagn
     calls.push([op, args]);
     if (op === 406 && args[0] === 12) throw new TypeError("setTheme: expected a theme document (an object) or null");
     if (op === 406) return [];
-    if (op === 409) return said;
+    if (op === 422) return said;
   });
   assert.deepEqual(env.api.setTheme(document), []);
   assert.deepEqual(env.api.setTheme(null), []);
   assert.deepEqual(env.api.updateTheme(patch), said);
-  assert.deepEqual(calls, [[406, [document]], [406, [null]], [409, [patch]]]);
+  assert.deepEqual(calls, [[406, [document]], [406, [null]], [422, [patch]]]);
   // The core applies them with the turn's ops: what read a token follows
   // once the engine hands the tokens on (`changedTokens`), not before.
   assert.deepEqual(writes, []);
@@ -121,11 +121,11 @@ test("resetTheme hands the names to the engine", () => {
   const calls = [];
   const { env, writes } = environment((op, args) => {
     calls.push([op, args]);
-    if (op === 410 && typeof args[0] === "string") throw new TypeError("resetTheme: expected token names (string[]) or nothing");
+    if (op === 423 && typeof args[0] === "string") throw new TypeError("resetTheme: expected token names (string[]) or nothing");
   });
   assert.equal(env.api.resetTheme(["brand"]), undefined);
   env.api.resetTheme();
-  assert.deepEqual(calls, [[410, [["brand"]]], [410, [undefined]]]);
+  assert.deepEqual(calls, [[423, [["brand"]]], [423, [undefined]]]);
   assert.deepEqual(writes, []);
   assert.throws(() => env.api.resetTheme("brand"), TypeError);
 });

@@ -1759,7 +1759,7 @@ fn css(config: &InputConfig) -> String {
     let selection = css_color(nsh_core::selection::highlight_color(
         config
             .selection_color
-            .unwrap_or(nsh_core::Color(0x007a_ffff)),
+            .unwrap_or(nsh_core::Color::from_srgb_u32(0x007a_ffff)),
         nsh_core::geometry::percentage(0.3),
     ));
     let _ = writeln!(

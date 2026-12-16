@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     Color, EventKind, IMAGE_SCALES, ImageScales, StyleValue,
     animation::{AnimationOp, AnimationProp},
-    element::{input, modal, screen, stack},
+    element::{input, modal, screen, stack, tokens::ResolvedTokensTestExt},
     geometry::{point, px},
 };
 
@@ -5561,17 +5561,17 @@ mod fork_overlays;
 mod fork_theming;
 mod fork_windows;
 
+#[path = "../cull_reparent_tests.rs"]
+mod cull_reparent_tests;
+#[path = "../display_contents_tests.rs"]
+mod display_contents_tests;
+#[path = "../nested_theme_scope_tests.rs"]
+mod nested_theme_scope_tests;
 #[path = "../replaced_component_tests.rs"]
 mod replaced_component;
 #[path = "../slot_place_tests.rs"]
 mod slot_place_in_nested_content;
 #[path = "../slot_through_tests.rs"]
 mod slot_target_through_components;
-#[path = "../cull_reparent_tests.rs"]
-mod cull_reparent_tests;
 #[path = "../text_alignment_tests.rs"]
 mod text_alignment_tests;
-#[path = "../display_contents_tests.rs"]
-mod display_contents_tests;
-#[path = "../nested_theme_scope_tests.rs"]
-mod nested_theme_scope_tests;

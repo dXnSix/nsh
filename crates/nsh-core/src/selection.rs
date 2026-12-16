@@ -1238,7 +1238,7 @@ impl KeptRows {
 /// it.
 #[doc(hidden)]
 pub fn highlight_color(color: Color, tint: Percentage) -> Color {
-    if color.0 & 0xff == 0xff {
+    if color.alpha() >= 1.0 {
         color.with_alpha(tint.0)
     } else {
         color
@@ -1256,10 +1256,10 @@ pub fn highlight_color(color: Color, tint: Percentage) -> Color {
 /// this; apps do not call it.
 #[doc(hidden)]
 pub fn handle_color(color: Color) -> Color {
-    if color.0 & 0xff == 0 {
+    if color.is_transparent() {
         color
     } else {
-        Color(color.0 | 0xff)
+        color.opaque()
     }
 }
 
@@ -2339,26 +2339,30 @@ mod tests {
         let tint = crate::geometry::percentage(0.3);
         // `selection:bg-primary/20`: the app chose the highlight's alpha.
         assert_eq!(
-            highlight_color(Color(0x2563_eb33), tint),
-            Color(0x2563_eb33)
+            highlight_color(Color::from_srgb_u32(0x2563_eb33), tint),
+            Color::from_srgb_u32(0x2563_eb33)
         );
         assert_eq!(
-            highlight_color(Color(0x2563_ebfe), tint),
-            Color(0x2563_ebfe)
+            highlight_color(Color::from_srgb_u32(0x2563_ebfe), tint),
+            Color::from_srgb_u32(0x2563_ebfe)
         );
         // `selection:bg-transparent` hides the highlight, as in CSS.
         assert_eq!(
-            highlight_color(Color(0x2563_eb00), tint),
-            Color(0x2563_eb00)
+            highlight_color(Color::from_srgb_u32(0x2563_eb00), tint),
+            Color::from_srgb_u32(0x2563_eb00)
         );
         // An opaque color (an accent, the platform's default) is a tint.
         assert_eq!(
-            highlight_color(Color(0x2563_ebff), tint),
-            Color(0x2563_eb4d)
+            highlight_color(Color::from_srgb_u32(0x2563_ebff), tint).to_srgb_u32(),
+            0x2563_eb4d
         );
         assert_eq!(
-            highlight_color(Color(0x2563_ebff), crate::geometry::percentage(0.2)),
-            Color(0x2563_eb33)
+            highlight_color(
+                Color::from_srgb_u32(0x2563_ebff),
+                crate::geometry::percentage(0.2)
+            )
+            .to_srgb_u32(),
+            0x2563_eb33
         );
     }
 
@@ -2366,11 +2370,23 @@ mod tests {
     /// highlight has, but stay hidden with a transparent one.
     #[test]
     fn a_selections_handles_are_its_color_made_opaque() {
-        assert_eq!(handle_color(Color(0x2563_eb33)), Color(0x2563_ebff));
-        assert_eq!(handle_color(Color(0x2563_eb01)), Color(0x2563_ebff));
-        assert_eq!(handle_color(Color(0x2563_ebff)), Color(0x2563_ebff));
+        assert_eq!(
+            handle_color(Color::from_srgb_u32(0x2563_eb33)),
+            Color::from_srgb_u32(0x2563_ebff)
+        );
+        assert_eq!(
+            handle_color(Color::from_srgb_u32(0x2563_eb01)),
+            Color::from_srgb_u32(0x2563_ebff)
+        );
+        assert_eq!(
+            handle_color(Color::from_srgb_u32(0x2563_ebff)),
+            Color::from_srgb_u32(0x2563_ebff)
+        );
         // `selection:bg-transparent` (a code field drawing its own) hides them.
-        assert_eq!(handle_color(Color(0x2563_eb00)), Color(0x2563_eb00));
+        assert_eq!(
+            handle_color(Color::from_srgb_u32(0x2563_eb00)),
+            Color::from_srgb_u32(0x2563_eb00)
+        );
     }
 
     /// [`word_step`] as it was, finding each character from its text's

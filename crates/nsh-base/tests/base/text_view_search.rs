@@ -79,7 +79,7 @@ fn backgrounds(screen: &nsh_testing::Screen, text: &str) -> Vec<Option<f32>> {
         .map(|style| {
             style
                 .background
-                .map(|b| ((b.color.0 & 0xff) as f32 / 255.0 * 100.0).round() / 100.0)
+                .map(|b| ((b.color.to_srgb_u32() & 0xff) as f32 / 255.0 * 100.0).round() / 100.0)
         })
         .collect()
 }

@@ -4057,7 +4057,7 @@ mod tests {
                             };
                             let mut span = text(t);
                             if let Some(tok) = token {
-                                *span.style() = tok.style();
+                                *span.style() = tok.style(&crate::syntax::Palette::of_theme());
                             }
                             if !stable || !marks.is_empty() {
                                 let style_marks = marks.clone();

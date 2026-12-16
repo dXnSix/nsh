@@ -172,7 +172,7 @@ fn the_thumbs_hover_follows_the_switch() {
         let mut last = std::collections::HashMap::new();
         for item in seen.lock().unwrap().iter() {
             if let MountItem::ViewStyle { id, style } = item {
-                last.insert(*id, style.background_color.0);
+                last.insert(*id, style.background_color.to_srgb_u32());
             }
         }
         last.values().any(|&c| c >> 8 == 0xff)

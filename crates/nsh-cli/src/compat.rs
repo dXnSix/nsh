@@ -375,6 +375,7 @@ mod tests {
     fn the_record_keeps_only_the_nshms_files() {
         let set = SetDescription {
             specifier: "my-gauge".to_owned(),
+            entry: 0,
             exports: vec![ExportDescription {
                 name: "Gauge".to_owned(),
                 kind: ExportKind::Component,
@@ -385,6 +386,10 @@ mod tests {
             native_values: Vec::new(),
             assets: Vec::new(),
             undocumented: Vec::new(),
+            class_extensions: Vec::new(),
+            class_types: Vec::new(),
+            component_types: Vec::new(),
+            primitives: Vec::new(),
         };
         let files = files(&[set]);
         assert_eq!(

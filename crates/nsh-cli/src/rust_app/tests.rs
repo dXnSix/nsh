@@ -3445,9 +3445,8 @@ fn generated_profiles_tune_dev_and_design_while_leaving_release_and_web_untouche
     app.write_workspace().unwrap();
     let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
     assert!(
-        manifest.contains(
-            "[profile.dev.package.\"*\"]\nopt-level = 1\ndebug = \"line-tables-only\"\n"
-        ),
+        manifest
+            .contains("[profile.dev.package.\"*\"]\nopt-level = 1\ndebug = \"line-tables-only\"\n"),
         "{manifest}"
     );
     assert!(
@@ -3558,7 +3557,6 @@ fn crates_that_take_nsh_through_another_crate_use_its_nsh() {
     let checkout = dir.join("nsh");
     write_crate(&checkout.join("crates/nsh-core"), "nsh-core", "", "");
     let core = checkout.join("crates/nsh-core");
-    let checkout = dunce::canonicalize(&checkout).unwrap();
     write_crate(
         &dir.join("framework"),
         "framework",
@@ -3603,8 +3601,7 @@ fn crates_that_take_nsh_through_another_crate_use_its_nsh() {
 #[cfg(unix)]
 #[test]
 fn generated_hosts_spell_a_symlinked_checkout_as_the_app_does() {
-    let dir =
-        std::env::temp_dir().join(format!("nsh-symlink-checkout-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("nsh-symlink-checkout-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let dir = dunce::canonicalize(&dir).unwrap();
@@ -5524,9 +5521,7 @@ mod served_sets {
         own
     }
 
-    fn specifiers(
-        sets: &[nsh_core::element::description::SetDescription],
-    ) -> Vec<(&str, usize)> {
+    fn specifiers(sets: &[nsh_core::element::description::SetDescription]) -> Vec<(&str, usize)> {
         sets.iter()
             .map(|s| (s.specifier.as_str(), s.entry))
             .collect()
@@ -5560,8 +5555,8 @@ mod served_sets {
     fn a_crate_listed_and_served_is_refused() {
         // The library's crate in "rust" too, after a crate serving it:
         // its set is the one served.
-        let error = read_sets(&[serving("app/a", library()), library()], &["a", "acme-ui"])
-            .unwrap_err();
+        let error =
+            read_sets(&[serving("app/a", library()), library()], &["a", "acme-ui"]).unwrap_err();
         assert!(
             error.starts_with(
                 "the crate acme-ui has no UI set of its own: another crate of the app has the same set"
@@ -5836,15 +5831,19 @@ fn nshm_linked_through_cargo_are_listed_by_their_sets_crates() {
         krate("acme-bare", Link::Cargo(None)),
         krate("nsh-extra", Link::Nsh("version = \"0.10.0\"".into())),
     ];
-    let set = |specifier: &'static str| -> nsh_core::element::description::SetDescription {
-        nsh_core::element::Registry::ui_set(specifier).into()
-    };
+    let set =
+        |entry: usize, specifier: &'static str| -> nsh_core::element::description::SetDescription {
+            let mut s: nsh_core::element::description::SetDescription =
+                nsh_core::element::Registry::ui_set(specifier).into();
+            s.entry = entry;
+            s
+        };
     let sets = [
-        set("app/native"),
-        set("acme/charts"),
-        set("acme/local"),
-        set("acme/bare"),
-        set("nsh-extra"),
+        set(0, "app/native"),
+        set(1, "acme/charts"),
+        set(2, "acme/local"),
+        set(3, "acme/bare"),
+        set(4, "nsh-extra"),
     ];
     let defined = |specifier: &str, name: &str, version: &str| {
         let mut c = nsh_core::element::description::SetCrateDescription::default();

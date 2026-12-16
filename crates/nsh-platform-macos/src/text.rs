@@ -1466,38 +1466,38 @@ fn prepare_options(
             } else {
                 (None, false)
             };
-            let trim_insets =
-                if options.text_box_trim.trims_start() || options.text_box_trim.trims_end() {
-                    let (normal_up, normal_down) = if lh > 0.0 {
-                        let up = strut_up.unwrap_or(ascent);
-                        (up, (lh - up).max(0.0))
-                    } else {
-                        (ascent, descent + leading)
-                    };
-                    let trim_top = if options.text_box_trim.trims_start() {
-                        let over = options
-                            .text_box_edge
-                            .over(
-                                Points(ascent as f32),
-                                Points(cap as f32),
-                                Points(x_height as f32),
-                            )
-                            .0 as CGFloat;
-                        (normal_up - over).max(0.0)
-                    } else {
-                        0.0
-                    };
-                    let trim_bottom = if options.text_box_trim.trims_end() {
-                        let under =
-                            options.text_box_edge.under(Points(descent as f32)).0 as CGFloat;
-                        (normal_down - under).max(0.0)
-                    } else {
-                        0.0
-                    };
-                    (trim_top, trim_bottom)
+            let trim_insets = if options.text_box_trim.trims_start()
+                || options.text_box_trim.trims_end()
+            {
+                let (normal_up, normal_down) = if lh > 0.0 {
+                    let up = strut_up.unwrap_or(ascent);
+                    (up, (lh - up).max(0.0))
                 } else {
-                    (0.0, 0.0)
+                    (ascent, descent + leading)
                 };
+                let trim_top = if options.text_box_trim.trims_start() {
+                    let over = options
+                        .text_box_edge
+                        .over(
+                            Points(ascent as f32),
+                            Points(cap as f32),
+                            Points(x_height as f32),
+                        )
+                        .0 as CGFloat;
+                    (normal_up - over).max(0.0)
+                } else {
+                    0.0
+                };
+                let trim_bottom = if options.text_box_trim.trims_end() {
+                    let under = options.text_box_edge.under(Points(descent as f32)).0 as CGFloat;
+                    (normal_down - under).max(0.0)
+                } else {
+                    0.0
+                };
+                (trim_top, trim_bottom)
+            } else {
+                (0.0, 0.0)
+            };
             (strut_up, near, trim_insets)
         } else {
             (None, false, (0.0, 0.0))
@@ -4460,10 +4460,10 @@ mod tests {
         );
         // An opaque color is a tint, at about 30%.
         assert_eq!(
-            tint(Some(Color::from_srgb_u32(0x2563_ebff))),
-            Color::from_srgb_u32(0x2563_eb4d)
+            tint(Some(Color::from_srgb_u32(0x2563_ebff))).to_srgb_u32(),
+            0x2563_eb4d
         );
-        assert_eq!(tint(None), Color::from_srgb_u32(0x007a_ff4d));
+        assert_eq!(tint(None).to_srgb_u32(), 0x007a_ff4d);
     }
 
     #[test]

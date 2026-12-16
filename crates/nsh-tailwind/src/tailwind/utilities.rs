@@ -3446,7 +3446,10 @@ pub(crate) fn reads_token(theme: &Theme, utility: &str, read: &mut Vec<u64>) -> 
             if tokens.step_line_height(base).is_some() {
                 record(&lh_name);
                 any = true;
-            } else if tokens.step("text", &format!("{base}--line-height")).is_some() {
+            } else if tokens
+                .step("text", &format!("{base}--line-height"))
+                .is_some()
+            {
                 // Record negative line-height token reads too so flipping it
                 // positive under the same token names still invalidates cache.
                 record(&lh_name);

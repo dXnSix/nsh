@@ -2202,7 +2202,8 @@ pub struct Pending {
     /// Physical horizontal writes that came *after* a logical `start` / `end`
     /// declaration, so [`apply_direction`] lets the later physical side win
     /// without losing the logical side in the opposite direction.
-    pub(crate) logical_overrides: LogicalOverrides,
+    #[doc(hidden)]
+    pub logical_overrides: LogicalOverrides,
     /// `position: "fixed"`: laid out and mounted in its root view's box.
     #[doc(hidden)]
     pub fixed_position: bool,
@@ -2569,8 +2570,9 @@ impl LogicalPairOverride {
 
 /// Physical-over-logical side overrides recorded while declarations apply,
 /// consumed by [`apply_direction`].
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct LogicalOverrides {
+pub struct LogicalOverrides {
     margin: LogicalPairOverride,
     padding: LogicalPairOverride,
     inset: LogicalPairOverride,
@@ -3683,9 +3685,7 @@ impl Len {
                         .ok_or(StyleError::InvalidValue);
                 }
                 if let Some(r) = s.strip_suffix("rem") {
-                    return css::number(r)
-                        .map(Len::Rem)
-                        .ok_or(StyleError::InvalidValue);
+                    return css::number(r).map(Len::Rem).ok_or(StyleError::InvalidValue);
                 }
                 Err(StyleError::InvalidValue)
             }

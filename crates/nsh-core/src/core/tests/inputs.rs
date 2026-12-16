@@ -63,7 +63,10 @@ fn an_input_takes_its_caret_and_selection_colors_apart() {
             _ => None,
         })
     };
-    let (red, blue) = (Color::from_srgb_u32(0xff00_00ff), Color::from_srgb_u32(0x0000_ffff));
+    let (red, blue) = (
+        Color::from_srgb_u32(0xff00_00ff),
+        Color::from_srgb_u32(0x0000_ffff),
+    );
     assert_eq!(
         colors(
             "",
@@ -368,8 +371,14 @@ fn selection_classes_reach_the_texts_inside() {
     };
     // Tailwind's `& *::selection`: the view's reaches the texts in it; a
     // text's own wins.
-    assert_eq!(highlight(&batch, 3), Some(Some(Color::from_srgb_u32(0xfb2c_36ff))));
-    assert_eq!(highlight(&batch, 5), Some(Some(Color::from_srgb_u32(0x2b7f_ffff))));
+    assert_eq!(
+        highlight(&batch, 3),
+        Some(Some(Color::from_srgb_u32(0xfb2c_36ff)))
+    );
+    assert_eq!(
+        highlight(&batch, 5),
+        Some(Some(Color::from_srgb_u32(0x2b7f_ffff)))
+    );
     c.apply(class_op(2, "")).unwrap();
     let batch = c.commit().unwrap();
     assert_eq!(highlight(&batch, 3), Some(None));

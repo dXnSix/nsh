@@ -26,8 +26,8 @@ use nsh_core::{
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, Screen};
 
-const RED: Color = Color(0xff00_00ff);
-const GREEN: Color = Color(0x00ff_00ff);
+const RED: Color = Color::from_srgb_u32(0xff00_00ff);
+const GREEN: Color = Color::from_srgb_u32(0x00ff_00ff);
 const BLUE: u32 = 0x0000_ffff;
 
 /// Line `line`, UTF-16 columns `columns`.

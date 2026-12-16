@@ -1184,7 +1184,7 @@ fn open(
     // `restoreBounds`: where the window was when the app last ran, fitted on
     // the displays there are now (the engine keeps it as the window moves).
     let (app, placement) = match app {
-        Ok(app) if main.restore_bounds => {
+        Ok(app) if main.restore_bounds.unwrap_or(true) => {
             let config = engine_config(&options, app);
             let placement = config.main_window_placement(&crate::window::displays(cx));
             (Ok(config.app), placement)

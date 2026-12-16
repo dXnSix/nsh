@@ -79,12 +79,18 @@ fn pointer_and_terminal_restyle_natively() {
         "bg-white pointer-fine:bg-black terminal:bg-red-500",
     );
     let background = |batch: &MountBatch| view_style_of(batch, 2).map(|s| s.background_color);
-    assert_eq!(background(&c.commit().unwrap()), Some(Color::from_srgb_u32(0xffff_ffff)));
+    assert_eq!(
+        background(&c.commit().unwrap()),
+        Some(Color::from_srgb_u32(0xffff_ffff))
+    );
     c.set_class_environment(crate::tailwind::ClassEnvironment {
         pointer: crate::tailwind::Pointer::Fine,
         ..Default::default()
     });
-    assert_eq!(background(&c.commit().unwrap()), Some(Color::from_srgb_u32(0x0000_00ff)));
+    assert_eq!(
+        background(&c.commit().unwrap()),
+        Some(Color::from_srgb_u32(0x0000_00ff))
+    );
     c.set_class_environment(crate::tailwind::ClassEnvironment {
         pointer: crate::tailwind::Pointer::Fine,
         terminal: true,

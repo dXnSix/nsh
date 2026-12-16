@@ -784,6 +784,8 @@ impl Keyboard {
             path.clone(),
             |(_, v)| v.events.contains(EventKind::Wheel) && !v.props.accessibility.state.disabled,
             |(_, v)| v.scroll.is_some(),
+            |_| false,
+            mouse.modifiers.ctrl,
         ) && let Some(g) = cx.geometry.get(view.geometry_index)
             && g.id == id
         {

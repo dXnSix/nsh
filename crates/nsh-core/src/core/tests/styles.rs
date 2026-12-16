@@ -511,10 +511,22 @@ fn shadow_layers_without_a_color_are_the_text_color() {
             .collect::<Vec<_>>()
     };
     let batch = c.commit().unwrap();
-    assert_eq!(colors(&batch), [Color::from_srgb_u32(0xff00_00ff), Color::from_srgb_u32(0x0000_ffff)]);
+    assert_eq!(
+        colors(&batch),
+        [
+            Color::from_srgb_u32(0xff00_00ff),
+            Color::from_srgb_u32(0x0000_ffff)
+        ]
+    );
     c.apply(class_op(2, "text-[#00ff00]")).unwrap();
     let batch = c.commit().unwrap();
-    assert_eq!(colors(&batch), [Color::from_srgb_u32(0x00ff_00ff), Color::from_srgb_u32(0x0000_ffff)]);
+    assert_eq!(
+        colors(&batch),
+        [
+            Color::from_srgb_u32(0x00ff_00ff),
+            Color::from_srgb_u32(0x0000_ffff)
+        ]
+    );
 }
 
 #[test]
@@ -942,7 +954,11 @@ fn pressed_style_and_aria_variants_follow_the_accessibility_state() {
         apply(&mut c, vec![state(pressed(off))]);
         let batch = c.commit().unwrap();
         let toggle = view_style_of(&batch, 2).unwrap();
-        assert_eq!(toggle.background_color, Color::from_srgb_u32(0xe4e4_e7ff), "{off:?}");
+        assert_eq!(
+            toggle.background_color,
+            Color::from_srgb_u32(0xe4e4_e7ff),
+            "{off:?}"
+        );
         assert_eq!(toggle.opacity, 1.0, "{off:?}");
         apply(&mut c, vec![state(pressed(Some(Checked::True)))]);
         c.commit().unwrap();

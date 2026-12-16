@@ -840,7 +840,7 @@ fn apply_props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) {
 /// Whether a web view's node background is opaque, so the `WKWebView`
 /// draws its own background (#6196).
 fn opaque_background(color: nsh_core::Color) -> bool {
-    color.0 & 0xff == 0xff
+    color.alpha() >= 1.0
 }
 
 /// The node of `view` changed its style: a web view follows its
@@ -2882,7 +2882,7 @@ impl WebHost {
                     respondsToSelector: objc2::sel!(setUnderPageBackgroundColor:)
                 ];
                 if responds {
-                    let c = color.0;
+                    let c = color.to_srgb_u32();
                     let f = |shift: u32| f64::from((c >> shift) & 0xff) / 255.0;
                     let ns = objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
                         f(24),
@@ -3311,11 +3311,19 @@ mod tests {
 
     #[test]
     fn web_draws_background_only_when_opaque() {
-        assert!(opaque_background(nsh_core::Color(0xffffffff)));
-        assert!(opaque_background(nsh_core::Color(0x123456ff)));
-        assert!(!opaque_background(nsh_core::Color(0xffffff00)));
-        assert!(!opaque_background(nsh_core::Color(0xffffff80)));
-        assert!(!opaque_background(nsh_core::Color(0)));
+        assert!(opaque_background(nsh_core::Color::from_srgb_u32(
+            0xffffffff
+        )));
+        assert!(opaque_background(nsh_core::Color::from_srgb_u32(
+            0x123456ff
+        )));
+        assert!(!opaque_background(nsh_core::Color::from_srgb_u32(
+            0xffffff00
+        )));
+        assert!(!opaque_background(nsh_core::Color::from_srgb_u32(
+            0xffffff80
+        )));
+        assert!(!opaque_background(nsh_core::Color::TRANSPARENT));
     }
 
     #[test]

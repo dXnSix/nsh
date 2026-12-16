@@ -18,6 +18,7 @@ mod theme_roles {
             items: vec![crate::mobile::TabBarItem::new("Home")].into(),
             selected_index: 0.into(),
             hidden: false.into(),
+            label_visibility: Default::default(),
         })
     }
 

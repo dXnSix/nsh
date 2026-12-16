@@ -902,7 +902,7 @@ fn ToggleDisabledFields() -> impl IntoElement {
                 .on_press(move || picker_disabled.update(|d| *d = !*d)),
         )
         .child(text(move || {
-            format!("Hex #{:06x}", Color::from(color.get()).0 >> 8)
+            format!("Hex #{:06x}", Color::from(color.get()).to_srgb_u32() >> 8)
         }))
         .child(text(move || format!("Changes {}", changes.get())))
         .child(text(move || format!("Ends {}", ends.get().join(", "))))

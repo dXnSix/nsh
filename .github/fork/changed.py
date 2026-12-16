@@ -44,7 +44,7 @@ def upstream(name):
 
 
 def areas():
-    core = upstream("core.yml")
+    core = upstream("core.yml") + ["crates/nsh-tailwind/**", "crates/nsh-script-sandbox/**"]
     gpui = upstream("gpui.yml") + core
     rust_app = upstream("rust-app.yml")
     android = core + ["crates/nsh-platform-android/**", "crates/xtask/**"]

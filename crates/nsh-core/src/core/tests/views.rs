@@ -1,4 +1,3 @@
-
 use std::{cell::Cell, rc::Rc};
 
 use serde_json::json;
@@ -1846,12 +1845,18 @@ fn bound_styles_change_alone() {
     let batch = c.commit().unwrap();
     let host = root_host(&batch);
     let style = view_style_of(&batch, host).unwrap();
-    assert_eq!(style.background_color, crate::style::Color::from_srgb_u32(0x0000_ffff));
+    assert_eq!(
+        style.background_color,
+        crate::style::Color::from_srgb_u32(0x0000_ffff)
+    );
     assert_eq!(style.opacity, 1.0);
     c.component_event(host, EventKind::Press, &EventPayload::None);
     let batch = c.commit().unwrap();
     let style = view_style_of(&batch, host).unwrap();
-    assert_eq!(style.background_color, crate::style::Color::from_srgb_u32(0xff00_00ff));
+    assert_eq!(
+        style.background_color,
+        crate::style::Color::from_srgb_u32(0xff00_00ff)
+    );
     assert_eq!(style.opacity, 0.5);
     let _ = Rc::new(());
 }
@@ -3003,7 +3008,10 @@ fn a_nested_components_state_styles_follow_its_roots_states() {
         false => (roots[1], roots[0]),
     };
     let background = |batch: &MountBatch, id| view_style_of(batch, id).map(|s| s.background_color);
-    assert_eq!(background(&batch, plain), Some(crate::Color::from_srgb_u32(0x0000ffff)));
+    assert_eq!(
+        background(&batch, plain),
+        Some(crate::Color::from_srgb_u32(0x0000ffff))
+    );
     assert_eq!(
         background(&batch, selected),
         Some(crate::Color::from_srgb_u32(0x00ff00ff)),
@@ -3012,11 +3020,18 @@ fn a_nested_components_state_styles_follow_its_roots_states() {
     c.set_states(plain, PRESSED | HOVERED);
     let batch = c.commit().unwrap();
     let style = view_style_of(&batch, plain).expect("restyled");
-    assert_eq!(style.background_color, crate::Color::from_srgb_u32(0xff0000ff), "active:");
+    assert_eq!(
+        style.background_color,
+        crate::Color::from_srgb_u32(0xff0000ff),
+        "active:"
+    );
     assert_eq!(style.opacity, 0.5, "hover:");
     c.set_states(plain, 0);
     let batch = c.commit().unwrap();
-    assert_eq!(background(&batch, plain), Some(crate::Color::from_srgb_u32(0x0000ffff)));
+    assert_eq!(
+        background(&batch, plain),
+        Some(crate::Color::from_srgb_u32(0x0000ffff))
+    );
 }
 
 /// A key a test names: the id goes on the key's root, as TSX's
@@ -3221,16 +3236,28 @@ fn typed_header_styles_reach_the_screens_config() {
         })
     };
     let first = config(&c.commit().unwrap()).expect("a screen");
-    assert_eq!(first.background_color, Some(crate::Color::from_srgb_u32(0xffffffff)));
-    assert_eq!(first.title_color, Some(crate::Color::from_srgb_u32(0x00ff00ff)));
-    assert_eq!(first.tint_color, Some(crate::Color::from_srgb_u32(0x0000ffff)));
+    assert_eq!(
+        first.background_color,
+        Some(crate::Color::from_srgb_u32(0xffffffff))
+    );
+    assert_eq!(
+        first.title_color,
+        Some(crate::Color::from_srgb_u32(0x00ff00ff))
+    );
+    assert_eq!(
+        first.tint_color,
+        Some(crate::Color::from_srgb_u32(0x0000ffff))
+    );
     // Dark appearance: the theme color switches natively.
     c.set_class_environment(crate::tailwind::ClassEnvironment {
         dark: true,
         ..Default::default()
     });
     let dark = config(&c.commit().unwrap()).expect("restyled");
-    assert_eq!(dark.background_color, Some(crate::Color::from_srgb_u32(0x000000ff)));
+    assert_eq!(
+        dark.background_color,
+        Some(crate::Color::from_srgb_u32(0x000000ff))
+    );
 }
 
 /// A screen whose header hairline follows `SHADOW`.

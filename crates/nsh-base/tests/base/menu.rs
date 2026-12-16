@@ -1610,7 +1610,7 @@ fn RowMenus(props: RowMenusProps) -> impl IntoElement {
                 sub_menu
             };
             menu.on_open_change(move |e: &ContextMenuEvents| {
-                if let ContextMenuEvents::OpenChange(next, _) = e {
+                if let ContextMenuEvents::OpenChange(next, ..) = e {
                     open.set(*next);
                     changes.update(|c| c.push(if *next { 'o' } else { 'c' }));
                 }
@@ -3032,8 +3032,10 @@ fn context_menu_open_change_carries_pointer_position_modifiers_and_pointer_type(
 
     // 1. Secondary mouse click with Shift held reports exact trigger-local position,
     //    modifiers, and PointerType::Mouse.
-    let mut shift_mods = nsh_core::keymap::Modifiers::default();
-    shift_mods.shift = true;
+    let shift_mods = nsh_core::keymap::Modifiers {
+        shift: true,
+        ..Default::default()
+    };
     app.app.engine().control().dispatch_event(
         id,
         EventKind::ContextMenu,

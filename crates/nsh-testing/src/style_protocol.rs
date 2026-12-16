@@ -23,7 +23,7 @@ pub(crate) fn view_style(
             layer.y = shadow.offset_y.0;
             layer.blur = shadow.blur.0;
             layer.spread = shadow.spread.0;
-            layer.color = shadow.color.0;
+            layer.color = shadow.color.to_srgb_u32();
             layer.inset = shadow.inset;
             layer
         })

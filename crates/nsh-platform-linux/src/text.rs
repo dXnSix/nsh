@@ -3926,10 +3926,16 @@ mod tests {
                 ..Default::default()
             })
         };
-        assert_eq!(tint(Some(Color(0x2563_eb33))), Color(0x2563_eb33));
+        assert_eq!(
+            tint(Some(Color::from_srgb_u32(0x2563_eb33))),
+            Color::from_srgb_u32(0x2563_eb33)
+        );
         // An opaque color is a tint, at about 30%.
-        assert_eq!(tint(Some(Color(0x2563_ebff))), Color(0x2563_eb4d));
-        assert_eq!(tint(None), Color(0x007a_ff4d));
+        assert_eq!(
+            tint(Some(Color::from_srgb_u32(0x2563_ebff))).to_srgb_u32(),
+            0x2563_eb4d
+        );
+        assert_eq!(tint(None).to_srgb_u32(), 0x007a_ff4d);
     }
 
     /// #2504: the engine measures on its own thread while the main thread

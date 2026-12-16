@@ -4373,7 +4373,7 @@ fn is_gesture_input(message: &Message) -> bool {
         | Message::Scroll(..)
         | Message::InputScroll(..)
         | Message::Zoom(..) => true,
-        Message::Event(_, kind, _) => matches!(
+        Message::Event(_, kind, _, _) => matches!(
             kind,
             EventKind::MouseMove
                 | EventKind::Touch

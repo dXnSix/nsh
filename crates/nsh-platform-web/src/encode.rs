@@ -2521,14 +2521,14 @@ mod tests {
         let mut config = InputConfig::default();
         assert!(!field_css(&config).contains("--nsh-selection"));
         assert!(!input_json(&config).contains("selectionColor"));
-        config.selection_color = Some(Color(0x2563_eb33));
+        config.selection_color = Some(Color::from_srgb_u32(0x2563_eb33));
         assert!(
             field_css(&config).contains("--nsh-selection:rgba(37,99,235,0.200);"),
             "{}",
             field_css(&config)
         );
         assert!(input_json(&config).contains("\"selectionColor\":true"));
-        config.selection_color = Some(Color(0x2563_ebff));
+        config.selection_color = Some(Color::from_srgb_u32(0x2563_ebff));
         assert!(
             field_css(&config).contains("--nsh-selection:rgba(37,99,235,0.302);"),
             "{}",

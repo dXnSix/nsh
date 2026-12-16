@@ -288,9 +288,9 @@ pub fn loading<E: IntoElements, F: IntoElements>(
         s.value(
             crate::StyleKey::Display,
             crate::PropertyValue::Display(if waiting {
-                taffy::Display::None
+                crate::style::Display::None
             } else {
-                taffy::Display::Flex
+                crate::style::Display::Flex
             }),
         );
     });

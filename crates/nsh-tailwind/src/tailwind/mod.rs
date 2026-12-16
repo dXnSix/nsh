@@ -824,6 +824,15 @@ impl ClassList {
         self.tracked
     }
 
+    /// Whether any rule is `!important` (`!` utilities and `activeStyle`/
+    /// `hoverStyle`/`focusStyle`/`disabledStyle`), which must apply after
+    /// inline styles rather than before them.
+    #[doc(hidden)]
+    #[inline]
+    pub fn has_important(&self) -> bool {
+        self.rules.iter().any(|rule| rule.important)
+    }
+
     /// Whether any rule writes native stacking. Rows with one can change
     /// stack rank when moving changes their position or joining a parent
     /// changes their group and direction.

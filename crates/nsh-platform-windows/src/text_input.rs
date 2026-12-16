@@ -4009,20 +4009,23 @@ mod tests {
     /// (RichEdit fills with opaque colors), as the other platforms draw them.
     #[test]
     fn a_selection_color_is_the_highlight_over_the_backdrop() {
-        let white = Color(0xffff_ffff);
+        let white = Color::from_srgb_u32(0xffff_ffff);
         // `#2563eb33` (20%) over white.
         assert_eq!(
-            selection_back(Color(0x2563_eb33), white),
-            Color(0xd3e0_fbff)
+            selection_back(Color::from_srgb_u32(0x2563_eb33), white),
+            Color::from_srgb_u32(0xd3e0_fbff)
         );
         // `#2563eb` at 30% over white.
         assert_eq!(
-            selection_back(Color(0x2563_ebff), white),
-            Color(0xbdd0_f9ff)
+            selection_back(Color::from_srgb_u32(0x2563_ebff), white),
+            Color::from_srgb_u32(0xbdd0_f9ff)
         );
         // Over a dark field.
-        let dark = Color(0x1010_10ff);
-        assert_eq!(selection_back(Color(0x2563_eb33), dark), Color(0x1421_3cff));
+        let dark = Color::from_srgb_u32(0x1010_10ff);
+        assert_eq!(
+            selection_back(Color::from_srgb_u32(0x2563_eb33), dark),
+            Color::from_srgb_u32(0x1421_3cff)
+        );
     }
 
     /// The backdrop is the nearest opaque background around the field with
@@ -4034,15 +4037,15 @@ mod tests {
         let field = NshView::new(6, nsh_core::ViewKind::Input);
         tint.insert_before(&card, None);
         field.insert_before(&tint, None);
-        let window = Color(0xffff_ffff);
+        let window = Color::from_srgb_u32(0xffff_ffff);
         // Nothing set: the window's.
         assert_eq!(backdrop(&field, window), window);
-        card.state_mut().style.background_color = Color(0x0000_00ff);
-        tint.state_mut().style.background_color = Color(0xffff_ff80);
+        card.state_mut().style.background_color = Color::from_srgb_u32(0x0000_00ff);
+        tint.state_mut().style.background_color = Color::from_srgb_u32(0xffff_ff80);
         // Black under half white.
-        assert_eq!(backdrop(&field, window), Color(0x8080_80ff));
-        field.state_mut().style.background_color = Color(0x1020_30ff);
-        assert_eq!(backdrop(&field, window), Color(0x1020_30ff));
+        assert_eq!(backdrop(&field, window), Color::from_srgb_u32(0x8080_80ff));
+        field.state_mut().style.background_color = Color::from_srgb_u32(0x1020_30ff);
+        assert_eq!(backdrop(&field, window), Color::from_srgb_u32(0x1020_30ff));
     }
 
     #[test]

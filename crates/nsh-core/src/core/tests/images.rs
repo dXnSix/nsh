@@ -1179,7 +1179,10 @@ fn svg_drawn_as_an_image_carries_its_text_color() {
         })
     };
     let batch = c.commit().unwrap();
-    assert_eq!(color_of(&batch, 3), Some(Some(Color::from_srgb_u32(0xfb2c_36ff))));
+    assert_eq!(
+        color_of(&batch, 3),
+        Some(Some(Color::from_srgb_u32(0xfb2c_36ff)))
+    );
     assert_eq!(color_of(&batch, 4), Some(None));
     // The ancestor's color changes: the svg's is sent again.
     c.apply(class_op(2, "text-blue-500")).unwrap();

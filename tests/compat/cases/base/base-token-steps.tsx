@@ -2,26 +2,21 @@
 // steps of `rounded-*` and `text-*` read the theme's numbers of the same
 // names, as Tailwind 4's `--radius-*` and `--text-*`: `rounded-md` the
 // theme's `radius-md` (`rounded` and `rounded-t` its `radius-sm`), `text-sm`
-// its `text-sm` as the font size. Without such a token, as under nsh.json's
-// theme here, they are Tailwind's steps; `setTheme` changes them while the
-// app runs, and `null` gives Tailwind's back. Its script checks each.
-import { Text, View, cleanup, setTheme } from "nsh";
+// its `text-sm` as the font size. Without such a token they are Tailwind's
+// steps; a `ThemeScope`'s `tokens` changes them while the app runs, and
+// `null` gives Tailwind's back. Its script checks each.
+import { Text, ThemeScope, View, signal } from "nsh";
 
-const steps = {
-  cssVars: {
-    theme: {
-      radius: "0.625rem",
-      "radius-sm": "calc(var(--radius) - 4px)",
-      "radius-md": "calc(var(--radius) - 2px)",
-      "text-sm": "13px",
-    },
-  },
+const steps: Record<string, unknown> = {
+  "radius-sm": 6,
+  "radius-md": 8,
+  "text-sm": 13,
 };
 
 function BaseTokenSteps() {
-  cleanup(() => setTheme(null));
+  const tokens = signal<Record<string, unknown> | null>(null);
   return (
-    <View style={{ flex: 1, paddingTop: 64 }}>
+    <ThemeScope tokens={tokens()} style={{ flex: 1, paddingTop: 64 }}>
       <View testID="step-md" class="h-4 rounded-md" />
       <View testID="step-bare" class="h-4 rounded" />
       <View testID="step-top" class="h-4 rounded-t-md" />
@@ -32,13 +27,13 @@ function BaseTokenSteps() {
       <Text testID="step-text-line" class="text-sm/6">
         A step's size and a line height
       </Text>
-      <View testID="set-steps" onPress={() => setTheme(steps)}>
+      <View testID="set-steps" onPress={() => tokens.set(steps)}>
         <Text>Set the steps</Text>
       </View>
-      <View testID="unset-steps" onPress={() => setTheme(null)}>
+      <View testID="unset-steps" onPress={() => tokens.set(null)}>
         <Text>Tailwind's steps</Text>
       </View>
-    </View>
+    </ThemeScope>
   );
 }
 

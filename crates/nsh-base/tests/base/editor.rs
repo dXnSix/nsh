@@ -2842,12 +2842,12 @@ fn non_layout_decorations_do_not_churn_accessibility_value() {
         let tree = s.accessibility(None).unwrap().expect("accessibility tree");
         format!("{tree:?}").contains(&format!("value: Some({expected:?})"))
     };
-    assert!(has_a11y(&app.screen(), "alpha beta\ngamma delta"));
+    assert!(has_a11y(app.screen(), "alpha beta\ngamma delta"));
 
     // Apply a pure highlight decoration: buffer text & accessibility value stay intact.
     app.press("id:highlight").unwrap();
     app.wait(Duration::from_millis(50)).unwrap();
-    assert!(has_a11y(&app.screen(), "alpha beta\ngamma delta"));
+    assert!(has_a11y(app.screen(), "alpha beta\ngamma delta"));
 
     // Actual text edit bumps content_rev and updates accessibility_value.
     app.press("id:edit").unwrap();

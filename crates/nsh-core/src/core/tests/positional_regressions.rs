@@ -1,4 +1,3 @@
-
 use super::*;
 
 const CLASSES: &str = "w-10 h-4 bg-red-500 first:bg-green-500 last:bg-blue-500 odd:pt-1 even:pb-2 only:px-3 last:text-white first:z-10 odd:pointer-events-none last:max-w-prose";
@@ -334,8 +333,14 @@ fn shared_positions_match_individual_resolution_after_tree_edits() {
 
     // The sole element in the second parent is still both first and last.
     let only = &c.nodes[c.key(6).unwrap() as usize];
-    assert_eq!(only.view_style.background_color, Color::from_srgb_u32(0x2b7f_ffff));
-    assert_eq!(only.text_style.color, Some(Color::from_srgb_u32(0xffff_ffff)));
+    assert_eq!(
+        only.view_style.background_color,
+        Color::from_srgb_u32(0x2b7f_ffff)
+    );
+    assert_eq!(
+        only.text_style.color,
+        Some(Color::from_srgb_u32(0xffff_ffff))
+    );
 }
 
 #[test]

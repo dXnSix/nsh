@@ -1293,11 +1293,12 @@ pub(crate) fn wheel_event(
     let time = event.time * 1000.0;
     // The axis the scroll views take it on: Shift turns a mouse's vertical
     // notches horizontal (`wheel`), and the latch is kept on that axis.
-    let horizontal = if !event.precise && event.dx == 0.0 && event.modifiers.shift {
-        event.dy != 0.0
+    let (dx, dy) = if !event.precise && event.dx == 0.0 && event.modifiers.shift {
+        (event.dy, 0.0)
     } else {
-        event.dx.abs() > event.dy.abs()
+        (event.dx, event.dy)
     };
+    let horizontal = dx.abs() > dy.abs();
     let mut gesture = input.wheel_listener.borrow().in_gesture();
     if gesture && time - input.wheel_listener_last.get() > TOUCHPAD_IDLE {
         input.wheel_listener.borrow_mut().clear();

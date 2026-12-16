@@ -1862,7 +1862,9 @@ impl<M: TextEngine> Core<M> {
         else {
             return (list, fresh);
         };
-        if list.deps() & deps::THEME == 0 || !list.reads(&scope.differs) {
+        if !matches!(scope.differs, TokenChange::All)
+            && (list.deps() & deps::THEME == 0 || !list.reads(&scope.differs))
+        {
             return (list, fresh);
         }
         if let Some(scoped) = scope.cache.get(classes) {
@@ -1996,9 +1998,10 @@ impl<M: TextEngine> Core<M> {
     /// `changed`: its own (`class`), its parts' (a page's header, a list's
     /// content), the app's on the component it hosts and on its element.
     fn resolve_classes_again(&mut self, key: Key, changed: &TokenChange) {
+        let all = matches!(changed, TokenChange::All);
         let reads = |c: &Option<std::rc::Rc<ClassList>>| {
             c.as_ref()
-                .is_some_and(|c| c.deps() & deps::THEME != 0 && c.reads(changed))
+                .is_some_and(|c| all || (c.deps() & deps::THEME != 0 && c.reads(changed)))
         };
         let node = &self.nodes[key as usize];
         let id = node.id;
@@ -2008,7 +2011,8 @@ impl<M: TextEngine> Core<M> {
                 .iter()
                 .filter(|(part, _)| {
                     p.classes.iter().any(|(of, list)| {
-                        of == part && list.deps() & deps::THEME != 0 && list.reads(changed)
+                        of == part
+                            && (all || (list.deps() & deps::THEME != 0 && list.reads(changed)))
                     })
                 })
                 .cloned()
@@ -3389,6 +3393,7 @@ impl<M: TextEngine> Core<M> {
                     && key != self.root
                     && space.is_none()
                     && !inline_has_defaults
+                    && !(has_inline && classes.has_important())
                     && (d & (deps::GROUP | deps::DATA | deps::CH | deps::CONTAINER) == 0)
                     && (d & deps::CURRENT_COLOR == 0 || current.inline.is_none())
             };
@@ -3935,9 +3940,11 @@ mod tests {
 
     #[test]
     fn scope_tokens_cache_reuses_arc_class_tokens_and_walks_only_scope_subtree() {
-        use crate::element::tokens::ResolvedTokensTestExt;
-        use crate::ops::{Op, Prop, ROOT_ID, Tag};
-        use crate::prelude::AdaptiveColor;
+        use crate::{
+            element::tokens::ResolvedTokensTestExt,
+            ops::{Op, Prop, ROOT_ID, Tag},
+            prelude::AdaptiveColor,
+        };
 
         let mut core = Core::new(
             super::super::tests::FakeEngine::default(),

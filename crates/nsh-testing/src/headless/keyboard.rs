@@ -193,7 +193,7 @@ impl Headless {
     /// auto-repeat, `release` lets the key go after it.
     fn send_key_as(&mut self, keys: &str, repeat: bool, release: bool) -> Result<bool, String> {
         let stroke = Keystroke::parse(keys, self.environment.os).map_err(|e| e.to_string())?;
-        self.press_stroke(stroke, keys)
+        self.press_stroke(stroke, keys, repeat, release)
     }
 
     /// The step `keyboard.remote(<key>)`: presses the TV remote's key
@@ -206,7 +206,7 @@ impl Headless {
         self.step(format!("keyboard.remote({key})"));
         match RemoteKey::parse(key)?.keystroke() {
             Some(stroke) => {
-                self.press_stroke(stroke, &stroke.to_string())?;
+                self.press_stroke(stroke, &stroke.to_string(), false, true)?;
                 self.done()
             }
             None => {
@@ -218,7 +218,13 @@ impl Headless {
 
     /// Sends `stroke`, written `keys` (`keyboard.press`, `keyboard.remote`),
     /// without settling ([`Headless::send_key`]'s answer).
-    fn press_stroke(&mut self, stroke: Keystroke, keys: &str) -> Result<bool, String> {
+    fn press_stroke(
+        &mut self,
+        stroke: Keystroke,
+        keys: &str,
+        repeat: bool,
+        release: bool,
+    ) -> Result<bool, String> {
         // As the platforms do: a shortcut (held with Command, Control or
         // Alt) is no keyboard input for `focus-visible:`.
         if !stroke.modifiers.holds_shortcut() {

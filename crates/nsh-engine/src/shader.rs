@@ -2009,7 +2009,10 @@ mod tests {
         let source = "struct Uniforms { color: vec4f }\nfn shade(uv: vec2f) -> vec4f { return uniforms.color; }";
         view.set_layer(Some(layer(
             source,
-            &[("color", UniformValue::Color(Color::from_srgb_u32(0xff0000ff)))],
+            &[(
+                "color",
+                UniformValue::Color(Color::from_srgb_u32(0xff0000ff)),
+            )],
         )));
         let first = frame(&mut view, &renderer);
         assert_eq!(pixel(&first, 0, 0), [255, 0, 0, 255]);
@@ -2028,7 +2031,10 @@ mod tests {
 
         view.set_layer(Some(layer(
             source,
-            &[("color", UniformValue::Color(Color::from_srgb_u32(0x00ff00ff)))],
+            &[(
+                "color",
+                UniformValue::Color(Color::from_srgb_u32(0x00ff00ff)),
+            )],
         )));
         let rebound = frame(&mut view, &renderer);
         assert_eq!(pixel(&rebound, 0, 0), [0, 255, 0, 255]);

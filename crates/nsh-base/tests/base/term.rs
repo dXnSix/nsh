@@ -101,8 +101,8 @@ fn OptionsHarness() -> impl IntoElement {
     let blink = signal(true);
     let sent = signal(String::new());
     let mut palette = TerminalPalette::default();
-    palette.foreground = Some(Color(0x1234_56ff).into());
-    palette.background = Some(Color(0x1020_30ff).into());
+    palette.foreground = Some(Color::from_srgb_u32(0x1234_56ff).into());
+    palette.background = Some(Color::from_srgb_u32(0x1020_30ff).into());
     let mut ansi = TerminalAnsi::default();
     for (index, color) in ansi.0.iter_mut().enumerate() {
         *color = Color::rgba(index as u8, 0x60, 0x80, 0xff).into();
@@ -345,7 +345,7 @@ fn palette_overrides_defaults_and_the_sixteen_ansi_colors_only() {
     app.wait_for("text:default").unwrap();
     let screen = app.screen();
     let color = |label: &str| screen.span_style(&format!("text:{label}")).unwrap().color;
-    assert_eq!(color("default"), Color(0x1234_56ff));
+    assert_eq!(color("default"), Color::from_srgb_u32(0x1234_56ff));
     let rows = screen
         .layout_nodes()
         .into_iter()
@@ -356,15 +356,15 @@ fn palette_overrides_defaults_and_the_sixteen_ansi_colors_only() {
         .unwrap()
         .unwrap();
     assert_eq!(style.background_color, Some(0x1020_30ff));
-    assert_eq!(color("inverse"), Color(0x1020_30ff));
+    assert_eq!(color("inverse"), Color::from_srgb_u32(0x1020_30ff));
     for (index, label) in ('A'..='P').enumerate() {
         assert_eq!(
             color(&label.to_string()),
             Color::rgba(index as u8, 0x60, 0x80, 0xff)
         );
     }
-    assert_eq!(color("cube"), Color(0xff00_00ff));
-    assert_eq!(color("rgb"), Color(0x0102_03ff));
+    assert_eq!(color("cube"), Color::from_srgb_u32(0xff00_00ff));
+    assert_eq!(color("rgb"), Color::from_srgb_u32(0x0102_03ff));
 }
 
 /// A terminal whose box widens a column every 10ms from 80 to 90, as a

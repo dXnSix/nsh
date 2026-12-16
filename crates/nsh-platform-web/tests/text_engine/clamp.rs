@@ -60,7 +60,7 @@ fn a_middle_cut_keeps_the_suffix_style_link_and_original_offsets() {
     let mut t = clamped("ab中文👩‍💻", 1);
     t.ellipsize = EllipsizeMode::Middle;
     let style = ResolvedTextStyle {
-        color: Color(0xff0000ff),
+        color: Color::from_srgb_u32(0xff0000ff),
         ..Default::default()
     };
     t.push("report.pdf", style);

@@ -1876,15 +1876,28 @@ fn a_view_selection_color_reaches_the_texts_inside() {
             _ => None,
         })
     };
-    assert_eq!(highlight(&batch, 3), Some(Some(Color::from_srgb_u32(0x00ff_00ff))));
-    assert_eq!(highlight(&batch, 5), Some(Some(Color::from_srgb_u32(0x2b7f_ffff))));
+    assert_eq!(
+        highlight(&batch, 3),
+        Some(Some(Color::from_srgb_u32(0x00ff_00ff)))
+    );
+    assert_eq!(
+        highlight(&batch, 5),
+        Some(Some(Color::from_srgb_u32(0x2b7f_ffff)))
+    );
     // Changing the view's reaches them; without it the class's is left.
-    c.apply(view_color(Some(Color::from_srgb_u32(0x0000_ffff)))).unwrap();
+    c.apply(view_color(Some(Color::from_srgb_u32(0x0000_ffff))))
+        .unwrap();
     let batch = c.commit().unwrap();
-    assert_eq!(highlight(&batch, 3), Some(Some(Color::from_srgb_u32(0x0000_ffff))));
+    assert_eq!(
+        highlight(&batch, 3),
+        Some(Some(Color::from_srgb_u32(0x0000_ffff)))
+    );
     c.apply(view_color(None)).unwrap();
     let batch = c.commit().unwrap();
-    assert_eq!(highlight(&batch, 3), Some(Some(Color::from_srgb_u32(0xfb2c_36ff))));
+    assert_eq!(
+        highlight(&batch, 3),
+        Some(Some(Color::from_srgb_u32(0xfb2c_36ff)))
+    );
 }
 
 /// A wrapper that passes its position on (`Prop::PassPosition`, an
@@ -2426,7 +2439,10 @@ fn drawings_moved_under_another_view_paint_with_what_it_passes_on() {
             _ => None,
         })
     };
-    let (red, blue) = (Color::from_srgb_u32(0xff00_00ff), Color::from_srgb_u32(0x0000_ffff));
+    let (red, blue) = (
+        Color::from_srgb_u32(0xff00_00ff),
+        Color::from_srgb_u32(0x0000_ffff),
+    );
     let batch = c.commit().unwrap();
     assert_eq!(fill(&batch), Some(CanvasOp::FillStyle(Paint::Color(red))));
     assert_eq!(current(&batch), Some(red));

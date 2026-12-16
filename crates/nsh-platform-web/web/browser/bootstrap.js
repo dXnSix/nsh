@@ -4177,9 +4177,9 @@
 				spread,
 				metaUrl: (path) => new URL(path, base ?? document.baseURI).href,
 				ref,
-				anchor: (module, statement, line) => devSource ? devSource.anchor(module, statement, line) : 0,
 				template,
-				clone
+				clone,
+				anchor: (module, statement, line) => devSource ? devSource.anchor(module, statement, line) : 0
 			},
 			mount(App, props) {
 				const kept = hot?.reuse(App, props);
@@ -5909,6 +5909,15 @@
 			pixelRatio: 1,
 			locale: "en-US",
 			reduceMotion: false,
+			highContrast: false,
+			boldText: false,
+			invertColors: false,
+			systemGestureInsets: {
+				top: 0,
+				right: 0,
+				bottom: 0,
+				left: 0
+			},
 			screenReader: false,
 			host: false,
 			lifecycle: "active",
@@ -6037,7 +6046,7 @@
 			setColorScheme,
 			accentColor: () => {
 				const accent = fields.accentColor();
-				return accent ? accent[fields.colorScheme()] : null;
+				return accent ? accent[shownScheme()] : null;
 			},
 			reservedRegions: () => fields.reservedRegions(),
 			fontScale: () => fields.fontScale(),
@@ -6048,6 +6057,7 @@
 			lifecycle: () => fields.lifecycle(),
 			platform,
 			shadersAvailable: () => fields.shaders(),
+			systemGestureInsets: () => fields.systemGestureInsets(),
 			wakeCount: () => fields.wakeCount(),
 			network: () => fields.network(),
 			fpsEnabled: () => false,
@@ -6056,7 +6066,10 @@
 		};
 		const accessibility = {
 			reduceMotion: () => fields.reduceMotion(),
-			screenReaderEnabled: () => fields.screenReader()
+			screenReaderEnabled: () => fields.screenReader(),
+			highContrast: () => fields.highContrast(),
+			boldText: () => fields.boldText(),
+			invertColors: () => fields.invertColors()
 		};
 		let appInfo = readAppInfo("{}");
 		const api = {

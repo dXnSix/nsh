@@ -1310,7 +1310,8 @@ mod tests {
 
     #[test]
     fn changing_the_scale_forgets_implicit_colors_and_keeps_first_positions() {
-        let [red, green, blue] = [0xff0000ff, 0x00ff00ff, 0x0000ffff].map(|c| Hsla::from(Color(c)));
+        let [red, green, blue] =
+            [0xff0000ff, 0x00ff00ff, 0x0000ffff].map(|c| Hsla::from(Color::from_srgb_u32(c)));
         let mut met = OrdinalColors::default();
         let scale = OrdinalScale::new(["a", "a", "b"], [red, green, blue]);
         assert_eq!(
@@ -1330,7 +1331,8 @@ mod tests {
 
     #[test]
     fn a_small_distinct_domain_gets_an_index_on_the_first_implicit_category() {
-        let [red, green, blue] = [0xff0000ff, 0x00ff00ff, 0x0000ffff].map(|c| Hsla::from(Color(c)));
+        let [red, green, blue] =
+            [0xff0000ff, 0x00ff00ff, 0x0000ffff].map(|c| Hsla::from(Color::from_srgb_u32(c)));
         let scale = OrdinalScale::new(["a", "b", "c", "d"], [red, green, blue]);
         let mut met = OrdinalColors::default();
         assert_eq!(
@@ -1365,7 +1367,13 @@ mod tests {
             let domain: Vec<SharedString> =
                 (0..groups).map(|i| format!("group-{i}").into()).collect();
             let rows: Vec<_> = domain.iter().cycle().take(len).cloned().collect();
-            let scale = OrdinalScale::new(domain, [Color(0xff0000ff), Color(0x00ff00ff)]);
+            let scale = OrdinalScale::new(
+                domain,
+                [
+                    Color::from_srgb_u32(0xff0000ff),
+                    Color::from_srgb_u32(0x00ff00ff),
+                ],
+            );
             let mut met = OrdinalColors::default();
             let colors = met.colors(&scale, &rows);
             assert_eq!(colors[0], colors[groups]);

@@ -3057,8 +3057,10 @@ impl super::JsValue for crate::MacOsViewProps {
     }
 
     fn from_js(value: super::JsIn<'_>) -> Result<Self, super::PropError> {
-        platform_view_props(value, "macOS view props", |input, cx| Self {
-            backdrop: crate::js::host::field(input, "backdrop", cx),
+        platform_view_props(value, "macOS view props", |input, cx| {
+            let mut props = Self::default();
+            props.backdrop = crate::js::host::field(input, "backdrop", cx);
+            props
         })
     }
 
@@ -3081,8 +3083,10 @@ impl super::JsValue for crate::WindowsViewProps {
     }
 
     fn from_js(value: super::JsIn<'_>) -> Result<Self, super::PropError> {
-        platform_view_props(value, "Windows view props", |input, cx| Self {
-            backdrop: crate::js::host::field(input, "backdrop", cx),
+        platform_view_props(value, "Windows view props", |input, cx| {
+            let mut props = Self::default();
+            props.backdrop = crate::js::host::field(input, "backdrop", cx);
+            props
         })
     }
 

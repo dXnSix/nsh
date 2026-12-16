@@ -248,7 +248,7 @@ mod tests {
         keys.set_pass_through(id, false);
         assert!(keys.changed);
         assert!(keys.handler(id).is_some());
-        let (published, _) = keys.bindings(|_| (Some(1), Some(crate::ROOT_ID)));
+        let (published, _) = keys.bindings(|_| (Some(1), Some(crate::ROOT_ID)), |_, w, _| w);
         assert_eq!(published.len(), 1);
         assert_eq!(published[0].id, id);
         assert!(!published[0].pass_through);

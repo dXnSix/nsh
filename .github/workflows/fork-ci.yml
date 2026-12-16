@@ -149,9 +149,9 @@ jobs:
       # The toolchain file's iOS and Android targets are only the release's.
       RUSTUP_TOOLCHAIN: stable
       PACKAGES: >-
-        -p nsh-core -p nsh-macros -p nsh-js -p nsh-base -p nsh-engine
+        -p nsh-tailwind -p nsh-script-sandbox -p nsh-core -p nsh-macros -p nsh-js -p nsh-base -p nsh-engine
         -p nsh-bundler -p nsh-package -p nsh-testing
-        -p compat-app-dirs
+        -p compat-app-dirs -p compat-generic-maps -p compat-tagged-enum
         --features nsh-bundler/bundle,nsh-testing/bundle,nsh-testing/agent
     steps:
       - uses: actions/checkout@v6
@@ -489,6 +489,8 @@ jobs:
           for app in extra post-editor rust-exports tasks-rs; do
             ./target/debug/nsh test "examples/$app"
           done
+          ./target/debug/nsh test tests/compat/rust/generic-maps
+          ./target/debug/nsh test tests/compat/rust/tagged-enum
 
   # Upstream's `android.yml`, its two jobs in one: the Java runtime and its
   # tests compiled together (Java 17 bytecode, as `cargo xtask android`

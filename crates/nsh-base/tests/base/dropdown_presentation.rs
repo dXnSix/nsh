@@ -26,7 +26,7 @@ use nsh_testing::Headless;
 
 /// The popup's or sheet's own background (`bg-black`), which tells it
 /// from the views inside it.
-const POPUP: Color = Color(0x0000_00ff);
+const POPUP: Color = Color::from_srgb_u32(0x0000_00ff);
 
 const VIEWPORT: Size<Points> = Size {
     width: px(390.0),

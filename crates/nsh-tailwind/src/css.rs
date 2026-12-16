@@ -2314,7 +2314,7 @@ mod tests {
                     offset_x: px(2.0),
                     offset_y: px(2.0),
                     blur: px(0.0),
-                    color: Color(0x0000_00ff),
+                    color: Color::from_srgb_u32(0x0000_00ff),
                 },
                 false,
             )])

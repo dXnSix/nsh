@@ -2847,7 +2847,11 @@ fn texts_inside_attachments_take_the_color_of_the_text_around() {
             _ => None,
         })
     };
-    let (red, green, blue) = (Color::from_srgb_u32(0xff00_00ff), Color::from_srgb_u32(0x00ff_00ff), Color::from_srgb_u32(0x0000_ffff));
+    let (red, green, blue) = (
+        Color::from_srgb_u32(0xff00_00ff),
+        Color::from_srgb_u32(0x00ff_00ff),
+        Color::from_srgb_u32(0x0000_ffff),
+    );
     let batch = c.commit().unwrap();
     let chip = style_of(&batch, 7).expect("the chip's text");
     assert_eq!(chip.color, red);

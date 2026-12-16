@@ -28,20 +28,20 @@ fn grid(surface: &Rc<Surface>, scene: &str, continuous: bool) -> Vec<NshView> {
             {
                 let mut state = card.state_mut();
                 let style = &mut state.style;
-                style.background_color = Color(0x3366_ccff);
+                style.background_color = Color::from_srgb_u32(0x3366_ccff);
                 style.border_radius = Points(20.0);
                 style.continuous_corners = continuous;
                 if scene == "clip-border" {
                     style.overflow_hidden = true;
                     style.borders.widths = Edges::all(Points(2.0));
-                    style.borders.colors = [Color(0xffcc_00ff); 4];
+                    style.borders.colors = [Color::from_srgb_u32(0xffcc_00ff); 4];
                 }
                 if scene == "shadow" {
                     style.effects = Some(std::sync::Arc::new(Effects {
                         box_shadows: vec![BoxShadow {
                             offset_y: Points(2.0),
                             blur: Points(8.0),
-                            color: Color(0x0000_0066),
+                            color: Color::from_srgb_u32(0x0000_0066),
                             ..Default::default()
                         }],
                         ..Default::default()
@@ -57,7 +57,7 @@ fn grid(surface: &Rc<Surface>, scene: &str, continuous: bool) -> Vec<NshView> {
                 )
                 .state_mut()
                 .style
-                .background_color = Color(0xcc33_66ff);
+                .background_color = Color::from_srgb_u32(0xcc33_66ff);
             }
             card
         })
@@ -281,7 +281,7 @@ fn continuous_corner_extended() {
                             inset: scene == "resize-inset",
                             offset_x: Points(-3.0),
                             blur: Points(18.0),
-                            color: Color(0x0000_0066),
+                            color: Color::from_srgb_u32(0x0000_0066),
                             ..Default::default()
                         }],
                         ..Default::default()
@@ -302,7 +302,7 @@ fn continuous_corner_extended() {
                                 75.0,
                             ),
                         );
-                        tile.state_mut().style.background_color = Color(0x3366_ccb0);
+                        tile.state_mut().style.background_color = Color::from_srgb_u32(0x3366_ccb0);
                         tile
                     })
                     .collect()
@@ -406,7 +406,7 @@ fn large_continuous_panels_match_whole_layers() {
                 offset_y: Points(1.5),
                 spread: Points(2.0),
                 blur: Points(16.0),
-                color: Color(0x00000099),
+                color: Color::from_srgb_u32(0x00000099),
             }],
             ..Default::default()
         }));
@@ -423,7 +423,7 @@ fn continuous_fill_and_child_clip_share_the_same_outline() {
     let draw = |continuous, clip, border| {
         let surface = Surface::new(Default::default());
         surface.resized(size, 1.0);
-        surface.root.state_mut().style.background_color = Color(0xffffffff);
+        surface.root.state_mut().style.background_color = Color::from_srgb_u32(0xffffffff);
         let frame = rect(0.0, 0.0, 200.0, 160.0);
         let card = view(Some(&surface.root), 2, ViewKind::View, frame);
         {
@@ -491,7 +491,7 @@ fn repeated_continuous_fills_keep_their_coverage() {
         );
         {
             let mut s = card.state_mut();
-            s.style.background_color = Color(0x3366ccff);
+            s.style.background_color = Color::from_srgb_u32(0x3366ccff);
             s.style.continuous_corners = true;
             s.style.border_radius = Points(24.0);
             s.style.corner_radius.top_right = Some(Points(8.0));
@@ -581,7 +581,7 @@ fn continuous_rings_reuse_geometry_until_the_outline_changes() {
     clear_geometry_cache();
     assert_eq!(draw(), (0, 2));
     card.state_mut().frame.origin.x = Points(12.0);
-    card.state_mut().style.borders.colors = [Color(0xff0000ff); 4];
+    card.state_mut().style.borders.colors = [Color::from_srgb_u32(0xff0000ff); 4];
     assert_eq!(draw(), (2, 0));
     card.state_mut().style.borders.widths.left = Points(4.0);
     assert_eq!(draw(), (1, 1));

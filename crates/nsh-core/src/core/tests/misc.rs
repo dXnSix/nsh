@@ -964,7 +964,10 @@ fn glass_tint_updates_and_removal_keeps_effects() {
     };
     c.apply(style(Some("#ff0000"))).unwrap();
     let mounted = view_style_of(&c.commit().unwrap(), 2).unwrap();
-    assert_eq!(mounted.glass_tint_color, Some(Color::from_srgb_u32(0xff00_00ff)));
+    assert_eq!(
+        mounted.glass_tint_color,
+        Some(Color::from_srgb_u32(0xff00_00ff))
+    );
     assert_eq!(mounted.glass_effect, crate::GlassEffect::Regular);
     // A new color updates the native tint.
     c.apply(style(Some("#00ff00"))).unwrap();
@@ -1080,7 +1083,10 @@ fn the_apps_appearance_wins_over_the_systems() {
     let mut c = core();
     view_with_classes(&mut c, 2, "bg-white dark:bg-black");
     let background = |batch: &MountBatch| view_style_of(batch, 2).map(|s| s.background_color);
-    assert_eq!(background(&c.commit().unwrap()), Some(Color::from_srgb_u32(0xffff_ffff)));
+    assert_eq!(
+        background(&c.commit().unwrap()),
+        Some(Color::from_srgb_u32(0xffff_ffff))
+    );
     let appearance = |c: &mut Core<FakeEngine>, a| {
         apply(
             c,
@@ -1107,9 +1113,15 @@ fn the_apps_appearance_wins_over_the_systems() {
         ..Default::default()
     });
     appearance(&mut c, Appearance::Light);
-    assert_eq!(background(&c.commit().unwrap()), Some(Color::from_srgb_u32(0xffff_ffff)));
+    assert_eq!(
+        background(&c.commit().unwrap()),
+        Some(Color::from_srgb_u32(0xffff_ffff))
+    );
     appearance(&mut c, Appearance::System);
-    assert_eq!(background(&c.commit().unwrap()), Some(Color::from_srgb_u32(0x0000_00ff)));
+    assert_eq!(
+        background(&c.commit().unwrap()),
+        Some(Color::from_srgb_u32(0x0000_00ff))
+    );
 }
 
 /// Without an `@container` around, a container query does not match (as

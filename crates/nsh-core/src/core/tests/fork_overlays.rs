@@ -94,8 +94,9 @@ fn a_passive_overlay_dismisses_on_secondary_click_without_blocking_context_menus
 
 #[test]
 fn overlays_anchor_to_statically_translated_ancestor_while_measure_stays_layout_only() {
-    use crate::{StyleDecl, TransformKind};
     use StyleValue::Number;
+
+    use crate::{StyleDecl, TransformKind};
     let mut c = core();
     let mut container_style = Box::<Style>::default();
     let mut container_patch = StylePatch::default();
@@ -222,8 +223,9 @@ fn overlays_anchor_to_statically_translated_ancestor_while_measure_stays_layout_
 
 #[test]
 fn overlays_anchor_to_animated_value_translated_ancestor_via_set_and_start() {
-    use crate::{StyleDecl, TransformKind};
     use StyleValue::Number;
+
+    use crate::{StyleDecl, TransformKind};
     let mut c = core();
     let mut cam_style = Box::<Style>::default();
     let mut cam_patch = StylePatch::default();
@@ -352,8 +354,9 @@ fn overlays_anchor_to_animated_value_translated_ancestor_via_set_and_start() {
 
 #[test]
 fn overlays_anchor_to_scaled_ancestor_with_transform_origin() {
-    use crate::{StyleDecl, TransformKind};
     use StyleValue::Number;
+
+    use crate::{StyleDecl, TransformKind};
     let mut c = core();
     let mut scaled_style = Box::<Style>::default();
     let mut scaled_patch = StylePatch::default();
@@ -493,8 +496,9 @@ fn overlays_anchor_to_scaled_ancestor_with_transform_origin() {
 
 #[test]
 fn overlays_flip_and_clamp_at_viewport_edges_under_transforms() {
-    use crate::{StyleDecl, TransformKind};
     use StyleValue::Number;
+
+    use crate::{StyleDecl, TransformKind};
     let mut c = core();
     let mut style = Box::<Style>::default();
     let mut patch = StylePatch::default();
@@ -605,8 +609,9 @@ fn overlays_flip_and_clamp_at_viewport_edges_under_transforms() {
 
 #[test]
 fn overlays_in_view_passes_for_offscreen_anchor_panned_into_view_by_transform() {
-    use crate::{StyleDecl, TransformKind};
     use StyleValue::Number;
+
+    use crate::{StyleDecl, TransformKind};
     let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
     let mut c = core();
@@ -720,8 +725,9 @@ fn overlays_in_view_passes_for_offscreen_anchor_panned_into_view_by_transform() 
 
 #[test]
 fn overlays_prefer_live_platform_target_bounds_on_hover_and_fallback_cleanly() {
-    use crate::{StyleDecl, TransformKind};
     use StyleValue::Number;
+
+    use crate::{StyleDecl, TransformKind};
     let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
     let mut c = core();

@@ -4,7 +4,9 @@
 
 use crate::{
     package::PackageTarget,
-    web::{AppSet, described_app_sets, linked_gates_of, ui_set_gate, ui_set_part_gate},
+    web::{
+        AppSet, described_app_sets, linked_gates, linked_gates_of, ui_set_gate, ui_set_part_gate,
+    },
 };
 
 /// A runner feature and why it is kept or left out.

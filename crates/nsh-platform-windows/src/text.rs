@@ -4898,8 +4898,8 @@ mod tests {
         );
         // An opaque color is a tint, at about 30%.
         assert_eq!(
-            tint(Some(Color::from_srgb_u32(0x2563_ebff))),
-            Color::from_srgb_u32(0x2563_eb4d)
+            tint(Some(Color::from_srgb_u32(0x2563_ebff))).to_srgb_u32(),
+            0x2563_eb4d
         );
     }
 

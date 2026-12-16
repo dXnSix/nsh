@@ -3192,8 +3192,7 @@ mod unsupported_tests {
 
     #[test]
     fn environment_accessibility_and_gesture_insets_defaults_and_updates() {
-        use std::cell::Cell;
-        use std::rc::Rc;
+        use std::{cell::Cell, rc::Rc};
 
         use super::{Edges, Environment, Points};
         use crate::element::{
@@ -3213,7 +3212,8 @@ mod unsupported_tests {
 
         let hc_runs = Rc::new(Cell::new(0u32));
         let bt_runs = Rc::new(Cell::new(0u32));
-        let _owner = Owner::detached().run(|| {
+        let owner = Owner::detached();
+        owner.run(|| {
             let hc = Rc::clone(&hc_runs);
             effect(move || {
                 let _ = high_contrast();

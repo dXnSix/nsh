@@ -2195,17 +2195,19 @@ mount(() => component(ProbeSlot, {
 
     #[test]
     fn nested_theme_scope_inside_stage_drawn_inherits_outer_accent() {
+        use std::sync::{Arc, Mutex};
+
         use nsh_core::{
             color::rgb,
             element::{
                 ResolvedTokens, ScopeTokenResolver, ThemeScope, Token, set_scope_token_resolver,
             },
         };
-        use std::sync::{Arc, Mutex};
 
+        type ScopeEntry = (Arc<ResolvedTokens>, Vec<(String, String)>);
         // Mimics ThinScopeTokenResolver: looks up `base` by Arc::ptr_eq in a cache!
         struct CachingScopeResolver {
-            entries: Mutex<Vec<(Arc<ResolvedTokens>, Vec<(String, String)>)>>,
+            entries: Mutex<Vec<ScopeEntry>>,
             calls: Mutex<Vec<Vec<(String, String)>>>,
         }
 

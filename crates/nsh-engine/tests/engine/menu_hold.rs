@@ -39,7 +39,7 @@ mount(() => (
 /// Starts [`MENU`] on a manual clock, which moves only when the test moves it.
 fn start() -> (Engine, Receiver<MountBatch>, Clock) {
     let clock = Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_millis(1_767_225_600_000));
-    let mut config = app_config(MENU, Environment::default(), None, None);
+    let mut config = app_config(MENU, Environment::default(), None, None, &[]);
     config.clock = clock.clone();
     let (tx, rx) = crossbeam_channel::unbounded();
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
@@ -78,12 +78,14 @@ fn touch(engine: &Engine, target: u32, phase: TouchPhase, ms: f64) {
         timestamp: ms,
         modifiers: Default::default(),
         activated: None,
+        window_id: None,
         points: vec![TouchPoint {
             id: 1,
             target,
             path,
             page: point(px(40.0), px(40.0)),
             location: point(px(40.0), px(40.0)),
+            screen: None,
             changed: true,
             pointer_type: PointerType::Touch,
             pressure: 0.5,

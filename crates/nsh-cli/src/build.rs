@@ -994,6 +994,7 @@ pub(crate) fn compile_hot(entry: &Path) -> Result<(Built, nsh_bundler::HotBundle
 }
 
 /// [`compile_hot`] with an explicit [`BuildContext`].
+#[cfg(test)]
 pub(crate) fn compile_hot_with_context(
     entry: &Path,
     context: Option<&BuildContext>,
@@ -1010,6 +1011,7 @@ pub(crate) fn compile_hot_with_context(
     finish_hot_build(hot, start)
 }
 
+#[cfg(test)]
 fn finish_hot_build(
     hot: nsh_bundler::HotBundle,
     start: Instant,

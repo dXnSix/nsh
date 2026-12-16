@@ -43,7 +43,10 @@ impl UiAnimation {
     /// picture of the views, then this one's values again.
     #[cfg(feature = "dev")]
     pub(crate) fn at_loop_starts(&self, now: f64) -> UiAnimation {
-        UiAnimation(self.0.at_loop_starts(now))
+        UiAnimation {
+            animator: self.animator.at_loop_starts(now),
+            moved: false,
+        }
     }
 
     /// A scroll view moved: feeds its scroll value.

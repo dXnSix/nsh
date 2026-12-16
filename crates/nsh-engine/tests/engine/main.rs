@@ -102,7 +102,6 @@ mod storage;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod system;
 mod test_ui;
-mod theme;
 mod theme_scope;
 mod token_by_name;
 mod token_dictionary;
