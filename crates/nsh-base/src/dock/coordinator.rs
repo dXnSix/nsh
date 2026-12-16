@@ -248,9 +248,17 @@ pub(crate) fn register_surface(reg: SurfaceRegistration) {
         inner.surfaces.retain(|s| s.surface_id != surface_id);
         inner.surfaces.push(reg);
     }
-    if let Some(v) = untracked(|| c.surfaces_version.try_get()) {
-        c.surfaces_version.try_set(v.wrapping_add(1));
-    }
+    // Bump `surfaces_version` after the component body runs (matching roving's
+    // #6364 bookkeeping pattern) so mounting a DockArea does not write a signal
+    // owned by the coordinator directly inside a component body or cleanup.
+    let surfaces_version = c.surfaces_version;
+    effect(move || {
+        untracked(|| {
+            if let Some(v) = surfaces_version.try_get() {
+                surfaces_version.try_set(v.wrapping_add(1));
+            }
+        });
+    });
     cleanup(move || {
         let Some(global) = nsh_core::element::try_global::<DockCoordinatorGlobal>() else {
             return;
@@ -261,9 +269,11 @@ pub(crate) fn register_surface(reg: SurfaceRegistration) {
         let mut inner = c.inner.borrow_mut();
         inner.surfaces.retain(|s| s.surface_id != surface_id);
         drop(inner);
-        if let Some(v) = untracked(|| c.surfaces_version.try_get()) {
-            c.surfaces_version.try_set(v.wrapping_add(1));
-        }
+        untracked(|| {
+            if let Some(v) = c.surfaces_version.try_get() {
+                c.surfaces_version.try_set(v.wrapping_add(1));
+            }
+        });
     });
 }
 

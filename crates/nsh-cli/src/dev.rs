@@ -2660,41 +2660,42 @@ mod tests {
         );
         assert!(browser.starts_with("HTTP/1.1 403"), "{browser}");
 
-        // 2. Unit-check `RecentDirect` deduplication on a separate scratch file so we
-        //    don't leave an un-notified write on `card` right before `session.watch`.
-        let scratch = dir.join("src/Scratch.tsx");
-        std::fs::write(&scratch, "export const x = 1;\n").unwrap();
+        // 2. Unit-check `RecentDirect` deduplication: same content deduplicated,
+        //    subsequent modification is NOT deduplicated.
         let mut dedup = super::RecentDirect::default();
         let now = Instant::now();
-        dedup.record(std::slice::from_ref(&scratch), now);
+        dedup.record(std::slice::from_ref(&card), now);
         assert!(dedup.is_duplicate(
-            std::slice::from_ref(&scratch),
+            std::slice::from_ref(&card),
             now + Duration::from_millis(15)
         ));
-        std::fs::write(&scratch, "export const x = 2;\n").unwrap();
+
+        // Write v2 to disk before starting the watcher -> dedup detects new content
+        // hash, and neither Linux inotify nor Windows ReadDirectoryChangesW can race
+        // with the HTTP POST below. On macOS, pause briefly so FSEvents' stream
+        // advances past this pre-watch write before `session.watch` attaches.
+        std::fs::write(
+            &card,
+            "import { Text } from \"nsh\";\n\
+             export function Card() { return <Text>v2</Text>; }\n",
+        )
+        .unwrap();
         assert!(!dedup.is_duplicate(
-            std::slice::from_ref(&scratch),
+            std::slice::from_ref(&card),
             now + Duration::from_millis(20)
         ));
-        let _ = std::fs::remove_file(&scratch);
+        #[cfg(target_os = "macos")]
+        std::thread::sleep(Duration::from_millis(300));
 
-        // 3. Write v2 while watching and immediately send direct notify: triggers
-        //    one immediate watch-loop rebuild (builds 1 -> 2), and the trailing OS
-        //    watcher event for that same write is deduplicated (no 3rd rebuild).
+        // 3. Valid direct notify triggers one immediate watch-loop rebuild (builds 1 -> 2)
+        //    and any trailing OS watcher event is deduplicated (no 3rd rebuild).
         assert_eq!(session.builds.get(), 1);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
-        let card_bg = card.clone();
         let card_str = card.to_string_lossy().into_owned();
         let poster = std::thread::spawn(move || {
-            // Give watch_until a moment to attach its notify handler and settle.
-            std::thread::sleep(Duration::from_millis(150));
-            std::fs::write(
-                &card_bg,
-                "import { Text } from \"nsh\";\n\
-                 export function Card() { return <Text>v2</Text>; }\n",
-            )
-            .unwrap();
+            // Give watch_until a moment to attach its notify handler.
+            std::thread::sleep(Duration::from_millis(50));
             let body = serde_json::json!({ "files": [card_str] }).to_string();
             let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
             stream

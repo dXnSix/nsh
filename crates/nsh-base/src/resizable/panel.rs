@@ -115,15 +115,17 @@ pub fn ResizablePanelGroup(
         let group = group.clone();
         effect(move || {
             let axis = props.axis.get();
-            group.edit(|m| {
-                if m.axis != axis {
-                    // Handles are keyed by `(axis, index)` and drag snapshots
-                    // belong to the old axis, so drop them when switching axes.
-                    m.axis = axis;
-                    m.drag = None;
-                    m.expected = None;
-                }
-                m.sync();
+            untracked(|| {
+                group.edit(|m| {
+                    if m.axis != axis {
+                        // Handles are keyed by `(axis, index)` and drag snapshots
+                        // belong to the old axis, so drop them when switching axes.
+                        m.axis = axis;
+                        m.drag = None;
+                        m.expected = None;
+                    }
+                    m.sync();
+                });
             });
         });
     }
@@ -388,19 +390,21 @@ pub fn ResizablePanel(
     {
         let group = group.clone();
         let first = untracked(read);
-        group.edit(|m| m.register(id, first, emit));
+        group.model.borrow_mut().register(id, first, emit);
+        let tick = group.tick;
+        effect(move || untracked(|| tick.update(|t| *t = t.wrapping_add(1))));
     }
     {
         let group = group.clone();
         effect(move || {
             let panel = read();
-            group.edit(|m| m.set_props(id, panel));
+            untracked(|| group.edit(|m| m.set_props(id, panel)));
         });
     }
     {
         // The group may go first: then there is nothing to tell.
         let group = group.clone();
-        cleanup(move || group.edit_if_live(|m| m.unregister(id)));
+        cleanup(move || untracked(|| group.edit_if_live(|m| m.unregister(id))));
     }
     let flex = {
         let group = group.clone();
