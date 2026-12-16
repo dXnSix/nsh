@@ -1357,51 +1357,68 @@ fn row_view(ed: Ed, slot: ReadSignal<(usize, usize)>) -> impl IntoElement {
         computed(move || row_box(&ed, row()))
     };
     let line_ed = ed.clone();
-    let line = part(
-        view()
-            .absolute()
-            .left_0()
-            .right_0()
-            .top(move || Length::from(place.get().0))
-            .h(move || Length::from(place.get().1))
-            .pointer_events(PointerEvents::None),
-        props,
-        EditorPart::Line,
-    );
-    // The line backgrounds of the decorations over the row.
+    let line = view()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(move || Length::from(place.get().0))
+        .h(move || Length::from(place.get().1))
+        .pointer_events(PointerEvents::None);
+    // The line backgrounds of the decorations over the row, merged with any
+    // `EditorPart::Line` class from `props.classes` so neither overwrites the
+    // other. Subscribed to `marks_rev` so in-place `line_class` mutations at
+    // unchanged decoration indices restyle immediately without a text edit.
     let line = line.app_class(move || {
-        let st = line_ed.st.borrow();
-        let classes: Vec<String> = content
-            .with(|c| c.line_decorations.clone())
+        line_ed.marks_rev.get();
+        let mut classes: Vec<String> = props
+            .classes
+            .with(|c| c.get(EditorPart::Line).map(|s| s.to_string()))
             .into_iter()
-            .filter_map(|i| {
-                st.decoration_items
-                    .get(i)
-                    .and_then(|d| d.line_class.clone())
-            })
-            .map(|c| c.to_string())
             .collect();
-        (!classes.is_empty()).then(|| SharedString::from(classes.join(" ")))
-    });
-    // A row shows the lines of other rows as the view scrolls and the
-    // decorations move: their typed `lineStyle`s follow it there.
-    let typed = props.decorations.with_untracked(|ds| {
-        ds.iter()
-            .any(|d| d.line_style.as_ref().is_some_and(Style::is_typed))
-    });
-    let line = state_part_style(line, typed, {
-        let ed = ed.clone();
-        move || {
-            let st = ed.st.borrow();
-            let styles: Vec<Style> = content
+        let st = line_ed.st.borrow();
+        classes.extend(
+            content
                 .with(|c| c.line_decorations.clone())
                 .into_iter()
                 .filter_map(|i| {
                     st.decoration_items
                         .get(i)
-                        .and_then(|d| d.line_style.clone())
+                        .and_then(|d| d.line_class.clone())
                 })
+                .map(|c| c.to_string()),
+        );
+        (!classes.is_empty()).then(|| SharedString::from(classes.join(" ")))
+    });
+    // A row shows the lines of other rows as the view scrolls and the
+    // decorations move: their typed `lineStyle`s follow it there, merged over
+    // any `EditorPart::Line` style from `props.styles`.
+    let typed = props
+        .styles
+        .with_untracked(|s| s.get(EditorPart::Line).is_some_and(Style::is_typed))
+        || props.decorations.with_untracked(|ds| {
+            ds.iter()
+                .any(|d| d.line_style.as_ref().is_some_and(Style::is_typed))
+        });
+    let line = state_part_style(line, typed, {
+        let ed = ed.clone();
+        move || {
+            ed.marks_rev.get();
+            let mut styles: Vec<Style> = props
+                .styles
+                .with(|s| s.get(EditorPart::Line).cloned())
+                .into_iter()
                 .collect();
+            let st = ed.st.borrow();
+            styles.extend(
+                content
+                    .with(|c| c.line_decorations.clone())
+                    .into_iter()
+                    .filter_map(|i| {
+                        st.decoration_items
+                            .get(i)
+                            .and_then(|d| d.line_style.clone())
+                    }),
+            );
             let style = merge_styles(&styles);
             // A row with larger text is taller, and so is its text's
             // line (the others take the root's): in the binding the row

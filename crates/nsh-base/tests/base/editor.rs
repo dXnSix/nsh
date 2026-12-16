@@ -2766,3 +2766,185 @@ fn non_layout_decorations_do_not_churn_accessibility_value() {
     })
     .unwrap();
 }
+
+/// Non-layout `line_class` decorations update row backgrounds immediately on
+/// dynamic set, in-place mutation at the same decoration index (while
+/// `text_rev` is unchanged), and clear — while preserving any `EditorPart::Line`
+/// base class from `props.classes`.
+#[test]
+fn dynamic_and_in_place_line_class_decorations_update_row_backgrounds_and_preserve_line_part_class()
+{
+    use nsh_base::editor::{EditorClasses, EditorDecoration, EditorPosition, EditorRange};
+
+    #[component]
+    fn LineClassHarness() -> impl IntoElement {
+        let decos = signal(Vec::<EditorDecoration>::new());
+        let mut classes = EditorClasses::default();
+        classes.line = Some("border-b".into());
+        let make_block = |line_class: &str| {
+            let mut d = EditorDecoration::default();
+            // Multi-line block spanning rows 1..=2 (`end: (3, 0)` is exclusive of row 3).
+            d.range = EditorRange::new(EditorPosition::new(1, 0), EditorPosition::new(3, 0));
+            d.line_class = Some(line_class.to_owned().into());
+            d
+        };
+        view()
+            .child(
+                view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+                    editor()
+                        .default_value("row-zero\nrow-one\nrow-two\nrow-three")
+                        .classes(classes)
+                        .decorations(move || decos.get())
+                        .size_full(),
+                ),
+            )
+            .child(
+                view()
+                    .test_id("set-blue")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || decos.set(vec![make_block("bg-blue-500/20")])),
+            )
+            .child(
+                view()
+                    .test_id("mutate-red")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || decos.set(vec![make_block("bg-red-500/30")])),
+            )
+            .child(
+                view()
+                    .test_id("clear")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || decos.set(Vec::new())),
+            )
+    }
+
+    #[derive(Default)]
+    struct Seen {
+        parents: HashMap<NodeId, NodeId>,
+        backgrounds: HashMap<NodeId, Option<u32>>,
+        bottom_borders: HashMap<NodeId, Points>,
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<LineClassHarness>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let into = seen.clone();
+    app.observe(move |_, batch| {
+        let mut seen = into.lock().unwrap();
+        for item in &batch.items {
+            match item {
+                MountItem::Insert { parent, child, .. } => {
+                    seen.parents.insert(*child, *parent);
+                }
+                MountItem::ViewStyle { id, style } => {
+                    let rgba = style.background_color.to_srgb_u32();
+                    seen.backgrounds
+                        .insert(*id, (rgba & 0xff != 0).then_some(rgba));
+                    seen.bottom_borders.insert(*id, style.borders.widths.bottom);
+                }
+                _ => {}
+            }
+        }
+    });
+    see(&mut app, "row-three");
+
+    let row_id = |app: &Headless, label: &str| -> NodeId {
+        let text_id = app
+            .screen()
+            .id(&format!("id:editor >> text:{label}"))
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        *seen
+            .parents
+            .get(&text_id)
+            .unwrap_or_else(|| panic!("row parent for {label} not recorded"))
+    };
+    let row_bg = |app: &Headless, label: &str| -> Option<u32> {
+        let id = row_id(app, label);
+        seen.lock().unwrap().backgrounds.get(&id).copied().flatten()
+    };
+    let row_border_bottom = |app: &Headless, label: &str| -> Points {
+        let id = row_id(app, label);
+        seen.lock()
+            .unwrap()
+            .bottom_borders
+            .get(&id)
+            .copied()
+            .unwrap_or(px(0.0))
+    };
+
+    // 1. Initial state (0 decorations): transparent backgrounds, base `EditorPart::Line` preserved.
+    for label in ["row-zero", "row-one", "row-two", "row-three"] {
+        assert_eq!(row_bg(&app, label), None, "{label} starts transparent");
+        assert_eq!(
+            row_border_bottom(&app, label),
+            px(1.0),
+            "{label} preserves EditorPart::Line border-b before decorations"
+        );
+    }
+
+    // 2. Dynamic set of a multi-line non-layout decoration (`bg-blue-500/20`).
+    app.press("id:set-blue").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    let blue_one = row_bg(&app, "row-one").expect("row-one has blue background");
+    let blue_two = row_bg(&app, "row-two").expect("row-two has blue background");
+    assert_eq!(
+        blue_one, blue_two,
+        "both decorated rows share blue background"
+    );
+    assert_eq!(row_bg(&app, "row-zero"), None, "row-zero stays transparent");
+    assert_eq!(
+        row_bg(&app, "row-three"),
+        None,
+        "row-three stays transparent"
+    );
+    for label in ["row-zero", "row-one", "row-two", "row-three"] {
+        assert_eq!(
+            row_border_bottom(&app, label),
+            px(1.0),
+            "{label} keeps EditorPart::Line border-b merged with decoration line_class"
+        );
+    }
+
+    // 3. In-place mutation at index 0 (`bg-red-500/30`) without touching text.
+    app.press("id:mutate-red").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    let red_one = row_bg(&app, "row-one").expect("row-one has red background");
+    let red_two = row_bg(&app, "row-two").expect("row-two has red background");
+    assert_eq!(red_one, red_two, "both decorated rows share red background");
+    assert_ne!(
+        red_one, blue_one,
+        "in-place line_class mutation updates background_color immediately"
+    );
+    assert_eq!(row_bg(&app, "row-zero"), None, "row-zero stays transparent");
+    assert_eq!(
+        row_bg(&app, "row-three"),
+        None,
+        "row-three stays transparent"
+    );
+
+    // 4. Clearing decorations restores transparent background while keeping EditorPart::Line class.
+    app.press("id:clear").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    for label in ["row-zero", "row-one", "row-two", "row-three"] {
+        assert_eq!(
+            row_bg(&app, label),
+            None,
+            "{label} returns to transparent after clearing decorations"
+        );
+        assert_eq!(
+            row_border_bottom(&app, label),
+            px(1.0),
+            "{label} keeps EditorPart::Line border-b after clearing decorations"
+        );
+    }
+}
