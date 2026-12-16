@@ -62,9 +62,12 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     if cfg!(feature = "dev") && keystroke.is_some_and(|k| k.reloads(Os::Windows)) {
         return false;
     }
-    let editing = crate::text_input::focused(surface).is_some();
     // Only the bindings of the window the key is in (and JS's) take it.
     let window = surface.input_root().id();
+    if crate::text_input::composing_focused_in(surface, window) {
+        return false;
+    }
+    let editing = crate::text_input::focused_in(surface, window).is_some();
     // Return and Space on a focused control fire only the focus' own
     // bindings; else the control takes them (`focus::press_key`).
     let control = !editing && crate::focus::on_control(surface);

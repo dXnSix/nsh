@@ -55,8 +55,8 @@ use super::{
     area::{AreaRegion, Group, Shape},
     coordinator::{self, SurfaceId},
     dock_area::{
-        AreaCx, DockDropIndicator, DockPanel, DockTab, DropAt, GroupRefs, SurfaceTitleBarContext,
-        TabDrag, Zone, dock_key, edge_drop,
+        AreaCx, DockAreaEvent, DockDropIndicator, DockPanel, DockTab, DropAt, GroupRefs,
+        SurfaceTitleBarContext, TabDrag, Zone, dock_key, edge_drop,
     },
     drag::{DropPlaceholderBounds, split_placement_at},
     floating::current_surface_id,
@@ -722,6 +722,7 @@ pub(crate) fn tab_with_options(
     let pressed = panel.clone();
     let dragged = panel.clone();
     let drag_surface = surface.clone();
+    let is_main_surface = matches!(drag_surface, SurfaceId::Main(_));
     let mut v = view()
         .role(AccessibilityRole::Tab)
         .accessibility_state(move || AccessibilityState {
@@ -793,7 +794,17 @@ pub(crate) fn tab_with_options(
             coordinator::move_tab_drag(a, e.page, e.screen, e.modifiers)
         })
         .on_responder_release(move |e: &ResponderEvent| {
-            coordinator::drop_tab_drag(a, e.page, e.screen, e.modifiers)
+            let panel = a.drag.with_untracked(|d| d.as_ref().map(|d| d.panel.clone()));
+            let before_edits = a.edit_rev.get();
+            coordinator::drop_tab_drag(a, e.page, e.screen, e.modifiers);
+            if let Some(panel) = panel
+                && a.edit_rev.get() == before_edits
+                && is_main_surface
+                && a.outside_window(e.page)
+            {
+                let screen = a.screen_point(e.page);
+                a.emit(DockAreaEvent::PanelDropOutside(panel, screen));
+            }
         })
         .on_responder_terminate(move |_: &ResponderEvent| coordinator::cancel_tab_drag(a))
         .child(dynamic(move || {
@@ -956,6 +967,33 @@ impl AreaCx {
     /// Whether `drag`'s panel may land in tab group `group`'s region.
     fn may_land(self, drag: &TabDrag, group: NodeId) -> bool {
         self.may_land_panel(&drag.panel, group)
+    }
+
+    /// Whether a tab released at `pointer` (in the root view's
+    /// coordinates) left the area's window: on the desktops (not a
+    /// terminal, whose window is the terminal's), the pointer past the root
+    /// view's edges, that root view being the window's content. A modal's
+    /// (a `Dialog` shown in the window) starts its own coordinates: past
+    /// its edges may still be in the window, so an area in one reports
+    /// nothing. The window's content is as wide as its root view whatever
+    /// its title bar takes; a modal on the desktops is narrower.
+    fn outside_window(self, pointer: Point<Points>) -> bool {
+        if !os().is_desktop() || crate::terminal::is_terminal() {
+            return false;
+        }
+        let root = self.root_size.get();
+        if root.width <= Points::ZERO || root.height <= Points::ZERO {
+            return false;
+        }
+        if let Some(content) = self.window_content_size()
+            && (content.width - root.width).0.abs() > 1.0
+        {
+            return false;
+        }
+        pointer.x < Points::ZERO
+            || pointer.y < Points::ZERO
+            || pointer.x >= root.width
+            || pointer.y >= root.height
     }
 
     /// At an edge of the area: the dock there the panel would join, when

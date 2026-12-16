@@ -146,29 +146,20 @@ struct Bar {
 }
 
 /// Where a context menu opens.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum PopupAt {
-    /// At the current cursor position (`GetCursorPos`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PopupAnchor {
+    /// At the current cursor position.
     Cursor,
-    /// In the target window's client points (scaled and converted via `ClientToScreen`).
+    /// Client-area points of the popup's target window.
     Client(f32, f32),
-    /// Already in physical screen pixels (e.g. a tray icon's position).
+    /// Physical screen pixels (e.g. a system tray icon or keyboard-anchored edit menu).
     Screen(POINT),
-}
-
-impl PopupAt {
-    fn from_client(at: Option<(f32, f32)>) -> Self {
-        match at {
-            Some((x, y)) => Self::Client(x, y),
-            None => Self::Cursor,
-        }
-    }
 }
 
 /// A context menu: its items and where it shows.
 pub(crate) struct Popup {
     items: Arc<[MenuItem]>,
-    at: PopupAt,
+    at: PopupAnchor,
     /// `at` is the menu's top-end corner rather than its top-start one: it
     /// opens towards the left (a right-to-left layout's, anchored to a
     /// view's bottom-end corner).
@@ -256,7 +247,7 @@ impl Chrome {
     pub(crate) fn app_popup(&self, items: Arc<[MenuItem]>, at: Option<(f32, f32)>) -> Popup {
         Popup {
             items,
-            at: PopupAt::from_client(at),
+            at: at.map_or(PopupAnchor::Cursor, |(x, y)| PopupAnchor::Client(x, y)),
             end: false,
             actions: Vec::new(),
             area: self.context_area.take(),
@@ -389,7 +380,7 @@ fn frame_thickness(hwnd: HWND) -> i32 {
 
 /// Pixels per point of window `hwnd`: the surface's for its own window, the
 /// monitor's for one of the app's own.
-fn scale_of(surface: &Surface, hwnd: HWND) -> f32 {
+pub(crate) fn scale_of(surface: &Surface, hwnd: HWND) -> f32 {
     match crate::window::app_window_root(hwnd) {
         Some(_) => crate::window::dpi(hwnd) as f32 / 96.0,
         None => surface.scale(),
@@ -417,10 +408,11 @@ pub(crate) fn title_bar_area(hwnd: HWND) -> Edges<Points> {
     match framed_attrs(hwnd) {
         Some(attrs) if attrs.hidden_title_bar() => Edges {
             top: Points(caption_height(hwnd)),
-            right: Points(
-                caption_band(hwnd).2
-                    + crate::shell::caption_buttons(&attrs).len() as f32 * BUTTON_WIDTH,
-            ),
+            // No buttons drawn (the app draws its own): nothing at the end.
+            right: Points(match crate::shell::caption_buttons(&attrs).len() {
+                0 => 0.0,
+                n => caption_band(hwnd).2 + n as f32 * BUTTON_WIDTH,
+            }),
             bottom: Points(0.0),
             left: Points(0.0),
         },
@@ -571,6 +563,8 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         }
         // The Win32 menu bar always shows.
         DesktopCommand::SetMenuBar(_) => {}
+        // The Dock menu is macOS's.
+        DesktopCommand::SetDockMenu(_) => {}
         // The edit menus read them as they open, the menu bars now.
         DesktopCommand::SetMenuLabels(labels) => {
             c.labels.replace((**labels).clone());
@@ -706,25 +700,26 @@ pub(crate) enum LocalItem {
 /// Shows a context menu of the platform's own (a text field's) at the
 /// pointer.
 pub(crate) fn popup_actions(surface: &Surface, items: Vec<LocalItem>) {
-    popup_actions_at(surface, items, None, false);
+    popup_local(surface, items, PopupAnchor::Cursor, false, false);
 }
 
-/// Shows a context menu of the platform's own at `at` (in the window's
-/// points), or at the pointer; with `end`, `at` is its top-end corner (it
-/// opens towards the left).
+/// Shows a context menu of the platform's own at `at` (in screen pixels), or
+/// at the pointer; with `end`, `at` is its top-end corner (it opens towards
+/// the left).
 pub(crate) fn popup_actions_at(
     surface: &Surface,
     items: Vec<LocalItem>,
-    at: Option<(f32, f32)>,
+    at: Option<POINT>,
     end: bool,
 ) {
-    popup_local(surface, items, at, end, false);
+    let anchor = at.map_or(PopupAnchor::Cursor, PopupAnchor::Screen);
+    popup_local(surface, items, anchor, end, false);
 }
 
-/// Shows an input's edit menu (`Command::OpenEditMenu`) at `at` (in the
-/// window's points); [`close_edit_menu`] closes it.
-pub(crate) fn popup_edit_menu(surface: &Surface, items: Vec<LocalItem>, at: (f32, f32)) {
-    popup_local(surface, items, Some(at), false, true);
+/// Shows an input's edit menu (`Command::OpenEditMenu`) at `at` (in screen
+/// pixels); [`close_edit_menu`] closes it.
+pub(crate) fn popup_edit_menu(surface: &Surface, items: Vec<LocalItem>, at: POINT) {
+    popup_local(surface, items, PopupAnchor::Screen(at), false, true);
 }
 
 /// Closes the edit menu an input opened (`Command::CloseEditMenu`): one
@@ -747,7 +742,7 @@ pub(crate) fn close_edit_menu(surface: &Surface) {
 fn popup_local(
     surface: &Surface,
     items: Vec<LocalItem>,
-    at: Option<(f32, f32)>,
+    at: PopupAnchor,
     end: bool,
     edit_menu: bool,
 ) {
@@ -779,6 +774,7 @@ fn popup_local(
                     icon: None,
                     symbol: None,
                     destructive: false,
+                    subtitle: None,
                 })
             }
         })
@@ -793,7 +789,7 @@ fn popup_local(
         hwnd,
         Popup {
             items: items.into(),
-            at: PopupAt::from_client(at),
+            at,
             end,
             actions,
             area: None,
@@ -804,8 +800,8 @@ fn popup_local(
     );
 }
 
-/// Shows the tray icon's menu at `at` (in physical screen pixels): its items
-/// are reported as the app's context menus' are.
+/// Shows the tray icon's menu at `at` (in screen pixels): its items are
+/// reported as the app's context menus' are.
 pub(crate) fn popup_tray(surface: &Surface, items: Arc<[MenuItem]>, at: POINT) {
     surface.chrome.context_area.take();
     popup(
@@ -813,7 +809,7 @@ pub(crate) fn popup_tray(surface: &Surface, items: Arc<[MenuItem]>, at: POINT) {
         surface.hwnd(),
         Popup {
             items,
-            at: PopupAt::Screen(at),
+            at: PopupAnchor::Screen(at),
             end: false,
             actions: Vec::new(),
             area: None,
@@ -2164,6 +2160,9 @@ pub(crate) fn press_close_button(hwnd: HWND) -> Result<(), String> {
     if crate::window::is_full_screen(hwnd) || attrs.frameless() {
         return Err("the window has no close button (no frame, or full screen)".into());
     }
+    if attrs.hidden_title_bar() && crate::shell::caption_buttons(&attrs).is_empty() {
+        return Err("the window has no close button (the app draws its own)".into());
+    }
     let mut p = POINT::default();
     // SAFETY: queries with local out values on a live window.
     unsafe {
@@ -2970,29 +2969,26 @@ fn close_by_menu(hwnd: HWND) {
     let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
 }
 
-/// Resolves a popup anchor into physical screen pixels.
-///
-/// - [`PopupAt::Screen`] is already in physical screen pixels and is returned
-///   unchanged without consulting the target window's DPI scale or origin.
-/// - [`PopupAt::Client`] scales logical client points by `scale()` and converts
-///   them through `client_to_screen`.
-/// - [`PopupAt::Cursor`] queries `cursor_pos()`.
-fn resolve_popup_point(
-    at: PopupAt,
-    scale: impl FnOnce() -> f32,
-    client_to_screen: impl FnOnce(POINT) -> POINT,
-    cursor_pos: impl FnOnce() -> POINT,
-) -> POINT {
+/// Resolves a popup anchor into physical screen coordinates for `TrackPopupMenuEx`.
+fn popup_screen_point(surface: &Surface, hwnd: HWND, at: PopupAnchor) -> POINT {
     match at {
-        PopupAt::Screen(pt) => pt,
-        PopupAt::Client(x, y) => {
-            let scale = scale();
-            client_to_screen(POINT {
+        PopupAnchor::Screen(p) => p,
+        PopupAnchor::Client(x, y) => {
+            let scale = scale_of(surface, hwnd);
+            let mut p = POINT {
                 x: (x * scale).round() as i32,
                 y: (y * scale).round() as i32,
-            })
+            };
+            // SAFETY: a plain call with a local point.
+            let _ = unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut p) };
+            p
         }
-        PopupAt::Cursor => cursor_pos(),
+        PopupAnchor::Cursor => {
+            let mut p = POINT::default();
+            // SAFETY: a local out value.
+            let _ = unsafe { GetCursorPos(&mut p) };
+            p
+        }
     }
 }
 
@@ -3029,19 +3025,7 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         // goes on them while the menu is open.
         let loads = load_icons(surface, hwnd, icons, &bitmaps);
         surface.chrome.popup_icons.borrow_mut().clear();
-        let p = resolve_popup_point(
-            at,
-            || scale_of(surface, hwnd),
-            |mut p| {
-                let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut p);
-                p
-            },
-            || {
-                let mut p = POINT::default();
-                let _ = GetCursorPos(&mut p);
-                p
-            },
-        );
+        let p = popup_screen_point(surface, hwnd, at);
         theme_menus(crate::system::dark(surface));
         // The window must be in front for the menu to close when clicking
         // elsewhere; a background app's stays behind (the test agent closes
@@ -3119,6 +3103,8 @@ pub(crate) fn shortcut_key(vk: u16) -> Option<Key> {
     Some(match vk {
         0x30..=0x39 | 0x41..=0x5A => Key::Char((vk as u8 as char).to_ascii_lowercase()),
         _ if (VK_F1.0..=VK_F24.0).contains(&vk) => Key::F((vk - VK_F1.0 + 1) as u8),
+        // VK_SNAPSHOT.
+        0x2C => Key::PrintScreen,
         _ => match k {
             VK_RETURN => Key::Enter,
             VK_ESCAPE => Key::Escape,
@@ -3567,6 +3553,7 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         };
         let text = |labels: &MenuLabels| String::from_utf16(&item_text(&action, labels)).unwrap();
         assert_eq!(text(&MenuLabels::default()), "Copy\tCtrl+C\0");
@@ -3587,6 +3574,7 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         })
     }
 
@@ -4353,62 +4341,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_popup_point_preserves_screen_pixels_without_window_conversion() {
-        let screen = POINT { x: 1840, y: 1055 };
-        let resolved = resolve_popup_point(
-            PopupAt::Screen(screen),
-            || panic!("PopupAt::Screen must not query window DPI scale"),
-            |_| panic!("PopupAt::Screen must not call ClientToScreen"),
-            || panic!("PopupAt::Screen must not query cursor position"),
-        );
-        assert_eq!(resolved, screen);
-
-        // Multi-monitor negative screen coordinates are preserved verbatim too.
-        let secondary_monitor = POINT { x: -420, y: 980 };
-        let resolved_secondary = resolve_popup_point(
-            PopupAt::Screen(secondary_monitor),
-            || panic!("PopupAt::Screen must not query window DPI scale"),
-            |_| panic!("PopupAt::Screen must not call ClientToScreen"),
-            || panic!("PopupAt::Screen must not query cursor position"),
-        );
-        assert_eq!(resolved_secondary, secondary_monitor);
-    }
-
-    #[test]
-    fn resolve_popup_point_scales_client_points_and_uses_cursor_fallback() {
-        let mut client_px = None;
-        let resolved = resolve_popup_point(
-            PopupAt::Client(100.4, 20.6),
-            || 1.5,
-            |p| {
-                client_px = Some(p);
-                POINT {
-                    x: p.x + 300,
-                    y: p.y + 120,
-                }
-            },
-            || panic!("PopupAt::Client must not query cursor position"),
-        );
-        assert_eq!(client_px, Some(POINT { x: 151, y: 31 }));
-        assert_eq!(resolved, POINT { x: 451, y: 151 });
-
-        let cursor = POINT { x: 640, y: 480 };
-        let resolved_cursor = resolve_popup_point(
-            PopupAt::Cursor,
-            || panic!("PopupAt::Cursor must not query window DPI scale"),
-            |_| panic!("PopupAt::Cursor must not call ClientToScreen"),
-            || cursor,
-        );
-        assert_eq!(resolved_cursor, cursor);
-
-        assert_eq!(PopupAt::from_client(None), PopupAt::Cursor);
-        assert_eq!(
-            PopupAt::from_client(Some((12.5, 34.0))),
-            PopupAt::Client(12.5, 34.0)
-        );
-    }
-
-    #[test]
     fn hidden_title_bar_hit_test_yields_htclient_for_no_drag_buttons_below_top_grip() {
         use nsh_core::ViewKind;
         use nsh_core::desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes};
@@ -4539,5 +4471,129 @@ mod tests {
             HTCAPTION,
             "empty drag space below top border remains HTCAPTION"
         );
+    }
+
+    #[test]
+    fn tray_popup_keeps_raw_screen_anchor_across_monitors_and_dpi() {
+        use nsh_core::desktop::{MenuAction, MenuItem, Tray};
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let mut tray = Tray::default();
+        tray.menu = vec![MenuItem::Action(MenuAction {
+            id: 1,
+            label: "Open".into(),
+            subtitle: None,
+            shortcut: None,
+            enabled: true,
+            checked: None,
+            role: None,
+            when: nsh_core::keymap::When::Always,
+            icon: None,
+            symbol: None,
+            destructive: false,
+        })]
+        .into();
+        crate::tray::set(&surface, Some(&tray));
+
+        // Pack negative multi-monitor coordinates into `WM_NSH_TRAY`'s `wparam`
+        // as `Shell_NotifyIconW` (`NOTIFYICON_VERSION_4`) delivers them.
+        let anchor = POINT { x: -320, y: 1040 };
+        let wparam = WPARAM(((anchor.y as u16 as usize) << 16) | (anchor.x as u16 as usize));
+        crate::tray::message(
+            &surface,
+            app.hwnd(),
+            wparam,
+            LPARAM(WM_CONTEXTMENU as isize),
+        );
+
+        // Resolve against a second window positioned away from (0, 0) to prove
+        // `PopupAnchor::Screen` is invariant to the focused window's origin/DPI.
+        let other = crate::window::create(&surface, "NSH tray peer", (200, 120), None, false)
+            .expect("second window");
+        // SAFETY: moves this test's own window without activating it.
+        unsafe {
+            let _ = SetWindowPos(
+                other,
+                None,
+                300,
+                250,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
+        {
+            let queued = surface.chrome.popup.borrow();
+            let queued = queued.as_ref().expect("tray popup queued");
+            assert!(queued.tray);
+            assert_eq!(queued.at, PopupAnchor::Screen(anchor));
+            assert_eq!(popup_screen_point(&surface, other, queued.at), anchor);
+        }
+
+        crate::tray::set(&surface, None);
+        app.stop();
+        // SAFETY: both windows belong to this test thread.
+        unsafe {
+            let _ = DestroyWindow(other);
+            let _ = DestroyWindow(app.hwnd());
+        }
+    }
+
+    #[test]
+    fn open_edit_menu_in_app_window_resolves_screen_anchor_once() {
+        use nsh_core::{EditAction, ViewKind, desktop::DesktopCommand};
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let window_root = NshView::new(90, ViewKind::Modal);
+        window_root.insert_before(&surface.root, None);
+        crate::app_window::command(
+            &surface,
+            window_root.id(),
+            Some(&window_root),
+            &DesktopCommand::OpenWindow(Default::default()),
+        );
+        let app_hwnd = crate::app_window::hwnd_of(&surface, window_root.id()).unwrap();
+        // SAFETY: moves this test's own AppWindow to a non-origin screen position.
+        unsafe {
+            let _ = SetWindowPos(
+                app_hwnd,
+                None,
+                260,
+                180,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        let field = NshView::new(91, ViewKind::Input);
+        field.insert_before(&window_root, None);
+
+        let bounds = crate::geom::rect(24.0, 36.0, 120.0, 28.0);
+        crate::text_input::open_edit_menu(&surface, &field, bounds, &[EditAction::Copy]);
+
+        let scale = scale_of(&surface, app_hwnd);
+        let mut expected = POINT {
+            x: (bounds.origin.x.0 * scale).round() as i32,
+            y: (bounds.origin.y.0 * scale).round() as i32,
+        };
+        // SAFETY: queries client-to-screen on this test's own window.
+        let _ = unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(app_hwnd, &mut expected) };
+
+        {
+            let queued = surface.chrome.popup.borrow();
+            let queued = queued.as_ref().expect("edit menu queued");
+            assert!(queued.edit_menu);
+            assert_eq!(queued.at, PopupAnchor::Screen(expected));
+            assert_eq!(popup_screen_point(&surface, app_hwnd, queued.at), expected);
+        }
+
+        app.stop();
+        // SAFETY: host window belongs to this test thread.
+        unsafe {
+            let _ = DestroyWindow(app.hwnd());
+        }
     }
 }

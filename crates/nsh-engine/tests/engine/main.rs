@@ -59,6 +59,8 @@ mod list;
 mod list_bench;
 mod login_item;
 mod logs;
+mod media_session;
+mod menu_hold;
 mod native;
 mod nested_slot_place;
 mod net;
@@ -70,6 +72,9 @@ mod platform;
 mod process;
 mod pump_bench;
 mod replaced_component;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod rich_editor_paste;
+mod roving;
 mod runtime;
 mod rust_animation;
 mod rust_app;
@@ -87,6 +92,7 @@ mod rust_styles;
 mod rust_touch;
 mod served_assets;
 mod shader;
+mod share_text;
 mod shutdown;
 mod slot_target_through;
 mod split;
@@ -96,9 +102,11 @@ mod storage;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod system;
 mod test_ui;
+mod theme;
 mod theme_scope;
 mod token_by_name;
 mod token_dictionary;
+mod ui_scale;
 mod url_scheme;
 mod websocket;
 

@@ -70,11 +70,13 @@ good, whatever the version number says. Between releases, and before the first c
    `url_scheme::schemes_from_json_lenient` and `AppLinks::from_json_lenient` (a web link it cannot read whole is left out whole, so nothing left out widens what opens the app), the bundler's `resolve`, `Capabilities::from_json_lenient` (a capability or `http` grant it cannot read is not granted, so
    nothing left out widens access). Only text that is no JSON object, a file `nsh.json` names that is missing, an `nsh.json` that cannot be read,
    NSH's own `Info.plist` keys, a minimum system version (`MinimumOSVersion`, `LSMinimumSystemVersion`) that is no
-   version string or is below the runtime's, an Android `targetSdk` below the minimum, a `tizen` id or version
-   Tizen refuses (a `--target tizen-web` package, `tizen_web.rs`), and an `Info.plist`
+   version string or is below the runtime's, an Android `targetSdk` below the minimum, an Android `minSdk` below the
+   minimum or above `targetSdk`, an `android.screenOrientation` that is not an Android `android:screenOrientation` value,
+   a `tizen` id or version Tizen refuses (a `--target tizen-web` package, `tizen_web.rs`), and an `Info.plist`
    translation (`<platform>.infoPlistStrings`) whose language is no `.lproj` name, whose form is not a language's
    object of strings, or whose key the package's `Info.plist` has no string for are errors: a package
-   declaring a lower system than the one its app needs would install where it cannot run, and the system never
+   declaring a lower system than the one its app needs would install where it cannot run, an unknown orientation stops
+   `aapt2`, and the system never
    shows a misspelled language or key, while a missing usage description ends the app when it asks for access.
 7. **The only exception is security**: a capability that cannot be kept safe may be closed. A pull request of
    `nsh-compat` adds what it removes to that repository's `closed.txt`, each with its reason (`<entry> -- <reason>`,
@@ -226,6 +228,16 @@ and removes:
 ```sh
 NSH_COMPAT_APP=paint NSH_COMPAT_DUMP=1 cargo xtask compat -v
 ```
+
+## Rust nshm
+
+A host links one version of each Rust nshm and runs packages built against others, so an nshm keeps the same
+kind of record of its own API, in its crate: `nsh compat record` writes `nsh-api/` (the declarations apps build
+against, and the version that first offered each declaration and member, by the names the checks above report
+breaks by). It is committed and published with the crate, so every released version carries the record of what it
+offered. The rules are the ones `nsh-compat` holds NSH to, in one place both use (`nsh_js::surface`), applied within
+a compatible version line: an nshm follows the caret its hosts enforce (`nsh_package::HostProfile`), so a breaking
+version may remove what an earlier line offered.
 
 ## What the checks do not see
 

@@ -34,7 +34,9 @@
 //!
 //! **Components** are called (untracked) with a props object: static props
 //! are values, the others getters (`get title() { return … }`), children
-//! the `children` getter; spreads keep getters (`merge`).
+//! the `children` getter; spreads keep getters (`merge`). A spread whose
+//! value changes (`{...props()}`) is passed as a function, which `merge`
+//! (and a host element's `spread`) reads through on every access.
 //!
 //! The code is generated as JS text with holes, parsed, and the app's own
 //! expressions are moved into the holes: they keep their spans (the source
@@ -500,10 +502,11 @@ fn key(name: &str) -> String {
     if ident { name.to_owned() } else { quote(name) }
 }
 
-/// JSX text as React and Solid render it (Babel's algorithm): lines
-/// trimmed except at the text's ends, whitespace-only lines dropped, the
-/// rest joined with a space; entities decoded. One line keeps its spaces
-/// (`{a} {b}`).
+/// JSX text as React and Solid render it (Babel's algorithm): ASCII spaces
+/// and tabs trimmed around line breaks except at the text's ends, lines of
+/// only ASCII spaces/tabs dropped, the rest joined with a space; entities
+/// decoded. Non-ASCII whitespace (such as `\u{00A0}` and `\u{3000}`) is
+/// preserved. One line keeps its spaces (`{a} {b}`).
 fn clean_text(raw: &str) -> Option<String> {
     let lines: Vec<&str> = raw.split(['\n', '\r']).collect();
     let last_non_empty = lines
@@ -515,10 +518,10 @@ fn clean_text(raw: &str) -> Option<String> {
         let line = line.replace('\t', " ");
         let mut t: &str = &line;
         if i != 0 {
-            t = t.trim_start();
+            t = t.trim_start_matches(' ');
         }
         if i != lines.len() - 1 {
-            t = t.trim_end();
+            t = t.trim_end_matches(' ');
         }
         if t.is_empty() {
             continue;
@@ -578,10 +581,10 @@ fn decode_entities(s: &str) -> String {
     out
 }
 
-/// Whether cleaned JSX text is only spacing: what is left of whitespace
-/// written on one line between children (`<Text>a</Text> <Text>b</Text>`).
+/// Whether cleaned JSX text is only spacing: what is left of ASCII spaces or
+/// tabs written on one line between children (`<Text>a</Text> <Text>b</Text>`).
 fn is_spacing(text: &str) -> bool {
-    text.trim().is_empty()
+    text.bytes().all(|b| matches!(b, b' ' | b'\t'))
 }
 
 /// How many values `children` give (text that is not only whitespace,
@@ -612,15 +615,25 @@ fn without_wrappers(e: Expression<'_>) -> Expression<'_> {
     }
 }
 
-/// The part of `span` (`raw`'s, the source text) without the whitespace
+/// ASCII whitespace treated as JSX layout formatting (`clean_text` splits on
+/// `\n` / `\r` and trims `' '` / `'\t'`, preserving non-ASCII whitespace).
+fn is_jsx_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
+/// The part of `span` (`raw`'s, the source text) without the JSX whitespace
 /// around it: what a label points at.
 fn trimmed_span(span: Span, raw: &str) -> Span {
     if span.size() as usize != raw.len() {
         return span;
     }
-    let lead = (raw.len() - raw.trim_start().len()) as u32;
-    let trail = (raw.len() - raw.trim_end().len()) as u32;
-    Span::new(span.start + lead, span.end - trail)
+    let trimmed_start = raw.trim_start_matches(is_jsx_whitespace);
+    if trimmed_start.is_empty() {
+        return span;
+    }
+    let lead = (raw.len() - trimmed_start.len()) as u32;
+    let trimmed = trimmed_start.trim_end_matches(is_jsx_whitespace);
+    Span::new(span.start + lead, span.start + lead + trimmed.len() as u32)
 }
 
 /// Whether an expression's value may change: it calls something or reads a
@@ -671,6 +684,21 @@ fn is_dynamic(e: &Expression<'_>) -> bool {
     f.0
 }
 
+/// What a spread (`{...e}`) passes to `merge` or `spread`: `e`, or
+/// `() => e` when it may change (`{...props()}`, `{...p.inner}`), which
+/// the runtime calls on every read, as Solid's compiler and `mergeProps`
+/// do. Read once, its value would be what the props were when the
+/// element was made.
+fn spread_source<'a>(e: Expression<'a>, g: &mut Gen<'a>) -> String {
+    let dynamic = is_dynamic(&e);
+    let hole = g.hole(e);
+    if dynamic {
+        format!("() => {hole}")
+    } else {
+        hole
+    }
+}
+
 fn is_function(e: &Expression<'_>) -> bool {
     matches!(
         e.without_parentheses(),
@@ -703,6 +731,8 @@ fn packable(name: &str) -> bool {
                 | "tv"
                 | "web"
                 | "tooltip"
+                | "dragPreview"
+                | "canDrop"
                 | "selectionMenu"
                 | "panActivation"
         )
@@ -1253,7 +1283,19 @@ impl<'a> Compiler<'a, '_> {
         let has_default_class = !default_class.is_empty();
         let mut saw_class = false;
         let opening = el.opening_element.unbox();
-        for attr in opening.attributes {
+        // Each attribute's name, for the spreads before it to leave out.
+        let names: Vec<Option<String>> = opening
+            .attributes
+            .iter()
+            .map(|attr| match attr {
+                JSXAttributeItem::Attribute(a) => match &a.name {
+                    JSXAttributeName::Identifier(id) => Some(id.name.to_string()),
+                    JSXAttributeName::NamespacedName(_) => None,
+                },
+                JSXAttributeItem::SpreadAttribute(_) => None,
+            })
+            .collect();
+        for (i, attr) in opening.attributes.into_iter().enumerate() {
             match attr {
                 JSXAttributeItem::Attribute(a) => {
                     let a = a.unbox();
@@ -1334,21 +1376,52 @@ impl<'a> Compiler<'a, '_> {
                     let mut e = s.unbox().argument;
                     self.visit_expression(&mut e);
                     let spread = self.use_helper("spread");
+                    // A later attribute wins (JSX): the spread leaves its
+                    // name out, else the spread's effect, run again after
+                    // the attribute's, would set its own value over it.
+                    let mut later: Vec<&str> = names[i + 1..]
+                        .iter()
+                        .flatten()
+                        .map(String::as_str)
+                        .collect();
+                    later.sort_unstable();
+                    later.dedup();
+                    let skip_arg = if later.is_empty() {
+                        String::new()
+                    } else {
+                        let skip = later
+                            .iter()
+                            .map(|n| format!("{}: 1", quote(n)))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!(", {{ {skip} }}")
+                    };
                     if has_default_class {
                         if !saw_class {
                             body.push_str(&self.prop(&v, "class", &quote(default_class)));
                             saw_class = true;
                         }
+                        let dynamic = is_dynamic(&e);
                         let sv = self.var();
                         let merge = self.use_helper("merge");
                         let hole = g.hole(e);
-                        body.push_str(&format!(
-                            "const {sv} = {hole};{spread}({v}, {sv} && \"class\" in {sv} ? {merge}({sv}, {{ get class() {{ const {HOLE}c = {sv}.class; return {HOLE}c ? {} + {HOLE}c : {}; }} }}) : {sv});",
-                            quote(&format!("{default_class} ")),
-                            quote(default_class),
-                        ));
+                        let prefix = quote(&format!("{default_class} "));
+                        let base = quote(default_class);
+                        let merged = format!(
+                            "{sv} && \"class\" in {sv} ? {merge}({sv}, {{ get class() {{ const {HOLE}c = {sv}.class; return {HOLE}c ? {prefix} + {HOLE}c : {base}; }} }}) : {sv}"
+                        );
+                        if dynamic {
+                            body.push_str(&format!(
+                                "{spread}({v}, () => {{ const {sv} = {hole}; return {merged}; }}{skip_arg});"
+                            ));
+                        } else {
+                            body.push_str(&format!(
+                                "const {sv} = {hole};{spread}({v}, {merged}{skip_arg});"
+                            ));
+                        }
                     } else {
-                        body.push_str(&format!("{spread}({v}, {});", g.hole(e)));
+                        let source = spread_source(e, g);
+                        body.push_str(&format!("{spread}({v}, {source}{skip_arg});"));
                     }
                 }
             }
@@ -1391,7 +1464,7 @@ impl<'a> Compiler<'a, '_> {
                 },
                 _ => continue,
             };
-            let text = text.trim();
+            let text = text.trim_matches(is_jsx_whitespace);
             let shown: String = text.chars().take(24).collect();
             let more = if shown.len() < text.len() { "…" } else { "" };
             self.error(
@@ -1647,6 +1720,8 @@ impl<'a> Compiler<'a, '_> {
         let stamp = self.stamp(el.span);
         let mut parts: Vec<String> = Vec::new();
         let mut props: Vec<String> = Vec::new();
+        // A spread that is a function: even alone, it goes through `merge`.
+        let mut function_source = false;
         let opening = el.opening_element.unbox();
         for attr in opening.attributes {
             match attr {
@@ -1702,7 +1777,8 @@ impl<'a> Compiler<'a, '_> {
                         parts.push(format!("{{ {} }}", props.join(", ")));
                         props.clear();
                     }
-                    parts.push(g.hole(e));
+                    function_source |= is_dynamic(&e);
+                    parts.push(spread_source(e, g));
                 }
             }
         }
@@ -1727,7 +1803,7 @@ impl<'a> Compiler<'a, '_> {
         if !props.is_empty() || parts.is_empty() {
             parts.push(format!("{{ {} }}", props.join(", ")));
         }
-        let props = if parts.len() == 1 {
+        let props = if parts.len() == 1 && !function_source {
             parts.pop().expect("one")
         } else {
             let merge = self.use_helper("merge");
@@ -2258,6 +2334,71 @@ mod tests {
         assert!(code.contains("get children() { return s(); }"), "{code}");
     }
 
+    /// A spread that may change (a call, a member) is a function `merge`
+    /// reads through, alone too; a name or a literal is passed as it is.
+    #[test]
+    fn spreads_that_change_are_functions() {
+        let code = flat(&compile(
+            r#"declare const Card: any, props: () => object, p: { inner: object }, rest: object, s: () => number;
+            export const a = <Card {...props()} />;
+            export const b = <Card {...p.inner} />;
+            export const c = <Card n={1} {...props()} {...rest} />;
+            export const d = <Card {...rest} />;
+            export const e = <Card {...{ n: s() }} />;
+            export const f = <Card {...{ n: 1 }} />;"#,
+        )
+        .unwrap());
+        for expected in [
+            "const a = _$component(Card, _$merge(() => props()));",
+            "const b = _$component(Card, _$merge(() => p.inner));",
+            "const c = _$component(Card, _$merge({ n: 1 }, () => props(), rest));",
+            "const d = _$component(Card, rest);",
+            "const e = _$component(Card, _$merge(() => ({ n: s() })));",
+            "const f = _$component(Card, { n: 1 });",
+        ] {
+            assert!(code.contains(expected), "{expected}\n{code}");
+        }
+    }
+
+    /// The same on a host element: `spread` calls the function in its
+    /// effect, so what it reads is followed.
+    #[test]
+    fn host_spreads_that_change_are_functions() {
+        let code = flat(
+            &compile(
+                r#"import { View } from "nsh";
+            declare const props: () => object, p: { inner: object }, rest: object;
+            export const a = <View {...props()} />;
+            export const b = <View {...p.inner} />;
+            export const c = <View {...rest} />;"#,
+            )
+            .unwrap(),
+        );
+        for expected in [
+            "_$spread(__nsh_hv0, () => props());",
+            "_$spread(__nsh_hv1, () => p.inner);",
+            "_$spread(__nsh_hv2, rest);",
+        ] {
+            assert!(code.contains(expected), "{expected}\n{code}");
+        }
+    }
+
+    /// Attributes after a host spread win over it: the spread is told to
+    /// leave their names out; those before it are the spread's to set.
+    #[test]
+    fn host_spreads_leave_out_the_attributes_after_them() {
+        let code = flat(
+            &compile(
+                r#"import { View } from "nsh";
+            declare const props: { class?: string }, x: string;
+            export const a = <View testID="t" {...props} class={`own ${x}`} testID={x} />;"#,
+            )
+            .unwrap(),
+        );
+        let expected = r#"_$spread(__nsh_hv0, props, { "class": 1, "testID": 1 });"#;
+        assert!(code.contains(expected), "{expected}\n{code}");
+    }
+
     #[test]
     fn refs_assign_variables_or_call_functions() {
         let code = flat(&compile(
@@ -2639,6 +2780,77 @@ mod tests {
             clean_text("a &amp; b &#65;&#x42;").as_deref(),
             Some("a & b AB")
         );
+    }
+
+    #[test]
+    fn jsx_text_preserves_non_ascii_whitespace() {
+        assert_eq!(
+            clean_text("\n  \u{3000}\u{3000}段落\n").as_deref(),
+            Some("\u{3000}\u{3000}段落")
+        );
+        assert_eq!(
+            clean_text("hello\n  \u{00A0}").as_deref(),
+            Some("hello \u{00A0}")
+        );
+        assert_eq!(clean_text("\n  \u{00A0}  \n").as_deref(), Some("\u{00A0}"));
+        assert_eq!(
+            clean_text("\u{3000}\r\n  world\r\n").as_deref(),
+            Some("\u{3000} world")
+        );
+        assert_eq!(
+            clean_text("a\n\t\u{00A0}\t\nb").as_deref(),
+            Some("a \u{00A0} b")
+        );
+        assert_eq!(clean_text("\n\t  \n  "), None);
+
+        assert!(is_spacing(" "));
+        assert!(is_spacing("  \t "));
+        assert!(!is_spacing("\n"));
+        assert!(!is_spacing("\r"));
+        assert!(!is_spacing("\u{00A0}"));
+        assert!(!is_spacing("\u{3000}"));
+        assert!(!is_spacing(" \u{00A0} "));
+
+        let code = compile(
+            "import { Text } from \"nsh\";\n\
+             declare const onPress: () => void;\n\
+             export const a = <Text>\n  \u{3000}\u{3000}段落\n</Text>;\n\
+             export const b = <Text>hello\n  \u{00A0}</Text>;\n\
+             export const c = <Text onPress={onPress}>\n  \u{3000}段落\n  \u{00A0}\n</Text>;",
+        )
+        .unwrap();
+        assert!(
+            code.contains("\"\u{3000}\u{3000}段落\""),
+            "expected fullwidth spaces preserved: {code}"
+        );
+        assert!(
+            code.contains("\"hello \\xA0\""),
+            "expected NBSP preserved without dangling space: {code}"
+        );
+        assert!(
+            code.contains("_$text(\"\u{3000}段落 \\xA0\")"),
+            "expected dynamic host text to preserve non-ASCII whitespace: {code}"
+        );
+
+        // Non-ASCII whitespace inside a non-Text host is not ignorable layout
+        // spacing: report it as unshown text without panicking on its label span.
+        for (raw, expected) in [
+            ("\u{00A0}", "\u{00A0}"),
+            ("\u{3000}", "\u{3000}"),
+            ("\n  \u{3000}\n  ", "\u{3000}"),
+        ] {
+            let err = error(&format!(
+                "import {{ View }} from \"nsh\";\nexport const a = <View>{raw}</View>;"
+            ));
+            assert!(
+                err.contains("text in <View> is not shown"),
+                "expected unshown text error for {raw:?}: {err}"
+            );
+            assert!(
+                err.contains(&format!("<Text>{expected}</Text>")),
+                "expected suggestion to keep {expected:?}: {err}"
+            );
+        }
     }
 
     /// Static subtrees of views and texts become one template each,

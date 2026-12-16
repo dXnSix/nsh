@@ -500,17 +500,26 @@ impl Live {
     }
 }
 
+fn ms_to_duration(ms: f64) -> std::time::Duration {
+    if !ms.is_finite() || ms <= 0.0 {
+        return std::time::Duration::ZERO;
+    }
+    // `ms` is finite and positive, so `try_from_secs_f64` only fails when
+    // the duration exceeds `Duration::MAX`.
+    std::time::Duration::try_from_secs_f64(ms / 1000.0).unwrap_or(std::time::Duration::MAX)
+}
+
 pub(crate) fn settle_time(style: &ViewStyle) -> std::time::Duration {
     let transition = style
         .transition
         .filter(|t| t.properties.0 != 0)
-        .map_or(0.0, |t| t.run_ms() + t.delay.max(0.0));
+        .map_or(0.0, |t| f64::from(t.run_ms()) + f64::from(t.delay.max(0.0)));
     let keyframes = style.animation.as_ref().map_or(0.0, |a| {
-        a.iterations
-            .map_or(0.0, |n| a.delay.max(0.0) + n as f32 * a.duration.max(0.0))
+        a.iterations.map_or(0.0, |n| {
+            f64::from(a.delay.max(0.0)) + f64::from(n) * f64::from(a.duration.max(0.0))
+        })
     });
-    let ms = transition.max(keyframes);
-    std::time::Duration::from_secs_f32(if ms.is_finite() { ms / 1000.0 } else { 0.0 })
+    ms_to_duration(transition).max(ms_to_duration(keyframes))
 }
 
 /// What a style change starts, from [`restyle`] for [`Live::restyle`].
@@ -1063,6 +1072,32 @@ fn pure_2d_translation(t: &Transform) -> Option<(f32, f32)> {
     Some((tx, ty))
 }
 
+/// Interpolates `TransformKind::Perspective` in reciprocal space (`-1 / d` is
+/// linear), which is what CSS Transforms 2's matrix interpolation gives for
+/// `perspective()` (§14, §13.1.2), with `none` / `0.0` at `1 / d = 0`.
+/// Interpolating `d` linearly from `0.0` produces `d = to * t`, shrinking the
+/// camera distance toward zero at the start or end of a transition and
+/// exploding or inverting 3D projections.
+fn lerp_perspective(a: f32, b: f32, t: f32) -> f32 {
+    if a == b || t == 0.0 {
+        return a;
+    }
+    if t == 1.0 {
+        return b;
+    }
+    let finite = |v: f32| if v > 0.0 && v.is_finite() { v } else { 0.0 };
+    let (a, b) = (finite(a), finite(b));
+    let pa = if a > 0.0 { 1.0 / f64::from(a) } else { 0.0 };
+    let pb = if b > 0.0 { 1.0 / f64::from(b) } else { 0.0 };
+    let p = pa + (pb - pa) * f64::from(t);
+    if p > 0.0 {
+        let d = (1.0 / p) as f32;
+        if d.is_finite() { d } else { 0.0 }
+    } else {
+        0.0
+    }
+}
+
 /// Interpolates transform lists entry by entry when their kinds match (an
 /// empty list stands for the identity of the other); `None` when they
 /// cannot be interpolated and the new list applies at once.
@@ -1077,7 +1112,12 @@ fn lerp_transform(a: &Transform, b: &Transform, t: f32) -> Option<Transform> {
     for (i, op) in kinds.iter().enumerate() {
         let va = ao.get(i).map_or(op.kind.identity(), |o| o.value);
         let vb = bo.get(i).map_or(op.kind.identity(), |o| o.value);
-        out.push(op.kind, lerp(va, vb, t));
+        let v = if op.kind == TransformKind::Perspective {
+            lerp_perspective(va, vb, t)
+        } else {
+            lerp(va, vb, t)
+        };
+        out.push(op.kind, v);
     }
     Some(out)
 }
@@ -1988,6 +2028,137 @@ mod tests {
     }
 
     #[test]
+    fn perspective_interpolates_reciprocally() {
+        let mut persp = Transform::IDENTITY;
+        persp.push(TransformKind::Perspective, 800.0);
+        persp.push(TransformKind::RotateY, 45.0);
+
+        // From identity (`d = ∞`, represented by 0.0): `a[11] = -1/d` ramps
+        // linearly from `0` to `-1/800` instead of shrinking `d` toward 0.
+        let at_0 = lerp_transform(&Transform::IDENTITY, &persp, 0.0).unwrap();
+        assert_eq!(at_0.ops()[0].value, 0.0);
+
+        let at_early = lerp_transform(&Transform::IDENTITY, &persp, 0.01).unwrap();
+        assert!(
+            (at_early.ops()[0].value - 80_000.0).abs() < 1.0,
+            "expected d = 800 / 0.01 = 80000, got {}",
+            at_early.ops()[0].value
+        );
+        let m_early = crate::Matrix::of(
+            TransformKind::Perspective,
+            f64::from(at_early.ops()[0].value),
+        );
+        assert!(
+            (m_early.0[11] - (-0.01_f64 / 800.0)).abs() < 1e-7,
+            "a[11] must be -0.01/800, got {}",
+            m_early.0[11]
+        );
+
+        let at_half = lerp_transform(&Transform::IDENTITY, &persp, 0.5).unwrap();
+        assert!(
+            close(at_half.ops()[0].value, 1600.0),
+            "expected d = 1600, got {}",
+            at_half.ops()[0].value
+        );
+
+        let at_1 = lerp_transform(&Transform::IDENTITY, &persp, 1.0).unwrap();
+        assert_eq!(at_1.ops()[0].value, 800.0);
+
+        // Two finite perspectives interpolate in 1/d: lerp(1/400, 1/1200, 0.5) = 1/600.
+        let mut p400 = Transform::IDENTITY;
+        p400.push(TransformKind::Perspective, 400.0);
+        let mut p1200 = Transform::IDENTITY;
+        p1200.push(TransformKind::Perspective, 1200.0);
+        let mid = lerp_transform(&p400, &p1200, 0.5).unwrap();
+        assert!(
+            (mid.ops()[0].value - 600.0).abs() < 1e-3,
+            "expected d = 600, got {}",
+            mid.ops()[0].value
+        );
+
+        // Equal finite perspectives preserve exact value without round-trip drift.
+        let mut p49 = Transform::IDENTITY;
+        p49.push(TransformKind::Perspective, 49.0);
+        assert_eq!(
+            lerp_transform(&p49, &p49, 0.37).unwrap().ops()[0].value,
+            49.0
+        );
+    }
+
+    #[test]
+    fn perspective_lerp_clamps_undershoot_and_overflow() {
+        let mut persp = Transform::IDENTITY;
+        persp.push(TransformKind::Perspective, 800.0);
+        let mut p400 = Transform::IDENTITY;
+        p400.push(TransformKind::Perspective, 400.0);
+
+        // Spring undershoot past identity clamps at 0.0 (identity), never negative.
+        let undershoot = lerp_transform(&Transform::IDENTITY, &persp, -0.05).unwrap();
+        assert_eq!(undershoot.ops()[0].value, 0.0);
+        let overshoot_past_none = lerp_transform(&p400, &Transform::IDENTITY, 1.2).unwrap();
+        assert_eq!(overshoot_past_none.ops()[0].value, 0.0);
+
+        // Spring overshoot past target stays smooth and finite.
+        let overshoot = lerp_transform(&Transform::IDENTITY, &persp, 1.1).unwrap();
+        assert!((overshoot.ops()[0].value - (800.0 / 1.1)).abs() < 1e-3);
+
+        // Subnormal t whose reciprocal overflows f32 falls back to identity (0.0), never inf.
+        let tiny = lerp_transform(&Transform::IDENTITY, &persp, 1e-38).unwrap();
+        assert!(tiny.ops()[0].value.is_finite() && tiny.ops()[0].value == 0.0);
+    }
+
+    #[test]
+    fn perspective_live_transition_ramps_projective_term_monotonically() {
+        // End-to-end Live transition (e.g. a child under `perspective-normal`
+        // transitioning from flat IDENTITY to composed parent perspective + rotateY):
+        // projective term `a[11] = -1/d` must ramp monotonically from 0 to -1/500.
+        let mut tilted_transform = Transform::IDENTITY;
+        for (kind, value) in [
+            (TransformKind::TranslateX, -40.0),
+            (TransformKind::TranslateY, -20.0),
+            (TransformKind::Perspective, 500.0),
+            (TransformKind::TranslateX, 40.0),
+            (TransformKind::TranslateY, 20.0),
+            (TransformKind::RotateY, 45.0),
+        ] {
+            tilted_transform.push(kind, value);
+        }
+        let make_style = |transform: Transform| ViewStyle {
+            transform,
+            transition: Some(Transition {
+                properties: TransitionProps(TransitionProps::TRANSFORM),
+                duration: 200.0,
+                delay: 0.0,
+                easing: [0.0, 0.0, 1.0, 1.0],
+                spring: None,
+            }),
+            ..ViewStyle::default()
+        };
+        let old = make_style(Transform::IDENTITY);
+        let mut style = Box::new(make_style(tilted_transform));
+        let mut live = Live::default();
+        live.restyle(restyle(&old, &mut style, false).expect("transform transitions"));
+        let mut frame = Bounds::default();
+        let mut prev_a11 = 0.0_f64;
+        for step_ms in [0.0, 2.0, 20.0, 100.0, 180.0, 200.0] {
+            live.step(step_ms, &mut frame, &mut style);
+            let p_op = style
+                .transform
+                .ops()
+                .iter()
+                .find(|op| op.kind == TransformKind::Perspective)
+                .expect("perspective op");
+            let a11 = crate::Matrix::of(TransformKind::Perspective, f64::from(p_op.value)).0[11];
+            assert!(
+                a11 <= prev_a11 + 1e-9 && a11 >= -1.0 / 500.0 - 1e-6,
+                "a[11] at {step_ms}ms must ramp monotonically in [-0.002, 0], got {a11} (prev {prev_a11})"
+            );
+            prev_a11 = a11;
+        }
+        assert!((prev_a11 - (-1.0 / 500.0)).abs() < 1e-6);
+    }
+
+    #[test]
     fn style_lerp_touches_only_its_groups() {
         let from = ViewStyle {
             opacity: 0.0,
@@ -2480,5 +2651,159 @@ mod tests {
         live.step_frame(0.0, &mut frame, &mut style);
         assert!(live.step(201.0, &mut frame, &mut style).finished);
         assert_eq!(frame.origin.x.0, 100.0);
+    }
+
+    fn style_with_transition(duration: f32, delay: f32, spring: Option<Spring>) -> ViewStyle {
+        ViewStyle {
+            transition: Some(Transition {
+                properties: TransitionProps(TransitionProps::ALL),
+                duration,
+                delay,
+                easing: Transition::EASE,
+                spring,
+            }),
+            ..ViewStyle::default()
+        }
+    }
+
+    fn style_with_animation(duration: f32, delay: f32, iterations: Option<u32>) -> ViewStyle {
+        ViewStyle {
+            animation: Some(KeyframeAnimation {
+                keyframes: Keyframes::Spin,
+                duration,
+                delay,
+                easing: Transition::EASE,
+                iterations,
+                frame_rate: None,
+            }),
+            ..ViewStyle::default()
+        }
+    }
+
+    #[test]
+    fn settle_time_saturates_oversized_finite_durations() {
+        assert_eq!(
+            settle_time(&style_with_transition(1e25, 0.0, None)),
+            std::time::Duration::MAX
+        );
+        assert_eq!(
+            settle_time(&style_with_transition(0.0, 1e25, None)),
+            std::time::Duration::MAX
+        );
+        // Finite `f32` terms whose `f32` sum overflows still saturate rather
+        // than collapsing to zero.
+        assert_eq!(
+            settle_time(&style_with_transition(3e38, 3e38, None)),
+            std::time::Duration::MAX
+        );
+        assert_eq!(
+            settle_time(&style_with_animation(1e25, 0.0, Some(1))),
+            std::time::Duration::MAX
+        );
+        assert_eq!(
+            settle_time(&style_with_animation(1e35, 0.0, Some(100_000))),
+            std::time::Duration::MAX
+        );
+
+        let huge_spring = physics(1e-36, 1e-16, 1.0);
+        assert!(huge_spring.settle_ms().is_finite() && huge_spring.settle_ms() > 1e22);
+        assert_eq!(
+            settle_time(&style_with_transition(0.0, 0.0, Some(huge_spring))),
+            std::time::Duration::MAX
+        );
+    }
+
+    #[test]
+    fn settle_time_returns_zero_for_non_finite_zero_or_negative_durations() {
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.0, -200.0] {
+            assert_eq!(
+                settle_time(&style_with_transition(bad, 0.0, None)),
+                std::time::Duration::ZERO,
+                "transition duration {bad}"
+            );
+            assert_eq!(
+                settle_time(&style_with_animation(bad, 0.0, Some(1))),
+                std::time::Duration::ZERO,
+                "animation duration {bad}"
+            );
+        }
+
+        assert_eq!(
+            settle_time(&style_with_transition(0.0, -100.0, None)),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            settle_time(&style_with_transition(200.0, f32::INFINITY, None)),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            settle_time(&style_with_animation(f32::INFINITY, 0.0, Some(0))),
+            std::time::Duration::ZERO
+        );
+
+        let nan_spring = physics(1e-20, 1e10, 1.0);
+        assert!(nan_spring.settle_ms().is_nan());
+        assert_eq!(
+            settle_time(&style_with_transition(0.0, 0.0, Some(nan_spring))),
+            std::time::Duration::ZERO
+        );
+
+        let inf_spring = physics(1e-35, 1e-35, 1.0);
+        assert!(inf_spring.settle_ms().is_infinite());
+        assert_eq!(
+            settle_time(&style_with_transition(0.0, 0.0, Some(inf_spring))),
+            std::time::Duration::ZERO
+        );
+
+        // A non-finite transition does not erase a finite keyframe animation.
+        let mut mixed = style_with_transition(f32::INFINITY, 0.0, None);
+        mixed.animation = style_with_animation(200.0, 0.0, Some(1)).animation;
+        assert_eq!(settle_time(&mixed), std::time::Duration::from_millis(200));
+    }
+
+    #[test]
+    fn settle_time_returns_normal_transition_and_animation_durations() {
+        assert_eq!(
+            settle_time(&ViewStyle::default()),
+            std::time::Duration::ZERO
+        );
+
+        // A transition with no properties selected does not count.
+        let mut no_props = style_with_transition(300.0, 50.0, None);
+        no_props.transition.as_mut().unwrap().properties = TransitionProps(0);
+        assert_eq!(settle_time(&no_props), std::time::Duration::ZERO);
+
+        let transition_only = style_with_transition(250.0, 50.0, None);
+        assert_eq!(
+            settle_time(&transition_only),
+            std::time::Duration::from_millis(300)
+        );
+
+        // Endless keyframes count none.
+        assert_eq!(
+            settle_time(&style_with_animation(1000.0, 100.0, None)),
+            std::time::Duration::ZERO
+        );
+
+        let animation_only = style_with_animation(200.0, 50.0, Some(2));
+        assert_eq!(
+            settle_time(&animation_only),
+            std::time::Duration::from_millis(450)
+        );
+
+        // When both are present, the longer one wins.
+        let mut animation_longer = transition_only.clone();
+        animation_longer.animation = animation_only.animation;
+        assert_eq!(
+            settle_time(&animation_longer),
+            std::time::Duration::from_millis(450)
+        );
+
+        let mut transition_longer = style_with_transition(500.0, 100.0, None);
+        transition_longer.animation = animation_only.animation;
+        assert_eq!(
+            settle_time(&transition_longer),
+            std::time::Duration::from_millis(600)
+        );
     }
 }

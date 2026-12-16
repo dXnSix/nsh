@@ -283,9 +283,9 @@ view()
 | 类名 | 读取的 token | 种类 | 示例 |
 |---|---|---|---|
 | 任意颜色工具类的 `<utility>-<n>`，也可带不透明度 | `<n>` | `color` | `bg-primary`、`text-muted-foreground/70`、`bg-up/30`、`border-t-border`、`ring-ring`、`from-accent`、`placeholder:text-muted-foreground` |
-| `rounded-<n>`、`rounded-t-<n>`、`rounded-bl-<n>` 等 | `radius-<n>`，否则 `<n>` | `number` | `rounded-card` |
+| `rounded-<n>`、`rounded-t-<n>`、`rounded-bl-<n>` 等，`rounded`（`radius-sm`） | `radius-<n>`，否则 `<n>` | `number` | `rounded-card`、`rounded-md`（`radius-md`）、`rounded`（`radius-sm`） |
 | `p-<n>`、`m-<n>`、`gap-<n>`、`w-<n>`、`h-<n>`、`size-<n>`、`inset-<n>`、`top-<n>`、`space-x-<n>`、`translate-x-<n>` 等 | `spacing-<n>`，否则 `<n>` | `number` | `p-gutter`、`-mt-gutter`、`gap-x-gutter` |
-| `text-<n>` | `text-<n>`，否则 typography `<n>` | `typography`，或只设字号的 `number` `text-<n>` | `text-title`、`text-body` |
+| `text-<n>` | `text-<n>`，否则 typography `<n>`（命名档位的行高读取 `text-<step>--line-height`） | `typography`，或只设字号的 `number` `text-<n>` | `text-title`、`text-body`、`text-sm`（`text-sm`、`text-sm--line-height`）、`text-sm/6`（`text-sm`） |
 | `font-<n>` | 字体 `font-<n>`，否则 `<n>`；其次字重 `font-weight-<n>`，否则 `<n>` | `font`，其次 `number` | `font-display`、`font-strong` |
 | `tracking-<n>` | `tracking-<n>`，否则 `<n>` | `number`，单位为点 | `tracking-label` |
 | `leading-<n>` | `leading-<n>`，否则 `<n>` | `number`，字号的倍数 | `leading-body` |
@@ -299,6 +299,7 @@ view()
 
 - **带不带前缀都可以。** `rounded-card` 读取数值 `radius-card`；在不使用 Tailwind 前缀命名 token 的主题中，读取数值
   `card`；两者都有时带前缀的优先。长度的单位是点；`(number:--name)` 传入不带单位的数值。
+- **圆角和字号档位。** `rounded-*` 和 `text-*` 的命名档位取主题中同名的数值，就像 Tailwind 4 把 `rounded-md` 定义为 `var(--radius-md)`、把 `text-sm` 定义为 `var(--text-sm)`：主题里有 `"radius-md": "calc(var(--radius) - 2px)"` 时，`rounded-md`、`rounded-t-md` 等各个角都随 `radius` 变化；`rounded` 和不带值的各边是 `sm`。`text-sm` 用 `text-sm` 作为字号、`text-sm--line-height` 作为行高，`text-sm/6` 和 `leading-*` 可以替换这个行高。带长度单位的行高就是这个长度（`"text-sm--line-height": "20px"`、`"1.25rem"`）；不带单位的是字号的倍数，与 CSS 相同（`"1.4286"`、`"calc(1.25 / 0.875)"`，即 Tailwind 自己的写法），长度除以长度的 `calc()` 也是倍数；`var()` 与它引用的 token 相同。JSON 里写数字也是不带单位：`"text-sm--line-height": 20` 是字号的 20 倍，而不是 20pt；要固定行高请写 `"20px"`。没有 `text-sm--line-height` 时，行高是该档位的行高（字号的倍数）。主题没有设置的档位使用 `"tailwind"` 中的值或 Tailwind 的默认值，可用的档位就是这两套刻度里的档位（圆角 `xs` 到 `4xl`，字号 `xs` 到 `9xl`，以及应用自己添加的）。类型化方法（`.rounded_md()`、`.text_sm()`）保持 Tailwind 的默认刻度。
 - **谁先谁后。** 两行都能指名同一个类时，较长的工具类优先（`inset-shadow-card` 是内阴影的颜色 `card`，无论
   `spacing-shadow-card` 是什么）。在同一个工具类下，带命名空间的 token 先于同名的颜色，但 `text-<n>` 例外：颜色优先，
   其次是 typography，再次是数字；`font-<n>` 先是字体，再是字重；`bg-<n>` 先是颜色，再是渐变。种类不被所在行接受的
@@ -315,13 +316,14 @@ view()
   `text-sm/6` 和 `text-title/6` 设置主题的字号（typography 则整体设置），行高取修饰符的值；`shadow-md/20` 和
   `shadow-raised/20` 以该不透明度绘制主题的各层阴影；除颜色的不透明度外，其他主题类不接受修饰符。
 - **字体。** `font-sans` 是应用的字体：没有设置自己字体族的文字都用它绘制，就像网页使用 Tailwind 的 `--font-sans`。`font-mono` 是 `font-mono` 类和 `TextView` 中代码的字体。未设置时两者都是系统字体。
+- **代码配色。** `syntax` 分组设置 `TextView` 代码块、`Editor` 和 `DiffView` 中代码的颜色，键名和值的格式与 GPUI Kit 的语法高亮主题相同：`comment`、`keyword`、`string`、`number`、`title`（函数名和类名）、`attribute`（属性、参数、字段、键）、`type`（类型和其他内置名称、标签）和 `operator`（单词形式的运算符，如 `as`、`typeof`，未设置时跟随 `keyword`；`=` 等符号保持原色），每个值是 `{ "color": "#d73a49", "font_style": "italic" | "normal", "font_weight": 600 }`，各字段都可省略。主题没写的键或字段保留内置的颜色和样式，所以不设置的应用外观不变；diff 中删除的行仍是红色。这些值也是令牌：`syntax-keyword` 是颜色（`text-syntax-keyword`、`token("syntax-keyword")`），`syntax-keyword-italic`（1 或 0）和 `syntax-keyword-font-weight` 是样式。
 - **同一时刻一个值。** token 只有一个值：主题的修饰器当前显示的上下文中的值。类名是带这个值的一条规则；选择另一个上下文
   （主题的深色值、某个品牌，[`set_modifier`](./rust.md#在应用运行时修改令牌)）会重新解析读取了被它改变的 token 的类，
   其他类不变。`dark:` 跟随外观（系统的，或 `nsh.json` 的 `"appearance"`），与主题的修饰器无关：选择主题明暗修饰器的
   `dark` 上下文时，主题才显示它的深色值。
 - **主题可以在运行时改变。** 嵌入原生应用的 NSH 应用拿到宿主的主题时，以及主题每次变化时，读取主题的类、读取 `theme()` 的 Rust 绑定和读取 `token()` 的 TSX 代码都会更新，其中类和绑定在原生侧更新。只想加上自己品牌的宿主给出主题覆盖，即其品牌要改的值组成的补丁（[iOS](./ios.md#主题覆盖)、[Android](./android.md#主题覆盖)，桌面端为 `AppView::set_theme_overrides`）。新值会重新解析读取它的类。
 - **应用可以换一个主题。** `nsh` 的 [`setTheme(theme)`](../modules/nsh.md#settheme) 在应用运行时把另一份主题文档设为应用的主题，取代它的 `"theme"`，在每个平台和 `nsh test` 里都一样；`setTheme(null)` 恢复应用自己的主题，`token()` 在本轮之后的那一帧读到新的 token。Rust 应用调用 `set_theme(Some(document))`。请从应用自己的主题出发构造新主题，这样类名读取的每个名称都还有 token。
-- **运行时调整密度和缩放。** Tailwind 的命名尺寸（`h-9`、`text-sm`、`gap-2`）和 bundle 的 `rem` 在构建时就固定了。要让用户在运行时缩放控件或文字，把需要跟着变的尺寸写成应用 `"theme"` 里的数字 token（`"control-h": "36px"`、`"text-body": "14px"`、`"icon": "16px"`），在组件的类名里引用它们（`h-(--control-h)`、`text-(length:--text-body)`、`size-(--icon)`），再用 `setTheme` 修改：引用它们的类名都会立即重新解析。
+- **运行时调整密度和缩放。** Tailwind 的命名间距和尺寸档位（`h-9`、`gap-2`）和 bundle 的 `rem` 在构建时就固定了；圆角和字号档位随主题的 `radius-<step>`、`text-<step>` 和 `text-<step>--line-height` 变化。要让用户在运行时缩放控件或文字，把需要跟着变的尺寸写成应用 `"theme"` 里的数字 token（`"control-h": "36px"`、`"text-body": "14px"`、`"icon": "16px"`），在组件的类名里引用它们（`h-(--control-h)`、`text-(length:--text-body)`、`size-(--icon)`），再用 `setTheme` 修改：引用它们的类名都会立即重新解析。
 - **与其他类名一样检查。** 不是应用主题（它的 `"theme"`，没有时为 UI 集合的或默认主题）中 token 的名称，在构建时会报告为未知类（`unknown class 'bg-chart-up'`）。要使用只有宿主或运行时设置的主题提供的 token，在应用的 `"theme"` 里也给它一个值：应用单独运行时显示这个值。
 
 读取主题的类和其他类一样，在它读取的内容每次变化时只解析一次：绘制时的开销与调色板颜色相同。主题没有对应 token 的类，首次解析时一次查找即可判定。

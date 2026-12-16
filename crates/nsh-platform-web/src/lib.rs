@@ -40,6 +40,7 @@ mod ffi;
 #[cfg(feature = "browser-core")]
 mod filesystem;
 mod focus;
+mod gpu;
 mod net;
 mod random;
 mod shader;
@@ -63,7 +64,7 @@ use nsh_engine::{
     LocalEngine, MountSink, Os,
 };
 
-use crate::{animation::UiAnimation, encode::Out, text::WebTextEngine};
+use crate::{animation::UiAnimation, encode::Out, event::key_modifiers, text::WebTextEngine};
 pub use crate::{
     net::{nsh_fetch_body_wanted, nsh_fetch_data, nsh_fetch_end, nsh_fetch_failed, nsh_fetch_head},
     storage::{nsh_storage_changed, nsh_storage_reply},
@@ -248,6 +249,9 @@ fn ui_sets() -> Vec<Registry> {
         }
         if let Some(audio) = audio_registry() {
             sets.push(audio);
+        }
+        if let Some(media_session) = media_session_registry() {
+            sets.push(media_session);
         }
     }
     sets
@@ -593,6 +597,58 @@ pub(crate) fn decode_audio_payload(value: &serde_json::Value) -> nsh_core::Event
     }
 }
 
+#[cfg(feature = "browser-core")]
+type MediaSessionRegistryFn = fn() -> Registry;
+#[cfg(feature = "browser-core")]
+type EncodeMediaSessionFn =
+    fn(&mut encode::Out, u32, &nsh_core::media_session::MediaSessionCommand);
+
+#[cfg(feature = "browser-core")]
+thread_local! {
+    static MEDIA_SESSION_REGISTRY: Cell<Option<MediaSessionRegistryFn>> = const { Cell::new(None) };
+    static ENCODE_MEDIA_SESSION: Cell<Option<EncodeMediaSessionFn>> = const { Cell::new(None) };
+}
+
+/// Links `MediaSession` (`nsh_core::runtime::media_session`) together with the
+/// web runtime's media-session command encoder. Kept in the main module when
+/// the entry imports `MediaSession` (or `nsh` whole), in a side module when
+/// only a lazy chunk does, or omitted otherwise.
+#[cfg(feature = "browser-core")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_feature_media_session() {
+    MEDIA_SESSION_REGISTRY.with(|s| {
+        s.set(Some(std::hint::black_box(
+            nsh_core::runtime::media_session_registry as MediaSessionRegistryFn,
+        )))
+    });
+    ENCODE_MEDIA_SESSION.with(|s| {
+        s.set(Some(std::hint::black_box(
+            encode::encode_media_session as EncodeMediaSessionFn,
+        )))
+    });
+}
+
+/// The gated `MediaSession` registry when [`nsh_feature_media_session`] has run.
+#[cfg(feature = "browser-core")]
+pub(crate) fn media_session_registry() -> Option<Registry> {
+    MEDIA_SESSION_REGISTRY.with(Cell::get).map(|build| build())
+}
+
+/// Encodes a media-session command when linked (always in Rust-only apps;
+/// after [`nsh_feature_media_session`] in browser apps).
+pub(crate) fn encode_media_session_command(
+    out: &mut encode::Out,
+    id: u32,
+    command: &nsh_core::media_session::MediaSessionCommand,
+) {
+    #[cfg(feature = "browser-core")]
+    if let Some(encode) = ENCODE_MEDIA_SESSION.with(Cell::get) {
+        encode(out, id, command);
+    }
+    #[cfg(not(feature = "browser-core"))]
+    encode::encode_media_session(out, id, command);
+}
+
 /// `nsh/base` in the lite runtime (feature `base-full` off): its controls
 /// (the core and the parts split from it), so the larger parts' code stays
 /// out of the module. A Rust app's runtime (`rust-parts`) has none.
@@ -714,6 +770,11 @@ struct Running {
 struct Sink;
 
 impl MountSink for Sink {
+    /// Tab follows the tree, not the DOM order `zIndex` changes (#6276).
+    fn needs_tree_order_on_restack(&self) -> bool {
+        true
+    }
+
     fn submit(&self, batch: MountBatch) {
         #[cfg(feature = "dev")]
         TEST_MODEL.with(|m| {
@@ -917,7 +978,8 @@ fn page() -> Environment {
 /// says so, as no pointer heuristic can; anything else is a phone),
 /// `locale` (a BCP 47 tag), `rtl`,
 /// `reduceMotion`, `accentColor` (`{ light, dark }` hex colors, `null`
-/// without one), `fontScale`, `pixelRatio`, `safeArea` (`[top, right,
+/// without one), `fontScale`, `uiScale` (the page's interface zoom over
+/// the app: `Core::set_ui_scale`), `pixelRatio`, `safeArea` (`[top, right,
 /// bottom, left]`), `keyboard` (the height the on-screen keyboard
 /// covers), `appleKeyboard` (the browser runs on an Apple platform: its
 /// shortcuts are Apple's), `network` (`{ kind, expensive, constrained }`:
@@ -974,6 +1036,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
             nsh_core::platform::LocaleSettings::parse(locale.unwrap_or(env.locale.as_str()));
         let preferences = &mut env.locale_settings;
         preferences.hour_cycle = parsed.hour_cycle;
+        preferences.short_date_pattern = parsed.short_date_pattern;
         preferences.first_day_of_week = parsed.first_day_of_week;
         preferences.measurement_system = parsed.measurement_system;
         preferences.temperature_unit = parsed.temperature_unit;
@@ -1034,6 +1097,9 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
     if let Some(scale) = num("fontScale").filter(|s| *s > 0.0) {
         env.font_scale = scale;
     }
+    if let Some(scale) = num("uiScale") {
+        env.ui_scale = nsh_core::platform::clamp_ui_scale(scale);
+    }
     if let Some(ratio) = num("pixelRatio").filter(|r| *r > 0.0) {
         env.pixel_ratio = ratio;
     }
@@ -1065,6 +1131,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
     env.screen_color = flag("screenColor").unwrap_or(env.screen_color);
     env.clipboard_write_result = flag("clipboardWriteResult").unwrap_or(env.clipboard_write_result);
     env.notifications = flag("notifications").unwrap_or(env.notifications);
+    env.media_session = flag("mediaSession").unwrap_or(env.media_session);
     env.audio = flag("audio").unwrap_or(env.audio);
     env.shaders = flag("shaders").unwrap_or(env.shaders);
     PAGE.with(|p| p.set(Some(env)));
@@ -1081,6 +1148,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.system_gesture_insets = env.system_gesture_insets;
         e.accent_color = env.accent_color;
         e.font_scale = env.font_scale;
+        e.ui_scale = env.ui_scale;
         let rescaled = e.pixel_ratio != env.pixel_ratio;
         e.pixel_ratio = env.pixel_ratio;
         e.safe_area = env.safe_area;
@@ -1090,6 +1158,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.screen_color = env.screen_color;
         e.clipboard_write_result = env.clipboard_write_result;
         e.notifications = env.notifications;
+        e.media_session = env.media_session;
         e.audio = env.audio;
         e.shaders = env.shaders;
         app.control.set_environment(app.environment);
@@ -1555,6 +1624,7 @@ pub extern "C" fn nsh_test_answer_ptr() -> *const u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_stop() {
     APP.with(|a| a.borrow_mut().take());
+    gpu::clear();
     encode::forget_classes();
     KEYMAP.with(|k| k.borrow_mut().take());
     BATCHES.with(|b| b.borrow_mut().clear());
@@ -1666,11 +1736,31 @@ fn request_frames() {
 
 /// Runs the engine; the delay (ms) until it is due again, or -1.
 fn pump() -> f64 {
-    let deadline = APP.with(|a| {
+    let mut deadline = APP.with(|a| {
         let mut app = a.borrow_mut();
         app.as_mut().map(|app| app.engine.pump())
     });
     flush();
+    // Applying the batch can queue JS ops (a host callback into the app
+    // during the apply): this platform applies after the pump returns, so
+    // the engine could not see them as leftover work, and they waited for
+    // the next scheduled wake — the engine's deadline, which can be the
+    // idle-GC deadline seconds away. Pump again while they remain, bounded
+    // like the engine's own rounds; what is left then waits for a frame.
+    for _ in 0..8 {
+        let pending = APP.with(|a| {
+            let mut app = a.borrow_mut();
+            app.as_mut().is_some_and(|app| app.engine.has_pending_ops())
+        });
+        if !pending {
+            break;
+        }
+        deadline = APP.with(|a| {
+            let mut app = a.borrow_mut();
+            app.as_mut().map(|app| app.engine.pump())
+        });
+        flush();
+    }
     match deadline.flatten() {
         Some(at) => {
             at.saturating_duration_since(nsh_core::time::Instant::now())
@@ -1711,6 +1801,9 @@ pub extern "C" fn nsh_frame(now: f64, drawn: u32) -> f64 {
             app.animation.tick(now / 1000.0, drawn != 0);
             let mut out = Out::new();
             app.animation.outputs(&mut out, false);
+            if drawn != 0 {
+                app.animation.handoff(now, &mut out);
+            }
             queue_submit(out);
             finish_animations(app);
         }
@@ -1939,6 +2032,24 @@ pub unsafe extern "C" fn nsh_picked_too_large(
             Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(last_modified as u64));
     }
     PICKED.with_borrow_mut(|files| files.push(file));
+}
+
+/// The path in the folder picked (`Picker.pickFolder`: the input's
+/// `File.webkitRelativePath`) of the file [`nsh_picked_file`] or
+/// [`nsh_picked_too_large`] gave last.
+///
+/// # Safety
+///
+/// The range is memory from [`nsh_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_picked_relative_path(path: *const u8, path_len: usize) {
+    // SAFETY: guaranteed by the caller.
+    let path = unsafe { string(path, path_len) };
+    PICKED.with_borrow_mut(|files| {
+        if let Some(file) = files.last_mut() {
+            file.relative_path = path;
+        }
+    });
 }
 
 /// Answers pick `request` with the files [`nsh_picked_file`] and
@@ -2282,18 +2393,6 @@ pub extern "C" fn nsh_key_command(id: u32) -> f64 {
     })
 }
 
-/// The keymap's modifiers of `nsh_key`'s and [`nsh_key_typed`]'s bits: 1
-/// Ctrl, 2 Alt, 4 Shift, 8 Meta, 16 AltGraph (`getModifierState`).
-fn key_modifiers(bits: u32) -> Modifiers {
-    Modifiers {
-        ctrl: bits & 1 != 0,
-        alt: bits & 2 != 0,
-        shift: bits & 4 != 0,
-        cmd: bits & 8 != 0,
-        alt_graph: bits & 16 != 0,
-    }
-}
-
 /// [`nsh_key_typed`]'s answer from `keymap`: the binding of typed
 /// characters `text` fires, -1 for none, -2 for a held key's repeat.
 fn typed_match(
@@ -2386,7 +2485,7 @@ pub unsafe extern "C" fn nsh_key_typed_command(id: u32, text: *const u8, text_le
 /// `captureKeys`, the raw logical key `KeyboardEvent.key` names (`"A"`,
 /// `"é"`, `"ArrowLeft"`), and the DOM's own `KeyboardEvent.code` (`"KeyA"`,
 /// `"ArrowLeft"`, `"NumpadEnter"`; empty when the page names none), with
-/// `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8 Meta, `repeat` for an
+/// `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8 Meta, 16 AltGraph, `repeat` for an
 /// auto-repeat and `time`, the event's `timeStamp` (milliseconds since the
 /// page's time origin, the clock of the touches' time).
 ///
@@ -2423,20 +2522,17 @@ pub unsafe extern "C" fn nsh_key_event(
     let key = unsafe { string(key, key_len) };
     // SAFETY: guaranteed by the caller.
     let code = unsafe { string(code, code_len) };
-    let modifiers = Modifiers {
-        ctrl: modifiers & 1 != 0,
-        alt: modifiers & 2 != 0,
-        shift: modifiers & 4 != 0,
-        cmd: modifiers & 8 != 0,
-        alt_graph: false,
-    };
-    let stroke = key_of(stroke).map(|key| Keystroke { key, modifiers });
-    let mut event = nsh_core::keyboard::KeyEvent::default();
-    event.key = nsh_core::element::SharedString::from(key);
-    event.code = nsh_core::element::SharedString::from(code);
-    event.modifiers = modifiers;
-    event.repeat = repeat != 0;
-    event.timestamp = time;
+    let modifiers = key_modifiers(modifiers);
+    // The capture stroke is the canonical shortcut key: AltGraph is not a
+    // part of it, as on the native backends.
+    let stroke = key_of(stroke).map(|key| Keystroke {
+        key,
+        modifiers: Modifiers {
+            alt_graph: false,
+            ..modifiers
+        },
+    });
+    let event = event::key_event(key, code, modifiers, repeat != 0, time);
     let kind = if down != 0 {
         EventKind::KeyDown
     } else {

@@ -284,9 +284,9 @@ A class reads the theme's token of its name: `bg-primary` is the token `primary`
 | Class | Reads the token | Of kind | Example |
 |---|---|---|---|
 | `<utility>-<n>` of any color utility, with an opacity too | `<n>` | `color` | `bg-primary`, `text-muted-foreground/70`, `bg-up/30`, `border-t-border`, `ring-ring`, `from-accent`, `placeholder:text-muted-foreground` |
-| `rounded-<n>`, `rounded-t-<n>`, `rounded-bl-<n>`, ... | `radius-<n>`, else `<n>` | `number` | `rounded-card` |
+| `rounded-<n>`, `rounded-t-<n>`, `rounded-bl-<n>`, ..., `rounded` (`radius-sm`) | `radius-<n>`, else `<n>` | `number` | `rounded-card`, `rounded-md` (`radius-md`), `rounded` (`radius-sm`) |
 | `p-<n>`, `m-<n>`, `gap-<n>`, `w-<n>`, `h-<n>`, `size-<n>`, `inset-<n>`, `top-<n>`, `space-x-<n>`, `translate-x-<n>`, ... | `spacing-<n>`, else `<n>` | `number` | `p-gutter`, `-mt-gutter`, `gap-x-gutter` |
-| `text-<n>` | `text-<n>`, else a typography `<n>` | `typography`, or a `number` `text-<n>` for the size alone | `text-title`, `text-body` |
+| `text-<n>` | `text-<n>`, else a typography `<n>` (and `text-<step>--line-height` for a named step's line height) | `typography`, or a `number` `text-<n>` for the size alone | `text-title`, `text-body`, `text-sm` (`text-sm`, `text-sm--line-height`), `text-sm/6` (`text-sm`) |
 | `font-<n>` | a font `font-<n>`, else `<n>`, then a weight `font-weight-<n>`, else `<n>` | `font`, then `number` | `font-display`, `font-strong` |
 | `tracking-<n>` | `tracking-<n>`, else `<n>` | `number`, in points | `tracking-label` |
 | `leading-<n>` | `leading-<n>`, else `<n>` | `number`, a multiple of the size | `leading-body` |
@@ -301,6 +301,18 @@ A class reads the theme's token of its name: `bg-primary` is the token `primary`
 - **With or without the prefix.** `rounded-card` reads the number `radius-card`, or the number `card` in a theme that
   names its tokens without Tailwind's prefixes; where both exist the prefixed one wins. Lengths are in points;
   `(number:--name)` passes the plain number.
+- **Radius and font size steps.** The named steps of `rounded-*` and `text-*` take the theme's numbers of the same
+  names, as Tailwind 4 makes `rounded-md` `var(--radius-md)` and `text-sm` `var(--text-sm)`: with
+  `"radius-md": "calc(var(--radius) - 2px)"` in the theme, `rounded-md`, `rounded-t-md` and the other corners follow
+  `radius`; `rounded` and the bare sides are `sm`. `text-sm` takes `text-sm` as its size and `text-sm--line-height` as
+  its line height, which `text-sm/6` and `leading-*` replace. A line height written with a length unit is that length
+  (`"text-sm--line-height": "20px"`, `"1.25rem"`); one written without a unit is a multiple of the size, as in CSS
+  (`"1.4286"`, `"calc(1.25 / 0.875)"`, Tailwind's own form), and so is a `calc()` that divides a length by a length; a
+  `var()` is what the token it names is. A JSON number is unitless too: `"text-sm--line-height": 20` is 20 times the
+  size, not 20pt; write `"20px"` for a fixed line height. Without `text-sm--line-height`, the line height is the step's,
+  a multiple of the size. A step the theme does not set keeps its value from `"tailwind"` or Tailwind's default, and the
+  steps are the ones those scales have (`xs` to `4xl` for radii, `xs` to `9xl` for sizes, and the app's own). Typed
+  methods (`.rounded_md()`, `.text_sm()`) keep Tailwind's default scales.
 - **Which comes first.** Where two rows can name a class, the longer utility comes first (`inset-shadow-card` is the
   inset shadow's color `card`, whatever `spacing-shadow-card` is). At one utility a namespaced token comes before a
   color of the same name, except for `text-<n>`, where a color comes first, then a typography, then a number;
@@ -322,6 +334,7 @@ A class reads the theme's token of its name: `bg-primary` is the token `primary`
   with the modifier's line height, and `shadow-md/20` and `shadow-raised/20` draw the theme's layers at that alpha;
   other theme classes take no modifier but a color's opacity.
 - **Fonts.** `font-sans` is the app's font: every text that sets no family of its own is drawn with it, as a page is with Tailwind's `--font-sans`. `font-mono` is the font of `font-mono` and of code in `TextView`. Unset, both are the system's fonts.
+- **Code colors.** A `syntax` group colors the code of `TextView`'s code blocks, `Editor` and `DiffView`, with GPUI Kit's highlight theme keys and value shape: `comment`, `keyword`, `string`, `number`, `title` (names of functions and classes), `attribute` (attributes, parameters, properties, keys), `type` (types and other built-ins, tags) and `operator` (operators that are words, such as `as` and `typeof`, which follow `keyword` when unset; `=` and other symbols stay plain), each `{ "color": "#d73a49", "font_style": "italic" | "normal", "font_weight": 600 }` with every field optional. A key or field the theme leaves out keeps the built-in color and style, so an app that sets none looks the same; a diff's removed lines keep their red. The values are tokens too: `syntax-keyword` is the color (`text-syntax-keyword`, `token("syntax-keyword")`), `syntax-keyword-italic` (1 or 0) and `syntax-keyword-font-weight` the style.
 - **One value at a time.** A token has one value: the one of the contexts the theme's modifiers show. A class is one
   rule with that value, and a pick of another context (the theme's dark values, a brand,
   [`set_modifier`](./rust.md#changing-tokens-while-the-app-runs)) resolves again the classes that read a token it
@@ -329,7 +342,7 @@ A class reads the theme's token of its name: `bg-primary` is the token `primary`
   theme's modifiers are: a theme shows its dark values when the `dark` context of its light/dark modifier is picked.
 - **The theme can change while the app runs.** When an app embedded in a native app is given that app's theme, and whenever the theme changes, the classes reading it, the Rust bindings reading `theme()` and the TSX code reading `token()` are updated, the classes and bindings natively. A host that only adds its brand gives theme overrides, a patch of the values its brand changes ([iOS](./ios.md#theme-overrides), [Android](./android.md#theme-overrides), `AppView::set_theme_overrides` on the desktops). A new value resolves again the classes that read it.
 - **The app can set another theme.** [`setTheme(theme)`](../modules/nsh.md#settheme) from `nsh` makes another theme document the app's in place of its `"theme"`, while it runs, on every platform and in `nsh test`; `setTheme(null)` gives the app's own back, and `token()` reads the new tokens in the frame after the call's turn. A Rust app calls `set_theme(Some(document))`. Build it from the app's own theme so every name the classes read keeps a token.
-- **Runtime density and zoom.** Tailwind's named scales (`h-9`, `text-sm`, `gap-2`) and the bundle's `rem` are fixed when the app is built. To let users scale controls or text while the app runs, give the sizes that should follow as number tokens in the app's `"theme"` (`"control-h": "36px"`, `"text-body": "14px"`, `"icon": "16px"`), name them in the components' classes (`h-(--control-h)`, `text-(length:--text-body)`, `size-(--icon)`), and change them with `setTheme`: every class naming them is resolved again at once.
+- **Runtime density and zoom.** Tailwind's named spacing and size steps (`h-9`, `gap-2`) and the bundle's `rem` are fixed when the app is built; radius and font size steps follow the theme's `radius-<step>`, `text-<step>` and `text-<step>--line-height`. To let users scale controls or text while the app runs, give the sizes that should follow as number tokens in the app's `"theme"` (`"control-h": "36px"`, `"text-body": "14px"`, `"icon": "16px"`), name them in the components' classes (`h-(--control-h)`, `text-(length:--text-body)`, `size-(--icon)`), and change them with `setTheme`: every class naming them is resolved again at once.
 - **Checked like other classes.** A name that is no token of the app's theme (its `"theme"`, else the UI sets' or the default one) is an unknown class when building (`unknown class 'bg-chart-up'`). To use a token only the embedding app or a theme set while the app runs provides, give it a value in the app's `"theme"` too: that value shows when the app runs on its own.
 
 Classes reading the theme are resolved once per change of what they read, like any other class: drawing them costs what a palette color does. A class the theme has no token for is told by one lookup when it is first parsed.

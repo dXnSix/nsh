@@ -1010,35 +1010,25 @@ pub(crate) fn compile_hot_with_context(
     finish_hot_build(hot, start)
 }
 
-/// Incremental [`compile_hot_with_context`] backed by a persistent
-/// [`nsh_bundler::HotCache`] and optional changed-file hints.
-pub(crate) fn compile_hot_cached_with_context(
-    cache: &mut nsh_bundler::HotCache,
-    entry: &Path,
-    context: Option<&BuildContext>,
-    allow_design_modules: bool,
-    changed_files: &[PathBuf],
-) -> Result<(Built, nsh_bundler::HotBundle), BuildError> {
-    let start = Instant::now();
-    let hot = cache.bundle_with_options(
-        &nsh_bundler::HotOptions {
-            entry: entry.to_path_buf(),
-            app_dir: crate::entry::app_dir_override().map(Path::to_path_buf),
-            ui_sets: crate::ui_sets().to_vec(),
-            context: context.cloned(),
-            allow_design_modules,
-        },
-        changed_files,
-    )?;
-    finish_hot_build(hot, start)
-}
-
 fn finish_hot_build(
     hot: nsh_bundler::HotBundle,
     start: Instant,
 ) -> Result<(Built, nsh_bundler::HotBundle), BuildError> {
     let (code, source_map) = hot.script();
-    let built = Built {
+    let built = hot_built(&hot, code, source_map, start.elapsed())?;
+    Ok((built, hot))
+}
+
+/// Assembles [`Built`] metadata around a [`nsh_bundler::HotBundle`] and its
+/// already-joined script (allowing callers to skip `HotBundle::script()` when
+/// an incremental rebuild produced [`nsh_bundler::HotPatch::Unchanged`]).
+pub(crate) fn hot_built(
+    hot: &nsh_bundler::HotBundle,
+    code: String,
+    source_map: Option<String>,
+    elapsed: Duration,
+) -> Result<Built, BuildError> {
+    Ok(Built {
         code,
         bytecode: Vec::new(),
         source_map,
@@ -1057,10 +1047,9 @@ fn finish_hot_build(
         ui_sets: imported_sets(hot.natives()),
         native_use: None,
         entry_native_use: None,
-        elapsed: start.elapsed(),
+        elapsed,
         rust_root: false,
-    };
-    Ok((built, hot))
+    })
 }
 
 /// The QuickJS bytecode of a development script ([`compile_hot`]'s `code`):

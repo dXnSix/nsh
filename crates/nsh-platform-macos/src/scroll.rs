@@ -61,19 +61,20 @@
 use std::{f32::consts::PI, rc::Rc};
 
 use nsh_core::{
-    Command, EventKind, EventPayload, Points, ScrollBehavior, Size, StickyCell, ViewKind,
+    Command, EventKind, EventPayload, NodeId, Points, ScrollBehavior, Size, StickyCell, ViewKind,
     geometry::point,
     scroll::{
-        ease_out, indicator_alpha, indicator_hold_left, indicator_span_within, projected, rate,
-        reveal_focus_delta, snap_duration, thumb_place, thumb_scroll, wheel_glide::Glide,
+        EdgeFade, ease_out, fading_edges, indicator_alpha, indicator_hold_left,
+        indicator_span_within, projected, rate, reveal_focus_delta, snap_duration, thumb_place,
+        thumb_scroll, wheel_glide::Glide,
     },
 };
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
-use objc2_app_kit::{NSResponder, NSScroller, NSScrollerStyle, NSView};
+use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained};
+use objc2_app_kit::{NSResponder, NSScroller, NSScrollerStyle, NSView, NSWindowOrderingMode};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
-use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint};
-use objc2_quartz_core::CALayer;
+use objc2_foundation::{NSArray, NSNumber, NSObject, NSObjectProtocol, NSPoint};
+use objc2_quartz_core::{CAGradientLayer, CALayer};
 
 use crate::{
     input::later,
@@ -416,6 +417,9 @@ pub(crate) struct Live {
     /// The core deleted the view ([`deleted`]): its refresh spinner no
     /// longer turns.
     deleted: bool,
+    /// Its fading edges, while `fadingEdgeLength` asks for any
+    /// ([`update_fade`]).
+    fade: Option<Box<Fade>>,
 }
 
 /// Where trackpad events (gestures and their momentum) put the offset, by
@@ -1019,6 +1023,44 @@ pub(crate) fn can_scroll(view: &NshView, dx: f32, dy: f32) -> bool {
     moves(d.x, p.x, min.x, max.x) || moves(d.y, p.y, min.y, max.y)
 }
 
+/// How far scroll view `view` can still scroll along its axis
+/// (`horizontal`) from where it is now: back towards its top or left and on towards its
+/// bottom or right, in points (`None`: it is no scroll view). A disabled
+/// one has no room: no gesture moves it. The test agent asks it before it
+/// scrolls a view near an edge into view, so it does not pull a list
+/// already at that end ([`nsh_testing::agent::Native::scroll_room`]).
+#[cfg(feature = "dev")]
+pub(crate) fn room(view: &NshView, horizontal: bool) -> Option<(f32, f32)> {
+    let state = view.state();
+    let s = state.scroll.as_ref()?;
+    Some(room_in(
+        s,
+        (state.frame.size.width.0, state.frame.size.height.0),
+        horizontal,
+    ))
+}
+
+/// [`room`] for scroll state `s` in a viewport of `viewport` points.
+#[cfg(any(feature = "dev", test))]
+fn room_in(s: &ScrollState, viewport: (f32, f32), horizontal: bool) -> (f32, f32) {
+    if !s.behavior.enabled {
+        return (0.0, 0.0);
+    }
+    let (min, max) = range(s, viewport);
+    let (p, min, max) = if horizontal {
+        (s.x, min.x, max.x)
+    } else {
+        (s.y, min.y, max.y)
+    };
+    let (back, on) = ((p - min).max(0.0), (max - p).max(0.0));
+    // A mirrored view's offset counts from its right.
+    if horizontal && s.mirrored {
+        (on, back)
+    } else {
+        (back, on)
+    }
+}
+
 /// Whether `view` is a scroll view the user can move at all: it is
 /// enabled and its content is larger than its viewport along its axis
 /// (a zoomable view's along either).
@@ -1505,6 +1547,7 @@ fn shown_at(surface: &Rc<Surface>, view: &NshView, to: Offset) {
         apply_offset(surface, view);
         pin_sticky(surface, view);
         update_overlays(view);
+        update_fade(view);
     });
     crate::input::content_moved(surface, Some(view));
     let mut fed = surface.anim.borrow_mut().scrolled(id, x, y);
@@ -2389,12 +2432,19 @@ fn with_cell(surface: &Surface, view: &NshView, id: nsh_core::NodeId, f: impl Fn
 
 /// Translates the sticky cells to the offset.
 fn pin_sticky(surface: &Surface, view: &NshView) {
-    let (cells, origin, horizontal, layered) = {
+    let (cells, origin, horizontal, layered, lifted) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
         if s.sticky.is_empty() {
             return;
         }
+        // Bars lifted above the container stay where they are: it is the
+        // container that scrolls ([`lift_bars`]).
+        let lifted: Vec<NodeId> = s
+            .live
+            .fade
+            .as_ref()
+            .map_or_else(Vec::new, |f| f.lifted.iter().map(NshView::id).collect());
         // While the offset shows as a layer transform (`apply_offset`), the
         // cells move by their layers too: an `NSView` frame change makes
         // AppKit walk the window's views at the next commit, several ms a
@@ -2403,13 +2453,16 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
         let inset = s.behavior.content_inset;
         let origin = point(Points(s.x - inset.left.0), Points(s.y - inset.top.0));
         // The list is shared: this runs on every scroll frame.
-        (Rc::clone(&s.sticky), origin, s.horizontal, layered)
+        (Rc::clone(&s.sticky), origin, s.horizontal, layered, lifted)
     };
     // An animated offset is the graph's (pinned again with its frames,
     // `pin_animated_sticky`, when it is being written).
     let anim = surface.anim.try_borrow().ok();
     let mut shifted = Vec::new();
     for c in cells.iter() {
+        if c.pinned && lifted.contains(&c.cell) {
+            continue;
+        }
         let extra = c.offset.zip(anim.as_ref()).map_or(0.0, |(n, a)| a.value(n));
         let shift2 = c.shift(origin, horizontal, Points(extra));
         let shift = (shift2.x.0, shift2.y.0);
@@ -2517,6 +2570,345 @@ pub(crate) fn front_sticky(view: &NshView) {
     }
 }
 
+// Fading edges.
+
+/// A scroll view's fading edges (`fadingEdgeLength`): a gradient that masks
+/// its container over the viewport. The container's layer holds the
+/// content alone: the indicator and the refresh spinner are in the overlay
+/// above it, and the built-in bar (a child pinned to the viewport) is
+/// lifted above it while the view fades ([`lift_bars`]), so none of them
+/// fades. The mask is not a sublayer: the `sublayerTransform` that shows a
+/// moving offset leaves it over the viewport, and only the bounds commit
+/// moves it ([`update_fade`]).
+#[derive(Default, Clone)]
+pub(crate) struct Fade {
+    /// The mask, made once an edge first fades.
+    mask: Option<Retained<CAGradientLayer>>,
+    /// The stops it shows ([`fade_stops`]); `None` while no edge fades,
+    /// when it is off the container.
+    stops: Option<[(f32, f32); 4]>,
+    /// The axis its gradient runs along (horizontal).
+    horizontal: Option<bool>,
+    /// The built-in bars lifted above the container ([`lift_bars`]).
+    lifted: Vec<NshView>,
+}
+
+impl std::fmt::Debug for Fade {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fade")
+            .field("stops", &self.stops)
+            .field("lifted", &self.lifted.len())
+            .finish()
+    }
+}
+
+/// The fades at the start (top / left) and the end (bottom / right) of a
+/// scroll view's axis in a `frame`-sized viewport. A mirrored view's
+/// offset counts from the right: the content past its left edge is what
+/// lies past its far end.
+fn fade_edges(s: &ScrollState, frame: (f32, f32)) -> (EdgeFade, EdgeFade) {
+    let (mx, my) = s.max(frame);
+    let (viewport, max) = if s.horizontal {
+        (frame.0, mx)
+    } else {
+        (frame.1, my)
+    };
+    let offset = main(s);
+    let offset = if s.horizontal && s.mirrored {
+        max - offset
+    } else {
+        offset
+    };
+    fading_edges(
+        s.behavior.fading_edge,
+        Points(viewport),
+        Points(viewport + max),
+        Points(offset),
+    )
+}
+
+/// The stops of a fading-edge mask over a viewport `viewport` points long:
+/// the content's opacity and where along the axis (0 at the start, 1 at
+/// the end), from the edge's opacity to full `length` in. `None` when
+/// neither edge fades: the mask comes off.
+pub(crate) fn fade_stops(start: EdgeFade, end: EdgeFade, viewport: f32) -> Option<[(f32, f32); 4]> {
+    if viewport <= 0.0 || !(start.is_visible() || end.is_visible()) {
+        return None;
+    }
+    let along = |length: Points| (length.0 / viewport).clamp(0.0, 0.5);
+    Some([
+        (start.edge_opacity(), 0.0),
+        (1.0, along(start.length)),
+        (1.0, 1.0 - along(end.length)),
+        (end.edge_opacity(), 1.0),
+    ])
+}
+
+/// Gives `mask` the opacities and locations of `stops`.
+fn set_fade_stops(mask: &CAGradientLayer, stops: &[(f32, f32); 4]) {
+    let colors: Vec<Retained<objc2::runtime::AnyObject>> = stops
+        .iter()
+        .map(|&(alpha, _)| {
+            let color = CGColor::new_srgb(0.0, 0.0, 0.0, alpha as f64);
+            // SAFETY: a CGColor, which `colors` takes; CF objects are
+            // Objective-C objects.
+            unsafe {
+                Retained::from_raw(
+                    objc2_core_foundation::CFRetained::into_raw(color)
+                        .as_ptr()
+                        .cast(),
+                )
+                .expect("color")
+            }
+        })
+        .collect();
+    let locations: Vec<Retained<NSNumber>> = stops
+        .iter()
+        .map(|&(_, at)| NSNumber::new_f64(at as f64))
+        .collect();
+    // SAFETY: an array of CGColors, as `colors` documents.
+    unsafe { mask.setColors(Some(&NSArray::from_retained_slice(&colors))) };
+    mask.setLocations(Some(&NSArray::from_retained_slice(&locations)));
+}
+
+/// Whether `mask` is `layer`'s mask.
+fn is_mask_of(layer: &CALayer, mask: &CALayer) -> bool {
+    layer.mask().is_some_and(|m| std::ptr::eq(&*m, mask))
+}
+
+/// The fading-edge mask of the scroll view in `state` while an edge fades:
+/// the decoration keeps it on the container in place of a clip shape
+/// (scroll views have none: they take one radius).
+pub(crate) fn fade_mask(state: &ViewState) -> Option<Retained<CALayer>> {
+    let f = state.scroll.as_ref()?.live.fade.as_ref()?;
+    f.stops?;
+    f.mask.clone().map(Retained::into_super)
+}
+
+/// Fades the content of `view` at the edges of its viewport, to its
+/// offset, size, content and `fadingEdgeLength`: the mask's stops change
+/// only when the fades do, and its frame only when the container's bounds
+/// do (the commit of a moving offset, a resize, a zoom); nothing is laid
+/// out. A view that fades nowhere returns at once, and one whose fades
+/// show nothing (its content fits) has no mask on its container.
+pub(crate) fn update_fade(view: &NshView) {
+    // Called wherever a container's bounds change, scroll view or not:
+    // nothing is borrowed for a view that never faded.
+    let fades = view.try_state().is_some_and(|state| {
+        state
+            .scroll
+            .as_ref()
+            .is_some_and(|s| !s.behavior.fading_edge.is_none() || s.live.fade.is_some())
+    });
+    if !fades {
+        return;
+    }
+    let (mask, stops, restop, axis, hidden) = {
+        // Its state may be read around a placement: the next change
+        // catches up.
+        let Some(mut state) = view.try_state_mut() else {
+            return;
+        };
+        let frame = (state.frame.size.width.0, state.frame.size.height.0);
+        let hidden = state.decor().is_some_and(|d| d.hides_children());
+        let Some(s) = state.scroll.as_mut() else {
+            return;
+        };
+        let (start, end) = fade_edges(s, frame);
+        let stops = fade_stops(start, end, if s.horizontal { frame.0 } else { frame.1 });
+        let horizontal = s.horizontal;
+        let f = s.live.fade.get_or_insert_with(Box::default);
+        let restop = f.stops != stops;
+        f.stops = stops;
+        let axis = (f.horizontal != Some(horizontal)).then_some(horizontal);
+        if stops.is_some() {
+            f.horizontal = Some(horizontal);
+        }
+        if f.mask.is_none() && stops.is_some() {
+            f.mask = Some(CAGradientLayer::new());
+        }
+        let mask = f.mask.clone();
+        // Off with nothing lifted: nothing is left of it.
+        if s.behavior.fading_edge.is_none() && f.lifted.is_empty() {
+            s.live.fade = None;
+        }
+        (mask, stops, restop, axis, hidden)
+    };
+    let Some(mask) = mask else { return };
+    let Some(layer) = view.container_view().and_then(|c| c.layer()) else {
+        return;
+    };
+    let container = view.container();
+    crate::surface::quiet(|| {
+        let Some(stops) = stops else {
+            if is_mask_of(&layer, &mask) {
+                // SAFETY: clearing the container's mask, ours.
+                unsafe { layer.setMask(None) };
+            }
+            return;
+        };
+        if let Some(horizontal) = axis {
+            // Under the flipped geometry 0 is the top, as the visual's
+            // gradients have it.
+            mask.setStartPoint(CGPoint::new(0.0, 0.0));
+            mask.setEndPoint(if horizontal {
+                CGPoint::new(1.0, 0.0)
+            } else {
+                CGPoint::new(0.0, 1.0)
+            });
+        }
+        if restop || axis.is_some() {
+            set_fade_stops(&mask, &stops);
+        }
+        // Over the viewport in the container's own space: its bounds, whose
+        // origin is the committed offset (a moving one is the sublayers'
+        // transform, which leaves the mask be) and whose size is the
+        // viewport's in content points (a zoom scales them).
+        let bounds = container.bounds();
+        if mask.frame() != bounds {
+            mask.setFrame(bounds);
+        }
+        // While a shader draws instead of the children, its mask hides them
+        // (`decor::hide_children`); the decoration puts this one back.
+        if !hidden && !is_mask_of(&layer, &mask) {
+            // SAFETY: the container's layer owns the mask, which has no
+            // superlayer of its own.
+            unsafe { layer.setMask(Some(&mask)) };
+        }
+    });
+}
+
+/// Keeps the built-in bars of `view` (its children pinned to the viewport,
+/// [`StickyCell::pinned`]) above its container while it has fading edges,
+/// out of the mask that fades the content, and puts them back on top of
+/// the container's children once it fades no more or they are pinned no
+/// more. A lifted bar stays where it is (the container is what scrolls):
+/// its shift is none. Picking finds it among the view's own subviews, as
+/// it finds hosted views.
+fn lift_bars(view: &NshView) {
+    let (wanted, lifted) = {
+        let state = view.state();
+        let Some(s) = &state.scroll else { return };
+        let wanted: Vec<NodeId> = if s.behavior.fading_edge.is_none() {
+            Vec::new()
+        } else {
+            s.sticky
+                .iter()
+                .filter(|c| c.pinned)
+                .map(|c| c.cell)
+                .collect()
+        };
+        let lifted = s
+            .live
+            .fade
+            .as_ref()
+            .map_or_else(Vec::new, |f| f.lifted.clone());
+        (wanted, lifted)
+    };
+    if wanted.is_empty() && lifted.is_empty() {
+        return;
+    }
+    let Some(container) = view.container_view() else {
+        return;
+    };
+    let body = view.with_body(|b| b.retain());
+    let in_body = |cell: &NshView| {
+        crate::view::superview(cell.ns()).is_some_and(|p| std::ptr::eq(&*p, &*body))
+    };
+    let mut kept = Vec::new();
+    for cell in lifted {
+        let here = in_body(&cell);
+        if here && wanted.contains(&cell.id()) {
+            kept.push(cell);
+        } else if here {
+            // Back on top of the children, below hosted views; the pinning
+            // that follows gives a cell still sticky its shift.
+            crate::surface::quiet(|| container.addSubview(cell.ns()));
+            view.raise_natives();
+            cell.state_mut().shift = (0.0, 0.0);
+            cell.place();
+        }
+        // Elsewhere, the mounter took it out (or inserted it again, in the
+        // container, where it is lifted again below).
+    }
+    if !wanted.is_empty() {
+        let children: Vec<NshView> = container
+            .subviews()
+            .iter()
+            .filter_map(|v| NshView::from_ns(&v))
+            .filter(|c| wanted.contains(&c.id()))
+            .collect();
+        for cell in children {
+            if kept.iter().any(|k| k.id() == cell.id()) {
+                continue;
+            }
+            cell.state_mut().shift = (0.0, 0.0);
+            crate::surface::quiet(|| {
+                body.addSubview_positioned_relativeTo(
+                    cell.ns(),
+                    NSWindowOrderingMode::Above,
+                    Some(&*container),
+                );
+            });
+            cell.place();
+            kept.push(cell);
+        }
+    }
+    let mut state = view.state_mut();
+    let Some(s) = state.scroll.as_mut() else {
+        return;
+    };
+    match &mut s.live.fade {
+        Some(f) => f.lifted = kept,
+        None if !kept.is_empty() => {
+            s.live.fade = Some(Box::new(Fade {
+                lifted: kept,
+                ..Fade::default()
+            }));
+        }
+        None => {}
+    }
+    if s.behavior.fading_edge.is_none()
+        && s.live
+            .fade
+            .as_ref()
+            .is_some_and(|f| f.lifted.is_empty() && f.stops.is_none())
+    {
+        s.live.fade = None;
+    }
+}
+
+/// `child` was inserted into `parent`'s container: a built-in bar of a
+/// view with fading edges goes back above it.
+pub(crate) fn inserted(parent: &NshView, child: &NshView) {
+    let lifts = {
+        let state = parent.state();
+        state.scroll.as_ref().is_some_and(|s| {
+            !s.behavior.fading_edge.is_none()
+                && s.sticky.iter().any(|c| c.pinned && c.cell == child.id())
+        })
+    };
+    if lifts {
+        lift_bars(parent);
+    }
+}
+
+/// Follows a change of `view`'s fading edges, its sticky cells or its
+/// axis: lifts or puts back its bars, then masks its content anew.
+fn refade(surface: &Rc<Surface>, view: &NshView) {
+    let fades = view
+        .state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| !s.behavior.fading_edge.is_none() || s.live.fade.is_some());
+    if !fades {
+        return;
+    }
+    lift_bars(view);
+    pin_sticky(surface, view);
+    update_fade(view);
+}
+
 // Mount items.
 
 /// `ScrollConfig`.
@@ -2555,6 +2947,8 @@ pub(crate) fn config(
     apply_offset(surface, view);
     pin_sticky(surface, view);
     update_overlays(view);
+    // The axis the edges fade along.
+    update_fade(view);
 }
 
 /// `ScrollContent`. Content that shrank below the offset pulls it back on
@@ -2567,12 +2961,8 @@ pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>)
             return;
         };
         s.content = (size.width.0, size.height.0);
-        let (p, zooms) = (pos(s), s.behavior.zooms());
-        let (min, max) = limits(&state);
-        (
-            p.x > max.x.max(min.x) + 0.5 || p.y > max.y.max(min.y) + 0.5,
-            zooms,
-        )
+        let zooms = s.behavior.zooms();
+        (past_end(&state), zooms)
     };
     if zooms {
         // Centered content moves with its size.
@@ -2582,7 +2972,31 @@ pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>)
         ensure_ticking(surface, view);
     }
     update_overlays(view);
+    update_fade(view);
     crate::access::scroll_bar::moved(view);
+}
+
+/// Whether the offset of `state` lies past the far end of its content.
+fn past_end(state: &ViewState) -> bool {
+    let Some(s) = state.scroll.as_deref() else {
+        return false;
+    };
+    let p = pos(s);
+    let (min, max) = limits(state);
+    p.x > max.x.max(min.x) + 0.5 || p.y > max.y.max(min.y) + 0.5
+}
+
+/// The scroll view's frame changed size. A viewport that grew past the
+/// end of the content (scrolled to the bottom, then the window made
+/// taller) pulls the offset back on the next frame, as content that
+/// shrank does ([`content`]); otherwise the space below the content
+/// shows empty until the next scroll. Waits for the frame, not now: a
+/// `ScrollContent` later in the batch may grow the content with it.
+pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
+    if past_end(&view.state()) {
+        ensure_ticking(surface, view);
+    }
+    update_fade(view);
 }
 
 /// `ScrollBy`: the core keeps the visible content in place (items above
@@ -2728,7 +3142,10 @@ pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: &[StickyCell]
             });
         }
     }
+    // A built-in bar that came or went is lifted or put back.
+    lift_bars(view);
     pin_sticky(surface, view);
+    update_fade(view);
     has_sticky
 }
 
@@ -2772,6 +3189,7 @@ pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollB
     if inset || refresh {
         update_overlays(view);
     }
+    refade(surface, view);
     if let Some(room) = held {
         let to = current(view).with(false, -room);
         animate_to(surface, view, to, ANIMATION, false, false);
@@ -3662,7 +4080,18 @@ pub(crate) fn key_scroll(
         ),
     );
     interrupt(surface, &view);
-    animate_to(surface, &view, to, KEY_ANIMATION, false, true);
+    let doc_edge = !axis
+        && matches!(m, KeyMove::Start | KeyMove::End)
+        && view
+            .state()
+            .scroll
+            .as_ref()
+            .is_some_and(|s| !s.behavior.zooms());
+    if doc_edge {
+        report(surface, &view);
+    } else {
+        animate_to(surface, &view, to, KEY_ANIMATION, false, true);
+    }
     // A list follows its real end from here on (rows never rendered are
     // only estimated), and the other keys leave it.
     let id = view.state().id;
@@ -4124,6 +4553,38 @@ mod tests {
     }
 
     #[test]
+    fn room_is_what_a_gesture_can_still_move_along_the_axis() {
+        // A list of 520 points in a 300 point viewport, at its top: no
+        // room back (a gesture there pulls it past its top), 220 on.
+        let mut s = ScrollState {
+            content: (200.0, 520.0),
+            ..ScrollState::default()
+        };
+        s.behavior.enabled = true;
+        assert_eq!(room_in(&s, (200.0, 300.0), false), (0.0, 220.0));
+        s.y = 80.0;
+        assert_eq!(room_in(&s, (200.0, 300.0), false), (80.0, 140.0));
+        // Content that fits has none either way.
+        s.y = 0.0;
+        assert_eq!(room_in(&s, (200.0, 600.0), false), (0.0, 0.0));
+        // A mirrored horizontal one counts from its right.
+        let mut h = ScrollState {
+            content: (500.0, 100.0),
+            horizontal: true,
+            mirrored: true,
+            x: 50.0,
+            ..ScrollState::default()
+        };
+        h.behavior.enabled = true;
+        assert_eq!(room_in(&h, (200.0, 100.0), true), (250.0, 50.0));
+        h.mirrored = false;
+        assert_eq!(room_in(&h, (200.0, 100.0), true), (50.0, 250.0));
+        // A disabled one moves for no gesture.
+        s.behavior.enabled = false;
+        assert_eq!(room_in(&s, (200.0, 300.0), false), (0.0, 0.0));
+    }
+
+    #[test]
     fn scroll_keys() {
         assert_eq!(
             key_move(keys::DOWN, false, false),
@@ -4498,5 +4959,87 @@ mod tests {
             0.0,
         );
         assert_eq!(let_go(200.0, 200.0, 3.0), Motion::Still(200.0));
+    }
+
+    fn stops_of(s: &ScrollState, frame: (f32, f32)) -> Option<[(f32, f32); 4]> {
+        let (start, end) = fade_edges(s, frame);
+        fade_stops(start, end, if s.horizontal { frame.0 } else { frame.1 })
+    }
+
+    fn assert_stops(got: Option<[(f32, f32); 4]>, want: [(f32, f32); 4]) {
+        let got = got.expect("a mask");
+        for (g, w) in got.iter().zip(want.iter()) {
+            assert!(
+                (g.0 - w.0).abs() < 1e-5 && (g.1 - w.1).abs() < 1e-5,
+                "{got:?} != {want:?}"
+            );
+        }
+    }
+
+    /// The mask fades the content at an edge with content beyond it, by
+    /// the core's fades, over the viewport (insets count as content), and
+    /// comes off where nothing fades.
+    #[test]
+    fn fading_edges_mask_the_content_past_each_edge() {
+        let mut s = ScrollState::default();
+        s.behavior.fading_edge = nsh_core::FadingEdge::both(Points(20.0));
+        s.content = (100.0, 300.0);
+        // At the top: the bottom alone.
+        assert_stops(
+            stops_of(&s, (100.0, 100.0)),
+            [(1.0, 0.0), (1.0, 0.2), (1.0, 0.8), (0.0, 1.0)],
+        );
+        // Ten points down: the top half grown in.
+        s.y = 10.0;
+        assert_stops(
+            stops_of(&s, (100.0, 100.0)),
+            [(0.5, 0.0), (1.0, 0.2), (1.0, 0.8), (0.0, 1.0)],
+        );
+        // Near the end, with a bottom inset that counts as content: the
+        // bottom fades out as the inset comes in, and is gone at the end.
+        s.behavior.content_inset.bottom = Points(30.0);
+        s.y = 220.0;
+        assert_stops(
+            stops_of(&s, (100.0, 100.0)),
+            [(0.0, 0.0), (1.0, 0.2), (1.0, 0.8), (0.5, 1.0)],
+        );
+        s.y = 230.0;
+        assert_stops(
+            stops_of(&s, (100.0, 100.0)),
+            [(0.0, 0.0), (1.0, 0.2), (1.0, 0.8), (1.0, 1.0)],
+        );
+        // Content that fits fades nowhere: no mask.
+        s.content = (100.0, 50.0);
+        s.behavior.content_inset.bottom = Points(0.0);
+        s.y = 0.0;
+        assert_eq!(stops_of(&s, (100.0, 100.0)), None);
+        // No fading edge: none either.
+        s.content = (100.0, 300.0);
+        s.behavior.fading_edge = nsh_core::FadingEdge::default();
+        assert_eq!(stops_of(&s, (100.0, 100.0)), None);
+    }
+
+    /// A horizontal view fades along its width; a mirrored one starts at
+    /// the right, so its content lies past its left edge.
+    #[test]
+    fn horizontal_fading_edges_follow_the_mirroring() {
+        let mut s = ScrollState {
+            horizontal: true,
+            content: (400.0, 50.0),
+            ..ScrollState::default()
+        };
+        s.behavior.fading_edge = nsh_core::FadingEdge {
+            start: Points(10.0),
+            end: Points(40.0),
+        };
+        assert_stops(
+            stops_of(&s, (200.0, 50.0)),
+            [(1.0, 0.0), (1.0, 0.05), (1.0, 0.8), (0.0, 1.0)],
+        );
+        s.mirrored = true;
+        assert_stops(
+            stops_of(&s, (200.0, 50.0)),
+            [(0.0, 0.0), (1.0, 0.05), (1.0, 0.8), (1.0, 1.0)],
+        );
     }
 }

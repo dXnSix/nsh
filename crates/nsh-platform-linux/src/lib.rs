@@ -67,6 +67,8 @@ mod links;
 #[cfg(target_os = "linux")]
 mod login_item;
 #[cfg(target_os = "linux")]
+mod media_session;
+#[cfg(target_os = "linux")]
 mod menu_style;
 #[cfg(target_os = "linux")]
 mod mount;
@@ -124,7 +126,7 @@ mod xtest;
 pub use gtk4;
 #[cfg(target_os = "linux")]
 pub use nsh_core::{
-    file_type,
+    FocusDirection, file_type,
     platform::{Appearance, Locale},
 };
 #[cfg(target_os = "linux")]
@@ -132,6 +134,8 @@ pub use nsh_engine::{
     App, Bundle, ByteSize, CacheLocation, CacheOptions, CachePolicy, Limits, Root,
 };
 
+#[cfg(all(target_os = "linux", feature = "js"))]
+pub use crate::app::host_profile;
 #[cfg(all(target_os = "linux", feature = "dev"))]
 pub use crate::app::set_root;
 #[cfg(target_os = "linux")]

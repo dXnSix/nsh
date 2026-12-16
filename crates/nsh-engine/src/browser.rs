@@ -82,11 +82,6 @@ pub trait Host {
     fn initialize(&self, services: Services) -> Result<(), String>;
     /// Take operations queued by completed JavaScript calls.
     fn take_ops(&self, out: &mut Vec<Op>);
-    /// Whether completed JavaScript calls have operations queued for
-    /// [`Host::take_ops`].
-    fn has_ops(&self) -> bool {
-        false
-    }
     /// Deliver a native input event.
     fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload);
     /// Deliver typed Rust results, component events and render requests.
@@ -106,6 +101,11 @@ pub trait Host {
     fn run_posted(&self);
     /// Whether callbacks remain queued.
     fn has_posted(&self) -> bool;
+    /// Whether JS committed ops nothing has taken yet ([`Host::take_ops`]):
+    /// what a callback queued while the platform applied a batch.
+    fn has_pending_ops(&self) -> bool {
+        false
+    }
     /// Update the device environment.
     fn set_environment(&self, environment: &Environment);
     /// Update what the user last gave the surface input with
@@ -320,6 +320,7 @@ impl Script {
             .with_refuse_connections(system.refuse_connections)
             .with_filesystem(system.filesystem)
             .with_app_url(system.app_url)
+            .with_media_session(system.media_session)
             .with_base_url(bundle.base_url.clone())
             .with_os(environment.os)
             .with_clipboard_images(environment.clipboard_images);
@@ -394,14 +395,14 @@ impl Script {
     pub(crate) fn take_ops(&self, out: &mut Vec<Op>) {
         self.0.take_ops(out);
     }
-    pub(crate) fn has_ops(&self) -> bool {
-        self.0.has_ops()
-    }
     pub(crate) fn run_posted(&self) {
         self.0.run_posted();
     }
     pub(crate) fn has_posted(&self) -> bool {
         self.0.has_posted()
+    }
+    pub(crate) fn has_pending_ops(&self) -> bool {
+        self.0.has_pending_ops()
     }
     // Browser timers and promise jobs run in the browser event loop, except
     // those of a realm on a manual clock, which the host keeps.

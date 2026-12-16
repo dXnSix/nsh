@@ -87,15 +87,16 @@ mod picker;
 mod presenting;
 mod press;
 mod scroll_edge;
+mod scroll_handoff;
 mod scroll_watch;
 mod selectable_view;
 mod shader;
 mod sight;
 mod split;
 mod state_words;
-// Sound (`Sound`, `AudioPlayer`) and the notification center, shared with
-// macOS.
-use nsh_platform_apple::{audio, notifications};
+// Sound (`Sound`, `AudioPlayer`), system media controls and the notification
+// center, shared with macOS.
+use nsh_platform_apple::{audio, media_session, notifications};
 mod surface;
 #[cfg(feature = "dev")]
 mod synth;
@@ -187,6 +188,17 @@ fn ui_sets() -> Vec<nsh_core::element::Registry> {
         .unwrap_or_else(default_ui_sets)
 }
 
+/// What this host offers the signed packages it runs: the host profile
+/// ([`nsh_engine::host_profile()`]) of the UI sets its engines serve
+/// ([`set_ui_sets`]). A launcher choosing a package
+/// (`nsh_engine::updates::launch`) or verifying one
+/// (`nsh_engine::load_package`) passes it, so a package needing a Rust
+/// nshm or a runtime part this build lacks is refused before it runs.
+#[cfg(feature = "js")]
+pub fn host_profile() -> nsh_engine::package::HostProfile {
+    nsh_engine::host_profile(&ui_sets())
+}
+
 /// All of `nsh/base` in the iOS SDK, as in Android's `NshView`: its Swift
 /// hosts run any app's JS and have no [`set_ui_sets`] to call.
 #[cfg(feature = "embed")]
@@ -203,6 +215,8 @@ fn default_ui_sets() -> Vec<nsh_core::element::Registry> {
         nsh_base::parts::core as nsh_base::parts::Part
     ])]
 }
+
+pub use nsh_core::FocusDirection;
 
 pub use crate::{
     app::{AppOptions, AppSource, in_app_bundle, run_app},

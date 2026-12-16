@@ -53,6 +53,7 @@ public final class AppActivity extends Activity {
         // An app on its own, not a module embedded in another app: no limits.
         view.useStandaloneLimits();
         view.ownSystemBars();
+        view.setMediaSessionEnabled(true);
         setContentView(view);
         handleIntent(intent, state == null);
         if (rustApp()) view.runRustApp("nsh");
@@ -87,7 +88,7 @@ public final class AppActivity extends Activity {
 
     private void handleIntent(Intent intent, boolean firstDelivery) {
         if (ShareReceiver.isShare(intent)) {
-            if (firstDelivery) shares.handle(this, intent, view::openUrl);
+            if (firstDelivery) shares.handle(this, intent, view::openUrl, view::openText);
             return;
         }
         view.handleNotificationIntent(intent);

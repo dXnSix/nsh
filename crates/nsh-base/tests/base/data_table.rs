@@ -267,6 +267,61 @@ fn hiding_the_selected_column_clears_the_selection() {
     app.wait_for("Selected None").unwrap();
 }
 
+#[component]
+fn AutoFitColumns() -> impl IntoElement {
+    let loaded = signal(false);
+    let seen = signal(String::new());
+    let table = component_ref::<nsh_base::DataTable>();
+    let fit = |key| {
+        let mut c = column(key);
+        c.auto_fit = true;
+        c.width = Some(px(100.0));
+        // Reach the cap independently of the headless font metrics.
+        c.fit_padding = Some(px(250.0));
+        c.max_width = Some(px(180.0));
+        c
+    };
+    view()
+        .child(
+            view()
+                .test_id("read")
+                .h(px(20.0))
+                .on_press(move || {
+                    let widths = table.api::<DataTableApi>().unwrap().column_widths();
+                    seen.set(format!(
+                        "Widths {:?}",
+                        widths.iter().map(|w| w.0).collect::<Vec<_>>()
+                    ));
+                    loaded.set(true);
+                })
+                .child(text("Read and load")),
+        )
+        .child(
+            data_table()
+                .h(px(120.0))
+                .columns(vec![fit("a"), fit("b"), fit("c")])
+                .data(move || {
+                    DataTableRows::new(1)
+                        .texts("a", ["first"])
+                        .texts("b", [if loaded.get() { "later" } else { "" }])
+                        .texts("c", ["third"])
+                })
+                .component_ref(&table),
+        )
+        .child(text(move || seen.get()))
+}
+
+#[test]
+fn auto_fit_waits_for_content_in_each_column() {
+    let mut app = start::<AutoFitColumns>();
+    app.wait_for("first").unwrap();
+    app.press("id:read").unwrap();
+    app.wait_for("Widths [180.0, 100.0, 180.0]").unwrap();
+    app.wait_for("later").unwrap();
+    app.press("id:read").unwrap();
+    app.wait_for("Widths [180.0, 180.0, 180.0]").unwrap();
+}
+
 /// A table whose `last` column the app hides and shows again, with buttons
 /// for the ref's width and dump.
 #[component]
@@ -1142,6 +1197,51 @@ fn enter_activates_the_focused_row() {
     app.press_key("down").unwrap();
     app.press_key("enter").unwrap();
     app.wait_for("Activated 1").unwrap();
+}
+
+#[component]
+fn ResizedTable() -> impl IntoElement {
+    let total = signal(2_000_000_u32);
+    on_key("f5", move |_| total.set(3_000_000));
+    on_key("f6", move |_| total.set(500));
+    view()
+        .child(
+            data_table()
+                .test_id("table")
+                .h(px(240.0))
+                .row_height(px(28.0))
+                .row_count(move || Some(total.get()))
+                .columns(vec![column("name")])
+                .data(DataTableRows::new(128).texts("name", (0..128).map(|i| i.to_string())))
+                .render_cell(|cell: &DataTableCell| {
+                    view().test_id(&format!("row-{}", cell.row)).size_full()
+                }),
+        )
+        .child(text(move || format!("Rows {}", total.get())))
+}
+
+#[test]
+fn desktop_keeps_a_partial_row_when_the_row_count_changes() {
+    let mut app = on(
+        EngineConfig::new(nsh_testing::windowed_root::<ResizedTable>()),
+        Idiom::Desktop,
+    );
+    app.scroll("id:table", px(71.0)).unwrap();
+    let y = |app: &Headless| {
+        app.screen()
+            .layout("id:row-50")
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+            .y
+    };
+    let before = y(&app);
+    for (key, total) in [("f5", 3_000_000), ("f6", 500)] {
+        app.press_key(key).unwrap();
+        app.wait_for(&format!("Rows {total}")).unwrap();
+        assert_eq!(y(&app), before);
+    }
 }
 
 /// A huge table whose visible row is reported without loading row data.

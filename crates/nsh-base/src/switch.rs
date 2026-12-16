@@ -29,6 +29,12 @@ pub struct SwitchProps {
     /// What activating the switch does, for screen readers, as a view's
     /// `accessibilityHint`.
     pub accessibility_hint: Prop<Option<SharedString>>,
+    /// The value does not pass the app's checks (a required setting left
+    /// off): screen readers say it is invalid each time they reach it, as
+    /// [`crate::Checkbox`]'s `invalid`. No look of its own; the app styles
+    /// the error.
+    #[prop(default)]
+    pub invalid: Prop<bool>,
     /// The element whose text describes it for screen readers (its error
     /// or help line), read after its name each time it is focused, as a
     /// view's `accessibilityDescribedBy`.
@@ -40,15 +46,15 @@ pub struct SwitchProps {
     #[prop(default)]
     pub hit_slop: Prop<EdgeInsets>,
     /// The Tailwind classes of the track, the part the thumb moves along;
-    /// `checked:`, `disabled:` and `active:` (while the switch is held)
-    /// follow the switch.
+    /// `checked:`, `disabled:`, `hover:` (the pointer anywhere on the
+    /// switch) and `active:` (while the switch is held) follow the switch.
     pub track_class: Prop<Option<SharedString>>,
     /// The style of the track, over `trackClass`.
     #[prop(default)]
     pub track_style: Prop<Style>,
     /// The Tailwind classes of the thumb, inside the track (`checked:`
-    /// moves it: `checked:translate-x-4`); `checked:`, `disabled:` and
-    /// `active:` follow the switch, so a thumb can stretch while the
+    /// moves it: `checked:translate-x-4`); `checked:`, `disabled:`,
+    /// `hover:` and `active:` follow the switch, so a thumb can stretch while the
     /// switch is held (`origin-left active:scale-x-125
     /// checked:origin-right` with `transition-transform` to animate it).
     pub thumb_class: Prop<Option<SharedString>>,
@@ -80,8 +86,8 @@ pub enum SwitchEvent {
 /// a track and a thumb inside it (with the app's mark inside it: `thumb`),
 /// then its children; the app's `class` and
 /// `style` style the switch, `trackClass` / `trackStyle` and `thumbClass` /
-/// `thumbStyle` the parts, and `checked:`, `disabled:` and `active:`
-/// classes on each follow the switch's state (or `checkedStyle` and
+/// `thumbStyle` the parts, and `checked:`, `disabled:`, `hover:` and
+/// `active:` classes on each follow the switch's state (or `checkedStyle` and
 /// `disabledStyle` on the switch): `active:` while the switch is held,
 /// wherever on it the press went down, until it is released or
 /// cancelled. `hitSlop` widens where presses count past its bounds, as a
@@ -93,8 +99,12 @@ pub enum SwitchEvent {
 #[component]
 pub fn Switch(props: SwitchProps, cx: Scope<SwitchEvent>) -> impl IntoElement {
     let terminal = is_terminal();
-    let part = || {
+    // The pointer over the switch, anywhere on it: the parts' `hover:`
+    // follows the switch as their other states do (#5852).
+    let hovered = signal(false);
+    let part = move || {
         view()
+            .project_hovered(hovered)
             .project_checked(props.checked)
             .project_disabled(props.disabled)
             .project_group_active(PRESS_GROUP)
@@ -112,10 +122,13 @@ pub fn Switch(props: SwitchProps, cx: Scope<SwitchEvent>) -> impl IntoElement {
             } else {
                 Checked::False
             }),
+            invalid: props.invalid.get(),
             ..AccessibilityState::default()
         })
         .checked_style(props.checked_style)
         .hit_slop(props.hit_slop)
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .on_press(move |_: &()| cx.emit(SwitchEvent::Change(!props.checked.get_untracked())))
         .when(terminal, |v| v.flex_row())
         .child(match terminal {

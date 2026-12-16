@@ -50,6 +50,9 @@ pub struct Environment {
     /// The platform's screen readers follow active descendants
     /// ([`crate::platform::Environment::reads_active_descendants`]).
     pub reads_active_descendants: bool,
+    /// The system's keyboard cues setting
+    /// ([`crate::platform::Environment::keyboard_cues`]).
+    pub keyboard_cues: Option<bool>,
     /// Right-to-left layout.
     pub rtl: bool,
     /// Device pixels per point.
@@ -112,6 +115,9 @@ pub struct Environment {
     /// The platform plays sound
     /// ([`crate::platform::Environment::audio`]).
     pub audio: bool,
+    /// The platform exposes system media controls
+    /// ([`crate::platform::Environment::media_session`]).
+    pub media_session: bool,
     /// The platform shows the system's tab bar on iOS and Android
     /// ([`crate::platform::Environment::tab_bar`]).
     pub tab_bar: bool,
@@ -165,6 +171,7 @@ impl Default for Environment {
             system_gesture_insets: EdgeInsets::default(),
             screen_reader: false,
             reads_active_descendants: false,
+            keyboard_cues: None,
             rtl: false,
             pixel_ratio: 1.0,
             os: Os::default(),
@@ -187,6 +194,7 @@ impl Default for Environment {
             file_requests: false,
             notifications: false,
             audio: false,
+            media_session: false,
             tab_bar: true,
             cell: None,
             web_input: false,
