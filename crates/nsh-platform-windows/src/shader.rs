@@ -836,7 +836,7 @@ fn tick(view: &NshView) {
         (surface, initial_deadline, tick_gen)
     };
     let id = view.id();
-    surface.on_frame_at(initial_deadline, move |surface, _now| {
+    surface.on_view_frame_at(id, initial_deadline, move |surface, _now| {
         let Some(view) = surface.view(id) else {
             return crate::surface::Next::Done;
         };

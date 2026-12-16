@@ -628,7 +628,11 @@ impl Model {
     }
 
     fn set_frame(&mut self, id: u64, frame: Bounds<Points>) {
+        let can_skip = self.drag.is_some() || self.expected.is_none();
         if let Some(entry) = self.entry_mut(id) {
+            if can_skip && entry.frame == Some(frame) {
+                return;
+            }
             entry.frame = Some(frame);
             // Laid out at what the last drag or step decided.
             if self.drag.is_none() {

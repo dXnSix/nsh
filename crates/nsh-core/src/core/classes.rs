@@ -35,6 +35,16 @@ use crate::{
 /// Maximum entries kept in [`Core::resolved_styles`] before LRU eviction.
 pub(super) const RESOLVED_STYLE_CACHE: usize = 4096;
 
+/// Maximum entries kept in [`Core::resolved_base_styles`] for inline-styled / overridden nodes.
+pub(super) const RESOLVED_BASE_STYLE_CACHE: usize = 2048;
+
+/// Cached pre-inline Tailwind `(Style, ClassProps)` reused across nodes with `inline_style` or dev overrides.
+pub(super) struct ResolvedBaseStyle {
+    pub(super) classes: std::rc::Rc<ClassList>,
+    pub(super) style: Style,
+    pub(super) props: ClassProps,
+}
+
 /// Cache key for [`Core::resolved_styles`], normalized to the dependency bits of `ClassList`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct ResolvedKey {
@@ -377,6 +387,9 @@ const STATE_PARTS: [Part; 11] = [
     Part::FocusVisible,
 ];
 
+/// Maximum cached `Arc<Tokens>` -> `Arc<ClassTokens>` entries retained per surface.
+const CLASS_TOKENS_CACHE_LIMIT: usize = 64;
+
 /// The design tokens of a view that has its own (`Prop::ScopeTokens`, a
 /// [`crate::element::ThemeScope`]'s), for the classes in it.
 #[derive(Debug)]
@@ -453,6 +466,7 @@ impl<M: TextEngine> Core<M> {
             | (if env.platform != self.class_env.platform { deps::PLATFORM } else { 0 });
         if env.platform != self.class_env.platform {
             self.resolved_styles.clear();
+            self.resolved_base_styles.clear();
         }
         self.class_env = env;
         if env.reduce_motion {
@@ -1637,6 +1651,7 @@ impl<M: TextEngine> Core<M> {
         };
         self.tailwind.set_theme(theme);
         self.resolved_styles.clear();
+        self.resolved_base_styles.clear();
         self.components.merges.clear();
         let keys: Vec<(Key, bool)> = self
             .nodes
@@ -1677,9 +1692,12 @@ impl<M: TextEngine> Core<M> {
         let reads_list = |c: &ClassList| c.deps() & deps::THEME != 0 && c.reads(&changed);
         if all {
             self.resolved_styles.clear();
+            self.resolved_base_styles.clear();
             self.components.merges.clear();
         } else {
             self.resolved_styles
+                .retain(|_, entry| !reads_list(&entry.classes));
+            self.resolved_base_styles
                 .retain(|_, entry| !reads_list(&entry.classes));
             self.components.merges.retain(|_, [a, b, merged]| {
                 !(reads_list(a) || reads_list(b) || reads_list(merged))
@@ -1808,6 +1826,45 @@ impl<M: TextEngine> Core<M> {
         self.tailwind.get(classes)
     }
 
+    /// Looks up or builds the `Arc<ClassTokens>` for `tokens`, reusing identical `Arc<Tokens>`
+    /// across multiple `<ThemeScope>` subtrees or back-and-forth context toggles.
+    fn cached_class_tokens(&mut self, tokens: &Arc<crate::element::Tokens>) -> Arc<ClassTokens> {
+        let needle = Arc::as_ptr(tokens);
+        if let Some((_, existing)) = self
+            .class_tokens_cache
+            .iter()
+            .find(|(weak, _)| weak.strong_count() > 0 && weak.as_ptr() == needle)
+        {
+            return Arc::clone(existing);
+        }
+        self.class_tokens_cache
+            .retain(|(weak, _)| weak.strong_count() > 0);
+        let built = Arc::new(ClassTokens::new(tokens));
+        if self.class_tokens_cache.len() >= CLASS_TOKENS_CACHE_LIMIT {
+            self.class_tokens_cache.remove(0);
+        }
+        self.class_tokens_cache
+            .push((Arc::downgrade(tokens), Arc::clone(&built)));
+        built
+    }
+
+    /// Collects all nodes governed by scope root `root`, stopping at any nested scope roots so
+    /// updates traverse only `O(scope_subtree)` instead of scanning the entire surface.
+    fn collect_scope_members(&self, root: Key, out: &mut Vec<Key>) {
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            if self.nodes[cur as usize].token_scope != root {
+                continue;
+            }
+            out.push(cur);
+            for &child in &self.nodes[cur as usize].children {
+                if !self.token_scopes.contains_key(&child) {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+
     /// `Prop::ScopeTokens`: view `key` and the views in it are drawn with
     /// design tokens `tokens` (`None`: with those around it again).
     pub(super) fn set_scope_tokens(
@@ -1821,7 +1878,7 @@ impl<M: TextEngine> Core<M> {
             }
             return;
         };
-        let class_tokens = Arc::new(ClassTokens::new(&tokens));
+        let class_tokens = self.cached_class_tokens(&tokens);
         let differs = self.tailwind.difference(&class_tokens);
         let Some(scope) = self.token_scopes.get_mut(&key) else {
             self.token_scopes.insert(
@@ -1834,7 +1891,7 @@ impl<M: TextEngine> Core<M> {
             );
             return self.update_token_scope(key);
         };
-        if *scope.class_tokens == *class_tokens {
+        if Arc::ptr_eq(&scope.class_tokens, &class_tokens) || *scope.class_tokens == *class_tokens {
             return;
         }
         // Only what read a token whose value changed in the scope.
@@ -1846,14 +1903,10 @@ impl<M: TextEngine> Core<M> {
         scope.cache.retain(|_, list| !list.reads(&changed));
         scope.class_tokens = class_tokens;
         scope.differs = differs;
-        let keys: Vec<Key> = self
-            .nodes
-            .iter()
-            .filter(|(_, n)| n.token_scope == key)
-            .map(|(k, _)| k as Key)
-            .collect();
-        for key in keys {
-            self.resolve_classes_again(key, &changed);
+        let mut keys = Vec::new();
+        self.collect_scope_members(key, &mut keys);
+        for member in keys {
+            self.resolve_classes_again(member, &changed);
         }
     }
 
@@ -3226,34 +3279,17 @@ impl<M: TextEngine> Core<M> {
     ) {
         let node = &self.nodes[key as usize];
         if let Some(classes) = node.classes.clone() {
-            let group = |name: &str| self.group_states(key, name);
-            let data = |group: Option<&str>, name: &str| match group {
-                None => node.rare().data.contains(&name),
-                Some(group) => self.group_data(key, group).contains(&name),
-            };
-            let container = |name: &str| self.container_width(key, name);
-            let data = crate::tailwind::Tree {
-                data: &data,
-                container: &container,
-            };
             let pos = if classes.deps() & deps::POSITION != 0 {
                 position.unwrap_or_else(|| self.known_position(key))
             } else {
                 0
             };
+            let node = &self.nodes[key as usize];
             let positional = pos != 0 && node.parent != NO_KEY;
             let window = self.class_window();
-            let cx = Context {
-                env: self.class_env_at(key),
-                window,
-                // The direction it lays out in once styled (a node created
-                // detached takes the root's), so its sided classes land
-                // right the first time.
-                rtl: self.resolved_rtl(key),
-                states: self.styled_states(key) & !without,
-                position: pos,
-                group: &group,
-            };
+            let env = self.class_env_at(key);
+            let rtl = self.resolved_rtl(key);
+            let states = self.styled_states(key) & !without;
             let inline = &node.rare().inline_style;
             let has_inline = !inline.is_empty();
             let current = crate::tailwind::CurrentColor {
@@ -3264,44 +3300,144 @@ impl<M: TextEngine> Core<M> {
                     None
                 },
             };
-            let rtl = cx.rtl;
             let rem = crate::geometry::px(self.tailwind.theme().rem);
-            if has_inline {
-                let text_color = classes.current_color(&cx, &data, current);
-                inline.apply_defaults(style, text_color);
-                classes.apply_with_current(
-                    &cx,
-                    &data,
-                    self.tailwind.theme(),
-                    current,
-                    Some(text_color),
-                    ch,
-                    style,
-                    props,
-                    |s| {
-                        inline.apply_with_rem(s, rem);
-                        s.apply_current_color(text_color);
-                        if let Some(space) = self.space_of(key) {
-                            space.apply(s, true, rtl);
-                        }
-                    },
-                );
+            let inline_has_defaults = has_inline
+                && inline.decls().iter().any(|d| {
+                    matches!(
+                        d,
+                        crate::style::StyleDecl::Default(..)
+                            | crate::style::StyleDecl::CurrentColor(..)
+                    )
+                });
+            let d = classes.deps();
+            let space = self.space_of(key);
+            let can_cache_base = {
+                #[cfg(test)]
+                let allowed = !self.resolve_uncached;
+                #[cfg(not(test))]
+                let allowed = true;
+                allowed
+                    && key != self.root
+                    && space.is_none()
+                    && !inline_has_defaults
+                    && (d & (deps::GROUP | deps::DATA | deps::CH | deps::CONTAINER) == 0)
+                    && (d & deps::CURRENT_COLOR == 0 || current.inline.is_none())
+            };
+            if can_cache_base {
+                let cache_key =
+                    ResolvedKey::new(&classes, &env, window, rtl, states, pos, current.inherited);
+                let cached_base = if let Some(hit) = self.resolved_base_styles.get(&cache_key) {
+                    self.work.style_cache_hits += 1;
+                    hit.clone()
+                } else {
+                    let empty_group = |_: &str| 0;
+                    let cx = Context {
+                        env,
+                        window,
+                        rtl,
+                        states,
+                        position: pos,
+                        group: &empty_group,
+                    };
+                    let mut base_style = Style::default();
+                    let mut base_props = ClassProps::default();
+                    classes.apply_with_current(
+                        &cx,
+                        &crate::tailwind::NO_TREE,
+                        self.tailwind.theme(),
+                        crate::tailwind::CurrentColor {
+                            inherited: current.inherited,
+                            inline: None,
+                        },
+                        None,
+                        ch,
+                        &mut base_style,
+                        &mut base_props,
+                        |_| {},
+                    );
+                    let entry = std::rc::Rc::new(ResolvedBaseStyle {
+                        classes: classes.clone(),
+                        style: base_style,
+                        props: base_props,
+                    });
+                    if entry.style.animated.is_empty() && entry.style.pending.env.is_empty() {
+                        self.resolved_base_styles.insert(cache_key, entry.clone());
+                    }
+                    entry
+                };
+                *style = cached_base.style.clone();
+                *props = cached_base.props.clone();
+                if has_inline {
+                    let inline = &self.nodes[key as usize].rare().inline_style;
+                    let text_color = current
+                        .inline
+                        .or(style.text.color)
+                        .or(current.inherited)
+                        .unwrap_or(Color::BLACK);
+                    inline.apply_with_rem(style, rem);
+                    style.apply_current_color(text_color);
+                }
             } else {
-                classes.apply_with_current(
-                    &cx,
-                    &data,
-                    self.tailwind.theme(),
-                    current,
-                    None,
-                    ch,
-                    style,
-                    props,
-                    |s| {
-                        if let Some(space) = self.space_of(key) {
-                            space.apply(s, true, rtl);
-                        }
-                    },
-                );
+                let node = &self.nodes[key as usize];
+                let group = |name: &str| self.group_states(key, name);
+                let data = |group: Option<&str>, name: &str| match group {
+                    None => node.rare().data.contains(&name),
+                    Some(group) => self.group_data(key, group).contains(&name),
+                };
+                let container = |name: &str| self.container_width(key, name);
+                let data = crate::tailwind::Tree {
+                    data: &data,
+                    container: &container,
+                };
+                let cx = Context {
+                    env,
+                    window,
+                    // The direction it lays out in once styled (a node created
+                    // detached takes the root's), so its sided classes land
+                    // right the first time.
+                    rtl,
+                    states,
+                    position: pos,
+                    group: &group,
+                };
+                let inline = &node.rare().inline_style;
+                if has_inline {
+                    let text_color = classes.current_color(&cx, &data, current);
+                    inline.apply_defaults(style, text_color);
+                    classes.apply_with_current(
+                        &cx,
+                        &data,
+                        self.tailwind.theme(),
+                        current,
+                        Some(text_color),
+                        ch,
+                        style,
+                        props,
+                        |s| {
+                            inline.apply_with_rem(s, rem);
+                            s.apply_current_color(text_color);
+                            if let Some(space) = space {
+                                space.apply(s, true, rtl);
+                            }
+                        },
+                    );
+                } else {
+                    classes.apply_with_current(
+                        &cx,
+                        &data,
+                        self.tailwind.theme(),
+                        current,
+                        None,
+                        ch,
+                        style,
+                        props,
+                        |s| {
+                            if let Some(space) = space {
+                                space.apply(s, true, rtl);
+                            }
+                        },
+                    );
+                }
             }
             self.nodes[key as usize].position_used = if positional { pos } else { 0 };
             if positional {
@@ -3618,5 +3754,219 @@ impl<M: TextEngine> Core<M> {
             bottom_left: inner(radii.bottom_left, bottom, left),
         };
         (corners, continuous)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        StyleValue,
+        geometry::{Size, px},
+        ops::{NodeId, Op, Prop, ROOT_ID, Tag},
+        style::{Style, StylePatch},
+    };
+
+    #[test]
+    fn inline_styled_nodes_reuse_cached_tailwind_base_style_and_match_uncached() {
+        let viewport = Size {
+            width: px(800.0),
+            height: px(600.0),
+        };
+        let mut cached = Core::new(super::super::tests::FakeEngine::default(), viewport);
+        let mut uncached = Core::new(super::super::tests::FakeEngine::default(), viewport);
+        uncached.resolve_uncached = true;
+
+        for core in [&mut cached, &mut uncached] {
+            let mut ops = Vec::new();
+            for i in 1..=20u32 {
+                let id: NodeId = 10 + i;
+                let mut patch = StylePatch::default();
+                let mut scratch = Style::default();
+                let _ = patch.set(&mut scratch, "height", StyleValue::Number(20.0 + i as f32));
+                ops.extend([
+                    Op::Create { id, tag: Tag::View },
+                    Op::SetProp {
+                        id,
+                        prop: Prop::Class(Box::from(
+                            "flex-row items-center gap-2 px-3 bg-[#1e293b] rounded-md",
+                        )),
+                    },
+                    Op::SetStyle {
+                        id,
+                        style: Box::new(scratch),
+                        patch,
+                    },
+                    Op::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                ]);
+            }
+            for op in ops {
+                core.apply(op).unwrap();
+            }
+            let _ = core.commit();
+        }
+
+        assert!(
+            !cached.resolved_base_styles.is_empty(),
+            "expected shared Tailwind base style to be cached for inline-styled nodes"
+        );
+        assert!(
+            cached.work.style_cache_hits >= 19,
+            "expected >= 19 cache hits across 20 identically-classed inline-styled rows, got {}",
+            cached.work.style_cache_hits
+        );
+        for i in 1..=20u32 {
+            let id: NodeId = 10 + i;
+            let k_c = cached.key(id).unwrap();
+            let k_u = uncached.key(id).unwrap();
+            assert_eq!(
+                *cached.nodes[k_c as usize].view_style,
+                *uncached.nodes[k_u as usize].view_style
+            );
+            assert_eq!(
+                *cached.nodes[k_c as usize].text_style,
+                *uncached.nodes[k_u as usize].text_style
+            );
+            assert_eq!(
+                cached
+                    .layout
+                    .style(cached.nodes[k_c as usize].layout.unwrap()),
+                uncached
+                    .layout
+                    .style(uncached.nodes[k_u as usize].layout.unwrap()),
+            );
+        }
+    }
+
+    #[test]
+    fn scope_tokens_cache_reuses_arc_class_tokens_and_walks_only_scope_subtree() {
+        use crate::element::tokens::ResolvedTokensTestExt;
+        use crate::ops::{Op, Prop, ROOT_ID, Tag};
+        use crate::prelude::AdaptiveColor;
+
+        let mut core = Core::new(
+            super::super::tests::FakeEngine::default(),
+            crate::geometry::Size {
+                width: crate::geometry::Points(400.0),
+                height: crate::geometry::Points(300.0),
+            },
+        );
+        let mut base = (**core.tokens()).clone();
+        base.set_color("primary", AdaptiveColor::rgb(0x111111, 0x111111));
+        core.set_test_tokens(base);
+        let with_primary = |hex: u32| {
+            let mut t = (**core.tokens()).clone();
+            t.set_color("primary", AdaptiveColor::rgb(hex, hex));
+            Arc::new(t)
+        };
+        let light = with_primary(0xf8fafc);
+        let dark = with_primary(0x0f172a);
+        let accent = with_primary(0x1d4ed8);
+
+        // Scope A (10) -> child (11) -> nested Scope B (12) -> nested child (13); sibling Scope C (14).
+        let ops = [
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 11,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: 11,
+                prop: Prop::Class(Box::from("bg-primary")),
+            },
+            Op::Create {
+                id: 12,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 13,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: 13,
+                prop: Prop::Class(Box::from("bg-primary")),
+            },
+            Op::Create {
+                id: 14,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 10,
+                before: None,
+            },
+            Op::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+            Op::Insert {
+                parent: 11,
+                child: 12,
+                before: None,
+            },
+            Op::Insert {
+                parent: 12,
+                child: 13,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 14,
+                before: None,
+            },
+        ];
+        for op in ops {
+            core.apply(op).unwrap();
+        }
+        let k10 = core.key(10).unwrap();
+        let k11 = core.key(11).unwrap();
+        let k12 = core.key(12).unwrap();
+        let k13 = core.key(13).unwrap();
+        let k14 = core.key(14).unwrap();
+
+        core.set_scope_tokens(k10, Some(Arc::clone(&light)));
+        core.set_scope_tokens(k12, Some(Arc::clone(&accent)));
+        core.set_scope_tokens(k14, Some(Arc::clone(&light)));
+        let _ = core.commit();
+
+        // Scope A and Scope C share the exact same cached Arc<ClassTokens>.
+        assert!(
+            Arc::ptr_eq(
+                &core.token_scopes.get(&k10).unwrap().class_tokens,
+                &core.token_scopes.get(&k14).unwrap().class_tokens
+            ),
+            "expected identical Arc<Tokens> scopes to share cached Arc<ClassTokens>"
+        );
+
+        let nested_bg_before = core.nodes[k13 as usize].view_style.background_color;
+        // Switch Scope A to dark: child 11 updates, nested scope child 13 remains accent.
+        core.set_scope_tokens(k10, Some(Arc::clone(&dark)));
+        let _ = core.commit();
+        let parent_child_bg_dark = core.nodes[k11 as usize].view_style.background_color;
+        assert_eq!(
+            core.nodes[k13 as usize].view_style.background_color,
+            nested_bg_before
+        );
+        assert_ne!(parent_child_bg_dark, nested_bg_before);
+
+        // Toggle Scope A back to light: hits Arc<ClassTokens> cache (ptr_eq with Scope C again).
+        core.set_scope_tokens(k10, Some(Arc::clone(&light)));
+        let _ = core.commit();
+        assert!(Arc::ptr_eq(
+            &core.token_scopes.get(&k10).unwrap().class_tokens,
+            &core.token_scopes.get(&k14).unwrap().class_tokens
+        ));
+        assert_ne!(
+            core.nodes[k11 as usize].view_style.background_color,
+            parent_child_bg_dark
+        );
     }
 }

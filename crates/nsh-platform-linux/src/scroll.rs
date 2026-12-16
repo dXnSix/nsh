@@ -125,21 +125,23 @@ impl ScrollHost for Host<'_> {
     }
 
     fn start_ticking(&self) {
+        let view_id = self.view.id();
         // Weak: a deleted view's callback does not keep it.
         let view = self.view.downgrade();
-        self.surface.add_frame_callback(move |surface, now| {
-            let Some(view) = view.upgrade() else {
-                return Next::Done;
-            };
-            let host = Host::new(surface, &view);
-            // The frame clock's time, in ms as `Host::now`'s.
-            let now = now * 1000.0;
-            if !shared::frame(&host, now) {
-                return Next::Done;
-            }
-            // Only the indicator's fade or the spinner left: they only draw.
-            shared::deadline(&host, now).map_or(Next::Frame, |ms| Next::At(ms / 1000.0))
-        });
+        self.surface
+            .add_view_frame_callback(view_id, move |surface, now| {
+                let Some(view) = view.upgrade() else {
+                    return Next::Done;
+                };
+                let host = Host::new(surface, &view);
+                // The frame clock's time, in ms as `Host::now`'s.
+                let now = now * 1000.0;
+                if !shared::frame(&host, now) {
+                    return Next::Done;
+                }
+                // Only the indicator's fade or the spinner left: they only draw.
+                shared::deadline(&host, now).map_or(Next::Frame, |ms| Next::At(ms / 1000.0))
+            });
     }
 
     fn wake_after(&self, ms: u64) -> bool {

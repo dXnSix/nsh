@@ -720,6 +720,171 @@ impl Settling {
     }
 }
 
+/// Per-window batch and in-flight `<Image>` accounting so a design host can
+/// settle and capture one window independently of sibling windows on the same
+/// surface.
+#[derive(Debug, Default)]
+pub struct WindowSettleTracker {
+    /// Monotonic count of batches with a surface-wide visual effect (such as
+    /// `Appearance` or `LayoutDirection`) that apply to every window.
+    global_applied: u64,
+    /// Monotonic count of batches that touched each window root `NodeId`.
+    window_applied: HashMap<crate::NodeId, u64>,
+    /// In-flight `<Image>` loads keyed by the image view's `NodeId` to its
+    /// active guard count. Window membership is resolved dynamically at query
+    /// time so loads started before `MountItem::Insert` still attribute to
+    /// their target window.
+    pending_images: HashMap<crate::NodeId, usize>,
+    /// Total active image guards across the surface for O(1) surface queries.
+    total_pending_images: usize,
+}
+
+impl WindowSettleTracker {
+    /// Creates an empty tracker.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Monotonic count of applied batches that affected `window_root`
+    /// (window-scoped batches plus surface-wide visual batches).
+    pub fn applied(&self, window_root: crate::NodeId) -> u64 {
+        self.global_applied
+            .wrapping_add(self.window_applied.get(&window_root).copied().unwrap_or(0))
+    }
+
+    /// Records one batch whose items targeted `touched_windows` (deduplicated
+    /// per batch) and optionally had a `global` surface-wide visual effect.
+    pub fn record_batch(
+        &mut self,
+        touched_windows: impl IntoIterator<Item = crate::NodeId>,
+        global: bool,
+    ) {
+        if global {
+            self.global_applied = self.global_applied.wrapping_add(1);
+            return;
+        }
+        let mut seen: Vec<crate::NodeId> = Vec::new();
+        for root in touched_windows {
+            if !seen.contains(&root) {
+                seen.push(root);
+                let count = self.window_applied.entry(root).or_insert(0);
+                *count = count.wrapping_add(1);
+            }
+        }
+    }
+
+    /// Drops per-window batch counters for a closed window root.
+    pub fn remove_window(&mut self, window_root: crate::NodeId) {
+        self.window_applied.remove(&window_root);
+    }
+
+    /// Clears per-window batch counters when a surface stops its engine while
+    /// keeping `global_applied` monotonic.
+    pub fn reset_windows(&mut self) {
+        self.window_applied.clear();
+        self.global_applied = self.global_applied.wrapping_add(1);
+    }
+
+    /// Increments the in-flight image count for `view_id`.
+    pub fn begin_pending_image(&mut self, view_id: crate::NodeId) {
+        let entry = self.pending_images.entry(view_id).or_insert(0);
+        *entry = entry.saturating_add(1);
+        self.total_pending_images = self.total_pending_images.saturating_add(1);
+    }
+
+    /// Decrements the in-flight image count for `view_id` (saturating at 0).
+    pub fn end_pending_image(&mut self, view_id: crate::NodeId) {
+        if let Some(entry) = self.pending_images.get_mut(&view_id) {
+            *entry = entry.saturating_sub(1);
+            if *entry == 0 {
+                self.pending_images.remove(&view_id);
+            }
+        }
+        self.total_pending_images = self.total_pending_images.saturating_sub(1);
+    }
+
+    /// Whether any `<Image>` load is pending anywhere on the surface.
+    pub fn has_any_pending_images(&self) -> bool {
+        self.total_pending_images > 0
+    }
+
+    /// Exact total number of active `<Image>` guards tracked on the surface.
+    pub fn total_pending_images(&self) -> usize {
+        self.total_pending_images
+    }
+
+    /// Whether any pending `<Image>` load belongs to `window_root`, using
+    /// `window_of_view` to map each image view's `NodeId` to its current
+    /// window root.
+    pub fn has_pending_images_for(
+        &self,
+        window_root: crate::NodeId,
+        mut window_of_view: impl FnMut(crate::NodeId) -> Option<crate::NodeId>,
+    ) -> bool {
+        if self.total_pending_images == 0 {
+            return false;
+        }
+        self.pending_images
+            .keys()
+            .any(|&view_id| window_of_view(view_id) == Some(window_root))
+    }
+}
+
+/// Returns up to two node ids affected by `item` and whether `item` has a
+/// surface-wide visual effect that applies to every window (`Appearance`,
+/// `LayoutDirection`).
+pub fn batch_item_targets(item: &crate::MountItem) -> ([Option<crate::NodeId>; 2], bool) {
+    use crate::{Command, MountItem as M};
+    match item {
+        M::LayoutDirection { .. } | M::Appearance { .. } => ([None, None], true),
+        M::Insert { parent, child, .. } => ([Some(*parent), Some(*child)], false),
+        M::Create { id, .. }
+        | M::TrackStates { id, .. }
+        | M::ProjectStates { id, .. }
+        | M::Remove { id }
+        | M::Delete { id }
+        | M::Frame { id, .. }
+        | M::Overflow { id, .. }
+        | M::ViewStyle { id, .. }
+        | M::Text { id, .. }
+        | M::Events { id, .. }
+        | M::Image { id, .. }
+        | M::ScrollConfig { id, .. }
+        | M::ScrollContent { id, .. }
+        | M::ScrollBy { id, .. }
+        | M::StickyCells { id, .. }
+        | M::ScrollBehavior { id, .. }
+        | M::Refreshing { id, .. }
+        | M::Canvas { id, .. }
+        | M::Shader { id, .. }
+        | M::GpuView { id, .. }
+        | M::ShaderTransition { id, .. }
+        | M::NavShader { id, .. }
+        | M::ShaderInput { id }
+        | M::AnimationBindings { id, .. }
+        | M::Gestures { id, .. }
+        | M::ViewProps { id, .. }
+        | M::AccessibilityLabel { id, .. }
+        | M::Input { id, .. }
+        | M::InputValue { id, .. }
+        | M::InputContent { id, .. }
+        | M::ScreenConfig { id, .. }
+        | M::NativeProps { id, .. }
+        | M::ModalConfig { id, .. }
+        | M::Component { id, .. }
+        | M::ComponentPropSlots { id, .. }
+        | M::ComponentProps { id, .. } => ([Some(*id), None], false),
+        M::Command {
+            command: Command::Notification(_),
+            ..
+        } => ([None, None], false),
+        M::Command { id, .. } => ([Some(*id), None], false),
+        M::TreeOrder(_) | M::Keymap(_) | M::LayoutAnimation(_) | M::Animation(_) => {
+            ([None, None], false)
+        }
+    }
+}
+
 /// Why the platform could not answer a question of [`PictureHooks`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
@@ -1921,7 +2086,7 @@ pub(crate) mod layers {
         use crate::{
             NodeId,
             element::{
-                PropKind, dev_host_props, dev_instance_props, dev_instances, dev_node,
+                PropKind, dev_facts_batch, dev_host_props, dev_instance_props, dev_node,
                 dev_override, dev_override_in_window, dev_source, dev_tree, dev_window_boxes,
             },
             inspect::{
@@ -2514,19 +2679,13 @@ pub(crate) mod layers {
         }
 
         async fn facts_by_ids(ids: Vec<NodeId>) -> HashMap<NodeId, Facts> {
-            let asked: Vec<_> = ids
-                .into_iter()
-                .map(|id| (id, dev_source(id), dev_instances(id)))
-                .collect();
-            let mut out = HashMap::with_capacity(asked.len());
-            for (id, source, instances) in asked {
-                out.insert(
-                    id,
-                    Facts {
-                        source: source.await,
-                        instances: instances.await,
-                    },
-                );
+            if ids.is_empty() {
+                return HashMap::new();
+            }
+            let batch = dev_facts_batch(ids).await;
+            let mut out = HashMap::with_capacity(batch.len());
+            for (id, source, instances) in batch {
+                out.insert(id, Facts { source, instances });
             }
             out
         }
@@ -3870,5 +4029,164 @@ mod format_tests {
             s.step_with_images(t0 + SETTLE_LIMIT, 1, true, false),
             Some(Settled { timed_out: true })
         );
+    }
+
+    #[test]
+    fn window_settle_tracker_settles_window_a_under_100ms_while_window_b_animates_every_280ms() {
+        const WIN_A: crate::NodeId = 100;
+        const WIN_B: crate::NodeId = 200;
+
+        let mut tracker = WindowSettleTracker::new();
+        tracker.record_batch([WIN_A], false);
+        tracker.record_batch([WIN_B], false);
+
+        let t0 = Instant::now();
+        let mut settle_a = Settling::new(t0, tracker.applied(WIN_A));
+        let mut settle_b = Settling::new(t0, tracker.applied(WIN_B));
+        let mut a_settled_at: Option<Duration> = None;
+        let mut b_result: Option<(Duration, Settled)> = None;
+
+        // Simulate 1.2s at SETTLE_POLL (5ms) steps where window B mutates every
+        // 280ms and runs a 200ms finite transition after each mutation, while
+        // window A stays quiet.
+        for step in 1..=240u64 {
+            let elapsed = Duration::from_millis(step * 5);
+            let now = t0 + elapsed;
+            let phase = (step * 5) % 280;
+            if phase == 0 {
+                tracker.record_batch([WIN_B], false);
+            }
+            let b_animating = phase < 200;
+
+            if a_settled_at.is_none()
+                && let Some(res) = settle_a.step_with_images(
+                    now,
+                    tracker.applied(WIN_A),
+                    false,
+                    tracker.has_pending_images_for(WIN_A, |_| None),
+                )
+            {
+                assert!(
+                    !res.timed_out,
+                    "window A must settle cleanly without timeout"
+                );
+                a_settled_at = Some(elapsed);
+            }
+
+            if b_result.is_none()
+                && let Some(res) = settle_b.step_with_images(
+                    now,
+                    tracker.applied(WIN_B),
+                    b_animating,
+                    tracker.has_pending_images_for(WIN_B, |_| None),
+                )
+            {
+                b_result = Some((elapsed, res));
+            }
+        }
+
+        let settled_ms = a_settled_at
+            .expect("window A must settle while window B animates continuously")
+            .as_millis();
+        assert!(
+            settled_ms < 100,
+            "window A must settle in < 100 ms, took {settled_ms} ms"
+        );
+        // Window B's 280ms period with 200ms transitions only leaves 80ms quiet
+        // between mutations; wait — verify window B saw its own batches advance.
+        assert!(tracker.applied(WIN_B) > tracker.applied(WIN_A));
+        let _ = b_result;
+    }
+
+    #[test]
+    fn window_settle_tracker_waits_for_target_window_images_and_ignores_sibling_images() {
+        const WIN_A: crate::NodeId = 100;
+        const WIN_B: crate::NodeId = 200;
+        const IMG_A: crate::NodeId = 101;
+        const IMG_B: crate::NodeId = 201;
+
+        let window_of = |view_id: crate::NodeId| match view_id {
+            IMG_A => Some(WIN_A),
+            IMG_B => Some(WIN_B),
+            _ => None,
+        };
+
+        let mut tracker = WindowSettleTracker::new();
+        tracker.begin_pending_image(IMG_B);
+
+        // Window B has a pending image; Window A has none and must settle in < 100ms.
+        let t0 = Instant::now();
+        let mut settle_a_no_img = Settling::new(t0, tracker.applied(WIN_A));
+        assert_eq!(
+            settle_a_no_img.step_with_images(
+                t0 + SETTLE_QUIET,
+                tracker.applied(WIN_A),
+                false,
+                tracker.has_pending_images_for(WIN_A, window_of),
+            ),
+            Some(Settled { timed_out: false })
+        );
+
+        // Now Window A also has a pending image: it must wait past SETTLE_LIMIT
+        // up to SETTLE_IMAGE_LIMIT, then settle once IMG_A finishes even while
+        // Window B mutates continuously and still holds IMG_B.
+        tracker.begin_pending_image(IMG_A);
+        let mut settle_a = Settling::new(t0, tracker.applied(WIN_A));
+        assert_eq!(
+            settle_a.step_with_images(
+                t0 + Duration::from_millis(1200),
+                tracker.applied(WIN_A),
+                false,
+                tracker.has_pending_images_for(WIN_A, window_of),
+            ),
+            None
+        );
+
+        // Sibling Window B mutates while Window A's image finishes at 1500ms.
+        tracker.record_batch([WIN_B], false);
+        tracker.end_pending_image(IMG_A);
+        assert!(tracker.has_any_pending_images(), "IMG_B is still pending");
+        assert!(!tracker.has_pending_images_for(WIN_A, window_of));
+
+        assert_eq!(
+            settle_a.step_with_images(
+                t0 + Duration::from_millis(1500),
+                tracker.applied(WIN_A),
+                false,
+                tracker.has_pending_images_for(WIN_A, window_of),
+            ),
+            None
+        );
+        assert_eq!(
+            settle_a.step_with_images(
+                t0 + Duration::from_millis(1500) + SETTLE_QUIET,
+                tracker.applied(WIN_A),
+                false,
+                tracker.has_pending_images_for(WIN_A, window_of),
+            ),
+            Some(Settled { timed_out: false })
+        );
+    }
+
+    #[test]
+    fn window_settle_tracker_global_batch_affects_all_windows_while_local_stays_scoped() {
+        const WIN_A: crate::NodeId = 100;
+        const WIN_B: crate::NodeId = 200;
+
+        let mut tracker = WindowSettleTracker::new();
+        let a0 = tracker.applied(WIN_A);
+        let b0 = tracker.applied(WIN_B);
+
+        // Duplicate entries in the same batch increment the target window once.
+        tracker.record_batch([WIN_B, WIN_B, WIN_B], false);
+        assert_eq!(tracker.applied(WIN_A), a0);
+        assert_eq!(tracker.applied(WIN_B), b0 + 1);
+
+        // Global batch (Appearance / LayoutDirection) increments every window.
+        let (_, global) = batch_item_targets(&crate::MountItem::LayoutDirection { rtl: true });
+        assert!(global);
+        tracker.record_batch([], global);
+        assert_eq!(tracker.applied(WIN_A), a0 + 1);
+        assert_eq!(tracker.applied(WIN_B), b0 + 2);
     }
 }

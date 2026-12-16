@@ -2337,6 +2337,10 @@ pub struct Core<M: TextEngine> {
     /// `classes::ResolvedKey`).
     resolved_styles:
         crate::lru::LruCache<classes::ResolvedKey, std::rc::Rc<classes::ResolvedClassStyle>>,
+    /// Base Tailwind `(Style, ClassProps)` cache used when nodes carry `inline_style`
+    /// or dev overrides so class rule matching is reused before inline/override application.
+    resolved_base_styles:
+        crate::lru::LruCache<classes::ResolvedKey, std::rc::Rc<classes::ResolvedBaseStyle>>,
     /// Tests resolve every class style afresh, to compare with the cache.
     #[cfg(test)]
     resolve_uncached: bool,
@@ -2346,6 +2350,11 @@ pub struct Core<M: TextEngine> {
     /// The views with design tokens of their own (`Prop::ScopeTokens`),
     /// with the class lists that resolve differently in them.
     token_scopes: rustc_hash::FxHashMap<Key, classes::TokenScope>,
+    /// Bounded cache reusing built `Arc<ClassTokens>` across scopes sharing the same `Arc<Tokens>`.
+    class_tokens_cache: Vec<(
+        std::sync::Weak<crate::element::Tokens>,
+        Arc<crate::tailwind::ClassTokens>,
+    )>,
     /// The appearance the app asked for.
     appearance: crate::platform::Appearance,
     /// The platform reports dark appearance.
@@ -2659,10 +2668,12 @@ impl<M: TextEngine> Core<M> {
             needs_layout: true,
             tailwind: Tailwind::new(),
             resolved_styles: crate::lru::LruCache::new(classes::RESOLVED_STYLE_CACHE),
+            resolved_base_styles: crate::lru::LruCache::new(classes::RESOLVED_BASE_STYLE_CACHE),
             #[cfg(test)]
             resolve_uncached: false,
             class_env: ClassEnvironment::default(),
             token_scopes: rustc_hash::FxHashMap::default(),
+            class_tokens_cache: Vec::new(),
             appearance: crate::platform::Appearance::System,
             system_dark: false,
             overlays: Vec::new(),

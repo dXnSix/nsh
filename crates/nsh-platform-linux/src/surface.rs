@@ -240,16 +240,25 @@ impl MountSink for Sink {
 /// Called when the app reports a fatal error (development hosts show it).
 pub(crate) type ErrorHandler = Box<dyn Fn(&str)>;
 
+/// A registered per-frame callback on [`Surface`], optionally scoped to one
+/// view node so per-window settle checks ignore sibling windows' animations.
+struct FrameCallbackEntry {
+    callback: FrameCallback,
+    deadline: Option<f64>,
+    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
+    owner: Option<NodeId>,
+}
+
 /// RAII guard for one pending `<Image>` load or deferred start on a [`Surface`].
-/// Dropping it decrements the surface's in-flight counter (saturating at 0).
+/// Dropping it decrements the image view's in-flight counter (saturating at 0).
 pub(crate) struct PendingImageGuard {
-    counter: Rc<Cell<usize>>,
+    tracker: Rc<RefCell<nsh_core::runtime::design::WindowSettleTracker>>,
+    view_id: NodeId,
 }
 
 impl Drop for PendingImageGuard {
     fn drop(&mut self) {
-        let prev = self.counter.get();
-        self.counter.set(prev.saturating_sub(1));
+        self.tracker.borrow_mut().end_pending_image(self.view_id);
     }
 }
 
@@ -331,8 +340,8 @@ pub(crate) struct Surface {
     /// Frame callbacks of the platform's own animations (transitions,
     /// screen transitions, scroll glides), called on every frame until
     /// they are done, each with its deadline ([`Next::At`]; a new one's is
-    /// when it was added).
-    frame_callbacks: RefCell<Vec<(FrameCallback, Option<f64>)>>,
+    /// when it was added) and optional owning view node.
+    frame_callbacks: RefCell<Vec<FrameCallbackEntry>>,
     /// The time of the last frame run (seconds, the frame clock's): the
     /// clock's, or one a deadline ran without it. Frames never go back
     /// before it.
@@ -352,9 +361,9 @@ pub(crate) struct Surface {
     /// test --target linux`), or a development session's (`nsh test --attach`).
     #[cfg(feature = "dev")]
     test_model: RefCell<Option<Arc<nsh_testing::agent::Model>>>,
-    /// Batches applied so far, for design mode's `settled` ([`crate::picture`]).
-    #[cfg(feature = "dev")]
-    applied: Cell<u64>,
+    /// Per-window batch and pending-image accounting used by design mode to
+    /// settle and capture each window independently of sibling windows.
+    settle: Rc<RefCell<nsh_core::runtime::design::WindowSettleTracker>>,
     /// Whether a test drives the app (`nsh test --target linux`), not only an
     /// attached session's steps ([`Surface::testing`]).
     #[cfg(feature = "dev")]
@@ -368,9 +377,6 @@ pub(crate) struct Surface {
     pub(crate) asset_base: RefCell<Option<crate::image::AssetBase>>,
     /// The disk cache of downloaded images ([`crate::image::set_disk_cache`]).
     pub(crate) image_cache: RefCell<Option<nsh_core::image::DiskCache>>,
-    /// Number of in-flight `<Image>` loads (including deferred 0x0 starts and
-    /// active source/placeholder loads) on this surface.
-    in_flight_images: Rc<Cell<usize>>,
     /// The roots the app's `<Image>` files are read under
     /// ([`nsh_engine::Engine::media_files`]).
     pub(crate) media_files: RefCell<Arc<nsh_core::access::MediaFiles>>,
@@ -484,15 +490,15 @@ impl Surface {
             on_hot_update_failed: RefCell::new(None),
             #[cfg(feature = "dev")]
             test_model: RefCell::default(),
-            #[cfg(feature = "dev")]
-            applied: Cell::new(0),
+            settle: Rc::new(RefCell::new(
+                nsh_core::runtime::design::WindowSettleTracker::new(),
+            )),
             #[cfg(feature = "dev")]
             testing: Cell::new(false),
             shader_renderer: std::cell::OnceCell::new(),
             audio: Default::default(),
             asset_base: RefCell::new(None),
             image_cache: RefCell::new(None),
-            in_flight_images: Rc::new(Cell::new(0)),
             media_files: RefCell::default(),
             access: RefCell::new(Arc::default()),
             native: Default::default(),
@@ -591,24 +597,54 @@ impl Surface {
         SURFACES.with(|s| s.borrow().get(&key).and_then(Weak::upgrade))
     }
 
-    /// How many batches the surface has applied so far (`design.settled`).
+    /// The window root [`NodeId`] currently containing view `id`, or `None` if
+    /// no live view exists for `id`.
+    fn window_root_of_view(&self, id: NodeId) -> Option<NodeId> {
+        let mounter = self.mounter.try_borrow().ok()?;
+        let mut cur = mounter.views.get(&id)?.clone();
+        for _ in 0..256 {
+            if cur.id() == ROOT_ID || crate::window::is_window(self, cur.id()) {
+                return Some(cur.id());
+            }
+            let Some(parent) = cur.parent_view() else {
+                return Some(ROOT_ID);
+            };
+            cur = parent;
+        }
+        Some(ROOT_ID)
+    }
+
+    /// How many applied batches affected `window_root` so far (`design.settled`).
     #[cfg(feature = "dev")]
-    pub(crate) fn applied(&self) -> u64 {
-        self.applied.get()
+    pub(crate) fn applied_for(&self, window_root: NodeId) -> u64 {
+        self.settle.borrow().applied(window_root)
     }
 
-    /// Tracks an in-flight `<Image>` load or deferred start on this surface
-    /// until the returned guard is dropped.
-    pub(crate) fn track_pending_image(&self) -> PendingImageGuard {
-        let counter = self.in_flight_images.clone();
-        counter.set(counter.get().saturating_add(1));
-        PendingImageGuard { counter }
+    /// Tracks an in-flight `<Image>` load or deferred start for `view_id` on
+    /// this surface until the returned guard is dropped.
+    pub(crate) fn track_pending_image(&self, view_id: NodeId) -> PendingImageGuard {
+        self.settle.borrow_mut().begin_pending_image(view_id);
+        PendingImageGuard {
+            tracker: self.settle.clone(),
+            view_id,
+        }
     }
 
-    /// Whether one or more `<Image>` loads are currently pending on this surface.
+    /// Whether one or more `<Image>` loads are currently pending in
+    /// `window_root`.
     #[cfg(any(feature = "dev", test))]
+    pub(crate) fn has_pending_images_for(&self, window_root: NodeId) -> bool {
+        self.settle
+            .borrow()
+            .has_pending_images_for(window_root, |id| self.window_root_of_view(id))
+    }
+
+    /// Whether one or more `<Image>` loads are currently pending anywhere on
+    /// this surface.
+    #[cfg(any(feature = "dev", test))]
+    #[allow(dead_code)]
     pub(crate) fn has_pending_images(&self) -> bool {
-        self.in_flight_images.get() > 0
+        self.settle.borrow().has_any_pending_images()
     }
 
     /// Whether a native animation runs: the graph's (not one looping
@@ -624,7 +660,37 @@ impl Surface {
             || self
                 .frame_callbacks
                 .try_borrow()
-                .map_or(true, |cbs| cbs.iter().any(|(_, at)| at.is_some()))
+                .map_or(true, |cbs| cbs.iter().any(|entry| entry.deadline.is_some()))
+    }
+
+    /// Whether a finite native animation, navigation transition, or finite
+    /// frame callback (`Next::At`) is active inside `window_root` (or
+    /// surface-wide).
+    #[cfg(feature = "dev")]
+    pub(crate) fn animating_for(&self, window_root: NodeId) -> bool {
+        if self
+            .anim
+            .borrow()
+            .finishing_for(|view_id| self.window_root_of_view(view_id) == Some(window_root))
+        {
+            return true;
+        }
+        if self
+            .nav
+            .try_borrow()
+            .map_or(true, |nav| nav.transitioning())
+        {
+            return true;
+        }
+        self.frame_callbacks.try_borrow().map_or(true, |cbs| {
+            cbs.iter().any(|entry| {
+                entry.deadline.is_some()
+                    && match entry.owner {
+                        Some(node_id) => self.window_root_of_view(node_id) == Some(window_root),
+                        None => true,
+                    }
+            })
+        })
     }
 
     /// Keeps the model the agent's steps see of the app
@@ -747,6 +813,7 @@ impl Surface {
         crate::selectable_view::reset(self);
         crate::keymap::clear(self);
         crate::keyboard::reset(self);
+        self.settle.borrow_mut().reset_windows();
         self.js_frame.set(false);
     }
 
@@ -988,8 +1055,8 @@ impl Surface {
         // without it saying so before its next frame: each is due now,
         // so the next frame comes even while the clock stops.
         let now = self.now();
-        for (_, at) in self.frame_callbacks.borrow_mut().iter_mut() {
-            *at = Some(now);
+        for entry in self.frame_callbacks.borrow_mut().iter_mut() {
+            entry.deadline = Some(now);
         }
     }
 
@@ -1194,7 +1261,28 @@ impl Surface {
         // setup item once, rather than rescanning the remaining batch on every item.
         let mut deferred: Option<(NodeId, usize, &MountItem)> = None;
         let mut dismiss_keyboard = false;
+        let mut touched_windows: Vec<NodeId> = Vec::new();
+        let mut touched_nodes: Vec<NodeId> = Vec::new();
+        let mut global_visual = false;
         for (idx, item) in batch.items.iter().enumerate() {
+            let (targets, is_global) = nsh_core::runtime::design::batch_item_targets(item);
+            global_visual |= is_global;
+            match item {
+                MountItem::Remove { id } | MountItem::Delete { id } => {
+                    if let Some(root) = self.window_root_of_view(*id) {
+                        touched_windows.push(root);
+                    }
+                }
+                MountItem::Insert { child, .. } => {
+                    if let Some(root) = self.window_root_of_view(*child) {
+                        touched_windows.push(root);
+                    }
+                }
+                _ => {}
+            }
+            for target in targets.into_iter().flatten() {
+                touched_nodes.push(target);
+            }
             self.anim.borrow_mut().apply(item);
             if let MountItem::Command {
                 id,
@@ -1287,9 +1375,26 @@ impl Surface {
         crate::popup::sync(self);
         // Windows whose first frame this was show.
         crate::window::batch_applied(self);
+        if !global_visual {
+            for node_id in touched_nodes {
+                if let Some(root) = self.window_root_of_view(node_id) {
+                    touched_windows.push(root);
+                }
+            }
+            if has_anim_ops {
+                let mut anim = self.anim.borrow_mut();
+                for view_id in anim.dirty_views_after_batch() {
+                    if let Some(root) = self.window_root_of_view(view_id) {
+                        touched_windows.push(root);
+                    }
+                }
+            }
+        }
+        self.settle
+            .borrow_mut()
+            .record_batch(touched_windows, global_visual);
         #[cfg(feature = "dev")]
         {
-            self.applied.set(self.applied.get().wrapping_add(1));
             if let Some(model) = &*self.test_model.borrow() {
                 model.apply(batch);
             }
@@ -1325,10 +1430,30 @@ impl Surface {
         self: &Rc<Self>,
         f: impl FnMut(&Rc<Surface>, f64) -> Next + 'static,
     ) {
+        self.add_frame_callback_entry(None, f);
+    }
+
+    /// Like [`Surface::add_frame_callback`], scoped to view `owner` for
+    /// per-window settle tracking.
+    pub(crate) fn add_view_frame_callback(
+        self: &Rc<Self>,
+        owner: NodeId,
+        f: impl FnMut(&Rc<Surface>, f64) -> Next + 'static,
+    ) {
+        self.add_frame_callback_entry(Some(owner), f);
+    }
+
+    fn add_frame_callback_entry(
+        self: &Rc<Self>,
+        owner: Option<NodeId>,
+        f: impl FnMut(&Rc<Surface>, f64) -> Next + 'static,
+    ) {
         let now = self.now();
-        self.frame_callbacks
-            .borrow_mut()
-            .push((Box::new(f), Some(now)));
+        self.frame_callbacks.borrow_mut().push(FrameCallbackEntry {
+            callback: Box::new(f),
+            deadline: Some(now),
+            owner,
+        });
         self.ensure_ticking();
     }
 
@@ -1455,7 +1580,7 @@ impl Surface {
             .frame_callbacks
             .borrow()
             .iter()
-            .filter_map(|(_, at)| *at)
+            .filter_map(|entry| entry.deadline)
             .reduce(f64::min);
         [graph, callbacks].into_iter().flatten().reduce(f64::min)
     }
@@ -1536,12 +1661,15 @@ impl Surface {
             self.write_animations();
         }
         let callbacks = std::mem::take(&mut *self.frame_callbacks.borrow_mut());
-        let mut kept: Vec<(FrameCallback, Option<f64>)> = callbacks
+        let mut kept: Vec<FrameCallbackEntry> = callbacks
             .into_iter()
-            .filter_map(|(mut f, _)| match f(self, now) {
-                Next::Done => None,
-                Next::Frame => Some((f, None)),
-                Next::At(at) => Some((f, Some(at))),
+            .filter_map(|mut entry| {
+                entry.deadline = match (entry.callback)(self, now) {
+                    Next::Done => return None,
+                    Next::Frame => None,
+                    Next::At(at) => Some(at),
+                };
+                Some(entry)
             })
             .collect();
         {

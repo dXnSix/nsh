@@ -26,7 +26,7 @@
 //! [`ViewState::live`]: crate::view::ViewState::live
 //! [`ViewState::anim`]: crate::view::ViewState::anim
 
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 pub(crate) use nsh_core::transition::Live;
 use nsh_core::{
@@ -88,12 +88,14 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
     } else {
         live.set_ticking(true);
         drop(s);
+        let view_id = view.id();
         let view = view.clone();
         // Whether only keyframes repeating forever are left: a design
         // tool's window settles beside them, as `nsh test`'s steps do not
         // wait for them (they never end).
-        let mut looping = false;
-        surface.on_frame(move |surface, now| {
+        let cosmetic_flag = Rc::new(Cell::new(false));
+        let cosmetic_update = cosmetic_flag.clone();
+        surface.on_view_frame_cosmetic(view_id, cosmetic_flag, move |surface, now| {
             let next = tick(surface, &view, now * 1000.0);
             let cosmetic = !matches!(next, Next::Done)
                 && view
@@ -101,10 +103,7 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
                     .live
                     .as_ref()
                     .is_some_and(|l| l.only_endless_keyframes());
-            if cosmetic != looping {
-                looping = cosmetic;
-                surface.cosmetic_frame(looping);
-            }
+            cosmetic_update.set(cosmetic);
             next
         });
     }

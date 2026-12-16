@@ -1671,15 +1671,19 @@ fn ensure_ticking(surface: &Rc<Surface>, view: &NshView) {
         }
         s.live.ticking = true;
     }
+    let view_id = view.id();
     let view = view.clone();
     // Whether only the indicator's fade is left (the agent of `nsh test`
     // does not wait for it).
     let mut fading = false;
-    surface.add_frame_callback(move |surface, now| {
+    let cosmetic_flag = Rc::new(std::cell::Cell::new(false));
+    let cosmetic_update = cosmetic_flag.clone();
+    surface.add_view_frame_callback_cosmetic(view_id, cosmetic_flag, move |surface, now| {
         surface.leaves_inputs();
         let left = tick(surface, &view, now * 1000.0);
         if (left == Tick::Fading) != fading {
             fading = !fading;
+            cosmetic_update.set(fading);
             surface.cosmetic_frame(fading);
         }
         if matches!(left, Tick::Busy | Tick::Fading) {

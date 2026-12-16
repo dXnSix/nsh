@@ -127,7 +127,10 @@ pub(crate) fn start(mtm: MainThreadMarker) {
         settled: Box::new(|ask| {
             dispatch2::DispatchQueue::main().exec_async(move || {
                 let start = std::time::Instant::now();
-                match target(&ask.window).map(|(_, _, s)| s.applied()) {
+                match target(&ask.window).map(|(_, content, s)| {
+                    let root = window_root_of(&content);
+                    s.applied_for(root)
+                }) {
                     Some(applied) => settle(ask, core::Settling::new(start, applied)),
                     None => {
                         let failure = no_window(&ask.window);
@@ -516,19 +519,28 @@ fn no_window(id: &str) -> core::Failure {
     core::Failure::new(core::codes::NO_WINDOW, format!("no window {id:?} is open"))
 }
 
+/// The root node id of the window hosted inside `content`.
+fn window_root_of(content: &NSView) -> nsh_core::NodeId {
+    root_views(content)
+        .first()
+        .map(crate::view::NshView::id)
+        .unwrap_or(nsh_core::ROOT_ID)
+}
+
 /// Looks at window `ask.window` again until it settles by `settling`.
 fn settle(ask: core::SettleAsk, mut settling: core::Settling) {
-    let Some((_, _, surface)) = target(&ask.window) else {
+    let Some((_, content, surface)) = target(&ask.window) else {
         let failure = no_window(&ask.window);
         ask.reply.send(Err(failure));
         return;
     };
+    let window_root = window_root_of(&content);
     let now = std::time::Instant::now();
     match settling.step_with_images(
         now,
-        surface.applied(),
-        surface.animating(),
-        surface.has_pending_images(),
+        surface.applied_for(window_root),
+        surface.animating_for(window_root),
+        surface.has_pending_images_for(window_root),
     ) {
         Some(settled) => ask.reply.send(Ok(settled)),
         None => crate::surface::after(core::SETTLE_POLL.as_millis() as u64, move || {

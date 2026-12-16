@@ -1150,9 +1150,9 @@ pub(crate) struct Load {
 
 impl Load {
     /// Marks this load as an in-flight `<Image>` view load counted by
-    /// [`Surface::has_pending_images`].
-    fn track(mut self, surface: &Surface) -> Self {
-        self.pending = Some(surface.track_pending_image());
+    /// [`Surface::has_pending_images_for`].
+    fn track(mut self, surface: &Surface, view_id: nsh_core::NodeId) -> Self {
+        self.pending = Some(surface.track_pending_image(view_id));
         self
     }
 
@@ -1714,6 +1714,7 @@ pub(crate) fn set(
     mode: ResizeMode,
     options: &ImageOptions,
 ) {
+    let view_id = view.id();
     let restart = {
         let mut guard = view.state_mut();
         let s = &mut *guard;
@@ -1737,7 +1738,7 @@ pub(crate) fn set(
             image.placeholder_load = None;
             image.source = source.cloned();
             image.pending = image.source.is_some() || image.options.placeholder.is_some();
-            image.pending_guard = image.pending.then(|| surface.track_pending_image());
+            image.pending_guard = image.pending.then(|| surface.track_pending_image(view_id));
             s.decor_mut().set_image(None, 0.0);
             true
         }
@@ -1753,6 +1754,7 @@ pub(crate) fn set(
 /// The view's filters changed: it decodes again (showing what it shows
 /// meanwhile).
 pub(crate) fn filters_changed(view: &NshView) {
+    let view_id = view.id();
     {
         let mut guard = view.state_mut();
         let s = &mut *guard;
@@ -1765,7 +1767,8 @@ pub(crate) fn filters_changed(view: &NshView) {
         image.generation += 1;
         image.load = None;
         image.pending = true;
-        image.pending_guard = Surface::with_key(image.surface).map(|s| s.track_pending_image());
+        image.pending_guard =
+            Surface::with_key(image.surface).map(|s| s.track_pending_image(view_id));
     }
     resume(view);
 }
@@ -1918,7 +1921,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             if let Some(i) = view.state_mut().image.as_mut()
                 && i.generation == generation
             {
-                i.load = Some(load.track(surface));
+                i.load = Some(load.track(surface, id));
             }
             if events.contains(EventKind::LoadStart) {
                 surface.event(id, EventKind::LoadStart, EventPayload::None);
@@ -1984,7 +1987,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
         && let Some(i) = view.state_mut().image.as_mut()
         && i.placeholder_epoch == epoch
     {
-        i.placeholder_load = Some(load.track(surface));
+        i.placeholder_load = Some(load.track(surface, id));
     }
 }
 
@@ -2012,6 +2015,7 @@ fn resize_upgrade(
 /// `view`'s frame changed: an image now shown larger than it was decoded
 /// loads the larger size, showing the smaller one meanwhile.
 fn resized(surface: &Surface, view: &NshView) {
+    let view_id = view.id();
     let (want, look) = want(view);
     let (generation, source) = {
         let s = view.state();
@@ -2062,7 +2066,7 @@ fn resized(surface: &Surface, view: &NshView) {
         && let Some(i) = view.state_mut().image.as_mut()
         && i.generation == generation
     {
-        i.load = Some(load.track(surface));
+        i.load = Some(load.track(surface, view_id));
     }
 }
 

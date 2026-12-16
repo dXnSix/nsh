@@ -2151,8 +2151,18 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
         let readers = readers.as_deref().unwrap_or(&[]);
         with_backdrops(merged(rects), readers)
     });
-    let areas = redraw.as_deref().map(|rects| dip_rects(rects, scale));
-    let expected_slice = expected_layers.as_deref().unwrap_or(&[]);
+    let mut areas = redraw.as_deref().map(|rects| dip_rects(rects, scale));
+    let mut expected_slice = expected_layers.as_deref().unwrap_or(&[]);
+    if composition.is_some() && areas.is_some() {
+        let mut live_composed = Vec::new();
+        collect_visible_composed(&surface.root, &mut live_composed);
+        if !surface.composed_items_match(&live_composed) {
+            changed = None;
+            redraw = None;
+            areas = None;
+            expected_slice = &[];
+        }
+    }
     let fps = surface.fps();
     let started = fps.as_ref().map(|_| std::time::Instant::now());
     let mut drawn = draw_into_at(
@@ -2757,8 +2767,15 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Win
         let readers = readers.as_deref().unwrap_or(&[]);
         with_backdrops(merged(rects), readers)
     });
-    let areas = redraw.as_deref().map(|rects| dip_rects(rects, scale));
-    let expected_slice = expected_layers.as_deref().unwrap_or(&[]);
+    let mut areas = redraw.as_deref().map(|rects| dip_rects(rects, scale));
+    let mut expected_slice = expected_layers.as_deref().unwrap_or(&[]);
+    if composition.is_some() && areas.is_some() && !composed_matches_root(root, &composed.borrow())
+    {
+        changed = None;
+        redraw = None;
+        areas = None;
+        expected_slice = &[];
+    }
     let window = Some((root, presented_size));
     let fps = surface.fps();
     let started = fps.as_ref().map(|_| std::time::Instant::now());
@@ -3146,6 +3163,44 @@ pub(crate) fn draw_into(
         (0.0, 0.0),
         !offscreen,
     )
+}
+
+/// Collects visible composed hosted items in draw order so a frame with a
+/// composition can detect added, removed, or reordered composed visuals before
+/// running a partial-area `draw_into_at` that would otherwise have to be
+/// discarded and repainted full-window.
+fn collect_visible_composed(view: &NshView, out: &mut Vec<Rc<dyn Hosted>>) {
+    let s = view.state();
+    if s.style.hidden || s.style.opacity <= 0.0 {
+        return;
+    }
+    let has_natives = !s.natives.is_empty();
+    let natives: Vec<Rc<dyn Hosted>> = if has_natives {
+        s.natives
+            .iter()
+            .filter(|n| n.item.composed())
+            .map(|n| n.item.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    drop(s);
+    for item in natives {
+        out.push(item);
+    }
+    view.with_children(|children| {
+        for child in children {
+            collect_visible_composed(child, out);
+        }
+    });
+}
+
+/// Returns `true` when the visible composed hosted items in `root` match the
+/// previous frame's composed items in exact pointer identity and order.
+fn composed_matches_root(root: &NshView, last: &[Rc<dyn Hosted>]) -> bool {
+    let mut live = Vec::with_capacity(last.len());
+    collect_visible_composed(root, &mut live);
+    live.len() == last.len() && live.iter().zip(last).all(|(a, b)| Rc::ptr_eq(a, b))
 }
 
 /// Like [`draw_into`], translating the tree by `-origin` (points) when

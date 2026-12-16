@@ -128,8 +128,9 @@ impl ScrollHost for Host<'_> {
     }
 
     fn start_ticking(&self) {
+        let view_id = self.view.id();
         let view = self.view.clone();
-        self.surface.on_frame(move |surface, now| {
+        self.surface.on_view_frame(view_id, move |surface, now| {
             let host = Host::new(surface, &view);
             if !view.attached() {
                 // Removed: nothing draws it; a later move starts again.

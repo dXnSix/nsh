@@ -115,6 +115,17 @@ impl<M: TextEngine> Core<M> {
                 Request::Instances(id, answer) => answer
                     .borrow_mut()
                     .deliver(sources.map_or_else(Vec::new, |s| s.instances(id))),
+                Request::FactsBatch(ids, answer) => {
+                    let out = ids
+                        .into_iter()
+                        .map(|id| {
+                            let src = sources.and_then(|s| s.source(id));
+                            let insts = sources.map_or_else(Vec::new, |s| s.instances(id));
+                            (id, src, insts)
+                        })
+                        .collect();
+                    answer.borrow_mut().deliver(out);
+                }
                 Request::Props(instance, answer) => answer
                     .borrow_mut()
                     .deliver(sources.map_or_else(Vec::new, |s| s.props(instance))),

@@ -1136,6 +1136,7 @@ impl NshView {
         if self.parent_view().is_some() {
             let mut old_painted = self.painted_subtree();
             let has_natives = self.subtree_has_natives();
+            let mut clipped = self.0.state.borrow().style.overflow_hidden;
             let stamp = next_change_stamp();
             let mut shader_ancestors = Vec::new();
             let mut node = self.0.clone();
@@ -1151,9 +1152,14 @@ impl NshView {
                 let parent = node.parent.borrow().upgrade();
                 match parent {
                     Some(p) => {
-                        if p.state.borrow().shader.is_some() {
+                        let ps = p.state.borrow();
+                        if ps.style.overflow_hidden {
+                            clipped = true;
+                        }
+                        if ps.shader.is_some() {
                             shader_ancestors.push(NshView(p.clone()));
                         }
+                        drop(ps);
                         node = p;
                     }
                     None => break,
@@ -1170,10 +1176,10 @@ impl NshView {
             }
             if let Some(f) = invalidate {
                 // Unclipped hosted items can paint beyond `old_painted`, so
-                // detaching any subtree with hosted items invalidates the
-                // source root whole. Unpainted non-native views need no
-                // detached damage entry at all.
-                if has_natives {
+                // detaching an unclipped subtree with hosted items invalidates
+                // the source root whole. Clipped hosted items stay within
+                // `old_painted` and only need detached-rect damage.
+                if has_natives && (!clipped || old_painted.is_none()) {
                     f(InvalidateTarget::All);
                 } else if let Some(rect) = old_painted {
                     f(InvalidateTarget::DetachedRect(rect));

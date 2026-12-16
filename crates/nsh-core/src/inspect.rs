@@ -391,12 +391,16 @@ pub(crate) enum Request {
     /// The script's: answered by the engine ([`ScriptSources`]).
     Source(NodeId, crate::element::AnswerSlot<Option<DevSource>>),
     Instances(NodeId, crate::element::AnswerSlot<Vec<DevInstance>>),
+    FactsBatch(Vec<NodeId>, crate::element::AnswerSlot<Vec<DevNodeFacts>>),
     Props(u32, crate::element::AnswerSlot<Vec<(String, DevProp)>>),
     HostProps(NodeId, crate::element::AnswerSlot<Vec<(String, DevProp)>>),
     /// The root node of the app's window opened as `id` (`Window.open`),
     /// while it is open.
     Window(String, crate::element::AnswerSlot<Option<NodeId>>),
 }
+
+/// Batched inspection result entry `(id, source, instances)` for [`Request::FactsBatch`].
+pub type DevNodeFacts = (NodeId, Option<DevSource>, Vec<DevInstance>);
 
 impl Request {
     /// Whether the script answers it, not the core's layout.
@@ -405,6 +409,7 @@ impl Request {
             self,
             Request::Source(..)
                 | Request::Instances(..)
+                | Request::FactsBatch(..)
                 | Request::Props(..)
                 | Request::HostProps(..)
         )
