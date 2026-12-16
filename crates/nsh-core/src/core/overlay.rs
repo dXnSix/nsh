@@ -158,6 +158,11 @@ pub(super) fn escape_binding(window: NodeId) -> u32 {
 /// An overlay's own state.
 #[derive(Debug)]
 pub(super) struct OverlayState {
+    /// It holds a drag source's preview (`OverlayProp::DragPreview`):
+    /// hidden unless `drag_shown`, while the source is dragged
+    /// (`drag.rs`).
+    pub(super) drag_preview: bool,
+    pub(super) drag_shown: bool,
     /// How it is placed.
     pub(super) config: OverlayConfig,
     /// A layout node the size of the root view, holding the overlay's as
@@ -192,9 +197,9 @@ pub(super) struct OverlayState {
     /// (or nothing when `Some(None)`) counts as inside alongside the overlay
     /// for `onPressOutside`, instead of the placement anchor.
     pub(super) trigger: Option<Option<NodeId>>,
-    /// Internal (`OverlayProp::StaysOpen`): a press outside leaves it
-    /// open, so a secondary click outside it is not only its.
-    pub(super) stays_open: bool,
+    /// Internal (`OverlayProp::PassSecondaryPress`): a press outside leaves
+    /// it open, so a secondary click outside it is not only its.
+    pub(super) pass_secondary_press: bool,
     /// Internal (`OverlayProp::Passive`): a passive hover overlay whose
     /// `onPressOutside` dismisses it without blocking secondary clicks
     /// underneath (including on its anchor/trigger).
@@ -367,6 +372,8 @@ impl<M: TextEngine> Core<M> {
         self.overlay_state.next_order += 1;
         if let Some(root) = self.nodes[key as usize].root.as_mut() {
             root.overlay = Some(Box::new(OverlayState {
+                drag_preview: false,
+                drag_shown: false,
                 config: OverlayConfig::default(),
                 wrapper,
                 host: None,
@@ -378,7 +385,7 @@ impl<M: TextEngine> Core<M> {
                 platform_room: None,
                 tab_after: None,
                 trigger: None,
-                stays_open: false,
+                pass_secondary_press: false,
                 passive: false,
                 closing: false,
                 escape_only: false,
@@ -753,6 +760,34 @@ impl<M: TextEngine> Core<M> {
         self.layout.remove(state.wrapper);
     }
 
+    /// Shows drag preview overlay `key` (`drag.rs`), or hides it.
+    pub(super) fn set_drag_preview_shown(&mut self, key: Key, shown: bool) {
+        let Some(state) = self.overlay_mut(key) else {
+            return;
+        };
+        if state.drag_shown == shown {
+            return;
+        }
+        state.drag_shown = shown;
+        state.placed = None;
+        self.overlay_state.queued.push(key);
+        self.needs_layout = true;
+    }
+
+    /// The `OverlayProp::DragPreview` mark of overlay `key`.
+    pub(super) fn set_drag_preview_mark(&mut self, key: Key, mark: bool) {
+        let Some(state) = self.overlay_mut(key) else {
+            return;
+        };
+        if state.drag_preview == mark {
+            return;
+        }
+        state.drag_preview = mark;
+        state.placed = None;
+        self.overlay_state.queued.push(key);
+        self.needs_layout = true;
+    }
+
     /// Node `id` is released: the nodes made for its `tooltip` go with it.
     pub(super) fn tooltip_released(&mut self, id: NodeId) {
         if let Some(made) = self.overlay_state.tooltips.remove(&id) {
@@ -927,6 +962,9 @@ impl<M: TextEngine> Core<M> {
                     return false;
                 };
                 if state.config.hint.is_some() && !state.config.open.unwrap_or(state.hint_shown()) {
+                    return false;
+                }
+                if state.drag_preview && !state.drag_shown {
                     return false;
                 }
                 return self.overlay_in_view_live(k);
@@ -1164,6 +1202,13 @@ impl<M: TextEngine> Core<M> {
                 target = None;
             }
         }
+        // A drag preview shows while its source is dragged.
+        if self
+            .overlay(key)
+            .is_some_and(|state| state.drag_preview && !state.drag_shown)
+        {
+            target = None;
+        }
         let target_id = target.map(|h| self.nodes[h as usize].id);
         let Some(state) = self.overlay(key) else {
             return;
@@ -1379,7 +1424,7 @@ impl<M: TextEngine> Core<M> {
                 // tells where it is.
                 watched.push((key, node.id));
                 if node.events.contains(EventKind::PressOutside) && !state.closing {
-                    if !state.stays_open
+                    if !state.pass_secondary_press
                         && !state.passive
                         && let Ok(k) = self.key(host)
                     {
@@ -2283,10 +2328,18 @@ impl<M: TextEngine> Core<M> {
         let Ok(escape) = Keystroke::parse_with("escape", false) else {
             return Vec::new();
         };
+        // A drag and drop going on is cancelled by Escape in its window
+        // (`drag.rs`), as a popup there is.
+        let dragging = self
+            .drag
+            .escape_window()
+            .filter(|w| !self.overlay_state.cancel.contains(w));
         self.overlay_state
             .cancel
             .iter()
-            .filter_map(|&window| {
+            .copied()
+            .chain(dragging)
+            .filter_map(|window| {
                 // The focused content takes Escape itself: no binding above
                 // it in its window.
                 if self.overlay_state.escape_to_focus == Some(window) {
@@ -2467,8 +2520,8 @@ impl<M: TextEngine> Core<M> {
     /// A press outside shown overlay `id` dismisses it exclusively (blocking a
     /// secondary click from also opening a menu underneath): it hears
     /// `onPressOutside`, is not on its way out (`OverlayProp::Closing`), and is
-    /// neither a `Popover` a press outside leaves open
-    /// (`OverlayProp::StaysOpen`) nor a passive hover overlay
+    /// neither a `Popover` or `Menu` a press outside leaves open
+    /// (`OverlayProp::PassSecondaryPress`) nor a passive hover overlay
     /// (`OverlayProp::Passive`). A secondary click that only reached such
     /// overlays still opens its menu.
     #[doc(hidden)]
@@ -2479,7 +2532,7 @@ impl<M: TextEngine> Core<M> {
                 .contains(EventKind::PressOutside)
                 && self
                     .overlay(key)
-                    .is_some_and(|s| !s.stays_open && !s.closing && !s.passive)
+                    .is_some_and(|s| !s.pass_secondary_press && !s.closing && !s.passive)
         })
     }
 

@@ -28,8 +28,8 @@ function environment(invoke = () => undefined, graph = {}) {
 
 /** The locale settings the engine sends, `changes` over Vienna's. */
 const settings = (changes = {}) => ({
-  languages: ["de-AT", "en-US"], timeZone: "Europe/Vienna", hourCycle: "h23", firstDayOfWeek: 1,
-  measurementSystem: "metric", temperatureUnit: "celsius", ...changes,
+  languages: ["de-AT", "en-US"], timeZone: "Europe/Vienna", hourCycle: "h23", shortDatePattern: "dd.MM.yy",
+  firstDayOfWeek: 1, measurementSystem: "metric", temperatureUnit: "celsius", ...changes,
 });
 
 /** What the engine sends (`set_environment` in `src/browser/engine.rs`). */
@@ -104,12 +104,12 @@ test("setTheme and updateTheme hand the theme to the engine and return its diagn
     calls.push([op, args]);
     if (op === 406 && args[0] === 12) throw new TypeError("setTheme: expected a theme document (an object) or null");
     if (op === 406) return [];
-    if (op === 409) return said;
+    if (op === 422) return said;
   });
   assert.deepEqual(env.api.setTheme(document), []);
   assert.deepEqual(env.api.setTheme(null), []);
   assert.deepEqual(env.api.updateTheme(patch), said);
-  assert.deepEqual(calls, [[406, [document]], [406, [null]], [409, [patch]]]);
+  assert.deepEqual(calls, [[406, [document]], [406, [null]], [422, [patch]]]);
   // The core applies them with the turn's ops: what read a token follows
   // once the engine hands the tokens on (`changedTokens`), not before.
   assert.deepEqual(writes, []);
@@ -121,11 +121,11 @@ test("resetTheme hands the names to the engine", () => {
   const calls = [];
   const { env, writes } = environment((op, args) => {
     calls.push([op, args]);
-    if (op === 410 && typeof args[0] === "string") throw new TypeError("resetTheme: expected token names (string[]) or nothing");
+    if (op === 423 && typeof args[0] === "string") throw new TypeError("resetTheme: expected token names (string[]) or nothing");
   });
   assert.equal(env.api.resetTheme(["brand"]), undefined);
   env.api.resetTheme();
-  assert.deepEqual(calls, [[410, [["brand"]]], [410, [undefined]]]);
+  assert.deepEqual(calls, [[423, [["brand"]]], [423, [undefined]]]);
   assert.deepEqual(writes, []);
   assert.throws(() => env.api.resetTheme("brand"), TypeError);
 });
@@ -206,6 +206,34 @@ test("tokens.* reads the token dictionary from the engine", () => {
   assert.deepEqual(calls[4][1], [{ kind: "number" }, null]);
 });
 
+test("setFontScale shows the app's text size at once and hands it to the engine", () => {
+  const calls = [];
+  const { env, writes } = environment((op, args) => calls.push([op, args]));
+  env.update(engine({ fontScale: 1 }));
+  writes.length = 0;
+  env.api.setFontScale(1.3);
+  assert.equal(env.api.fontScale(), 1.3);
+  // The engine widens its f32 back to a JS number. Neither that echo
+  // nor another report should retrigger an effect watching the preset.
+  env.update(engine({ fontScale: Math.fround(1.3) }));
+  env.update(engine({ fontScale: Math.fround(1.3) }));
+  assert.equal(env.api.fontScale(), 1.3);
+  assert.deepEqual(writes, [1.3]);
+  // `"system"` reaches the engine as `null`; its next report carries the
+  // system's text size.
+  env.modules["nsh/device"].setFontScale("system");
+  // Even the same f32 now belongs to the system.
+  env.update(engine({ fontScale: Math.fround(1.3) }));
+  assert.equal(env.api.fontScale(), Math.fround(1.3));
+  env.update(engine({ fontScale: 2 }));
+  assert.equal(env.api.fontScale(), 2);
+  assert.deepEqual(calls, [[410, [1.3]], [410, [null]]]);
+  for (const scale of [0, -1, NaN, Infinity, 1e300, "1.3", null, undefined]) {
+    assert.throws(() => env.api.setFontScale(scale), TypeError, String(scale));
+  }
+  assert.equal(calls.length, 2);
+});
+
 test("the lifecycle is the engine's", () => {
   const { env } = environment();
   // Before the engine reports, the native environment's default.
@@ -279,8 +307,8 @@ test("the locale settings are the engine's", () => {
   // Before the engine reports, the native environment's defaults: en-US's
   // in UTC.
   assert.deepEqual(env.api.localeSettings(), {
-    languages: ["en-US"], timeZone: "UTC", hourCycle: "h12", firstDayOfWeek: 7,
-    measurementSystem: "us", temperatureUnit: "fahrenheit",
+    languages: ["en-US"], timeZone: "UTC", hourCycle: "h12", shortDatePattern: "M/d/yy",
+    firstDayOfWeek: 7, measurementSystem: "us", temperatureUnit: "fahrenheit",
   });
   env.update(engine());
   assert.deepEqual(env.api.localeSettings(), settings());

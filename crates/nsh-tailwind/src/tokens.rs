@@ -11,7 +11,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     BoxShadow,
@@ -222,6 +222,11 @@ impl CubicBezier {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ResolvedTokens {
     values: FxHashMap<Box<str>, Token>,
+    /// The numbers written without a length unit (`1.4286`, not `20px` or
+    /// `1.25rem`): a factor where a length or a factor may go, as a
+    /// `text-<step>--line-height` (a multiple of the size, as in CSS).
+    /// A number set without [`ResolvedTokens::mark_unitless`] is a length.
+    unitless: FxHashSet<Box<str>>,
 }
 
 /// Compatibility type alias for [`ResolvedTokens`].
@@ -235,17 +240,41 @@ impl ResolvedTokens {
 
     /// Creates a token map from an existing map of paths to concrete tokens.
     pub fn from_map(values: FxHashMap<Box<str>, Token>) -> Self {
-        Self { values }
+        Self {
+            values,
+            unitless: FxHashSet::default(),
+        }
     }
 
     /// Inserts or replaces the token at `path`.
     pub fn insert(&mut self, path: impl Into<Box<str>>, value: Token) {
-        self.values.insert(path.into(), value);
+        let path: Box<str> = path.into();
+        self.unitless.remove(path.as_ref());
+        self.values.insert(path, value);
     }
 
     /// Removes the token at `path`, returning its previous value if any.
     pub fn remove(&mut self, path: &str) -> Option<Token> {
+        self.unitless.remove(path);
         self.values.remove(path)
+    }
+
+    /// Marks the number named `name`, after inserting it, as written without
+    /// a length unit (`1.4286`, `calc(1.25 / 0.875)`): where a length or a
+    /// factor may go, it is a factor. For the UI sets that read theme files.
+    #[doc(hidden)]
+    pub fn mark_unitless(&mut self, name: &str) {
+        if matches!(self.values.get(name), Some(Token::Number(_))) {
+            self.unitless.insert(name.into());
+        }
+    }
+
+    /// Whether the number named `name` was written without a length unit
+    /// ([`ResolvedTokens::mark_unitless`]); `false` for a length and for a
+    /// name that is no number. For the UI sets that read theme files.
+    #[doc(hidden)]
+    pub fn is_unitless(&self, name: &str) -> bool {
+        self.unitless.contains(name)
     }
 
     /// The token at `path`, borrowed.
@@ -398,7 +427,9 @@ impl ResolvedTokens {
     pub fn changed_keys(&self, other: &ResolvedTokens) -> Vec<String> {
         let mut changed = Vec::new();
         for (path, value) in &self.values {
-            if other.values.get(path) != Some(value) {
+            if other.values.get(path) != Some(value)
+                || other.unitless.contains(path) != self.unitless.contains(path)
+            {
                 changed.push(path.to_string());
             }
         }
@@ -456,6 +487,11 @@ impl ResolvedTokens {
         let mut out = base.clone();
         for (path, token) in &self.values {
             out.values.insert(path.clone(), token.clone());
+            if self.unitless.contains(path) {
+                out.unitless.insert(path.clone());
+            } else {
+                out.unitless.remove(path);
+            }
         }
         out
     }
@@ -561,5 +597,33 @@ mod resolved_tokens_tests {
             map.get("theme.colors.surfaces.app").map(Token::kind),
             Some(TokenKind::Color)
         );
+    }
+
+    /// A number keeps whether it was written without a unit over and
+    /// under others; `set_number` makes it a length.
+    #[test]
+    fn unitless_numbers_keep_their_kind_over_others() {
+        let mut base = Tokens::default();
+        base.set_number("ratio", 1.5);
+        base.mark_unitless("ratio");
+        base.set_number("length", 20.0);
+        base.set_number("flips", 2.0);
+        base.mark_unitless("flips");
+        base.mark_unitless("missing");
+        assert!(base.is_unitless("ratio"));
+        assert!(!base.is_unitless("length"));
+        assert!(!base.is_unitless("missing"));
+        let mut top = Tokens::default();
+        top.set_number("flips", 24.0);
+        top.set_number("length", 1.25);
+        top.mark_unitless("length");
+        let tokens = top.over(&base);
+        assert!(tokens.is_unitless("ratio"));
+        assert!(tokens.is_unitless("length"));
+        assert!(!tokens.is_unitless("flips"));
+        let mut set = tokens.clone();
+        set.set_number("ratio", 1.5);
+        assert!(!set.is_unitless("ratio"));
+        assert_ne!(set, tokens);
     }
 }

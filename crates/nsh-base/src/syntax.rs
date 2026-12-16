@@ -47,8 +47,10 @@ pub(crate) enum Token {
     Deletion,
     Bold,
     Italic,
-    /// An operator: a keyword when it is a word (Rust's `as`), else
-    /// plain. Settled by its text ([`Token::settle`]).
+    /// An operator that is a word (Rust's `as`, `typeof`): colored as a
+    /// keyword unless the theme's `syntax.operator` sets its own. One that
+    /// is a symbol (`=`) is plain, no token ([`Token::settle`]), so code
+    /// is not split into more spans for it.
     Operator,
     /// A grammar's plain `storage.type`, which some give declarations
     /// and types alike (Rust's `let` and `f32`). Settled by its text.
@@ -117,7 +119,7 @@ impl Token {
         let s = StyleRefinement::default();
         match self {
             Self::Comment => s.text_color(palette.comment).italic(),
-            Self::Keyword => s.text_color(palette.keyword),
+            Self::Keyword | Self::Operator => s.text_color(palette.keyword),
             Self::String => s.text_color(palette.string),
             Self::Number => s.text_color(palette.number),
             Self::Title => s.text_color(palette.title),
@@ -126,7 +128,7 @@ impl Token {
             Self::Deletion => s.text_color(palette.deletion),
             Self::Bold => s.font_weight(FontWeight::BOLD),
             Self::Italic => s.italic(),
-            Self::Operator | Self::Storage => s,
+            Self::Storage => s,
         }
     }
 
@@ -162,7 +164,7 @@ impl Token {
             Self::Operator => text
                 .chars()
                 .all(|c| c.is_ascii_alphabetic())
-                .then_some(Self::Keyword),
+                .then_some(Self::Operator),
             Self::Storage if DECLARING.contains(&text) => Some(Self::Keyword),
             Self::Storage => Some(Self::Built),
             token => Some(token),

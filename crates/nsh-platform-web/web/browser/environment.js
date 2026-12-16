@@ -27,8 +27,8 @@ export function createEnvironment(reactive, invoke, dom) {
     lifecycle: "active", shaders: true, wakeCount: 0,
     network: { online: true, kind: "unknown", expensive: false, constrained: false, cellularData: "unknown" },
     horizontalSizeClass: "compact", verticalSizeClass: "compact",
-    localeSettings: { languages: ["en-US"], timeZone: "UTC", hourCycle: "h12", firstDayOfWeek: 7,
-      measurementSystem: "us", temperatureUnit: "fahrenheit" } };
+    localeSettings: { languages: ["en-US"], timeZone: "UTC", hourCycle: "h12", shortDatePattern: "M/d/yy",
+      firstDayOfWeek: 7, measurementSystem: "us", temperatureUnit: "fahrenheit" } };
   const fields = Object.fromEntries(Object.entries(initial).map(([name, value]) => [name, reactive.signal(value)]));
   // What read the tokens follows them as nsh-js's `env.rs` does: by name.
   // `token("x")` reads `tokens` (a change of most of them, a new theme) and
@@ -112,6 +112,17 @@ export function createEnvironment(reactive, invoke, dom) {
     appearance = scheme;
     fields.colorScheme.set(scheme === "system" ? systemScheme : scheme);
   };
+  // nsh-js's `setFontScale` (`env.rs`), checked as the f32 the core keeps:
+  // shown at once; the engine keeps it over what it reports, and reports
+  // the system's again for "system".
+  let requestedFontScale = null;
+  const setFontScale = scale => {
+    const f32 = typeof scale === "number" ? Math.fround(scale) : NaN;
+    if (scale !== "system" && !(f32 > 0 && f32 < Infinity)) throw new TypeError('setFontScale: expected a finite number above 0 or "system"');
+    requestedFontScale = scale === "system" ? null : scale;
+    if (requestedFontScale !== null && reactive.untracked(fields.fontScale) !== scale) fields.fontScale.set(scale);
+    invoke(410, [requestedFontScale]);
+  };
   // The exports nsh-js's `env.rs` declares for `nsh/device` and
   // `nsh/accessibility` (`DEVICE_EXPORTS`, `ACCESSIBILITY_EXPORTS`), which
   // `nsh` serves too: one object each, so the namespaces the runtime
@@ -128,7 +139,7 @@ export function createEnvironment(reactive, invoke, dom) {
     },
     // What the engine reports; a page has none to report (an empty list).
     reservedRegions: () => fields.reservedRegions(),
-    fontScale: () => fields.fontScale(), pixelRatio: () => fields.pixelRatio(), locale: () => fields.locale(),
+    fontScale: () => fields.fontScale(), setFontScale, pixelRatio: () => fields.pixelRatio(), locale: () => fields.locale(),
     localeSettings: () => fields.localeSettings(), lifecycle: () => fields.lifecycle(), platform,
     shadersAvailable: () => fields.shaders(),
     systemGestureInsets: () => fields.systemGestureInsets(),
@@ -165,8 +176,8 @@ export function createEnvironment(reactive, invoke, dom) {
     // `TypeError`; what read a token follows once the core resolved it
     // (`changedTokens`).
     setTheme: theme => invoke(406, [theme]),
-    updateTheme: patch => invoke(409, [patch]),
-    resetTheme(names) { invoke(410, [names]); },
+    updateTheme: patch => invoke(422, [patch]),
+    resetTheme(names) { invoke(423, [names]); },
     // `tokens` (`env.rs`): the token dictionary, as JSON from the engine, of
     // the scope around what reads it, else the surface's.
     tokens: {
@@ -236,7 +247,13 @@ export function createEnvironment(reactive, invoke, dom) {
       Object.assign(platform, { ...next.platform, version: "0.0", catalyst: false });
       reactive.batch(() => {
         for (const [name, signal] of Object.entries(fields)) {
-          const value = name === "colorScheme" && appearance !== "system" ? appearance : next[name];
+          let value = name === "colorScheme" && appearance !== "system" ? appearance : next[name];
+          // Keep the exact JS preset when the engine echoes its f32.
+          // A different scale (for instance from Rust) still wins.
+          if (name === "fontScale" && requestedFontScale !== null) {
+            if (value === Math.fround(requestedFontScale)) value = requestedFontScale;
+            else requestedFontScale = null;
+          }
           const previous = reactive.untracked(signal);
           // A part is written when it changed: a value, or an object's
           // member (the locale settings' languages: one of them, or their

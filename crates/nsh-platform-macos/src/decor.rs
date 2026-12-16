@@ -182,6 +182,17 @@ impl Decor {
         self.visual.as_ref()?.interactive_glass_content()
     }
 
+    /// A shader draws instead of the children: their container's mask
+    /// hides them ([`hide_children`]), and nothing else may take its place.
+    pub(crate) fn hides_children(&self) -> bool {
+        self.hidden
+    }
+
+    #[cfg(test)]
+    pub(crate) fn picture_layer(&self) -> &CALayer {
+        self.image.as_ref().unwrap().picture.as_deref().unwrap()
+    }
+
     /// The image layer of an image view, made on first use (clipped on its
     /// own, so the view's layer can cast an unclipped shadow), with the
     /// picture layer inside it.
@@ -204,7 +215,7 @@ impl Decor {
     }
 
     /// Shows `image` (natural size `natural` in points), fading in over
-    /// `fade` seconds; an animated image plays its frames, forever.
+    /// `fade` seconds. A finite animation rests on its last frame.
     pub(crate) fn set_image(&mut self, image: Option<(&Picture, (f32, f32))>, fade: f64) {
         self.image.get_or_insert_with(Box::default).contents = image.map(|(d, n)| (d.clone(), n));
         self.image_layer();
@@ -246,8 +257,17 @@ impl Decor {
             // SAFETY: an immutable Core Animation constant.
             animation.setCalculationMode(unsafe { kCAAnimationDiscrete });
             animation.setDuration(decoded.duration);
-            animation.setRepeatCount(f32::INFINITY);
-            animation.setRemovedOnCompletion(false);
+            if decoded.plays == 0 {
+                animation.setRepeatCount(f32::INFINITY);
+            } else {
+                animation.setRepeatCount(decoded.plays as f32);
+                // Leave the last frame on the model layer when Core Animation
+                // removes the animation. Tint masks still use the first frame.
+                quiet(|| {
+                    // SAFETY: each value is a CGImage suitable for layer contents.
+                    unsafe { layer.setContents(values.last().map(|frame| &**frame)) };
+                });
+            }
             layer.addAnimation_forKey(&animation, Some(key));
         }
     }
@@ -599,7 +619,10 @@ impl Decor {
                 self.mask = None;
                 None
             };
-            let mask: Option<&CALayer> = mask.as_deref().map(|m| &**m);
+            // A scroll view's fading edges mask its container in place of
+            // a clip shape, which it never has (it takes one radius).
+            let fade = container.and_then(|_| crate::scroll::fade_mask(s));
+            let mask: Option<&CALayer> = mask.as_deref().map(|m| &**m).or(fade.as_deref());
             set_clip_mask(cl, mask, self.hidden && container.is_some());
         }
 

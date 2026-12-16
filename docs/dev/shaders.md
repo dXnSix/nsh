@@ -133,7 +133,9 @@ downlevel limits backend by backend (Linux: GL, then the primary ones; Windows: 
 once; Android: the primary ones and GL at once, then GL alone; elsewhere the primary ones and GL at once; no setting chooses one) and keeps the first whose device opens, so
 an adapter that refuses its device gives the next backend its turn; on Windows a software adapter (Direct3D 12's
 WARP, its only one on Haswell's integrated GPUs and in many virtual machines) is tried only from the last entry, where
-a hardware Vulkan or GL adapter sorts ahead of it (`takes`); on Android a Vulkan adapter whose driver is known to crash the app is passed over for OpenGL ES (`takes`); where none opens it is `None` and shader views show their background and children. Uncaptured device errors are warnings, never panics.
+a hardware Vulkan or GL adapter sorts ahead of it (`takes`); on Android a Vulkan adapter whose driver is known to crash the app (`broken_vulkan`) or crashed inside Vulkan on a previous launch (`VulkanGuard`, persisted in `files/nsh/vulkan-guard.json`) is passed over for OpenGL ES (`takes`); where none opens it is `None` and shader views show their background and children. Uncaptured device errors are warnings, never panics.
+
+On Android, `VulkanGuard` records the GPU + driver + `Build.FINGERPRINT` in `files/nsh/vulkan-guard.json` before opening a Vulkan device and removes that trial marker once the first 3 Vulkan frames complete cleanly (removing the file as well when no drivers are blocked). Normal launches therefore perform no `ActivityManager` IPC and never wait before opening a renderer. Only when a previous launch died before completing those 3 frames does the next launch inspect `ActivityManager.getHistoricalProcessExitReasons` off the UI thread on Android 11+: on Android 12+ (API 31+), the driver is added to the local blocklist when the previous process exited with `REASON_CRASH_NATIVE` and its protobuf tombstone's crashing thread includes `libvulkan.so`, `vulkan.*.so` or `libvulkan_*.so` (or the trace was omitted/truncated; confirmed non-Vulkan native crashes, LMK kills, user swipes, Java crashes and ANRs do not block Vulkan); on Android 11 (API 30, no native tombstone), any `REASON_CRASH_NATIVE` blocks it; on Android 10 and below (no `ApplicationExitInfo`), dying before the first 3 completed frames blocks it. When `Build.FINGERPRINT` changes after an OS update, older blocklist entries are pruned so Vulkan is tried again.
 
 Neither opening the device nor compiling a pipeline happens on the main thread, where each took tens of
 milliseconds (opening the device about 60 ms on a Mac, a pipeline 7–16 ms):
@@ -177,8 +179,10 @@ pass between them.
   size (`shader_surfaces.rs`), tagged sRGB, instead of reading pixels back: `surface()` is the frame to show, which the
   backend sets as its layer's `contents`, and the window server matches its colours to the display on the GPU. A
   surface the window server still uses is not rendered into again (`IOSurfaceIsInUse`); with none free the frame is
-  skipped. `frame()` stays empty; `set_input_from_frame` copies the frame shown on the GPU (a transition that starts
-  over a running one). Where the device is not Metal's, frames are read back.
+  skipped. A resized view keeps showing its previous size's IOSurface until the new size collects a frame (matching the
+  Windows shared-texture path and read-back frames), so live resizes do not clear the layer while the new size renders.
+  `frame()` stays empty; `set_input_from_frame` copies the frame shown on the GPU (a transition that starts over a
+  running one). Where the device is not Metal's, frames are read back.
 - **Frames on shared textures (Windows).** Where the renderer is on Direct3D 12, the backend calls `show_on_surfaces(true)`: a view renders into one of
   three Direct3D 12 textures of its frame's size (`shader_surfaces_windows.rs`, in a shared heap, simultaneous access,
   wrapped for wgpu with `wgpu-hal`'s `texture_from_raw`) instead of reading pixels back. `surface()` gives the

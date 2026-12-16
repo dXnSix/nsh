@@ -41,8 +41,12 @@ use crate::{
 
 /// What the engine thread sends the main thread.
 enum Message {
-    Batch(MountBatch),
-    Error(String),
+    // The app's text size travels with the batch that uses it. Never
+    // write it into the environment reported back to the engine.
+    Batch(MountBatch, Option<f32>),
+    /// An app error, as text, and whether the app did not start
+    /// ([`nsh_engine::AppErrorKind::Load`]).
+    Error(String, bool),
     Frame,
     HotUpdateFailed,
     /// The engine laid a root out at this size ([`MountSink::resized`],
@@ -104,12 +108,31 @@ impl Sink {
 }
 
 impl MountSink for Sink {
+    /// Tab follows the tree, not the paint order `zIndex` changes (#6276).
+    fn needs_tree_order_on_restack(&self) -> bool {
+        true
+    }
+
     fn submit(&self, batch: MountBatch) {
-        self.send(Message::Batch(batch));
+        self.send(Message::Batch(batch, None));
+    }
+
+    fn submit_with_app_environment(
+        &self,
+        batch: MountBatch,
+        app: &nsh_engine::HostEnvironment,
+        _height: Option<Option<Points>>,
+    ) {
+        self.send(Message::Batch(batch, app.font_scale));
     }
 
     fn report_error(&self, message: &str) {
-        self.send(Message::Error(message.to_owned()));
+        self.send(Message::Error(message.to_owned(), false));
+    }
+
+    fn report(&self, error: &nsh_engine::AppError) {
+        let load = error.kind == nsh_engine::AppErrorKind::Load;
+        self.send(Message::Error(error.to_string(), load));
     }
 
     fn request_frame(&self) {
@@ -416,9 +439,15 @@ pub(crate) struct Surface {
     whole_change: Cell<u64>,
     /// The environment the engine was last told about.
     pub(crate) environment: Cell<Environment>,
+    /// The app's override for platform-drawn labels in this batch.
+    app_font_scale: Cell<Option<f32>>,
     /// The app's appearance (`nsh.json`, `setColorScheme`): the color
     /// scheme is the system's resolved with it ([`crate::system`]).
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
+    /// The embedding app's light or dark mode
+    /// ([`crate::AppView::set_appearance`]), which stands in for the
+    /// system's (`None`: the system's).
+    pub(crate) host_dark: Cell<Option<bool>>,
     /// The embedding app's locale and text size, standing in for the
     /// system's ([`crate::AppView::set_locale`], `set_font_scale`).
     pub(crate) host_environment: Cell<nsh_core::platform::HostEnvironment>,
@@ -465,6 +494,9 @@ pub(crate) struct Surface {
     key_time: Cell<f64>,
     epoch: std::time::Instant,
     on_error: RefCell<Option<ErrorHandler>>,
+    /// What a packaged app does when its bundle fails to load
+    /// ([`Surface::set_load_failed`]).
+    on_load_failed: RefCell<Option<ErrorHandler>>,
     on_hot_update_failed: RefCell<Option<Box<dyn Fn()>>>,
     /// The GPU device shader views render with, opened when the first
     /// shader is mounted. Only the current request's receiver can deliver.
@@ -485,6 +517,8 @@ pub(crate) struct Surface {
     pub(crate) asset_base: RefCell<Option<crate::image::AssetBase>>,
     /// The engine's sounds and players ([`crate::audio`]).
     pub(crate) audio: crate::audio::Speaker,
+    /// System Media Transport Controls ([`crate::media_session`]).
+    pub(crate) media_session: crate::media_session::Session,
     /// The disk cache of downloaded images ([`crate::image::set_disk_cache`]).
     pub(crate) image_cache: RefCell<Option<nsh_core::image::DiskCache>>,
     /// The roots the app's `<Image>` files are read under
@@ -580,7 +614,9 @@ impl Surface {
             damage: Damage::new_full(ROOT_ID),
             whole_change: Cell::new(0),
             environment: Cell::new(environment),
+            app_font_scale: Cell::default(),
             appearance: Cell::default(),
+            host_dark: Cell::new(None),
             host_environment: Cell::default(),
             host_tokens: RefCell::new(None),
             js_frame: Cell::new(false),
@@ -601,6 +637,7 @@ impl Surface {
             key_time: Cell::new(f64::MIN),
             epoch: std::time::Instant::now(),
             on_error: RefCell::new(None),
+            on_load_failed: RefCell::new(None),
             on_hot_update_failed: RefCell::new(None),
             shader_device: RefCell::default(),
             gpu: RefCell::default(),
@@ -609,6 +646,7 @@ impl Surface {
             backdrop_places: RefCell::default(),
             asset_base: RefCell::new(None),
             audio: Default::default(),
+            media_session: Default::default(),
             image_cache: RefCell::new(None),
             media_files: RefCell::default(),
             native: Default::default(),
@@ -1026,6 +1064,7 @@ impl Surface {
         self.native.clear();
         crate::gpu_view::clear(self);
         crate::system::clear(self);
+        self.media_session.clear();
         *self.anim.borrow_mut() = UiAnimation::default();
         self.nav.borrow_mut().reset();
         crate::canvas::cancel_offscreen(self.key);
@@ -1106,6 +1145,11 @@ impl Surface {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn retry_state_for_test(&self) -> (u8, bool) {
+        (self.retry_count.get(), self.retry_armed.get())
+    }
+
     /// The view of node `id`.
     pub(crate) fn view(&self, id: NodeId) -> Option<NshView> {
         self.views.get(id)
@@ -1117,10 +1161,24 @@ impl Surface {
         *self.on_error.borrow_mut() = Some(f);
     }
 
+    /// Runs `f` when the app's bundle fails to load: no JS of it runs, so
+    /// nothing will open its windows ([`crate::app::run_app`] reports it and
+    /// quits rather than leave a process with no window).
+    pub(crate) fn set_load_failed(&self, f: ErrorHandler) {
+        *self.on_load_failed.borrow_mut() = Some(f);
+    }
+
     /// Runs `f` when a hot update could not be applied in place.
     #[cfg(feature = "dev")]
     pub(crate) fn set_hot_update_failed(&self, f: impl Fn() + 'static) {
         *self.on_hot_update_failed.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// The text size the app is showing, including its own override.
+    pub(crate) fn font_scale(&self) -> f32 {
+        self.app_font_scale
+            .get()
+            .unwrap_or_else(|| self.environment.get().font_scale)
     }
 
     /// Updates the environment and tells the engine.
@@ -1133,6 +1191,22 @@ impl Surface {
         }
     }
 
+    /// The size and scale of the window the app shows: its primary window's,
+    /// else this surface's ([`Self::window_environment`]).
+    fn app_window(&self) -> (Size<Points>, f32) {
+        crate::app_window::primary(self).unwrap_or_else(|| {
+            let s = self.root.state();
+            (s.frame.size, self.scale.get())
+        })
+    }
+
+    /// The scale the app sees as `pixelRatio()`: its primary window's, not
+    /// the hidden host window's, which sits on whichever monitor it was
+    /// made on.
+    pub(crate) fn app_scale(&self) -> f32 {
+        self.app_window().1
+    }
+
     /// Tells the engine the window size and scale the app sees
     /// (`windowSize()`, `pixelRatio()`, the size classes): its primary
     /// window's, the first of its own windows still open
@@ -1142,10 +1216,7 @@ impl Surface {
     /// the app's layout at the host's size whatever the user does with the
     /// window they see.
     pub(crate) fn window_environment(&self) {
-        let (size, scale) = crate::app_window::primary(self).unwrap_or_else(|| {
-            let s = self.root.state();
-            (s.frame.size, self.scale.get())
-        });
+        let (size, scale) = self.app_window();
         let mut env = self.environment.get();
         if env.window == size && env.pixel_ratio == scale {
             return;
@@ -1181,7 +1252,12 @@ impl Surface {
             s.frame.size.width.0 = width;
             s.frame.size.height.0 = height;
         }
-        crate::shader::resized(&self.root);
+        if scale_changed {
+            crate::shader::scale_changed(&self.root);
+            crate::gpu_view::scale_changed(self);
+        } else {
+            crate::shader::resized(&self.root);
+        }
         self.control(|c| c.resize(Size::new(Points(width), Points(height))));
         self.window_environment();
         crate::navigation::surface_resized(self, width, height);
@@ -1479,10 +1555,14 @@ impl Surface {
         let result = {
             self.painting.set(true);
             let _guard = PaintingGuard(&self.painting);
-            let result = crate::render::frame(self);
+            let mut result = crate::render::frame(self);
             // Lifted overlays that changed with the rest of the tree: their
             // popup windows draw them (each deferred on its own).
-            crate::popup::paint(self);
+            if result != crate::render::FrameResult::Retry
+                && crate::popup::paint(self, Some(self.hwnd()))
+            {
+                result = crate::render::FrameResult::Retry;
+            }
             result
         };
         let hwnd = self.hwnd();
@@ -1717,17 +1797,21 @@ impl Surface {
     /// Handles what the engine sent; true when it applied a batch.
     fn handle(self: &Rc<Self>, message: Message) -> bool {
         match message {
-            Message::Batch(batch) => {
+            Message::Batch(batch, scale) => {
+                self.app_font_scale.set(scale);
                 self.apply(&batch);
                 return true;
             }
-            Message::Error(message) => {
+            Message::Error(message, load) => {
                 log::error!("{message}");
                 #[cfg(feature = "dev")]
                 if let Some(model) = &*self.test_model.borrow() {
                     model.error(message.to_string());
                 }
                 if let Some(f) = &*self.on_error.borrow() {
+                    f(&message);
+                }
+                if load && let Some(f) = &*self.on_load_failed.borrow() {
                     f(&message);
                 }
             }
@@ -1756,14 +1840,16 @@ impl Surface {
             self.anim.borrow_mut().tick(now);
         }
         crate::access::prepare(batch);
-        // The toasts' and the badge's COM calls to the shell may pump the
-        // thread's messages (a tick, a deadline's timer, which write the
-        // animated values): they run once the batch is applied, the mounter
-        // free.
+        // The toasts', the badge's and SMTC's COM / WinRT calls to the shell
+        // may pump the thread's messages (a tick, a deadline's timer, which
+        // write the animated values): they run once the batch is applied, the
+        // mounter free.
         let mut notifications = Vec::new();
+        let mut media_sessions = Vec::new();
         let mut touched_windows: Vec<NodeId> = Vec::new();
         let mut touched_nodes: Vec<NodeId> = Vec::new();
         let mut global_visual = false;
+        self.mounter.borrow_mut().begin_batch();
         for item in &batch.items {
             let (targets, is_global) = nsh_core::runtime::design::batch_item_targets(item);
             global_visual |= is_global;
@@ -1795,6 +1881,14 @@ impl Surface {
                 notifications.push(command);
                 continue;
             }
+            if let MountItem::Command {
+                command: Command::MediaSession(command),
+                ..
+            } = item
+            {
+                media_sessions.push(command);
+                continue;
+            }
             if !matches!(
                 item,
                 MountItem::Animation(_) | MountItem::AnimationBindings { .. }
@@ -1811,6 +1905,7 @@ impl Surface {
                         ..
                     }
                 ) {
+                    self.mounter.borrow_mut().flush_unparents();
                     self.anim.borrow_mut().write(&self.mounter.borrow());
                 }
                 self.mounter.borrow_mut().apply(self, item);
@@ -1851,6 +1946,9 @@ impl Surface {
         crate::box_none::batch_applied(self);
         for command in notifications {
             crate::notifications::command(self, command);
+        }
+        for command in media_sessions {
+            crate::media_session::command(self, command);
         }
     }
 
@@ -2747,6 +2845,30 @@ mod tests {
         assert_eq!(message_age(5, u32::MAX - 4), 10.0);
         // A message stamped a tick after the count was read is not weeks old.
         assert_eq!(message_age(1_000, 1_002), 0.0);
+    }
+
+    /// Only an app that did not start ([`nsh_engine::AppErrorKind::Load`])
+    /// runs the load-failure handler: an exception in a callback leaves the
+    /// app running.
+    #[test]
+    fn only_a_load_error_runs_the_load_failure_handler() {
+        let surface = Surface::new(Environment::default());
+        let failed = Rc::new(RefCell::new(Vec::<String>::new()));
+        let seen = failed.clone();
+        surface.set_load_failed(Box::new(move |message| {
+            seen.borrow_mut().push(message.to_owned())
+        }));
+        surface.handle(Message::Error("in a callback".into(), false));
+        assert!(failed.borrow().is_empty());
+        surface.handle(Message::Error(
+            "Could not find export 'clone' in module 'nsh:rt'".into(),
+            true,
+        ));
+        assert_eq!(
+            *failed.borrow(),
+            ["Could not find export 'clone' in module 'nsh:rt'"]
+        );
+        surface.stop();
     }
 
     /// A key message's time lands on the clock the touches use

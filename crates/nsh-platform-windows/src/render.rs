@@ -33,14 +33,12 @@
 //! pushed again). Without a composition, `realize` is one test of an
 //! `Option`: the frame is the one swap chain, as before.
 
+mod corner_clip;
 mod motion_cache;
 
 use std::{cell::RefCell, rc::Rc};
 
-use nsh_core::{
-    BlendMode, Bounds, Color, Points, ViewKind,
-    geometry::{Point, Size},
-};
+use nsh_core::{BlendMode, Bounds, Color, CornerRadii, Points, Size, ViewKind};
 use rustc_hash::FxHashMap;
 use windows::{
     Win32::{
@@ -48,18 +46,17 @@ use windows::{
         Graphics::{
             Direct2D::{
                 Common::{
-                    D2D_POINT_2U, D2D_RECT_F, D2D_RECT_U, D2D_SIZE_F, D2D_SIZE_U,
-                    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
-                    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
+                    D2D_POINT_2U, D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE,
+                    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
                 },
-                D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
-                D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
+                D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
                 D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
                 D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1,
                 D2D1_LAYER_OPTIONS1_IGNORE_ALPHA, D2D1_LAYER_OPTIONS1_INITIALIZE_FROM_BACKGROUND,
                 D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_MAP_OPTIONS_READ,
-                D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1Bitmap1, ID2D1Brush,
-                ID2D1DeviceContext, ID2D1Geometry, ID2D1Image, ID2D1SolidColorBrush,
+                D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext, ID2D1Geometry,
+                ID2D1Image, ID2D1SolidColorBrush,
             },
             DirectWrite::IDWriteRenderingParams,
             Dxgi::{
@@ -388,7 +385,7 @@ impl<'a> DrawCx<'a> {
         item: &Rc<dyn Hosted>,
         m: Mat4,
         size: (f32, f32),
-        radii: [f32; 4],
+        radii: CornerRadii,
         clips: bool,
     ) {
         let Some(at) = self.placement_within(m, size, radii, clips) else {
@@ -411,7 +408,7 @@ impl<'a> DrawCx<'a> {
 
     /// Where something of `size` points with `radii`, at `m`, goes in the
     /// window (pixels), or `None` when it is empty or clipped away.
-    fn placement(&self, m: Mat4, size: (f32, f32), radii: [f32; 4]) -> Option<Placement> {
+    fn placement(&self, m: Mat4, size: (f32, f32), radii: CornerRadii) -> Option<Placement> {
         self.placement_within(m, size, radii, true)
     }
 
@@ -423,7 +420,7 @@ impl<'a> DrawCx<'a> {
         &self,
         m: Mat4,
         size: (f32, f32),
-        radii: [f32; 4],
+        radii: CornerRadii,
         own_box: bool,
     ) -> Option<Placement> {
         let s = self.scale;
@@ -466,7 +463,8 @@ impl<'a> DrawCx<'a> {
             matrix,
             size: (size_px.0.max(0), size_px.1.max(0)),
             clip,
-            radii: radii.map(|r| r * s),
+            radii: radii.to_array().map(|r| r.0 * s),
+            continuous: radii.continuous,
             alpha: self.alpha,
             scale: self.scale,
         })
@@ -575,6 +573,20 @@ impl<'a> DrawCx<'a> {
         if let Some(split) = &mut self.split {
             split.pending = true;
         }
+    }
+
+    /// Device-pixel offset for reusable solid fills. A faded brush or a
+    /// non-translation needs the original vector path.
+    pub(crate) fn fill_phase(&self) -> Option<(f32, f32)> {
+        if self.fade != 1.0 || !self.transform.is_pure_translation() {
+            return None;
+        }
+        let phase = |v: f32| {
+            let px = v * self.scale;
+            px - px.floor()
+        };
+        let [x, y, ..] = self.transform.m[3];
+        Some((phase(x), phase(y)))
     }
 
     /// The pass's solid brush, set to `color` (faded by the view's
@@ -785,7 +797,9 @@ impl<'a> DrawCx<'a> {
                 rect,
                 world_bounds,
             });
-        } else if let Some(g) = self.rounded_geometry(crate::geom::rect(x, y, w, h), [0.0; 4]) {
+        } else if let Some(g) =
+            self.rounded_geometry(crate::geom::rect(x, y, w, h), CornerRadii::default())
+        {
             self.push_clip_geometry(&g, rect_f(x, y, w, h));
         } else {
             self.push_opacity(1.0);
@@ -794,19 +808,19 @@ impl<'a> DrawCx<'a> {
 
     /// Clips what follows to the rounded rectangle `rect` with `radii`
     /// (clockwise from the top left).
-    pub(crate) fn push_clip_rounded(&mut self, rect: Bounds<Points>, radii: [f32; 4]) {
+    pub(crate) fn push_clip_rounded(&mut self, rect: Bounds<Points>, radii: CornerRadii) {
         self.clip_rounded(rect, radii, true);
     }
 
     /// [`Self::push_clip_rounded`] for content without text
     /// ([`Self::push_clip_shapes`]).
-    pub(crate) fn push_clip_rounded_shapes(&mut self, rect: Bounds<Points>, radii: [f32; 4]) {
+    pub(crate) fn push_clip_rounded_shapes(&mut self, rect: Bounds<Points>, radii: CornerRadii) {
         self.clip_rounded(rect, radii, false);
     }
 
     /// [`Self::push_clip_rounded`], `text` as in [`Self::push_clip_shapes`].
-    fn clip_rounded(&mut self, rect: Bounds<Points>, radii: [f32; 4], text: bool) {
-        if radii.iter().all(|r| *r <= 0.0) {
+    fn clip_rounded(&mut self, rect: Bounds<Points>, radii: CornerRadii, text: bool) {
+        if radii.is_zero() {
             return self.push_clip_rect(
                 rect.origin.x.0,
                 rect.origin.y.0,
@@ -853,7 +867,7 @@ impl<'a> DrawCx<'a> {
     pub(crate) fn rounded_geometry(
         &self,
         rect: Bounds<Points>,
-        radii: [f32; 4],
+        radii: CornerRadii,
     ) -> Option<ID2D1Geometry> {
         rounded_geometry(self.gfx, rect, radii)
     }
@@ -868,15 +882,32 @@ const GEOMETRY_EVICT_PROBES: usize = 4;
 /// Deterministic non-zero xorshift32 seed for bounded cache eviction.
 const GEOMETRY_CACHE_RNG_SEED: u32 = 0x9E37_79B9;
 
+/// All coordinates are local to the view. A translated card reuses
+/// its clip and rings, even when its brushes or opacity change.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct GeometryKey {
+    size: [u32; 2],
+    radii: [u32; 4],
+    continuous: bool,
+    kind: GeometryKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum GeometryKind {
+    Box { x: u32, y: u32 },
+    Border { widths: [u32; 4] },
+    Outline { width: u32, offset: u32 },
+}
+
 struct GeometryEntry {
-    key: [u32; 8],
+    key: GeometryKey,
     geometry: ID2D1Geometry,
     used: bool,
 }
 
 struct GeometryCache {
     generation: u64,
-    index: FxHashMap<[u32; 8], usize>,
+    index: FxHashMap<GeometryKey, usize>,
     entries: Vec<GeometryEntry>,
     rng: u32,
     #[cfg(test)]
@@ -913,7 +944,7 @@ impl GeometryCache {
         (x as usize) % self.entries.len()
     }
 
-    fn get(&mut self, generation: u64, key: &[u32; 8]) -> Option<ID2D1Geometry> {
+    fn get(&mut self, generation: u64, key: &GeometryKey) -> Option<ID2D1Geometry> {
         if self.generation != generation {
             self.clear_entries();
             self.generation = generation;
@@ -935,7 +966,7 @@ impl GeometryCache {
         }
     }
 
-    fn insert(&mut self, generation: u64, key: [u32; 8], geometry: ID2D1Geometry) {
+    fn insert(&mut self, generation: u64, key: GeometryKey, geometry: ID2D1Geometry) {
         if self.generation != generation {
             self.clear_entries();
             self.generation = generation;
@@ -1034,59 +1065,26 @@ fn norm_bits(v: f32) -> u32 {
 
 fn build_rounded_geometry(
     gfx: &Gfx,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r: [f32; 4],
+    rect: Bounds<Points>,
+    radii: CornerRadii,
 ) -> Option<ID2D1Geometry> {
-    if r[0] == r[1] && r[1] == r[2] && r[2] == r[3] {
+    if let Some(radius) = crate::decor::uniform_radius(radii) {
         let rr = D2D1_ROUNDED_RECT {
-            rect: rect_f(x, y, w, h),
-            radiusX: r[0],
-            radiusY: r[0],
+            rect: rect_f(
+                rect.origin.x.0,
+                rect.origin.y.0,
+                rect.size.width.0,
+                rect.size.height.0,
+            ),
+            radiusX: radius,
+            radiusY: radius,
         };
         // SAFETY: COM calls on the live factory.
         unsafe { gfx.factory.CreateRoundedRectangleGeometry(&rr) }
             .ok()
             .and_then(|g| g.cast().ok())
     } else {
-        // SAFETY: COM calls on live objects; the sink is closed before use.
-        unsafe {
-            let path = gfx.factory.CreatePathGeometry().ok()?;
-            let sink = path.Open().ok()?;
-            let p = |px: f32, py: f32| windows_numerics::Vector2 { X: px, Y: py };
-            let arc = |to: windows_numerics::Vector2, radius: f32| D2D1_ARC_SEGMENT {
-                point: to,
-                size: D2D_SIZE_F {
-                    width: radius,
-                    height: radius,
-                },
-                rotationAngle: 0.0,
-                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                arcSize: D2D1_ARC_SIZE_SMALL,
-            };
-            sink.BeginFigure(p(x + r[0], y), D2D1_FIGURE_BEGIN_FILLED);
-            sink.AddLine(p(x + w - r[1], y));
-            if r[1] > 0.0 {
-                sink.AddArc(&arc(p(x + w, y + r[1]), r[1]));
-            }
-            sink.AddLine(p(x + w, y + h - r[2]));
-            if r[2] > 0.0 {
-                sink.AddArc(&arc(p(x + w - r[2], y + h), r[2]));
-            }
-            sink.AddLine(p(x + r[3], y + h));
-            if r[3] > 0.0 {
-                sink.AddArc(&arc(p(x, y + h - r[3]), r[3]));
-            }
-            sink.AddLine(p(x, y + r[0]));
-            if r[0] > 0.0 {
-                sink.AddArc(&arc(p(x + r[0], y), r[0]));
-            }
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            sink.Close().ok()?;
-            path.cast().ok()
-        }
+        crate::decor::rounded_path(&gfx.factory, rect, radii).ok()
     }
 }
 
@@ -1101,39 +1099,42 @@ pub(crate) fn draw_into_for_test(
 }
 
 /// The rounded rectangle `rect` with corner radii clockwise from the top
-/// left (fitted to the box as CSS fits them, [`crate::geom::fit_radii`]), as
+/// left (fitted to the box as CSS fits them, [`CornerRadii::fit`]), as
 /// a geometry.
 pub(crate) fn rounded_geometry(
     gfx: &Gfx,
     rect: Bounds<Points>,
-    radii: [f32; 4],
+    radii: CornerRadii,
 ) -> Option<ID2D1Geometry> {
-    let Bounds {
-        origin: Point {
-            x: Points(x),
-            y: Points(y),
-        },
-        size: Size {
-            width: Points(w),
-            height: Points(h),
-        },
-    } = rect;
-    let r = crate::geom::fit_radii(w, h, radii);
-    let key = [
-        norm_bits(x),
-        norm_bits(y),
-        norm_bits(w),
-        norm_bits(h),
-        norm_bits(r[0]),
-        norm_bits(r[1]),
-        norm_bits(r[2]),
-        norm_bits(r[3]),
-    ];
+    let radii = radii.fit(rect.size);
+    let kind = GeometryKind::Box {
+        x: norm_bits(rect.origin.x.0),
+        y: norm_bits(rect.origin.y.0),
+    };
+    cached_geometry(rect.size, radii, kind, || {
+        build_rounded_geometry(gfx, rect, radii)
+    })
+}
+
+/// The same bounded, device-scoped cache holds single outlines and rings.
+/// Build the path outside the borrow, and never cache a failed allocation.
+pub(crate) fn cached_geometry(
+    size: Size<Points>,
+    radii: CornerRadii,
+    kind: GeometryKind,
+    make: impl FnOnce() -> Option<ID2D1Geometry>,
+) -> Option<ID2D1Geometry> {
+    let key = GeometryKey {
+        size: [norm_bits(size.width.0), norm_bits(size.height.0)],
+        radii: radii.to_array().map(|r| norm_bits(r.0)),
+        continuous: radii.continuous,
+        kind,
+    };
     let generation = crate::gfx::generation();
     if let Some(cached) = ROUNDED_GEOMETRIES.with(|cell| cell.borrow_mut().get(generation, &key)) {
         return Some(cached);
     }
-    let geometry = build_rounded_geometry(gfx, x, y, w, h, r)?;
+    let geometry = make()?;
     ROUNDED_GEOMETRIES.with(|cell| {
         cell.borrow_mut().insert(generation, key, geometry.clone());
     });
@@ -1279,11 +1280,12 @@ fn draw_view_inner(
     // alpha fades all the view draws, and what overflows its box is cut.
     if let Some((brush, size)) = &mask {
         let (w, h) = (size.width.0, size.height.0);
-        let geometry = cx.rounded_geometry(crate::geom::rect(0.0, 0.0, w, h), [0.0; 4]);
+        let geometry =
+            cx.rounded_geometry(crate::geom::rect(0.0, 0.0, w, h), CornerRadii::default());
         cx.push_mask(brush, geometry, rect_f(0.0, 0.0, w, h));
     }
     if let Some((rect, radii)) = clip_path {
-        cx.push_clip_rounded(rect, radii.to_array().map(|r| r.0));
+        cx.push_clip_rounded(rect, radii);
     }
     let (alpha, fade) = (cx.alpha, cx.fade);
     cx.alpha *= opacity;
@@ -1403,7 +1405,8 @@ fn own_area(state: &ViewState) -> D2D_RECT_F {
         left: -o,
         top: -o,
         right: w + o,
-        bottom: h + o,
+        // Underlines moved below the descenders reach under the frame.
+        bottom: h + o + crate::text::underline_overflow(state),
     };
     for native in &state.natives {
         let r = native.rect;
@@ -1454,7 +1457,7 @@ pub(crate) fn drawn_area(view: &NshView) -> Option<D2D_RECT_F> {
         left: -o,
         top: -o,
         right: w + o,
-        bottom: h + o,
+        bottom: h + o + crate::text::underline_overflow(&state),
     };
     // A mask cuts what overflows the box, as a clip does.
     if state.clips() || crate::decor::masked(&state) {
@@ -1543,13 +1546,25 @@ pub(super) fn draw_content_inner(
     // Most views (boxes, rows) have no content of their own: no clip for it.
     let content =
         paint_own && (state.text.is_some() || state.image.is_some() || state.canvas.is_some());
+    if clip
+        && !content
+        && state.style.continuous_corners
+        && corner_clip::draw_panel(cx, view, &state, world)
+    {
+        if paint_own && !external_frame {
+            crate::decor::draw_border(cx, &state);
+        }
+        return;
+    }
     if clip {
         // The children are clipped even when nothing of the view draws.
         cx.push_clip_rounded(crate::geom::rect(0.0, 0.0, w, h), state.radii());
     } else if content {
         // The view's own content stays inside it, as a UIKit view's drawing
         // stays in its backing store.
-        cx.push_clip_rect(0.0, 0.0, w, h);
+        // Underlines moved below the descenders may reach under it.
+        let below = crate::text::underline_overflow(&state);
+        cx.push_clip_rect(0.0, 0.0, w, h + below);
     }
     if content {
         crate::text::draw(cx, &state);
@@ -1585,7 +1600,7 @@ pub(super) fn draw_content_inner(
                 if s.clips() {
                     (s.radii(), true)
                 } else {
-                    ([0.0; 4], false)
+                    (CornerRadii::default(), false)
                 }
             };
             cx.compose(
@@ -1633,10 +1648,36 @@ pub(super) fn draw_content_inner(
 }
 
 /// Draws the children of `view` (drawn at `world`); each leaves itself
-/// out when it is out of sight ([`draw_view`]).
+/// out when it is out of sight ([`draw_view`]). A scroll view's content
+/// fades at its fading edges ([`crate::scroll::content_fade`]), its
+/// built-in bar does not: the mask is pushed around the content only,
+/// inside the view's own `maskImage` when it has one.
 fn draw_children(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
+    let fade = {
+        let state = view.state();
+        crate::scroll::content_fade(&state)
+            .map(|fade| (fade, (state.frame.size.width.0, state.frame.size.height.0)))
+    };
+    let brush = fade
+        .as_ref()
+        .and_then(|(fade, _)| crate::decor::fade_brush(cx, fade));
+    // Whether the fade's layer is open: around each run of content, closed
+    // before chrome pinned over the viewport so it draws in order, unfaded.
+    let mut fading = false;
     view.with_children(|children| {
         for child in children {
+            if let (Some(brush), Some((_, (w, h)))) = (&brush, &fade) {
+                let chrome = crate::scroll::pinned_to_viewport(&view.state(), child.id());
+                if chrome && fading {
+                    cx.set_transform(world);
+                    cx.pop();
+                    fading = false;
+                } else if !chrome && !fading {
+                    cx.set_transform(world);
+                    cx.push_mask(brush, None, rect_f(0.0, 0.0, *w, *h));
+                    fading = true;
+                }
+            }
             let place = {
                 let s = child.state();
                 // An overlay shown beyond its root view is its popup
@@ -1653,6 +1694,10 @@ fn draw_children(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
             draw_view(cx, child, world, place);
         }
     });
+    if fading {
+        cx.set_transform(world);
+        cx.pop();
+    }
 }
 
 /// Most pixels along a side of a 3D-transformed view's bitmap.
@@ -1778,7 +1823,7 @@ pub(crate) fn draw_offscreen(
         unsafe {
             dc.SetTarget(target);
             dc.SetDpi(96.0 * scale, 96.0 * scale);
-            dc.SetTextRenderingParams(crate::text::rendering_params(params_hwnd).as_ref());
+            dc.SetTextRenderingParams(crate::text::rendering_params(params_hwnd, scale).as_ref());
             dc.BeginDraw();
             dc.SetTransform(&Matrix3x2::identity());
             dc.Clear(Some(&color_f(Color::TRANSPARENT)));
@@ -2929,7 +2974,7 @@ impl<'a> DrawSession<'a> {
         let opaque = unsafe {
             dc.SetTarget(target);
             dc.SetDpi(96.0 * scale, 96.0 * scale);
-            dc.SetTextRenderingParams(crate::text::rendering_params(hwnd).as_ref());
+            dc.SetTextRenderingParams(crate::text::rendering_params(hwnd, scale).as_ref());
             dc.BeginDraw();
             dc.SetTransform(&Matrix3x2::identity());
             if let Some(bg) = clear {
@@ -2993,6 +3038,9 @@ pub(crate) struct PopupFrame<'a> {
     /// Where the view's frame starts in the window, in points from its top
     /// left: the room left for what it draws outside its frame.
     pub(crate) inset: (f32, f32),
+    /// Host window currently painting this popup, if any, so device-lost
+    /// recovery feeds into that host's bounded retry schedule.
+    pub(crate) origin_hwnd: Option<windows::Win32::Foundation::HWND>,
 }
 
 /// What became of a popup's frame ([`popup_frame`]).
@@ -3003,7 +3051,10 @@ pub(crate) enum PopupDrawn {
     /// The swap chain has no room yet: it asks for `WM_NSH_PAINT` once it
     /// has, as the main window's ([`frame`]).
     Deferred,
-    /// Nothing was presented (no device, a lost one, a failed call): the
+    /// The graphics device was lost and torn down; callers should abort the
+    /// current popup pass and schedule a bounded retry.
+    DeviceLost,
+    /// Nothing was presented (no device or a non-device-lost error): the
     /// next frame tries again.
     Failed,
 }
@@ -3022,6 +3073,7 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
         size,
         scale,
         inset,
+        origin_hwnd,
     } = frame;
     let Ok(gfx) = gfx::get() else {
         return PopupDrawn::Failed;
@@ -3034,6 +3086,10 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
             Ok(s) => *swap = Some(s),
             Err(err) => {
                 log::error!("cannot create an overlay window's swap chain: {err}");
+                if is_device_lost(&err) {
+                    device_lost(surface, origin_hwnd);
+                    return PopupDrawn::DeviceLost;
+                }
                 return PopupDrawn::Failed;
             }
         }
@@ -3047,6 +3103,10 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
     if let Err(err) = chain.resize(&gfx, size) {
         log::error!("cannot resize an overlay window's swap chain: {err}");
         *swap = None;
+        if is_device_lost(&err) {
+            device_lost(surface, origin_hwnd);
+            return PopupDrawn::DeviceLost;
+        }
         return PopupDrawn::Failed;
     }
     if (target_scale.replace(scale) - scale).abs() > f32::EPSILON {
@@ -3056,6 +3116,11 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
         Ok(t) => t,
         Err(err) => {
             log::error!("cannot get an overlay window's back buffer: {err}");
+            if is_device_lost(&err) {
+                *swap = None;
+                device_lost(surface, origin_hwnd);
+                return PopupDrawn::DeviceLost;
+            }
             return PopupDrawn::Failed;
         }
     };
@@ -3078,15 +3143,19 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
             }
             Err(err) => {
                 log::warn!("present failed: {err}");
-                *swap = None;
-                device_lost(surface, None);
-                PopupDrawn::Failed
+                if is_device_lost(&err) {
+                    *swap = None;
+                    device_lost(surface, origin_hwnd);
+                    PopupDrawn::DeviceLost
+                } else {
+                    PopupDrawn::Failed
+                }
             }
         },
-        Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
+        Err(err) if is_device_lost(&err) => {
             *swap = None;
-            device_lost(surface, None);
-            PopupDrawn::Failed
+            device_lost(surface, origin_hwnd);
+            PopupDrawn::DeviceLost
         }
         Err(err) => {
             log::error!("drawing an overlay's window failed: {err}");
@@ -3601,12 +3670,13 @@ fn draw_picture_tile(
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::{BoxShadow, Edges, Effects, NodeId, TransformKind};
+    use nsh_core::{BoxShadow, Edges, Effects, NodeId, Point, TransformKind};
 
     use super::*;
     use crate::geom::rect;
 
     mod capture;
+    mod corners;
 
     thread_local! {
         /// How many views the passes on this thread drew ([`draw_content`]).
@@ -4224,6 +4294,86 @@ mod tests {
         );
         assert!(px(98)[1] > 240, "clear at the end: {:?}", px(98));
         assert_eq!(px(110), [255; 3], "the overflowing child is cut");
+    }
+
+    /// A scroll view's fading edges fade its content at the end with
+    /// content beyond it, not at the end it has reached, and leave the
+    /// built-in bar (pinned over the viewport) as it is.
+    #[test]
+    fn fading_edges_fade_the_content_and_not_the_pinned_bar() {
+        let Ok(gfx) = gfx::get() else {
+            // No Direct3D device, not even WARP.
+            return;
+        };
+        let size = (60, 100);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        surface.root.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+        let scroller = view(
+            Some(&surface.root),
+            2,
+            ViewKind::Scroll,
+            rect(0.0, 0.0, 60.0, 100.0),
+        );
+        crate::scroll::config(&surface, &scroller, false, false, false, false);
+        crate::scroll::content(
+            &surface,
+            &scroller,
+            nsh_core::Size::new(Points(60.0), Points(300.0)),
+        );
+        let content = view(
+            Some(&scroller),
+            4,
+            ViewKind::View,
+            rect(0.0, 0.0, 40.0, 300.0),
+        );
+        content.state_mut().style.background_color = Color::rgba(255, 0, 0, 255);
+        let bar = view(
+            Some(&scroller),
+            6,
+            ViewKind::View,
+            rect(40.0, 0.0, 20.0, 100.0),
+        );
+        bar.state_mut().style.background_color = Color::rgba(0, 0, 255, 255);
+        let behavior = nsh_core::ScrollBehavior {
+            fading_edge: nsh_core::FadingEdge::both(Points(20.0)),
+            ..Default::default()
+        };
+        crate::scroll::behavior(&surface, &scroller, &behavior);
+        let mut pinned = nsh_core::StickyCell::default();
+        pinned.cell = 6;
+        pinned.pinned = true;
+        crate::scroll::sticky(&surface, &scroller, vec![pinned]);
+
+        let into = target(&gfx, size);
+        draw_into(&surface, &gfx, &into, 1.0, false, None, None, None).unwrap();
+        let pixels = read(&gfx, &into, size);
+        // BGRA over white: red keeps a low green channel, faded red a high one.
+        let px = |x: u32, y: u32| {
+            let i = ((y * size.0 + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        assert!(
+            px(20, 1)[1] < 16,
+            "nothing above: the top is not faded: {:?}",
+            px(20, 1)
+        );
+        assert!(
+            px(20, 50)[1] < 16,
+            "the middle is not faded: {:?}",
+            px(20, 50)
+        );
+        assert!(
+            px(20, 99)[1] > 200,
+            "content below: the bottom fades: {:?}",
+            px(20, 99)
+        );
+        assert!(
+            (64..192).contains(&px(20, 90)[1]),
+            "half way into the fade: {:?}",
+            px(20, 90)
+        );
+        assert_eq!(px(50, 99), [255, 0, 0], "the pinned bar is not faded");
     }
 
     /// Damage that meets a parent's own decoration repaints it and the
@@ -6229,11 +6379,16 @@ mod tests {
         };
         clear_geometry_cache();
         let box_rect = rect(0.0, 0.0, 120.0, 40.0);
-        let a = rounded_geometry(&gfx, box_rect, [8.0; 4]).unwrap();
-        let b = rounded_geometry(&gfx, box_rect, [8.0; 4]).unwrap();
+        let a = rounded_geometry(&gfx, box_rect, CornerRadii::all(Points(8.0))).unwrap();
+        let b = rounded_geometry(&gfx, box_rect, CornerRadii::all(Points(8.0))).unwrap();
         assert_eq!(a.as_raw(), b.as_raw());
         assert_eq!(rounded_geometry_cache_len(), 1);
-        let c = rounded_geometry(&gfx, box_rect, [8.0, 4.0, 8.0, 4.0]).unwrap();
+        let c = rounded_geometry(
+            &gfx,
+            box_rect,
+            CornerRadii::circular([8.0, 4.0, 8.0, 4.0].map(Points).into()),
+        )
+        .unwrap();
         assert_ne!(a.as_raw(), c.as_raw());
         assert_eq!(rounded_geometry_cache_len(), 2);
         gfx::lost();
@@ -6248,8 +6403,13 @@ mod tests {
         let Ok(gfx) = gfx::get() else {
             return;
         };
-        let shapes: Vec<(Bounds<Points>, [f32; 4])> = (0..=MAX_GEOMETRY_CACHE)
-            .map(|i| (rect(0.0, 0.0, 80.0 + i as f32, 32.0), [8.0; 4]))
+        let shapes: Vec<(Bounds<Points>, CornerRadii)> = (0..=MAX_GEOMETRY_CACHE)
+            .map(|i| {
+                (
+                    rect(0.0, 0.0, 80.0 + i as f32, 32.0),
+                    CornerRadii::all(Points(8.0)),
+                )
+            })
             .collect();
         clear_geometry_cache();
         // Warmup round fills cache to capacity.
@@ -6278,7 +6438,7 @@ mod tests {
     /// Microbenchmark comparing the bounded rounded-rectangle `ID2D1Geometry`
     /// cache across steady-state 256 shapes, cycling 513 shapes
     /// (`MAX_GEOMETRY_CACHE + 1`), hot+cold mixed workloads, and uncached
-    /// creation for both uniform-radius and mixed-radius boxes.
+    /// creation for uniform, mixed and continuous corners.
     #[test]
     #[ignore = "microbenchmark; run with cargo test --release -p nsh-platform-windows --lib bench_rounded_geometry_cache_256_vs_513_cycle -- --ignored --nocapture"]
     fn bench_rounded_geometry_cache_256_vs_513_cycle() {
@@ -6288,30 +6448,31 @@ mod tests {
             return;
         };
 
-        let make_shapes = |count: usize, mixed: bool| -> Vec<(Bounds<Points>, [f32; 4])> {
+        let make_shapes = |count: usize, radii: CornerRadii| -> Vec<_> {
             (0..count)
                 .map(|i| {
                     let w = 80.0 + (i as f32) * 0.5;
                     let h = 28.0 + ((i % 37) as f32);
-                    let radii = if mixed {
-                        [8.0, 4.0, 12.0, 6.0]
-                    } else {
-                        [8.0; 4]
-                    };
                     (rect(0.0, 0.0, w, h), radii)
                 })
                 .collect()
         };
 
         const ROUNDS: usize = 50;
-
-        for (label, mixed) in [
-            ("uniform_radii (CreateRoundedRectangleGeometry)", false),
-            ("mixed_radii (CreatePathGeometry)", true),
+        let uniform = CornerRadii::all(Points(8.0));
+        let mixed = CornerRadii::circular([8.0, 4.0, 12.0, 6.0].map(Points).into());
+        let smooth = CornerRadii {
+            continuous: true,
+            ..uniform
+        };
+        for (label, radii) in [
+            ("uniform_radii (CreateRoundedRectangleGeometry)", uniform),
+            ("mixed_radii (CreatePathGeometry)", mixed),
+            ("continuous (CreatePathGeometry)", smooth),
         ] {
             eprintln!("\n=== Rounded Geometry Benchmark: {label} ===");
 
-            let shapes_256 = make_shapes(256, mixed);
+            let shapes_256 = make_shapes(256, radii);
             clear_geometry_cache();
             for &(b, r) in &shapes_256 {
                 black_box(rounded_geometry(&gfx, b, r).unwrap());
@@ -6334,7 +6495,7 @@ mod tests {
                 rounded_geometry_cache_len(),
             );
 
-            let shapes_513 = make_shapes(MAX_GEOMETRY_CACHE + 1, mixed);
+            let shapes_513 = make_shapes(MAX_GEOMETRY_CACHE + 1, radii);
             clear_geometry_cache();
             for &(b, r) in &shapes_513 {
                 black_box(rounded_geometry(&gfx, b, r).unwrap());
@@ -6357,7 +6518,7 @@ mod tests {
                 rounded_geometry_cache_len(),
             );
 
-            let hot_128 = make_shapes(128, mixed);
+            let hot_128 = make_shapes(128, radii);
             clear_geometry_cache();
             for &(b, r) in &hot_128 {
                 black_box(rounded_geometry(&gfx, b, r).unwrap());
@@ -6371,13 +6532,8 @@ mod tests {
                 }
                 for _ in 0..64 {
                     let b = rect(0.0, 0.0, 100.0 + (cold_id as f32) * 0.25, 32.0);
-                    let r = if mixed {
-                        [8.0, 4.0, 12.0, 6.0]
-                    } else {
-                        [8.0; 4]
-                    };
                     cold_id += 1;
-                    black_box(rounded_geometry(&gfx, b, r).unwrap());
+                    black_box(rounded_geometry(&gfx, b, radii).unwrap());
                 }
             }
             let elapsed_mix = t2.elapsed();
@@ -6394,18 +6550,7 @@ mod tests {
             let t3 = Instant::now();
             for _ in 0..ROUNDS {
                 for &(b, radii) in &shapes_513 {
-                    let r = crate::geom::fit_radii(b.size.width.0, b.size.height.0, radii);
-                    black_box(
-                        build_rounded_geometry(
-                            &gfx,
-                            b.origin.x.0,
-                            b.origin.y.0,
-                            b.size.width.0,
-                            b.size.height.0,
-                            r,
-                        )
-                        .unwrap(),
-                    );
+                    black_box(build_rounded_geometry(&gfx, b, radii.fit(b.size)).unwrap());
                 }
             }
             let elapsed_uncached = t3.elapsed();
@@ -6750,7 +6895,7 @@ mod tests {
     }
 
     fn cleartype_enabled_on_host() -> bool {
-        crate::text::rendering_params(Default::default())
+        crate::text::rendering_params(Default::default(), 1.0)
             // SAFETY: COM call on live rendering params.
             .is_some_and(|p| unsafe {
                 use windows::Win32::Graphics::DirectWrite::{
@@ -7511,6 +7656,54 @@ mod tests {
         assert_eq!(motion_cache_bytes_for_test(), 0);
         crate::text_input::removed(&surface, &pane);
         clear_motion_caches();
+    }
+
+    /// A field's `selectionColor` fills its selection as the other
+    /// platforms draw it: `#2563eb33` is 20% of that blue over the white
+    /// behind the field (`#d3e0fb`), not the blue made opaque.
+    #[test]
+    fn an_input_selection_is_its_color_over_the_backdrop() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let size = (240, 60);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        surface.root.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+        let field = view(
+            Some(&surface.root),
+            2,
+            ViewKind::Input,
+            rect(10.0, 10.0, 200.0, 30.0),
+        );
+        crate::text_input::create(&surface, &field);
+        let mut cfg = nsh_core::InputConfig::default();
+        cfg.style.color = Color::rgba(20, 20, 20, 255);
+        cfg.selection_color = Some(Color::from_srgb_u32(0x2563_eb33));
+        cfg.editable = true;
+        crate::text_input::config(&surface, &field, &cfg);
+        crate::text_input::value(&field, "WWWWWWWW", 1);
+        crate::text_input::focus(&field);
+        crate::text_input::window_focus(&surface, true);
+        crate::text_input::set_selection(&field, 0, 8);
+        let back = opaque_target(&gfx, size);
+        // The first pass lays the text out.
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        let pixels = read_opaque(&gfx, &back, size);
+        let count = |[r, g, b]: [u8; 3]| {
+            pixels
+                .chunks(4)
+                .filter(|p| p[2].abs_diff(r) <= 2 && p[1].abs_diff(g) <= 2 && p[0].abs_diff(b) <= 2)
+                .count()
+        };
+        let highlight = count([0xd3, 0xe0, 0xfb]);
+        assert!(
+            highlight > 100,
+            "the selection's 20% blue: {highlight} pixels"
+        );
+        assert_eq!(count([0x25, 0x63, 0xeb]), 0, "the blue made opaque");
+        crate::text_input::removed(&surface, &field);
     }
 
     #[test]

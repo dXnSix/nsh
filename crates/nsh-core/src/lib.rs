@@ -22,6 +22,7 @@ pub use nsh_tailwind::color;
 mod core;
 pub(crate) use nsh_tailwind::css;
 pub mod desktop;
+pub mod drag;
 pub(crate) use nsh_tailwind::effects;
 pub mod element;
 pub mod fake;
@@ -47,6 +48,7 @@ pub mod list_diff;
 pub mod log_file;
 pub(crate) use nsh_tailwind::lru;
 pub mod main_thread;
+pub mod media_session;
 pub mod mobile;
 mod mount;
 pub mod navigation;
@@ -68,6 +70,7 @@ pub mod scroll;
 pub mod selection;
 pub mod shader;
 pub use nsh_tailwind::shape;
+pub mod share_text;
 pub mod single_instance;
 pub mod storage;
 pub(crate) use nsh_tailwind::style;
@@ -117,21 +120,22 @@ pub mod webview;
 // The derive macros name `::nsh_core`, also in this crate's own tests.
 extern crate self as nsh_core;
 
+#[doc(hidden)]
+pub use drag::{CanDrop, DragEvent, DragValue};
 /// The image header reader's slot (`imagesize`), which a web runtime fills
 /// from a gate of its own.
 #[doc(hidden)]
 pub use image::header as image_header;
-#[doc(hidden)]
 pub use ops::{Template, TemplateProp};
 /// The values registered native components take and emit (props, events,
 /// command arguments): JSON.
 pub use serde_json::Value as JsonValue;
-#[doc(hidden)]
-pub use text::ApproxPrepared;
 /// The WOFF and WOFF2 decoder's slot, which a web runtime fills from a gate
 /// of its own.
 #[doc(hidden)]
 pub use text::woff;
+#[doc(hidden)]
+pub use text::{ApproxPrepared, TextLineBoundary, TextLineBreak};
 
 pub use crate::{
     app_dirs::{cache_dir, data_dir},
@@ -143,12 +147,13 @@ pub use crate::{
     effects::{
         BackdropMaterial, BlendMode, BoxShadow, ClipInset, ColorStop, Cursor, Effects, Filter,
         Glass, GlassEffect, Gradient, GradientKind, GradientSize, KeyframeAnimation, Keyframes,
-        MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, Outline,
-        Transition, TransitionProps, WindowsBackdrop, WindowsBackdropMaterial, blur_radius,
-        compose_color_matrices,
+        MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState,
+        MacOsViewProps, Outline, Transition, TransitionProps, WindowsBackdrop,
+        WindowsBackdropMaterial, WindowsViewProps, blur_radius, compose_color_matrices,
     },
     geometry::{Bounds, Corners, Edges, Point, Points, Size},
     image::ImageData,
+    input::FocusDirection,
     keyboard::{KeyCapture, KeyEvent},
     mount::{
         AudioSession, ImageOptions, InputConfig, ModalConfig, MountBatch, MountItem,
@@ -156,20 +161,20 @@ pub use crate::{
         VideoProps, ViewKind, WebProps,
     },
     ops::{
-        AlertDialogRequest, AutoCapitalize, AutoFill, BackPhase, BackProgressEvent, CellSlot,
-        CoalescedSample, Command, ContextMenuEvent, DialogButton, DialogButtonStyle, DialogInput,
-        EditAction, EventKind, EventMask, EventPayload, FileContents, FpsMode, Haptic,
-        HapticImpact, HapticNotification, HeaderItem, HeaderItemContent, HeaderSlot,
-        HeaderSystemItem, HeaderTitleAlign, IMAGE_SCALES, ImageProp, ImageScales, ImageSource,
-        KeyboardAppearance, KeyboardDismissMode, KeyboardTaps, KeyboardType, ListAlignment,
-        ListContentStyle, ListViewport, ModalAnimation, ModalPresentation, ModalProp, MouseButton,
-        MouseEvent, NativeProp, NodeId, Op, OverlayProp, PasteBehavior, PasteEvent, PastedFile,
-        PayloadValue, PinchEvent, PinchPhase, PointerType, PressEvent, Prop, ROOT_ID, ResizeMode,
-        ReturnKeyType, RevealOptions, ScreenAnimation, ScreenProp, ScrollAlignment, ScrollProp,
-        ScrollbarSetting, SheetDetent, SnapAlignment, StatusBarConfig, StatusBarSetting,
-        StatusBarStyle, SubmitBehavior, Tag, TextDrop, TouchEvent, TouchPhase, TouchPoint,
-        TransitionFallback, Viewability, WebElement, WebInput, WebKey, WebLoad, WebSource,
-        WheelDelta, WheelEvent, dialog_default_button,
+        AlertDialogRequest, AutoCapitalize, AutoFill, AuxClickButton, AuxClickEvent, BackPhase,
+        BackProgressEvent, CellSlot, CoalescedSample, Command, ContextMenuEvent, DialogButton,
+        DialogButtonStyle, DialogInput, EditAction, EventKind, EventMask, EventPayload, FadingEdge,
+        FileContents, FpsMode, Haptic, HapticImpact, HapticNotification, HeaderItem,
+        HeaderItemContent, HeaderSlot, HeaderSystemItem, HeaderTitleAlign, IMAGE_SCALES, ImageProp,
+        ImageScales, ImageSource, KeyboardAppearance, KeyboardDismissMode, KeyboardTaps,
+        KeyboardType, ListAlignment, ListContentStyle, ListViewport, ModalAnimation,
+        ModalPresentation, ModalProp, MouseButton, MouseEvent, NativeProp, NodeId, Op, OverlayProp,
+        PasteBehavior, PasteEvent, PastedFile, PayloadValue, PinchEvent, PinchPhase, PointerType,
+        PressEvent, Prop, ROOT_ID, ResizeMode, ReturnKeyType, RevealOptions, ScreenAnimation,
+        ScreenProp, ScrollAlignment, ScrollProp, ScrollbarSetting, SheetDetent, SnapAlignment,
+        StatusBarConfig, StatusBarSetting, StatusBarStyle, SubmitBehavior, Tag, TextDrop,
+        TouchEvent, TouchPhase, TouchPoint, TransitionFallback, Viewability, WebElement, WebInput,
+        WebKey, WebLoad, WebSource, WheelDelta, WheelEvent, dialog_default_button,
     },
     props::{
         Accessibility, AccessibilityActionDef, AccessibilityCurrent, AccessibilityProp,
@@ -179,13 +184,13 @@ pub use crate::{
         ViewProps,
     },
     style::{
-        BorderStyle, Borders, Color, CornerRadii, DecorationStyle, Display, EllipsizeMode, EnvVar,
-        FamilyName, FontFamily, FontFeatureSettings, FontSmoothing, FontVariant, GridTemplateValue,
-        ImageRendering, LineHeight, ObjectPosition, PaintStyle, PositionAxis, PropertyValue, Style,
-        StyleDecl, StyleError, StyleKey, StylePatch, StyleValue, SvgPaint, TextAlign, TextBoxEdge,
-        TextBoxTrim, TextDecoration, TextShadow, TextStyle, TextTransform, TransformOrigin,
-        TransformProperty, VerticalAlign, ViewStyle, css_font_families, font_families,
-        for_each_font_family,
+        BorderStyle, Borders, Color, CornerRadii, DecorationDashes, DecorationStyle, Display,
+        EllipsizeMode, EnvVar, FamilyName, FontFamily, FontFeatureSettings, FontSmoothing,
+        FontVariant, GridTemplateValue, ImageRendering, LineHeight, ObjectPosition, PaintStyle,
+        PositionAxis, PropertyValue, Style, StyleDecl, StyleError, StyleKey, StylePatch,
+        StyleValue, SvgPaint, TextAlign, TextBoxEdge, TextBoxTrim, TextDecoration, TextShadow,
+        TextStyle, TextTransform, TransformOrigin, TransformProperty, VerticalAlign, ViewStyle,
+        css_font_families, decoration_strokes, font_families, for_each_font_family,
     },
     text::{
         ATTACHMENT_CHAR, Affinity, ApproxTextEngine, AttachmentAlignments, AttachmentCopyText,

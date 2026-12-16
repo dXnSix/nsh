@@ -377,7 +377,7 @@ Rust 中；TSX 传入 props、接收事件。类型不对的 prop（`u32` 类型
 得到什么：返回 `()` 的得到 `void`，没有回复（TSX 调用后继续往下执行）；返回 `Result<(), E>` 的得到 `Promise<void>`，遇到 `Err`
 时以其消息 reject（调用与 UI 的修改一起运行，那时 TSX 的调用已经返回，所以由 Promise 带回错误；没人 await 或 catch 的会记录为
 [未处理的 rejection](./dev-server-and-debugging.md#日志)）；返回值的得到 `Promise<T>`。参数和返回值的类型来自签名：数字、
-字符串、`Option`、`Vec`、你的 `#[derive(JsObject)]` 结构体和 `#[derive(PropEnum)]` 枚举、你的类的实例，以及 TSX 函数
+字符串、`Option`、`Vec`、以字符串为键的映射（`BTreeMap<String, V>` 或 `HashMap<String, V>`，即 `Record<string, V>`）、你的 `#[derive(JsObject)]` 结构体和 `#[derive(PropEnum)]` 枚举、你的类的实例，以及 TSX 函数
 （`Callback<A, R>`：Rust 在调用中或任务中立即调用它，或之后用 `post` 和 `call_async` 调用；`Callback<f64>` 在 TS 中是
 `(value: number) => void`，`#[args(balance)] listener: Callback<f64>` 给参数命名，得到 `(balance: number) => void`），以及 Rust
 原样保留的任意 TSX 对象（`JsHandle`，TS 中是 `object`：存进字段或映射，按身份比较，交还给 TSX 时仍是同一个对象），以及你的类本身

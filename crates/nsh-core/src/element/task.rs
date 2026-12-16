@@ -62,6 +62,16 @@ impl Wake for TaskWaker {
 
 /// What a component or a task asks of the platform, applied by the core.
 pub(crate) enum Action {
+    /// About a frame of a drag and drop (its session): `core/drag.rs`.
+    DragTick(u64),
+    /// A drop destination's JS `canDrop` answered for a drag (its
+    /// session): whether it takes the value.
+    DropAnswer {
+        session: u64,
+        target: NodeId,
+        ask: u32,
+        takes: bool,
+    },
     Command(NodeId, Command),
     /// The keyboard focus back to node `to` as `from` closes, unless the
     /// commit it goes out with moves it anywhere out of `from`
@@ -177,6 +187,8 @@ pub(crate) enum Action {
     },
     /// A notification's request ([`crate::notifications`]).
     Notification(NotificationAction),
+    /// A media session update ([`crate::media_session`]).
+    MediaSession(MediaSessionRequest),
     /// Reads whether the app launches at login (`None`) or turns it on
     /// (`Some(true)`) or off; whether it is on after it, or why it could
     /// not be read or changed, resolves the slot.
@@ -206,6 +218,9 @@ pub(crate) enum Action {
     /// ([`crate::single_instance::SecondInstance`]) resolves the slot, those
     /// that came before first.
     NextSecondInstance(AnswerSlot<crate::single_instance::SecondInstance>),
+    /// The next text another app shared to the app ([`crate::share_text`])
+    /// resolves the slot, those that came before first.
+    NextOpenText(AnswerSlot<crate::share_text::SharedText>),
     /// The next address move the app did not make
     /// ([`crate::url_scheme::AppUrlChange`]) resolves the slot.
     NextAppUrlChange(AnswerSlot<crate::url_scheme::AppUrlChange>),
@@ -286,6 +301,9 @@ pub(crate) enum Action {
     /// Shows the app in a language whatever the user's (`None`: the
     /// user's again).
     Locale(Option<crate::platform::Locale>),
+    /// Shows the app's text at a size of its own whatever the user's
+    /// (`None`: the user's again).
+    FontScale(Option<f32>),
     /// Draws the scroll views' bars with the built-in bar the source makes
     /// of the theme, or (no theme) with the platform's indicator.
     BuiltInScrollbars(super::ScrollbarSource, Option<super::AnyValue>),
@@ -366,6 +384,25 @@ pub(crate) enum NotificationAction {
     SetBadge(u32),
     /// The id of the next notification pressed resolves the slot.
     NextPress(AnswerSlot<String>),
+}
+
+/// What the app asks of the system's media controls ([`Action::MediaSession`]).
+pub(crate) enum MediaSessionRequest {
+    /// Sets or clears track metadata.
+    SetMetadata(Option<crate::media_session::MediaMetadata>),
+    /// Sets the playback state.
+    SetPlaybackState(crate::media_session::MediaSessionPlaybackState),
+    /// Sets or clears a transport action handler.
+    SetAction {
+        action: crate::media_session::MediaSessionAction,
+        id: u64,
+        handler: Option<Rc<dyn Fn()>>,
+    },
+    /// Clears `action` only when its current registration id is `id`.
+    ClearActionIf {
+        action: crate::media_session::MediaSessionAction,
+        id: u64,
+    },
 }
 
 /// A request on local paths waiting for the platform's answer
@@ -1154,14 +1191,17 @@ pub(crate) fn act_after(
 ) -> Task<()> {
     let weak = Rc::downgrade(executor);
     let acting = weak.clone();
-    // From now, not from when the task is first polled.
-    let at = crate::time::now() + delay;
+    // From now, not from when the task is first polled. A duration no
+    // instant of this platform can hold never comes due.
+    let at = crate::time::now().checked_add(delay);
     let id = executor.spawn(
         host,
         Box::pin(async move {
-            super::timer_until(at).await;
-            if let Some(executor) = acting.upgrade() {
-                executor.act(action);
+            if let Some(at) = at {
+                super::timer_until(at).await;
+                if let Some(executor) = acting.upgrade() {
+                    executor.act(action);
+                }
             }
         }),
     );
@@ -1270,5 +1310,22 @@ mod tests {
         // Subsequent lookups reuse the cached handle.
         assert!(executor.runtime().is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn act_after_an_unrepresentable_deadline_does_not_panic_or_fire() {
+        let executor = Rc::new(Executor::default());
+        for delay in [
+            Duration::MAX,
+            Duration::try_from_secs_f64(1e22 / 1000.0).unwrap(),
+        ] {
+            let task = act_after(&executor, 0, delay, Action::SharedSettled(1));
+            assert!(executor.poll_ready(), "delay={delay:?}");
+            assert!(executor.take_actions().is_empty(), "delay={delay:?}");
+            if delay == Duration::MAX {
+                assert_eq!(executor.next_timer(), None);
+            }
+            drop(task);
+        }
     }
 }

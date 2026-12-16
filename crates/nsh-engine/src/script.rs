@@ -19,6 +19,8 @@ pub(crate) struct SystemConfig {
     pub(crate) extensions: crate::ExtensionStates,
     /// The core's address, which every VM reads (`UrlScheme.url()`).
     pub(crate) app_url: nsh_core::url_scheme::AppUrlCell,
+    /// The core's media session snapshot (`MediaSession`).
+    pub(crate) media_session: nsh_core::media_session::MediaSessionCell,
     pub(crate) data_dir: Option<std::path::PathBuf>,
     /// Where the app's bundled (`asset:/…`) files are on disk: a packaged
     /// desktop app's own, beside the running runner. Read by QuickJS's
@@ -228,6 +230,30 @@ mod imp {
             sink: Rc<dyn MountSink>,
             system: super::SystemConfig,
         ) -> Option<(Script, u128)> {
+            // A signed package whose requirements this host does not meet
+            // (a Rust nshm it does not link, or links at an incompatible or
+            // older version, a runtime part it was built without) runs none
+            // of its code: it would fail to link, or show nothing where
+            // those components go.
+            if let Some(requirements) = &bundle.requirements
+                && let Err(unmet) = crate::host_profile(ui_sets).check(requirements)
+            {
+                let name = bundle.package.as_ref().map_or_else(String::new, |p| {
+                    format!("package {} build {}: ", p.id, p.build)
+                });
+                let message = format!("{name}{unmet}");
+                log::error!("{message}");
+                let error = AppError::new(AppErrorKind::Load, &message)
+                    .with_package(bundle.package.clone());
+                // The launcher checks the same requirements with the profile
+                // of these UI sets, so a package on trial lands here only
+                // when an embedder runs other sets than it launched with.
+                if let Some(trial) = &bundle.trial {
+                    trial.failed(&error);
+                }
+                sink.report(&error);
+                return None;
+            }
             let options = HostOptions {
                 limits,
                 harden: bundle.policy.harden,
@@ -256,6 +282,7 @@ mod imp {
             host.set_filesystem(system.filesystem);
             host.set_updater(system.updater);
             host.set_app_url(system.app_url);
+            host.set_media_session(system.media_session);
             host.set_system_wake(system.wake);
             host.set_host_bridge(system.host);
             host.set_lazy_rows(system.lazy_rows);
@@ -496,16 +523,16 @@ mod imp {
             }
         }
 
-        pub(crate) fn has_ops(&self) -> bool {
-            self.host.has_ops() || self.exit_requested.get()
-        }
-
         pub(crate) fn run_posted(&self) {
             self.host.run_posted();
         }
 
         pub(crate) fn has_posted(&self) -> bool {
             self.host.has_posted()
+        }
+
+        pub(crate) fn has_pending_ops(&self) -> bool {
+            self.host.has_pending_ops() || self.exit_requested.get()
         }
 
         pub(crate) fn next_timer(&self) -> Option<Instant> {
@@ -712,15 +739,15 @@ mod stub {
             match *self {}
         }
 
-        pub(crate) fn has_ops(&self) -> bool {
-            match *self {}
-        }
-
         pub(crate) fn run_posted(&self) {
             match *self {}
         }
 
         pub(crate) fn has_posted(&self) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn has_pending_ops(&self) -> bool {
             match *self {}
         }
 

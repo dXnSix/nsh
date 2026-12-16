@@ -115,6 +115,20 @@ impl Out {
     pub(crate) fn animation(&mut self, id: u32, prop: &str, value: &str) {
         self.item("a").num(id).str(prop).str(value).end();
     }
+
+    /// A view's bound opacity and transform handed to the compositor:
+    /// `["w", id, start, ms, keyframes]`, sampled from `start` (the frame
+    /// time, ms) for `ms`; `ms` 0 cancels it.
+    pub(crate) fn handoff(&mut self, id: u32, start: f64, ms: f64, keyframes: &str) {
+        self.item("w").num(id).num(start).num(ms);
+        self.s.push(',');
+        self.s.push_str(if keyframes.is_empty() {
+            "null"
+        } else {
+            keyframes
+        });
+        self.end();
+    }
 }
 
 /// New classes a view may define before its styles get rules of their own,
@@ -467,7 +481,7 @@ fn push_events(s: &mut String, events: EventMask) {
     s.push(']');
 }
 
-fn push_str(out: &mut String, v: &str) {
+pub(crate) fn push_str(out: &mut String, v: &str) {
     out.push('"');
     for c in v.chars() {
         match c {
@@ -1128,6 +1142,11 @@ fn props_json(p: &ViewProps) -> String {
     if a.hidden {
         s.push_str(",\"hidden\":true");
     }
+    // No element of its own: a view that takes presses is then no button
+    // (`updateAria`), as on the other platforms.
+    if a.accessible == Some(false) {
+        s.push_str(",\"accessible\":false");
+    }
     if let Some(t) = &p.test_id {
         let _ = write!(s, ",\"testID\":{}", json_str(t));
     }
@@ -1225,19 +1244,38 @@ fn input_json(c: &InputConfig) -> String {
     if c.select_text_on_focus {
         s.push_str(",\"selectTextOnFocus\":true");
     }
+    // Its `::selection` takes `--nsh-selection` (`field_css`); without it
+    // the browser's highlight stays.
+    if c.selection_color.is_some() {
+        s.push_str(",\"selectionColor\":true");
+    }
     s.push('}');
     s
 }
 
 /// The CSS of a field's text: its style, alignment, line height, the
-/// placeholder's color (`--ph`) and the caret's.
+/// placeholder's color (`--ph`), the caret's and the selection's
+/// (`--nsh-selection`).
 fn field_css(c: &InputConfig) -> String {
     let mut css = text_css(&c.style, None, false);
-    match c.align {
-        nsh_core::TextAlign::Center => css.push_str("text-align:center;"),
-        nsh_core::TextAlign::Right => css.push_str("text-align:right;"),
-        _ => css.push_str("text-align:left;"),
-    }
+    // `Left` and `Right` come already flipped for the node's direction;
+    // `Auto` is the direction's start, as on the other platforms: right in
+    // a right-to-left layout (`Justify`, never spread in a field, too). The
+    // field's own direction follows the node's, not the page's, so a
+    // left-to-right field in a right-to-left app types as written. The
+    // placeholder takes both.
+    css.push_str(match c.align {
+        nsh_core::TextAlign::Center => "text-align:center;",
+        nsh_core::TextAlign::Right => "text-align:right;",
+        nsh_core::TextAlign::Left => "text-align:left;",
+        nsh_core::TextAlign::Auto | nsh_core::TextAlign::Justify if c.rtl => "text-align:right;",
+        nsh_core::TextAlign::Auto | nsh_core::TextAlign::Justify => "text-align:left;",
+    });
+    css.push_str(if c.rtl {
+        "direction:rtl;"
+    } else {
+        "direction:ltr;"
+    });
     if c.style.line_height.0 > 0.0 {
         let _ = write!(css, "line-height:{}px;", c.style.line_height.0);
     }
@@ -1247,8 +1285,24 @@ fn field_css(c: &InputConfig) -> String {
     if let Some(c) = c.caret_color {
         let _ = write!(css, "caret-color:{};", css_color(c));
     }
+    // As a text's: a translucent color as written, an opaque one a tint at
+    // the other platforms' 30%.
+    if let Some(c) = c.selection_color {
+        let _ = write!(
+            css,
+            "--nsh-selection:{};",
+            css_color(nsh_core::selection::highlight_color(
+                c,
+                nsh_core::geometry::percentage(0.3)
+            ))
+        );
+    }
     if input::shows_nothing(c) {
-        css.push_str("opacity:0;");
+        // Not a scroll container the user can scroll either: a textarea's
+        // `overflow: auto` makes each sink (narrow, so its text overflows)
+        // a composited scroller, three layers apiece in Chrome (nsh#6214). Hidden, the browser still scrolls it to keep the
+        // caret in view for the input method.
+        css.push_str("opacity:0;overflow:hidden;");
     }
     css
 }
@@ -1256,7 +1310,7 @@ fn field_css(c: &InputConfig) -> String {
 fn behavior_json(b: &ScrollBehavior) -> String {
     let offsets: Vec<String> = b.snap_offsets.iter().map(|o| o.0.to_string()).collect();
     format!(
-        "{{\"paging\":{},\"snapInterval\":{},\"snapOffsets\":[{}],\"snapAlignment\":{},\"enabled\":{},\"bounces\":{},\"inset\":[{},{},{},{}],\"bar\":[{},{},{},{}],\"minZoom\":{},\"maxZoom\":{},\"bouncesZoom\":{},\"pinch\":{},\"centerContent\":{},\"refreshIndicator\":{}}}",
+        "{{\"paging\":{},\"snapInterval\":{},\"snapOffsets\":[{}],\"snapAlignment\":{},\"enabled\":{},\"bounces\":{},\"inset\":[{},{},{},{}],\"bar\":[{},{},{},{}],\"fade\":[{},{}],\"minZoom\":{},\"maxZoom\":{},\"bouncesZoom\":{},\"pinch\":{},\"centerContent\":{},\"refreshIndicator\":{}}}",
         b.paging,
         b.snap_interval.0,
         offsets.join(","),
@@ -1271,6 +1325,8 @@ fn behavior_json(b: &ScrollBehavior) -> String {
         b.scrollbar_inset.right.0,
         b.scrollbar_inset.bottom.0,
         b.scrollbar_inset.left.0,
+        b.fading_edge.start.0,
+        b.fading_edge.end.0,
         b.min_zoom,
         b.max_zoom,
         b.bounces_zoom,
@@ -1384,6 +1440,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         MountItem::Remove { id } => out.item("r").num(*id).end(),
         MountItem::Delete { id } => {
             out.forget_view(*id);
+            crate::gpu::forget(*id);
             out.item("d").num(*id).end();
         }
         MountItem::Frame { id, frame } => {
@@ -1452,11 +1509,19 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     .collect()
             });
             CLASSES.with(|c| c.borrow_mut().end_texts(*id, classes.len()));
+            // A translucent `selectionColor` is drawn as written, as on the
+            // other platforms; an opaque one is a tint, at their 30%.
             let selection = match text.selection_color {
                 Some(c) => out.class(
                     *id,
                     Part::Selection,
-                    &format!("--nsh-selection:{};", css_color(c)),
+                    &format!(
+                        "--nsh-selection:{};",
+                        css_color(nsh_core::selection::highlight_color(
+                            c,
+                            nsh_core::geometry::percentage(0.3)
+                        ))
+                    ),
                 ),
                 None => out.no_class(*id, Part::Selection),
             };
@@ -1717,9 +1782,12 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .num(ms)
                 .end();
         }
-        // GPU views draw nothing on this backend yet
-        // (`docs/dev/gpu-views.md`).
-        MountItem::GpuView { .. } => {}
+        // A GPU view's renderer goes to the runtime `nsh-gpu` installs; the
+        // page gives the view a canvas while one runs it (`crate::gpu`).
+        MountItem::GpuView { id, source } => {
+            let drawn = crate::gpu::set(*id, source.as_ref());
+            out.item("gpu").num(*id).bool(drawn).end();
+        }
         MountItem::Shader { id, layer } => {
             #[cfg(feature = "rust-parts")]
             crate::shader::note(item);
@@ -1837,6 +1905,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         // `nsh.js` hands each to the component's `setProp`: `[name, value]`,
         // `[name]` for one removed.
         MountItem::ComponentProps { id, props } => {
+            crate::gpu::set_props(*id, props);
             let props: Vec<serde_json::Value> = props
                 .iter()
                 .map(|(name, value)| match value {
@@ -1852,9 +1921,22 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         // Browsers hit-test what overflows a box themselves; the keymap
         // stays in Rust (`nsh_key`). Web components take no slots (they
         // draw their own content).
-        MountItem::ComponentPropSlots { .. }
-        | MountItem::Keymap(_)
-        | MountItem::TreeOrder(_)
+        // A GPU view's animated props, by slot (`crate::gpu::set_animated`).
+        MountItem::ComponentPropSlots { id, names } => crate::gpu::set_slots(*id, names),
+        // Tab's order where `zIndex` changed the DOM's (`op_tord`, #6276).
+        MountItem::TreeOrder(nodes) => {
+            out.item("tord");
+            out.s.push_str(",[");
+            for (i, id) in nodes.iter().enumerate() {
+                if i > 0 {
+                    out.s.push(',');
+                }
+                let _ = write!(out.s, "{id}");
+            }
+            out.s.push(']');
+            out.end();
+        }
+        MountItem::Keymap(_)
         | MountItem::ProjectStates { .. }
         | MountItem::Overflow { .. }
         | MountItem::AnimationBindings { .. }
@@ -2022,6 +2104,7 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
             }
         }
         Command::Audio(command) => crate::encode_audio_command(out, id, command),
+        Command::MediaSession(command) => crate::encode_media_session_command(out, id, command),
         Command::OpenUrl { id: request, url } => out
             .item("cmd")
             .num(id)
@@ -2089,7 +2172,8 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
         }
         // `nsh.js` `pickFiles`: the request, the limit, the extensions
         // offered as an input's `accept` (empty: any file), the largest file
-        // read (a larger one answers with its name and size only).
+        // read (a larger one answers with its name and size only), whether a
+        // folder is picked (`webkitdirectory`).
         Command::PickFiles {
             id: request,
             request: asked,
@@ -2106,6 +2190,7 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                 .num(asked.limit)
                 .str(&accept)
                 .num(asked.size_limit() as f64)
+                .bool(asked.folder)
                 .end();
         }
         // The id is written whole (`num` rounds); the page answers with
@@ -2205,6 +2290,56 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
             _ => nsh_core::platform::warn_unsupported("web", desktop),
         },
         other => nsh_core::platform::warn_unsupported("web", other),
+    }
+}
+
+/// A media-session command as `mediaSession*` items for `nsh.js`.
+pub(crate) fn encode_media_session(
+    out: &mut Out,
+    id: u32,
+    command: &nsh_core::media_session::MediaSessionCommand,
+) {
+    use nsh_core::media_session::MediaSessionCommand as M;
+    match command {
+        M::SetMetadata(None) => {
+            out.item("cmd")
+                .num(id)
+                .str("mediaSessionMetadata")
+                .raw("null")
+                .end();
+        }
+        M::SetMetadata(Some(meta)) => {
+            out.item("cmd")
+                .num(id)
+                .str("mediaSessionMetadata")
+                .str(&meta.title);
+            match &meta.artist {
+                Some(artist) => out.str(artist),
+                None => out.raw("null"),
+            };
+            match &meta.album {
+                Some(album) => out.str(album),
+                None => out.raw("null"),
+            };
+            out.end();
+        }
+        M::SetPlaybackState(state) => {
+            out.item("cmd")
+                .num(id)
+                .str("mediaSessionPlaybackState")
+                .str(state.as_str())
+                .end();
+        }
+        M::SetActions(actions) => {
+            out.item("cmd")
+                .num(id)
+                .str("mediaSessionActions")
+                .bool(actions.play)
+                .bool(actions.pause)
+                .bool(actions.stop)
+                .end();
+        }
+        _ => {}
     }
 }
 
@@ -2362,6 +2497,69 @@ mod tests {
         assert!(css.contains("font-feature-settings:\"smcp\" 0;"));
     }
 
+    /// An editor's text sink (a field that shows nothing) is no scroller
+    /// the user can scroll: a textarea's own `overflow: auto` made each one
+    /// three composited layers in Chrome (nsh#6214). A field that shows its
+    /// text keeps the browser's overflow, so a TextArea still scrolls.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn a_text_sink_does_not_scroll_by_itself() {
+        let mut config = InputConfig::default();
+        config.multiline = true;
+        assert!(!field_css(&config).contains("overflow"));
+        config.caret_hidden = true;
+        config.style.color = Color(0);
+        let css = field_css(&config);
+        assert!(css.contains("opacity:0;overflow:hidden;"), "{css}");
+    }
+
+    /// A field's `selectionColor` is its `::selection`'s background, by
+    /// the rule every platform draws a selection with: a translucent color
+    /// as written, an opaque one at 30%. Without one the browser's stays.
+    #[test]
+    fn an_input_selection_color_is_its_selection_background() {
+        let mut config = InputConfig::default();
+        assert!(!field_css(&config).contains("--nsh-selection"));
+        assert!(!input_json(&config).contains("selectionColor"));
+        config.selection_color = Some(Color::from_srgb_u32(0x2563_eb33));
+        assert!(
+            field_css(&config).contains("--nsh-selection:rgba(37,99,235,0.200);"),
+            "{}",
+            field_css(&config)
+        );
+        assert!(input_json(&config).contains("\"selectionColor\":true"));
+        config.selection_color = Some(Color::from_srgb_u32(0x2563_ebff));
+        assert!(
+            field_css(&config).contains("--nsh-selection:rgba(37,99,235,0.302);"),
+            "{}",
+            field_css(&config)
+        );
+    }
+
+    /// A field without an alignment starts at the writing direction's
+    /// start: right in a right-to-left layout, as GTK's `xalign` and the
+    /// Apple platforms' natural alignment do; explicit sides stay.
+    #[test]
+    fn an_input_auto_alignment_follows_rtl() {
+        use nsh_core::TextAlign;
+        let css = |align, rtl| {
+            field_css(&InputConfig {
+                align,
+                rtl,
+                ..Default::default()
+            })
+        };
+        assert!(css(TextAlign::Auto, false).contains("text-align:left;"));
+        assert!(css(TextAlign::Auto, false).contains("text-align:left;direction:ltr;"));
+        assert!(css(TextAlign::Auto, true).contains("text-align:right;direction:rtl;"));
+        assert!(css(TextAlign::Justify, true).contains("text-align:right;"));
+        assert!(css(TextAlign::Justify, false).contains("text-align:left;"));
+        // Explicit sides arrive already flipped for the node's direction.
+        assert!(css(TextAlign::Left, true).contains("text-align:left;"));
+        assert!(css(TextAlign::Right, false).contains("text-align:right;"));
+        assert!(css(TextAlign::Center, true).contains("text-align:center;"));
+    }
+
     #[test]
     fn a_runs_font_smoothing_is_css_webkit_font_smoothing() {
         let css = |font_smoothing| {
@@ -2428,6 +2626,16 @@ mod tests {
         assert!(!props_json(&props).contains("tabAfter"));
         props.tab_after = Some(6);
         assert!(props_json(&props).contains(r#","tabAfter":6"#));
+    }
+
+    #[test]
+    fn a_view_that_is_no_element_tells_the_player() {
+        let mut props = ViewProps::default();
+        assert!(!props_json(&props).contains("accessible"));
+        props.accessibility.accessible = Some(true);
+        assert!(!props_json(&props).contains("accessible"));
+        props.accessibility.accessible = Some(false);
+        assert!(props_json(&props).contains(r#","accessible":false"#));
     }
 
     #[test]

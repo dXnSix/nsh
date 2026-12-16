@@ -113,7 +113,7 @@ use nsh_core::{
     desktop::{WindowFrame, WindowMode},
     element::{
         Renderer, Style,
-        desktop::{self, WindowRef},
+        desktop::{self, WindowRef, current_window},
         watch_measure,
     },
     geometry::{Axis, Bounds, Edges, Point, Points, Size},
@@ -623,6 +623,16 @@ pub enum DockAreaEvent {
     /// event alone.
     #[args(placement, open)]
     DockOpenChange(DockPlacement, bool),
+    /// Desktop only (macOS, Windows, Linux): a tab was dragged out of the
+    /// area's window and released there, outside it. The layout does not
+    /// change: to tear the panel off, open a window (`Window.open`, placed
+    /// at `screen_point` when there is one) and move the panel into an
+    /// area there. `screen_point` is where the pointer lifted, in screen
+    /// coordinates (`Window.open`'s `defaultPosition`); `None` where the platform
+    /// does not tell a window where it is on screen (Linux). An area in a
+    /// modal (a `Dialog`) reports nothing.
+    #[args(panel, screen_point)]
+    PanelDropOutside(PanelId, Option<Point<Points>>),
 }
 
 /// The methods of a [`DockArea`]'s ref.
@@ -945,6 +955,7 @@ pub(crate) fn area_view(a: AreaCx) -> View {
     watch_measure(
         move || a.root.node(),
         move |m: &Measurement, root: Size<Points>| {
+            a.root_size.replace(root);
             // A terminal sizes the area by its content (a row or two), not
             // its parent: the drawers keep the window's edges there, or the
             // sheet would sit above the area's top, off the screen.
@@ -1145,6 +1156,20 @@ pub(crate) struct AreaCx {
     pub(crate) native_windows: Stored<HashMap<SharedString, WindowRef>>,
     /// Ensures the native->inline capability fallback warning is emitted at most once.
     pub(crate) warned_inline_fallback: Stored<bool>,
+    /// A dock opened in the full presentation in this turn: presented if
+    /// the area becomes compact in the same turn (#5386).
+    opened: Stored<Option<DockPlacement>>,
+    /// The size of the area's root view (the window's content, a modal),
+    /// whose coordinates a drag's pointer is in: a release past it is
+    /// outside the window. Zero until it is laid out.
+    pub(crate) root_size: Stored<Size<Points>>,
+    /// The window the area renders in, kept while rendering: where a tab
+    /// released outside it lands on screen.
+    window: Stored<WindowRef>,
+    /// Monotonic edit revision incremented whenever [`Self::edit`] commits a
+    /// layout mutation (used to detect whether a tab drag drop was claimed by
+    /// a dock/transfer/tear-off before emitting `PanelDropOutside`).
+    pub(crate) edit_rev: Stored<u64>,
     /// Optional per-column min/max bounds (`SplitView`).
     bounds: Option<Memo<AreaBounds>>,
 }
@@ -1248,10 +1273,37 @@ impl AreaCx {
             inline_restore_bounds: stored(HashMap::new()),
             native_windows: stored(HashMap::new()),
             warned_inline_fallback: stored(false),
+            opened: stored(None),
+            root_size: stored(Size::default()),
+            window: stored(current_window()),
+            edit_rev: stored(0),
             bounds,
         };
         this.scope_entry = super::tab_bar::register_area_in_scope(this);
         this
+    }
+
+    /// Where `pointer` (in the root view's coordinates) is on screen: the
+    /// window's content origin plus it. `None` where the platform does not
+    /// tell a window its position (Linux: GTK on Wayland, and GTK 4 on X11
+    /// too, reports its content at the origin) or the window has not
+    /// reported its state yet.
+    pub(crate) fn screen_point(self, pointer: Point<Points>) -> Option<Point<Points>> {
+        if !matches!(
+            os(),
+            nsh_core::platform::Os::MacOs | nsh_core::platform::Os::Windows
+        ) {
+            return None;
+        }
+        let state = self.window.with(|w| untracked(|| w.state()))?;
+        Some(state.content_bounds.origin + pointer)
+    }
+
+    /// The size of the area's window's content, as the window last
+    /// reported it; `None` before it has.
+    pub(crate) fn window_content_size(self) -> Option<Size<Points>> {
+        let state = self.window.with(|w| untracked(|| w.state()))?;
+        Some(state.content_bounds.size)
     }
 
     fn dock_bounds(self, placement: DockPlacement) -> SizeBounds {
@@ -1266,7 +1318,7 @@ impl AreaCx {
     }
 
     /// Reports `event` to whoever renders the area.
-    fn emit(self, event: DockAreaEvent) {
+    pub(crate) fn emit(self, event: DockAreaEvent) {
         // Called outside the stored value's borrow: a listener may reach the
         // area again.
         let emit = self.emit.get();
@@ -1384,6 +1436,7 @@ impl AreaCx {
         if !f(&mut next) || next == before {
             return false;
         }
+        self.edit_rev.replace(self.edit_rev.get().wrapping_add(1));
         if self.props.layout.get_untracked().is_none() {
             self.own.set(next.clone());
         } else {
@@ -1784,7 +1837,17 @@ impl AreaCx {
     /// at compact width the presented dock.
     pub(crate) fn set_dock_open(self, placement: DockPlacement, open: bool) {
         if !self.compact.get_untracked() {
-            self.edit(|area| area.set_dock_open(placement, open));
+            if self.edit(|area| area.set_dock_open(placement, open)) {
+                // An app whose `compact` follows the dock being open
+                // flips it in this turn: carry the open across.
+                self.opened.replace(open.then_some(placement));
+                if open {
+                    let opened = self.opened;
+                    set_timeout(std::time::Duration::ZERO, move || {
+                        opened.replace(None);
+                    });
+                }
+            }
             return;
         }
         let has = self
@@ -1838,7 +1901,8 @@ impl AreaCx {
             self.area.with(|_| ());
             self.pending.replace(None);
         });
-        // Entering or leaving the compact presentation presents nothing.
+        // Entering or leaving the compact presentation presents nothing,
+        // but a dock opened in the turn it becomes compact (#5386).
         let was_compact = stored(None::<bool>);
         effect(move || {
             let compact = self.compact.get();
@@ -1846,7 +1910,13 @@ impl AreaCx {
                 .replace(Some(compact))
                 .is_some_and(|was| was != compact)
             {
-                untracked(|| self.presented.set(None));
+                let carried = self.opened.replace(None).filter(|placement| {
+                    compact
+                        && self
+                            .area
+                            .with_untracked(|area| area.dock(*placement).is_some())
+                });
+                untracked(|| self.presented.set(carried));
             }
         });
         // A presented drawer or sheet whose last panel left (closed through

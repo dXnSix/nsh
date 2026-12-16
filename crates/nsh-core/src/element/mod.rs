@@ -142,7 +142,7 @@ pub(crate) use self::{
     system::take_listens,
     task::{
         Action, AfterAnswer, AnswerSlot, AudioAction, ClipboardRead, Executor, FileAnswer,
-        NotificationAction,
+        MediaSessionRequest, NotificationAction,
     },
 };
 pub use self::{
@@ -186,7 +186,7 @@ pub use self::{
         Api, BuiltInScrollbar, Component, ComponentError, ComponentSpec, Event, EventSpec,
         HOST_PROPS, JsClassExtension, Method, MethodSpec, Methods, NoEvent, Param, PrimitiveKind,
         PrimitiveSpec, PropDecode, PropKind, PropSpec, Props, Registry, Root, ScrollbarSource,
-        ScrollbarThemeValue, SplitPart, declarations,
+        ScrollbarThemeValue, SetCrate, SplitPart, declarations,
     },
     element_ref::{
         ComponentRef, ElementRef, ElementTarget, ElementTargets, EvaluateOptions, Evaluation,
@@ -201,7 +201,7 @@ pub use self::{
         ShaderErrorEvent, TextSelectionEndpoint, TextSelectionEvent, VideoInfo, VideoProgress,
         WebNavigation,
     },
-    flow::{Each, If, IntoElements, Reset, catch_error, dynamic, each, when},
+    flow::{Each, If, IntoElements, Reset, catch_error, dynamic, each, loading, when},
     handle::JsHandle,
     host::{
         CanvasArg, CanvasPaint, CanvasView, Dialog, GpuView, Input, InputAccessoryView,
@@ -226,12 +226,14 @@ pub use self::{
     once::Scope,
     prop::{IntoProp, Prop},
     reactive::{
-        IntoReactive, Memo, Owner, Reactive, ReadSignal, Runtime, RuntimeHandle, Signal,
-        SignalEquals, Stored, batch, cleanup, computed, create_root, effect, provide_context,
-        signal, signal_with, stored, untracked, use_context,
+        IntoReactive, LinkedSignal, Memo, Owner, Reactive, ReadSignal, Runtime, RuntimeHandle,
+        Signal, SignalEquals, Stored, batch, cleanup, computed, create_root, effect, linked_signal,
+        provide_context, signal, signal_with, stored, untracked, use_context,
     },
     renderer::{__decoding_props_of, RenderValue, Rendered, Renderer},
-    resource::{Resource, ResourceInfo, ResourceState, resource, resource_with_value},
+    resource::{
+        Resource, ResourceInfo, ResourceState, async_computed, resource, resource_with_value,
+    },
     responder::{ClaimRequest, PanGesture, ResponderEvent, TouchClaim},
     rows::{RowAccessor, RowRef, RowText, Rows},
     scrollable::Scrollable,
@@ -274,20 +276,21 @@ pub use crate::geometry::{
     relative, rems, size,
 };
 pub use crate::{
-    AccessibilityRole, AccessibilityState, AlertDialogRequest, AutoCapitalize, AutoFill, BackPhase,
-    BackProgressEvent, BackdropMaterial, BlendMode, BoxShadow, ColorStop, ContextMenuEvent, Cursor,
-    DialogButton, DialogButtonStyle, DialogInput, Display, EdgeInsets, EllipsizeMode, EventKind,
-    EventPayload, FpsMode, Haptic, HapticImpact, HapticNotification, HeaderSystemItem,
-    HeaderTitleAlign, KeyCapture, KeyEvent, KeyboardAppearance, KeyboardDismissMode, KeyboardTaps,
-    KeyboardType, KeyframeAnimation, Keyframes, LayoutAnimation, LayoutCurve, LayoutProperty,
-    LayoutTransition, ListAlignment, ListScrollPosition, ListViewport, MacOsBackdrop,
-    MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, Measurement, ModalAnimation,
+    AccessibilityRole, AccessibilityState, AlertDialogRequest, AutoCapitalize, AutoFill,
+    AuxClickButton, AuxClickEvent, BackPhase, BackProgressEvent, BackdropMaterial, BlendMode,
+    BoxShadow, CanDrop, ColorStop, ContextMenuEvent, Cursor, DialogButton, DialogButtonStyle,
+    DialogInput, Display, DragEvent, DragValue, EdgeInsets, EllipsizeMode, EventKind, EventPayload,
+    FpsMode, Haptic, HapticImpact, HapticNotification, HeaderSystemItem, HeaderTitleAlign,
+    KeyCapture, KeyEvent, KeyboardAppearance, KeyboardDismissMode, KeyboardTaps, KeyboardType,
+    KeyframeAnimation, Keyframes, LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition,
+    ListAlignment, ListScrollPosition, ListViewport, MacOsBackdrop, MacOsBackdropBlending,
+    MacOsBackdropMaterial, MacOsBackdropState, MacOsViewProps, Measurement, ModalAnimation,
     ModalPresentation, MouseButton, MouseEvent, PanActivation, PanDirection, PanEdge,
     PasteBehavior, PasteEvent, PastedFile, PinchEvent, PinchPhase, PointerEvents, PointerType,
     PressEvent, ResizeMode, ReturnKeyType, RevealOptions, ScreenAnimation, ScrollAlignment,
     ScrollEdge, SheetDetent, SnapAlignment, StatusBarConfig, StatusBarSetting, StatusBarStyle,
     SubmitBehavior, TextBoxEdge, TextBoxTrim, TextShadow, TouchEvent, TransformKind,
-    TransformOrigin, Viewability, WheelDelta, WheelEvent,
+    TransformOrigin, Viewability, WheelDelta, WheelEvent, WindowsViewProps,
     animation::{
         Curve, EaseMode, Easing, Extrapolate, Keyframe, KeyframeTiming, MotionChannel, MotionKind,
         MotionPreset, MotionSpec, Output as AnimationOutput, PlaybackDirection, StaggerFrom,

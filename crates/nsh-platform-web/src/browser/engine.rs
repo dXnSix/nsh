@@ -78,9 +78,6 @@ impl Host for Runtime {
     fn take_ops(&self, out: &mut Vec<Op>) {
         out.append(&mut self.bindings.ops.borrow_mut());
     }
-    fn has_ops(&self) -> bool {
-        !self.bindings.ops.borrow().is_empty()
-    }
     fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload) {
         self.event(
             "event",
@@ -120,6 +117,9 @@ impl Host for Runtime {
                             if fields.iter().any(|(k, _)| *k == "duration") =>
                         {
                             events::video_load(fields)?
+                        }
+                        (_, EventPayload::Drag(drag)) => {
+                            events::drag_event(&self.bindings, event, drag)?
                         }
                         _ => events::payload(&self.bindings, payload)?,
                     },
@@ -243,6 +243,9 @@ impl Host for Runtime {
     }
     fn has_posted(&self) -> bool {
         self.bindings.posts.borrow().has_calls()
+    }
+    fn has_pending_ops(&self) -> bool {
+        !self.bindings.ops.borrow().is_empty()
     }
     fn set_environment(&self, e: &Environment) {
         super::set_apple_keyboard(e.apple_keyboard);
@@ -409,7 +412,7 @@ pub(super) fn environment_data(e: &Environment) -> serde_json::Value {
         "localeSettings":{
             "languages":e.locale_settings.languages.iter().map(|l| l.as_str().to_owned()).collect::<Vec<_>>(),
             "timeZone":e.locale_settings.time_zone.as_str(),
-            "hourCycle":e.locale_settings.hour_cycle.name(),"firstDayOfWeek":e.locale_settings.first_day_of_week.number(),
+            "hourCycle":e.locale_settings.hour_cycle.name(),"shortDatePattern":e.locale_settings.short_date_pattern.as_str(),"firstDayOfWeek":e.locale_settings.first_day_of_week.number(),
             "measurementSystem":e.locale_settings.measurement_system.name(),"temperatureUnit":e.locale_settings.temperature_unit.name()
         },
         "platform":{"name":e.platform_name(),"os":"web","version":e.os_version.0,"idiom":format!("{:?}",e.reported_idiom()).to_lowercase(),"desktop":e.desktop(),"tv":e.tv(),"appleKeyboard":e.apple_keyboard}

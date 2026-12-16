@@ -1520,6 +1520,12 @@ pub trait Styled: Sized {
         bottom => [Bottom],
         /// Distance from the parent's left edge
         left => [Left],
+        /// Distance from the parent's leading edge (left left to right,
+        /// right right to left)
+        start => [Start],
+        /// Distance from the parent's trailing edge (right left to right,
+        /// left right to left)
+        end => [End],
         /// Distance from every edge of the parent
         inset => [Top, Right, Bottom, Left],
         /// The flex basis
@@ -2098,6 +2104,12 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Shrinks when the container runs short of space (`shrink`).
+    fn flex_shrink_1(mut self) -> Self {
+        self.style().number(StyleKey::FlexShrink, 1.0);
+        self
+    }
+
     /// Children at the cross axis' start.
     fn items_start(mut self) -> Self {
         self.style().value(
@@ -2345,6 +2357,16 @@ pub trait Styled: Sized {
             PropertyValue::Dimension(taffy::Dimension::auto()),
         );
         self
+    }
+
+    /// At most the parent's full width (`max-w-full`).
+    fn max_w_full(self) -> Self {
+        self.max_w(relative(1.0))
+    }
+
+    /// At most the parent's full height (`max-h-full`).
+    fn max_h_full(self) -> Self {
+        self.max_h(relative(1.0))
     }
 
     /// Width over height.
@@ -3497,9 +3519,10 @@ pub trait Styled: Sized {
     }
 
     /// Apple's Liquid Glass behind the element (`glassEffect`; iOS 26 and
-    /// macOS 26), its `backdropFilter` elsewhere. Pass
+    /// macOS 26, a matching material on Android 13), its `backdropFilter`
+    /// elsewhere. Pass
     /// `GlassEffect::Regular.interactive()` for glass that reacts to presses
-    /// on iOS 26 and macOS 27 and later (`"regular interactive"`).
+    /// on iOS 26, macOS 27 and Android 13 and later (`"regular interactive"`).
     fn glass_effect(mut self, glass: impl Into<crate::Glass>) -> Self {
         self.style().value(
             StyleKey::GlassEffect,
@@ -4747,6 +4770,26 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Text aligned to the leading edge (left left to right, right right
+    /// to left).
+    fn text_start(mut self) -> Self {
+        self.style().value(
+            StyleKey::TextAlign,
+            PropertyValue::TextAlign(Some(crate::TextAlign::Left), false),
+        );
+        self
+    }
+
+    /// Text aligned to the trailing edge (right left to right, left right
+    /// to left).
+    fn text_end(mut self) -> Self {
+        self.style().value(
+            StyleKey::TextAlign,
+            PropertyValue::TextAlign(Some(crate::TextAlign::Right), false),
+        );
+        self
+    }
+
     /// The first line of every paragraph indented by `indent` from the
     /// leading edge (CSS's `text-indent`); a negative value is 0, the first
     /// line not hanging into the margin.
@@ -5766,6 +5809,10 @@ mod tests {
         same(s().col_span(2).row_span(2), "col-span-2 row-span-2");
         same(s().col_start(2).col_end(-1), "col-start-2 col-end-[-1]");
         same(s().flex_grow(2.0).flex_shrink(0.0), "grow-2 shrink-0");
+        same(
+            s().max_w_full().max_h_full().flex_shrink_1(),
+            "max-w-full max-h-full shrink",
+        );
         same(
             s().grid_rows(2).grid_flow_col(),
             "grid-rows-2 grid-flow-col",

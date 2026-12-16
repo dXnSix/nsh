@@ -1334,8 +1334,8 @@ mod tests {
             Point::new(Points(0.0), Points(0.0)),
             Point::new(Points(20.0), Points(10.0)),
         )
-        .add_color_stop(Percentage(0.0), Color(0xe5484dff))
-        .add_color_stop(Percentage(1.0), Color(0x0090ff80));
+        .add_color_stop(Percentage(0.0), Color::from_srgb_u32(0xe5484dff))
+        .add_color_stop(Percentage(1.0), Color::from_srgb_u32(0x0090ff80));
         let mut ops = Vec::new();
         for (stroke, x) in [(false, 0.0), (true, 50.0)] {
             ops.extend([
@@ -1343,14 +1343,14 @@ mod tests {
                 CanvasOp::Translate(c(x + 10.0), c(4.0)),
                 CanvasOp::Rotate(c(0.4)),
                 CanvasOp::Transform([c(1.0), c(0.2), c(0.5), c(1.0), c(0.0), c(0.0)]),
-                CanvasOp::FillStyle(Paint::Color(Color(0x30a46cff))),
-                CanvasOp::StrokeStyle(Paint::Color(Color(0x6e56cfff))),
+                CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x30a46cff))),
+                CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(0x6e56cfff))),
                 CanvasOp::LineWidth(c(2.0)),
                 rect(0.0, 0.0, 14.0, 9.0, stroke),
                 rect(20.0, 12.0, -8.0, -6.0, stroke),
                 CanvasOp::FillStyle(Paint::Gradient(Arc::new(gradient.clone()))),
                 CanvasOp::StrokeStyle(Paint::Gradient(Arc::new(gradient.clone()))),
-                CanvasOp::ShadowColor(Color(0x000000aa)),
+                CanvasOp::ShadowColor(Color::from_srgb_u32(0x000000aa)),
                 CanvasOp::ShadowOffset(Point::new(Points(2.0), Points(3.0))),
                 rect(0.0, 16.0, 20.0, 8.0, stroke),
                 CanvasOp::Restore,

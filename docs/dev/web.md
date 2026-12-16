@@ -456,7 +456,7 @@ demand is built with `nsh-platform-web`'s `rust-app-parts`, so the others link n
 counterpart of a TSX app's `import()`: the boundary is a component of the app's set, so a screen's own code moves with
 the components it makes by type. A component made by name reads the same context and takes the same Rust props as
 one made by type, also when its part loads after its element was built. A part whose download failed is loaded again
-when the page is back online or shown again (`web/nsh.js`), and the components still waiting for it are made then. The parts of one set gated before the app starts make up
+when the page is back online or shown again (`web/nsh.js`), and the components still waiting for it are made then. A download that stopped making progress is given up and made again the next time the part is asked for; one that keeps receiving bytes is left to finish, however slow. The parts of one set gated before the app starts make up
 one set in the set's order; a part gated after joins the running set, last, so the core runs only its setups
 (`src/app_sets.rs`). Gates loaded on demand beyond `MAX_LAZY` (`nsh-cli`'s `web/prune/split.rs`) are linked into the
 main module, the smallest of them, so a large part never moves there for its place in the order.
@@ -648,6 +648,10 @@ the page pump: `LocalEngine::set_wake` hooks the engine's notifications to the `
   coming cannot hold off timers and commits, and what the rounds leave calls the `set_wake` wake. The threaded
   `Engine` and `LocalEngine` share `Driver` (setup, `deadline`, `handle`, `turn`, idle collection); `Engine` and the
   shared tokio runtime are `cfg(not(target_arch = "wasm32"))`.
+  On the web, `pump()` flushes the deferred DOM batch after the engine returns its deadline. Applying that batch can
+  re-enter the app and queue JS ops after the engine's turn, so `nsh-platform-web` pumps again (bounded like the
+  engine's rounds) while `LocalEngine::has_pending_ops()` reports ops nothing has taken instead of leaving them for the
+  next timer or idle-GC wake.
 - **No clock.** `std::time::Instant::now` panics on `wasm32-unknown-unknown`. Shared code uses
   `nsh_core::time::Instant` (std's elsewhere; `performance.now()` through the `nsh.now_ms` import there) and
   `nsh_core::time::unix_ms`. Rust components' `cx.timer()` returns `nsh_core::time::Sleep` there, whose wakers the
@@ -904,7 +908,7 @@ No element has an inline style but its geometry (frames, a field's content box, 
 markers) and animated values (`["a", …]`, layout and page transitions): the same text in every
 element and every batch would be parsed again each time. Every visual style is a class. `src/encode.rs` turns a view's
 style, its border overlay's, each text run style (with its line height), a text's selection color and a field's text
-into CSS, and names each distinct text `nsh-` and 8 hex digits of its 32-bit FNV-1a hash (`class_key`; the mounter's
+(with its selection color, `--nsh-selection`, which its `::selection` takes under the class `nsh-sel`) into CSS, and names each distinct text `nsh-` and 8 hex digits of its 32-bit FNV-1a hash (`class_key`; the mounter's
 fixed classes are words, `nsh-root`, `nsh-hidden`, so the two never meet). The first item that uses a class the page
 does not have comes after `["css", name, text]`; `nsh.js` inserts `.name.name{text}` into `<style id="nsh-classes">`,
 shared by the document's players (the doubled class wins over the runtime's rules of a class and a pseudo-class,
@@ -1008,7 +1012,9 @@ browsers' touches into what phones report:
   one keeps its own.
   A touch responder that blocks native scrolling (`setResponder`: a `TouchClaim` with `block_native`, JS's
   `onResponderGrant` returning true) keeps its touches: a non-passive `touchmove` on the root prevents the browser's
-  scroll while it holds them (`responderBlocks`), unless the browser already scrolls (`cancelable` false).
+  scroll while it holds them (`responderBlocks`), unless the browser already scrolls (`cancelable` false). The pans of
+  its ancestors stop for the pointers down (`blockPans`): one that started first ends cancelled and does not start again
+  until its pointer lifts; another pointer's pan elsewhere goes on.
 - **Wheels and touchpads** (`wheel`) go to the innermost scroll view along their axis that can move that way (a
   vertical wheel scrolls a horizontal view when no vertical one can) and stay on it while events come within 200 ms;
   the browser scrolls that view itself when it would pick it too (the innermost scroll view along the axis, not
@@ -1097,7 +1103,7 @@ browsers' touches into what phones report:
   size, which hides nothing in a browser, so such a view is no stop (`tabindex=-1` where the browser would stop at it
   without one: a link's `<a href>`, a `web={{ element }}` button), nor is an input's field there (`fieldStop`:
   `tabindex=-1` while its view or its content box has no area), as on macOS (`NshView::seen_by_keys`). A view that is
-  shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a shown overlay's content, which follows the view the core places it after (`tabAfter`, `overlayTab`, as `nsh_core::input::tab_order` does: a popover's content right after its trigger), and a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
+  shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a view a `zIndex` moved after its siblings in the DOM, which keeps its place in the core's tree order (`MountItem::TreeOrder`, `op_tord`, #6276), for a shown overlay's content, which follows the view the core places it after (`tabAfter`, `overlayTab`, as `nsh_core::input::tab_order` does: a popover's content right after its trigger), and a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
   `screenOrder`): where the browser takes
   `reading-flow` (Chromium), it is read in the order it is on screen (`orderReading`: `reading-order` on its children,
   the DOM, which is also their paint order, left alone but in a selectable view as a selection starts, `orderSelecting`), as a list's recycled cells are not in their rows' order in it; `focus:` states follow the keyboard focus (`focus-visible:` while it shows, as the browser's `:focus-visible`), and
@@ -1147,7 +1153,8 @@ browsers' touches into what phones report:
   `Dialog` or alert are `inert`; the focus one took comes back when it closes.
 - **Accessibility**: `op_vp` sets ARIA from the accessibility props (roles mapped by `ARIA_ROLES`, `aria-disabled`,
   `-selected`, `-checked`, `-busy`, `-expanded`, `-value*`, `-live`, `-hidden`, the hint as `aria-description`);
-  `Command::Announce` writes into a polite live region, `Command::AccessibilityFocus` focuses the view.
+  `Command::Announce` writes into a polite live region and clears it 7 s later (`ANNOUNCE_CLEAR`), so the message
+  does not stay in the accessibility tree; `Command::AccessibilityFocus` focuses the view.
 - **Going back** (`back`) is decided from what is mounted, as on Android and the desktops: a stack inside the newest
   dialog pops, else the dialog gets the close attempt (`onCancel`, reason `"cancel"`) and closes natively when
   `closeOnEscape` (the default), reporting `onOpenChange({ open: false, reason: "cancel" })` and `onClose`; without a dialog the root's
@@ -1461,7 +1468,8 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   takes before the PNG, so a GIF read back keeps its frames. A write that fails is a console warning; `writeImage` has resolved already.
 - **Images**: `<img>` with `object-fit` (`center` is `scale-down`; SVG files too: the browser draws them, so the
   runtime links no SVG renderer and `tintColor`'s mask works on them as on bitmaps), `placeholder` as a second
-  image until the load (faded over `fadeDuration`), `blurRadius` as a CSS blur, a failed image hidden
+  image until the load (faded over `fadeDuration`), `blurRadius` as a CSS blur, and the `<img>` hidden until its
+  source loads (and when empty or failed; a new source hides the previous one until it loads, as on macOS)
   (`Image.getSize` / `prefetch`: under Networking). `onProgress` is not reported.
 - **Web views** are `<iframe>`s. HTML loads as `srcdoc` in a sandbox without `allow-same-origin` (an origin of its
   own: it cannot reach the player's page), after a bridge script (`webBridge`): the first message from the player

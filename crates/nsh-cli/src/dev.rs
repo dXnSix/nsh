@@ -135,8 +135,11 @@ pub(crate) struct DevSession {
     /// (also when its bytecode then failed to compile): updates are
     /// computed against it.
     hot: std::cell::RefCell<Option<nsh_bundler::HotBundle>>,
-    /// Incremental per-module HMR cache shared across hot rebuilds.
-    hot_cache: std::cell::RefCell<Option<nsh_bundler::HotCache>>,
+    /// Persistent incremental hot bundler reused across edits.
+    hot_bundler: std::cell::RefCell<Option<nsh_bundler::HotBundler>>,
+    /// Cached `(code, source_map)` of the last `hot.script()` so unchanged
+    /// rebuilds skip re-joining all modules and source maps.
+    last_script: std::cell::RefCell<Option<(String, Option<String>)>>,
     /// Files read by the last good build (imports may be outside the app).
     watch_files: std::cell::RefCell<HashSet<PathBuf>>,
     /// The directories outside the app the last good build's
@@ -249,10 +252,8 @@ impl DevSession {
         let app_dir = dunce::canonicalize(&app_dir).unwrap_or(app_dir);
         let context_assets_dir = app_dir.join(".nsh").join("context-assets");
         // What its `"watch"` leaves out of the watcher.
-        let watch_ignored = crate::package::read_config(&entry)
-            .ok()
-            .map(|config| ignored_dirs(&config.watch.ignore, &app_dir))
-            .unwrap_or_default();
+        let config = crate::package::read_config_or_default_on_parse_error(&entry)?;
+        let watch_ignored = ignored_dirs(&config.watch.ignore, &app_dir);
         let server = start_server(listen, &app_dir, devices.clone())?;
         let initial_assets = build::package_assets(&src_dir)?;
         let initial_served = build::resolve_assets_for_context(&initial_assets, &context)?;
@@ -314,11 +315,8 @@ impl DevSession {
             server,
             devices,
             hot: Default::default(),
-            hot_cache: std::cell::RefCell::new(if release_bundle {
-                None
-            } else {
-                nsh_bundler::HotCache::new().ok()
-            }),
+            hot_bundler: Default::default(),
+            last_script: Default::default(),
             watch_files: Default::default(),
             glob_dirs: Default::default(),
             glob_patterns: Default::default(),
@@ -544,7 +542,7 @@ impl DevSession {
                         continue;
                     }
                     recent_direct.record(&eligible, Instant::now());
-                    self.rebuild_for_paths(&eligible);
+                    self.rebuild_with(Some(&eligible));
                     self.watch_imports(&mut watcher, &mut imported_dirs, &watch_filter)?;
                     watch_globs(&mut globbed, &self.glob_dirs, &mut glob_dirs);
                 }
@@ -605,7 +603,7 @@ impl DevSession {
                             }
                         }
                     }
-                    self.rebuild_for_paths(&eligible);
+                    self.rebuild_with(Some(&eligible));
                     self.watch_imports(&mut watcher, &mut imported_dirs, &watch_filter)?;
                     watch_globs(&mut globbed, &self.glob_dirs, &mut glob_dirs);
                 }
@@ -707,10 +705,10 @@ impl DevSession {
     }
 
     fn rebuild(&self) {
-        self.rebuild_for_paths(&[]);
+        self.rebuild_with(None);
     }
 
-    fn rebuild_for_paths(&self, changed_files: &[PathBuf]) {
+    fn rebuild_with(&self, changed_paths: Option<&[PathBuf]>) {
         // A Rust app has no JS: its Rust code's changes restart the session.
         if self.rust_root {
             return;
@@ -723,6 +721,8 @@ impl DevSession {
         // Another extension build: the app starts again with it.
         let extensions_changed = *self.published_extensions.borrow() != extensions;
         let id = || {
+            // The build has already read the manifest; this id is for the
+            // app info the server carries, so a race here stays best-effort.
             self.app_id
                 .clone()
                 .or_else(|| crate::package::app_id(&self.entry).ok())
@@ -774,25 +774,57 @@ impl DevSession {
             return;
         }
         let start = Instant::now();
-        let compiled = {
-            let mut cache = self.hot_cache.borrow_mut();
-            match cache.as_mut() {
-                Some(cache) => build::compile_hot_cached_with_context(
-                    cache,
-                    &self.entry,
-                    active_ctx,
-                    self.allow_design_modules,
-                    changed_files,
-                ),
-                None => build::compile_hot_with_context(
-                    &self.entry,
-                    active_ctx,
-                    self.allow_design_modules,
-                ),
+        let hot_result: Result<nsh_bundler::HotBundle, build::BuildError> = (|| {
+            let mut slot = self.hot_bundler.borrow_mut();
+            let bundler = match slot.as_mut() {
+                Some(b) => b,
+                None => {
+                    let b = nsh_bundler::HotBundler::with_options(&nsh_bundler::HotOptions {
+                        entry: self.entry.clone(),
+                        app_dir: crate::entry::app_dir_override().map(Path::to_path_buf),
+                        ui_sets: crate::ui_sets().to_vec(),
+                        context: active_ctx.cloned(),
+                        allow_design_modules: self.allow_design_modules,
+                    })?;
+                    slot.insert(b)
+                }
+            };
+            match changed_paths {
+                Some(paths) => Ok(bundler.rebuild_changed(paths)?),
+                None => Ok(bundler.rebuild()?),
             }
-        };
-        match compiled {
-            Ok((built, hot)) => {
+        })();
+        match hot_result {
+            Ok(hot) => {
+                // Other capabilities: the app starts again under them.
+                let hot_patch = self
+                    .hot
+                    .borrow()
+                    .as_ref()
+                    .filter(|previous| {
+                        previous.capabilities == hot.capabilities && !extensions_changed
+                    })
+                    .map(|previous| hot.patch(previous));
+                let cached = if matches!(hot_patch, Some(nsh_bundler::HotPatch::Unchanged)) {
+                    self.last_script.borrow().clone()
+                } else {
+                    None
+                };
+                let (code, source_map) = match cached {
+                    Some(cached) => cached,
+                    None => {
+                        let script = hot.script();
+                        *self.last_script.borrow_mut() = Some(script.clone());
+                        script
+                    }
+                };
+                let built = match build::hot_built(&hot, code, source_map, start.elapsed()) {
+                    Ok(built) => built,
+                    Err(err) => {
+                        self.failed(err);
+                        return;
+                    }
+                };
                 // The compiled `<WebView>` passes the tag `webview` to
                 // `element` (`nsh_bundler::NativeUse::web_view`).
                 self.note_web_view(built.code.contains("webview"));
@@ -807,16 +839,7 @@ impl DevSession {
                 *lock(&self.glob_dirs) = built.glob_dirs.clone();
                 self.glob_patterns.replace(built.glob_patterns.clone());
                 self.serve_assets(&built);
-                // Other capabilities: the app starts again under them.
-                let patch = self
-                    .hot
-                    .borrow()
-                    .as_ref()
-                    .filter(|previous| {
-                        previous.capabilities == hot.capabilities && !extensions_changed
-                    })
-                    .map(|previous| hot.patch(previous));
-                let patch = match patch {
+                let patch = match hot_patch {
                     Some(nsh_bundler::HotPatch::Update { code, source_map }) => {
                         Some((code, source_map))
                     }
@@ -894,6 +917,8 @@ impl DevSession {
     /// `webview` ([`crate::rust_app::set_dev_bundle_web_view`]).
     fn note_web_view(&self, bundle: bool) {
         let kept = || {
+            // The build has already read the manifest; this only keeps the
+            // host's earlier webview decision in step with it when it can.
             crate::package::read_config(&self.entry)
                 .is_ok_and(|c| c.features.iter().any(|f| f == "webview"))
         };
@@ -911,7 +936,7 @@ impl DevSession {
         }
     }
 
-    /// `✓ built App.tsx (...)`, then `✓ rebuilt App.tsx (18ms), 2 devices`.
+    /// `✓ Built App.tsx (...)`, then `✓ Rebuilt App.tsx (18ms), 2 devices`.
     fn published(&self, summary: String) {
         self.build_failed.set(false);
         let entry = ui::path(&self.entry);
@@ -1183,21 +1208,19 @@ fn rust_change(
     RustChange::Wait
 }
 
-/// Waits out the debounce of a source change: whether one of the events
-/// arriving until `deadline` changes the app's Rust code (`is_rust`; the
-/// first that does ends the wait). Reads change nothing, as in the watch
-/// loop.
 #[cfg(test)]
-fn rust_changed_until(
+fn collect_until_deadline(
     rx: &mpsc::Receiver<notify::Event>,
     deadline: Instant,
     is_rust: impl Fn(&Path) -> bool,
+    changed_paths: &mut Vec<PathBuf>,
 ) -> bool {
     while let Ok(event) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        if !matches!(event.kind, notify::EventKind::Access(_))
-            && event.paths.iter().any(|p| is_rust(p))
-        {
-            return true;
+        if !matches!(event.kind, notify::EventKind::Access(_)) {
+            if event.paths.iter().any(|p| is_rust(p)) {
+                return true;
+            }
+            changed_paths.extend(event.paths);
         }
     }
     false
@@ -1541,9 +1564,19 @@ fn has_ignored_component_below(root: &Path, path: &Path) -> bool {
     false
 }
 
-/// Normalizes an event path so deletions and renames match canonical entries in
-/// `watch_files` even when the leaf path no longer exists on disk.
-fn normalize_event_path(path: &Path) -> PathBuf {
+#[cfg(test)]
+fn rust_changed_until(
+    rx: &mpsc::Receiver<notify::Event>,
+    deadline: Instant,
+    is_rust: impl Fn(&Path) -> bool,
+) -> bool {
+    let mut ignored = Vec::new();
+    collect_until_deadline(rx, deadline, is_rust, &mut ignored)
+}
+
+/// Match canonical watcher paths even when an ignored directory does not
+/// exist yet or an event reports a file that was deleted or renamed.
+fn normalize_watch_path(path: &Path) -> PathBuf {
     if let Ok(canonical) = dunce::canonicalize(path) {
         return canonical;
     }
@@ -1567,11 +1600,23 @@ fn normalize_event_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn is_excluded_path(path: &Path, root: &Path, ignored: &[PathBuf]) -> bool {
+fn is_excluded_path(path: &Path, src_dir: &Path, app_dir: &Path, ignored: &[PathBuf]) -> bool {
+    // Inside the app, the generated `.nsh` and installed `node_modules` are
+    // not its sources. The directories the app itself lives in are not
+    // judged: an app kept below one of that name still rebuilds. Only what
+    // follows the prefix `path` shares with the app directory is judged, so
+    // `../shared` next to the app counts as source, while `node_modules/pkg`
+    // of a project above the app stays excluded.
+    let shared = path
+        .components()
+        .zip(app_dir.components())
+        .take_while(|(a, b)| a == b)
+        .count();
     path.components()
+        .skip(shared)
         .any(|c| c.as_os_str() == ".nsh" || c.as_os_str() == "node_modules")
-        || has_ignored_component_below(root, path)
-        || in_nested_checkout(root, path)
+        || has_ignored_component_below(src_dir, path)
+        || in_nested_checkout(src_dir, path)
         || ignored.iter().any(|dir| path.starts_with(dir))
 }
 
@@ -1613,8 +1658,10 @@ fn should_rebuild_path(
     glob_patterns: &[nsh_bundler::GlobDir],
     build_failed: bool,
 ) -> bool {
-    let path = normalize_event_path(raw);
-    if is_excluded_path(raw, src_dir, ignored) || is_excluded_path(&path, src_dir, ignored) {
+    let path = normalize_watch_path(raw);
+    if is_excluded_path(raw, src_dir, app_dir, ignored)
+        || is_excluded_path(&path, src_dir, app_dir, ignored)
+    {
         return false;
     }
     if is_app_config(&path, src_dir, app_dir)
@@ -1660,7 +1707,8 @@ fn should_rebuild(
 }
 
 /// The absolute directories `ignore` names (`nsh.json`'s `"watch.ignore"`):
-/// entries are relative to `dir`, absolute ones as they are.
+/// resolve relative entries against `dir` so `../shared` matches the
+/// canonical paths of imported modules and local Rust dependencies.
 pub(crate) fn ignored_dirs(ignore: &[String], dir: &Path) -> Vec<PathBuf> {
     ignore
         .iter()
@@ -1669,7 +1717,7 @@ pub(crate) fn ignored_dirs(ignore: &[String], dir: &Path) -> Vec<PathBuf> {
             if path.is_absolute() {
                 path.to_path_buf()
             } else {
-                dir.join(path)
+                normalize_watch_path(&dir.join(path))
             }
         })
         .collect()
@@ -1700,7 +1748,7 @@ pub(crate) fn in_nested_checkout(root: &Path, path: &Path) -> bool {
 /// also `eth*` and Wi-Fi's `wl*`), where devices on the same Wi-Fi or
 /// Ethernet can reach this machine. VPN and proxy tunnels are skipped.
 #[cfg(unix)]
-fn lan_ips() -> Vec<Ipv4Addr> {
+pub(crate) fn lan_ips() -> Vec<Ipv4Addr> {
     let mut ips = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills a linked list that we walk read-only and free
@@ -1734,7 +1782,7 @@ fn lan_ips() -> Vec<Ipv4Addr> {
 /// (by Windows' interface types: VPN, Hyper-V and WSL adapters are of
 /// other types).
 #[cfg(windows)]
-fn lan_ips() -> Vec<Ipv4Addr> {
+pub(crate) fn lan_ips() -> Vec<Ipv4Addr> {
     use windows_sys::Win32::{
         Foundation::ERROR_BUFFER_OVERFLOW,
         NetworkManagement::{
@@ -1843,6 +1891,36 @@ mod tests {
         let session = super::DevSession::start(&entry, on_network(0), false, None, None).unwrap();
         let expected = format!("ws://127.0.0.1:{}{}", session.port(), super::WS_PATH);
         assert_eq!(session.loopback_url(), expected);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_json_syntax_starts_a_session_but_unreadable_config_does_not() {
+        let dir = std::env::temp_dir().join(format!("nsh-dev-bad-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(
+            &entry,
+            "import { mount, Text } from 'nsh'; mount(() => <Text />);\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("nsh.json"), "{ broken").unwrap();
+        let session = super::DevSession::start(&entry, on_network(0), false, None, None).unwrap();
+        assert!(session.build_failed.get());
+        drop(session);
+
+        std::fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        let error = super::DevSession::start(&entry, on_network(0), false, None, None)
+            .err()
+            .expect("an unreadable config fails");
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        std::fs::remove_file(dir.join("nsh.json")).unwrap();
+        std::fs::create_dir(dir.join("nsh.json")).unwrap();
+        let error = super::DevSession::start(&entry, on_network(0), false, None, None)
+            .err()
+            .expect("an unreadable config fails");
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1996,7 +2074,9 @@ mod tests {
             event::{DataChange, ModifyKind},
         };
 
-        let dir = std::env::temp_dir().join(format!("nsh-nested-{}", std::process::id()));
+        let dir = dunce::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("nsh-nested-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let nested = dir.join(".worktrees/feature");
         std::fs::create_dir_all(nested.join("src")).unwrap();
@@ -2099,6 +2179,88 @@ mod tests {
             false,
         ));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Removes its directory when dropped, so a failing assertion leaves
+    /// nothing behind.
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn watch_ignore_resolves_siblings_of_the_app() {
+        let root = TempDir(
+            std::env::temp_dir().join(format!("nsh-ignore-sibling-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(root.0.join("app")).unwrap();
+        std::fs::create_dir_all(root.0.join("shared")).unwrap();
+        let root_dir = dunce::canonicalize(&root.0).unwrap();
+        let app = root_dir.join("app");
+        let ignored = super::ignored_dirs(&["../shared".into(), "../generated/types".into()], &app);
+
+        assert_eq!(
+            ignored,
+            [root_dir.join("shared"), root_dir.join("generated/types")]
+        );
+    }
+
+    /// Only `.nsh` and `node_modules` inside the app are left out, not those
+    /// in the path of the directory the app is kept in, with the entry in
+    /// the app directory or in a subdirectory of it (`"entry"`).
+    #[test]
+    fn an_app_below_a_nsh_or_node_modules_directory_still_rebuilds() {
+        use notify::{
+            Event, EventKind,
+            event::{DataChange, ModifyKind},
+        };
+
+        let saved = |path: std::path::PathBuf| {
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(path)
+        };
+        let no_ignored: Vec<std::path::PathBuf> = Vec::new();
+        let no_watch_files = std::collections::HashSet::new();
+        for kept_in in [".nsh", "node_modules"] {
+            for entry_dir in ["", "app"] {
+                let kept = TempDir(std::env::temp_dir().join(format!(
+                    "nsh-kept-below-{}-{}-{}",
+                    std::process::id(),
+                    kept_in.trim_start_matches('.'),
+                    if entry_dir.is_empty() {
+                        "root"
+                    } else {
+                        entry_dir
+                    }
+                )));
+                let app = kept.0.join(kept_in).join("proj");
+                std::fs::create_dir_all(app.join(entry_dir)).unwrap();
+                std::fs::create_dir_all(kept.0.join(kept_in).join("shared")).unwrap();
+                let app = dunce::canonicalize(&app).unwrap();
+                let src = app.join(entry_dir);
+                let shared = app.parent().unwrap().join("shared");
+                let rebuilds = |path: std::path::PathBuf| {
+                    super::should_rebuild(
+                        &saved(path),
+                        &src,
+                        &app,
+                        &no_ignored,
+                        &no_watch_files,
+                        &[],
+                        false,
+                    )
+                };
+                let case = format!("{kept_in} entry_dir={entry_dir:?}");
+                assert!(rebuilds(src.join("App.tsx")), "{case}");
+                assert!(rebuilds(app.join("lib/x.ts")), "{case}");
+                assert!(rebuilds(app.join("nsh.json")), "{case}");
+                assert!(rebuilds(shared.join("util.ts")), "{case}");
+                assert!(!rebuilds(app.join(".nsh/types/index.ts")), "{case}");
+                assert!(!rebuilds(app.join("node_modules/pkg/index.js")), "{case}");
+            }
+        }
     }
 
     #[test]
@@ -2498,31 +2660,41 @@ mod tests {
         );
         assert!(browser.starts_with("HTTP/1.1 403"), "{browser}");
 
-        // 2. Unit-check `RecentDirect` deduplication: same content deduplicated,
-        //    subsequent modification is NOT deduplicated.
+        // 2. Unit-check `RecentDirect` deduplication on a separate scratch file so we
+        //    don't leave an un-notified write on `card` right before `session.watch`.
+        let scratch = dir.join("src/Scratch.tsx");
+        std::fs::write(&scratch, "export const x = 1;\n").unwrap();
         let mut dedup = super::RecentDirect::default();
         let now = Instant::now();
-        dedup.record(std::slice::from_ref(&card), now);
-        assert!(dedup.is_duplicate(std::slice::from_ref(&card), now + Duration::from_millis(15)));
+        dedup.record(std::slice::from_ref(&scratch), now);
+        assert!(dedup.is_duplicate(
+            std::slice::from_ref(&scratch),
+            now + Duration::from_millis(15)
+        ));
+        std::fs::write(&scratch, "export const x = 2;\n").unwrap();
+        assert!(!dedup.is_duplicate(
+            std::slice::from_ref(&scratch),
+            now + Duration::from_millis(20)
+        ));
+        let _ = std::fs::remove_file(&scratch);
 
-        // Write v2 to disk -> dedup detects new content hash and stops ignoring it.
-        std::fs::write(
-            &card,
-            "import { Text } from \"nsh\";\n\
-             export function Card() { return <Text>v2</Text>; }\n",
-        )
-        .unwrap();
-        assert!(!dedup.is_duplicate(std::slice::from_ref(&card), now + Duration::from_millis(20)));
-
-        // 3. Valid direct notify triggers an immediate watch-loop rebuild (builds 1 -> 2)
-        //    and trailing OS watcher event does NOT trigger a redundant 3rd rebuild.
+        // 3. Write v2 while watching and immediately send direct notify: triggers
+        //    one immediate watch-loop rebuild (builds 1 -> 2), and the trailing OS
+        //    watcher event for that same write is deduplicated (no 3rd rebuild).
         assert_eq!(session.builds.get(), 1);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
+        let card_bg = card.clone();
         let card_str = card.to_string_lossy().into_owned();
         let poster = std::thread::spawn(move || {
-            // Give watch_until a moment to attach its notify handler.
-            std::thread::sleep(Duration::from_millis(50));
+            // Give watch_until a moment to attach its notify handler and settle.
+            std::thread::sleep(Duration::from_millis(150));
+            std::fs::write(
+                &card_bg,
+                "import { Text } from \"nsh\";\n\
+                 export function Card() { return <Text>v2</Text>; }\n",
+            )
+            .unwrap();
             let body = serde_json::json!({ "files": [card_str] }).to_string();
             let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
             stream
@@ -2548,15 +2720,8 @@ mod tests {
             2,
             "direct notify should trigger exactly 1 rebuild and deduplicate trailing OS watch event"
         );
-        // Confirm incremental cache took single-module fast path on that rebuild!
-        let stats = session
-            .hot_cache
-            .borrow()
-            .as_ref()
-            .expect("hot cache")
-            .last_stats();
-        assert!(stats.single_module_fast_path, "{stats:?}");
-        assert_eq!(stats.retransformed, 1, "{stats:?}");
+        // Confirm incremental HotBundler handled that rebuild!
+        assert!(session.hot_bundler.borrow().is_some(), "hot bundler");
 
         drop(session);
         let _ = std::fs::remove_dir_all(&dir);

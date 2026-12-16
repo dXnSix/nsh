@@ -9,8 +9,10 @@ use crate::{
     },
 };
 
+type ResolverCall = (Option<String>, Vec<(String, String)>);
+
 struct TwoAxisResolver {
-    calls: Mutex<Vec<(Option<String>, Vec<(String, String)>)>>,
+    calls: Mutex<Vec<ResolverCall>>,
 }
 
 impl TwoAxisResolver {

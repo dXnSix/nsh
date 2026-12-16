@@ -18,7 +18,7 @@ use std::{
     sync::OnceLock,
 };
 
-use anyhow::bail;
+use anyhow::{Context as _, bail};
 pub(crate) use nsh_bundler::app_dir::ENTRY;
 
 /// The entry module `path` names: the file itself, or the directory's: the
@@ -31,8 +31,9 @@ pub(crate) fn resolve(path: &Path) -> anyhow::Result<PathBuf> {
         bail!("{} does not exist", path.display());
     }
     let config = path.join("nsh.json");
-    if nsh_bundler::app_dir::read(&config)
-        .ok()
+    let manifest = nsh_bundler::app_dir::read_optional(&config)
+        .with_context(|| format!("read {}", config.display()))?;
+    if manifest
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .is_some_and(|json| json.get("root").is_some())
     {
@@ -160,5 +161,22 @@ mod tests {
             app_dir_from(Path::new("/tool/Stage.tsx"), Some(Path::new("/a/app"))),
             Path::new("/a/app")
         );
+    }
+
+    #[test]
+    fn an_unreadable_config_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("nsh-entry-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.tsx"), "").unwrap();
+        assert_eq!(resolve(&dir).unwrap(), dir.join("app.tsx"));
+        std::fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        let error = resolve(&dir).unwrap_err();
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        std::fs::remove_file(dir.join("nsh.json")).unwrap();
+        std::fs::create_dir(dir.join("nsh.json")).unwrap();
+        let error = resolve(&dir).unwrap_err();
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -16,7 +16,7 @@ use crate::{
     css,
     effects::{BoxShadow, Filter},
     geometry::px,
-    style::{Color, PropertyValue, StyleDecl, StyleKey, StyleValue, TextShadow},
+    style::{Color, LineHeight, PropertyValue, StyleDecl, StyleKey, StyleValue, TextShadow},
     theme_values::Typography,
     tokens::{Token, TokenKind},
 };
@@ -301,6 +301,12 @@ fn unit(row: usize) -> &'static str {
 pub struct ClassTokens {
     /// The tokens by name.
     values: FxHashMap<Box<str>, Token>,
+    /// The numbers written without a length unit
+    /// ([`crate::Tokens::is_unitless`]).
+    unitless: FxHashSet<Box<str>>,
+    /// Whether a number is named `radius-*` or `text-*`, which may give a
+    /// step its value: without one, no step reads the tokens.
+    steps: bool,
     /// Per row (each of [`NAMESPACES`], then [`COLOR`]): each class suffix `<n>`
     /// served by a token of a type the row accepts, mapped to that token's name.
     rows: Vec<FxHashMap<Box<str>, Box<str>>>,
@@ -315,6 +321,8 @@ impl Default for ClassTokens {
     fn default() -> Self {
         Self {
             values: FxHashMap::default(),
+            unitless: FxHashSet::default(),
+            steps: false,
             rows: vec![FxHashMap::default(); ROWS],
             by_last: FxHashMap::default(),
         }
@@ -324,7 +332,7 @@ impl Default for ClassTokens {
 impl PartialEq for ClassTokens {
     /// The same tokens: the rows follow from them.
     fn eq(&self, other: &Self) -> bool {
-        self.values == other.values
+        self.values == other.values && self.unitless == other.unitless
     }
 }
 
@@ -339,6 +347,14 @@ impl ClassTokens {
         let values: FxHashMap<Box<str>, Token> = theme
             .iter()
             .map(|(name, token)| (name.into(), token.clone()))
+            .collect();
+        let steps = values.iter().any(|(k, v)| {
+            matches!(v, Token::Number(_)) && (k.starts_with("radius-") || k.starts_with("text-"))
+        });
+        let unitless: FxHashSet<Box<str>> = values
+            .iter()
+            .filter(|(k, v)| matches!(v, Token::Number(_)) && theme.is_unitless(k))
+            .map(|(k, _)| k.clone())
             .collect();
         let mut rows: Vec<FxHashMap<Box<str>, Box<str>>> = vec![FxHashMap::default(); ROWS];
         let valid_suffix =
@@ -384,9 +400,59 @@ impl ClassTokens {
         }
         ClassTokens {
             values,
+            unitless,
+            steps,
             rows,
             by_last,
         }
+    }
+
+    /// Whether some number may give a step its value ([`Self::step`]).
+    pub(crate) fn has_steps(&self) -> bool {
+        self.steps
+    }
+
+    /// The number `<scale>-<step>` (`radius-md`, `text-sm`): the value of a
+    /// named step of the Tailwind theme's scale, as Tailwind 4's
+    /// `--radius-md` is what `rounded-md` sets. It wins over the step of
+    /// the theme (Tailwind's, or `nsh.json` `"tailwind"`'s).
+    pub(crate) fn step(&self, scale: &str, step: &str) -> Option<f32> {
+        if !self.steps {
+            return None;
+        }
+        let mut name = String::with_capacity(scale.len() + 1 + step.len());
+        name.push_str(scale);
+        name.push('-');
+        name.push_str(step);
+        match self.values.get(name.as_str()) {
+            Some(Token::Number(n)) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// The number `text-<step>--line-height`: the line height of a named
+    /// step of the Tailwind theme's `text` scale, as Tailwind 4's
+    /// `--text-sm--line-height` is `text-sm`'s. Written with a length unit
+    /// (`20px`, `1.25rem`) it is that length; without one (`1.4286`,
+    /// `calc(1.25 / 0.875)`) a multiple of the size, as CSS reads a unitless
+    /// `line-height`. A negative one is none.
+    pub(crate) fn step_line_height(&self, step: &str) -> Option<LineHeight> {
+        if !self.steps {
+            return None;
+        }
+        let name = format!("text-{step}--line-height");
+        let n = match self.values.get(name.as_str()) {
+            Some(Token::Number(n)) => *n,
+            _ => return None,
+        };
+        if n < 0.0 {
+            return None;
+        }
+        Some(if self.unitless.contains(name.as_str()) {
+            LineHeight::Multiple(n)
+        } else {
+            LineHeight::Points(px(n))
+        })
     }
 
     /// The names of the tokens.
@@ -424,7 +490,9 @@ impl ClassTokens {
     pub fn changed(&self, other: &ClassTokens) -> FxHashSet<u64> {
         let mut changed = FxHashSet::default();
         for (name, token) in &self.values {
-            if other.values.get(name) != Some(token) {
+            if other.values.get(name) != Some(token)
+                || other.unitless.contains(name) != self.unitless.contains(name)
+            {
                 changed.insert(token_key(name));
             }
         }

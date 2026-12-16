@@ -77,7 +77,7 @@ trusted: every limit and check is enforced in Rust, never in JS.
   system notifications and the badge; denied, each function rejects or throws. Also `nsh-extra`'s `Push`, checked in
   each call of its JS face but `available` (`push/mod.rs` `granted`): its token, its hub of deliveries, the
   presentation settings and the delivered notifications are the process's, so a VM without the grant must not reach
-  them, and the system's permission is the whole app's, with none asked for registering or background deliveries), `host`
+  them, and the system's permission is the whole app's, with none asked for registering or background deliveries), `mediaSession` (`nsh`'s `MediaSession`: publishing Now Playing metadata and playback state and receiving `play` / `pause` / `stop` transport actions; denied, setting `metadata` or `playbackState` or calling `setActionHandler` throws `ERR_ACCESS_DENIED`, while reads still return `null` / `"none"`, and the core also checks `Access::allows_media_session` and `Environment::media_session` before emitting `Command::MediaSession`), `host`
   (`nsh`'s `host`: the embedding app's functions `host.call` may call, names or prefixes ending in `*`, `true` for all;
   names and grants are 1 to 128 of `[A-Za-z0-9_.:-]` without `..` (`access::valid_host_name`), and the core refuses
   the call of any other name before it reads the grants, since hosts may put names in paths or URLs;
@@ -119,7 +119,7 @@ trusted: every limit and check is enforced in Rust, never in JS.
 - What a refusal does: every call JS makes fails with `JsError::access_denied` (`ERR_ACCESS_DENIED`, `permission` the
   capability's key, `resource` what was asked for, `""` when the capability has none), which its promise rejects with.
   The modules check in the call, on the `System` the call gets, so the error is typed and nothing is queued:
-  `Clipboard`'s functions (`runtime/clipboard.rs`), `Picker.pickImages`, `Picker.pickFiles`, `Sound.load` / `new AudioPlayer` (`runtime/audio.rs`), `openUrl` (`runtime/device.rs`,
+  `Clipboard`'s functions (`runtime/clipboard.rs`), `Picker.pickImages`, `Picker.pickFiles`, `Picker.pickFolder`, `Sound.load` / `new AudioPlayer` (`runtime/audio.rs`), `openUrl` (`runtime/device.rs`,
   `open_url::not_granted`) and `Image.getSize` / `prefetch` (`runtime/image.rs`, `resource` the URL). `host.call` is
   refused by the core (the commit's `Command::HostCall`) and by the SDK channel (`nsh-js` `host_channel.rs`) with
   `nsh_core::host_channel::not_granted`. A refused `fetch` rejects as every failed fetch, with a `TypeError`, which

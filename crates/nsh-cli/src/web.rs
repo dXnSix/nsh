@@ -2,7 +2,7 @@
 //! (as a frontend build does), and the dev server serves a web host page
 //! (`nsh run --target web`).
 //!
-//! A packaged site, `<out>/<name>/`:
+//! A packaged site, `<out>/<stem>/` ([`crate::package::output_stem`]):
 //!
 //! ```text
 //! index.html                       the app's page (the only file that changes in place)
@@ -83,8 +83,9 @@ const DIGEST_LEN: usize = 10;
 /// Ports `--run` tries first (the next free one is used).
 const PORT: u16 = 4173;
 
-/// Writes the site `<out>/<name>/` and, with `--run`, serves it on this
-/// machine (the address is printed for the user to open).
+/// Writes the site `<out>/<stem>/` ([`crate::package::output_stem`])
+/// and, with `--run`, serves it on this machine (the address is printed
+/// for the user to open).
 pub(crate) fn package(
     options: &PackageOptions<'_>,
     config: &AppConfig,
@@ -92,7 +93,7 @@ pub(crate) fn package(
     id: &str,
     built: &Built,
 ) -> anyhow::Result<()> {
-    let dir = options.out.join(name);
+    let dir = crate::package::output_dir(options.out, name);
     let base = write_site(options, config, name, id, built, &dir, &Variant::default())?;
     if options.run {
         serve(&dir, base.as_deref().unwrap_or("/"))?;
@@ -626,6 +627,10 @@ const IMAGESIZE_GATE: &str = "nsh_feature_imagesize";
 /// app imports either from `nsh` (or `nsh` whole), or uses its own Rust UI
 /// sets whose components may call `nsh_core::element`'s audio API.
 const AUDIO_GATE: &str = "nsh_feature_audio";
+/// `MediaSession` (`nsh_core::runtime::media_session`): linked when the app
+/// imports `MediaSession` from `nsh` (or `nsh` whole), or uses its own Rust UI
+/// sets.
+const MEDIA_SESSION_GATE: &str = "nsh_feature_media_session";
 /// `EmojiPicker`'s emoji, which the page fetches for the first picker.
 const EMOJI_FILE: &str = "nsh-emoji.bin";
 
@@ -1299,14 +1304,19 @@ impl GatePlan {
         // When any chunk takes `nsh` whole (`import * as`, `import("nsh")`) or
         // uses a computed `import(name)`, `nsh` is not in `nativeExports` and
         // `runtime.js` builds its startup facade from the namespace keys
-        // present before lazy chunks run. Promote `nsh_feature_audio` into
-        // `main` so `Sound` and `AudioPlayer` are present in that facade.
-        let audio_needs_startup = every.iter().any(|uses| {
+        // present before lazy chunks run. Promote `nsh_feature_audio` and
+        // `nsh_feature_media_session` into `main` so `Sound`, `AudioPlayer`
+        // and `MediaSession` are present in that facade.
+        let nsh_needs_startup = every.iter().any(|uses| {
             uses.computed_import
                 || matches!(uses.imports.get("nsh"), Some(nsh_bundler::Imported::All))
         });
-        if audio_needs_startup && !main.iter().any(|g| g == AUDIO_GATE) {
-            main.push(AUDIO_GATE.to_owned());
+        if nsh_needs_startup {
+            for gate in [AUDIO_GATE, MEDIA_SESSION_GATE] {
+                if !main.iter().any(|g| g == gate) {
+                    main.push(gate.to_owned());
+                }
+            }
         }
         let kept_with_set = kept_with_set(&every, app_sets);
         let mut plan = BTreeMap::new();
@@ -1349,6 +1359,12 @@ impl GatePlan {
     /// that names one otherwise. A font the app registers while it runs
     /// ([`registers_fonts`]) loads the gate on demand ([`GatePlan::lazy`]).
     /// An app that does neither leaves the decoder out.
+    ///
+    /// A Rust app's runtime (`rust_root`) has every gate in `main`, its
+    /// code's use not being known, but only the fonts it ships need the
+    /// decoder as it starts: any of its code may register one while it
+    /// runs, as a UI set's Rust code may, so the gate loads on demand
+    /// otherwise.
     fn place_woff(
         &mut self,
         built: &Built,
@@ -1356,6 +1372,9 @@ impl GatePlan {
         app_sets: &[AppSet],
         per_chunk: bool,
     ) {
+        if built.rust_root {
+            self.main.retain(|g| g != WOFF_GATE);
+        }
         if self.main.iter().any(|g| g == WOFF_GATE) {
             return;
         }
@@ -1379,7 +1398,7 @@ impl GatePlan {
                 gates.push(WOFF_GATE.to_owned());
             }
         }
-        self.woff_later = uses.iter().any(|u| registers_fonts(u, app_sets));
+        self.woff_later = built.rust_root || uses.iter().any(|u| registers_fonts(u, app_sets));
     }
 
     /// Every gate some chunk loads later, each once, sorted.
@@ -1772,6 +1791,7 @@ pub(crate) fn linked_gates_of(
         gates.push(WOFF_GATE.into());
         gates.push(IMAGESIZE_GATE.into());
         gates.push(AUDIO_GATE.into());
+        gates.push(MEDIA_SESSION_GATE.into());
         gates.extend(app_sets.iter().flat_map(AppSet::every_gate));
         gates
     };
@@ -1804,12 +1824,13 @@ pub(crate) fn linked_gates_of(
             // `domainToASCII` and `domainToUnicode`; `URL` is the browser's.
             "url" | "node:url" => add("nsh_std_url".into()),
             "fs/promises" | "node:fs/promises" => add("nsh_std_fs".into()),
-            // Shaders, GPU views, `Image`, `Picker`, and audio are `nsh`'s exports.
+            // Shaders, GPU views, `Image`, `Picker`, audio, and `MediaSession` are `nsh`'s exports.
             "nsh" => match imported {
                 nsh_bundler::Imported::All => {
                     add("nsh_feature_shader".into());
                     add(IMAGESIZE_GATE.into());
                     add(AUDIO_GATE.into());
+                    add(MEDIA_SESSION_GATE.into());
                 }
                 nsh_bundler::Imported::Names(names) => {
                     if names.iter().any(|n| SHADER_EXPORTS.contains(&n.as_str())) {
@@ -1823,6 +1844,9 @@ pub(crate) fn linked_gates_of(
                     }
                     if names.iter().any(|n| AUDIO_EXPORTS.contains(&n.as_str())) {
                         add(AUDIO_GATE.into());
+                    }
+                    if names.iter().any(|n| n == "MediaSession") {
+                        add(MEDIA_SESSION_GATE.into());
                     }
                 }
             },
@@ -1861,8 +1885,13 @@ pub(crate) fn linked_gates_of(
                         }
                     }
                     add(IMAGESIZE_GATE.into());
-                    // The app's own Rust components may call `nsh_core::element`'s audio API.
+                    // The app's own Rust components may call `nsh_core::element`'s audio or media-session APIs.
                     add(AUDIO_GATE.into());
+                    add(MEDIA_SESSION_GATE.into());
+                    // They may also mount a shader view of their own, which the
+                    // bundle's code never spells: without the gate its layer
+                    // encodes as `null` and the view draws nothing.
+                    add("nsh_feature_shader".into());
                 }
             }
         }
@@ -3061,6 +3090,27 @@ mod tests {
         built.entry_native_use = None;
         built.native_use = None;
         assert_eq!(split(&built), linked);
+
+        // A Rust app, whose use is not known either: its code may register
+        // a font while it runs, so the runtime asks for the decoder with the
+        // first WOFF font, and the page does not load it before the start.
+        let mut rust_app = crate::build::rust_root();
+        rust_app.assets.clear();
+        let plan = GatePlan::of(&rust_app);
+        assert!(!plan.main.iter().any(|g| g == WOFF_GATE));
+        assert!(plan.lazy().contains(&WOFF_GATE));
+        assert_eq!(split(&rust_app), on_demand);
+        assert!(plan.entry_sides(&published, true).is_empty());
+        // A TrueType font of its own changes nothing.
+        rust_app.assets.push(asset("fonts/Body.ttf", &ttf));
+        assert_eq!(split(&rust_app), on_demand);
+        // One that ships a WOFF2 font registers it as it starts: the decoder
+        // is in the main module.
+        rust_app.assets.push(asset("fonts/Brand.woff2", &woff2));
+        let plan = GatePlan::of(&rust_app);
+        assert!(plan.main.iter().any(|g| g == WOFF_GATE));
+        assert!(!plan.lazy().contains(&WOFF_GATE));
+        assert_eq!(split(&rust_app), linked);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3497,6 +3547,8 @@ mod tests {
         );
         assert!(gates.contains(&"nsh_ui_set_app_charts".to_owned()));
         assert!(!gates.contains(&"nsh_ui_set_app_storage".to_owned()));
+        // The set's Rust components may mount a shader view the bundle never spells.
+        assert!(gates.contains(&"nsh_feature_shader".to_owned()));
         // Not known: every set.
         let all = linked_gates_of(None, &sets);
         assert!(all.contains(&"nsh_ui_set_app_charts".to_owned()));
@@ -3976,8 +4028,8 @@ mod tests {
             ["nsh_feature_shader"]
         );
         // The parts, the four standard modules, shaders, the WOFF decoder,
-        // image header inspection (`imagesize`), and audio.
-        let every = nsh_base::parts::ALL.len() + 8;
+        // image header inspection (`imagesize`), audio, and media session.
+        let every = nsh_base::parts::ALL.len() + 9;
         assert_eq!(gates(&[("nsh/base", None)]).len(), every);
         let mut computed = uses(&[]);
         computed.computed_import = true;
@@ -4200,6 +4252,39 @@ mod tests {
                 .iter()
                 .any(|g| g == AUDIO_GATE)
         );
+
+        // `MediaSession` follows the exact same pruning rules under `nsh_feature_media_session`.
+        let blank_plan = GatePlan::of(&blank);
+        assert!(!blank_plan.main.iter().any(|g| g == MEDIA_SESSION_GATE));
+        assert!(!blank_plan.lazy().contains(&MEDIA_SESSION_GATE));
+
+        let eager_ms = built_with(
+            uses(&[("nsh", Some(&["mount", "MediaSession"]))]),
+            Vec::new(),
+        );
+        let eager_ms_plan = GatePlan::of(&eager_ms);
+        assert!(eager_ms_plan.main.iter().any(|g| g == MEDIA_SESSION_GATE));
+        assert!(!eager_ms_plan.lazy().contains(&MEDIA_SESSION_GATE));
+
+        let lazy_ms = built_with(
+            uses(&[("nsh", Some(&["mount", "View"]))]),
+            vec![chunk(
+                "LazyMedia.js",
+                uses(&[("nsh", Some(&["MediaSession"]))]),
+            )],
+        );
+        let lazy_ms_plan = GatePlan::of(&lazy_ms);
+        assert!(!lazy_ms_plan.main.iter().any(|g| g == MEDIA_SESSION_GATE));
+        assert_eq!(
+            lazy_ms_plan.chunks.get("LazyMedia.js"),
+            Some(&vec![MEDIA_SESSION_GATE.to_owned()])
+        );
+        assert!(lazy_ms_plan.lazy().contains(&MEDIA_SESSION_GATE));
+
+        let lazy_all_plan = GatePlan::of(&lazy_all);
+        assert!(lazy_all_plan.main.iter().any(|g| g == MEDIA_SESSION_GATE));
+        assert!(!lazy_all_plan.lazy().contains(&MEDIA_SESSION_GATE));
+        assert!(gates.iter().any(|g| g == MEDIA_SESSION_GATE));
     }
 
     #[test]

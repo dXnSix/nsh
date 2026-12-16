@@ -27,9 +27,9 @@ use nsh_core::{
     platform::{Network, NetworkKind},
 };
 use nsh_engine::{
-    App, Assets, Bundle, ColorScheme, Edges, Engine, EngineConfig, EngineControl, Environment,
-    HourCycle, Idiom, Languages, Lifecycle, Locale, LocaleSettings, MountSink, Policy, Root,
-    TimeZone,
+    App, Assets, Bundle, ColorScheme, DatePattern, Edges, Engine, EngineConfig, EngineControl,
+    Environment, HourCycle, Idiom, Languages, Lifecycle, Locale, LocaleSettings, MountSink, Policy,
+    Root, TimeZone,
 };
 
 use crate::{
@@ -91,10 +91,12 @@ pub(crate) struct Host {
     access: Mutex<Arc<nsh_engine::Access>>,
     /// Resolved design tokens set by the host.
     host_tokens: Mutex<Option<Arc<nsh_engine::ResolvedTokens>>>,
-    /// Links the system opened the app with (`NshView.openUrl`) before an
-    /// engine started: the next one applies them before the app's code
-    /// first runs (`UrlScheme.url()`).
-    url_schemes: Mutex<Vec<EventPayload>>,
+    /// What the system handed the app before an engine started: the links
+    /// it opened it with (`NshView.openUrl`, the app's address when its
+    /// code first runs) and the text another app shared to it
+    /// (`Application.on("openText")`). The next engine applies them before
+    /// the app's code first runs.
+    early_events: Mutex<Vec<(EventKind, EventPayload)>>,
     /// Font files the embedding app registers (`NshView.registerFont`),
     /// applied to the running app and to every app loaded later.
     fonts: Mutex<Vec<Vec<u8>>>,
@@ -301,7 +303,7 @@ impl Host {
         // the links that came before are the app's address when its code
         // first runs.
         let tokens = self.host_tokens.lock().expect("tokens").clone();
-        let links = std::mem::take(&mut *self.url_schemes.lock().expect("links"));
+        let early = std::mem::take(&mut *self.early_events.lock().expect("early events"));
         let fonts = self.fonts.lock().expect("fonts").clone();
         let components_host = Arc::clone(self);
         let setup = move |control: &EngineControl| {
@@ -316,8 +318,8 @@ impl Host {
             for font in fonts {
                 control.register_font(font);
             }
-            for payload in links {
-                control.dispatch_event(nsh_core::ROOT_ID, EventKind::UrlScheme, payload);
+            for (kind, payload) in early {
+                control.dispatch_event(nsh_core::ROOT_ID, kind, payload);
             }
         };
         match Engine::start_with(
@@ -720,6 +722,13 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         .map(|dir| std::path::PathBuf::from(String::from(dir)));
     let mut ui = UiAnimation::default();
     ui.gpu.set_view(view.clone());
+    #[cfg(feature = "shader")]
+    {
+        let vulkan_guard =
+            crate::vulkan_guard::init(&mut env, view.as_obj(), support_dir.as_deref());
+        ui.shaders.set_vulkan_guard(vulkan_guard.clone());
+        ui.gpu.set_vulkan_guard(vulkan_guard);
+    }
     let host = Arc::new(Host {
         view,
         density: Density::new(density),
@@ -758,7 +767,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         storage: Mutex::new(None),
         access: Mutex::new(Arc::default()),
         host_tokens: Mutex::new(None),
-        url_schemes: Mutex::default(),
+        early_events: Mutex::default(),
         fonts: Mutex::new(Vec::new()),
         inline_images: Mutex::default(),
         flattener: Arc::default(),
@@ -859,6 +868,31 @@ extern "system" fn Java_com_longbridge_nsh_Native_setContentCulling(
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     host.set_content_culling(enabled != 0);
+}
+
+/// Whether loaded apps may claim an OS `MediaSession` and its playback
+/// notification (`NshView.setMediaSessionEnabled`).
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_setMediaSession(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    enabled: jboolean,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let enabled = enabled != 0;
+    let environment = {
+        let mut env = host.environment.lock().expect("environment");
+        if env.media_session == enabled {
+            return;
+        }
+        env.media_session = enabled;
+        *env
+    };
+    if let Some(control) = host.control() {
+        control.set_environment(environment);
+    }
 }
 
 /// The directory the storage of the apps loaded next is kept in (null: each
@@ -1472,7 +1506,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_resize(
 /// 3 cellular, 4 wired, 5 other), metered (1), Data Saver on it (1).
 /// `locale`: `Locale.getDefault()`'s language tag; `regional`: the format
 /// locale's, with Android 14's regional preferences as its extension;
-/// `accent`: the dynamic colors' primary in light and in dark (ARGB), null
+/// `short_date`: `DateFormat.getDateFormat`'s pattern, or empty; `accent`: the dynamic colors' primary in light and in dark (ARGB), null
 /// before Android 12.
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Native_environment(
@@ -1485,15 +1519,16 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     time_zone: JString<'_>,
     languages: JString<'_>,
     regional: JString<'_>,
+    short_date: JString<'_>,
     accent: jni::objects::JIntArray<'_>,
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     let len = env.get_array_length(&values).unwrap_or(0).max(0) as usize;
-    if len < 18 {
+    if len < 19 {
         return;
     }
-    let mut v = vec![0f32; len.min(25)];
+    let mut v = vec![0f32; len.min(26)];
     if env.get_float_array_region(&values, 0, &mut v).is_err() {
         return;
     }
@@ -1539,15 +1574,17 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     })
     .expensive(v[16] != 0.0)
     .constrained(v[17] != 0.0);
-    if v.len() >= 25 {
-        environment.high_contrast = v[18] != 0.0;
-        environment.bold_text = v[19] != 0.0;
-        environment.invert_colors = v[20] != 0.0;
+    // `NshView.setUiScale` (the engine holds it to its range).
+    environment.ui_scale = v[18];
+    if v.len() >= 26 {
+        environment.high_contrast = v[19] != 0.0;
+        environment.bold_text = v[20] != 0.0;
+        environment.invert_colors = v[21] != 0.0;
         environment.system_gesture_insets = Edges {
-            top: Points(v[21]),
-            right: Points(v[22]),
-            bottom: Points(v[23]),
-            left: Points(v[24]),
+            top: Points(v[22]),
+            right: Points(v[23]),
+            bottom: Points(v[24]),
+            left: Points(v[25]),
         };
     }
     if let Ok(tag) = env.get_string(&locale) {
@@ -1576,6 +1613,15 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
         settings.first_day_of_week = preferences.first_day_of_week;
         settings.measurement_system = preferences.measurement_system;
         settings.temperature_unit = preferences.temperature_unit;
+        settings.short_date_pattern = preferences.short_date_pattern;
+    }
+    // The user's short date format over the region's.
+    if let Some(pattern) = env
+        .get_string(&short_date)
+        .ok()
+        .and_then(|p| DatePattern::parse(&String::from(p)))
+    {
+        settings.short_date_pattern = pattern;
     }
     environment.color_scheme = if dark != 0 {
         ColorScheme::Dark
@@ -2212,6 +2258,9 @@ fn intern_event_key(key: &str) -> Option<&'static str> {
         "error" => "error",
         "text" => "text",
         "dragging" => "dragging",
+        // `ApplicationOpenText`'s subject (`nsh-core`'s
+        // `share_text::SUBJECT`).
+        "subject" => "subject",
         "has" => "has",
         // `Mounter.backProgress`'s steps (`BackProgressEvent::from_payload`).
         "phase" => "phase",
@@ -2382,15 +2431,22 @@ extern "system" fn Java_com_longbridge_nsh_Native_eventMap(
     }
     match host.control() {
         Some(control) => control.dispatch_event(id as NodeId, kind, payload),
-        // A link before the app runs (the launch intent's): the engine
-        // that starts next applies it.
-        None if kind == EventKind::UrlScheme => {
-            let mut links = host.url_schemes.lock().expect("links");
-            // As many as the core keeps for a listener, the oldest dropped.
-            if links.len() == nsh_core::url_scheme::MAX_PENDING {
-                links.remove(0);
+        // A link or a share before the app runs (the launch intent's): the
+        // engine that starts next applies it.
+        None if matches!(kind, EventKind::UrlScheme | EventKind::ShareText) => {
+            let mut early = host.early_events.lock().expect("early events");
+            // As many of each kind as the core keeps for a listener, the
+            // oldest of that kind dropped: links never push out a share.
+            let max = match kind {
+                EventKind::ShareText => nsh_core::share_text::MAX_PENDING,
+                _ => nsh_core::url_scheme::MAX_PENDING,
+            };
+            if early.iter().filter(|(k, _)| *k == kind).count() == max
+                && let Some(oldest) = early.iter().position(|(k, _)| *k == kind)
+            {
+                early.remove(oldest);
             }
-            links.push(payload);
+            early.push((kind, payload));
         }
         None => {}
     }
