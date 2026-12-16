@@ -753,3 +753,13 @@ fn a_panel_with_max_size_below_default_min_size_does_not_panic_on_drag_or_step()
     assert!(app.shows("Reported none"));
     assert_eq!(seen.lock().unwrap().now, Some(80.0));
 }
+
+#[test]
+fn repeated_unchanged_layout_frames_preserve_panel_sizes_without_churn() {
+    let mut app = start::<Columns>();
+    app.wait_for("Widths 150 249 0").unwrap();
+    // Re-settling with identical viewport and layout keeps exact panel sizes and zero spurious reports.
+    assert!(app.settle());
+    app.wait_for("Widths 150 249 0").unwrap();
+    assert!(app.shows("Reported none"));
+}

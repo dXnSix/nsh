@@ -314,7 +314,6 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId, is_top_edge: Memo<bool>) -> Any
                             ctx.surface_size.get(),
                             ctx.options.get(),
                             a.area.with(|_| ()),
-                            a.dock_drag.get(),
                         );
                     }
                     if active {

@@ -504,6 +504,8 @@ pub(crate) struct Surface {
     pub(crate) base: RefCell<Option<Rc<crate::compose::Composition>>>,
     /// Composed items (web views) drawn by the last frame.
     composed: RefCell<Vec<Rc<dyn Hosted>>>,
+    /// Overflow engine messages deferred past [`FRAME_BATCHES`] during active animation.
+    deferred_messages: RefCell<std::collections::VecDeque<Message>>,
     /// The window's chrome: title bar, menus ([`crate::chrome`]).
     pub(crate) chrome: crate::chrome::Chrome,
     /// A top-level window that has not shown yet: its first show paints it
@@ -615,6 +617,7 @@ impl Surface {
             composition: RefCell::default(),
             base: RefCell::default(),
             composed: RefCell::default(),
+            deferred_messages: RefCell::default(),
             on_resized: RefCell::default(),
             resize_late: Cell::new(false),
             shortcuts: RefCell::default(),
@@ -1588,6 +1591,11 @@ impl Surface {
 
     /// True when `composed` holds the exact same composed items in the same
     /// order as the last frame.
+    pub(crate) fn composed_items_match(&self, live: &[Rc<dyn Hosted>]) -> bool {
+        let old = self.composed.borrow();
+        old.len() == live.len() && old.iter().zip(live).all(|(a, b)| Rc::ptr_eq(a, b))
+    }
+
     pub(crate) fn composed_same(&self, composed: &[crate::render::Composed]) -> bool {
         composed_same(&self.composed, composed)
     }
@@ -1639,30 +1647,60 @@ impl Surface {
     }
 
     fn drain_queued(self: &Rc<Self>) {
+        /// Maximum time spent draining queued engine batches per tick while motion/animations
+        /// are actively ticking, matching macOS so heavy batch bursts cannot starve frame pacing.
+        const FRAME_BATCHES: std::time::Duration = std::time::Duration::from_millis(4);
         let started = self
             .fps
             .borrow()
             .as_ref()
             .map(|_| std::time::Instant::now());
+        let budget_started = std::time::Instant::now();
         self.pending.borrow().store(false, Ordering::Release);
-        let mut messages: Vec<Message> = match &*self.rx.borrow() {
-            Some(rx) => rx.try_iter().collect(),
-            None => return,
-        };
-        nsh_core::MountBatch::coalesce_content_size_requests(messages.iter_mut().filter_map(|m| {
-            match m {
-                Message::Batch(batch) => Some(batch),
-                _ => None,
+        {
+            let mut queue = self.deferred_messages.borrow_mut();
+            match &*self.rx.borrow() {
+                Some(rx) => queue.extend(rx.try_iter()),
+                None => {
+                    if queue.is_empty() {
+                        return;
+                    }
+                }
             }
-        }));
+            nsh_core::MountBatch::coalesce_content_size_requests(queue.iter_mut().filter_map(
+                |m| match m {
+                    Message::Batch(batch) => Some(batch),
+                    _ => None,
+                },
+            ));
+        }
+        let throttle = self.ticker.borrow().is_some();
         let mut applied = false;
-        for message in messages {
+        let mut count = 0usize;
+        let mut remaining = false;
+        loop {
+            let next = self.deferred_messages.borrow_mut().pop_front();
+            let Some(message) = next else {
+                break;
+            };
             applied |= self.handle(message);
+            count += 1;
+            if throttle
+                && count >= 1
+                && !self.deferred_messages.borrow().is_empty()
+                && budget_started.elapsed() >= FRAME_BATCHES
+            {
+                remaining = true;
+                break;
+            }
         }
         if applied {
             self.write_animations();
         }
         self.ensure_ticking();
+        if remaining {
+            self.wake();
+        }
         if let (Some(started), Some(fps)) = (started, self.fps()) {
             fps.drained(started.elapsed(), applied);
         }

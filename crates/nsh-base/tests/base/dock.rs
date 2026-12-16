@@ -2330,3 +2330,16 @@ fn a_compact_drawer_and_its_backdrop_stay_inside_the_area_beside_a_sidebar() {
     assert!(app.shows("Sidebar pressed 1"));
     assert!(app.shows("Panel files"));
 }
+
+#[test]
+fn title_bar_tab_group_updates_without_subscribing_to_pixel_rate_dock_drag() {
+    let src = include_str!("../../src/dock/tab_group.rs");
+    let effect_start = src
+        .find("let active = in_title_bar.get();")
+        .expect("title_bar measure_bar effect present");
+    let effect_block = &src[effect_start..(effect_start + 360).min(src.len())];
+    assert!(
+        !effect_block.contains("dock_drag"),
+        "titleBar measure_bar effect must not subscribe to pixel-rate dock_drag: {effect_block}"
+    );
+}
