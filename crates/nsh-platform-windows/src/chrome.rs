@@ -1172,26 +1172,72 @@ pub(crate) fn nc_hit_test(surface: &Surface, hwnd: HWND, lparam: LPARAM) -> Opti
         }
     }
     if hidden(hwnd) {
-        if attrs.resizable && !zoomed(hwnd) && p.y < border {
-            let mut client = RECT::default();
-            // SAFETY: a query with a local out value.
-            let _ = unsafe { GetClientRect(hwnd, &mut client) };
-            let code = if p.x < border * 2 {
-                HTTOPLEFT
-            } else if p.x >= client.right - border * 2 {
-                HTTOPRIGHT
-            } else {
-                HTTOP
-            };
-            return result(code);
-        }
-        if let Some(code) = caption_at(surface, hwnd, x, y) {
-            return Some(LRESULT(code as isize));
-        }
+        let mut client = RECT::default();
+        // SAFETY: a query with a local out value.
+        let _ = unsafe { GetClientRect(hwnd, &mut client) };
+        let caption = caption_at(surface, hwnd, x, y);
+        return Some(LRESULT(hidden_title_bar_hit_test(
+            surface,
+            &attrs,
+            zoomed(hwnd),
+            p,
+            client.right,
+            border,
+            scale,
+            caption,
+        ) as isize));
     }
     Some(LRESULT(
         view_code(surface, &attrs, zoomed(hwnd), x, y) as isize
     ))
+}
+
+/// Top-edge resize grip (in points) that always stays `HTTOP`/`HTTOPLEFT`/
+/// `HTTOPRIGHT` on an unmaximized hidden-title-bar window; below it
+/// (`y >= 4pt`), interactive views opting out of window drag (`HTCLIENT`) and
+/// drawn caption buttons receive clicks instead of being clipped by `HTTOP`.
+const HIDDEN_TOP_RESIZE_GRIP_PT: f32 = 4.0;
+
+/// Resolves the `WM_NCHITTEST` code for a hidden-title-bar window once
+/// `DefWindowProcW` reported `HTCLIENT` and client coordinates were computed.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure hit-test helper extracted from nc_hit_test for unit testing"
+)]
+fn hidden_title_bar_hit_test(
+    surface: &Surface,
+    attrs: &crate::shell::Attrs,
+    is_zoomed: bool,
+    p: POINT,
+    client_width_px: i32,
+    border: i32,
+    scale: f32,
+    caption: Option<u32>,
+) -> u32 {
+    let (x, y) = (p.x as f32 / scale, p.y as f32 / scale);
+    if attrs.resizable && !is_zoomed && p.y < border {
+        let top_grip = (HIDDEN_TOP_RESIZE_GRIP_PT * scale).round() as i32;
+        if p.y >= top_grip {
+            if let Some(code) = caption {
+                return code;
+            }
+            if view_code(surface, attrs, false, x, y) == HTCLIENT {
+                return HTCLIENT;
+            }
+        }
+        let code = if p.x < border * 2 {
+            HTTOPLEFT
+        } else if p.x >= client_width_px - border * 2 {
+            HTTOPRIGHT
+        } else {
+            HTTOP
+        };
+        return crate::shell::allowed(code, attrs, is_zoomed);
+    }
+    if let Some(code) = caption {
+        return code;
+    }
+    view_code(surface, attrs, is_zoomed, x, y)
 }
 
 /// What the app's views answer to a hit test at `(x, y)` (client points):
@@ -4359,6 +4405,139 @@ mod tests {
         assert_eq!(
             PopupAt::from_client(Some((12.5, 34.0))),
             PopupAt::Client(12.5, 34.0)
+        );
+    }
+
+    #[test]
+    fn hidden_title_bar_hit_test_yields_htclient_for_no_drag_buttons_below_top_grip() {
+        use nsh_core::ViewKind;
+        use nsh_core::desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes};
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+
+        use crate::geom::rect;
+        use crate::view::NshView;
+
+        let build_titlebar = |surface: &std::rc::Rc<Surface>, width: f32, height: f32| {
+            surface.root.state_mut().frame = rect(0.0, 0.0, width, height);
+            let bar = NshView::new(2, ViewKind::View);
+            bar.state_mut().frame = rect(0.0, 0.0, width, 34.0);
+            bar.insert_before(&surface.root, None);
+            bar.state_mut().props.window_drag = Some(true);
+            crate::input::props_changed(surface, &bar);
+
+            // Interactive titlebar button (`desktop={{ windowDrag: false }}`) at `y = 4..30pt`.
+            let button = NshView::new(4, ViewKind::View);
+            button.state_mut().frame = rect(180.0, 4.0, 26.0, 26.0);
+            button.insert_before(&bar, None);
+            button.state_mut().props.window_drag = Some(false);
+            crate::input::props_changed(surface, &button);
+        };
+
+        // 1. Direct helper checks at 100% (`border = 8`) and 150% (`border = 12`) DPI scales.
+        let mut attrs = crate::shell::Attrs::default();
+        attrs.title_bar.style = TitleBarStyle::Hidden;
+        for (scale, border, width_pt) in [(1.0f32, 8i32, 600.0f32), (1.5f32, 12i32, 600.0f32)] {
+            let surface = Surface::new(Default::default());
+            build_titlebar(&surface, width_pt, 200.0);
+            let width_px = (width_pt * scale).round() as i32;
+            let hit = |x_pt: f32, y_pt: f32, caption: Option<u32>| {
+                let p = POINT {
+                    x: (x_pt * scale).round() as i32,
+                    y: (y_pt * scale).round() as i32,
+                };
+                hidden_title_bar_hit_test(
+                    &surface, &attrs, false, p, width_px, border, scale, caption,
+                )
+            };
+
+            // Outer top resize grip (`y < 4pt`) stays `HTTOP` even above the button.
+            assert_eq!(hit(190.0, 1.0, None), HTTOP);
+            assert_eq!(hit(190.0, 3.0, None), HTTOP);
+            assert_eq!(hit(4.0, 2.0, None), HTTOPLEFT);
+            assert_eq!(hit(width_pt - 4.0, 2.0, None), HTTOPRIGHT);
+
+            // Explicit `windowDrag: false` button across `y = 4..30pt` returns `HTCLIENT`.
+            for y_pt in [4.0, 5.0, 6.0, 7.0, 10.0, 17.0, 29.0] {
+                assert_eq!(
+                    hit(190.0, y_pt, None),
+                    HTCLIENT,
+                    "expected HTCLIENT over windowDrag:false button at scale={scale}, y={y_pt}"
+                );
+            }
+
+            // Empty titlebar drag space keeps `HTTOP` inside `y < border`, then `HTCAPTION`.
+            assert_eq!(hit(100.0, 5.0, None), HTTOP);
+            assert_eq!(hit(100.0, 12.0, None), HTCAPTION);
+
+            // Drawn caption button inside `4pt..border` keeps its caption code.
+            assert_eq!(hit(width_pt - 20.0, 5.0, Some(HTCLOSE)), HTCLOSE);
+        }
+
+        // 2. End-to-end `nc_hit_test` on an unmaximized hidden-title-bar HWND.
+        let app = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (600, 240),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hwnd = app.hwnd();
+        let mut win_attrs = WindowAttributes::default();
+        let mut title_bar = TitleBarOptions::default();
+        title_bar.style = TitleBarStyle::Hidden;
+        win_attrs.title_bar = Some(title_bar);
+        crate::shell::apply(app.surface(), hwnd, &win_attrs);
+
+        let scale = scale_of(app.surface(), hwnd);
+        let mut client = RECT::default();
+        // SAFETY: local out value for test window.
+        let _ = unsafe { GetClientRect(hwnd, &mut client) };
+        build_titlebar(
+            app.surface(),
+            client.right as f32 / scale,
+            client.bottom as f32 / scale,
+        );
+
+        let hit_hwnd = |x_pt: f32, y_pt: f32| -> u32 {
+            let mut pt = POINT {
+                x: (x_pt * scale).round() as i32,
+                y: (y_pt * scale).round() as i32,
+            };
+            // SAFETY: local point converted to screen coordinates for WM_NCHITTEST.
+            let _ = unsafe { ClientToScreen(hwnd, &mut pt) };
+            let lparam = LPARAM((((pt.y as u16 as u32) << 16) | (pt.x as u16 as u32)) as isize);
+            nc_hit_test(app.surface(), hwnd, lparam)
+                .expect("nc_hit_test result")
+                .0 as u32
+        };
+
+        assert_eq!(hit_hwnd(190.0, 2.0), HTTOP, "y < 4pt remains HTTOP");
+        assert_eq!(
+            hit_hwnd(190.0, 5.0),
+            HTCLIENT,
+            "windowDrag:false button at y=5pt yields HTCLIENT"
+        );
+        assert_eq!(
+            hit_hwnd(190.0, 17.0),
+            HTCLIENT,
+            "windowDrag:false button center yields HTCLIENT"
+        );
+        assert_eq!(
+            hit_hwnd(190.0, 29.0),
+            HTCLIENT,
+            "windowDrag:false button bottom yields HTCLIENT"
+        );
+        assert_eq!(
+            hit_hwnd(100.0, 5.0),
+            HTTOP,
+            "empty drag space inside top border remains HTTOP"
+        );
+        assert_eq!(
+            hit_hwnd(100.0, 17.0),
+            HTCAPTION,
+            "empty drag space below top border remains HTCAPTION"
         );
     }
 }
