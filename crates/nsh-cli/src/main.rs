@@ -218,6 +218,10 @@ enum Command {
         /// current one), or an app's entry.
         #[arg(default_value = ".")]
         path: PathBuf,
+        /// The app's directory (`nsh.json`, crates, assets), when the test
+        /// files are kept outside it.
+        #[arg(long, value_name = "DIR")]
+        app: Option<PathBuf>,
         /// The entry of the app `path` is part of (set from it).
         #[arg(skip)]
         entry: PathBuf,
@@ -1353,6 +1357,7 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
     // The app a test's path is part of.
     if let Command::Test {
         path,
+        app,
         entry,
         coverage,
         release,
@@ -1372,7 +1377,12 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
             }
         }
         *path = dunce::canonicalize(&*path).with_context(|| format!("{}", path.display()))?;
-        *entry = test::app_entry(path)?;
+        if let Some(dir) = app {
+            entry::set_app_dir(dir)?;
+            *entry = entry::resolve(dir)?;
+        } else {
+            *entry = test::app_entry(path)?;
+        }
     }
     if let Command::Package(args) = &mut command
         && args.probe
@@ -1567,13 +1577,10 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         Some(path) if !path.is_empty() => {
             let path = PathBuf::from(path);
             let text = std::fs::read_to_string(&path).with_context(|| {
-                format!(
-                    "failed to read NSH_SERVED_SETS_JSON `{}`",
-                    path.display()
-                )
+                format!("failed to read NSH_SERVED_SETS_JSON `{}`", path.display())
             })?;
-            let desc = nsh_core::element::description::Description::from_json(&text)
-                .map_err(|e| {
+            let desc =
+                nsh_core::element::description::Description::from_json(&text).map_err(|e| {
                     anyhow::anyhow!(
                         "failed to parse NSH_SERVED_SETS_JSON `{}` as Description JSON: {e}",
                         path.display()
@@ -1756,6 +1763,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
         } => check::check(&entry, tsc.as_deref(), &args),
         Command::Test {
             path,
+            app: _,
             entry,
             filter,
             release,
@@ -2626,6 +2634,17 @@ mod command_tests {
                 target: Some(Target::Windows),
                 ..
             }
+        ));
+        let with_app =
+            Cli::try_parse_from(["nsh", "test", "--app", ".", "../../tests/tsx/canvas"]).unwrap();
+        assert!(matches!(
+            with_app.command,
+            Command::Test {
+                app: Some(ref dir),
+                ref path,
+                ..
+            } if dir == std::path::Path::new(".")
+                && path == std::path::Path::new("../../tests/tsx/canvas")
         ));
     }
 
