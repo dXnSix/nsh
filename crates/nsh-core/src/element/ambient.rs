@@ -1752,15 +1752,7 @@ pub fn dev_instances(id: crate::NodeId) -> Answer<Vec<crate::inspect::DevInstanc
 /// Batched lookup of `(source, instances)` for all `ids` in a single script
 /// inspection round-trip (dev tools, feature `inspect`). To await in a task.
 #[cfg(feature = "inspect")]
-pub fn dev_facts_batch(
-    ids: Vec<crate::NodeId>,
-) -> Answer<
-    Vec<(
-        crate::NodeId,
-        Option<crate::inspect::DevSource>,
-        Vec<crate::inspect::DevInstance>,
-    )>,
-> {
+pub fn dev_facts_batch(ids: Vec<crate::NodeId>) -> Answer<Vec<crate::inspect::DevNodeFacts>> {
     let (answer, slot) = Answer::new();
     act(Action::Inspect(crate::inspect::Request::FactsBatch(
         ids, slot,

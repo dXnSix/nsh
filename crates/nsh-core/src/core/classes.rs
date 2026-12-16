@@ -3324,15 +3324,8 @@ impl<M: TextEngine> Core<M> {
                     && (d & deps::CURRENT_COLOR == 0 || current.inline.is_none())
             };
             if can_cache_base {
-                let cache_key = ResolvedKey::new(
-                    &classes,
-                    &env,
-                    window,
-                    rtl,
-                    states,
-                    pos,
-                    current.inherited,
-                );
+                let cache_key =
+                    ResolvedKey::new(&classes, &env, window, rtl, states, pos, current.inherited);
                 let cached_base = if let Some(hit) = self.resolved_base_styles.get(&cache_key) {
                     self.work.style_cache_hits += 1;
                     hit.clone()
@@ -3839,8 +3832,12 @@ mod tests {
                 *uncached.nodes[k_u as usize].text_style
             );
             assert_eq!(
-                cached.layout.style(cached.nodes[k_c as usize].layout.unwrap()),
-                uncached.layout.style(uncached.nodes[k_u as usize].layout.unwrap()),
+                cached
+                    .layout
+                    .style(cached.nodes[k_c as usize].layout.unwrap()),
+                uncached
+                    .layout
+                    .style(uncached.nodes[k_u as usize].layout.unwrap()),
             );
         }
     }
@@ -3872,18 +3869,59 @@ mod tests {
 
         // Scope A (10) -> child (11) -> nested Scope B (12) -> nested child (13); sibling Scope C (14).
         let ops = [
-            Op::Create { id: 10, tag: Tag::View },
-            Op::Create { id: 11, tag: Tag::View },
-            Op::SetProp { id: 11, prop: Prop::Class(Box::from("bg-primary")) },
-            Op::Create { id: 12, tag: Tag::View },
-            Op::Create { id: 13, tag: Tag::View },
-            Op::SetProp { id: 13, prop: Prop::Class(Box::from("bg-primary")) },
-            Op::Create { id: 14, tag: Tag::View },
-            Op::Insert { parent: ROOT_ID, child: 10, before: None },
-            Op::Insert { parent: 10, child: 11, before: None },
-            Op::Insert { parent: 11, child: 12, before: None },
-            Op::Insert { parent: 12, child: 13, before: None },
-            Op::Insert { parent: ROOT_ID, child: 14, before: None },
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 11,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: 11,
+                prop: Prop::Class(Box::from("bg-primary")),
+            },
+            Op::Create {
+                id: 12,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 13,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: 13,
+                prop: Prop::Class(Box::from("bg-primary")),
+            },
+            Op::Create {
+                id: 14,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 10,
+                before: None,
+            },
+            Op::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+            Op::Insert {
+                parent: 11,
+                child: 12,
+                before: None,
+            },
+            Op::Insert {
+                parent: 12,
+                child: 13,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 14,
+                before: None,
+            },
         ];
         for op in ops {
             core.apply(op).unwrap();
@@ -3913,7 +3951,10 @@ mod tests {
         core.set_scope_tokens(k10, Some(Arc::clone(&dark)));
         let _ = core.commit();
         let parent_child_bg_dark = core.nodes[k11 as usize].view_style.background_color;
-        assert_eq!(core.nodes[k13 as usize].view_style.background_color, nested_bg_before);
+        assert_eq!(
+            core.nodes[k13 as usize].view_style.background_color,
+            nested_bg_before
+        );
         assert_ne!(parent_child_bg_dark, nested_bg_before);
 
         // Toggle Scope A back to light: hits Arc<ClassTokens> cache (ptr_eq with Scope C again).

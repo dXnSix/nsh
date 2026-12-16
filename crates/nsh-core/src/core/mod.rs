@@ -2351,7 +2351,10 @@ pub struct Core<M: TextEngine> {
     /// with the class lists that resolve differently in them.
     token_scopes: rustc_hash::FxHashMap<Key, classes::TokenScope>,
     /// Bounded cache reusing built `Arc<ClassTokens>` across scopes sharing the same `Arc<Tokens>`.
-    class_tokens_cache: Vec<(std::sync::Weak<crate::element::Tokens>, Arc<crate::tailwind::ClassTokens>)>,
+    class_tokens_cache: Vec<(
+        std::sync::Weak<crate::element::Tokens>,
+        Arc<crate::tailwind::ClassTokens>,
+    )>,
     /// The appearance the app asked for.
     appearance: crate::platform::Appearance,
     /// The platform reports dark appearance.

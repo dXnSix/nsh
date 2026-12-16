@@ -2769,9 +2769,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Win
     });
     let mut areas = redraw.as_deref().map(|rects| dip_rects(rects, scale));
     let mut expected_slice = expected_layers.as_deref().unwrap_or(&[]);
-    if composition.is_some()
-        && areas.is_some()
-        && !composed_matches_root(root, &composed.borrow())
+    if composition.is_some() && areas.is_some() && !composed_matches_root(root, &composed.borrow())
     {
         changed = None;
         redraw = None;
@@ -3199,10 +3197,7 @@ fn collect_visible_composed(view: &NshView, out: &mut Vec<Rc<dyn Hosted>>) {
 
 /// Returns `true` when the visible composed hosted items in `root` match the
 /// previous frame's composed items in exact pointer identity and order.
-fn composed_matches_root(
-    root: &NshView,
-    last: &[Rc<dyn Hosted>],
-) -> bool {
+fn composed_matches_root(root: &NshView, last: &[Rc<dyn Hosted>]) -> bool {
     let mut live = Vec::with_capacity(last.len());
     collect_visible_composed(root, &mut live);
     live.len() == last.len() && live.iter().zip(last).all(|(a, b)| Rc::ptr_eq(a, b))
