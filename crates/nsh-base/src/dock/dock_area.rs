@@ -1604,16 +1604,26 @@ impl AreaCx {
     /// Registers a tab group's content `ElementRef` for external `<DockTabBar>`
     /// `accessibility_controls` linking.
     pub(crate) fn register_content_ref(self, node: NodeId, content: ElementRef) {
-        self.content_refs.update(|map| {
-            map.insert(node, content);
+        let refs = self.content_refs;
+        // Register after the tab group's body runs (matching roving's #6364
+        // bookkeeping pattern) so mounting a DockArea does not write a signal
+        // directly inside a component body or cleanup effect.
+        effect(move || {
+            untracked(|| {
+                refs.update(|map| {
+                    map.insert(node, content);
+                });
+            });
         });
         cleanup(move || {
-            if let Some(mut map) = untracked(|| self.content_refs.try_get())
-                && map.get(&node) == Some(&content)
-            {
-                map.remove(&node);
-                self.content_refs.try_set(map);
-            }
+            untracked(|| {
+                if let Some(mut map) = refs.try_get()
+                    && map.get(&node) == Some(&content)
+                {
+                    map.remove(&node);
+                    refs.try_set(map);
+                }
+            });
         });
     }
 
