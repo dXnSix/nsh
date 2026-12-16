@@ -1749,7 +1749,7 @@ impl Surface {
             }
             nsh_core::MountBatch::coalesce_content_size_requests(queue.iter_mut().filter_map(
                 |m| match m {
-                    Message::Batch(batch) => Some(batch),
+                    Message::Batch(batch, _) => Some(batch),
                     _ => None,
                 },
             ));
@@ -2156,7 +2156,7 @@ impl Surface {
 
     /// Whether one or more `<Image>` loads are currently pending in
     /// `window_root`.
-    #[cfg(any(feature = "dev", test))]
+    #[cfg(feature = "dev")]
     pub(crate) fn has_pending_images_for(&self, window_root: NodeId) -> bool {
         self.settle
             .borrow()

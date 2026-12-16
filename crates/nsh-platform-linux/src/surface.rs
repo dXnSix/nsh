@@ -663,7 +663,7 @@ impl Surface {
 
     /// Whether one or more `<Image>` loads are currently pending in
     /// `window_root`.
-    #[cfg(any(feature = "dev", test))]
+    #[cfg(feature = "dev")]
     pub(crate) fn has_pending_images_for(&self, window_root: NodeId) -> bool {
         self.settle
             .borrow()
