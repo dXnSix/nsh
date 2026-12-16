@@ -1965,19 +1965,53 @@ impl Graph {
     pub fn any_animating_reachable(
         &self,
         scratch: &mut ReachScratch,
-        mut visit: impl FnMut(NodeId) -> bool,
+        visit: impl FnMut(NodeId) -> bool,
     ) -> bool {
-        scratch.seen_slots.clear();
-        scratch.seen_pending.clear();
-        scratch.stack.clear();
         if !self.is_animating() {
             return false;
         }
+        scratch.stack.clear();
         scratch.stack.extend(self.animating.iter().copied());
         for program in self.programs.iter() {
             scratch.stack.extend(program.nodes.iter().copied());
         }
         scratch.stack.extend(self.snaps.iter().copied());
+        self.any_reachable_from_stack(scratch, visit)
+    }
+
+    /// Like [`Graph::any_animating_reachable`], seeded only with finite
+    /// animation sources ([`Graph::is_finishing`]): leaf values not owned by an
+    /// endless composite, non-endless composite programs, and settling snaps.
+    pub fn any_finishing_reachable(
+        &self,
+        scratch: &mut ReachScratch,
+        visit: impl FnMut(NodeId) -> bool,
+    ) -> bool {
+        if !self.is_finishing() {
+            return false;
+        }
+        scratch.stack.clear();
+        for &node in &self.animating {
+            if self.running_id(node).is_some_and(|id| id < LEAF_IDS) {
+                scratch.stack.push(node);
+            }
+        }
+        for program in self.programs.iter() {
+            if !program.root.endless() {
+                scratch.stack.extend(program.nodes.iter().copied());
+            }
+        }
+        scratch.stack.extend(self.snaps.iter().copied());
+        self.any_reachable_from_stack(scratch, visit)
+    }
+
+    fn any_reachable_from_stack(
+        &self,
+        scratch: &mut ReachScratch,
+        mut visit: impl FnMut(NodeId) -> bool,
+    ) -> bool {
+        scratch.seen_slots.clear();
+        scratch.seen_pending.clear();
         let mut found = false;
         while let Some(id) = scratch.stack.pop() {
             if let Some(&slot_idx) = self.index.get(&id) {

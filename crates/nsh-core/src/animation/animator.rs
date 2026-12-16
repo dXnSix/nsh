@@ -413,6 +413,32 @@ impl Animator {
         self.graph.is_finishing()
     }
 
+    /// True while a finite animation ([`Graph::is_finishing`]) reaches at least
+    /// one view matching `belongs` (typically views inside a specific window).
+    pub fn finishing_for(&self, mut belongs: impl FnMut(u32) -> bool) -> bool {
+        self.graph.is_finishing()
+            && (self.sticky.iter().any(|&id| belongs(id))
+                || self.graph.any_finishing_reachable(
+                    &mut self.reach_scratch.borrow_mut(),
+                    |node| {
+                        self.node_views
+                            .get(&node)
+                            .is_some_and(|views| views.iter().any(|&view| belongs(view)))
+                    },
+                ))
+    }
+
+    /// Syncs invalidated graph nodes into the dirty-view sets and returns an
+    /// iterator over every view currently marked dirty by animation updates.
+    pub fn dirty_views_after_batch(&mut self) -> impl Iterator<Item = u32> + '_ {
+        self.sync_dirty();
+        self.dirty_views
+            .iter()
+            .copied()
+            .chain(self.dirty_component_views.iter().copied())
+            .chain(self.cleared.iter().copied())
+    }
+
     /// A copy whose animations that loop with no end stand at the start of
     /// their run at `now` ([`Graph::at_loop_starts`]): what a still picture
     /// of the views writes, the animator itself left as it is.

@@ -51,18 +51,20 @@ fn no_window(id: &str) -> Failure {
 /// Looks at window `ask.window` until it settles by `settling` (made at the
 /// first look).
 fn settle(ask: core::SettleAsk, settling: Option<core::Settling>) {
-    let Some((surface, _, _)) = crate::design::window(&ask.window) else {
+    let Some((surface, root, _)) = crate::design::window(&ask.window) else {
         let failure = no_window(&ask.window);
         ask.reply.send(Err(failure));
         return;
     };
+    let window_root = root.id();
     let now = Instant::now();
-    let mut settling = settling.unwrap_or_else(|| core::Settling::new(now, surface.applied()));
+    let mut settling =
+        settling.unwrap_or_else(|| core::Settling::new(now, surface.applied_for(window_root)));
     match settling.step_with_images(
         now,
-        surface.applied(),
-        surface.animating(),
-        surface.has_pending_images(),
+        surface.applied_for(window_root),
+        surface.animating_for(window_root),
+        surface.has_pending_images_for(window_root),
     ) {
         Some(settled) => ask.reply.send(Ok(settled)),
         None => crate::input::after_precise(core::SETTLE_POLL, move || settle(ask, Some(settling))),
@@ -70,8 +72,8 @@ fn settle(ask: core::SettleAsk, settling: Option<core::Settling>) {
 }
 
 /// Draws `ask`'s picture once what the engine sent before it is applied
-/// and (only when batches were drained or new overrides changed) a frame
-/// has followed (`waited`).
+/// and (only when batches targeting this window were drained or new overrides
+/// changed) a frame has followed (`waited`).
 fn picture(ask: core::PictureAsk, waited: bool) {
     let Some((surface, root, _)) = crate::design::window(&ask.window) else {
         let failure = no_window(&ask.window);
@@ -79,9 +81,10 @@ fn picture(ask: core::PictureAsk, waited: bool) {
         return;
     };
     if !waited {
-        let before = surface.applied();
+        let window_root = root.id();
+        let before = surface.applied_for(window_root);
         surface.drain();
-        let drained = surface.applied() != before;
+        let drained = surface.applied_for(window_root) != before;
         if drained || ask.overrides_changed {
             // What came before the question, now; a frame more for what it set
             // going (the animated values it binds are written on frames).
@@ -115,9 +118,10 @@ fn picture_batch(ask: core::PictureBatchAsk, waited: bool) {
         return;
     };
     if !waited {
-        let before = surface.applied();
+        let window_root = root.id();
+        let before = surface.applied_for(window_root);
         surface.drain();
-        let drained = surface.applied() != before;
+        let drained = surface.applied_for(window_root) != before;
         if drained || ask.overrides_changed {
             crate::input::after_precise(Duration::from_millis(FRAME_MS), move || {
                 picture_batch(ask, true)

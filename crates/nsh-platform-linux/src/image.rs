@@ -397,9 +397,9 @@ pub(crate) struct Load {
 
 impl Load {
     /// Marks this load as an in-flight `<Image>` view load counted by
-    /// [`Surface::has_pending_images`].
-    fn track(mut self, surface: &Surface) -> Self {
-        self.pending = Some(surface.track_pending_image());
+    /// [`Surface::has_pending_images_for`].
+    fn track(mut self, surface: &Surface, view_id: nsh_core::NodeId) -> Self {
+        self.pending = Some(surface.track_pending_image(view_id));
         self
     }
 
@@ -881,12 +881,12 @@ pub(crate) fn set(
         }
         if image.deferred {
             if image.deferred_guard.is_none() {
-                image.deferred_guard = Some(surface.track_pending_image());
+                image.deferred_guard = Some(surface.track_pending_image(view.id()));
             }
             return;
         }
         image.deferred = true;
-        image.deferred_guard = Some(surface.track_pending_image());
+        image.deferred_guard = Some(surface.track_pending_image(view.id()));
     }
     let (surface, weak) = (Rc::downgrade(surface), view.downgrade());
     glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
@@ -971,7 +971,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             if let Some(i) = view.state_mut().image.as_mut()
                 && i.generation == generation
             {
-                i.load = Some(load.track(surface));
+                i.load = Some(load.track(surface, view.id()));
             }
             if events.contains(EventKind::LoadStart) {
                 surface.event(id, EventKind::LoadStart, EventPayload::None);
@@ -1033,7 +1033,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             && let Some(i) = view.state_mut().image.as_mut()
             && i.placeholder_epoch == placeholder_epoch
         {
-            i.placeholder_load = Some(load.track(surface));
+            i.placeholder_load = Some(load.track(surface, view.id()));
         }
     }
 }
@@ -1112,7 +1112,7 @@ pub(crate) fn resized(surface: &Surface, view: &NshView) {
         && let Some(i) = view.state_mut().image.as_mut()
         && i.generation == generation
     {
-        i.load = Some(load.track(surface));
+        i.load = Some(load.track(surface, view.id()));
     }
 }
 

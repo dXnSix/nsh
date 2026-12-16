@@ -156,6 +156,13 @@ const IDLE_GC_LONGEST_ANIMATING: Duration = Duration::from_secs(30);
 /// frames at 60 Hz, so a frame skipped under load does not end it.
 const ANIMATING_GAP: Duration = Duration::from_millis(100);
 
+/// How long after interactive pointer, pan, drag, wheel, scroll, or resize
+/// input arrives the burst still counts as active for idle GC deferral
+/// ([`IDLE_GC_LONGEST_ANIMATING`]): prevents stop-the-world cycle collections
+/// from firing mid-pan or mid-drag while staying shorter than
+/// [`IDLE_GC_QUIET`] so GC runs promptly once input settles.
+const INPUT_BURST_GAP: Duration = Duration::from_millis(200);
+
 /// How long the loop goes on taking messages already queued before it turns
 /// ([`drive`]): what arrived together is coalesced into one turn, but a
 /// stream of messages each handled more slowly than the next arrives, so
@@ -3068,6 +3075,9 @@ struct Driver<M: TextEngine + 'static> {
     /// When the platform's last display frame ran on the engine
     /// ([`IDLE_GC_LONGEST_ANIMATING`]).
     last_display_frame: Option<Instant>,
+    /// When interactive pointer, pan, drag, wheel, scroll, or resize input
+    /// last arrived ([`INPUT_BURST_GAP`], [`IDLE_GC_LONGEST_ANIMATING`]).
+    last_input: Option<Instant>,
     /// The queue of the JS calls Rust posts: its notify wakes the engine,
     /// as the core's task notify does ([`LocalEngine::set_wake`]).
     posts: nsh_core::element::Posts,
@@ -3433,6 +3443,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             last_memory: Instant::now(),
             last_active: Instant::now(),
             last_display_frame: None,
+            last_input: None,
             posts: posts.clone(),
             clock: config.clock.clone(),
             context: config.context.clone(),
@@ -3642,6 +3653,9 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.last_active = Instant::now();
         if matches!(message, Message::Frame(_)) {
             self.last_display_frame = Some(self.last_active);
+        }
+        if is_gesture_input(&message) {
+            self.last_input = Some(self.last_active);
         }
         match message {
             Message::ShaderPipelineRefused(id, revision)
@@ -4029,36 +4043,48 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
     }
 
-    /// When the next idle collection may run: a second after the last, once
-    /// the engine has been quiet for [`IDLE_GC_QUIET`] (or at the latest
-    /// [`IDLE_GC_LONGEST`] after the last, [`IDLE_GC_LONGEST_ANIMATING`]
-    /// while display frames come one after another).
-    fn next_gc(&self) -> Instant {
-        let longest = self.gc_longest();
+    /// When the next idle collection may run at `now`: a second after the last,
+    /// once the engine has been quiet for [`IDLE_GC_QUIET`] (or at the latest
+    /// [`IDLE_GC_LONGEST`] after the last, [`IDLE_GC_LONGEST_ANIMATING`] while
+    /// display frames or interactive input bursts keep arriving).
+    fn next_gc_at(&self, now: Instant) -> Instant {
+        let longest = self.gc_longest_at(now);
         let quiet = (self.last_active + IDLE_GC_QUIET).min(self.last_gc + longest);
         (self.last_gc + IDLE_GC_INTERVAL).max(quiet)
     }
 
-    /// The longest wait between idle collections now: [`IDLE_GC_LONGEST`],
-    /// or [`IDLE_GC_LONGEST_ANIMATING`] while display frames come one after
-    /// another.
-    fn gc_longest(&self) -> Duration {
+    /// When the next idle collection may run ([`Driver::next_gc_at`] at now).
+    fn next_gc(&self) -> Instant {
+        self.next_gc_at(Instant::now())
+    }
+
+    /// The longest wait between idle collections at `now`: [`IDLE_GC_LONGEST`],
+    /// or [`IDLE_GC_LONGEST_ANIMATING`] while display frames or interactive
+    /// pointer/pan/drag/resize input bursts arrive continuously.
+    fn gc_longest_at(&self, now: Instant) -> Duration {
         let animating = self
             .last_display_frame
-            .is_some_and(|at| at.elapsed() < ANIMATING_GAP);
-        if animating {
+            .is_some_and(|at| now.saturating_duration_since(at) < ANIMATING_GAP);
+        let input_burst = self
+            .last_input
+            .is_some_and(|at| now.saturating_duration_since(at) < INPUT_BURST_GAP);
+        if animating || input_burst {
             IDLE_GC_LONGEST_ANIMATING
         } else {
             IDLE_GC_LONGEST
         }
     }
 
-    /// Whether the longest wait since the last idle collection is over, so
-    /// that one is due even with messages queued ([`drive`]): a quiet
-    /// moment waits for an empty queue, and a queue that never empties
-    /// would otherwise never collect.
+    /// Whether the longest wait since the last idle collection is over at
+    /// `now`, so that one is due even with messages queued ([`drive`]): a quiet
+    /// moment waits for an empty queue, and a queue that never empties would
+    /// otherwise never collect.
+    fn collection_overdue_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_gc) >= self.gc_longest_at(now)
+    }
+
     fn collection_overdue(&self) -> bool {
-        self.last_gc.elapsed() >= self.gc_longest()
+        self.collection_overdue_at(Instant::now())
     }
 
     /// Collects cycles when the engine has been idle long enough after
@@ -4067,7 +4093,8 @@ impl<M: TextEngine + 'static> Driver<M> {
         let Some(script) = &self.script else {
             return;
         };
-        if !self.state.nodes_changed_since_gc || Instant::now() < self.next_gc() {
+        let now = Instant::now();
+        if !self.state.nodes_changed_since_gc || now < self.next_gc_at(now) {
             return;
         }
         let start = (self.state.trace || self.state.perf.is_some()).then(Instant::now);
@@ -4114,6 +4141,39 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.stopped = true;
             script.report(&*self.sink, AppErrorKind::Stopped, "stopped", &reason);
         }
+    }
+}
+
+/// Whether `message` represents interactive pointer, pan, drag, wheel, scroll,
+/// or resize input whose bursts should defer stop-the-world idle cycle GC
+/// ([`INPUT_BURST_GAP`]).
+fn is_gesture_input(message: &Message) -> bool {
+    match message {
+        Message::Resize(_)
+        | Message::RootSize(..)
+        | Message::Scroll(..)
+        | Message::InputScroll(..)
+        | Message::Zoom(..) => true,
+        Message::Event(_, kind, _) => matches!(
+            kind,
+            EventKind::MouseMove
+                | EventKind::Touch
+                | EventKind::Wheel
+                | EventKind::Pinch
+                | EventKind::PinchStart
+                | EventKind::PinchEnd
+                | EventKind::PanStart
+                | EventKind::PanEnd
+                | EventKind::RotationStart
+                | EventKind::RotationEnd
+                | EventKind::Scroll
+                | EventKind::ScrollDragStart
+                | EventKind::ScrollDragEnd
+                | EventKind::PressDown
+                | EventKind::PressUp
+                | EventKind::MouseUp
+        ),
+        _ => false,
     }
 }
 
@@ -7815,6 +7875,138 @@ mount(App);
         assert!(
             offscreen_measures.load(Ordering::SeqCst) > 0,
             "offscreen wrapping text catches up once the burst clears"
+        );
+    }
+
+    #[test]
+    fn idle_gc_defers_during_active_input_burst_and_runs_after_quiet() {
+        use nsh_core::{
+            ApproxTextEngine, EventKind, EventPayload, ROOT_ID,
+            geometry::{Points, Size, point, px},
+            prelude::*,
+        };
+
+        use super::{
+            App, EngineConfig, IDLE_GC_INTERVAL, IDLE_GC_LONGEST, IDLE_GC_LONGEST_ANIMATING,
+            IDLE_GC_QUIET, INPUT_BURST_GAP, LocalEngine, MountSink,
+        };
+
+        struct NoopSink;
+        impl MountSink for NoopSink {
+            fn submit(&self, _: nsh_core::MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        let mut config = EngineConfig::new(App::Rust(Root::of::<EmptyApp>()));
+        config.viewport = Size::new(Points(400.0), Points(300.0));
+        let mut engine =
+            LocalEngine::start(config, ApproxTextEngine, NoopSink).expect("start engine");
+
+        assert!(engine.driver.last_input.is_none());
+
+        // Non-input messages do not mark a gesture input burst.
+        let _ = engine.control().tx.send(super::Message::Wake);
+        engine.pump();
+        assert!(engine.driver.last_input.is_none());
+
+        // Pointer/pan/drag/resize input stamps `last_input`.
+        engine.control().dispatch_event(
+            ROOT_ID,
+            EventKind::PanStart,
+            EventPayload::Pan {
+                origin: point(px(10.0), px(10.0)),
+                translation: point(px(4.0), px(0.0)),
+                velocity_x: 0.0,
+                velocity_y: 0.0,
+                value_x: Some(px(4.0)),
+                value_y: None,
+            },
+        );
+        engine.pump();
+        assert!(
+            engine.driver.last_input.is_some(),
+            "PanStart must stamp last_input"
+        );
+
+        let t0 = engine.driver.last_gc;
+
+        // 1. Mid-drag at t0 + 1.5s (past IDLE_GC_INTERVAL = 1s) with input 16ms ago:
+        // GC must be deferred, not run mid-pan.
+        let t_mid_1s = t0 + IDLE_GC_INTERVAL + Duration::from_millis(500);
+        engine.driver.last_active = t_mid_1s - Duration::from_millis(16);
+        engine.driver.last_input = Some(t_mid_1s - Duration::from_millis(16));
+        assert_eq!(
+            engine.driver.gc_longest_at(t_mid_1s),
+            IDLE_GC_LONGEST_ANIMATING
+        );
+        assert!(!engine.driver.collection_overdue_at(t_mid_1s));
+        assert!(
+            t_mid_1s < engine.driver.next_gc_at(t_mid_1s),
+            "GC must defer past IDLE_GC_INTERVAL during an active input burst"
+        );
+
+        // 2. Sustained splitter/pan drag at t0 + 6s (past IDLE_GC_LONGEST = 5s)
+        // with input still arriving every 16ms: GC stays deferred up to
+        // IDLE_GC_LONGEST_ANIMATING (30s) so it never interrupts the drag.
+        let t_mid_6s = t0 + IDLE_GC_LONGEST + Duration::from_secs(1);
+        engine.driver.last_active = t_mid_6s - Duration::from_millis(16);
+        engine.driver.last_input = Some(t_mid_6s - Duration::from_millis(16));
+        assert_eq!(
+            engine.driver.gc_longest_at(t_mid_6s),
+            IDLE_GC_LONGEST_ANIMATING
+        );
+        assert!(
+            !engine.driver.collection_overdue_at(t_mid_6s),
+            "active input burst must not become overdue at IDLE_GC_LONGEST"
+        );
+        assert!(
+            t_mid_6s < engine.driver.next_gc_at(t_mid_6s),
+            "GC must stay deferred mid-drag past 5s"
+        );
+
+        // 3. Once input stops and quiets past INPUT_BURST_GAP + IDLE_GC_QUIET,
+        // GC ceiling returns to IDLE_GC_LONGEST and GC becomes immediately due.
+        let last_event = t_mid_6s - Duration::from_millis(16);
+        let t_after_quiet = last_event + IDLE_GC_QUIET.max(INPUT_BURST_GAP);
+        assert_eq!(
+            engine.driver.gc_longest_at(t_after_quiet),
+            IDLE_GC_LONGEST,
+            "ceiling returns to IDLE_GC_LONGEST after INPUT_BURST_GAP"
+        );
+        assert!(
+            engine.driver.collection_overdue_at(t_after_quiet),
+            "deferred GC runs promptly once input quiets"
+        );
+        assert!(
+            t_after_quiet >= engine.driver.next_gc_at(t_after_quiet),
+            "next_gc_at must be due once input quiets"
+        );
+
+        // 4. Short drag (ends at t0 + 1.5s): becomes due promptly after IDLE_GC_QUIET.
+        let short_end = t0 + IDLE_GC_INTERVAL + Duration::from_millis(500);
+        engine.driver.last_active = short_end;
+        engine.driver.last_input = Some(short_end);
+        let before_quiet = short_end + IDLE_GC_QUIET - Duration::from_millis(1);
+        assert!(before_quiet < engine.driver.next_gc_at(before_quiet));
+        let at_quiet = short_end + IDLE_GC_QUIET;
+        assert!(
+            at_quiet >= engine.driver.next_gc_at(at_quiet),
+            "short drag runs GC right after IDLE_GC_QUIET"
+        );
+
+        // 5. Resize also stamps `last_input` for splitter/window drags.
+        engine.driver.last_input = None;
+        engine
+            .control()
+            .resize(Size::new(Points(420.0), Points(300.0)));
+        engine.pump();
+        assert!(
+            engine.driver.last_input.is_some(),
+            "Resize must stamp last_input"
         );
     }
 }

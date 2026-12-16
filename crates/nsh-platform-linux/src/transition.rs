@@ -96,9 +96,10 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
         }
     };
     if start {
+        let view_id = view.id();
         // Weak: a deleted view's callback does not keep it.
         let view = view.downgrade();
-        surface.add_frame_callback(move |surface, now| match view.upgrade() {
+        surface.add_view_frame_callback(view_id, move |surface, now| match view.upgrade() {
             Some(view) => {
                 let (next, landed) = tick(&view, now * 1000.0, surface.display_frame());
                 if landed {
