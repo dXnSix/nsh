@@ -2535,6 +2535,7 @@ mod tests {
             load: Some(Load {
                 ticket: None,
                 ids: (0, 0),
+                pending: None,
             }),
             ..Default::default()
         };

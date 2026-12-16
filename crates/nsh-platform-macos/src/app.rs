@@ -325,6 +325,24 @@ fn activation_policy(options: &AppOptions) -> NSApplicationActivationPolicy {
     }
 }
 
+/// Resolves the initial activation policy [`run_app`] applies once before
+/// calling `NSApplication::setActivationPolicy`:
+/// - `options.background == true` -> `Prohibited` (never activates)
+/// - `in_design == true` -> `Accessory` (no Dock icon / no menu bar)
+/// - otherwise -> [`activation_policy(options)`] (`Regular` or `Accessory`)
+fn effective_activation_policy(
+    options: &AppOptions,
+    in_design: bool,
+) -> NSApplicationActivationPolicy {
+    if options.background {
+        return NSApplicationActivationPolicy::Prohibited;
+    }
+    if in_design {
+        return NSApplicationActivationPolicy::Accessory;
+    }
+    activation_policy(options)
+}
+
 /// The display a window opens on ([`AppOptions::display`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1415,11 +1433,15 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     options.handoff |= nsh_platform_apple::handoff::declared();
     let mtm = MainThreadMarker::new().expect("run_app must be called on the main thread");
     crate::window::note_launch();
+    #[cfg(feature = "dev")]
+    let in_design = nsh_core::runtime::design::endpoint().is_some();
+    #[cfg(not(feature = "dev"))]
+    let in_design = false;
     let app = NSApplication::sharedApplication(mtm);
-    let policy = activation_policy(&options);
+    let policy = effective_activation_policy(&options, in_design);
     app.setActivationPolicy(policy);
     crate::window::set_activation_policy(policy);
-    if let Some(icon) = &options.icon {
+    if !in_design && let Some(icon) = &options.icon {
         set_app_icon(&app, icon);
     }
     name_app(&options.title);
@@ -1571,7 +1593,9 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     if !dev_host && !declares_launch_links() {
         start_pending();
     }
-    crate::chrome::show_standard_menu(&view_surface);
+    if !in_design {
+        crate::chrome::show_standard_menu(&view_surface);
+    }
     app.run();
     stop_running();
     app.setDelegate(None);
@@ -1639,7 +1663,10 @@ mod tests {
     use objc2_app_kit::NSApplicationActivationPolicy;
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-    use super::{ActivationPolicy, AppOptions, AppSource, Bundle, activation_policy, secondary};
+    use super::{
+        ActivationPolicy, AppOptions, AppSource, Bundle, activation_policy,
+        effective_activation_policy, secondary,
+    };
 
     /// The app's policy, unless it runs in the background, which never
     /// activates it.
@@ -1661,6 +1688,46 @@ mod tests {
         for policy in [ActivationPolicy::Regular, ActivationPolicy::Accessory] {
             assert_eq!(
                 activation_policy(&options(true, policy)),
+                NSApplicationActivationPolicy::Prohibited
+            );
+        }
+    }
+
+    /// Design mode resolves directly to `Accessory` before `Regular` is ever
+    /// applied, `--background` always wins with `Prohibited`, and non-design
+    /// runs preserve the app's configured policy.
+    #[test]
+    fn effective_activation_policy_uses_accessory_for_design_and_preserves_non_design() {
+        let options = |background, activation_policy| AppOptions {
+            background,
+            activation_policy,
+            ..AppOptions::default()
+        };
+
+        // Non-design runs preserve Regular / explicit Accessory / background Prohibited.
+        assert_eq!(
+            effective_activation_policy(&options(false, ActivationPolicy::Regular), false),
+            NSApplicationActivationPolicy::Regular
+        );
+        assert_eq!(
+            effective_activation_policy(&options(false, ActivationPolicy::Accessory), false),
+            NSApplicationActivationPolicy::Accessory
+        );
+        for policy in [ActivationPolicy::Regular, ActivationPolicy::Accessory] {
+            assert_eq!(
+                effective_activation_policy(&options(true, policy), false),
+                NSApplicationActivationPolicy::Prohibited
+            );
+        }
+
+        // Design mode starts directly as Accessory (never Regular), while background still wins.
+        for policy in [ActivationPolicy::Regular, ActivationPolicy::Accessory] {
+            assert_eq!(
+                effective_activation_policy(&options(false, policy), true),
+                NSApplicationActivationPolicy::Accessory
+            );
+            assert_eq!(
+                effective_activation_policy(&options(true, policy), true),
                 NSApplicationActivationPolicy::Prohibited
             );
         }
