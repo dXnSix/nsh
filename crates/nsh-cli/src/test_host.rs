@@ -320,7 +320,7 @@ fn start(
     ) {
         crate::package::note_hidden_main_window(&entry);
     }
-    let app_dir = nsh_bundler::app_dir::app_dir_of(&entry);
+    let app_dir = crate::entry::app_dir(&entry);
     let dir = app_dir.as_path();
     let url = format!("ws://{}{WS_PATH}", server.local_addr());
     // A fresh data directory: what the app keeps (its storage) starts empty
@@ -492,7 +492,7 @@ pub(crate) fn serve(
     let dir = built
         .as_ref()
         .and_then(|built| built.asset_root.clone())
-        .unwrap_or_else(|| nsh_bundler::app_dir::app_dir_of(entry));
+        .unwrap_or_else(|| crate::entry::app_dir(entry));
     let trace = options.trace.clone();
     let context_assets_dir = dir.join(".nsh").join("context-assets");
     let initial_assets = build::package_assets(&dir).map_err(|e| format!("{e:#}"))?;

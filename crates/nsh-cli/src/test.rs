@@ -88,7 +88,7 @@ pub(crate) fn test(
     {
         crate::android::derive_application_id(&id)?;
     }
-    let app_dir = nsh_bundler::app_dir::app_dir_of(entry);
+    let app_dir = crate::entry::app_dir(entry);
     let work_dir = app_dir.join(".nsh/test");
     // The app's crates in the directory, which `cargo test` tests.
     let crates: Vec<AppCrate> = match crate::rust_app::current() {
@@ -831,8 +831,27 @@ fn bytecode_of(
     release: bool,
     coverage_root: Option<&Path>,
 ) -> anyhow::Result<Compiled> {
+    bytecode_of_with_app_dir(
+        entry,
+        sets,
+        announce,
+        release,
+        coverage_root,
+        crate::entry::app_dir_override(),
+    )
+}
+
+fn bytecode_of_with_app_dir(
+    entry: &Path,
+    sets: &[SetDescription],
+    announce: bool,
+    release: bool,
+    coverage_root: Option<&Path>,
+    app_dir_override: Option<&Path>,
+) -> anyhow::Result<Compiled> {
     let options = BundleOptions {
         entry: entry.to_path_buf(),
+        app_dir: app_dir_override.map(Path::to_path_buf),
         minify: release,
         split: false,
         ui_sets: sets.to_vec(),
@@ -1098,6 +1117,13 @@ pub(crate) fn app_entry(path: &Path) -> anyhow::Result<PathBuf> {
 /// of such a project being other code (a server's, with tests of its own);
 /// else `path` itself.
 fn test_root(path: &Path) -> PathBuf {
+    test_root_with(path, crate::entry::app_dir_override())
+}
+
+fn test_root_with(path: &Path, app_dir_override: Option<&Path>) -> PathBuf {
+    if app_dir_override.is_some() {
+        return path.to_owned();
+    }
     match nsh_bundler::app_dir::config_entry(path) {
         Ok(Some(entry)) => entry
             .parent()
@@ -1736,6 +1762,55 @@ test src/lib.rs - App (line 3) ... ok
 
         drop(second);
         assert!(!second_path.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_test_dir_and_fixture_resolve_app_dir_override() {
+        let root =
+            std::env::temp_dir().join(format!("nsh-test-ext-app-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app_dir = root.join("apps/demo");
+        let ext_tests = root.join("tests/tsx/canvas");
+        let support_dir = root.join("tests/tsx/_support");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&ext_tests).unwrap();
+        std::fs::create_dir_all(&support_dir).unwrap();
+
+        std::fs::write(
+            app_dir.join("nsh.json"),
+            r#"{ "schemes": ["ExtApp"], "links": [{ "host": "ext.example.com", "paths": ["/ok/*"] }] }"#,
+        )
+        .unwrap();
+        std::fs::write(app_dir.join("App.tsx"), "export {};\n").unwrap();
+        std::fs::write(ext_tests.join("Camera.test.tsx"), "export {};\n").unwrap();
+        let fixture = support_dir.join("Fixture.tsx");
+        std::fs::write(&fixture, "export {};\n").unwrap();
+
+        let app_dir = dunce::canonicalize(&app_dir).unwrap();
+        let ext_tests = dunce::canonicalize(&ext_tests).unwrap();
+        let fixture = dunce::canonicalize(&fixture).unwrap();
+
+        // With `--app`, `test_root_with` searches the external test directory directly.
+        assert_eq!(test_root_with(&ext_tests, Some(&app_dir)), ext_tests);
+        let mut found = Vec::new();
+        find_tests(&test_root_with(&ext_tests, Some(&app_dir)), &mut found);
+        assert_eq!(found, vec![ext_tests.join("Camera.test.tsx")]);
+
+        // Bundling an external fixture (such as `open("../_support/Fixture.tsx")`) with
+        // `app_dir_override` reads `apps/demo/nsh.json` and anchors `asset_root` to `apps/demo`.
+        let compiled = bytecode_of_with_app_dir(
+            &fixture,
+            &crate::ui_sets(),
+            false,
+            false,
+            None,
+            Some(&app_dir),
+        )
+        .expect("external fixture compiles with app_dir override");
+        assert_eq!(compiled.3.schemes(), ["extapp"]);
+        assert_eq!(compiled.6, app_dir);
 
         let _ = std::fs::remove_dir_all(&root);
     }
