@@ -4017,10 +4017,10 @@ mod tests {
             selection_back(Color::from_srgb_u32(0x2563_eb33), white),
             Color::from_srgb_u32(0xd3e0_fbff)
         );
-        // `#2563eb` at 30% over white.
+        // `#2563eb` at exact 30% (`Color.alpha() == 0.3`) over white.
         assert_eq!(
             selection_back(Color::from_srgb_u32(0x2563_ebff), white),
-            Color::from_srgb_u32(0xbdd0_f9ff)
+            Color::from_srgb_u32(0xbed0_f9ff)
         );
         // Over a dark field.
         let dark = Color::from_srgb_u32(0x1010_10ff);

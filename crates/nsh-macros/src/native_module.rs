@@ -42,8 +42,9 @@ const CRATE: &str = "__NSH_NATIVE_MODULE_CRATE";
 /// Cargo's variables when that crate compiles, so a set reports the crate
 /// and version that define it, not those of the crate that links it.
 fn set_crate() -> TokenStream2 {
+    let core = crate::root::nsh_core();
     quote! {
-        ::nsh_core::element::SetCrate::new(
+        #core::element::SetCrate::new(
             ::core::env!("CARGO_PKG_NAME"),
             ::core::env!("CARGO_PKG_VERSION"),
         )
