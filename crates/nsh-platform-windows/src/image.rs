@@ -1262,6 +1262,7 @@ pub(crate) fn set(
     // decode at the size it shows them.
     let owner = {
         let mut s = view.state_mut();
+        let view_id = s.id;
         let Some(image) = s.image.as_mut() else {
             return;
         };
@@ -1277,12 +1278,12 @@ pub(crate) fn set(
         }
         if image.deferred {
             if image.deferred_guard.is_none() {
-                image.deferred_guard = Some(surface.track_pending_image(view.id()));
+                image.deferred_guard = Some(surface.track_pending_image(view_id));
             }
             return;
         }
         image.deferred = true;
-        image.deferred_guard = Some(surface.track_pending_image(view.id()));
+        image.deferred_guard = Some(surface.track_pending_image(view_id));
         image.owner
     };
     surface.ui_thread().invoke(move || {
@@ -1375,7 +1376,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             if let Some(i) = view.state_mut().image.as_mut()
                 && i.generation == generation
             {
-                i.load = Some(load.track(surface, view.id()));
+                i.load = Some(load.track(surface, id));
             }
             if events.contains(EventKind::LoadStart) {
                 surface.event(id, EventKind::LoadStart, EventPayload::None);
@@ -1438,7 +1439,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             && let Some(i) = view.state_mut().image.as_mut()
             && i.placeholder_epoch == placeholder_epoch
         {
-            i.placeholder_load = Some(load.track(surface, view.id()));
+            i.placeholder_load = Some(load.track(surface, id));
         }
     }
 }
@@ -1506,7 +1507,7 @@ pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
         && let Some(i) = view.state_mut().image.as_mut()
         && i.generation == generation
     {
-        i.load = Some(load.track(surface, view.id()));
+        i.load = Some(load.track(surface, owner.1));
     }
 }
 

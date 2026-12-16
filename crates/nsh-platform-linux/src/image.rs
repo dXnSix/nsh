@@ -866,6 +866,7 @@ pub(crate) fn set(
     // decode at the size it shows them.
     {
         let mut s = view.state_mut();
+        let view_id = s.id;
         let Some(image) = s.image.as_mut() else {
             return;
         };
@@ -881,12 +882,12 @@ pub(crate) fn set(
         }
         if image.deferred {
             if image.deferred_guard.is_none() {
-                image.deferred_guard = Some(surface.track_pending_image(view.id()));
+                image.deferred_guard = Some(surface.track_pending_image(view_id));
             }
             return;
         }
         image.deferred = true;
-        image.deferred_guard = Some(surface.track_pending_image(view.id()));
+        image.deferred_guard = Some(surface.track_pending_image(view_id));
     }
     let (surface, weak) = (Rc::downgrade(surface), view.downgrade());
     glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
@@ -971,7 +972,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             if let Some(i) = view.state_mut().image.as_mut()
                 && i.generation == generation
             {
-                i.load = Some(load.track(surface, view.id()));
+                i.load = Some(load.track(surface, id));
             }
             if events.contains(EventKind::LoadStart) {
                 surface.event(id, EventKind::LoadStart, EventPayload::None);
@@ -1033,7 +1034,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             && let Some(i) = view.state_mut().image.as_mut()
             && i.placeholder_epoch == placeholder_epoch
         {
-            i.placeholder_load = Some(load.track(surface, view.id()));
+            i.placeholder_load = Some(load.track(surface, id));
         }
     }
 }
@@ -1053,6 +1054,7 @@ fn target_size(view: &NshView) -> Option<Size<Points>> {
 /// shown larger than it was decoded loads the larger size, showing the
 /// smaller one meanwhile.
 pub(crate) fn resized(surface: &Surface, view: &NshView) {
+    let view_id = view.id();
     let Some(frame) = target_size(view) else {
         return;
     };
@@ -1112,7 +1114,7 @@ pub(crate) fn resized(surface: &Surface, view: &NshView) {
         && let Some(i) = view.state_mut().image.as_mut()
         && i.generation == generation
     {
-        i.load = Some(load.track(surface, view.id()));
+        i.load = Some(load.track(surface, view_id));
     }
 }
 
