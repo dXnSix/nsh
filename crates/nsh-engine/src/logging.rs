@@ -172,13 +172,37 @@ type PanicHook = dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 'static;
 /// line is given up.
 const PANIC_LOCK_TRIES: usize = 100;
 
+struct TlsAlive;
+
+impl Drop for TlsAlive {
+    fn drop(&mut self) {}
+}
+
+thread_local! {
+    /// Sentinel with a destructor so `try_with` returns `Err(AccessError)`
+    /// once thread-local storage on this thread has been torn down (for
+    /// example during process exit or thread shutdown).
+    static TLS_ALIVE: TlsAlive = const { TlsAlive };
+}
+
+/// Returns the current thread's name when thread-local storage is still
+/// alive, or `None` once TLS has been torn down so panic hooks never trigger
+/// a recursive panic inside `std::thread::current()`.
+fn current_thread_name() -> Option<String> {
+    TLS_ALIVE.try_with(|_| ()).ok()?;
+    std::thread::current().name().map(str::to_owned)
+}
+
 /// The panic hook that writes each panic to `logger`'s file (with a
 /// backtrace when `RUST_BACKTRACE` asks for one) and then runs `previous`,
 /// which prints it to stderr as before.
 fn log_panics(logger: &'static Logger, previous: Box<PanicHook>) -> Box<PanicHook> {
+    // Prime the sentinel on the installing thread so OS exit teardown
+    // transitions it to `Destroyed` before `atexit` handlers execute.
+    let _ = TLS_ALIVE.try_with(|_| ());
     Box::new(move |info| {
-        let thread = std::thread::current();
-        let mut text = panic_text(thread.name(), info.location(), info.payload());
+        let thread = current_thread_name();
+        let mut text = panic_text(thread.as_deref(), info.location(), info.payload());
         let backtrace = Backtrace::capture();
         if backtrace.status() == BacktraceStatus::Captured {
             text.push_str(&format!("\nstack backtrace:\n{backtrace}"));
@@ -636,6 +660,69 @@ mod tests {
             "{text}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn current_thread_name_falls_back_cleanly_after_tls_teardown() {
+        struct DropProbe {
+            tls_was_destroyed: Arc<Mutex<Option<bool>>>,
+            teardown_name: Arc<Mutex<Option<Option<String>>>>,
+            teardown_panic_text: Arc<Mutex<Option<String>>>,
+        }
+
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                let destroyed = TLS_ALIVE.try_with(|_| ()).is_err();
+                let name = current_thread_name();
+                let payload: Box<dyn std::any::Any + Send> = Box::new("teardown panic");
+                let text = panic_text(name.as_deref(), None, payload.as_ref());
+                *self.tls_was_destroyed.lock().unwrap() = Some(destroyed);
+                *self.teardown_name.lock().unwrap() = Some(name);
+                *self.teardown_panic_text.lock().unwrap() = Some(text);
+            }
+        }
+
+        thread_local! {
+            static DROP_PROBE: std::cell::RefCell<Option<DropProbe>> = const { std::cell::RefCell::new(None) };
+        }
+
+        let tls_was_destroyed = Arc::new(Mutex::new(None));
+        let teardown_name = Arc::new(Mutex::new(None));
+        let teardown_panic_text = Arc::new(Mutex::new(None));
+
+        let d = tls_was_destroyed.clone();
+        let n = teardown_name.clone();
+        let t = teardown_panic_text.clone();
+
+        let live_name = std::thread::Builder::new()
+            .name("panic-tls-test".into())
+            .spawn(move || {
+                // Register DROP_PROBE first so LIFO TLS teardown destroys
+                // TLS_ALIVE (registered below) before running DropProbe::drop.
+                DROP_PROBE.with(|slot| {
+                    *slot.borrow_mut() = Some(DropProbe {
+                        tls_was_destroyed: d,
+                        teardown_name: n,
+                        teardown_panic_text: t,
+                    });
+                });
+                current_thread_name()
+            })
+            .expect("spawn named thread")
+            .join()
+            .expect("thread exits cleanly without panicking during TLS teardown");
+
+        assert_eq!(live_name.as_deref(), Some("panic-tls-test"));
+        assert_eq!(
+            *tls_was_destroyed.lock().unwrap(),
+            Some(true),
+            "TLS_ALIVE must be destroyed before DropProbe::drop runs"
+        );
+        assert_eq!(*teardown_name.lock().unwrap(), Some(None));
+        assert_eq!(
+            teardown_panic_text.lock().unwrap().as_deref(),
+            Some("thread '<unnamed>' panicked:\nteardown panic")
+        );
     }
 
     #[test]

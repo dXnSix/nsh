@@ -279,9 +279,13 @@ pub(crate) fn is_window_live(id: &str) -> bool {
 
 /// No Dock icon and no menu bar of its own; App Nap remains allowed until a
 /// design window enters [`LIVE_WINDOWS`] ([`sync_activity_token`]).
+/// Preserves `Prohibited` when the host runs in `--background` mode.
 fn treat_app(mtm: MainThreadMarker) {
-    NSApplication::sharedApplication(mtm)
-        .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let app = NSApplication::sharedApplication(mtm);
+    if app.activationPolicy() != NSApplicationActivationPolicy::Prohibited {
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        crate::window::set_activation_policy(NSApplicationActivationPolicy::Accessory);
+    }
 }
 
 /// Holds an `NSActivityUserInitiated` token strictly while [`LIVE_WINDOWS`] is
