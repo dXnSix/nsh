@@ -764,6 +764,15 @@ jobs:
           for program in describe test; do
             check "$program" '(webkit6|soup3|javascriptcore6)([ _-]|$)' "WebKitGTK"
           done
+      - name: Install the wasm-bindgen CLI
+        run: |
+          # rust-exports registers a GPU view renderer, so its web runtime
+          # takes the wasm-bindgen glue path; the CLI must match the crate.
+          v=$(sed -n 's/^wasm-bindgen = "=\(.*\)"/\1/p' Cargo.toml)
+          if [ -n "$v" ]; then
+            curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$v/wasm-bindgen-$v-x86_64-unknown-linux-musl.tar.gz" | tar xz -C "$RUNNER_TEMP"
+            echo "$RUNNER_TEMP/wasm-bindgen-$v-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+          fi
       - name: Publish a TSX app with a Rust crate for the web
         run: |
           ./target/debug/nsh package examples/rust-exports --target web -o target/rust-exports-web
