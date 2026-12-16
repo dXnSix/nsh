@@ -364,7 +364,7 @@ fn large_continuous_panels_match_whole_layers() {
             )
             .state_mut()
             .style
-            .background_color = Color(color);
+            .background_color = Color::from_srgb_u32(color);
         }
         let draw = |reference| {
             probe::WHOLE.set(reference);

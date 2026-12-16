@@ -1791,9 +1791,11 @@ fn system_window() -> Color {
 /// `top` drawn over the opaque `under` (source over), opaque.
 fn over(top: Color, under: Color) -> Color {
     let a = alpha(top);
+    let top_u32 = top.to_srgb_u32();
+    let under_u32 = under.to_srgb_u32();
     let channel = |shift: u32| {
-        let t = ((top.0 >> shift) & 0xff) as f32;
-        let u = ((under.0 >> shift) & 0xff) as f32;
+        let t = ((top_u32 >> shift) & 0xff) as f32;
+        let u = ((under_u32 >> shift) & 0xff) as f32;
         (t * a + u * (1.0 - a)).round() as u8
     };
     Color::rgba(channel(24), channel(16), channel(8), 255)

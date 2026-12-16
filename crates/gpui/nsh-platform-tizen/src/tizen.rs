@@ -91,7 +91,12 @@ fn source(
             return None;
         }
     };
-    let launch = nsh_engine::updates::launch(bundle, &package.dir, options.data_dir.as_deref());
+    let launch = nsh_engine::updates::launch(
+        bundle,
+        &package.dir,
+        options.data_dir.as_deref(),
+        &nsh_platform_gpui::host_profile(),
+    );
     options.asset_base = Some(AssetBase::Directory(launch.assets));
     Some(Source::App(nsh_platform_gpui::App::Js(launch.bundle)))
 }

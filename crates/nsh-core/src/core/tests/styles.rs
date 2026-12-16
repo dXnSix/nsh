@@ -244,8 +244,8 @@ fn right_to_left_classes_stay_physical() {
     assert_eq!(v.borders.widths.left, px(4.0));
     assert_eq!(v.borders.widths.right, px(0.0));
     assert_eq!(v.borders.colors[3], Color::from_srgb_u32(0xfb2c_36ff));
-    // `rounded-tl-lg`: the tokens' `radius-lg`.
-    assert_eq!(v.corner_radius.top_left, Some(px(16.0)));
+    // `rounded-tl-lg`: Tailwind's default `8pt` (no `radius-lg` token in empty `ResolvedTokens`).
+    assert_eq!(v.corner_radius.top_left, Some(px(8.0)));
     assert_eq!(v.corner_radius.top_right, None);
     // Back to left to right, the same.
     apply(
@@ -262,7 +262,7 @@ fn right_to_left_classes_stay_physical() {
     assert_eq!(x(&batch, 6), None);
     let v = view_style_of(&batch, 6).unwrap();
     assert_eq!(v.borders.widths.left, px(4.0));
-    assert_eq!(v.corner_radius.top_left, Some(px(16.0)));
+    assert_eq!(v.corner_radius.top_left, Some(px(8.0)));
 }
 
 #[test]
@@ -603,8 +603,8 @@ fn classes_style_views_and_inline_styles_win() {
     assert_eq!(frame_of(&batch, 2).unwrap().size.width.0, 80.0);
     let v = view_style_of(&batch, 2).unwrap();
     assert_eq!(v.background_color, Color::from_srgb_u32(0x2b7f_ffff));
-    // The tokens' `radius-lg`.
-    assert_eq!(v.border_radius, px(16.0));
+    // Tailwind's default `8pt` (no `radius-lg` token in empty `ResolvedTokens`).
+    assert_eq!(v.border_radius, px(8.0));
     // The inline style applies over the classes, and survives a class change.
     c.apply(style_op(
         2,

@@ -630,7 +630,7 @@ fn fill_solid(
     {
         let mut hash = FxHasher::default();
         hash.write_u8(b'f');
-        hash.write_u32(color.0);
+        hash.write_u32(color.to_srgb_u32());
         for v in [
             dx,
             dy,
