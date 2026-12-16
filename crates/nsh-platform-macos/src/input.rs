@@ -4113,6 +4113,37 @@ fn modifiers_changed(surface: &Surface, event: &NSEvent) {
     mouse_moved(surface, position.x, position.y, mouse);
 }
 
+/// The view's live post-transform axis-aligned bounding box in its root view's
+/// coordinates (capturing active native-thread animated transforms), or `None`
+/// if its size is non-finite or projection is degenerate.
+fn live_bounds_in_root(view: &NshView) -> Option<nsh_core::Bounds<Points>> {
+    let size = view.state().frame.size;
+    let (w, h) = (size.width.0, size.height.0);
+    if !(w.is_finite() && h.is_finite()) {
+        return None;
+    }
+    let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)];
+    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for corner in corners {
+        let (rx, ry) = to_top(view, corner, true)?;
+        if !(rx.is_finite() && ry.is_finite()) {
+            return None;
+        }
+        min_x = min_x.min(rx);
+        min_y = min_y.min(ry);
+        max_x = max_x.max(rx);
+        max_y = max_y.max(ry);
+    }
+    Some(nsh_core::Bounds::new(
+        point(Points(min_x), Points(min_y)),
+        nsh_core::Size::new(
+            Points((max_x - min_x).max(0.0)),
+            Points((max_y - min_y).max(0.0)),
+        ),
+    ))
+}
+
 /// `onMouseEnter`, `onMouseMove` or `onMouseLeave` of `view`, if it
 /// listens, with the mouse at `(x, y)` (root coordinates) in it.
 fn mouse_event(surface: &Surface, view: &NshView, kind: EventKind, x: f32, y: f32, mouse: Mouse) {
@@ -4129,7 +4160,8 @@ fn mouse_event(surface: &Surface, view: &NshView, kind: EventKind, x: f32, y: f3
         point(Points(x), Points(y)),
         mouse.modifiers,
         mouse.pressed,
-    );
+    )
+    .with_target_bounds(live_bounds_in_root(view));
     surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
 }
 

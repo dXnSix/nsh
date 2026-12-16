@@ -8002,11 +8002,11 @@ impl<M: TextEngine> Core<M> {
             kind,
             EventKind::MouseEnter | EventKind::MouseLeave | EventKind::MouseMove
         ) {
-            let at = match payload {
-                EventPayload::Mouse(mouse) => Some(mouse.page_position),
-                _ => None,
+            let (at, target_bounds) = match payload {
+                EventPayload::Mouse(mouse) => (Some(mouse.page_position), mouse.target_bounds),
+                _ => (None, None),
             };
-            self.overlay_hover(id, kind, at);
+            self.overlay_hover(id, kind, at, target_bounds);
         }
         // A press or a context menu ends what the pointer's rest showed, as
         // the systems' tooltips hide on a click.

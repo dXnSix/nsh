@@ -223,6 +223,10 @@ pub(super) struct OverlayState {
     /// where the pointer came over it, in its root view's coordinates,
     /// what it is placed against ([`Core::resolved_anchor`]).
     pub(super) pointer: Option<Point<Points>>,
+    /// Live post-transform root-space bounds reported by the platform backend
+    /// on hover for the anchor node (capturing active native-thread springs /
+    /// gestures), cleared when the hover ends or JS mutates animations/scroll.
+    pub(super) live_bounds: Option<(NodeId, Bounds<Points>)>,
     /// Its `cover` view's frame in it, once that was laid out, with the
     /// overlay's size and the view's frame in its parent then.
     pub(super) covered: Option<(Bounds<Points>, Size<Points>, Bounds<Points>)>,
@@ -384,6 +388,7 @@ impl<M: TextEngine> Core<M> {
                 focus_on: false,
                 focus_shown: false,
                 pointer: None,
+                live_bounds: None,
                 covered: None,
                 told: None,
                 natural: None,
@@ -894,7 +899,7 @@ impl<M: TextEngine> Core<M> {
     /// Whether `key`'s logical ancestors are in the view right now. Before
     /// this commit's overlay sync runs, the cached state is the last
     /// commit's: read the current tree instead.
-    fn overlay_is_in_view(&self, key: Key) -> bool {
+    pub(super) fn overlay_is_in_view(&self, key: Key) -> bool {
         if self.overlay_state.hosts_dirty || !self.overlay_state.queued.is_empty() {
             self.overlay_in_view_live(key)
         } else {
@@ -1652,19 +1657,27 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The pointer came over node `id`, moved on it or left it (`kind`), at
-    /// `at` in its root view: the hints it anchors wait for it to rest, or
+    /// `at` in its root view (with optional live post-transform `target_bounds`
+    /// reported by the platform): the hints it anchors wait for it to rest, or
     /// hide. A hint on a link of a text follows the pointer while it waits,
     /// so it shows below where the pointer rests, as the systems' tooltips
     /// do, not where it happened to come over the link's line.
-    pub(super) fn overlay_hover(&mut self, id: NodeId, kind: EventKind, at: Option<Point<Points>>) {
+    pub(super) fn overlay_hover(
+        &mut self,
+        id: NodeId,
+        kind: EventKind,
+        at: Option<Point<Points>>,
+        target_bounds: Option<Bounds<Points>>,
+    ) {
         let Ok(anchor) = self.key(id) else {
             return;
         };
         if self.nodes[anchor as usize].overlay_watched & watch::HINT == 0 {
             return;
         }
+        let span = self.is_link_span(anchor);
         if kind == EventKind::MouseMove {
-            if at.is_none() || !self.is_link_span(anchor) {
+            if (span && at.is_none()) || (!span && target_bounds.is_none()) {
                 return;
             }
             let hints: Vec<Key> = self
@@ -1673,28 +1686,39 @@ impl<M: TextEngine> Core<M> {
                 .iter()
                 .copied()
                 .filter(|&k| {
-                    self.overlay(k)
-                        .is_some_and(|s| s.waiting.is_some() && !s.hint_shown())
-                        && self.hint_anchor(k) == Some(anchor)
+                    self.overlay(k).is_some_and(|s| {
+                        if span {
+                            s.waiting.is_some() && !s.hint_shown()
+                        } else {
+                            s.waiting.is_some() || s.hinted
+                        }
+                    }) && self.hint_anchor(k) == Some(anchor)
                 })
                 .collect();
             for key in hints {
                 if let Some(state) = self.overlay_mut(key) {
-                    state.pointer = at;
+                    if span {
+                        state.pointer = at;
+                    } else {
+                        state.live_bounds = target_bounds.map(|b| (id, b));
+                    }
                 }
             }
             return;
         }
         let mut hints = Vec::new();
         self.hints_for_anchor(anchor, true, &mut hints);
-        let span = self.is_link_span(anchor);
         for key in hints {
             match kind {
                 EventKind::MouseEnter => {
-                    if span && let Some(state) = self.overlay_mut(key) {
-                        // Where it goes, unless it shows already.
-                        if !state.hint_shown() {
-                            state.pointer = at;
+                    if let Some(state) = self.overlay_mut(key) {
+                        if span {
+                            // Where it goes, unless it shows already.
+                            if !state.hint_shown() {
+                                state.pointer = at;
+                            }
+                        } else {
+                            state.live_bounds = target_bounds.map(|b| (id, b));
                         }
                     }
                     self.hint_wait(key)
@@ -1864,6 +1888,47 @@ impl<M: TextEngine> Core<M> {
             }
             self.unhint(key);
         }
+        // Any active hint inside `scroll` drops cached live platform bounds so
+        // repositioning recalculates with the new scroll offset.
+        let scrolled_live: Vec<Key> = self
+            .overlay_state
+            .active_hints
+            .iter()
+            .copied()
+            .filter(|&k| {
+                self.overlay(k).is_some_and(|s| s.live_bounds.is_some())
+                    && self
+                        .hint_anchor(k)
+                        .is_some_and(|a| self.is_within(a, scroll))
+            })
+            .collect();
+        for key in scrolled_live {
+            if let Some(state) = self.overlay_mut(key) {
+                state.live_bounds = None;
+            }
+        }
+    }
+
+    /// Clears cached live platform bounds on active/shown overlays after a
+    /// JS-side animation mutation so placement re-evaluates fresh transforms.
+    pub(super) fn clear_overlay_live_bounds(&mut self) {
+        if self.overlay_state.active_hints.is_empty()
+            && self.overlay_state.shown_overlays.is_empty()
+        {
+            return;
+        }
+        let keys: Vec<Key> = self
+            .overlay_state
+            .active_hints
+            .iter()
+            .chain(self.overlay_state.shown_overlays.iter())
+            .copied()
+            .collect();
+        for key in keys {
+            if let Some(state) = self.overlay_mut(key) {
+                state.live_bounds = None;
+            }
+        }
     }
 
     /// Whether `key` is `outer` or inside it.
@@ -1887,6 +1952,7 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         state.waiting = None;
+        state.live_bounds = None;
         let was = state.hint_shown();
         state.hinted = false;
         if focus {
@@ -2819,8 +2885,14 @@ impl<M: TextEngine> Core<M> {
         let Some(state) = self.overlay(key) else {
             return frame.origin;
         };
-        let (config, Some(host)) = (state.config, state.host) else {
+        let (config, Some(host), live_bounds) = (state.config, state.host, state.live_bounds)
+        else {
             return frame.origin;
+        };
+        let live_for = |target: NodeId| {
+            live_bounds
+                .filter(|&(node, _)| node == target)
+                .map(|(_, bounds)| bounds)
         };
         let resolved_anchor = self.resolved_anchor(key);
         let anchor = match resolved_anchor {
@@ -2841,32 +2913,19 @@ impl<M: TextEngine> Core<M> {
                 },
             }),
             OverlayAnchor::Bounds(bounds) => Some(bounds),
-            OverlayAnchor::Node(id) => self.measure(id).map(|m| Bounds {
-                origin: m.page,
-                size: m.frame.size,
-            }),
+            OverlayAnchor::Node(id) => live_for(id).or_else(|| self.transformed_bounds_in_root(id)),
             OverlayAnchor::Content(id) => self.content_bounds(self.content_anchor(id)),
             OverlayAnchor::Beside { node, edges } => {
-                match (self.measure(node), self.measure(edges)) {
+                match (
+                    live_for(node).or_else(|| self.transformed_bounds_in_root(node)),
+                    self.transformed_bounds_in_root(edges),
+                ) {
                     (Some(n), Some(e)) => Some(if config.placement.is_horizontal() {
-                        rect(
-                            e.page.x.0,
-                            n.page.y.0,
-                            e.frame.size.width.0,
-                            n.frame.size.height.0,
-                        )
+                        rect(e.origin.x.0, n.origin.y.0, e.size.width.0, n.size.height.0)
                     } else {
-                        rect(
-                            n.page.x.0,
-                            e.page.y.0,
-                            n.frame.size.width.0,
-                            e.frame.size.height.0,
-                        )
+                        rect(n.origin.x.0, e.origin.y.0, n.size.width.0, e.size.height.0)
                     }),
-                    (Some(n), None) => Some(Bounds {
-                        origin: n.page,
-                        size: n.frame.size,
-                    }),
+                    (Some(n), None) => Some(n),
                     _ => None,
                 }
             }
@@ -3506,7 +3565,7 @@ impl<M: TextEngine> Core<M> {
                 Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
             });
         }
-        Some(match out {
+        let local = match out {
             // Around the children, and the view's own padding and border
             // around them (a trigger draws those too), within its frame.
             Some((x0, y0, x1, y1)) => {
@@ -3532,13 +3591,11 @@ impl<M: TextEngine> Core<M> {
                 } else {
                     (top, bottom)
                 };
-                rect(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+                rect(x0 - left, y0 - top, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
             }
-            None => Bounds {
-                origin: own.page,
-                size: own.frame.size,
-            },
-        })
+            None => Bounds::new(Point::default(), own.frame.size),
+        };
+        self.transformed_local_bounds_in_root(id, local)
     }
 
     /// Whether an overlay with an anchor is shown in the root view (not in

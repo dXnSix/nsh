@@ -543,6 +543,10 @@ pub struct MouseEvent {
     pub tilt_x: f32,
     /// The pen's tilt in degrees, as [`TouchPoint::tilt_y`].
     pub tilt_y: f32,
+    /// The hovered view's live post-transform bounds in its root view, when
+    /// reported by a platform backend (capturing active native-thread
+    /// animations/springs/gestures).
+    pub target_bounds: Option<Bounds<Points>>,
 }
 
 impl Default for MouseEvent {
@@ -557,6 +561,7 @@ impl Default for MouseEvent {
             pressure: 0.0,
             tilt_x: 0.0,
             tilt_y: 0.0,
+            target_bounds: None,
         }
     }
 }
@@ -575,6 +580,13 @@ impl MouseEvent {
         self.pressure = pressure.clamp(0.0, 1.0);
         self.tilt_x = tilt_x;
         self.tilt_y = tilt_y;
+        self
+    }
+
+    /// Attaches the hovered view's live post-transform bounds in its root view
+    /// (for anchoring hints/tooltips during active native-thread animations).
+    pub fn with_target_bounds(mut self, target_bounds: Option<Bounds<Points>>) -> Self {
+        self.target_bounds = target_bounds;
         self
     }
 
