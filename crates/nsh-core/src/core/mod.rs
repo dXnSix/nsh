@@ -2337,6 +2337,10 @@ pub struct Core<M: TextEngine> {
     /// `classes::ResolvedKey`).
     resolved_styles:
         crate::lru::LruCache<classes::ResolvedKey, std::rc::Rc<classes::ResolvedClassStyle>>,
+    /// Base Tailwind `(Style, ClassProps)` cache used when nodes carry `inline_style`
+    /// or dev overrides so class rule matching is reused before inline/override application.
+    resolved_base_styles:
+        crate::lru::LruCache<classes::ResolvedKey, std::rc::Rc<classes::ResolvedBaseStyle>>,
     /// Tests resolve every class style afresh, to compare with the cache.
     #[cfg(test)]
     resolve_uncached: bool,
@@ -2659,6 +2663,7 @@ impl<M: TextEngine> Core<M> {
             needs_layout: true,
             tailwind: Tailwind::new(),
             resolved_styles: crate::lru::LruCache::new(classes::RESOLVED_STYLE_CACHE),
+            resolved_base_styles: crate::lru::LruCache::new(classes::RESOLVED_BASE_STYLE_CACHE),
             #[cfg(test)]
             resolve_uncached: false,
             class_env: ClassEnvironment::default(),

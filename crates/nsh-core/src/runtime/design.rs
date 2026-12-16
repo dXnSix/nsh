@@ -2086,7 +2086,7 @@ pub(crate) mod layers {
         use crate::{
             NodeId,
             element::{
-                PropKind, dev_host_props, dev_instance_props, dev_instances, dev_node,
+                PropKind, dev_facts_batch, dev_host_props, dev_instance_props, dev_node,
                 dev_override, dev_override_in_window, dev_source, dev_tree, dev_window_boxes,
             },
             inspect::{
@@ -2679,19 +2679,13 @@ pub(crate) mod layers {
         }
 
         async fn facts_by_ids(ids: Vec<NodeId>) -> HashMap<NodeId, Facts> {
-            let asked: Vec<_> = ids
-                .into_iter()
-                .map(|id| (id, dev_source(id), dev_instances(id)))
-                .collect();
-            let mut out = HashMap::with_capacity(asked.len());
-            for (id, source, instances) in asked {
-                out.insert(
-                    id,
-                    Facts {
-                        source: source.await,
-                        instances: instances.await,
-                    },
-                );
+            if ids.is_empty() {
+                return HashMap::new();
+            }
+            let batch = dev_facts_batch(ids).await;
+            let mut out = HashMap::with_capacity(batch.len());
+            for (id, source, instances) in batch {
+                out.insert(id, Facts { source, instances });
             }
             out
         }

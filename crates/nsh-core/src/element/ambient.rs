@@ -1749,6 +1749,25 @@ pub fn dev_instances(id: crate::NodeId) -> Answer<Vec<crate::inspect::DevInstanc
     answer
 }
 
+/// Batched lookup of `(source, instances)` for all `ids` in a single script
+/// inspection round-trip (dev tools, feature `inspect`). To await in a task.
+#[cfg(feature = "inspect")]
+pub fn dev_facts_batch(
+    ids: Vec<crate::NodeId>,
+) -> Answer<
+    Vec<(
+        crate::NodeId,
+        Option<crate::inspect::DevSource>,
+        Vec<crate::inspect::DevInstance>,
+    )>,
+> {
+    let (answer, slot) = Answer::new();
+    act(Action::Inspect(crate::inspect::Request::FactsBatch(
+        ids, slot,
+    )));
+    answer
+}
+
 /// The props hot component instance `instance` was rendered with, read
 /// from their descriptors: a getter is reported, never called (dev tools,
 /// feature `inspect`). To await in a task.

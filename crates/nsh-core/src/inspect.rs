@@ -391,6 +391,10 @@ pub(crate) enum Request {
     /// The script's: answered by the engine ([`ScriptSources`]).
     Source(NodeId, crate::element::AnswerSlot<Option<DevSource>>),
     Instances(NodeId, crate::element::AnswerSlot<Vec<DevInstance>>),
+    FactsBatch(
+        Vec<NodeId>,
+        crate::element::AnswerSlot<Vec<(NodeId, Option<DevSource>, Vec<DevInstance>)>>,
+    ),
     Props(u32, crate::element::AnswerSlot<Vec<(String, DevProp)>>),
     HostProps(NodeId, crate::element::AnswerSlot<Vec<(String, DevProp)>>),
     /// The root node of the app's window opened as `id` (`Window.open`),
@@ -405,6 +409,7 @@ impl Request {
             self,
             Request::Source(..)
                 | Request::Instances(..)
+                | Request::FactsBatch(..)
                 | Request::Props(..)
                 | Request::HostProps(..)
         )

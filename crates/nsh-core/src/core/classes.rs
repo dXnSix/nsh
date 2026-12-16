@@ -35,6 +35,16 @@ use crate::{
 /// Maximum entries kept in [`Core::resolved_styles`] before LRU eviction.
 pub(super) const RESOLVED_STYLE_CACHE: usize = 4096;
 
+/// Maximum entries kept in [`Core::resolved_base_styles`] for inline-styled / overridden nodes.
+pub(super) const RESOLVED_BASE_STYLE_CACHE: usize = 2048;
+
+/// Cached pre-inline Tailwind `(Style, ClassProps)` reused across nodes with `inline_style` or dev overrides.
+pub(super) struct ResolvedBaseStyle {
+    pub(super) classes: std::rc::Rc<ClassList>,
+    pub(super) style: Style,
+    pub(super) props: ClassProps,
+}
+
 /// Cache key for [`Core::resolved_styles`], normalized to the dependency bits of `ClassList`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct ResolvedKey {
@@ -453,6 +463,7 @@ impl<M: TextEngine> Core<M> {
             | (if env.platform != self.class_env.platform { deps::PLATFORM } else { 0 });
         if env.platform != self.class_env.platform {
             self.resolved_styles.clear();
+            self.resolved_base_styles.clear();
         }
         self.class_env = env;
         if env.reduce_motion {
@@ -1637,6 +1648,7 @@ impl<M: TextEngine> Core<M> {
         };
         self.tailwind.set_theme(theme);
         self.resolved_styles.clear();
+        self.resolved_base_styles.clear();
         self.components.merges.clear();
         let keys: Vec<(Key, bool)> = self
             .nodes
@@ -1677,9 +1689,12 @@ impl<M: TextEngine> Core<M> {
         let reads_list = |c: &ClassList| c.deps() & deps::THEME != 0 && c.reads(&changed);
         if all {
             self.resolved_styles.clear();
+            self.resolved_base_styles.clear();
             self.components.merges.clear();
         } else {
             self.resolved_styles
+                .retain(|_, entry| !reads_list(&entry.classes));
+            self.resolved_base_styles
                 .retain(|_, entry| !reads_list(&entry.classes));
             self.components.merges.retain(|_, [a, b, merged]| {
                 !(reads_list(a) || reads_list(b) || reads_list(merged))
@@ -3226,34 +3241,17 @@ impl<M: TextEngine> Core<M> {
     ) {
         let node = &self.nodes[key as usize];
         if let Some(classes) = node.classes.clone() {
-            let group = |name: &str| self.group_states(key, name);
-            let data = |group: Option<&str>, name: &str| match group {
-                None => node.rare().data.contains(&name),
-                Some(group) => self.group_data(key, group).contains(&name),
-            };
-            let container = |name: &str| self.container_width(key, name);
-            let data = crate::tailwind::Tree {
-                data: &data,
-                container: &container,
-            };
             let pos = if classes.deps() & deps::POSITION != 0 {
                 position.unwrap_or_else(|| self.known_position(key))
             } else {
                 0
             };
+            let node = &self.nodes[key as usize];
             let positional = pos != 0 && node.parent != NO_KEY;
             let window = self.class_window();
-            let cx = Context {
-                env: self.class_env_at(key),
-                window,
-                // The direction it lays out in once styled (a node created
-                // detached takes the root's), so its sided classes land
-                // right the first time.
-                rtl: self.resolved_rtl(key),
-                states: self.styled_states(key) & !without,
-                position: pos,
-                group: &group,
-            };
+            let env = self.class_env_at(key);
+            let rtl = self.resolved_rtl(key);
+            let states = self.styled_states(key) & !without;
             let inline = &node.rare().inline_style;
             let has_inline = !inline.is_empty();
             let current = crate::tailwind::CurrentColor {
@@ -3264,44 +3262,151 @@ impl<M: TextEngine> Core<M> {
                     None
                 },
             };
-            let rtl = cx.rtl;
             let rem = crate::geometry::px(self.tailwind.theme().rem);
-            if has_inline {
-                let text_color = classes.current_color(&cx, &data, current);
-                inline.apply_defaults(style, text_color);
-                classes.apply_with_current(
-                    &cx,
-                    &data,
-                    self.tailwind.theme(),
-                    current,
-                    Some(text_color),
-                    ch,
-                    style,
-                    props,
-                    |s| {
-                        inline.apply_with_rem(s, rem);
-                        s.apply_current_color(text_color);
-                        if let Some(space) = self.space_of(key) {
-                            space.apply(s, true, rtl);
-                        }
-                    },
+            let inline_has_defaults = has_inline
+                && inline.decls().iter().any(|d| {
+                    matches!(
+                        d,
+                        crate::style::StyleDecl::Default(..)
+                            | crate::style::StyleDecl::CurrentColor(..)
+                    )
+                });
+            let d = classes.deps();
+            let space = self.space_of(key);
+            let can_cache_base = {
+                #[cfg(test)]
+                let allowed = !self.resolve_uncached;
+                #[cfg(not(test))]
+                let allowed = true;
+                allowed
+                    && key != self.root
+                    && space.is_none()
+                    && !inline_has_defaults
+                    && (d & (deps::GROUP | deps::DATA | deps::CH | deps::CONTAINER) == 0)
+                    && (d & deps::CURRENT_COLOR == 0 || current.inline.is_none())
+            };
+            if can_cache_base {
+                let cache_key = ResolvedKey::new(
+                    &classes,
+                    &env,
+                    window,
+                    rtl,
+                    states,
+                    pos,
+                    current.inherited,
                 );
+                let cached_base = if let Some(hit) = self.resolved_base_styles.get(&cache_key) {
+                    self.work.style_cache_hits += 1;
+                    hit.clone()
+                } else {
+                    let empty_group = |_: &str| 0;
+                    let cx = Context {
+                        env,
+                        window,
+                        rtl,
+                        states,
+                        position: pos,
+                        group: &empty_group,
+                    };
+                    let mut base_style = Style::default();
+                    let mut base_props = ClassProps::default();
+                    classes.apply_with_current(
+                        &cx,
+                        &crate::tailwind::NO_TREE,
+                        self.tailwind.theme(),
+                        crate::tailwind::CurrentColor {
+                            inherited: current.inherited,
+                            inline: None,
+                        },
+                        None,
+                        ch,
+                        &mut base_style,
+                        &mut base_props,
+                        |_| {},
+                    );
+                    let entry = std::rc::Rc::new(ResolvedBaseStyle {
+                        classes: classes.clone(),
+                        style: base_style,
+                        props: base_props,
+                    });
+                    if entry.style.animated.is_empty() && entry.style.pending.env.is_empty() {
+                        self.resolved_base_styles.insert(cache_key, entry.clone());
+                    }
+                    entry
+                };
+                *style = cached_base.style.clone();
+                *props = cached_base.props.clone();
+                if has_inline {
+                    let inline = &self.nodes[key as usize].rare().inline_style;
+                    let text_color = current
+                        .inline
+                        .or(style.text.color)
+                        .or(current.inherited)
+                        .unwrap_or(Color::BLACK);
+                    inline.apply_with_rem(style, rem);
+                    style.apply_current_color(text_color);
+                }
             } else {
-                classes.apply_with_current(
-                    &cx,
-                    &data,
-                    self.tailwind.theme(),
-                    current,
-                    None,
-                    ch,
-                    style,
-                    props,
-                    |s| {
-                        if let Some(space) = self.space_of(key) {
-                            space.apply(s, true, rtl);
-                        }
-                    },
-                );
+                let node = &self.nodes[key as usize];
+                let group = |name: &str| self.group_states(key, name);
+                let data = |group: Option<&str>, name: &str| match group {
+                    None => node.rare().data.contains(&name),
+                    Some(group) => self.group_data(key, group).contains(&name),
+                };
+                let container = |name: &str| self.container_width(key, name);
+                let data = crate::tailwind::Tree {
+                    data: &data,
+                    container: &container,
+                };
+                let cx = Context {
+                    env,
+                    window,
+                    // The direction it lays out in once styled (a node created
+                    // detached takes the root's), so its sided classes land
+                    // right the first time.
+                    rtl,
+                    states,
+                    position: pos,
+                    group: &group,
+                };
+                let inline = &node.rare().inline_style;
+                if has_inline {
+                    let text_color = classes.current_color(&cx, &data, current);
+                    inline.apply_defaults(style, text_color);
+                    classes.apply_with_current(
+                        &cx,
+                        &data,
+                        self.tailwind.theme(),
+                        current,
+                        Some(text_color),
+                        ch,
+                        style,
+                        props,
+                        |s| {
+                            inline.apply_with_rem(s, rem);
+                            s.apply_current_color(text_color);
+                            if let Some(space) = space {
+                                space.apply(s, true, rtl);
+                            }
+                        },
+                    );
+                } else {
+                    classes.apply_with_current(
+                        &cx,
+                        &data,
+                        self.tailwind.theme(),
+                        current,
+                        None,
+                        ch,
+                        style,
+                        props,
+                        |s| {
+                            if let Some(space) = space {
+                                space.apply(s, true, rtl);
+                            }
+                        },
+                    );
+                }
             }
             self.nodes[key as usize].position_used = if positional { pos } else { 0 };
             if positional {
@@ -3618,5 +3723,87 @@ impl<M: TextEngine> Core<M> {
             bottom_left: inner(radii.bottom_left, bottom, left),
         };
         (corners, continuous)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        StyleValue,
+        geometry::{Size, px},
+        ops::{NodeId, Op, Prop, ROOT_ID, Tag},
+        style::{Style, StylePatch},
+    };
+
+    #[test]
+    fn inline_styled_nodes_reuse_cached_tailwind_base_style_and_match_uncached() {
+        let viewport = Size {
+            width: px(800.0),
+            height: px(600.0),
+        };
+        let mut cached = Core::new(super::super::tests::FakeEngine::default(), viewport);
+        let mut uncached = Core::new(super::super::tests::FakeEngine::default(), viewport);
+        uncached.resolve_uncached = true;
+
+        for core in [&mut cached, &mut uncached] {
+            let mut ops = Vec::new();
+            for i in 1..=20u32 {
+                let id: NodeId = 10 + i;
+                let mut patch = StylePatch::default();
+                let mut scratch = Style::default();
+                let _ = patch.set(&mut scratch, "height", StyleValue::Number(20.0 + i as f32));
+                ops.extend([
+                    Op::Create { id, tag: Tag::View },
+                    Op::SetProp {
+                        id,
+                        prop: Prop::Class(Box::from(
+                            "flex-row items-center gap-2 px-3 bg-[#1e293b] rounded-md",
+                        )),
+                    },
+                    Op::SetStyle {
+                        id,
+                        style: Box::new(scratch),
+                        patch,
+                    },
+                    Op::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                ]);
+            }
+            for op in ops {
+                core.apply(op).unwrap();
+            }
+            let _ = core.commit();
+        }
+
+        assert!(
+            !cached.resolved_base_styles.is_empty(),
+            "expected shared Tailwind base style to be cached for inline-styled nodes"
+        );
+        assert!(
+            cached.work.style_cache_hits >= 19,
+            "expected >= 19 cache hits across 20 identically-classed inline-styled rows, got {}",
+            cached.work.style_cache_hits
+        );
+        for i in 1..=20u32 {
+            let id: NodeId = 10 + i;
+            let k_c = cached.key(id).unwrap();
+            let k_u = uncached.key(id).unwrap();
+            assert_eq!(
+                *cached.nodes[k_c as usize].view_style,
+                *uncached.nodes[k_u as usize].view_style
+            );
+            assert_eq!(
+                *cached.nodes[k_c as usize].text_style,
+                *uncached.nodes[k_u as usize].text_style
+            );
+            assert_eq!(
+                cached.layout.style(cached.nodes[k_c as usize].layout.unwrap()),
+                uncached.layout.style(uncached.nodes[k_u as usize].layout.unwrap()),
+            );
+        }
     }
 }
