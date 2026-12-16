@@ -48,6 +48,11 @@ enum Def {
     Value {
         own: Span,
         offset: Span,
+        /// Latest JS-side own value (updated on `CreateValue`, `Set`,
+        /// `Start` target, `FlattenOffset`, `ExtractOffset`).
+        current: f32,
+        /// Latest JS-side offset (`SetOffset`, `FlattenOffset`, `ExtractOffset`).
+        current_offset: f32,
         free: bool,
         /// It has run an animation: it may be moving when the next starts
         /// with the velocity it has ([`Driver::Spring`]'s `velocity: None`).
@@ -58,6 +63,8 @@ enum Def {
         input: NodeId,
         /// Its breakpoints and curve, for new outputs ([`AnimationOp::SetOutput`]).
         inputs: Box<[f32]>,
+        /// Numeric outputs at each breakpoint (empty for color outputs).
+        output_numbers: Box<[f32]>,
         easing: Easing,
         /// The first and last two breakpoints of the input and the outputs
         /// at them (equal pairs for a single breakpoint).
@@ -70,6 +77,7 @@ enum Def {
         right: Extrapolate,
     },
     DiffClamp {
+        input: NodeId,
         min: Operand,
         max: Operand,
     },
@@ -97,6 +105,8 @@ impl Reach {
                     Def::Value {
                         own: (*value, *value),
                         offset: (0.0, 0.0),
+                        current: *value,
+                        current_offset: 0.0,
                         free: !value.is_finite(),
                         moved: false,
                     },
@@ -139,10 +149,17 @@ impl Reach {
                 self.nodes.insert(*node, def);
                 true
             }
-            AnimationOp::CreateDiffClamp { node, min, max, .. } => {
+            AnimationOp::CreateDiffClamp {
+                node,
+                input,
+                min,
+                max,
+                ..
+            } => {
                 self.nodes.insert(
                     *node,
                     Def::DiffClamp {
+                        input: *input,
                         min: *min,
                         max: *max,
                     },
@@ -160,7 +177,12 @@ impl Reach {
                 );
                 false
             }
-            AnimationOp::Set { node, value } => self.widen_own(*node, (*value, *value)),
+            AnimationOp::Set { node, value } => {
+                if let Some(Def::Value { current, .. }) = self.nodes.get_mut(node) {
+                    *current = *value;
+                }
+                self.widen_own(*node, (*value, *value))
+            }
             AnimationOp::Start { node, driver, .. } => self.run(*node, driver),
             AnimationOp::StartComposite { spec, .. } => {
                 // Twice: a loop's later runs start where the first left
@@ -170,23 +192,47 @@ impl Reach {
                 widened
             }
             AnimationOp::SetOffset { node, offset } => {
-                let Some(Def::Value { offset: o, .. }) = self.nodes.get_mut(node) else {
+                let Some(Def::Value {
+                    offset: o,
+                    current_offset,
+                    ..
+                }) = self.nodes.get_mut(node)
+                else {
                     return false;
                 };
+                *current_offset = *offset;
                 widen(o, (*offset, *offset))
             }
             AnimationOp::FlattenOffset { node } => {
-                let Some(Def::Value { own, offset, .. }) = self.nodes.get_mut(node) else {
+                let Some(Def::Value {
+                    own,
+                    offset,
+                    current,
+                    current_offset,
+                    ..
+                }) = self.nodes.get_mut(node)
+                else {
                     return false;
                 };
+                *current += *current_offset;
+                *current_offset = 0.0;
                 // Its own value takes in the offset, which goes to 0.
                 let sum = (own.0 + offset.0, own.1 + offset.1);
                 widen(own, sum) | widen(offset, (0.0, 0.0))
             }
             AnimationOp::ExtractOffset { node } => {
-                let Some(Def::Value { own, offset, .. }) = self.nodes.get_mut(node) else {
+                let Some(Def::Value {
+                    own,
+                    offset,
+                    current,
+                    current_offset,
+                    ..
+                }) = self.nodes.get_mut(node)
+                else {
                     return false;
                 };
+                *current_offset += *current;
+                *current = 0.0;
                 // The offset takes in its own value, which goes to 0.
                 let sum = (own.0 + offset.0, own.1 + offset.1);
                 widen(offset, sum) | widen(own, (0.0, 0.0))
@@ -222,6 +268,102 @@ impl Reach {
     pub(crate) fn range(&self, node: NodeId) -> Option<(f32, f32)> {
         self.span(node, 0)
             .filter(|s| s.0.is_finite() && s.1.is_finite())
+    }
+
+    /// The latest JS-side value of `node` (its set value or latest animation
+    /// target, plus offset, with derived interpolations / math / diffClamp
+    /// evaluated), or `None` when unknown or non-finite.
+    pub(crate) fn current(&self, node: NodeId) -> Option<f32> {
+        self.eval(node, 0).filter(|v| v.is_finite())
+    }
+
+    fn eval(&self, node: NodeId, depth: u32) -> Option<f32> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        match self.nodes.get(&node)? {
+            Def::Value {
+                current,
+                current_offset,
+                ..
+            } => Some(*current + *current_offset),
+            Def::Interpolate {
+                input,
+                inputs,
+                output_numbers,
+                easing,
+                left,
+                right,
+                ..
+            } => {
+                let n = inputs.len().min(output_numbers.len());
+                if n == 0 {
+                    return None;
+                }
+                let x = self.eval(*input, depth + 1)?;
+                if n == 1 {
+                    return Some(output_numbers[0]);
+                }
+                if x < inputs[0] {
+                    return Some(match left {
+                        Extrapolate::Clamp => output_numbers[0],
+                        Extrapolate::Identity => x,
+                        Extrapolate::Extend => extend(
+                            (inputs[0], output_numbers[0]),
+                            (inputs[1], output_numbers[1]),
+                            x,
+                        ),
+                    });
+                }
+                if x > inputs[n - 1] {
+                    return Some(match right {
+                        Extrapolate::Clamp => output_numbers[n - 1],
+                        Extrapolate::Identity => x,
+                        Extrapolate::Extend => extend(
+                            (inputs[n - 2], output_numbers[n - 2]),
+                            (inputs[n - 1], output_numbers[n - 1]),
+                            x,
+                        ),
+                    });
+                }
+                let mut idx = 0;
+                while idx + 2 < n && x > inputs[idx + 1] {
+                    idx += 1;
+                }
+                let (x0, x1) = (inputs[idx], inputs[idx + 1]);
+                let (y0, y1) = (output_numbers[idx], output_numbers[idx + 1]);
+                if (x1 - x0).abs() < f32::EPSILON {
+                    return Some(y1);
+                }
+                let t = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                let e = ease(*easing, t);
+                Some(y0 + (y1 - y0) * e)
+            }
+            Def::DiffClamp { input, min, max } => {
+                let v = self.eval(*input, depth + 1)?;
+                let lo = self.eval_operand(*min, depth)?;
+                let hi = self.eval_operand(*max, depth)?;
+                Some(v.clamp(lo.min(hi), hi.max(lo)))
+            }
+            Def::Math { op, a, b } => {
+                let a = self.eval_operand(*a, depth)?;
+                let b = self.eval_operand(*b, depth)?;
+                match op {
+                    MathOp::Add => Some(a + b),
+                    MathOp::Sub => Some(a - b),
+                    MathOp::Mul => Some(a * b),
+                    MathOp::Div => (b != 0.0).then_some(a / b),
+                    MathOp::Mod => (b != 0.0).then_some(a % b),
+                }
+            }
+        }
+    }
+
+    fn eval_operand(&self, operand: Operand, depth: u32) -> Option<f32> {
+        match operand {
+            Operand::Const(c) => Some(c),
+            Operand::Node(node) => self.eval(node, depth + 1),
+        }
     }
 
     fn span(&self, node: NodeId, depth: u32) -> Option<Span> {
@@ -273,7 +415,7 @@ impl Reach {
                 }
                 out
             }
-            Def::DiffClamp { min, max } => {
+            Def::DiffClamp { min, max, .. } => {
                 let min = self.operand(*min, depth)?;
                 let max = self.operand(*max, depth)?;
                 Some((min.0.min(max.0), max.1.max(min.1)))
@@ -323,11 +465,27 @@ impl Reach {
     /// Value `node` runs `driver` from anywhere it may be.
     fn run(&mut self, node: NodeId, driver: &Driver) -> bool {
         let Some(Def::Value {
-            own, free, moved, ..
+            own,
+            current,
+            free,
+            moved,
+            ..
         }) = self.nodes.get_mut(&node)
         else {
             return false;
         };
+        match *driver {
+            Driver::Timing { to, .. } | Driver::Spring { to, .. } => {
+                *current = to;
+            }
+            Driver::Decay {
+                clamp: Some((lo, hi)),
+                ..
+            } => {
+                *current = current.clamp(lo.min(hi), hi.max(lo));
+            }
+            Driver::Decay { clamp: None, .. } => {}
+        }
         if *free {
             return false;
         }
@@ -410,6 +568,7 @@ fn interpolate(
         return Def::Interpolate {
             input,
             inputs: input_range,
+            output_numbers: Box::new([]),
             easing,
             first: [(0.0, 0.0); 2],
             last: [(0.0, 0.0); 2],
@@ -436,6 +595,7 @@ fn interpolate(
     Def::Interpolate {
         input,
         inputs: input_range,
+        output_numbers: numbers[..n].into(),
         easing,
         first,
         last,

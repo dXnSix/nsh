@@ -3353,6 +3353,21 @@ fn modifiers_changed(surface: &Surface, event: &gdk::Event, pressed: bool) {
     }
 }
 
+/// The view's live post-transform axis-aligned bounding box in its root view's
+/// coordinates (capturing active native-thread animated transforms), or `None`
+/// if unmapped or non-finite.
+fn live_bounds_in_root(surface: &Surface, view: &NshView) -> Option<nsh_core::Bounds<Points>> {
+    let root = event_root(surface);
+    let r = view.compute_bounds(&root)?;
+    let (x, y, w, h) = (r.x(), r.y(), r.width(), r.height());
+    (x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()).then(|| {
+        nsh_core::Bounds::new(
+            point(Points(x), Points(y)),
+            nsh_core::Size::new(Points(w.max(0.0)), Points(h.max(0.0))),
+        )
+    })
+}
+
 /// `kind` (`onMouseEnter`, `onMouseMove`, `onMouseLeave`) of `view`, if
 /// it listens, with the mouse at `(x, y)` (root coordinates) and `state`
 /// holding the modifiers and the buttons down.
@@ -3377,7 +3392,8 @@ fn mouse_event(
         point(Points(x), Points(y)),
         modifiers(state),
         pressed_button(surface, state),
-    );
+    )
+    .with_target_bounds(live_bounds_in_root(surface, view));
     surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
 }
 

@@ -639,6 +639,169 @@ impl<M: TextEngine> Core<M> {
         ))
     }
 
+    /// Where view `id` visually appears in its root view's coordinates, with
+    /// layout frames, scroll offsets/zoom, static CSS `transform` +
+    /// `transform_origin`, and currently tracked `AnimatedValue` transforms
+    /// applied across `id` and its ancestors up to the owning root view.
+    ///
+    /// Unlike [`Self::measure`], which preserves its documented layout-only
+    /// contract (no transforms), this returns the axis-aligned bounding box of
+    /// `id`'s transformed corners for overlay/tooltip anchoring.
+    pub(super) fn transformed_bounds_in_root(&self, id: NodeId) -> Option<Bounds<Points>> {
+        let key = self.key(id).ok()?;
+        let node = &self.nodes[key as usize];
+        if !(node.created || node.culled || node.contents_active)
+            || node.layout.is_none()
+            || !valid(&node.frame)
+        {
+            return None;
+        }
+        self.transformed_local_bounds_in_root(id, Bounds::new(Point::default(), node.frame.size))
+    }
+
+    /// Maps `local` (a rectangle in `id`'s local coordinates) into the owning
+    /// root view's coordinates with layout frames, scroll offsets/zoom, static
+    /// CSS `transform` + `transform_origin`, and tracked `AnimatedValue`
+    /// transforms applied across `id` and its ancestors.
+    pub(super) fn transformed_local_bounds_in_root(
+        &self,
+        id: NodeId,
+        local: Bounds<Points>,
+    ) -> Option<Bounds<Points>> {
+        let start_key = self.key(id).ok()?;
+        let start_node = &self.nodes[start_key as usize];
+        if !(start_node.created || start_node.culled || start_node.contents_active)
+            || start_node.layout.is_none()
+            || !valid(&start_node.frame)
+            || !valid(&local)
+        {
+            return None;
+        }
+        if !self.page_origin(start_key).in_tree {
+            return None;
+        }
+        let x0 = local.origin.x.0 as f64;
+        let y0 = local.origin.y.0 as f64;
+        let x1 = x0 + local.size.width.0 as f64;
+        let y1 = y0 + local.size.height.0 as f64;
+        let mut corners = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)];
+        let mut k = start_key;
+        while k != NO_KEY {
+            if k == self.root || self.own_root_view(k) {
+                break;
+            }
+            let n = &self.nodes[k as usize];
+            if !n.contents_active
+                && let Some(m) = self.node_transform_matrix(k)
+            {
+                for p in &mut corners {
+                    *p = project_point(&m, *p)?;
+                }
+            }
+            if n.layout.is_some() && valid(&n.frame) && (k == start_key || !n.contents_active) {
+                let (ox, oy) = (n.frame.origin.x.0 as f64, n.frame.origin.y.0 as f64);
+                for p in &mut corners {
+                    p.0 += ox;
+                    p.1 += oy;
+                }
+            }
+            if n.is_overlay() || n.parent == NO_KEY {
+                break;
+            }
+            let parent = n.parent;
+            let parent_node = &self.nodes[parent as usize];
+            if let Some(scroll) = parent_node.scroll.as_deref() {
+                let zoom = scroll.zoom as f64;
+                let (sx, sy) = self.content_offset(parent_node, scroll);
+                let (sx, sy) = (sx as f64, sy as f64);
+                for p in &mut corners {
+                    p.0 = p.0 * zoom - sx;
+                    p.1 = p.1 * zoom - sy;
+                }
+            }
+            k = parent;
+        }
+        let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+        let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for (x, y) in corners {
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        Some(rect(
+            min_x as f32,
+            min_y as f32,
+            (max_x - min_x).max(0.0) as f32,
+            (max_y - min_y).max(0.0) as f32,
+        ))
+    }
+
+    /// `key`'s transform matrix (static entries with tracked `AnimatedValue`
+    /// overrides) around its `transform_origin`, or `None` when identity.
+    fn node_transform_matrix(&self, key: Key) -> Option<crate::Matrix> {
+        use crate::{
+            Matrix, TransformKind,
+            animation::AnimationProp,
+            geometry::{AbsoluteLength, DefiniteLength, REM_SIZE},
+        };
+        let node = &self.nodes[key as usize];
+        let t = &node.view_style.transform;
+        let ops = t.ops();
+        if ops.is_empty() {
+            return None;
+        }
+        let animated = &node.rare().animated;
+        let has_animated = animated
+            .iter()
+            .any(|(prop, _)| matches!(prop, AnimationProp::Transform(_)));
+        if !has_animated && t.is_identity() {
+            return None;
+        }
+        let (w, h) = (node.frame.size.width.0, node.frame.size.height.0);
+        let (w, h) = (
+            if w.is_finite() { w } else { 0.0 },
+            if h.is_finite() { h } else { 0.0 },
+        );
+        let mut m = Matrix::IDENTITY;
+        for (i, op) in ops.iter().enumerate() {
+            let anim_val = animated
+                .iter()
+                .find(|(prop, _)| *prop == AnimationProp::Transform(i as u8))
+                .and_then(|&(_, anim_node)| self.reach.current(anim_node));
+            let v = anim_val.unwrap_or(op.value) as f64;
+            let step = match op.kind {
+                TransformKind::TranslateXFraction => {
+                    Matrix::of(TransformKind::TranslateX, v * w as f64)
+                }
+                TransformKind::TranslateYFraction => {
+                    Matrix::of(TransformKind::TranslateY, v * h as f64)
+                }
+                kind => Matrix::of(kind, v),
+            };
+            // [A, B] applies B first: in row-vector form, B · A.
+            m = step.mul(&m);
+        }
+        let o = node.view_style.transform_origin;
+        let at = |len: DefiniteLength, side: f32| {
+            len.to_points(AbsoluteLength::Points(Points(side)), REM_SIZE)
+                .0 as f64
+        };
+        let (ox, oy, oz) = (at(o.x, w), at(o.y, h), o.z.0 as f64);
+        if ox == 0.0 && oy == 0.0 && oz == 0.0 {
+            Some(m)
+        } else {
+            Some(
+                translation_matrix(-ox, -oy, -oz)
+                    .mul(&m)
+                    .mul(&translation_matrix(ox, oy, oz)),
+            )
+        }
+    }
+
     /// `key`'s [`PageOrigin`] for the nodes' current epoch, worked out
     /// for it and the ancestors not remembered yet, from the outermost
     /// down.
@@ -1063,6 +1226,25 @@ impl<M: TextEngine> Core<M> {
         moved.clear();
         self.slop_moved = moved;
     }
+}
+
+/// A 3D translation matrix in row-vector (`CATransform3D`) layout.
+fn translation_matrix(x: f64, y: f64, z: f64) -> crate::Matrix {
+    let mut m = crate::Matrix::IDENTITY;
+    (m.0[12], m.0[13], m.0[14]) = (x, y, z);
+    m
+}
+
+/// Projects a 2D point `(x, y)` (on plane `z = 0`) through row-vector matrix `m`.
+fn project_point(m: &crate::Matrix, (x, y): (f64, f64)) -> Option<(f64, f64)> {
+    let m = &m.0;
+    let w = x * m[3] + y * m[7] + m[15];
+    if !w.is_finite() || w.abs() < 1e-12 {
+        return None;
+    }
+    let rx = (x * m[0] + y * m[4] + m[12]) / w;
+    let ry = (x * m[1] + y * m[5] + m[13]) / w;
+    (rx.is_finite() && ry.is_finite()).then_some((rx, ry))
 }
 
 #[cfg(test)]

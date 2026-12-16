@@ -4107,6 +4107,18 @@ impl<M: TextEngine> Core<M> {
                 if self.reach.apply(&op) && !self.culling.is_empty() {
                     self.cull_dirty = true;
                 }
+                if matches!(
+                    op,
+                    crate::animation::AnimationOp::Set { .. }
+                        | crate::animation::AnimationOp::Start { .. }
+                        | crate::animation::AnimationOp::StartComposite { .. }
+                        | crate::animation::AnimationOp::SetOffset { .. }
+                        | crate::animation::AnimationOp::FlattenOffset { .. }
+                        | crate::animation::AnimationOp::ExtractOffset { .. }
+                        | crate::animation::AnimationOp::ResetComposite { .. }
+                ) {
+                    self.clear_overlay_live_bounds();
+                }
                 self.mount.push(MountItem::Animation(op));
                 Ok(())
             }

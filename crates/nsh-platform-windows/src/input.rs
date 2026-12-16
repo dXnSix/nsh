@@ -3441,6 +3441,24 @@ fn released_button(button: u8) -> Option<MouseButton> {
     }
 }
 
+/// The view's live post-transform axis-aligned bounding box in its root view's
+/// coordinates (capturing active native-thread animated transforms), or `None`
+/// if detached, non-finite, or degenerate.
+fn live_bounds_in_root(view: &NshView) -> Option<nsh_core::Bounds<Points>> {
+    let size = view.state().frame.size;
+    let (w, h) = (size.width.0, size.height.0);
+    if !(w.is_finite() && h.is_finite()) {
+        return None;
+    }
+    let (x, y, bw, bh) = view.to_root()?.bounds(0.0, 0.0, w, h)?;
+    (x.is_finite() && y.is_finite() && bw.is_finite() && bh.is_finite()).then(|| {
+        nsh_core::Bounds::new(
+            point(Points(x), Points(y)),
+            nsh_core::Size::new(Points(bw.max(0.0)), Points(bh.max(0.0))),
+        )
+    })
+}
+
 /// The mouse at `(x, y)` (root coordinates) over `view`, as its
 /// `onMouseEnter` / `onMouseMove` / `onMouseLeave` hear it: the position
 /// in the view (its transforms undone) and in the root view.
@@ -3451,12 +3469,15 @@ fn mouse_payload(
     button: Option<MouseButton>,
 ) -> EventPayload {
     let (location_x, location_y) = local(view, x, y);
-    EventPayload::Mouse(nsh_core::MouseEvent::new(
-        point(Points(location_x), Points(location_y)),
-        point(Points(x), Points(y)),
-        modifiers.core(),
-        button,
-    ))
+    EventPayload::Mouse(
+        nsh_core::MouseEvent::new(
+            point(Points(location_x), Points(location_y)),
+            point(Points(x), Points(y)),
+            modifiers.core(),
+            button,
+        )
+        .with_target_bounds(live_bounds_in_root(view)),
+    )
 }
 
 /// The button of [`PointerEvent::buttons`] a drag reports: the first held
