@@ -2290,7 +2290,8 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
         ));
     }
     let name = &input.ident;
-    let ui = quote!(::nsh_core::element);
+    let core = crate::root::nsh_core();
+    let ui = quote!(#core::element);
     let mut tag: Option<String> = None;
     let mut exact = false;
     for attr in input.attrs.iter().filter(|a| a.path().is_ident("prop")) {
