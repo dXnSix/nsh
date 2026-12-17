@@ -86,7 +86,7 @@ function HiddenPart() {
 
 function Box() {
   return (
-    <View testID="box" style={{ width: 100, height: 80 }}>
+    <View testID="box" accessibilityLabel={`box-${tick()}`} style={{ width: 100, height: 80 }}>
       <View style={{ marginLeft: 10, marginTop: 10, width: 40, height: 30, backgroundColor: "#ff0000" }} />
       <HiddenPart />
     </View>
