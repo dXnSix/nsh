@@ -1336,18 +1336,16 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
         NSEventType::LeftMouseDragged if input.panel_drag.borrow().is_some() => {
             // Taken out while the window moves: its move observers run
             // inside `setFrameOrigin`.
-            if let Some(drag) = input.panel_drag.borrow_mut().take() {
-                if drag.moved(surface.mtm) {
-                    *input.panel_drag.borrow_mut() = Some(drag);
-                } else {
-                    crate::window_state::end_move_drag(surface, drag.target);
-                }
-            }
+            step_panel_drag(
+                &input.panel_drag,
+                |drag| drag.moved(surface.mtm),
+                |drag| crate::window_state::end_move_drag(surface, drag.target),
+            );
         }
         NSEventType::LeftMouseUp if input.panel_drag.borrow().is_some() => {
-            if let Some(drag) = input.panel_drag.borrow_mut().take() {
+            finish_panel_drag(&input.panel_drag, |drag| {
                 crate::window_state::end_move_drag(surface, drag.target);
-            }
+            });
         }
         NSEventType::LeftMouseDragged if input.window_press.borrow().is_some() => {
             window_press_drag(surface, event, x, y);
@@ -4946,6 +4944,33 @@ pub(crate) fn file_drop_target(surface: &Surface, x: f32, y: f32) -> Option<NshV
     }
 }
 
+/// Advances an active [`crate::chrome::PanelDrag`] stored in `slot`, dropping
+/// the `RefCell` borrow before `moved` or `on_end` runs so neither re-entrant
+/// window move observers nor restoring the drag panics with `BorrowMutError`.
+fn step_panel_drag<T>(
+    slot: &RefCell<Option<T>>,
+    moved: impl FnOnce(&T) -> bool,
+    on_end: impl FnOnce(T),
+) {
+    let drag = slot.borrow_mut().take();
+    if let Some(drag) = drag {
+        if moved(&drag) {
+            *slot.borrow_mut() = Some(drag);
+        } else {
+            on_end(drag);
+        }
+    }
+}
+
+/// Finishes an active [`crate::chrome::PanelDrag`] stored in `slot`, dropping
+/// the `RefCell` borrow before `on_end` runs.
+fn finish_panel_drag<T>(slot: &RefCell<Option<T>>, on_end: impl FnOnce(T)) {
+    let drag = slot.borrow_mut().take();
+    if let Some(drag) = drag {
+        on_end(drag);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -5471,5 +5496,50 @@ mod tests {
         );
         assert_eq!(aux_other_button(5), Some(AuxClickButton::Other(5)));
         assert_eq!(aux_other_button(12), Some(AuxClickButton::Other(12)));
+    }
+
+    #[test]
+    fn panel_drag_step_and_finish_release_refcell_borrow_before_reentry_and_restore() {
+        let slot = RefCell::new(Some(42u32));
+        let mut ended = Vec::new();
+        // While `moved` runs, `slot` is empty and unborrowed (re-entrant move
+        // observers may inspect it), and restoring `Some(drag)` does not panic.
+        step_panel_drag(
+            &slot,
+            |drag| {
+                assert_eq!(*drag, 42);
+                assert!(slot.borrow().is_none());
+                true
+            },
+            |drag| ended.push(drag),
+        );
+        assert_eq!(*slot.borrow(), Some(42));
+        assert!(ended.is_empty());
+
+        // When `moved` returns false, `slot` stays empty and `on_end` runs with
+        // `slot` unborrowed.
+        step_panel_drag(
+            &slot,
+            |drag| {
+                assert_eq!(*drag, 42);
+                assert!(slot.borrow().is_none());
+                false
+            },
+            |drag| {
+                assert!(slot.borrow().is_none());
+                ended.push(drag);
+            },
+        );
+        assert!(slot.borrow().is_none());
+        assert_eq!(ended, vec![42]);
+
+        // `finish_panel_drag` likewise drops the borrow before `on_end`.
+        *slot.borrow_mut() = Some(99);
+        finish_panel_drag(&slot, |drag| {
+            assert!(slot.borrow().is_none());
+            ended.push(drag);
+        });
+        assert!(slot.borrow().is_none());
+        assert_eq!(ended, vec![42, 99]);
     }
 }

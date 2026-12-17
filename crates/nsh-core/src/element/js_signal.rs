@@ -5,7 +5,10 @@
 
 use std::{fmt, marker::PhantomData};
 
-use super::{Arg, Callback, ClassDef, JsHandle, JsHost, JsOwned, JsValue, PropError, Ret, TsTypes};
+use super::{
+    Arg, Callback, ClassDef, JsHandle, JsHost, JsOwned, JsValue, PropError, Ret, TsTypes,
+    callback::{Trace, Tracer},
+};
 
 /// A signal of the call's VM that Rust writes: what a synchronous call from
 /// JS returns, for JS to read (`accessor()`, tracked; TS
@@ -74,6 +77,15 @@ impl<T: JsValue + 'static> Ret for JsSignal<T> {
 
     fn classes(out: &mut Vec<&'static ClassDef>) {
         T::classes(out);
+    }
+}
+
+/// Reports the JS signal accessor and writer to QuickJS's cycle collector when
+/// not shared elsewhere (delegating to [`JsHandle`] and [`Callback`]).
+unsafe impl<T> Trace for JsSignal<T> {
+    fn trace(&self, tracer: &mut Tracer<'_>) {
+        self.object.trace(tracer);
+        self.set.trace(tracer);
     }
 }
 

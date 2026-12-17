@@ -1640,6 +1640,21 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
             held: Cell::new(held),
         })
     });
+    // Ensure `stop_running()` and delegate detachment run even if `app.run()`
+    // unwinds, so `RUNNING` never drops inside `dyld::ThreadLocalVariables::finalizeList`.
+    struct RunningGuard<'a> {
+        app: &'a NSApplication,
+    }
+    impl Drop for RunningGuard<'_> {
+        fn drop(&mut self) {
+            PENDING.with(|p| {
+                p.borrow_mut().take();
+            });
+            stop_running();
+            self.app.setDelegate(None);
+        }
+    }
+    let _running_guard = RunningGuard { app: &app };
     // The mode it opens in, once it shows.
     crate::window::launched_main(
         &view_surface,
@@ -1653,8 +1668,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
         crate::chrome::show_standard_menu(&view_surface);
     }
     app.run();
-    stop_running();
-    app.setDelegate(None);
+    drop(_running_guard);
     drop(delegate);
     // The new process waits for this one to exit, so the caller's cleanup
     // after `run_app` returns still comes first.

@@ -3171,6 +3171,73 @@ pub(crate) mod tests {
         assert_eq!(dropped(), before + 2);
     }
 
+    #[test]
+    fn a_cycle_through_a_kept_js_signal_is_collected() {
+        use nsh_core::element::JsSignal;
+
+        thread_local! {
+            static SIGNAL_HOLDER_DROPPED: Cell<usize> = const { Cell::new(0) };
+        }
+
+        #[class]
+        struct SignalHolder {
+            flag: JsSignal<bool>,
+        }
+
+        impl Drop for SignalHolder {
+            fn drop(&mut self) {
+                SIGNAL_HOLDER_DROPPED.with(|d| d.set(d.get() + 1));
+            }
+        }
+
+        #[class]
+        impl SignalHolder {
+            pub(crate) fn new(cx: CallCx) -> Result<Self, String> {
+                Ok(Self {
+                    flag: cx.signal(true).map_err(|e| e.0)?,
+                })
+            }
+
+            #[getter]
+            pub(crate) fn flag(&self) -> JsSignal<bool> {
+                self.flag.clone()
+            }
+        }
+
+        let mut reg = Registry::ui_set("test/signal-cycle");
+        reg.class::<SignalHolder>();
+        let host = Host::with_options(HostOptions {
+            ui_sets: vec![reg],
+            ..HostOptions::default()
+        })
+        .unwrap();
+
+        let before = SIGNAL_HOLDER_DROPPED.with(Cell::get);
+        host.eval_source(
+            r#"
+            import { SignalHolder } from "test/signal-cycle";
+            (() => {
+                const holder = new SignalHolder();
+                // Create a direct JS <-> Rust cycle through `JsSignal::object`:
+                // holder (Rust) -> JsSignal.object (JS signal accessor) -> holder (JS).
+                holder.flag._owner = holder;
+            })();
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            SIGNAL_HOLDER_DROPPED.with(Cell::get),
+            before,
+            "the cycle waits for the collector"
+        );
+        host.collect_garbage();
+        assert_eq!(
+            SIGNAL_HOLDER_DROPPED.with(Cell::get),
+            before + 1,
+            "the instance's JsSignal was reported to QuickJS's cycle collector"
+        );
+    }
+
     /// `answer`, now.
     fn poll(answer: &mut Answer<Result<i64, String>>) -> Option<Result<i64, String>> {
         use std::future::Future;
