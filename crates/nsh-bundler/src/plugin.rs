@@ -660,9 +660,7 @@ impl NshPlugin {
                     || dir == self.asset_root
                     || self.entry.parent().is_some_and(|p| dir == p)
             });
-        if is_in_root
-            && let Some(file) = path.file_name().and_then(|f| f.to_str())
-        {
+        if is_in_root && let Some(file) = path.file_name().and_then(|f| f.to_str()) {
             return matches!(
                 file.to_ascii_lowercase().as_str(),
                 "stage.tsx" | "app.ts" | "app.design.ts"
@@ -726,6 +724,33 @@ impl NshPlugin {
             code: Some(stub),
             module_type: Some(ModuleType::Js),
             ..Default::default()
+        }
+    }
+
+    fn record_native(&self, importer: Option<&str>, spec: &str, is_dynamic: bool) {
+        self.natives
+            .lock()
+            .expect("natives lock")
+            .insert(spec.to_owned());
+        if let Some(deps) = &self.incremental_deps {
+            let mut deps = deps.lock().expect("deps lock");
+            let importer = importer.unwrap_or("").to_owned();
+            deps.natives_by_importer
+                .entry(importer.clone())
+                .or_default()
+                .insert(spec.to_owned());
+            if !is_dynamic {
+                deps.preloads_by_importer
+                    .entry(importer)
+                    .or_default()
+                    .insert(spec.to_owned());
+            }
+        }
+        if !is_dynamic && let Some(preloads) = &self.preloads {
+            preloads
+                .lock()
+                .expect("preloads lock")
+                .insert(spec.to_owned());
         }
     }
 
@@ -919,18 +944,7 @@ impl Plugin for NshPlugin {
         if let Some(native_spec) = spec.strip_prefix(NATIVE_PREFIX)
             && self.modules.contains(native_spec)
         {
-            self.natives
-                .lock()
-                .expect("natives lock")
-                .insert(native_spec.to_owned());
-            if !args.kind.is_dynamic()
-                && let Some(preloads) = &self.preloads
-            {
-                preloads
-                    .lock()
-                    .expect("preloads lock")
-                    .insert(native_spec.to_owned());
-            }
+            self.record_native(args.importer, native_spec, args.kind.is_dynamic());
             return Ok(Some(HookResolveIdOutput {
                 external: Some(true.into()),
                 ..HookResolveIdOutput::from_id(native_spec)
@@ -941,18 +955,7 @@ impl Plugin for NshPlugin {
                 .importer
                 .is_some_and(|imp| hybrid.contains_importer(Path::new(imp)));
             if internal {
-                self.natives
-                    .lock()
-                    .expect("natives lock")
-                    .insert(spec.to_owned());
-                if !args.kind.is_dynamic()
-                    && let Some(preloads) = &self.preloads
-                {
-                    preloads
-                        .lock()
-                        .expect("preloads lock")
-                        .insert(spec.to_owned());
-                }
+                self.record_native(args.importer, spec, args.kind.is_dynamic());
                 return Ok(Some(HookResolveIdOutput {
                     external: Some(true.into()),
                     ..HookResolveIdOutput::from_id(spec)
@@ -966,32 +969,7 @@ impl Plugin for NshPlugin {
             // Hot factories keep external import() expressions. Preloading
             // their namespaces would turn an optional native API into an
             // eager dependency, including on hosts where it is unavailable.
-            self.natives
-                .lock()
-                .expect("natives lock")
-                .insert(spec.to_owned());
-            if let Some(deps) = &self.incremental_deps {
-                let mut deps = deps.lock().expect("deps lock");
-                let importer = args.importer.unwrap_or("").to_owned();
-                deps.natives_by_importer
-                    .entry(importer.clone())
-                    .or_default()
-                    .insert(spec.to_owned());
-                if !args.kind.is_dynamic() {
-                    deps.preloads_by_importer
-                        .entry(importer)
-                        .or_default()
-                        .insert(spec.to_owned());
-                }
-            }
-            if !args.kind.is_dynamic()
-                && let Some(preloads) = &self.preloads
-            {
-                preloads
-                    .lock()
-                    .expect("preloads lock")
-                    .insert(spec.to_owned());
-            }
+            self.record_native(args.importer, spec, args.kind.is_dynamic());
             return Ok(Some(HookResolveIdOutput {
                 external: Some(true.into()),
                 ..HookResolveIdOutput::from_id(spec)
@@ -1151,8 +1129,7 @@ impl Plugin for NshPlugin {
         if let Some((spec, importer_rel, names)) =
             crate::resilient::decode_missing_module_id(args.id)
         {
-            let code =
-                crate::resilient::build_missing_module_stub(&spec, &importer_rel, &names);
+            let code = crate::resilient::build_missing_module_stub(&spec, &importer_rel, &names);
             return Ok(Some(HookLoadOutput {
                 code: code.into(),
                 module_type: Some(ModuleType::Js),
@@ -1357,12 +1334,9 @@ impl Plugin for NshPlugin {
                     crate::compile::check_module(source_type, args.code, &self.modules)
                 {
                     if self.design_resilient() && !self.is_protected_entry(path) {
-                        return Ok(Some(self.design_compile_error_stub(
-                            args.id,
-                            path,
-                            args.code,
-                            &detail,
-                        )));
+                        return Ok(Some(
+                            self.design_compile_error_stub(args.id, path, args.code, &detail),
+                        ));
                     }
                     return Err(self.fail(path, &detail));
                 }
@@ -1413,12 +1387,9 @@ impl Plugin for NshPlugin {
             Ok(globbed) => globbed,
             Err(detail) => {
                 if self.design_resilient() && !self.is_protected_entry(path) {
-                    return Ok(Some(self.design_compile_error_stub(
-                        args.id,
-                        path,
-                        args.code,
-                        &detail,
-                    )));
+                    return Ok(Some(
+                        self.design_compile_error_stub(args.id, path, args.code, &detail),
+                    ));
                 }
                 return Err(self.fail(path, &detail));
             }
@@ -1463,12 +1434,9 @@ impl Plugin for NshPlugin {
             Ok(compiled) => compiled,
             Err(detail) => {
                 if self.design_resilient() && !self.is_protected_entry(path) {
-                    return Ok(Some(self.design_compile_error_stub(
-                        args.id,
-                        path,
-                        args.code,
-                        &detail,
-                    )));
+                    return Ok(Some(
+                        self.design_compile_error_stub(args.id, path, args.code, &detail),
+                    ));
                 }
                 return Err(self.fail(path, &detail));
             }
@@ -1489,7 +1457,10 @@ impl Plugin for NshPlugin {
         }
         // Modules calling `import.meta.glob` are never cached so newly added
         // files matching the glob pattern are always picked up.
-        if !is_covered && !uses_glob && let Some(cache) = &self.transform_cache {
+        if !is_covered
+            && !uses_glob
+            && let Some(cache) = &self.transform_cache
+        {
             cache.lock().expect("transform cache lock").entries.insert(
                 args.id.to_owned(),
                 CachedTransform {

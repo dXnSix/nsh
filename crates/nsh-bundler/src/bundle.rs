@@ -1345,10 +1345,7 @@ fn searched_globs(
     globs: &Mutex<Vec<crate::GlobDir>>,
     app: &std::path::Path,
 ) -> (Vec<crate::GlobDir>, Vec<crate::GlobDir>) {
-    searched_globs_from(
-        std::mem::take(&mut *globs.lock().expect("globs lock")),
-        app,
-    )
+    searched_globs_from(std::mem::take(&mut *globs.lock().expect("globs lock")), app)
 }
 
 fn searched_globs_from(
@@ -2735,11 +2732,7 @@ impl HotBundler {
                         // Modules expanding `import.meta.glob` must re-scan when a new
                         // file appears on disk (or when rebuilding without path hints).
                         if has_new_hinted {
-                            let glob_ids = state
-                                .deps
-                                .lock()
-                                .expect("deps lock")
-                                .glob_module_ids();
+                            let glob_ids = state.deps.lock().expect("deps lock").glob_module_ids();
                             for id in glob_ids {
                                 if !changed_ids.contains(&id) {
                                     changed_ids.push(id);
@@ -6076,7 +6069,9 @@ mod design_resilient_tests {
             .find(|m| m.id.contains("Broken.meta"))
             .expect("Broken.meta chunk");
         assert!(
-            broken_mod.code.contains("function __nshDesignCompileError()"),
+            broken_mod
+                .code
+                .contains("function __nshDesignCompileError()"),
             "{}",
             broken_mod.code
         );
@@ -6350,7 +6345,9 @@ mod design_resilient_tests {
             .expect("Broken chunk");
         assert!(
             broken_mod.code.contains("[nsh-design-compile-error]")
-                && broken_mod.code.contains("const Broken = __nshDesignCompileError")
+                && broken_mod
+                    .code
+                    .contains("const Broken = __nshDesignCompileError")
                 && broken_mod.code.contains("exports.Broken = Broken"),
             "{}",
             broken_mod.code
@@ -6366,8 +6363,11 @@ mod design_resilient_tests {
 
         // 1. Broken entry Stage.tsx fails hard even with allow_design_modules = true.
         let stage = dir.join("Stage.tsx");
-        std::fs::write(&stage, "export default function Stage() { return <View><Text>broken\n")
-            .unwrap();
+        std::fs::write(
+            &stage,
+            "export default function Stage() { return <View><Text>broken\n",
+        )
+        .unwrap();
         let err = bundle_hot_with_options(&HotOptions {
             entry: stage.clone(),
             allow_design_modules: true,
@@ -6452,10 +6452,7 @@ mod design_resilient_tests {
                 allow_design_modules: false,
                 ..Default::default()
             });
-            assert!(
-                release.is_err(),
-                "{label}: release bundle() must fail hard"
-            );
+            assert!(release.is_err(), "{label}: release bundle() must fail hard");
 
             // 3. Non-hot bundle() with allow_design_modules: true (`nsh test`) MUST fail.
             let nsh_test = bundle(&BundleOptions {
@@ -6469,6 +6466,96 @@ mod design_resilient_tests {
                 "{label}: non-hot bundle() with allow_design_modules=true (nsh test) must fail hard"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hot_bundler_preloads_hybrid_native_modules() {
+        let dir = temp_dir("hot-hybrid-preloads");
+        let pkg = dir.join("packages/tinto_primitives");
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::write(
+            pkg.join("nsh.json"),
+            r#"{
+  "name": "tinto_primitives",
+  "version": "0.1.0",
+  "exports": { "tinto/primitives": "src/index.tsx" }
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("src/index.tsx"),
+            "import { Row } from \"tinto/primitives\";\n\
+             export function Wrapper() { return Row; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{
+  "name": "HybridHotApp",
+  "dependencies": {
+    "tinto_primitives": { "path": "./packages/tinto_primitives" }
+  }
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("nsh.lock"),
+            r#"{
+  "version": 2,
+  "packages": [
+    {
+      "name": "tinto_primitives",
+      "version": "0.1.0",
+      "path": "./packages/tinto_primitives",
+      "exports": { "tinto/primitives": "src/index.tsx" }
+    }
+  ]
+}"#,
+        )
+        .unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(
+            &entry,
+            "import { Wrapper, Col } from \"tinto/primitives\";\n\
+             export const out = [Wrapper, Col];\n",
+        )
+        .unwrap();
+
+        let ui_sets = vec![tinto_primitives_set()];
+        let mut bundler = HotBundler::new(&entry, &ui_sets).unwrap();
+        let first = bundler.rebuild().unwrap();
+        assert!(
+            first.natives().iter().any(|s| s == "tinto/primitives"),
+            "HotBundler must record hybrid native specifier in natives: {:?}",
+            first.natives()
+        );
+        let (script, _) = first.script();
+        assert!(
+            script.contains("from \"tinto/primitives\";"),
+            "HotBundle::script() must preload hybrid native specifier:\n{}",
+            &script[..script.len().min(600)]
+        );
+        assert!(
+            script.contains("\"tinto/primitives\": {"),
+            "HotBundle::script() must include hybrid native specifier in __nsh_hot.start natives map:\n{}",
+            &script[..script.len().min(600)]
+        );
+
+        // Incremental rebuild after editing App.tsx must preserve hybrid preload.
+        std::fs::write(
+            &entry,
+            "import { Wrapper, Col } from \"tinto/primitives\";\n\
+             export const out = [Wrapper, Col, 2];\n",
+        )
+        .unwrap();
+        let second = bundler.rebuild().unwrap();
+        let (script2, _) = second.script();
+        assert!(
+            script2.contains("\"tinto/primitives\": {"),
+            "incremental HotBundler rebuild must preserve hybrid native preload"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
