@@ -122,7 +122,7 @@ jobs:
           echo "$HOME/.cargo/bin" >>"$GITHUB_PATH"
           "$HOME/.cargo/bin/cargo" --version
       - name: clang
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
       - name: libnsh.so, release and dev, one export each
         working-directory: .tizen/dXn.GpuiTizen
         run: |
@@ -148,7 +148,7 @@ jobs:
       - uses: actions/checkout@v6
       - name: Linux packages (GPUI's host, headless Chromium)
         run: |
-          sudo apt-get update
+          (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update
           # The GPUI host's system libraries, as gpui.yml installs them (GTK 3, WebKitGTK 4.1, GStreamer).
           sudo apt-get install -y --no-install-recommends clang libclang-dev llvm build-essential \
             pkg-config xvfb xauth libasound2-dev libfontconfig-dev libfreetype-dev libssl-dev \
@@ -217,7 +217,7 @@ jobs:
           "$HOME/.cargo/bin/cargo" --version
       - name: Linux packages
         run: |
-          sudo apt-get update
+          (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang xvfb xauth jq x11-utils mesa-utils \
             libgl1-mesa-dri libglx-mesa0 gnome-keyring libsecret-tools dbus-x11
       - uses: actions/setup-dotnet@v4
