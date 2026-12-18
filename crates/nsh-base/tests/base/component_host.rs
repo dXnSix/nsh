@@ -133,3 +133,141 @@ fn a_switch_that_is_no_focus_stop_is_left_out_of_the_tab_order() {
     app.press_key("tab").unwrap();
     assert!(app.shows("After focused: true"));
 }
+
+/// REQ-03: `sharedElement`, `sharedBounds`, and `sharedTransition` forward on
+/// Rust `#[component]` hosts (such as `Switch`) and drive native shared-element
+/// layout animations when paired across commits.
+#[test]
+fn shared_element_bounds_and_transition_forward_on_component_host() {
+    use nsh_core::{LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition};
+
+    #[component]
+    fn SharedSwitchHarness() -> impl IntoElement {
+        let moved = signal(false);
+        let bounds_mode = signal(false);
+        let el_transition = LayoutTransition::new(LayoutCurve::Linear, 240.0);
+        let bounds_transition = LayoutTransition::new(LayoutCurve::EaseOut, 180.0);
+        view()
+            .w(px(400.0))
+            .h(px(400.0))
+            .child(
+                view()
+                    .test_id("swap")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || moved.update(|m| *m = !*m)),
+            )
+            .child(
+                view()
+                    .test_id("mode-bounds")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || bounds_mode.set(true)),
+            )
+            .child(when(
+                move || !moved.get() && !bounds_mode.get(),
+                move || {
+                    view().pt(px(10.0)).child(
+                        switch()
+                            .accessibility_label("Hero A")
+                            .shared_element(Some("hero-icon".into()))
+                            .shared_transition(Some(el_transition))
+                            .child(text("A")),
+                    )
+                },
+            ))
+            .child(when(
+                move || moved.get() && !bounds_mode.get(),
+                move || {
+                    view().pt(px(160.0)).child(
+                        switch()
+                            .accessibility_label("Hero B")
+                            .shared_element(Some("hero-icon".into()))
+                            .shared_transition(Some(el_transition))
+                            .child(text("B")),
+                    )
+                },
+            ))
+            .child(when(
+                move || !moved.get() && bounds_mode.get(),
+                move || {
+                    view().pt(px(10.0)).child(
+                        switch()
+                            .accessibility_label("Card A")
+                            .shared_bounds(Some("hero-card".into()))
+                            .shared_transition(Some(bounds_transition))
+                            .child(text("Card A")),
+                    )
+                },
+            ))
+            .child(when(
+                move || moved.get() && bounds_mode.get(),
+                move || {
+                    view().pt(px(180.0)).child(
+                        switch()
+                            .accessibility_label("Card B")
+                            .shared_bounds(Some("hero-card".into()))
+                            .shared_transition(Some(bounds_transition))
+                            .child(text("Card B")),
+                    )
+                },
+            ))
+            .child(text(move || {
+                format!("Moved {} Bounds {}", moved.get(), bounds_mode.get())
+            }))
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<SharedSwitchHarness>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+
+    let animations = Arc::new(Mutex::new(Vec::<LayoutAnimation>::new()));
+    let seen = animations.clone();
+    app.observe(move |_, batch| {
+        let mut out = seen.lock().unwrap();
+        for item in &batch.items {
+            if let MountItem::LayoutAnimation(anim) = item {
+                out.push(*anim);
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait_for("text:Moved false Bounds false").unwrap();
+
+    // Swap `sharedElement` switch from top=10 to top=160: must animate with forwarded 240ms Linear transition.
+    animations.lock().unwrap().clear();
+    app.press("id:swap").unwrap();
+    app.wait_for("text:Moved true Bounds false").unwrap();
+    let shared_el_anims = animations.lock().unwrap().clone();
+    assert!(
+        shared_el_anims.iter().any(|a| {
+            a.update.is_some_and(|t| {
+                t.curve == LayoutCurve::Linear && (t.duration_ms - 240.0).abs() < 0.01
+            })
+        }),
+        "expected sharedElement + sharedTransition animation on Rust component host, got {shared_el_anims:?}"
+    );
+
+    // Switch to `sharedBounds` mode, settle, then swap from top=180 to top=10:
+    // must emit cross-fading bounds transition (update + opacity delete) with forwarded 180ms EaseOut.
+    app.press("id:mode-bounds").unwrap();
+    app.wait_for("text:Moved true Bounds true").unwrap();
+    animations.lock().unwrap().clear();
+    app.press("id:swap").unwrap();
+    app.wait_for("text:Moved false Bounds true").unwrap();
+    let shared_bounds_anims = animations.lock().unwrap().clone();
+    assert!(
+        shared_bounds_anims.iter().any(|a| {
+            a.update.is_some_and(|t| {
+                t.curve == LayoutCurve::EaseOut && (t.duration_ms - 180.0).abs() < 0.01
+            }) && a
+                .delete
+                .is_some_and(|d| d.property == LayoutProperty::Opacity)
+        }),
+        "expected sharedBounds + sharedTransition animation on Rust component host, got {shared_bounds_anims:?}"
+    );
+}

@@ -424,7 +424,9 @@ pub struct ComponentSpec {
 /// `ComponentHostProps` but `ref`): the app's classes and styles, its test
 /// id, its accessibility, its tooltip, whether it is a stop of Tab, layout,
 /// file drop, mouse, context menu and focus-within events, the actions assistive
-/// technologies perform, and the platform-only props (`android={{ ripple }}`).
+/// technologies perform, shared-element transitions (`sharedElement`,
+/// `sharedBounds`, `sharedTransition`), and the platform-only props
+/// (`android={{ ripple }}`).
 pub const HOST_PROPS: &[&str] = &[
     "class",
     "classList",
@@ -465,6 +467,9 @@ pub const HOST_PROPS: &[&str] = &[
     "onFocusIn",
     "onFocusOut",
     "onAccessibilityAction",
+    "sharedElement",
+    "sharedBounds",
+    "sharedTransition",
     "ios",
     "android",
     "macos",

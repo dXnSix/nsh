@@ -3374,3 +3374,226 @@ fn programmatic_text_replacement_reports_cleared_folds() {
         see(&mut app, "Folds -");
     }
 }
+
+/// REQ-01: Closing/unmounting a focused `<Editor>` cancels its repeating 530ms
+/// blink interval (and Linux stop timeout) with zero leaked timer wakes, while
+/// blurring and refocusing a still-live editor cleanly restarts blinking.
+#[test]
+fn detaching_focused_editor_cancels_blink_timers_and_refocusing_live_editor_resumes() {
+    #[component]
+    fn DetachBlinkHarness() -> impl IntoElement {
+        let shown = signal(true);
+        view()
+            .child(
+                view()
+                    .test_id("other")
+                    .focusable(true)
+                    .w(px(40.0))
+                    .h(px(20.0))
+                    .on_press(|| {}),
+            )
+            .child(
+                view()
+                    .test_id("toggle")
+                    .w(px(40.0))
+                    .h(px(20.0))
+                    .on_press(move || shown.update(|s| *s = !*s)),
+            )
+            .child(when(
+                move || shown.get(),
+                || {
+                    view().test_id("editor").w(px(400.0)).h(px(200.0)).child(
+                        editor()
+                            .default_value("hello world")
+                            .size_full(),
+                    )
+                },
+            ))
+            .child(text(move || format!("Shown {}", shown.get())))
+    }
+
+    for os in [Os::MacOs, Os::Linux] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(600.0), px(400.0)),
+            clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+            ..EngineConfig::new(nsh_testing::windowed_root::<DetachBlinkHarness>())
+        };
+        config.environment.os = os;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).expect("the engine starts");
+        see(&mut app, "Shown true");
+
+        // Focus live editor: blink interval ticks.
+        focus(&mut app);
+        app.run_for(Duration::from_millis(100)).unwrap();
+        let items = Arc::new(Mutex::new(0usize));
+        let seen = items.clone();
+        app.observe(move |_, batch| *seen.lock().unwrap() += batch.items.len());
+        assert!(
+            items_over(&mut app, &items, 2) > 0,
+            "live focused editor should blink on {os:?}"
+        );
+
+        // Blur onto sibling view: blink stops; refocus live editor: blink resumes.
+        app.press("id:other").unwrap();
+        app.run_for(Duration::from_millis(100)).unwrap();
+        assert_eq!(
+            items_over(&mut app, &items, 2),
+            0,
+            "blurred editor should not blink on {os:?}"
+        );
+        focus(&mut app);
+        app.run_for(Duration::from_millis(100)).unwrap();
+        assert!(
+            items_over(&mut app, &items, 2) > 0,
+            "refocused live editor should resume blinking on {os:?}"
+        );
+
+        // Detach while still focused (without blurring first): zero leaked intervals.
+        app.press("id:toggle").unwrap();
+        see(&mut app, "Shown false");
+        app.run_for(Duration::from_millis(100)).unwrap();
+        let idle_secs = if os == Os::Linux { 12 } else { 3 };
+        assert_eq!(
+            items_over(&mut app, &items, idle_secs),
+            0,
+            "detached focused editor leaked blink timer wakes on {os:?}"
+        );
+    }
+}
+
+/// REQ-02: With `soft_wrap == false`, horizontal width changes must not call
+/// `display.rebuild` or `bump_text` (no active-line / ruler / row node rebuilds),
+/// while toggling `soft_wrap` from `false` to `true` computes wrap layout and
+/// wraps long lines properly.
+#[test]
+fn horizontal_resize_without_soft_wrap_does_not_rebuild_display_or_bump_text() {
+    #[component]
+    fn ResizeWrapHarness() -> impl IntoElement {
+        let width = signal(600.0f32);
+        let wrap = signal(false);
+        let long_line = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+        view()
+            .child(
+                view()
+                    .test_id("editor-box")
+                    .w(move || px(width.get()))
+                    .h(px(260.0))
+                    .child(
+                        editor()
+                            .default_value(format!("{long_line}\nsecond line"))
+                            .soft_wrap(move || wrap.get())
+                            .rulers(vec![80])
+                            .size_full(),
+                    ),
+            )
+            .child(
+                view()
+                    .test_id("w-420")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || width.set(420.0)),
+            )
+            .child(
+                view()
+                    .test_id("w-240")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || width.set(240.0)),
+            )
+            .child(
+                view()
+                    .test_id("w-520")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || width.set(520.0)),
+            )
+            .child(
+                view()
+                    .test_id("toggle-wrap")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || wrap.update(|w| *w = !*w)),
+            )
+            .child(text(move || format!("State {} {}", width.get() as u32, wrap.get())))
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(500.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ResizeWrapHarness>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "State 600 false");
+
+    // Observe node creations/deletions: any `bump_text()` re-runs `active_lines`
+    // and `rulers` `dynamic` closures, creating and removing child nodes.
+    let churn = Arc::new(Mutex::new((0usize, 0usize)));
+    let seen = churn.clone();
+    app.observe(move |_, batch| {
+        let mut counts = seen.lock().unwrap();
+        for item in &batch.items {
+            match item {
+                MountItem::Create { .. } => counts.0 += 1,
+                MountItem::Delete { .. } => counts.1 += 1,
+                _ => {}
+            }
+        }
+    });
+
+    // Resize horizontally across several widths with `soft_wrap == false`:
+    // zero display rebuilds / text bumps -> zero created or deleted nodes.
+    for (btn, label) in [
+        ("id:w-420", "State 420 false"),
+        ("id:w-240", "State 240 false"),
+        ("id:w-520", "State 520 false"),
+    ] {
+        *churn.lock().unwrap() = (0, 0);
+        app.press(btn).unwrap();
+        see(&mut app, label);
+        let (created, deleted) = *churn.lock().unwrap();
+        assert_eq!(
+            (created, deleted),
+            (0, 0),
+            "horizontal resize to {label} with soft_wrap=false must not bump text / rebuild rows"
+        );
+    }
+
+    // With soft_wrap still false, the long first line stays on a single row.
+    let unwrapped_rows = app
+        .screen()
+        .layout_nodes()
+        .iter()
+        .filter(|n| {
+            n.text
+                .as_ref()
+                .is_some_and(|t| t.text.text.contains("alpha") || t.text.text.contains("lambda"))
+        })
+        .count();
+    assert_eq!(unwrapped_rows, 1, "unwrapped long line should occupy 1 row");
+
+    // Shrink to narrow width (240px) while unwrapped, then toggle soft_wrap false -> true:
+    // wrap layout computes and splits the long line into multiple rows.
+    app.press("id:w-240").unwrap();
+    see(&mut app, "State 240 false");
+    app.press("id:toggle-wrap").unwrap();
+    see(&mut app, "State 240 true");
+
+    let wrapped_rows = app
+        .screen()
+        .layout_nodes()
+        .iter()
+        .filter(|n| {
+            n.text.as_ref().is_some_and(|t| {
+                t.text.text.contains("alpha")
+                    || t.text.text.contains("epsilon")
+                    || t.text.text.contains("lambda")
+            })
+        })
+        .count();
+    assert!(
+        wrapped_rows >= 2,
+        "toggling soft_wrap false -> true at 240px must wrap long line into multiple rows, got {wrapped_rows}"
+    );
+}

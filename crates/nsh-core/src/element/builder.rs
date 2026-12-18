@@ -4074,6 +4074,30 @@ pub trait ComponentBuilder: Element {
         self.__listen(EventKind::FileDrop, listener)
     }
 
+    /// Its root is the shared element `key` (TS: `sharedElement` given the
+    /// component), as [`View::shared_element`].
+    fn shared_element(mut self, key: impl IntoReactive<Option<std::sync::Arc<str>>>) -> Self {
+        super::host::bind_prop(self.node(), key, Prop::SharedElement);
+        self
+    }
+
+    /// Its root is the shared container `key` (TS: `sharedBounds` given the
+    /// component), as [`View::shared_bounds`].
+    fn shared_bounds(mut self, key: impl IntoReactive<Option<std::sync::Arc<str>>>) -> Self {
+        super::host::bind_prop(self.node(), key, Prop::SharedBounds);
+        self
+    }
+
+    /// How its root moves as a shared element (TS: `sharedTransition` given
+    /// the component), as [`View::shared_transition`].
+    fn shared_transition(
+        mut self,
+        transition: impl IntoReactive<Option<crate::LayoutTransition>>,
+    ) -> Self {
+        super::host::bind_prop(self.node(), transition, Prop::SharedTransition);
+        self
+    }
+
     /// Puts `handle` on this component: its updates go to it.
     fn component_ref(mut self, handle: &super::ComponentRef<Self::Component>) -> Self {
         self.__element()
