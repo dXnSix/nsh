@@ -62,9 +62,13 @@ use self::{
     phases::{Phase, PhaseClock},
 };
 pub use self::{
-    measure::{ListScrollPosition, Measurement},
+    measure::{GridItemPlacement, GridTrackGeometry, ListScrollPosition, Measurement},
     phases::CommitPhases,
 };
+
+/// Callback notified whenever [`Core::commit`] produces a non-empty mount
+/// batch, carrying the new monotonic tree revision (`Core::tree_revision()`).
+pub type TreeRevisionListener = Arc<dyn Fn(u64) + Send + Sync>;
 use crate::{
     animation::AnimationProp,
     chunked_slab::Slab,
@@ -363,7 +367,7 @@ impl Kind {
         match tag {
             Tag::View => Kind::View,
             Tag::Text => Kind::Text,
-            Tag::Image => Kind::Image,
+            Tag::Image | Tag::Svg => Kind::Image,
             Tag::Scroll => Kind::Scroll,
             Tag::List => Kind::List,
             Tag::Cell => Kind::Cell,
@@ -682,6 +686,8 @@ struct ImageState {
     /// An `svg()` the platform draws as an image: its mount item carries the
     /// text color ([`crate::mount::ImageOptions::current_color`]).
     svg_current_color: bool,
+    /// Created as a first-class `<Svg>` primitive (`Tag::Svg`) rather than `<Image>`.
+    svg_tag: bool,
 }
 
 /// A style most nodes leave at its default: stored only once set to
@@ -2568,6 +2574,9 @@ pub struct Core<M: TextEngine> {
     overlay_state: overlay::Overlays,
     /// Drag sources, drop destinations and the drag going on (`drag.rs`).
     drag: drag::DragState,
+    /// Optional push listener invoked whenever [`Self::commit`] advances
+    /// [`Self::tree_revision`], retiring polling-based DevTools inspection.
+    tree_revision_listener: Option<TreeRevisionListener>,
 }
 
 impl<M: TextEngine + 'static> Core<M> {
@@ -2818,6 +2827,86 @@ impl<M: TextEngine> Core<M> {
             overlays: Vec::new(),
             overlay_state: overlay::Overlays::default(),
             drag: drag::DragState::default(),
+            tree_revision_listener: None,
+        }
+    }
+
+    /// Monotonic revision counter incremented on every non-empty [`Self::commit`].
+    pub fn tree_revision(&self) -> u64 {
+        self.batches
+    }
+
+    /// Installs (or clears with `None`) a push listener called immediately after
+    /// each non-empty [`Self::commit`] advances [`Self::tree_revision`].
+    pub fn set_tree_revision_listener(&mut self, listener: Option<TreeRevisionListener>) {
+        self.tree_revision_listener = listener;
+    }
+
+    /// Returns `true` when `key` is a parked (`spare`) virtualized list cell or
+    /// descends from one.
+    pub(super) fn is_in_parked_cell(&self, mut key: Key) -> bool {
+        while key != NO_KEY {
+            let node = &self.nodes[key as usize];
+            if node.spare {
+                return true;
+            }
+            if key == self.root {
+                break;
+            }
+            key = node.parent;
+        }
+        false
+    }
+
+    /// Returns `true` when node `id` is inside a parked/recycled offscreen
+    /// `<List>` cell (`spare`), meaning it must be detached from focus, `testID`,
+    /// accessibility, and input dispatch.
+    pub fn is_node_parked(&self, id: NodeId) -> bool {
+        self.key(id).is_ok_and(|k| self.is_in_parked_cell(k))
+    }
+
+    /// Computes mounted [`ViewProps`] for `key`, additionally detaching parked
+    /// `<List>` cells and their descendants from focus, pointer hit-testing,
+    /// accessibility, and `testID` queries.
+    fn mounted_props_for(&self, key: Key) -> Box<ViewProps> {
+        let mut props = self.nodes[key as usize].mounted_props();
+        if self.is_in_parked_cell(key) {
+            props.accessibility.hidden = true;
+            props.pointer_events = crate::props::PointerEvents::None;
+            props.focusable = Some(false);
+            props.test_id = None;
+        }
+        props
+    }
+
+    /// Re-emits mounted [`ViewProps`] for descendants of a cell whose parked
+    /// (`spare`) state just flipped so their `testID`, `focusable`,
+    /// `pointerEvents`, and `accessibility` stay gated in lockstep with the cell.
+    fn sync_parked_subtree(&mut self, cell: Key, parked: bool) {
+        let mut stack: Vec<Key> = self.nodes[cell as usize].children.clone();
+        while let Some(k) = stack.pop() {
+            let (created, id, should_emit, children) = {
+                let n = &self.nodes[k as usize];
+                let relevant = !n.events.is_empty()
+                    || n.kind == Kind::Input
+                    || n.props.as_deref().is_some_and(|p| {
+                        p.test_id.is_some()
+                            || p.focusable.is_some()
+                            || p.pointer_events != crate::props::PointerEvents::Auto
+                            || p.accessibility.label.is_some()
+                            || p.accessibility.role != crate::props::AccessibilityRole::None
+                    });
+                (n.created, n.id, relevant, n.children.clone())
+            };
+            if created && should_emit {
+                let props = self.mounted_props_for(k);
+                self.mount.push(MountItem::ViewProps { id, props });
+            }
+            if parked && self.focus.is_some_and(|(fk, _)| fk == k) {
+                self.focus = None;
+                self.focus_moved = true;
+            }
+            stack.extend(children);
         }
     }
 
@@ -4502,6 +4591,13 @@ impl<M: TextEngine> Core<M> {
                 Ok(())
             }
             Op::Command {
+                id,
+                command: Command::MeasureGridTracks { call },
+            } if self.key(id).is_err() => {
+                self.answer_grid_tracks(id, call);
+                Ok(())
+            }
+            Op::Command {
                 command:
                     Command::WindowAtScreenPoint {
                         call,
@@ -4706,7 +4802,10 @@ impl<M: TextEngine> Core<M> {
                     .parent
                     .as_deref()
                     .and_then(|parent| self.window_ids.get(parent).map(|(node, _)| *node));
-                if restore_bounds {
+                if let Some(explicit) = options.initial_placement {
+                    let _entered = self.components.runtime.enter();
+                    open.placement = Some(self.components.runtime.fit_window_placement(explicit));
+                } else if restore_bounds {
                     let _entered = self.components.runtime.enter();
                     open.placement = crate::storage::Storage::get_item(&placement_key(&options.id))
                         .and_then(|json| serde_json::from_str::<WindowPlacement>(&json).ok())
@@ -5272,6 +5371,10 @@ impl<M: TextEngine> Core<M> {
             None
         } else {
             self.batches += 1;
+            let rev = self.batches;
+            if let Some(listener) = self.tree_revision_listener.clone() {
+                listener(rev);
+            }
             self.scale_mount();
             Some(MountBatch {
                 items: std::mem::take(&mut self.mount),
@@ -5486,6 +5589,9 @@ impl<M: TextEngine> Core<M> {
         for (id, answer) in std::mem::take(&mut self.components.scroll_positions) {
             answer.borrow_mut().deliver(self.list_scroll_position(id));
         }
+        for (id, answer) in std::mem::take(&mut self.components.grid_tracks) {
+            answer.borrow_mut().deliver(self.measure_grid_tracks(id));
+        }
         // And their transitions' time, with this commit's styles.
         for (id, answer) in std::mem::take(&mut self.components.transition_times) {
             answer.borrow_mut().deliver(self.transition_time(id));
@@ -5608,12 +5714,21 @@ impl<M: TextEngine> Core<M> {
                 self.answer_scroll_position(id, call);
                 continue;
             }
+            if let Command::MeasureGridTracks { call } = command {
+                self.answer_grid_tracks(id, call);
+                continue;
+            }
             let Ok(key) = self.key(id) else {
                 // A download command to a node that is gone is dropped; its
                 // reply timeout settles the session without ever treating
                 // silence as the writer having stopped.
                 continue;
             };
+            // A parked/recycled `<List>` cell (and its descendants) must never
+            // steal keyboard focus while offscreen.
+            if matches!(command, Command::Focus) && self.is_in_parked_cell(key) {
+                continue;
+            }
             // A culled view is made for it.
             if !self.nodes[key as usize].created && !self.uncull(key) {
                 continue;
@@ -5931,6 +6046,15 @@ impl<M: TextEngine> Core<M> {
     fn create(&mut self, id: NodeId, tag: Tag) -> Result<(), ApplyError> {
         let kind = Kind::of(tag);
         let key = self.alloc(id, kind)?;
+        if tag == Tag::Svg {
+            let rare = self.nodes[key as usize].rare_mut();
+            let image = rare.image.get_or_insert_default();
+            image.svg_tag = true;
+            image.svg_current_color = true;
+            if rare.object_fit.is_none() {
+                rare.object_fit = Some(ResizeMode::Contain);
+            }
+        }
         let mut custom_layout = None;
         if let Some(role) = shader_role(tag) {
             self.nodes[key as usize]
@@ -13175,7 +13299,7 @@ impl<M: TextEngine> Core<M> {
             if flags & dirty::VIEW_PROPS != 0 {
                 self.mount.push(MountItem::ViewProps {
                     id,
-                    props: node.mounted_props(),
+                    props: self.mounted_props_for(key),
                 });
             } else if flags & dirty::LABEL != 0 {
                 let label = node
@@ -16564,16 +16688,18 @@ impl<M: TextEngine> Core<M> {
             // Its new view gets both (`ensure_created`).
             return;
         }
-        let (id, props) = (node.id, node.mounted_props());
+        let id = node.id;
+        let props = self.mounted_props_for(key);
         let style = self.mounted_view_style(key);
         self.mount.push(MountItem::ViewStyle { id, style });
         self.mount.push(MountItem::ViewProps { id, props });
     }
 
     /// Hides list cell `key`, which has no item but still shows its last
-    /// row (`visibility: hidden` and `accessibilityElementsHidden`), or
-    /// shows it again as its list places it. Sent at once: this round's
-    /// dirty flags were flushed before the lists' update.
+    /// row (`visibility: hidden`, `accessibilityElementsHidden`, detached from
+    /// focus, `testID`, and pointer events), or shows it again as its list
+    /// places it. Sent at once: this round's dirty flags were flushed before
+    /// the lists' update.
     fn set_spare(&mut self, key: Key, spare: bool) {
         let node = &mut self.nodes[key as usize];
         if node.spare == spare {
@@ -16582,15 +16708,21 @@ impl<M: TextEngine> Core<M> {
         node.spare = spare;
         // A spare cell shows no row for views to follow (`follow.rs`).
         self.follow_changed |= !self.followers.is_empty();
+        if spare && self.focus.is_some_and(|(fk, _)| fk == key) {
+            self.focus = None;
+            self.focus_moved = true;
+        }
         let node = &self.nodes[key as usize];
         if !node.created {
             // Its new view gets both (`ensure_created`).
             return;
         }
-        let (id, props) = (node.id, node.mounted_props());
+        let id = node.id;
+        let props = self.mounted_props_for(key);
         let style = self.mounted_view_style(key);
         self.mount.push(MountItem::ViewStyle { id, style });
         self.mount.push(MountItem::ViewProps { id, props });
+        self.sync_parked_subtree(key, spare);
     }
 
     /// Hides list cell `key`, which the render window left behind, from
@@ -16608,7 +16740,8 @@ impl<M: TextEngine> Core<M> {
             // sends them as it shows the cell again.
             return;
         }
-        let (id, props) = (node.id, node.mounted_props());
+        let id = node.id;
+        let props = self.mounted_props_for(key);
         self.mount.push(MountItem::ViewProps { id, props });
     }
 
@@ -19494,6 +19627,7 @@ fn shown_by(item: &MountItem) -> Shown {
                 | C::AccessibilityFocus
                 | C::Measure { .. }
                 | C::MeasureScrollPosition { .. }
+                | C::MeasureGridTracks { .. }
                 | C::SetClipboard { .. }
                 | C::SetClipboardItem(_)
                 | C::ReadClipboard { .. }

@@ -275,6 +275,7 @@ fn dev_source_of(v: &serde_json::Value) -> Option<nsh_core::inspect::DevSource> 
         anchor: v["anchor"].as_str()?.to_owned(),
         line: u32::try_from(v["line"].as_u64()?).ok()?,
         column: u32::try_from(v["column"].as_u64()?).ok()?,
+        instance_key: v["instanceKey"].as_str().map(str::to_owned),
     })
 }
 
@@ -366,6 +367,15 @@ impl Script {
     }
     pub(crate) fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload) {
         self.0.dispatch_event(id, event, payload);
+    }
+    pub(crate) fn dispatch_event_with_propagation(
+        &self,
+        id: NodeId,
+        event: EventKind,
+        payload: &EventPayload,
+    ) -> bool {
+        self.0.dispatch_event(id, event, payload);
+        false
     }
     pub(crate) fn deliver(&self, event: JsEvent) {
         self.0.deliver(event);

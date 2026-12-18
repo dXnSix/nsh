@@ -539,6 +539,15 @@ impl<C> LayoutTree<C> {
         &self.nodes[key(node)].style
     }
 
+    /// Detailed CSS Grid layout tracks and item placements computed by Taffy
+    /// for `node` on the last layout pass, if `node` was laid out as a grid.
+    pub(crate) fn detailed_grid_info(&self, node: NodeId) -> Option<&DetailedGridInfo> {
+        match &self.nodes[key(node)].detailed {
+            DetailedLayoutInfo::Grid(info) => Some(info),
+            DetailedLayoutInfo::None => None,
+        }
+    }
+
     /// Records that `cell`, laid out apart (a root), is a row of `list`: in
     /// a terminal it keeps the padding its list's box reached across (a
     /// select's options in their popup's panel). Its cache is cleared when

@@ -869,6 +869,21 @@ impl ElementRef {
         }
         answer
     }
+
+    /// Computed CSS Grid track sizes, gutters, edges, and item placements
+    /// (TS: `ref.measureGridTracks()`) from the layout of the commit this call
+    /// goes out with. `None` when the element is not laid out as a CSS Grid.
+    pub fn measure_grid_tracks(&self) -> Answer<Option<crate::GridTrackGeometry>> {
+        let (answer, slot) = Answer::new();
+        let pending = slot.clone();
+        if self
+            .reach(|node, executor| executor.act(Action::MeasureGridTracks(node, pending)))
+            .is_none()
+        {
+            slot.borrow_mut().deliver(None);
+        }
+        answer
+    }
 }
 
 impl ElementRef {

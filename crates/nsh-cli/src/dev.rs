@@ -36,6 +36,8 @@ const DIRECT_DEDUP_TTL: Duration = Duration::from_secs(2);
 enum WatchMsg {
     Fs(notify::Event),
     Direct(Vec<PathBuf>),
+    RpcRebuild,
+    RpcShutdown,
 }
 
 impl WatchMsg {
@@ -44,6 +46,7 @@ impl WatchMsg {
         match self {
             WatchMsg::Fs(event) => &event.paths,
             WatchMsg::Direct(paths) => paths,
+            WatchMsg::RpcRebuild | WatchMsg::RpcShutdown => &[],
         }
     }
 }
@@ -165,6 +168,8 @@ pub(crate) struct DevSession {
     /// The token `nsh test --attach` drives the session's hosts with, kept
     /// where that command finds it while the session runs.
     _attach: Option<crate::dev_port::AttachFile>,
+    /// Copy of the attach token emitted via `dev/ready` & `dev/status` in JSON-RPC mode.
+    attach_token: Option<String>,
     /// The extension packages run on top of the app (`nsh run
     /// --extension`), by entry, and the API the app offers them.
     extensions: Vec<PathBuf>,
@@ -304,6 +309,7 @@ impl DevSession {
         let design_socket = std::env::var_os(nsh_core::runtime::design::SOCKET);
         let allow_design_modules = design_socket.as_deref().is_some_and(|v| !v.is_empty());
         let release_bundle = use_release_bundle(release, design_socket.as_deref());
+        let attach_token = attach.as_ref().map(|a| a.token().to_owned());
         let session = DevSession {
             entry,
             src_dir,
@@ -326,10 +332,19 @@ impl DevSession {
             context,
             context_assets_dir,
             _attach: attach,
+            attach_token,
             extensions,
             extension_api,
             published_extensions: Default::default(),
         };
+        crate::dev_rpc::emit_ready(
+            session.port(),
+            &session.local_url(),
+            &session.web_url(),
+            session.attach_token.as_deref(),
+            &session.app_dir,
+            &session.entry,
+        );
         session.rebuild();
         // A Rust app's hosts that connect (the terminal's) run the root
         // they were built with: the server tells them so.
@@ -442,6 +457,50 @@ impl DevSession {
         self.server.set_notify_handler(move |files| {
             let _ = direct_tx.send(WatchMsg::Direct(files));
         });
+        let rpc_status = Arc::new(Mutex::new(crate::dev_rpc::DevStatusSnapshot {
+            port: self.port(),
+            ws_url: self.local_url(),
+            http_url: self.web_url(),
+            attach_token: self.attach_token.clone(),
+            builds: self.builds.get(),
+            build_failed: self.build_failed.get(),
+            clients: self.server.clients(),
+        }));
+        if crate::dev_rpc::is_json_rpc() {
+            let rpc_tx = tx.clone();
+            let rpc_status_reader = Arc::clone(&rpc_status);
+            let _ = std::thread::Builder::new()
+                .name("nsh-dev-rpc-stdin".to_owned())
+                .spawn(move || {
+                    use std::io::BufRead as _;
+                    let stdin = std::io::stdin();
+                    for line in stdin.lock().lines() {
+                        let Ok(line) = line else { break };
+                        let (resp, action) = crate::dev_rpc::handle_rpc_line(&line, || {
+                            rpc_status_reader
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone()
+                        });
+                        if let Some(frame) = resp {
+                            crate::dev_rpc::write_frame(&frame);
+                        }
+                        match action {
+                            crate::dev_rpc::RpcAction::None => {}
+                            crate::dev_rpc::RpcAction::NotifyFiles(files) => {
+                                let _ = rpc_tx.send(WatchMsg::Direct(files));
+                            }
+                            crate::dev_rpc::RpcAction::Rebuild => {
+                                let _ = rpc_tx.send(WatchMsg::RpcRebuild);
+                            }
+                            crate::dev_rpc::RpcAction::Shutdown => {
+                                let _ = rpc_tx.send(WatchMsg::RpcShutdown);
+                                break;
+                            }
+                        }
+                    }
+                });
+        }
         let glob_tx = tx.clone();
         let mut globbed = glob_watcher(self.glob_dirs.clone(), glob_tx)?;
         let rust = crate::rust_app::current();
@@ -520,12 +579,27 @@ impl DevSession {
                 },
             };
             match msg {
+                WatchMsg::RpcShutdown => {
+                    crate::dev_rpc::emit_state("stopped", "shutdown", "Shutdown requested via JSON-RPC.");
+                    return Ok(());
+                }
+                WatchMsg::RpcRebuild => {
+                    self.rebuild();
+                    {
+                        let mut snap = rpc_status.lock().unwrap_or_else(|e| e.into_inner());
+                        snap.builds = self.builds.get();
+                        snap.build_failed = self.build_failed.get();
+                        snap.clients = self.server.clients();
+                    }
+                    self.watch_imports(&mut watcher, &mut imported_dirs, &watch_filter)?;
+                    watch_globs(&mut globbed, &self.glob_dirs, &mut glob_dirs);
+                }
                 WatchMsg::Direct(mut paths) => {
                     // Coalesce any immediately queued direct pings with 0 ms wait.
                     while let Ok(next) = rx.try_recv() {
                         match next {
                             WatchMsg::Direct(more) => paths.extend(more),
-                            WatchMsg::Fs(ev) => pending.push_back(WatchMsg::Fs(ev)),
+                            other => pending.push_back(other),
                         }
                     }
                     if paths.iter().any(|p| is_rust(p)) {
@@ -543,6 +617,12 @@ impl DevSession {
                     }
                     recent_direct.record(&eligible, Instant::now());
                     self.rebuild_with(Some(&eligible));
+                    {
+                        let mut snap = rpc_status.lock().unwrap_or_else(|e| e.into_inner());
+                        snap.builds = self.builds.get();
+                        snap.build_failed = self.build_failed.get();
+                        snap.clients = self.server.clients();
+                    }
                     self.watch_imports(&mut watcher, &mut imported_dirs, &watch_filter)?;
                     watch_globs(&mut globbed, &self.glob_dirs, &mut glob_dirs);
                 }
@@ -604,6 +684,12 @@ impl DevSession {
                         }
                     }
                     self.rebuild_with(Some(&eligible));
+                    {
+                        let mut snap = rpc_status.lock().unwrap_or_else(|e| e.into_inner());
+                        snap.builds = self.builds.get();
+                        snap.build_failed = self.build_failed.get();
+                        snap.clients = self.server.clients();
+                    }
                     self.watch_imports(&mut watcher, &mut imported_dirs, &watch_filter)?;
                     watch_globs(&mut globbed, &self.glob_dirs, &mut glob_dirs);
                 }
@@ -622,6 +708,17 @@ impl DevSession {
             || {
                 ui::note("the app's Rust code changed: building it while the app runs");
                 self.server.building();
+        let phase = if self.builds.get() == 0 {
+            "initial"
+        } else {
+            "rebuild"
+        };
+        let state = if self.builds.get() == 0 {
+            "building"
+        } else {
+            "rebuilding"
+        };
+        crate::dev_rpc::emit_state(state, phase, "Bundling app.");
                 app.prebuild()
             },
             || {
@@ -714,6 +811,17 @@ impl DevSession {
             return;
         }
         self.server.building();
+        let phase = if self.builds.get() == 0 {
+            "initial"
+        } else {
+            "rebuild"
+        };
+        let state = if self.builds.get() == 0 {
+            "building"
+        } else {
+            "rebuilding"
+        };
+        crate::dev_rpc::emit_state(state, phase, "Bundling app.");
         let active_ctx = (!self.context.is_empty()).then_some(&self.context);
         let Some((extensions, extension_files)) = self.build_extensions() else {
             return;
@@ -752,6 +860,9 @@ impl DevSession {
                     self.published_extensions.replace(extensions.clone());
                     let summary =
                         self.summary(built.code.len(), built.bytecode.len(), built.elapsed);
+                    let code_len = built.code.len();
+                    let bc_len = built.bytecode.len();
+                    let elapsed = built.elapsed;
                     self.server.publish(
                         built.bytecode,
                         built.code,
@@ -767,7 +878,7 @@ impl DevSession {
                         None,
                         built.ui_sets,
                     );
-                    self.published(summary);
+                    self.published(summary, "full", elapsed, code_len, bc_len);
                 }
                 Err(err) => self.failed(err),
             }
@@ -852,6 +963,13 @@ impl DevSession {
                 let mut bytecode = 0;
                 // Hosts running the last build need only the update: it goes
                 // out before the script compiles to bytecode.
+                let kind = if self.builds.get() == 0 {
+                    "initial"
+                } else if patch.is_some() {
+                    "hot"
+                } else {
+                    "full"
+                };
                 let published = self.server.publish_hot(
                     built.code,
                     built.source_map,
@@ -873,8 +991,9 @@ impl DevSession {
                 self.published_extensions.replace(extensions);
                 match published {
                     Ok(()) => {
-                        let summary = self.summary(code, bytecode, start.elapsed());
-                        self.published(summary);
+                        let elapsed = start.elapsed();
+                        let summary = self.summary(code, bytecode, elapsed);
+                        self.published(summary, kind, elapsed, code, bytecode);
                     }
                     Err(err) => self.failed(err),
                 }
@@ -937,15 +1056,33 @@ impl DevSession {
     }
 
     /// `✓ Built App.tsx (...)`, then `✓ Rebuilt App.tsx (18ms), 2 devices`.
-    fn published(&self, summary: String) {
+    fn published(
+        &self,
+        summary: String,
+        kind: &str,
+        elapsed: Duration,
+        code_bytes: usize,
+        bytecode_bytes: usize,
+    ) {
         self.build_failed.set(false);
         let entry = ui::path(&self.entry);
         let builds = self.builds.get();
-        self.builds.set(builds + 1);
+        let build_num = builds + 1;
+        self.builds.set(build_num);
+        let clients = self.server.clients();
+        crate::dev_rpc::emit_built(
+            build_num,
+            kind,
+            elapsed.as_millis() as u64,
+            code_bytes,
+            bytecode_bytes,
+            clients,
+        );
+        crate::dev_rpc::emit_state("ready", kind, "Build ready.");
         if builds == 0 {
             return ui::done(format!("built {entry} {summary}"));
         }
-        let devices = match self.server.clients() {
+        let devices = match clients {
             0 => String::new(),
             1 => ", 1 device".to_owned(),
             n => format!(", {n} devices"),
@@ -956,6 +1093,8 @@ impl DevSession {
     fn failed(&self, err: build::BuildError) {
         self.build_failed.set(true);
         let plain = err.plain.clone();
+        crate::dev_rpc::emit_compile_error(&plain);
+        crate::dev_rpc::emit_state("error", "compile", &plain);
         ui::report(&err.into_error(&self.entry));
         self.server.publish_error(plain);
     }
@@ -1027,7 +1166,11 @@ impl Devices {
             ClientEvent::Connected { device, build } => {
                 let build = build.map_or(String::new(), |b| format!(", build {b}"));
                 ui::event(format!("{device} connected{build}"));
-                self.connected().push(device);
+                let mut connected = self.connected();
+                connected.push(device.clone());
+                let count = connected.len();
+                drop(connected);
+                crate::dev_rpc::emit_client("connected", &device, count);
             }
             ClientEvent::CannotRun {
                 device,
@@ -1043,14 +1186,16 @@ impl Devices {
                 ));
             }
             ClientEvent::Disconnected { device } => {
-                {
+                let count = {
                     let mut connected = self.connected();
                     if let Some(i) = connected.iter().position(|d| *d == device) {
                         connected.remove(i);
                     }
-                }
+                    connected.len()
+                };
                 if !self.closing.load(Ordering::Relaxed) {
                     ui::event(ui::dim(format!("{device} disconnected")));
+                    crate::dev_rpc::emit_client("disconnected", &device, count);
                 }
             }
             ClientEvent::Log(log) => {
@@ -1173,6 +1318,14 @@ fn drain_debounce(
             }
             WatchMsg::Direct(files) => {
                 pending.push_back(WatchMsg::Direct(files));
+                break;
+            }
+            WatchMsg::RpcRebuild => {
+                pending.push_back(WatchMsg::RpcRebuild);
+                break;
+            }
+            WatchMsg::RpcShutdown => {
+                pending.push_back(WatchMsg::RpcShutdown);
                 break;
             }
         }

@@ -147,6 +147,11 @@ export interface ImageProps extends CommonProps<ImageStyle>, ImageHostProps {
   style?: StyleProp<ImageStyle>;
 }
 
+/** `<Svg>`: a vector SVG primitive with `currentColor` and `contain` sizing by default. */
+export interface SvgProps extends CommonProps<ImageStyle>, ImageHostProps {
+  style?: StyleProp<ImageStyle>;
+}
+
 /** `<Shader>`: a view whose box a WGSL shader draws, under its children. */
 export interface ShaderProps
   extends CommonProps, ViewHostProps, ShaderHostProps, ShaderFillHostProps {
@@ -306,6 +311,7 @@ pub(crate) const REFS: &[(&str, Option<&str>, &str, &[&str])] = &[
             "clearSelection",
             "selectAll",
             "measure",
+            "measureGridTracks",
             "reveal",
             "animateLayout",
         ],

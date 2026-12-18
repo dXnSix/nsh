@@ -314,6 +314,8 @@ pub(crate) enum Action {
     /// layout of the commit the action goes out with; the position
     /// resolves the slot.
     MeasureScrollPosition(NodeId, AnswerSlot<Option<crate::ListScrollPosition>>),
+    /// Computed CSS Grid track geometry of a view (`ElementRef::measure_grid_tracks`).
+    MeasureGridTracks(NodeId, AnswerSlot<Option<crate::GridTrackGeometry>>),
     /// Evaluates a web view's script within a timeout, with its answer
     /// kept by the core.
     Evaluate(

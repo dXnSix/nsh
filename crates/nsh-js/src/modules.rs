@@ -234,6 +234,22 @@ const NSH: &[Item] = &[
         ),
     ),
     (
+        "hasSlot",
+        Export::Function(dom::has_slot, 2),
+        Ts::function(
+            "Checks whether JSX slot prop `key` is present on `props` WITHOUT invoking\nproperty getters (so checking presence never mounts a ghost subtree).\nReturns `false` for absent keys or plain `undefined`/`null`/`false` values,\nand `true` for renderable values or lazy JSX getters (safe through `split`,\n`merge`, and dev `propOverride` proxies).",
+            &["<T extends object>(props: T, key: keyof T & string): boolean"],
+        ),
+    ),
+    (
+        "resolveSlot",
+        Export::Function(dom::resolve_slot, 2),
+        Ts::function(
+            "Memoizes an optional JSX slot prop once via `computed` when present,\nreturning `null` with zero memo allocation and zero getter invocations\nwhen absent. Checking presence and rendering through the returned accessor\nevaluate the slot getter at most once (zero leaked ghost subtrees).",
+            &["<T extends object, K extends keyof T & string>(props: T, key: K): (() => T[K] | undefined) | null"],
+        ),
+    ),
+    (
         "ErrorBoundary",
         Export::Function(dom::error_boundary, 1),
         Ts::function(
@@ -259,6 +275,14 @@ const NSH: &[Item] = &[
         Ts::function(
             "A view: the box layout, styles, touches and accessibility work on\n(UIView / ViewGroup).",
             &["(props: ViewProps): JSX.Element"],
+        ),
+    ),
+    (
+        "Svg",
+        Export::Value(|cx| dom::host_component(cx, "svg", true)),
+        Ts::function(
+            "A vector SVG element with `currentColor` enabled and `contain` fit by default.",
+            &["(props: SvgProps): JSX.Element"],
         ),
     ),
     (

@@ -186,6 +186,8 @@ struct NodeData {
     owner: (u32, u32),
     /// Where it was written (hot bundles: `dev_source`).
     stamp: Option<crate::dev_source::Stamp>,
+    /// Per-instance `<Each>` iteration key path captured when the node was stamped.
+    instance_key: Option<Box<str>>,
     /// The hot component instance it was made under (0: none).
     instance: u32,
     /// Optional lowest-priority default Tailwind classes prepended to `class`
@@ -646,10 +648,20 @@ pub(crate) const NODE_METHODS: &[(&str, c_int, &str, &str)] = &[
         "measure",
         0,
         decl!(
-            "(): Promise<{ bounds: Bounds; pagePosition: Point; windowId?: string; screenPosition?: Point } | null>"
+            "(): Promise<{ bounds: Bounds; pagePosition: Point; transformedBounds?: Bounds; windowId?: string; screenPosition?: Point } | null>"
         ),
         decl!(
-            "Where the view is once this turn's changes are laid out: `bounds` its frame in its parent (as `onLayout`), `pagePosition` its top left corner in the root view it is in (the surface, or its modal), the coordinates of touches' `pageX` / `pageY`: `event.pageX - m.pagePosition.x` is a touch's position in the view, `windowId` the live window id hosting this view (`\"main\"` or a secondary window id), and `screenPosition` the top left corner in global desktop screen coordinates (points) when reported by the platform. Scroll offsets and zoom scales of the scroll views and lists around it are applied, transforms (animations included) are not. `null` when the view is not in the tree."
+            "Where the view is once this turn's changes are laid out: `bounds` its frame in its parent (as `onLayout`), `pagePosition` its top left corner in the root view it is in (the surface, or its modal), `transformedBounds` its transform-aware axis-aligned visual bounding box in root coordinates (including static CSS transforms and active `AnimatedValue` transforms), `windowId` the live window id hosting this view (`\"main\"` or a secondary window id), and `screenPosition` the top left corner in global desktop screen coordinates (points) when reported by the platform. `null` when the view is not in the tree."
+        ),
+    ),
+    (
+        "measureGridTracks",
+        0,
+        decl!(
+            "(): Promise<{ columnSizes: number[]; rowSizes: number[]; columnGutters: number[]; rowGutters: number[]; columnEdges: number[]; rowEdges: number[]; colEdges: number[]; columnGap: number; colGap: number; rowGap: number; items: { rowStart: number; rowEnd: number; columnStart: number; columnEnd: number }[] } | null>"
+        ),
+        decl!(
+            "Computed CSS Grid track sizes, gutters, local edge coordinates, and child placements from Taffy once this turn's layout commits. `null` when the view is not laid out as a CSS Grid."
         ),
     ),
     (
@@ -776,6 +788,9 @@ unsafe extern "C" fn node_method(
     if name == "measure" {
         return crate::components::measure(cx, id);
     }
+    if name == "measureGridTracks" {
+        return crate::components::measure_grid_tracks(cx, id);
+    }
     if name == "measureScrollPosition" {
         return crate::components::measure_scroll_position(cx, id);
     }
@@ -897,6 +912,7 @@ fn new_node(cx: *mut JsContext, id: NodeId, text: bool, tag: Option<Tag>) -> JsV
         object: UNDEFINED,
         owner: reactive::owner_handle(cx),
         stamp: None,
+        instance_key: None,
         instance: crate::dev_source::current_instance(cx),
         default_class: None,
     }));
@@ -1123,8 +1139,12 @@ pub(crate) fn stamp_node(
 fn set_stamp(cx: *mut JsContext, node: JsValue, stamp: Option<crate::dev_source::Stamp>) {
     let p = node_ptr(cx, node);
     if stamp.is_some() && !p.is_null() {
+        let inst_key = crate::dev_source::current_each_key(cx).map(String::into_boxed_str);
         // SAFETY: live node data.
-        unsafe { (*p).stamp = stamp };
+        unsafe {
+            (*p).stamp = stamp;
+            (*p).instance_key = inst_key;
+        }
     }
 }
 
@@ -1153,6 +1173,16 @@ pub(crate) fn node_stamp(cx: *mut JsContext, id: NodeId) -> Option<crate::dev_so
     let p = dev_node_data(cx, id);
     // SAFETY: live node data.
     (!p.is_null()).then(|| unsafe { (*p).stamp }).flatten()
+}
+
+/// The `<Each>` iteration key path node `id` was stamped under, if any.
+pub(crate) fn node_instance_key(cx: *mut JsContext, id: NodeId) -> Option<String> {
+    let p = dev_node_data(cx, id);
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: live node data.
+    unsafe { (*p).instance_key.as_deref().map(str::to_owned) }
 }
 
 /// The hot component instance node `id` was made under (0: none).
@@ -4424,6 +4454,147 @@ pub(crate) unsafe extern "C" fn split(
     }
 }
 
+/// Inspects whether `key` is present as a slot prop on `source` without
+/// invoking any JS property getter. Returns `Ok(true)` for accessor/getter
+/// properties (e.g. compiled JSX `get children()` / `get footer()`) and for
+/// non-nullish/non-false plain data values; `Ok(false)` when absent or a plain
+/// `undefined`/`null`/`false`; `Err(())` if a Proxy trap threw an exception.
+unsafe fn check_has_slot(cx: *mut JsContext, source: JsValue, key: JsValue) -> Result<bool, ()> {
+    // SAFETY: inspects descriptors on live QuickJS values; frees atoms,
+    // prototypes, and descriptor fields on every exit path.
+    unsafe {
+        if !qjs::JS_IsObject(source) {
+            return Ok(false);
+        }
+        let atom = qjs::JS_ValueToAtom(cx, key);
+        if atom == qjs::JS_ATOM_NULL {
+            return Err(());
+        }
+        let has = qjs::JS_HasProperty(cx, source, atom);
+        if has <= 0 {
+            qjs::JS_FreeAtom(cx, atom);
+            return if has < 0 { Err(()) } else { Ok(false) };
+        }
+        // Walk own and prototype descriptors without invoking any getter.
+        let mut cur = qjs::JS_DupValue(cx, source);
+        let accessor = (qjs::JS_PROP_GETSET | qjs::JS_PROP_HAS_GET | qjs::JS_PROP_HAS_SET) as c_int;
+        let result = loop {
+            let mut desc = qjs::JSPropertyDescriptor {
+                flags: 0,
+                value: UNDEFINED,
+                getter: UNDEFINED,
+                setter: UNDEFINED,
+            };
+            match qjs::JS_GetOwnProperty(cx, &mut desc, cur, atom) {
+                r if r < 0 => break Err(()),
+                r if r > 0 => {
+                    let present = if desc.flags & accessor != 0 {
+                        true
+                    } else {
+                        let v = desc.value;
+                        !(qjs::JS_IsUndefined(v)
+                            || qjs::JS_IsNull(v)
+                            || (qjs::JS_IsBool(v) && qjs::JS_ToBool(cx, v) == 0))
+                    };
+                    qjs::JS_FreeValue(cx, desc.value);
+                    qjs::JS_FreeValue(cx, desc.getter);
+                    qjs::JS_FreeValue(cx, desc.setter);
+                    break Ok(present);
+                }
+                _ => {
+                    let proto = qjs::JS_GetPrototype(cx, cur);
+                    qjs::JS_FreeValue(cx, cur);
+                    if qjs::JS_IsException(proto) {
+                        qjs::JS_FreeAtom(cx, atom);
+                        return Err(());
+                    }
+                    if !qjs::JS_IsObject(proto) {
+                        qjs::JS_FreeValue(cx, proto);
+                        qjs::JS_FreeAtom(cx, atom);
+                        return Ok(true);
+                    }
+                    cur = proto;
+                }
+            }
+        };
+        qjs::JS_FreeValue(cx, cur);
+        qjs::JS_FreeAtom(cx, atom);
+        result
+    }
+}
+
+/// `hasSlot(props, key)`: non-invoking slot presence check.
+pub(crate) unsafe extern "C" fn has_slot(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let (source, key) = (arg(argc, argv, 0), arg(argc, argv, 1));
+    // SAFETY: live QuickJS arguments.
+    match unsafe { check_has_slot(cx, source, key) } {
+        Ok(present) => {
+            if present {
+                qjs::JS_TRUE
+            } else {
+                qjs::JS_FALSE
+            }
+        }
+        Err(()) => qjs::JS_EXCEPTION,
+    }
+}
+
+unsafe extern "C" fn resolve_slot_read(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: `data` holds `[props, key]` captured by `resolve_slot`.
+    unsafe {
+        let props = *data;
+        let key = *data.add(1);
+        let atom = qjs::JS_ValueToAtom(cx, key);
+        if atom == qjs::JS_ATOM_NULL {
+            return qjs::JS_EXCEPTION;
+        }
+        let val = qjs::JS_GetProperty(cx, props, atom);
+        qjs::JS_FreeAtom(cx, atom);
+        val
+    }
+}
+
+/// `resolveSlot(props, key)`: returns `null` when absent (zero memo allocation,
+/// zero getter calls) or a memoized reactive accessor reading `props[key]` once
+/// per reactive update (zero ghost subtrees).
+pub(crate) unsafe extern "C" fn resolve_slot(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let (source, key) = (arg(argc, argv, 0), arg(argc, argv, 1));
+    // SAFETY: live QuickJS arguments.
+    match unsafe { check_has_slot(cx, source, key) } {
+        Err(()) => qjs::JS_EXCEPTION,
+        Ok(false) => qjs::JS_NULL,
+        Ok(true) => {
+            let mut data = [source, key];
+            // SAFETY: `JS_NewCFunctionData` duplicates `data` entries internally.
+            let reader = unsafe {
+                qjs::JS_NewCFunctionData(cx, Some(resolve_slot_read), 0, 0, 2, data.as_mut_ptr())
+            };
+            if unsafe { qjs::JS_IsException(reader) } {
+                return reader;
+            }
+            let memo = reactive::memo(cx, reader, false);
+            reactive::finish_value(cx, memo)
+        }
+    }
+}
+
 /// `component(Comp, props)`: renders a component (untracked). Hot bundles
 /// add where the use was written, `(anchor, lineDelta, column)`: pending
 /// while the component runs (`dev_source`).
@@ -5084,11 +5255,19 @@ fn create_each_row(
     } else {
         let item_signal = reactive::new_signal(cx, item);
         let index_signal = reactive::new_signal(cx, qjs::JS_NewFloat64(i as f64));
+        let key_label = match &key {
+            Key::Text(s) => s.to_string(),
+            Key::Number(bits) => f64::from_bits(*bits).to_string(),
+            _ => i.to_string(),
+        };
         let (owner, output) = reactive::with_root(cx, || {
+            crate::dev_source::enter_each_key(cx, key_label);
             let mut args = [item_signal, index_signal];
             // SAFETY: call of the live render function.
             let output = unsafe { qjs::JS_Call(cx, render, UNDEFINED, 2, args.as_mut_ptr()) };
-            own_row_output(cx, output, 0)
+            let owned = own_row_output(cx, output, 0);
+            crate::dev_source::leave_each_key(cx);
+            owned
         });
         let row = Row {
             key,
@@ -5577,18 +5756,24 @@ fn render_pending(cx: *mut JsContext, each: JsValue, id: NodeId) -> Result<bool,
         return Ok(false);
     }
     // SAFETY: live data, reached briefly; O(1) lookup via `placeholder_row`.
-    let (item, index, render, owner, boundary) = unsafe {
+    let (item, index, render, owner, boundary, key_label) = unsafe {
         let d = &*p;
         let Some(row_idx) = pending_row_index(cx, d, id) else {
             return Ok(false);
         };
         let row = &d.rows[row_idx];
+        let key_label = match &row.key {
+            Key::Text(s) => s.to_string(),
+            Key::Number(bits) => f64::from_bits(*bits).to_string(),
+            _ => row_idx.to_string(),
+        };
         (
             qjs::JS_DupValue(cx, row.item),
             qjs::JS_DupValue(cx, row.index),
             qjs::JS_DupValue(cx, d.render),
             d.owner,
             d.boundary,
+            key_label,
         )
     };
     let item_signal = reactive::new_signal(cx, item);
@@ -5600,10 +5785,13 @@ fn render_pending(cx: *mut JsContext, each: JsValue, id: NodeId) -> Result<bool,
     }
     let (root, output) = reactive::untracked_with(cx, || {
         reactive::with_root_under(cx, owner, || {
+            crate::dev_source::enter_each_key(cx, key_label);
             let mut args = [item_signal, index_signal];
             // SAFETY: a call of the live render function.
             let output = unsafe { qjs::JS_Call(cx, render, UNDEFINED, 2, args.as_mut_ptr()) };
-            own_row_output(cx, output, 0)
+            let owned = own_row_output(cx, output, 0);
+            crate::dev_source::leave_each_key(cx);
+            owned
         })
     });
     unsafe { qjs::JS_FreeValue(cx, render) };
@@ -10116,5 +10304,84 @@ mod tests {
             host.take_ops(&mut ops);
             println!("{label}: {ms:.2}ms ({} ops)", ops.len());
         }
+    }
+
+    #[test]
+    fn has_slot_and_resolve_slot_never_mount_ghost_subtrees() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { hasSlot, resolveSlot, split, signal, mount, Svg } from "nsh";
+            import { element, merge, insert, cond, prop } from "nsh:rt";
+
+            let mounts = 0;
+            let result = {};
+
+            function Card(props) {
+                const [own, rest] = split(props, ["header", "footer", "missing", "explicitUndef"]);
+                // Checking hasSlot MUST NOT invoke the getter!
+                result.hasHeader = hasSlot(own, "header");
+                result.hasFooter = hasSlot(own, "footer");
+                result.hasMissing = hasSlot(own, "missing");
+                result.hasUndef = hasSlot(own, "explicitUndef");
+                result.hasForwarded = hasSlot(rest, "extra");
+                result.mountsAfterHasSlot = mounts;
+
+                const absent = resolveSlot(own, "missing");
+                result.absentIsNull = absent === null;
+                result.mountsAfterAbsentResolve = mounts;
+
+                const header = resolveSlot(own, "header");
+                // First presence check + render through memoized slot invokes getter ONCE.
+                const hasContent = header !== null && header() != null;
+                result.hasContent = hasContent;
+                result.mountsAfterCheck = mounts;
+
+                const root = element("view");
+                if (header) insert(root, header);
+                result.mountsAfterRender = mounts;
+                return root;
+            }
+
+            const merged = merge(
+                {
+                    get header() { mounts++; return element("text"); },
+                    get extra() { mounts++; return element("view"); },
+                    explicitUndef: undefined,
+                },
+                { footer: false }
+            );
+            mount(() => Card(merged));
+
+            // First-class Svg host component creates Tag::Svg node.
+            mount(() => Svg({ src: "asset:/icon.svg" }));
+
+            globalThis.__slotResult = result;
+            "#,
+        )
+        .unwrap();
+        assert!(
+            host.eval_script(
+                "slot_check",
+                "globalThis.__slotResult.hasHeader === true \
+                 && globalThis.__slotResult.hasFooter === false \
+                 && globalThis.__slotResult.hasMissing === false \
+                 && globalThis.__slotResult.hasUndef === false \
+                 && globalThis.__slotResult.hasForwarded === true \
+                 && globalThis.__slotResult.mountsAfterHasSlot === 0 \
+                 && globalThis.__slotResult.absentIsNull === true \
+                 && globalThis.__slotResult.mountsAfterAbsentResolve === 0 \
+                 && globalThis.__slotResult.hasContent === true \
+                 && globalThis.__slotResult.mountsAfterCheck === 1 \
+                 && globalThis.__slotResult.mountsAfterRender === 1"
+            )
+            .unwrap()
+        );
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        assert!(
+            ops.iter().any(|op| matches!(op, Op::Create { tag: nsh_core::Tag::Svg, .. })),
+            "expected Op::Create with Tag::Svg in {ops:?}"
+        );
     }
 }

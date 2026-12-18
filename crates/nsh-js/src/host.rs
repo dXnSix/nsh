@@ -744,7 +744,19 @@ impl Host {
 
     /// Delivers a native event (and its data) to the node's JS handler.
     pub fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload) {
+        let _ = self.dispatch_event_with_propagation(id, event, payload);
+    }
+
+    /// Like [`Self::dispatch_event`], returning `true` when the JS listener
+    /// called `event.stopPropagation()`.
+    pub fn dispatch_event_with_propagation(
+        &self,
+        id: NodeId,
+        event: EventKind,
+        payload: &EventPayload,
+    ) -> bool {
         let payload_in = payload;
+        let mut stopped = false;
         self.guarded(Phase::Call, || {
             self.cx.with(|cx| {
                 // Touches: the responder system is native.
@@ -821,23 +833,73 @@ impl Host {
                     (_, EventPayload::Drag(drag)) => drag_object(&cx, event, drag),
                     _ => payload_object(&cx, payload),
                 };
-                let result = payload.and_then(|payload| {
-                    grant_user_files(raw, event, payload_in);
-                    // One batch per event, as for Rust listeners (a component
-                    // method it calls runs the effects first, `call_method`).
-                    let called =
-                        if crate::reactive::call_listener(raw, f.as_raw(), payload.as_raw()) {
+                if matches!(
+                    event,
+                    EventKind::Press
+                        | EventKind::LongPress
+                        | EventKind::PressDown
+                        | EventKind::PressUp
+                        | EventKind::KeyDown
+                        | EventKind::KeyUp
+                        | EventKind::MouseEnter
+                        | EventKind::MouseMove
+                        | EventKind::MouseLeave
+                        | EventKind::MouseUp
+                        | EventKind::AuxClick
+                        | EventKind::ContextMenu
+                        | EventKind::Wheel
+                ) && let Ok(ref val) = payload
+                    && val.is_object()
+                {
+                    unsafe extern "C" fn js_stop_propagation(
+                        _cx: *mut rquickjs::qjs::JSContext,
+                        _this: rquickjs::qjs::JSValue,
+                        _argc: std::ffi::c_int,
+                        _argv: *mut rquickjs::qjs::JSValue,
+                    ) -> rquickjs::qjs::JSValue {
+                        nsh_core::element::stop_propagation();
+                        rquickjs::qjs::JS_UNDEFINED
+                    }
+                    // SAFETY: live QuickJS object in this context; attaches a
+                    // zero-capture C function property `stopPropagation`.
+                    unsafe {
+                        let func = crate::reactive::new_function(
+                            raw,
+                            c"stopPropagation",
+                            js_stop_propagation,
+                            0,
+                        );
+                        rquickjs::qjs::JS_SetPropertyStr(
+                            raw,
+                            val.as_raw(),
+                            c"stopPropagation".as_ptr(),
+                            func,
+                        );
+                    }
+                }
+                let (result, was_stopped) = nsh_core::element::with_propagation_scope(|| {
+                    payload.and_then(|payload| {
+                        grant_user_files(raw, event, payload_in);
+                        // One batch per event, as for Rust listeners (a component
+                        // method it calls runs the effects first, `call_method`).
+                        let called = if crate::reactive::call_listener(
+                            raw,
+                            f.as_raw(),
+                            payload.as_raw(),
+                        ) {
                             Err(rquickjs::Error::Exception)
                         } else {
                             Ok(())
                         };
-                    // Its effects ran at the batch's end: what they threw
-                    // reaches error boundaries (or this listener) now.
-                    if crate::reactive::finish_listener(raw) && called.is_ok() {
-                        return Err(rquickjs::Error::Exception);
-                    }
-                    called
+                        // Its effects ran at the batch's end: what they threw
+                        // reaches error boundaries (or this listener) now.
+                        if crate::reactive::finish_listener(raw) && called.is_ok() {
+                            return Err(rquickjs::Error::Exception);
+                        }
+                        called
+                    })
                 });
+                stopped = was_stopped;
                 // A listener made under an error boundary fails into it.
                 let result = match result {
                     Err(rquickjs::Error::Exception)
@@ -851,6 +913,7 @@ impl Host {
             });
             self.run_jobs();
         });
+        stopped
     }
 
     /// The engine's Rust reactive graph ([`nsh_core::Core::runtime_handle`]):
@@ -5422,5 +5485,56 @@ const report = (v) => text(String(v));
         }
         let count: f64 = host.cx.with(|cx| cx.eval("globalThis.count").unwrap());
         assert_eq!(count, (cases.len() * (N + WARM)) as f64);
+    }
+
+    #[test]
+    fn js_pointer_and_key_events_support_stop_propagation() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            globalThis.stoppedChild = element("view");
+            globalThis.passingChild = element("view");
+            globalThis.log = [];
+            prop(globalThis.stoppedChild, "onKeyDown", (e) => {
+                globalThis.log.push("key:" + e.key);
+                e.stopPropagation();
+            });
+            prop(globalThis.stoppedChild, "onPress", (e) => {
+                globalThis.log.push("press:" + e.clickCount);
+                e.stopPropagation();
+            });
+            prop(globalThis.passingChild, "onPress", (e) => {
+                globalThis.log.push("pass:" + e.clickCount);
+            });
+            "#,
+        )
+        .unwrap();
+        let stopped_id = host.cx.with(|cx| {
+            let v: rquickjs::Value = cx.eval("globalThis.stoppedChild").unwrap();
+            crate::dom::node_id(cx.as_raw().as_ptr(), v.as_raw()).unwrap()
+        });
+        let passing_id = host.cx.with(|cx| {
+            let v: rquickjs::Value = cx.eval("globalThis.passingChild").unwrap();
+            crate::dom::node_id(cx.as_raw().as_ptr(), v.as_raw()).unwrap()
+        });
+
+        let mut ke = nsh_core::KeyEvent::default();
+        ke.key = "Enter".into();
+        let key = EventPayload::Key(ke);
+        assert!(host.dispatch_event_with_propagation(stopped_id, EventKind::KeyDown, &key));
+
+        let mut pe = nsh_core::PressEvent::default();
+        pe.clicks = 2;
+        let press = EventPayload::Press(pe);
+        assert!(host.dispatch_event_with_propagation(stopped_id, EventKind::Press, &press));
+        assert!(!host.dispatch_event_with_propagation(passing_id, EventKind::Press, &press));
+        assert!(
+            host.eval_script(
+                "stop_prop_log",
+                r#"globalThis.log.join(",") === "key:Enter,press:2,pass:2""#
+            )
+            .unwrap()
+        );
     }
 }

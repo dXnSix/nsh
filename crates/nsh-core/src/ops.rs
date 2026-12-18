@@ -85,6 +85,9 @@ pub enum Tag {
     /// under its children (`<gpuview>`, TS: `gpuView` of `nsh`;
     /// [`crate::gpu`]).
     GpuView,
+    /// A vector SVG element (`<svg>`, TS: `Svg` of `nsh`), drawn with
+    /// `currentColor` enabled and `contain` fit by default.
+    Svg,
 }
 
 impl Tag {
@@ -95,6 +98,7 @@ impl Tag {
             "view" => Tag::View,
             "text" => Tag::Text,
             "image" => Tag::Image,
+            "svg" => Tag::Svg,
             "scroll" => Tag::Scroll,
             "list" => Tag::List,
             "cell" => Tag::Cell,
@@ -3315,6 +3319,14 @@ pub enum Command {
     /// for a view that is no list or a list without items); never
     /// mounted.
     MeasureScrollPosition {
+        /// The call to answer.
+        call: u32,
+    },
+    /// Computed CSS Grid track sizes, gutters, edges, and child placements
+    /// (`ref.measureGridTracks()`): answered by the core in its events for
+    /// promise `call` ([`crate::GridTrackGeometry`], or null for non-grid views);
+    /// never mounted.
+    MeasureGridTracks {
         /// The call to answer.
         call: u32,
     },
