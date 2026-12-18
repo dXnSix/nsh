@@ -643,7 +643,12 @@ pub(super) struct Instance {
 pub(super) fn js_host_attribute(prop: &Prop) -> bool {
     use crate::AccessibilityProp as A;
     match prop {
-        Prop::TestId(_) | Prop::Tooltip(_) | Prop::Focusable(_) => true,
+        Prop::TestId(_)
+        | Prop::Tooltip(_)
+        | Prop::Focusable(_)
+        | Prop::SharedElement(_)
+        | Prop::SharedBounds(_)
+        | Prop::SharedTransition(_) => true,
         Prop::Accessibility(a) => !matches!(a, A::Role(_) | A::State(_) | A::Orientation(_)),
         _ => false,
     }
@@ -664,6 +669,9 @@ pub(super) fn given_host(given: &Attrs, host: &mut Vec<Prop>) {
             Prop::TestId(Some(_))
                 | Prop::Tooltip(_)
                 | Prop::Focusable(_)
+                | Prop::SharedElement(Some(_))
+                | Prop::SharedBounds(Some(_))
+                | Prop::SharedTransition(Some(_))
                 | Prop::Accessibility(A::Actions(_) | A::ActiveDescendant(Some(_)))
         ) || matches!(prop, Prop::Accessibility(A::Controls(t)) if !t.is_empty())
         {

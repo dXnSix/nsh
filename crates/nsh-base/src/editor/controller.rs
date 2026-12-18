@@ -271,6 +271,21 @@ impl Ed {
             definition: super::definition::Definition::new(),
             owner: Owner::current(),
         };
+        {
+            let blink_task = ed.blink_task.clone();
+            let blink_stop = ed.blink_stop.clone();
+            let autoscroll = ed.autoscroll.clone();
+            ed.owner.run(move || {
+                cleanup(move || {
+                    for task in [&blink_task, &blink_stop] {
+                        if let Some(task) = task.borrow_mut().take() {
+                            task.cancel();
+                        }
+                    }
+                    autoscroll.borrow_mut().stop();
+                });
+            });
+        }
         ed.follow_props();
         ed.follow_composition();
         ed.follow_hooks();
@@ -411,14 +426,25 @@ impl Ed {
             }
         });
         let ed = self.clone();
+        let last_wrap_width = Cell::new(None::<Points>);
         effect(move || {
             let wrap = ed.props.soft_wrap.get();
-            let width = ed.text_width.get();
-            let mut st = ed.st.borrow_mut();
-            let st = &mut *st;
-            let wrap_width = (wrap && width.0 > 0.0).then_some(width);
-            st.display.set_wrap_width(wrap_width);
-            st.display.rebuild(&st.buffer);
+            let wrap_width = if wrap {
+                let width = ed.text_width.get();
+                (width.0 > 0.0).then_some(width)
+            } else {
+                None
+            };
+            if wrap_width == last_wrap_width.get() {
+                return;
+            }
+            last_wrap_width.set(wrap_width);
+            {
+                let mut st = ed.st.borrow_mut();
+                let st = &mut *st;
+                st.display.set_wrap_width(wrap_width);
+                st.display.rebuild(&st.buffer);
+            }
             ed.bump_text();
         });
         let ed = self.clone();
@@ -1048,7 +1074,12 @@ impl Ed {
             Duration::ZERO
         };
         let ed = self.clone();
-        drop(set_timeout(delay, move || ed.follow_sink_caret()));
+        if self.owner.is_live() {
+            drop(
+                self.owner
+                    .run(|| set_timeout(delay, move || ed.follow_sink_caret())),
+            );
+        }
     }
 
     /// Moves the editor's caret to where the sink's own caret was last
@@ -1446,21 +1477,25 @@ impl Ed {
             }
         }
         self.blink.set(true);
-        if !self.focused.get_untracked() {
+        if !self.focused.get_untracked() || !self.owner.is_live() {
             return;
         }
         let blink = self.blink;
-        let task = set_interval(Duration::from_millis(530), move || {
-            blink.update(|b| *b = !*b);
+        let task = self.owner.run(|| {
+            set_interval(Duration::from_millis(530), move || {
+                blink.update(|b| *b = !*b);
+            })
         });
         *self.blink_task.borrow_mut() = Some(task);
         if os() == Os::Linux {
             let blinking = self.blink_task.clone();
-            let stop = set_timeout(BLINK_TIMEOUT, move || {
-                if let Some(task) = blinking.borrow_mut().take() {
-                    task.cancel();
-                }
-                blink.set(true);
+            let stop = self.owner.run(|| {
+                set_timeout(BLINK_TIMEOUT, move || {
+                    if let Some(task) = blinking.borrow_mut().take() {
+                        task.cancel();
+                    }
+                    blink.set(true);
+                })
             });
             *self.blink_stop.borrow_mut() = Some(stop);
         }
@@ -2104,10 +2139,13 @@ impl Ed {
             return;
         }
         auto.speed = Point::new(dx, dy);
-        if auto.task.is_none() {
+        if auto.task.is_none() && self.owner.is_live() {
             let ed = self.clone();
             let period = Duration::from_millis(layout::AUTOSCROLL_PERIOD_MS);
-            auto.task = Some(set_interval(period, move || ed.autoscroll_tick()));
+            auto.task = Some(
+                self.owner
+                    .run(|| set_interval(period, move || ed.autoscroll_tick())),
+            );
         }
     }
 

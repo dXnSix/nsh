@@ -2371,4 +2371,144 @@ mount(() => {
             "nested ThemeScope must never drop outer accent and resolve density alone: calls={calls:?}"
         );
     }
+
+    #[test]
+    fn shared_element_bounds_and_transition_forward_from_js_to_rust_component_host() {
+        use nsh_core::{LayoutCurve, LayoutProperty, MountItem};
+
+        #[derive(Clone, PartialEq, Props)]
+        struct IconStubProps {
+            name: String,
+        }
+
+        #[component]
+        fn IconStub(props: IconStubProps) -> impl IntoElement {
+            view().w(px(24.0)).h(px(24.0)).child(text(props.name))
+        }
+
+        let mut registry = Registry::ui_set("test/icon");
+        registry.register::<IconStub>();
+
+        let mut core = Core::new(ApproxTextEngine, size(px(400.0), px(400.0)));
+        core.set_components(registry.clone());
+
+        let host = Host::with_options(HostOptions {
+            ui_sets: vec![registry],
+            ..HostOptions::default()
+        })
+        .unwrap();
+        host.set_rust_runtime(Some(core.runtime_handle()));
+
+        host.eval_source(
+            r#"
+import { component, element, prop, insert, cond } from "nsh:rt";
+import { mount, signal } from "nsh";
+import { IconStub } from "test/icon";
+
+const moved = signal(false);
+const mode = signal("element");
+globalThis.__setMoved = (v) => moved.set(v);
+globalThis.__setMode = (v) => mode.set(v);
+
+function placed(top, iconProps) {
+    const box = element("view");
+    prop(box, "style", { position: "absolute", left: 10, top });
+    insert(box, component(IconStub, iconProps));
+    return box;
+}
+
+mount(() => {
+    const root = element("view");
+    prop(root, "style", { width: 400, height: 400 });
+    insert(root, () => {
+        const m = mode();
+        if (m === "element") {
+            return cond(
+                () => moved(),
+                () => placed(160, {
+                    name: "star",
+                    sharedElement: "hero-icon",
+                    sharedTransition: { type: "linear", duration: 240 },
+                }),
+                () => placed(10, {
+                    name: "star",
+                    sharedElement: "hero-icon",
+                    sharedTransition: { type: "linear", duration: 240 },
+                }),
+            );
+        }
+        if (m === "bounds") {
+            return cond(
+                () => moved(),
+                () => placed(180, {
+                    name: "card",
+                    sharedBounds: "hero-card",
+                    sharedTransition: { type: "easeOut", duration: 180 },
+                }),
+                () => placed(20, {
+                    name: "card",
+                    sharedBounds: "hero-card",
+                    sharedTransition: { type: "easeOut", duration: 180 },
+                }),
+            );
+        }
+        return placed(10, { name: "plain" });
+    });
+    return root;
+});
+"#,
+        )
+        .unwrap();
+        drain_into_core(&host, &mut core);
+
+        let commit_batch = |h: &Host, c: &mut Core<ApproxTextEngine>| {
+            let mut ops = Vec::new();
+            h.take_ops(&mut ops);
+            for op in ops {
+                c.apply(op).expect("apply op");
+            }
+            let batch = c.commit();
+            let mut events = Vec::new();
+            c.take_events(&mut events);
+            for ev in events {
+                h.deliver(ev);
+            }
+            batch
+        };
+
+        // Swap sharedElement Rust component from top=10 to top=160.
+        host.eval_script("move-el", "globalThis.__setMoved(true); true")
+            .unwrap();
+        let batch = commit_batch(&host, &mut core).expect("sharedElement mount batch");
+        assert!(
+            batch.items.iter().any(|item| matches!(
+                item,
+                MountItem::LayoutAnimation(a)
+                    if a.update.is_some_and(|t| {
+                        t.curve == LayoutCurve::Linear && (t.duration_ms - 240.0).abs() < 0.01
+                    })
+            )),
+            "JS sharedElement + sharedTransition must forward to Rust component host: {:?}",
+            batch.items
+        );
+
+        // Switch to sharedBounds mode, settle, then swap from top=180 to top=20.
+        host.eval_script("mode-bounds", r#"globalThis.__setMode("bounds"); true"#)
+            .unwrap();
+        let _ = commit_batch(&host, &mut core);
+        host.eval_script("move-bounds", "globalThis.__setMoved(false); true")
+            .unwrap();
+        let batch = commit_batch(&host, &mut core).expect("sharedBounds mount batch");
+        assert!(
+            batch.items.iter().any(|item| matches!(
+                item,
+                MountItem::LayoutAnimation(a)
+                    if a.update.is_some_and(|t| {
+                        t.curve == LayoutCurve::EaseOut && (t.duration_ms - 180.0).abs() < 0.01
+                    }) && a.delete.is_some_and(|d| d.property == LayoutProperty::Opacity)
+            )),
+            "JS sharedBounds + sharedTransition must forward to Rust component host: {:?}",
+            batch.items
+        );
+    }
 }
