@@ -704,6 +704,10 @@ pub struct WindowOptions {
     /// (defaulting to `true`) for the first admitted app window and defaults
     /// to `false` for secondary windows; `Some(false)` opts out explicitly.
     pub restore_bounds: Option<bool>,
+    /// Explicit outer-frame placement applied atomically when the window is
+    /// created (fitted onto live displays). When set, wins over `default_size`,
+    /// `default_position`, `default_mode`, and stored `restore_bounds`.
+    pub initial_placement: Option<WindowPlacement>,
     /// Its attributes (over its kind's defaults).
     pub attributes: WindowAttributes,
     /// One of NSH's own windows (the update prompt of `nsh/updater`), not
@@ -926,7 +930,10 @@ pub fn declarations() -> String {
          defaultMode?: WindowMode;\n  \
          /** Opens where the user left it: its placement is kept under its id\n   \
          * and fitted on the displays there are when it opens again. */\n  \
-         restoreBounds?: boolean;\n}}\n",
+         restoreBounds?: boolean;\n  \
+         /** Explicit outer-frame placement applied atomically at window creation\n   \
+         * (wins over defaultSize / defaultPosition / defaultMode). */\n  \
+         initialPlacement?: WindowPlacement;\n}}\n",
         size = Size::<Points>::ts_type(&mut types),
         position = WindowPosition::ts_type(&mut types),
     );
@@ -968,6 +975,7 @@ impl JsValue for WindowOptions {
             display: get(value, "display")?,
             default_mode: get(value, "defaultMode")?,
             restore_bounds: get(value, "restoreBounds")?,
+            initial_placement: get(value, "initialPlacement")?,
             attributes: WindowAttributes::from_js(value)?,
             ..WindowOptions::default()
         };
@@ -1016,6 +1024,9 @@ impl JsValue for WindowOptions {
         }
         if let Some(v) = self.restore_bounds {
             host.set_field(object, "restoreBounds", v.to_js(host)?.into_raw())?;
+        }
+        if let Some(v) = self.initial_placement {
+            host.set_field(object, "initialPlacement", v.to_js(host)?.into_raw())?;
         }
         Ok(owned)
     }

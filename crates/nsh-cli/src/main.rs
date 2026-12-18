@@ -14,6 +14,7 @@ mod compat;
 mod component;
 mod dev;
 mod dev_port;
+mod dev_rpc;
 mod entry;
 mod extension;
 mod icon_resize;
@@ -196,6 +197,10 @@ enum Command {
         /// Minify and strip debug info.
         #[arg(long)]
         release: bool,
+        /// Omit `bundle.js` and `*.js.map` outputs, writing only `.nshc` bytecode
+        /// (and removing any stale `.js`/`.js.map` files from `out`).
+        #[arg(long, visible_alias = "no-js")]
+        bytecode_only: bool,
         /// Split what `import()` loads into chunk files next to the bundle
         /// (`Screen.js`, ...), loaded on demand: how web apps are published.
         #[arg(long)]
@@ -417,6 +422,10 @@ enum Command {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         auto_reload: bool,
+        /// Output/control protocol (`text` default, or `json-rpc` for structured
+        /// newline-delimited JSON-RPC 2.0 events and commands over stdout/stdin).
+        #[arg(long, value_enum, default_value_t = dev_rpc::DevProtocol::Text)]
+        protocol: dev_rpc::DevProtocol,
     },
     /// Package an installable app from the prebuilt runtime (no Rust
     /// needed). Metadata comes from `nsh.json` next to the entry, overridden
@@ -543,6 +552,10 @@ enum Command {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         auto_reload: bool,
+        /// Output/control protocol (`text` default, or `json-rpc` for structured
+        /// newline-delimited JSON-RPC 2.0 events and commands over stdout/stdin).
+        #[arg(long, value_enum, default_value_t = dev_rpc::DevProtocol::Text)]
+        protocol: dev_rpc::DevProtocol,
     },
     /// Create a signing key: `<name>.secret` (keep it offline for a root)
     /// and `<name>.pub` (what apps trust, for a root).
@@ -1743,6 +1756,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             entry,
             out,
             release,
+            bytecode_only,
             split,
             context,
             profile,
@@ -1756,7 +1770,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 profile.as_deref(),
                 &context,
             )?;
-            build::build(&entry, &out, release, split, &build_context)
+            build::build(&entry, &out, release, bytecode_only, split, &build_context)
         }
         Command::Check {
             entry, tsc, args, ..
@@ -1818,9 +1832,11 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             context,
             profile,
             auto_reload,
+            protocol,
         } => {
             no_limits_for_rust(&entry, limits)?;
             dev::set_auto_reload(auto_reload);
+            dev_rpc::set_protocol(protocol);
             let config = package::read_config(&entry)?;
             let build_context = package::resolve_build_context(
                 &config,
@@ -1973,6 +1989,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             profile,
             extensions,
             auto_reload,
+            protocol,
         } => {
             no_limits_for_rust(&entry, limits)?;
             let (provisioning_profiles, asset_profile) = package::split_package_profiles(&profile)?;
@@ -1980,6 +1997,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 ios_device::set_signing(sign.clone(), provisioning_profiles);
             }
             dev::set_auto_reload(auto_reload);
+            dev_rpc::set_protocol(protocol);
             extension::set_dev_entries(
                 extensions
                     .iter()
@@ -2801,5 +2819,44 @@ mod command_tests {
         // A short answer is no revision to compare with.
         assert!(!stale("abc123", b.as_str()));
         assert!(!stale(a.as_str(), "def456"));
+    }
+
+    #[test]
+    fn cli_parses_dev_json_rpc_protocol_and_build_bytecode_only() {
+        let dev = Cli::try_parse_from(["nsh", "dev", "--protocol", "json-rpc"]).unwrap();
+        assert!(matches!(
+            dev.command,
+            Command::Dev {
+                protocol: crate::dev_rpc::DevProtocol::JsonRpc,
+                ..
+            }
+        ));
+        let run = Cli::try_parse_from(["nsh", "run", "--protocol", "json-rpc"]).unwrap();
+        assert!(matches!(
+            run.command,
+            Command::Run {
+                protocol: crate::dev_rpc::DevProtocol::JsonRpc,
+                ..
+            }
+        ));
+        let build =
+            Cli::try_parse_from(["nsh", "build", "--release", "--bytecode-only"]).unwrap();
+        assert!(matches!(
+            build.command,
+            Command::Build {
+                release: true,
+                bytecode_only: true,
+                ..
+            }
+        ));
+        let build_alias = Cli::try_parse_from(["nsh", "build", "--release", "--no-js"]).unwrap();
+        assert!(matches!(
+            build_alias.command,
+            Command::Build {
+                release: true,
+                bytecode_only: true,
+                ..
+            }
+        ));
     }
 }

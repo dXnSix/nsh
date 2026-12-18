@@ -313,7 +313,7 @@ impl<F> Finder<'_, F> {
         if value == "video" {
             self.uses.video = true;
         }
-        if matches!(value, "image" | "onFileDrop") {
+        if matches!(value, "image" | "svg" | "onFileDrop") {
             self.uses.image_header = true;
         }
     }

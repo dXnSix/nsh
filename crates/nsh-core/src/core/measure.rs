@@ -54,6 +54,10 @@ pub struct Measurement {
     /// The top left corner in global desktop screen coordinates (points), when
     /// the platform has reported finite content bounds for the hosting window.
     pub screen: Option<Point<Points>>,
+    /// The axis-aligned visual bounding box in root view coordinates with
+    /// layout frames, scroll offsets/zoom, static CSS `transform` +
+    /// `transform_origin`, and tracked `AnimatedValue` transforms applied.
+    pub transformed_bounds: Option<Bounds<Points>>,
 }
 
 impl Measurement {
@@ -80,7 +84,90 @@ impl Measurement {
                 serde_json::json!({ "x": screen.x.0, "y": screen.y.0 }),
             );
         }
+        if let Some(tb) = self.transformed_bounds {
+            map.insert(
+                "transformedBounds".into(),
+                serde_json::json!({
+                    "origin": { "x": tb.origin.x.0, "y": tb.origin.y.0 },
+                    "size": { "width": tb.size.width.0, "height": tb.size.height.0 },
+                }),
+            );
+        }
         JsonValue::Object(map)
+    }
+}
+
+/// Resolved 1-based grid line span of one laid-out grid child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridItemPlacement {
+    /// 1-based starting row line.
+    pub row_start: u16,
+    /// 1-based ending row line.
+    pub row_end: u16,
+    /// 1-based starting column line.
+    pub column_start: u16,
+    /// 1-based ending column line.
+    pub column_end: u16,
+}
+
+/// Computed CSS Grid track sizes, gutters, edge coordinates (in the grid
+/// container's local point coordinates), and item placements from Taffy
+/// (`ref.measureGridTracks()` / [`Core::measure_grid_tracks`]).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct GridTrackGeometry {
+    /// Resolved column track widths in points.
+    pub column_sizes: Vec<Points>,
+    /// Resolved row track heights in points.
+    pub row_sizes: Vec<Points>,
+    /// Gutters between column tracks in points.
+    pub column_gutters: Vec<Points>,
+    /// Gutters between row tracks in points.
+    pub row_gutters: Vec<Points>,
+    /// Column track boundary coordinates in local points (`column_sizes.len() + 1` entries,
+    /// starting at content-box left and splitting gutters at their midpoints).
+    pub column_edges: Vec<Points>,
+    /// Row track boundary coordinates in local points (`row_sizes.len() + 1` entries,
+    /// starting at content-box top and splitting gutters at their midpoints).
+    pub row_edges: Vec<Points>,
+    /// Uniform column gap in points (first column gutter or `Points(0.0)`).
+    pub column_gap: Points,
+    /// Uniform row gap in points (first row gutter or `Points(0.0)`).
+    pub row_gap: Points,
+    /// Resolved grid placements for each child item.
+    pub items: Vec<GridItemPlacement>,
+}
+
+impl GridTrackGeometry {
+    /// The JS object `ref.measureGridTracks()` resolves to.
+    pub(crate) fn to_json(&self) -> JsonValue {
+        let pts = |slice: &[Points]| -> Vec<f32> { slice.iter().map(|p| p.0).collect() };
+        let col_edges = pts(&self.column_edges);
+        let items: Vec<JsonValue> = self
+            .items
+            .iter()
+            .map(|it| {
+                serde_json::json!({
+                    "rowStart": it.row_start,
+                    "rowEnd": it.row_end,
+                    "columnStart": it.column_start,
+                    "columnEnd": it.column_end,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "columnSizes": pts(&self.column_sizes),
+            "rowSizes": pts(&self.row_sizes),
+            "columnGutters": pts(&self.column_gutters),
+            "rowGutters": pts(&self.row_gutters),
+            "columnEdges": col_edges,
+            "rowEdges": pts(&self.row_edges),
+            "colEdges": col_edges,
+            "columnGap": self.column_gap.0,
+            "colGap": self.column_gap.0,
+            "rowGap": self.row_gap.0,
+            "items": items,
+        })
     }
 }
 
@@ -272,6 +359,14 @@ impl<M: TextEngine> Core<M> {
         if pointer == PointerEvents::None {
             return None;
         }
+        let p = if !node.contents_active
+            && let Some(m) = self.node_transform_matrix(key)
+        {
+            let (lx, ly) = unproject_point(&m, (p.x.0 as f64, p.y.0 as f64))?;
+            point(Points(lx as f32), Points(ly as f32))
+        } else {
+            p
+        };
         let size = node.frame.size;
         let inside = p.x.0 >= 0.0 && p.y.0 >= 0.0 && p.x < size.width && p.y < size.height;
         if !inside && (node.clips_hits() || pointer == PointerEvents::BoxOnly) {
@@ -643,15 +738,70 @@ impl<M: TextEngine> Core<M> {
         let screen = self
             .window_screen_origin(win_node)
             .map(|o| point(o.x + page.x, o.y + page.y));
+        let transformed_bounds = self.transformed_bounds_in_root(id);
         Some((
             Measurement {
                 frame: node.frame,
                 page,
                 window_id,
                 screen,
+                transformed_bounds,
             },
             root,
         ))
+    }
+
+    /// Transform-aware visual bounds of view `id` in its root view's coordinates
+    /// (including static CSS `transform` + `transform_origin` and tracked
+    /// `AnimatedValue` transforms across `id` and its ancestors).
+    pub fn measure_transformed(&self, id: NodeId) -> Option<Bounds<Points>> {
+        self.transformed_bounds_in_root(id)
+    }
+
+    /// Computed CSS Grid track sizes, gutters, local edge coordinates, and
+    /// child placements from Taffy for grid container `id`. Returns `None` if
+    /// `id` is not in the tree, not laid out, or not a CSS Grid container.
+    pub fn measure_grid_tracks(&self, id: NodeId) -> Option<GridTrackGeometry> {
+        let key = self.key(id).ok()?;
+        let node = &self.nodes[key as usize];
+        let layout_id = node.layout?;
+        if !(node.created || node.culled) || !valid(&node.frame) || !self.page_origin(key).in_tree {
+            return None;
+        }
+        let info = self.layout.detailed_grid_info(layout_id)?;
+        let (column_sizes, column_gutters, column_edges) = tracks_from_positions(&info.columns.positions);
+        let (row_sizes, row_gutters, row_edges) = tracks_from_positions(&info.rows.positions);
+        let column_gap = column_gutters.first().copied().unwrap_or(Points(0.0));
+        let row_gap = row_gutters.first().copied().unwrap_or(Points(0.0));
+        let items = info
+            .items
+            .iter()
+            .map(|item| GridItemPlacement {
+                row_start: item.row_start,
+                row_end: item.row_end,
+                column_start: item.column_start,
+                column_end: item.column_end,
+            })
+            .collect();
+        Some(GridTrackGeometry {
+            column_sizes,
+            row_sizes,
+            column_gutters,
+            row_gutters,
+            column_edges,
+            row_edges,
+            column_gap,
+            row_gap,
+            items,
+        })
+    }
+
+    /// Answers JS's `ref.measureGridTracks()` call `call`.
+    pub(super) fn answer_grid_tracks(&mut self, id: NodeId, call: u32) {
+        let value = self
+            .measure_grid_tracks(id)
+            .map_or(JsonValue::Null, |g| g.to_json());
+        self.settle(call, Ok(Box::new(value)));
     }
 
     /// Where view `id` visually appears in its root view's coordinates, with
@@ -1181,20 +1331,31 @@ impl<M: TextEngine> Core<M> {
                 }
                 let f = c.frame;
                 let slop = c.hit_slop();
-                let (sx0, sy0) = (f.origin.x.0 - slop.left.0, f.origin.y.0 - slop.top.0);
-                let sx1 = f.origin.x.0 + f.size.width.0 + slop.right.0;
-                let sy1 = f.origin.y.0 + f.size.height.0 + slop.bottom.0;
-                if sx1 > sx0 && sy1 > sy0 {
-                    x0 = x0.min(sx0);
-                    y0 = y0.min(sy0);
-                    x1 = x1.max(sx1);
-                    y1 = y1.max(sy1);
-                }
+                let (lx0, ly0) = (-slop.left.0, -slop.top.0);
+                let (lx1, ly1) = (f.size.width.0 + slop.right.0, f.size.height.0 + slop.bottom.0);
+                let (mut bx0, mut by0, mut bx1, mut by1) = (lx0, ly0, lx1, ly1);
                 if let Some(e) = c.rare().overflow {
-                    x0 = x0.min(f.origin.x.0 + e.origin.x.0);
-                    y0 = y0.min(f.origin.y.0 + e.origin.y.0);
-                    x1 = x1.max(f.origin.x.0 + e.origin.x.0 + e.size.width.0);
-                    y1 = y1.max(f.origin.y.0 + e.origin.y.0 + e.size.height.0);
+                    bx0 = bx0.min(e.origin.x.0);
+                    by0 = by0.min(e.origin.y.0);
+                    bx1 = bx1.max(e.origin.x.0 + e.size.width.0);
+                    by1 = by1.max(e.origin.y.0 + e.size.height.0);
+                }
+                if bx1 > bx0 && by1 > by0 {
+                    if let Some(m) = self.node_transform_matrix(child) {
+                        for (cx, cy) in [(bx0, by0), (bx1, by0), (bx0, by1), (bx1, by1)] {
+                            if let Some((px, py)) = project_point(&m, (cx as f64, cy as f64)) {
+                                x0 = x0.min(f.origin.x.0 + px as f32);
+                                y0 = y0.min(f.origin.y.0 + py as f32);
+                                x1 = x1.max(f.origin.x.0 + px as f32);
+                                y1 = y1.max(f.origin.y.0 + py as f32);
+                            }
+                        }
+                    } else {
+                        x0 = x0.min(f.origin.x.0 + bx0);
+                        y0 = y0.min(f.origin.y.0 + by0);
+                        x1 = x1.max(f.origin.x.0 + bx1);
+                        y1 = y1.max(f.origin.y.0 + by1);
+                    }
                 }
             }
             let out = x0 < -OVERFLOW_EPSILON
@@ -1228,7 +1389,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         // An existing area may need to shrink even if the child fits now.
-        if node.rare().overflow.is_none() {
+        if node.rare().overflow.is_none() && self.node_transform_matrix(key).is_none() {
             let bounds = Bounds::new(Point::default(), node.frame.size);
             if child
                 .frame
@@ -1279,6 +1440,43 @@ fn project_point(m: &crate::Matrix, (x, y): (f64, f64)) -> Option<(f64, f64)> {
     let rx = (x * m[0] + y * m[4] + m[12]) / w;
     let ry = (x * m[1] + y * m[5] + m[13]) / w;
     (rx.is_finite() && ry.is_finite()).then_some((rx, ry))
+}
+
+/// Inverse of [`project_point`] for 2D affine transforms (translate/scale/rotate/skew).
+fn unproject_point(m: &crate::Matrix, (rx, ry): (f64, f64)) -> Option<(f64, f64)> {
+    let m = &m.0;
+    let det = m[0] * m[5] - m[4] * m[1];
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let dx = rx - m[12];
+    let dy = ry - m[13];
+    let x = (dx * m[5] - dy * m[4]) / det;
+    let y = (dy * m[0] - dx * m[1]) / det;
+    (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
+/// Extracts resolved track sizes, inter-track gutters, and `positions.len() + 1`
+/// local edge coordinates (bisecting each gutter) directly from Taffy's
+/// border-box-relative `Line<f32>` track positions.
+fn tracks_from_positions(positions: &[taffy::Line<f32>]) -> (Vec<Points>, Vec<Points>, Vec<Points>) {
+    if positions.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let mut sizes = Vec::with_capacity(positions.len());
+    let mut gutters = Vec::with_capacity(positions.len().saturating_sub(1));
+    let mut edges = Vec::with_capacity(positions.len() + 1);
+    edges.push(Points(positions[0].start));
+    for (i, track) in positions.iter().enumerate() {
+        sizes.push(Points((track.end - track.start).max(0.0)));
+        if let Some(next) = positions.get(i + 1) {
+            gutters.push(Points((next.start - track.end).max(0.0)));
+            edges.push(Points((track.end + next.start) * 0.5));
+        } else {
+            edges.push(Points(track.end));
+        }
+    }
+    (sizes, gutters, edges)
 }
 
 #[cfg(test)]
@@ -1613,5 +1811,218 @@ mod tests {
     fn presses_land_on_the_last_of_plain_siblings() {
         assert_eq!(pressed([(3, false), (4, false)]), (4, false));
         assert_eq!(pressed([(4, false), (3, false)]), (3, false));
+    }
+
+    #[test]
+    fn measure_transformed_and_negative_origin_hit_test_work_without_adorn_origin_hack() {
+        let mut c = Core::new(ApproxTextEngine, size_pt(400.0, 300.0));
+        // Outer clipped viewport (overflow: hidden) at (20, 20), 300x200.
+        c.apply(Op::Create { id: 2, tag: Tag::View }).unwrap();
+        c.apply(style_op(
+            2,
+            &[
+                ("position", StyleValue::Str("absolute")),
+                ("left", StyleValue::Number(20.0)),
+                ("top", StyleValue::Number(20.0)),
+                ("width", StyleValue::Number(300.0)),
+                ("height", StyleValue::Number(200.0)),
+                ("overflow", StyleValue::Str("hidden")),
+            ],
+        ))
+        .unwrap();
+        c.apply(Op::Insert { parent: ROOT_ID, child: 2, before: None }).unwrap();
+
+        // Transformed adornment layer (translated by +100, +80).
+        c.apply(Op::Create { id: 4, tag: Tag::View }).unwrap();
+        c.apply(style_op(
+            4,
+            &[
+                ("position", StyleValue::Str("absolute")),
+                ("left", StyleValue::Number(0.0)),
+                ("top", StyleValue::Number(0.0)),
+                ("width", StyleValue::Number(1.0)),
+                ("height", StyleValue::Number(1.0)),
+                ("transform", StyleValue::Str("translate(100px, 80px)")),
+            ],
+        ))
+        .unwrap();
+        c.apply(Op::Insert { parent: 2, child: 4, before: None }).unwrap();
+
+        // Negative-origin adornment button at (-32, -56), 60x24.
+        // Visual root coordinates: x = 20 + 100 - 32 = 88, y = 20 + 80 - 56 = 44.
+        c.apply(Op::Create { id: 6, tag: Tag::View }).unwrap();
+        c.apply(style_op(
+            6,
+            &[
+                ("position", StyleValue::Str("absolute")),
+                ("left", StyleValue::Number(-32.0)),
+                ("top", StyleValue::Number(-56.0)),
+                ("width", StyleValue::Number(60.0)),
+                ("height", StyleValue::Number(24.0)),
+            ],
+        ))
+        .unwrap();
+        c.apply(Op::Listen { id: 6, event: EventKind::Press, enabled: true }).unwrap();
+        c.apply(Op::Insert { parent: 4, child: 6, before: None }).unwrap();
+
+        let _ = c.commit();
+
+        let m = c.measure(6).expect("adornment measured");
+        let tb = m.transformed_bounds.expect("transformed bounds populated");
+        assert!((tb.origin.x.0 - 88.0).abs() < 0.5, "tb={tb:?}");
+        assert!((tb.origin.y.0 - 44.0).abs() < 0.5, "tb={tb:?}");
+        assert!((tb.size.width.0 - 60.0).abs() < 0.5, "tb={tb:?}");
+        assert!((tb.size.height.0 - 24.0).abs() < 0.5, "tb={tb:?}");
+        assert_eq!(c.measure_transformed(6), Some(tb));
+
+        // Pointer hit-test at visual position (100, 52) inside clipped viewport 2 hits node 6!
+        let hit = c.press_target(2, point(px(100.0), px(52.0)));
+        assert_eq!(hit.map(|(id, _)| id), Some(6), "negative-origin transformed child must hit-test");
+        // Node 4's overflow rect must preserve negative origin (-32, -56) for adornment hit-testing.
+        let overflow4 = c.nodes[c.key(4).unwrap() as usize]
+            .rare()
+            .overflow
+            .expect("adornment layer overflow must be computed");
+        assert!(overflow4.origin.x.0 <= -32.0 + 0.5, "overflow4={overflow4:?}");
+        assert!(overflow4.origin.y.0 <= -56.0 + 0.5, "overflow4={overflow4:?}");
+    }
+
+    #[test]
+    fn measure_grid_tracks_returns_computed_taffy_tracks_and_placements() {
+        let mut c = Core::new(ApproxTextEngine, size_pt(320.0, 200.0));
+        c.apply(Op::Create { id: 2, tag: Tag::View }).unwrap();
+        c.apply(Op::SetProp {
+            id: 2,
+            prop: crate::Prop::Class(
+                "grid grid-cols-[100px_1fr] grid-rows-[40px_60px] gap-x-4 gap-y-2 w-[316px] h-[108px]"
+                    .into(),
+            ),
+        })
+        .unwrap();
+        c.apply(Op::Insert { parent: ROOT_ID, child: 2, before: None }).unwrap();
+        for child_id in [4u32, 6, 8, 10] {
+            c.apply(Op::Create { id: child_id, tag: Tag::View }).unwrap();
+            c.apply(Op::Insert { parent: 2, child: child_id, before: None }).unwrap();
+        }
+        let _ = c.commit();
+
+        let grid = c.measure_grid_tracks(2).expect("grid tracks computed");
+        assert_eq!(grid.column_sizes.len(), 2, "{grid:?}");
+        assert!((grid.column_sizes[0].0 - 100.0).abs() < 0.5, "{grid:?}");
+        assert!((grid.column_sizes[1].0 - 200.0).abs() < 0.5, "{grid:?}");
+        assert_eq!(grid.row_sizes.len(), 2, "{grid:?}");
+        assert!((grid.row_sizes[0].0 - 40.0).abs() < 0.5, "{grid:?}");
+        assert!((grid.row_sizes[1].0 - 60.0).abs() < 0.5, "{grid:?}");
+        assert!((grid.column_gap.0 - 16.0).abs() < 0.5, "{grid:?}");
+        assert!((grid.row_gap.0 - 8.0).abs() < 0.5, "{grid:?}");
+        assert_eq!(grid.column_edges.len(), 3, "{grid:?}");
+        assert!((grid.column_edges[0].0 - 0.0).abs() < 0.5);
+        assert!((grid.column_edges[1].0 - 108.0).abs() < 0.5);
+        assert!((grid.column_edges[2].0 - 316.0).abs() < 0.5);
+        assert_eq!(grid.items.len(), 4);
+        // Non-grid node returns None.
+        assert!(c.measure_grid_tracks(4).is_none());
+    }
+
+    #[test]
+    fn svg_tag_tree_revision_click_count_and_atomic_window_placement() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        let mut c = Core::new(ApproxTextEngine, size_pt(400.0, 300.0));
+        let last_rev = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&last_rev);
+        c.set_tree_revision_listener(Some(Arc::new(move |rev| {
+            seen.store(rev, Ordering::SeqCst);
+        })));
+        assert_eq!(c.tree_revision(), 0);
+
+        // First-class Tag::Svg creates an SVG node with svg_current_color + Contain default.
+        c.apply(Op::Create { id: 2, tag: Tag::Svg }).unwrap();
+        c.apply(Op::Insert { parent: ROOT_ID, child: 2, before: None }).unwrap();
+        let batch = c.commit().expect("first commit produces batch");
+        assert_eq!(c.tree_revision(), 1);
+        assert_eq!(last_rev.load(Ordering::SeqCst), 1);
+        assert!(!batch.items.is_empty());
+
+        #[cfg(feature = "inspect")]
+        {
+            let tree = c.dev_tree();
+            let dev = tree.nodes.iter().find(|n| n.id == 2).expect("svg dev node");
+            assert_eq!(dev.kind, "svg");
+        }
+
+        // Stable clickCount across reactive subtree replacement (different NodeId at same spot).
+        c.apply(Op::Create { id: 4, tag: Tag::View }).unwrap();
+        c.apply(Op::Insert { parent: ROOT_ID, child: 4, before: None }).unwrap();
+        c.apply(Op::Create { id: 6, tag: Tag::View }).unwrap();
+        c.apply(Op::Insert { parent: ROOT_ID, child: 6, before: None }).unwrap();
+        let _ = c.commit();
+        assert_eq!(c.tree_revision(), 2);
+
+        let mut first = crate::EventPayload::Press(crate::PressEvent {
+            position: point(px(10.0), px(10.0)),
+            page_position: point(px(50.0), px(50.0)),
+            modifiers: crate::keymap::Modifiers::default(),
+            clicks: 1,
+        });
+        c.normalize_press_click_count(4, EventKind::Press, &mut first);
+        assert!(matches!(first, crate::EventPayload::Press(p) if p.clicks == 1));
+
+        // Second click hits freshly mounted node 6 at the same spot with OS clicks=1 -> promoted to 2!
+        let mut second = crate::EventPayload::Press(crate::PressEvent {
+            position: point(px(10.0), px(10.0)),
+            page_position: point(px(51.0), px(50.0)),
+            modifiers: crate::keymap::Modifiers::default(),
+            clicks: 1,
+        });
+        c.normalize_press_click_count(6, EventKind::Press, &mut second);
+        assert!(matches!(second, crate::EventPayload::Press(p) if p.clicks == 2));
+
+        // Descendant stopPropagation suppresses strict ancestor for the same EventKind.
+        c.apply(Op::Create { id: 8, tag: Tag::View }).unwrap();
+        c.apply(Op::Insert { parent: 4, child: 8, before: None }).unwrap();
+        let _ = c.commit();
+        c.note_propagation_stopped(8, EventKind::Press);
+        assert!(c.is_suppressed_by_descendant_stop(4, EventKind::Press));
+        assert!(!c.is_suppressed_by_descendant_stop(6, EventKind::Press));
+        assert!(!c.is_suppressed_by_descendant_stop(8, EventKind::Press));
+
+        // Atomic <Window> initial_placement populates OpenWindow.placement directly on creation.
+        let mut open = crate::desktop::OpenWindow::default();
+        open.options = crate::desktop::WindowOptions::new("inspector-float");
+        let restored = crate::desktop::WindowPlacement::new(
+            crate::desktop::WindowMode::Normal,
+            crate::geometry::rect(120.0, 90.0, 640.0, 480.0),
+        );
+        open.options.initial_placement = Some(restored);
+        c.apply(Op::Create { id: 10, tag: Tag::Modal }).unwrap();
+        c.apply(Op::Insert {
+            parent: ROOT_ID,
+            child: 10,
+            before: None,
+        })
+        .unwrap();
+        c.apply(Op::Command {
+            id: 10,
+            command: crate::Command::Desktop(Box::new(crate::desktop::DesktopCommand::OpenWindow(
+                Box::new(open),
+            ))),
+        })
+        .unwrap();
+        let win_batch = c.commit().expect("window open commit");
+        let opened_placement = win_batch.items.iter().find_map(|item| match item {
+            crate::mount::MountItem::Command {
+                id: 10,
+                command:
+                    crate::Command::Desktop(box_cmd),
+            } => match box_cmd.as_ref() {
+                crate::desktop::DesktopCommand::OpenWindow(o) => o.placement,
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(opened_placement, Some(restored));
     }
 }

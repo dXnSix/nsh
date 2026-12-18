@@ -62,6 +62,8 @@ pub struct NodeSource {
     pub line: u32,
     /// 1-based column, in characters.
     pub column: u32,
+    /// Per-instance `<Each>` iteration key path (e.g. `"row-2"`), if rendered inside `<Each>`.
+    pub instance_key: Option<String>,
 }
 
 /// An instance of a hot component that rendered a node.
@@ -108,6 +110,8 @@ struct Anchors {
 struct Instance {
     key: String,
     call_site: Option<Stamp>,
+    /// Per-instance `<Each>` key path active at the call site.
+    instance_key: Option<String>,
     /// The instance that rendered this one's use (0: none).
     parent: u32,
     /// The props object (owned).
@@ -162,6 +166,8 @@ pub(crate) struct DevSource {
     unwrap_symbol: Cell<JsValue>,
     /// Cached `globalThis.Proxy` constructor (owned).
     proxy_ctor: Cell<JsValue>,
+    /// Active `<Each>` iteration key stack (outermost to innermost).
+    each_keys: RefCell<Vec<String>>,
 }
 
 impl DevSource {
@@ -177,6 +183,7 @@ impl DevSource {
             unset_sentinel: Cell::new(UNDEFINED),
             unwrap_symbol: Cell::new(UNDEFINED),
             proxy_ctor: Cell::new(UNDEFINED),
+            each_keys: RefCell::default(),
         }
     }
 
@@ -283,6 +290,26 @@ pub(crate) unsafe extern "C" fn anchor(
     qjs::JS_NewFloat64(f64::from(id))
 }
 
+/// Pushes an `<Each>` row key onto the active per-instance dev ID stack.
+pub(crate) fn enter_each_key(cx: *mut JsContext, key: String) {
+    dev(cx).each_keys.borrow_mut().push(key);
+}
+
+/// Pops the innermost `<Each>` row key from the active per-instance dev ID stack.
+pub(crate) fn leave_each_key(cx: *mut JsContext) {
+    dev(cx).each_keys.borrow_mut().pop();
+}
+
+/// Returns the current `<Each>` iteration key path (`"k1/k2"`), or `None` outside `<Each>`.
+pub(crate) fn current_each_key(cx: *mut JsContext) -> Option<String> {
+    let keys = dev(cx).each_keys.borrow();
+    if keys.is_empty() {
+        None
+    } else {
+        Some(keys.join("/"))
+    }
+}
+
 /// Starts a component use written at `site`: pending until a host node
 /// takes it or the use returns. Returns what to restore (`None`: an
 /// unstamped use changes nothing).
@@ -361,12 +388,14 @@ pub(crate) fn begin_instance(cx: *mut JsContext, key: &str, props: JsValue) -> u
     }
     let id = d.last_instance.get() + 1;
     d.last_instance.set(id);
+    let inst_key = current_each_key(cx);
     d.instances.borrow_mut().insert(
         id,
         Instance {
             key: key.to_owned(),
             // Taken: the component's body is not at its use's site.
             call_site: d.pending.take(),
+            instance_key: inst_key,
             parent,
             // SAFETY: kept until the instance goes.
             props: unsafe { qjs::JS_DupValue(cx, props) },
@@ -389,7 +418,7 @@ pub(crate) fn end_instance(cx: *mut JsContext, id: u32) {
     }
 }
 
-fn resolve(cx: *mut JsContext, stamp: Stamp) -> Option<NodeSource> {
+fn resolve(cx: *mut JsContext, stamp: Stamp, instance_key: Option<String>) -> Option<NodeSource> {
     let anchors = dev(cx).anchors.borrow();
     let (module, anchor, base) = anchors.entries.get(stamp.anchor as usize)?;
     Some(NodeSource {
@@ -397,13 +426,16 @@ fn resolve(cx: *mut JsContext, stamp: Stamp) -> Option<NodeSource> {
         anchor: anchor.clone(),
         line: (i64::from(*base) + i64::from(stamp.delta)).max(1) as u32,
         column: stamp.column,
+        instance_key,
     })
 }
 
 /// Where node `id` was written; `None` for text nodes, nodes made natively
 /// and unknown ids.
 pub(crate) fn node_source(cx: *mut JsContext, id: NodeId) -> Option<NodeSource> {
-    resolve(cx, crate::dom::node_stamp(cx, id)?)
+    let stamp = crate::dom::node_stamp(cx, id)?;
+    let inst_key = crate::dom::node_instance_key(cx, id);
+    resolve(cx, stamp, inst_key)
 }
 
 /// The instances that rendered node `id`, innermost first.
@@ -415,14 +447,14 @@ pub(crate) fn node_instances(cx: *mut JsContext, id: NodeId) -> Vec<InstanceRef>
             .instances
             .borrow()
             .get(&next)
-            .map(|i| (i.key.clone(), i.call_site, i.parent));
-        let Some((key, site, parent)) = found else {
+            .map(|i| (i.key.clone(), i.call_site, i.instance_key.clone(), i.parent));
+        let Some((key, site, inst_key, parent)) = found else {
             break;
         };
         out.push(InstanceRef {
             id: next,
             key,
-            call_site: site.and_then(|s| resolve(cx, s)),
+            call_site: site.and_then(|s| resolve(cx, s, inst_key)),
         });
         next = parent;
     }
@@ -614,13 +646,39 @@ pub(crate) fn unregister_prop_override_hook(cx: *mut JsContext) {
 /// Formats `stamp` into the canonical `"<module>:<line>:<column>"` key used by
 /// `design.overrideJsProps`.
 fn resolve_key(cx: *mut JsContext, stamp: Stamp) -> Option<String> {
-    let src = resolve(cx, stamp)?;
+    let src = resolve(cx, stamp, None)?;
     Some(format!("{}:{}:{}", src.module, src.line, src.column))
+}
+
+/// Formats `(stamp, instance_key)` into `(optional per-instance key, shared stamp key)`.
+fn resolve_override_keys(
+    cx: *mut JsContext,
+    stamp: Stamp,
+    instance_key: Option<&str>,
+) -> Option<(Option<String>, String)> {
+    let stamp_key = resolve_key(cx, stamp)?;
+    let inst = instance_key
+        .filter(|k| !k.is_empty())
+        .map(|k| format!("{stamp_key}@{k}"));
+    Some((inst, stamp_key))
+}
+
+/// Extracts optional per-instance key string from `data[offset]`.
+fn instance_key_from_data(cx: *mut JsContext, data: *mut JsValue, offset: usize) -> Option<String> {
+    // SAFETY: caller created C function with `offset + 1` data slots.
+    let v = unsafe { *data.add(offset) };
+    // SAFETY: inline tag check.
+    if unsafe { qjs::JS_IsString(v) } {
+        crate::dom::string_arg(cx, v)
+    } else {
+        None
+    }
 }
 
 /// When an HMR update moves top-level statement anchor `anchor_id` to
 /// `new_line`, migrate any tracked prop-override entries whose `Stamp` uses
-/// that anchor so mounted components keep their live signal subscriptions.
+/// that anchor (including per-instance `@<key>` entries) so mounted components
+/// keep their live signal subscriptions.
 fn migrate_anchor_overrides(cx: *mut JsContext, anchor_id: u32, module: &str, new_line: u32) {
     let mut table = dev(cx).prop_overrides.borrow_mut();
     let moved_keys: Vec<(String, Stamp)> = table
@@ -632,7 +690,11 @@ fn migrate_anchor_overrides(cx: *mut JsContext, anchor_id: u32, module: &str, ne
         .collect();
     for (old_key, stamp) in moved_keys {
         let resolved_line = (i64::from(new_line) + i64::from(stamp.delta)).max(1) as u32;
-        let new_key = format!("{module}:{resolved_line}:{}", stamp.column);
+        let suffix = old_key.split_once('@').map(|(_, rest)| rest);
+        let new_key = match suffix {
+            Some(inst) => format!("{module}:{resolved_line}:{}@{inst}", stamp.column),
+            None => format!("{module}:{resolved_line}:{}", stamp.column),
+        };
         if new_key == old_key {
             continue;
         }
@@ -763,14 +825,77 @@ fn stamp_from_data(cx: *mut JsContext, data: *mut JsValue, offset: usize) -> Opt
     }
 }
 
-/// Reads `target[prop]` through the reactive prop-override signal map for `site`.
-/// Subscribes only the active reactive computation (if any) to `(site, prop)`
-/// so updating one prop re-evaluates only its direct readers with zero remount.
+/// Reads one override key's reactive signal for `prop_name`, subscribing when
+/// `tracking` is true. Returns `Some(owned_val)` if overridden, `None` if unset.
+unsafe fn read_override_key(
+    cx: *mut JsContext,
+    key: String,
+    site: Stamp,
+    prop_name: &str,
+    sentinel: JsValue,
+    tracking: bool,
+) -> Option<JsValue> {
+    let sig = {
+        let mut table = dev(cx).prop_overrides.borrow_mut();
+        if let Some(entry) = table.get_mut(&key) {
+            if let Some(slot) = entry.props.get(prop_name) {
+                Some(unsafe { qjs::JS_DupValue(cx, slot.signal) })
+            } else if tracking {
+                let s = crate::reactive::new_signal(cx, sentinel);
+                let dup = unsafe { qjs::JS_DupValue(cx, s) };
+                entry.props.insert(
+                    prop_name.to_owned(),
+                    PropSlot {
+                        signal: s,
+                        last_json: None,
+                    },
+                );
+                Some(dup)
+            } else {
+                None
+            }
+        } else if tracking {
+            let s = crate::reactive::new_signal(cx, sentinel);
+            let dup = unsafe { qjs::JS_DupValue(cx, s) };
+            let mut entry = StampOverrides {
+                stamp: Some(site),
+                live_proxies: 0,
+                props: FxHashMap::default(),
+            };
+            entry.props.insert(
+                prop_name.to_owned(),
+                PropSlot {
+                    signal: s,
+                    last_json: None,
+                },
+            );
+            table.insert(key, entry);
+            Some(dup)
+        } else {
+            None
+        }
+    };
+    if let Some(sig) = sig {
+        let current = crate::reactive::read_signal(cx, sig);
+        unsafe { qjs::JS_FreeValue(cx, sig) };
+        if let Some(val) = current {
+            if !unsafe { qjs::JS_IsStrictEqual(cx, val, sentinel) } {
+                return Some(val);
+            }
+            unsafe { qjs::JS_FreeValue(cx, val) };
+        }
+    }
+    None
+}
+
+/// Reads `target[prop]` through the reactive prop-override signal map for `site`
+/// (preferring per-instance overrides `<stamp>@<instance_key>` over shared `<stamp>`).
 fn read_prop_with_override(
     cx: *mut JsContext,
     target: JsValue,
     prop: JsValue,
     site: Stamp,
+    instance_key: Option<&str>,
 ) -> JsValue {
     // SAFETY: inline checks and owned value management.
     unsafe {
@@ -791,60 +916,19 @@ fn read_prop_with_override(
             return qjs::JS_EXCEPTION;
         };
         if prop_name != "ref"
-            && let Some(stamp_key) = resolve_key(cx, site)
+            && let Some((inst_key, stamp_key)) = resolve_override_keys(cx, site, instance_key)
         {
             let sentinel = unset_sentinel(cx);
             let tracking = crate::reactive::is_tracking(cx);
-            // Short borrow: look up or lazily create the per-(stamp, prop) signal.
-            let sig = {
-                let mut table = dev(cx).prop_overrides.borrow_mut();
-                if let Some(entry) = table.get_mut(&stamp_key) {
-                    if let Some(slot) = entry.props.get(&prop_name) {
-                        Some(qjs::JS_DupValue(cx, slot.signal))
-                    } else if tracking {
-                        let s = crate::reactive::new_signal(cx, sentinel);
-                        let dup = qjs::JS_DupValue(cx, s);
-                        entry.props.insert(
-                            prop_name,
-                            PropSlot {
-                                signal: s,
-                                last_json: None,
-                            },
-                        );
-                        Some(dup)
-                    } else {
-                        None
-                    }
-                } else if tracking {
-                    let s = crate::reactive::new_signal(cx, sentinel);
-                    let dup = qjs::JS_DupValue(cx, s);
-                    let mut entry = StampOverrides {
-                        stamp: Some(site),
-                        live_proxies: 0,
-                        props: FxHashMap::default(),
-                    };
-                    entry.props.insert(
-                        prop_name,
-                        PropSlot {
-                            signal: s,
-                            last_json: None,
-                        },
-                    );
-                    table.insert(stamp_key, entry);
-                    Some(dup)
-                } else {
-                    None
-                }
-            };
-            if let Some(sig) = sig {
-                let current = crate::reactive::read_signal(cx, sig);
-                qjs::JS_FreeValue(cx, sig);
-                if let Some(val) = current {
-                    if !qjs::JS_IsStrictEqual(cx, val, sentinel) {
-                        return val;
-                    }
-                    qjs::JS_FreeValue(cx, val);
-                }
+            if let Some(ik) = inst_key
+                && let Some(val) = read_override_key(cx, ik, site, &prop_name, sentinel, tracking)
+            {
+                return val;
+            }
+            if let Some(val) =
+                read_override_key(cx, stamp_key, site, &prop_name, sentinel, tracking)
+            {
+                return val;
             }
         }
         let atom = qjs::JS_ValueToAtom(cx, prop);
@@ -857,14 +941,26 @@ fn read_prop_with_override(
     }
 }
 
-/// Whether `prop_name` currently has an active override under `site`.
-fn has_active_override(cx: *mut JsContext, site: Stamp, prop_name: &str) -> bool {
-    let Some(stamp_key) = resolve_key(cx, site) else {
+/// Whether `prop_name` currently has an active override under `site` (instance or stamp).
+fn has_active_override(
+    cx: *mut JsContext,
+    site: Stamp,
+    instance_key: Option<&str>,
+    prop_name: &str,
+) -> bool {
+    let Some((inst_key, stamp_key)) = resolve_override_keys(cx, site, instance_key) else {
         return false;
     };
-    dev(cx)
-        .prop_overrides
-        .borrow()
+    let table = dev(cx).prop_overrides.borrow();
+    if let Some(ik) = inst_key
+        && table
+            .get(&ik)
+            .and_then(|e| e.props.get(prop_name))
+            .is_some_and(|slot| slot.last_json.is_some())
+    {
+        return true;
+    }
+    table
         .get(&stamp_key)
         .and_then(|e| e.props.get(prop_name))
         .is_some_and(|slot| slot.last_json.is_some())
@@ -893,7 +989,8 @@ unsafe extern "C" fn proxy_get(
             return val;
         }
     };
-    read_prop_with_override(cx, target, prop, site)
+    let inst_key = instance_key_from_data(cx, data, 3);
+    read_prop_with_override(cx, target, prop, site, inst_key.as_deref())
 }
 
 /// Proxy `has(target, prop)` trap.
@@ -913,7 +1010,12 @@ unsafe extern "C" fn proxy_has(
             && let Some(site) = stamp_from_data(cx, data, 0)
             && let Some(name) = crate::dom::string_arg(cx, prop)
             && name != "ref"
-            && has_active_override(cx, site, &name)
+            && has_active_override(
+                cx,
+                site,
+                instance_key_from_data(cx, data, 3).as_deref(),
+                &name,
+            )
         {
             return qjs::JS_TRUE;
         }
@@ -975,21 +1077,26 @@ unsafe extern "C" fn proxy_own_keys(
         qjs::JS_FreePropertyEnum(cx, tab, len);
 
         if let Some(site) = stamp_from_data(cx, data, 0)
-            && let Some(stamp_key) = resolve_key(cx, site)
+            && let Some((inst_key, stamp_key)) = resolve_override_keys(
+                cx,
+                site,
+                instance_key_from_data(cx, data, 3).as_deref(),
+            )
         {
-            let extras: Vec<String> = dev(cx)
-                .prop_overrides
-                .borrow()
-                .get(&stamp_key)
-                .map(|entry| {
-                    entry
-                        .props
-                        .iter()
-                        .filter(|(k, slot)| slot.last_json.is_some() && !seen.contains(*k))
-                        .map(|(k, _)| k.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let extras: Vec<String> = {
+                let table = dev(cx).prop_overrides.borrow();
+                let mut out = Vec::new();
+                for k in inst_key.iter().chain(std::iter::once(&stamp_key)) {
+                    if let Some(entry) = table.get(k) {
+                        for (prop, slot) in &entry.props {
+                            if slot.last_json.is_some() && seen.insert(prop.clone()) {
+                                out.push(prop.clone());
+                            }
+                        }
+                    }
+                }
+                out
+            };
             for key in extras {
                 let s = qjs::JS_NewStringLen(cx, key.as_ptr().cast(), key.len() as _);
                 qjs::JS_DefinePropertyValueUint32(
@@ -1016,12 +1123,13 @@ unsafe extern "C" fn copied_prop_getter(
     _magic: std::ffi::c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: 5 data slots: `[target, prop, anchor, delta, column]`.
+    // SAFETY: 6 data slots: `[target, prop, anchor, delta, column, instance_key]`.
     let (target, prop) = unsafe { (*data, *data.add(1)) };
     let Some(site) = stamp_from_data(cx, data, 2) else {
         return UNDEFINED;
     };
-    read_prop_with_override(cx, target, prop, site)
+    let inst_key = instance_key_from_data(cx, data, 5);
+    read_prop_with_override(cx, target, prop, site, inst_key.as_deref())
 }
 
 /// Converts a QuickJS `JSPropertyDescriptor` into a JS descriptor object (consuming its fields).
@@ -1122,7 +1230,9 @@ unsafe extern "C" fn proxy_get_own_property_descriptor(
                 UNDEFINED
             };
         }
-        let overridden = has_active_override(cx, site, &name);
+        let inst_val = *data.add(3);
+        let inst_key = instance_key_from_data(cx, data, 3);
+        let overridden = has_active_override(cx, site, inst_key.as_deref(), &name);
         if has_target == 0 && (!overridden || qjs::JS_IsExtensible(cx, target) != 1) {
             return UNDEFINED;
         }
@@ -1141,9 +1251,10 @@ unsafe extern "C" fn proxy_get_own_property_descriptor(
             qjs::JS_NewFloat64(f64::from(site.anchor)),
             qjs::JS_NewFloat64(f64::from(site.delta)),
             qjs::JS_NewFloat64(f64::from(site.column)),
+            inst_val,
         ];
         let getter =
-            qjs::JS_NewCFunctionData(cx, Some(copied_prop_getter), 0, 0, 5, gdata.as_mut_ptr());
+            qjs::JS_NewCFunctionData(cx, Some(copied_prop_getter), 0, 0, 6, gdata.as_mut_ptr());
         let obj = qjs::JS_NewObject(cx);
         qjs::JS_SetPropertyStr(cx, obj, c"get".as_ptr(), getter);
         qjs::JS_SetPropertyStr(
@@ -1174,20 +1285,23 @@ unsafe extern "C" fn release_prop_override_proxy(
     let Some(site) = stamp_from_data(cx, data, 0) else {
         return UNDEFINED;
     };
-    let Some(stamp_key) = resolve_key(cx, site) else {
+    let inst_key = instance_key_from_data(cx, data, 3);
+    let Some((inst_id, stamp_key)) = resolve_override_keys(cx, site, inst_key.as_deref()) else {
         return UNDEFINED;
     };
     let mut table = dev(cx).prop_overrides.borrow_mut();
-    let remove = if let Some(entry) = table.get_mut(&stamp_key) {
-        entry.live_proxies = entry.live_proxies.saturating_sub(1);
-        entry.live_proxies == 0 && entry.all_unset()
-    } else {
-        false
-    };
-    if remove && let Some(entry) = table.remove(&stamp_key) {
-        for (_, slot) in entry.props {
-            // SAFETY: signal value owned by the table.
-            unsafe { qjs::JS_FreeValue(cx, slot.signal) };
+    for key in inst_id.into_iter().chain(std::iter::once(stamp_key)) {
+        let remove = if let Some(entry) = table.get_mut(&key) {
+            entry.live_proxies = entry.live_proxies.saturating_sub(1);
+            entry.live_proxies == 0 && entry.all_unset()
+        } else {
+            false
+        };
+        if remove && let Some(entry) = table.remove(&key) {
+            for (_, slot) in entry.props {
+                // SAFETY: signal value owned by the table.
+                unsafe { qjs::JS_FreeValue(cx, slot.signal) };
+            }
         }
     }
     UNDEFINED
@@ -1195,8 +1309,9 @@ unsafe extern "C" fn release_prop_override_proxy(
 
 /// `propOverride(props, anchor, lineDelta, column)` (`__nsh_prop_override` in
 /// hot/dev bundles): wraps a stamped component's props object in a lightweight
-/// reactive Proxy that delegates each property read to the stamp's override
-/// signal map before falling back to the authored prop.
+/// reactive Proxy that delegates each property read to the per-instance
+/// (`<stamp>@<eachKey>`) and stamp override signal maps before falling back to
+/// the authored prop.
 pub(crate) unsafe extern "C" fn prop_override(
     cx: *mut JsContext,
     _this: JsValue,
@@ -1211,7 +1326,8 @@ pub(crate) unsafe extern "C" fn prop_override(
     let Some(site) = stamp_args(cx, argc, argv, 1) else {
         return unsafe { qjs::JS_DupValue(cx, raw_props) };
     };
-    let Some(stamp_key) = resolve_key(cx, site) else {
+    let inst_key = current_each_key(cx);
+    let Some((inst_id, stamp_key)) = resolve_override_keys(cx, site, inst_key.as_deref()) else {
         return unsafe { qjs::JS_DupValue(cx, raw_props) };
     };
     // Ensure unwrap symbol is initialized before `read_props` runs.
@@ -1219,25 +1335,33 @@ pub(crate) unsafe extern "C" fn prop_override(
 
     {
         let mut table = dev(cx).prop_overrides.borrow_mut();
-        let entry = table.entry(stamp_key).or_default();
-        entry.stamp = Some(site);
-        entry.live_proxies += 1;
+        for key in inst_id.into_iter().chain(std::iter::once(stamp_key)) {
+            let entry = table.entry(key).or_default();
+            entry.stamp = Some(site);
+            entry.live_proxies += 1;
+        }
     }
 
+    // SAFETY: creates optional JS string for `inst_key`, freed after CFunctionData copies it.
+    let inst_val = match inst_key {
+        Some(ref k) => unsafe { qjs::JS_NewStringLen(cx, k.as_ptr().cast(), k.len() as _) },
+        None => UNDEFINED,
+    };
     let mut sdata = [
         qjs::JS_NewFloat64(f64::from(site.anchor)),
         qjs::JS_NewFloat64(f64::from(site.delta)),
         qjs::JS_NewFloat64(f64::from(site.column)),
+        inst_val,
     ];
     if crate::reactive::has_owner(cx) {
-        // SAFETY: `sdata` holds plain numbers; owner takes the cleanup function.
+        // SAFETY: `sdata` holds plain numbers + optional string; owner takes the cleanup function.
         let cleanup = unsafe {
             qjs::JS_NewCFunctionData(
                 cx,
                 Some(release_prop_override_proxy),
                 0,
                 0,
-                3,
+                4,
                 sdata.as_mut_ptr(),
             )
         };
@@ -1245,7 +1369,7 @@ pub(crate) unsafe extern "C" fn prop_override(
     }
 
     let ctor = proxy_ctor(cx);
-    // SAFETY: constructs `new Proxy(raw_props, handler)` and frees the temporary handler.
+    // SAFETY: constructs `new Proxy(raw_props, handler)` and frees the temporary handler & string.
     unsafe {
         let handler = qjs::JS_NewObject(cx);
         let traps: [(&std::ffi::CStr, qjs::JSCFunctionData, std::ffi::c_int); 4] = [
@@ -1259,9 +1383,10 @@ pub(crate) unsafe extern "C" fn prop_override(
             ),
         ];
         for (name, func, length) in traps {
-            let f = qjs::JS_NewCFunctionData(cx, func, length, 0, 3, sdata.as_mut_ptr());
+            let f = qjs::JS_NewCFunctionData(cx, func, length, 0, 4, sdata.as_mut_ptr());
             qjs::JS_SetPropertyStr(cx, handler, name.as_ptr(), f);
         }
+        qjs::JS_FreeValue(cx, inst_val);
         let mut ctor_args = [raw_props, handler];
         let proxy = qjs::JS_CallConstructor(cx, ctor, 2, ctor_args.as_mut_ptr());
         qjs::JS_FreeValue(cx, handler);
@@ -1401,6 +1526,7 @@ mod stamp_tests {
             anchor: anchor.to_owned(),
             line,
             column,
+            instance_key: None,
         })
     }
 
@@ -1564,6 +1690,7 @@ mod instance_tests {
             anchor: "App".to_owned(),
             line,
             column,
+            instance_key: None,
         })
     }
 
@@ -1699,6 +1826,7 @@ mod instance_tests {
                 anchor: "Rows".to_owned(),
                 line,
                 column: 5,
+                instance_key: None,
             })
         };
         assert_eq!(lists.len(), 3);
@@ -1760,10 +1888,20 @@ mod instance_tests {
                 anchor: "App".to_owned(),
                 line,
                 column,
+                instance_key: None,
             })
         };
         assert_eq!(host.node_source(made(nsh_core::Tag::Stack)), site(3, 5));
-        assert_eq!(host.node_source(made(nsh_core::Tag::Screen)), site(4, 9));
+        assert_eq!(
+            host.node_source(made(nsh_core::Tag::Screen)),
+            Some(NodeSource {
+                module: "main".to_owned(),
+                anchor: "App".to_owned(),
+                line: 4,
+                column: 9,
+                instance_key: Some("0".to_owned()),
+            })
+        );
         assert_eq!(host.node_source(made(nsh_core::Tag::Native)), site(5, 5));
         assert_eq!(host.node_source(made(nsh_core::Tag::Modal)), site(6, 5));
     }
@@ -2020,5 +2158,86 @@ mod prop_override_tests {
         );
         let remaining = host.with_raw(|cx| super::dev(cx).prop_overrides.borrow().len());
         assert_eq!(remaining, 0, "unmounted cleared stamp should be reclaimed");
+    }
+
+    #[test]
+    fn per_instance_each_dev_ids_isolate_prop_overrides_from_siblings() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import "nsh:hot";
+            import { mount } from "nsh";
+            import { design } from "nsh/design";
+            import {
+                element, insert, anchor, component, each, propOverride as __nsh_prop_override
+            } from "nsh:rt";
+            globalThis.design = design;
+            globalThis.reads = { a: 0, b: 0 };
+
+            const run = () => {
+                const a0 = anchor("src/List.tsx", "List", 10);
+                const Card = __nsh_hot.component("src/List.tsx", "Card", (props) => {
+                    const box = element("view", a0, 1, 4);
+                    const lbl = element("text", a0, 2, 6);
+                    insert(lbl, () => {
+                        globalThis.reads[props.id] = (globalThis.reads[props.id] || 0) + 1;
+                        return props.title;
+                    });
+                    insert(box, lbl);
+                    globalThis["node_" + props.id] = box;
+                    return box;
+                }, "card");
+                const App = __nsh_hot.component("src/List.tsx", "App", () => {
+                    const root = element("view", a0, 0, 2);
+                    insert(root, each(
+                        () => [{ id: "a", title: "Alpha" }, { id: "b", title: "Beta" }],
+                        (item) => component(
+                            Card,
+                            __nsh_prop_override(
+                                { get id() { return item().id; }, get title() { return item().title; } },
+                                a0,
+                                5,
+                                8,
+                            ),
+                            a0,
+                            5,
+                            8,
+                        ),
+                        (item) => item.id,
+                    ));
+                    return root;
+                }, "app");
+                mount(App);
+            };
+            __nsh_hot.define("main", run, false);
+            __nsh_hot.start("main", {});
+            "#,
+        )
+        .unwrap();
+
+        let node_a = global_node(&host, "node_a").unwrap();
+        let node_b = global_node(&host, "node_b").unwrap();
+        let src_a = host.node_source(node_a).expect("node a stamped");
+        let src_b = host.node_source(node_b).expect("node b stamped");
+        assert_eq!(src_a.instance_key.as_deref(), Some("a"));
+        assert_eq!(src_b.instance_key.as_deref(), Some("b"));
+
+        let _ = text_ops(&host);
+        assert!(host.eval_script("ra0", "(globalThis.__ra0 = globalThis.reads.a, globalThis.__ra0 >= 1)").unwrap());
+        // Override ONLY instance `@b` (NOT sibling `@a`!).
+        assert!(
+            host.eval_script(
+                "ov_b",
+                r#"design.overrideJsProps("src/List.tsx:15:8@b", { title: "Beta Edited" }) === true"#
+            )
+            .unwrap()
+        );
+        let ops = text_ops(&host);
+        assert!(ops.contains(&"Beta Edited".to_owned()), "{ops:?}");
+        assert!(!ops.contains(&"Alpha".to_owned()), "{ops:?}");
+        assert!(
+            host.eval_script("ra1", "globalThis.reads.a === globalThis.__ra0").unwrap(),
+            "sibling instance @a must NOT re-evaluate when @b is overridden"
+        );
     }
 }

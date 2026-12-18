@@ -1074,6 +1074,7 @@ pub(crate) fn build(
     entry: &Path,
     out: &Path,
     release: bool,
+    bytecode_only: bool,
     split: bool,
     context: &BuildContext,
 ) -> anyhow::Result<()> {
@@ -1085,23 +1086,38 @@ pub(crate) fn build(
     };
     fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
     let map = built.source_map.as_deref().unwrap_or_default();
-    let mut files = vec![
-        ("bundle.js".to_owned(), built.code.as_bytes()),
-        ("bundle.js.map".to_owned(), map.as_bytes()),
-        ("bundle.nshc".to_owned(), &built.bytecode[..]),
-    ];
+    let mut files: Vec<(String, &[u8])> = Vec::new();
+    let mut remove_stale: Vec<String> = Vec::new();
     if built.rust_root {
         // No bundle; one left from a TSX entry would not be this app.
-        for (name, _) in files.drain(..) {
-            let _ = fs::remove_file(out.join(name));
-        }
+        remove_stale.extend([
+            "bundle.js".to_owned(),
+            "bundle.js.map".to_owned(),
+            "bundle.nshc".to_owned(),
+        ]);
+    } else if bytecode_only {
+        files.push(("bundle.nshc".to_owned(), &built.bytecode[..]));
+        remove_stale.extend(["bundle.js".to_owned(), "bundle.js.map".to_owned()]);
+    } else {
+        files.push(("bundle.js".to_owned(), built.code.as_bytes()));
+        files.push(("bundle.js.map".to_owned(), map.as_bytes()));
+        files.push(("bundle.nshc".to_owned(), &built.bytecode[..]));
     }
     for chunk in &built.chunks {
         let stem = chunk.id.strip_suffix(".js").unwrap_or(&chunk.id);
         let map = chunk.source_map.as_deref().unwrap_or_default();
-        files.push((chunk.id.clone(), chunk.code.as_bytes()));
-        files.push((format!("{}.map", chunk.id), map.as_bytes()));
-        files.push((format!("{stem}.nshc"), &chunk.bytecode[..]));
+        if bytecode_only {
+            files.push((format!("{stem}.nshc"), &chunk.bytecode[..]));
+            remove_stale.push(chunk.id.clone());
+            remove_stale.push(format!("{}.map", chunk.id));
+        } else {
+            files.push((chunk.id.clone(), chunk.code.as_bytes()));
+            files.push((format!("{}.map", chunk.id), map.as_bytes()));
+            files.push((format!("{stem}.nshc"), &chunk.bytecode[..]));
+        }
+    }
+    for name in remove_stale {
+        let _ = fs::remove_file(out.join(name));
     }
     for (name, bytes) in files {
         let path = out.join(name);
@@ -1677,7 +1693,7 @@ tags = ["theme", "tinto"]
         .unwrap();
 
         // 1. `build::build` writes `@tinto-theme/...` files and expanded concrete `assets.toml`.
-        super::build(&entry, &out, false, false, &BuildContext::new()).unwrap();
+        super::build(&entry, &out, false, false, false, &BuildContext::new()).unwrap();
         assert!(
             out.join("assets/@tinto-theme/themes/tinto/tinto.resolver.json")
                 .is_file()
@@ -1789,6 +1805,46 @@ tags = ["theme", "tinto"]
         assert!(
             manifest_text.contains("\"themes/tinto/tinto.resolver.json\""),
             "{manifest_text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_release_bytecode_only_omits_js_and_maps() {
+        let root = std::env::temp_dir().join(format!(
+            "nsh-cli-bytecode-only-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let out = root.join("dist");
+        std::fs::create_dir_all(&out).unwrap();
+        let entry = root.join("App.tsx");
+        std::fs::write(
+            &entry,
+            r#"import { View, Text, mount } from "nsh";
+            mount(() => <View><Text>ok</Text></View>);"#,
+        )
+        .unwrap();
+        // Pre-populate stale bundle.js and bundle.js.map to verify cleanup too.
+        std::fs::write(out.join("bundle.js"), "stale").unwrap();
+        std::fs::write(out.join("bundle.js.map"), "stale-map").unwrap();
+
+        super::build(
+            &entry,
+            &out,
+            true,
+            true,
+            false,
+            &super::BuildContext::new(),
+        )
+        .unwrap();
+        assert!(out.join("bundle.nshc").is_file(), "bundle.nshc must exist");
+        assert!(out.join("app.json").is_file(), "app.json must exist");
+        assert!(!out.join("bundle.js").exists(), "bundle.js must be omitted/removed");
+        assert!(
+            !out.join("bundle.js.map").exists(),
+            "bundle.js.map must be omitted/removed"
         );
 
         let _ = std::fs::remove_dir_all(&root);

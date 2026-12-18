@@ -141,7 +141,8 @@ pub use crate::{
     app_dirs::{cache_dir, data_dir},
     color::{Hsla, Rgba},
     core::{
-        ApplyError, CommitPhases, Core, ListBind, ListScrollPosition, MAX_TREE_DEPTH, Measurement,
+        ApplyError, CommitPhases, Core, GridItemPlacement, GridTrackGeometry, ListBind,
+        ListScrollPosition, MAX_TREE_DEPTH, Measurement, TreeRevisionListener,
         WorkCounts, set_part_requester,
     },
     effects::{

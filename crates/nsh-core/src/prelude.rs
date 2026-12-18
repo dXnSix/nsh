@@ -132,6 +132,8 @@ pub use crate::element::{
     List,
     ListAlignment,
     ListLayout,
+    GridItemPlacement,
+    GridTrackGeometry,
     ListScrollPosition,
     ListViewport,
     Listener,

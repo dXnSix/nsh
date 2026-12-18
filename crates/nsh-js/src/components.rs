@@ -370,6 +370,12 @@ pub(crate) fn measure_scroll_position(cx: *mut JsContext, id: u32) -> JsValue {
     measure_with(cx, id, |call| Command::MeasureScrollPosition { call })
 }
 
+/// `ref.measureGridTracks()`: a promise of the computed CSS Grid track sizes,
+/// gutters, edge coordinates, and item placements from Taffy (`Command::MeasureGridTracks`).
+pub(crate) fn measure_grid_tracks(cx: *mut JsContext, id: u32) -> JsValue {
+    measure_with(cx, id, |call| Command::MeasureGridTracks { call })
+}
+
 /// A promise of the core's answer to `command` (for a new call) on node
 /// `id`.
 fn measure_with(cx: *mut JsContext, id: u32, command: impl FnOnce(u32) -> Command) -> JsValue {

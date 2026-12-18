@@ -615,6 +615,164 @@ pub fn report_with_viewport_and_popups(windows: &[ReportedWindowWithPopups<'_>])
     }
 }
 
+/// Explicit embedding role of a native foreign surface hosted by a design tool.
+///
+/// Replaces platform-specific title string signaling (such as Linux Wayland
+/// `"nsh-design-offscreen:<tag>"`) with a typed, cross-platform protocol field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignSurfaceRole {
+    /// Passive / offscreen capture surface (buffers may be discarded when idle).
+    Offscreen,
+    /// Interactive live-composited surface presented in the host canvas.
+    InteractiveLive,
+}
+
+impl ForeignSurfaceRole {
+    /// Wire string representation (`"offscreen"` or `"interactiveLive"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Offscreen => "offscreen",
+            Self::InteractiveLive => "interactiveLive",
+        }
+    }
+
+    /// Parses a wire string representation into a [`ForeignSurfaceRole`].
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "offscreen" => Some(Self::Offscreen),
+            "interactiveLive" => Some(Self::InteractiveLive),
+            _ => None,
+        }
+    }
+}
+
+/// Typed frame-ready notification emitted by a foreign surface once a newly
+/// committed frame has been presented to the OS compositor, retiring
+/// platform-specific settle nudges (`probe_tick`, `LIVE_LATCH`).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ForeignSurfaceFrameReady {
+    /// Window / surface identifier (`"mounted"`, `"picture:0"`, ...).
+    pub id: String,
+    /// Active role of the surface when the frame presented.
+    pub role: ForeignSurfaceRole,
+    /// Monotonic frame sequence number for this surface.
+    pub frame_seq: u64,
+    /// Content size in points.
+    pub size: crate::geometry::Size<Points>,
+    /// Backing pixel scale.
+    pub scale: f32,
+}
+
+impl ForeignSurfaceFrameReady {
+    /// Creates a new frame-ready payload.
+    pub fn new(
+        id: impl Into<String>,
+        role: ForeignSurfaceRole,
+        frame_seq: u64,
+        size: crate::geometry::Size<Points>,
+        scale: f32,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            role,
+            frame_seq,
+            size,
+            scale,
+        }
+    }
+}
+
+/// Full typed foreign-surface descriptor reported over the design link.
+#[derive(Debug, Clone)]
+pub struct ReportedForeignSurface<'a> {
+    /// Underlying design window geometry and platform handle.
+    pub window: &'a DesignWindow,
+    /// Explicit embedding role (`Offscreen` vs `InteractiveLive`).
+    pub role: ForeignSurfaceRole,
+    /// Monotonic frame sequence number last presented on this surface.
+    pub frame_seq: u64,
+    /// Optional platform-specific numeric handle fields.
+    pub extra: &'a [(&'static str, u64)],
+    /// Optional cropped/scaled live viewport slice.
+    pub viewport: Option<DesignViewport>,
+    /// Open `beyond_root` overlay popup surfaces anchored to this window.
+    pub popups: &'a [DesignPopup],
+}
+
+/// Builds the JSON line for a typed surface role transition.
+pub fn surface_role_line(id: &str, role: ForeignSurfaceRole) -> JsonValue {
+    serde_json::json!({
+        "surfaceRole": {
+            "id": id,
+            "role": role.as_str(),
+        }
+    })
+}
+
+/// Emits a typed surface role transition over the active design link.
+pub fn report_surface_role(id: &str, role: ForeignSurfaceRole) {
+    send_line(&surface_role_line(id, role));
+}
+
+/// Parses an inbound `{"surfaceRole":{"id":...,"role":...}}` message.
+pub fn parse_surface_role_message(msg: &JsonValue) -> Option<(String, ForeignSurfaceRole)> {
+    let inner = msg.get("surfaceRole")?;
+    let id = inner.get("id")?.as_str()?.to_owned();
+    let role = ForeignSurfaceRole::parse(inner.get("role")?.as_str()?)?;
+    Some((id, role))
+}
+
+/// Builds the JSON line for a typed frame-ready signal.
+pub fn frame_ready_line(frame: &ForeignSurfaceFrameReady) -> JsonValue {
+    serde_json::json!({
+        "frameReady": {
+            "id": frame.id,
+            "role": frame.role.as_str(),
+            "frameSeq": frame.frame_seq,
+            "width": frame.size.width.0,
+            "height": frame.size.height.0,
+            "scale": frame.scale,
+        }
+    })
+}
+
+/// Emits a typed frame-ready signal over the active design link.
+pub fn report_frame_ready(frame: &ForeignSurfaceFrameReady) {
+    send_line(&frame_ready_line(frame));
+}
+
+/// Builds the JSON line for a [`ReportedForeignSurface`], embedding typed
+/// `role` and `frameSeq` fields alongside the native surface handles.
+pub fn foreign_surface_line(surface: &ReportedForeignSurface<'_>) -> JsonValue {
+    let mut line = surface_line(
+        surface.window,
+        surface.extra,
+        surface.viewport,
+        surface.popups,
+    );
+    if let Some(obj) = line.get_mut("surface").and_then(JsonValue::as_object_mut) {
+        obj.insert("role".into(), JsonValue::String(surface.role.as_str().into()));
+        obj.insert("frameSeq".into(), surface.frame_seq.into());
+    }
+    line
+}
+
+/// Emits typed foreign-surface descriptors over the active design link.
+pub fn report_foreign_surfaces(surfaces: &[ReportedForeignSurface<'_>]) {
+    for surface in surfaces {
+        send_line(&foreign_surface_line(surface));
+    }
+}
+
+/// Emits a push notification whenever `Core::tree_revision()` advances on
+/// commit, retiring 100 ms full-tree DevTools polling.
+pub fn report_tree_revision(revision: u64) {
+    send_line(&serde_json::json!({
+        "treeRevision": { "revision": revision }
+    }));
+}
+
 /// The `code`s [`settled`] and [`picture`] reject with. Tools branch on
 /// them; the messages are for people and may change.
 pub mod codes {
@@ -2705,7 +2863,11 @@ pub(crate) mod layers {
                     let wanted = facts
                         .get(&node.id)
                         .and_then(|f| f.source.as_ref())
-                        .and_then(|source| s.wanted.get(&key(source)))
+                        .and_then(|source| {
+                            s.wanted
+                                .get(&source.instance_id())
+                                .or_else(|| s.wanted.get(&key(source)))
+                        })
                         .cloned();
                     // A node made again has none, whatever was put on the
                     // node that had its id.
@@ -2808,8 +2970,9 @@ pub(crate) mod layers {
                     "width": finite(node.frame.size.width),
                     "height": finite(node.frame.size.height),
                     "source": source.map(stamp),
+                    "devId": source.map(DevSource::instance_id),
                     "hidden": node.flags.hidden || node.flags.culled,
-                    "overridden": source.is_some_and(|s| wanted.contains(&key(s))),
+                    "overridden": source.is_some_and(|s| wanted.contains(&s.instance_id()) || wanted.contains(&key(s))),
                     "slot": node.given.as_ref().and_then(|g| g.slot.as_deref()),
                     "place": node.place.as_ref().map(|p| &*p.name),
                 });
@@ -2831,7 +2994,12 @@ pub(crate) mod layers {
         }
 
         fn stamp(source: &DevSource) -> Value {
-            json!({ "module": source.module, "line": source.line, "column": source.column })
+            let mut obj =
+                json!({ "module": source.module, "line": source.line, "column": source.column });
+            if let Some(instance_key) = &source.instance_key {
+                obj["instanceKey"] = Value::String(instance_key.clone());
+            }
+            obj
         }
 
         /// `view` as `View`, `text-input` as `Text input`.
@@ -3032,6 +3200,7 @@ pub(crate) mod layers {
                                                 anchor: "Card".to_owned(),
                                                 line: 4,
                                                 column: 3,
+                                                instance_key: None,
                                             }),
                                             instances: Vec::new(),
                                         },
@@ -3087,6 +3256,7 @@ pub(crate) mod layers {
                                                 anchor: "Card".to_owned(),
                                                 line: 4,
                                                 column: 3,
+                                                instance_key: None,
                                             }),
                                             instances: Vec::new(),
                                         },
@@ -4188,5 +4358,73 @@ mod format_tests {
         tracker.record_batch([], global);
         assert_eq!(tracker.applied(WIN_A), a0 + 1);
         assert_eq!(tracker.applied(WIN_B), b0 + 2);
+    }
+
+    #[test]
+    fn typed_foreign_surface_role_frame_ready_and_dev_id_protocol() {
+        assert_eq!(ForeignSurfaceRole::Offscreen.as_str(), "offscreen");
+        assert_eq!(
+            ForeignSurfaceRole::InteractiveLive.as_str(),
+            "interactiveLive"
+        );
+        assert_eq!(
+            ForeignSurfaceRole::parse("offscreen"),
+            Some(ForeignSurfaceRole::Offscreen)
+        );
+        assert_eq!(
+            ForeignSurfaceRole::parse("interactiveLive"),
+            Some(ForeignSurfaceRole::InteractiveLive)
+        );
+        assert_eq!(ForeignSurfaceRole::parse("unknown"), None);
+
+        let role_msg = surface_role_line("mounted", ForeignSurfaceRole::InteractiveLive);
+        assert_eq!(
+            parse_surface_role_message(&role_msg),
+            Some(("mounted".to_owned(), ForeignSurfaceRole::InteractiveLive))
+        );
+
+        let ready = ForeignSurfaceFrameReady::new(
+            "mounted",
+            ForeignSurfaceRole::InteractiveLive,
+            42,
+            crate::geometry::size_pt(800.0, 600.0),
+            2.0,
+        );
+        let ready_json = frame_ready_line(&ready);
+        assert_eq!(ready_json["frameReady"]["id"], "mounted");
+        assert_eq!(ready_json["frameReady"]["role"], "interactiveLive");
+        assert_eq!(ready_json["frameReady"]["frameSeq"], 42);
+
+        let win = DesignWindow {
+            id: "mounted".into(),
+            handle: ("context", 77),
+            size: crate::geometry::size_pt(800.0, 600.0),
+            scale: 2.0,
+        };
+        let reported = ReportedForeignSurface {
+            window: &win,
+            role: ForeignSurfaceRole::Offscreen,
+            frame_seq: 7,
+            extra: &[],
+            viewport: None,
+            popups: &[],
+        };
+        let line = foreign_surface_line(&reported);
+        assert_eq!(line["surface"]["role"], "offscreen");
+        assert_eq!(line["surface"]["frameSeq"], 7);
+        assert_eq!(line["surface"]["context"], 77);
+
+        #[cfg(feature = "inspect")]
+        {
+            let src = crate::inspect::DevSource {
+                module: "src/List.tsx".into(),
+                anchor: "List".into(),
+                line: 14,
+                column: 6,
+                instance_key: Some("row-3".into()),
+            };
+            assert_eq!(src.stamp_key(), "src/List.tsx:14:6");
+            assert_eq!(src.instance_id(), "src/List.tsx:14:6@row-3");
+        }
     }
 }

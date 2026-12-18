@@ -8,7 +8,9 @@
 use std::collections::BTreeMap;
 
 use nsh_core::{
+    StyleDecl, StyleKey,
     element::{JsHost, JsIn, JsOwned, JsValue, PropError, Style, TsTypes},
+    geometry::{px, relative},
     prelude::*,
 };
 use serde_json::Value;
@@ -193,9 +195,192 @@ pub struct RichEditorStyles {
     /// The nodes' boxes, by type name or type and attribute.
     #[prop(skip_none)]
     pub nodes: Option<PartStyles>,
+    /// Parametric attribute-driven node style rules (e.g., numeric `column[width]`
+    /// mapped to `flexGrow` without pre-registering discrete entries).
+    #[prop(skip_none)]
+    pub node_rules: Option<Vec<ParametricNodeStyle>>,
     /// The marks' text, by type name or type and attribute.
     #[prop(skip_none)]
     pub marks: Option<PartStyles>,
+}
+
+/// Which style property a [`ParametricNodeStyle`] drives from a numeric node attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum ParametricStyleProperty {
+    /// CSS `flex-grow`.
+    FlexGrow,
+    /// CSS `flex-shrink`.
+    FlexShrink,
+    /// CSS `flex-basis`.
+    FlexBasis,
+    /// CSS `width`.
+    Width,
+    /// CSS `height`.
+    Height,
+    /// CSS `min-width`.
+    MinWidth,
+    /// CSS `max-width`.
+    MaxWidth,
+    /// CSS `min-height`.
+    MinHeight,
+    /// CSS `max-height`.
+    MaxHeight,
+    /// CSS `padding-left`.
+    PaddingLeft,
+    /// CSS `padding-right`.
+    PaddingRight,
+    /// CSS `padding-top`.
+    PaddingTop,
+    /// CSS `padding-bottom`.
+    PaddingBottom,
+    /// CSS `margin-left`.
+    MarginLeft,
+    /// CSS `margin-right`.
+    MarginRight,
+    /// CSS `margin-top`.
+    MarginTop,
+    /// CSS `margin-bottom`.
+    MarginBottom,
+    /// CSS `gap`.
+    Gap,
+    /// CSS `font-size`.
+    FontSize,
+    /// CSS `opacity`.
+    Opacity,
+    /// CSS `border-radius`.
+    BorderRadius,
+}
+
+impl ParametricStyleProperty {
+    fn style_key(self) -> StyleKey {
+        match self {
+            Self::FlexGrow => StyleKey::FlexGrow,
+            Self::FlexShrink => StyleKey::FlexShrink,
+            Self::FlexBasis => StyleKey::FlexBasis,
+            Self::Width => StyleKey::Width,
+            Self::Height => StyleKey::Height,
+            Self::MinWidth => StyleKey::MinWidth,
+            Self::MaxWidth => StyleKey::MaxWidth,
+            Self::MinHeight => StyleKey::MinHeight,
+            Self::MaxHeight => StyleKey::MaxHeight,
+            Self::PaddingLeft => StyleKey::PaddingLeft,
+            Self::PaddingRight => StyleKey::PaddingRight,
+            Self::PaddingTop => StyleKey::PaddingTop,
+            Self::PaddingBottom => StyleKey::PaddingBottom,
+            Self::MarginLeft => StyleKey::MarginLeft,
+            Self::MarginRight => StyleKey::MarginRight,
+            Self::MarginTop => StyleKey::MarginTop,
+            Self::MarginBottom => StyleKey::MarginBottom,
+            Self::Gap => StyleKey::Gap,
+            Self::FontSize => StyleKey::FontSize,
+            Self::Opacity => StyleKey::Opacity,
+            Self::BorderRadius => StyleKey::BorderRadius,
+        }
+    }
+
+    fn is_number(self) -> bool {
+        matches!(self, Self::FlexGrow | Self::FlexShrink | Self::Opacity)
+    }
+}
+
+/// Unit applied when converting a numeric attribute into a length style property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
+pub enum ParametricUnit {
+    /// Points / CSS pixels.
+    #[default]
+    Px,
+    /// Percentage (`0..=100` mapped to `0.0..=1.0`).
+    Percent,
+}
+
+/// Attribute-driven parametric style rule for `RichEditor` nodes.
+///
+/// Matches nodes of type `node` carrying numeric attribute `attr`, clamps/scales
+/// its numeric value, and emits a typed [`StyleDecl`] for `property` (plus any
+/// optional static `base` style).
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct ParametricNodeStyle {
+    /// Node type name (e.g. `"column"`).
+    pub node: SharedString,
+    /// Numeric attribute name on the node (e.g. `"width"`).
+    pub attr: SharedString,
+    /// Style property driven by the attribute's numeric value.
+    pub property: ParametricStyleProperty,
+    /// Unit for length properties (`Px` by default; ignored for unitless numbers).
+    #[prop(skip_none)]
+    pub unit: Option<ParametricUnit>,
+    /// Optional multiplier applied to the attribute value before clamping (default `1.0`).
+    #[prop(skip_none)]
+    pub scale: Option<f32>,
+    /// Optional lower clamp bound.
+    #[prop(skip_none)]
+    pub min: Option<f32>,
+    /// Optional upper clamp bound.
+    #[prop(skip_none)]
+    pub max: Option<f32>,
+    /// Optional static style merged whenever this rule matches (e.g. `flexBasis: 0, minWidth: 0`).
+    #[prop(skip_none)]
+    pub base: Option<PartStyle>,
+}
+
+impl ParametricNodeStyle {
+    /// Creates a new parametric rule mapping `node[attr]` to `property`.
+    pub fn new(
+        node: impl Into<SharedString>,
+        attr: impl Into<SharedString>,
+        property: ParametricStyleProperty,
+    ) -> Self {
+        Self {
+            node: node.into(),
+            attr: attr.into(),
+            property,
+            unit: None,
+            scale: None,
+            min: None,
+            max: None,
+            base: None,
+        }
+    }
+
+    /// Evaluates this rule against a node's type name and attributes.
+    pub(crate) fn evaluate(&self, node_name: &str, attrs: &Attrs) -> Option<Vec<Style>> {
+        if self.node.as_str() != node_name {
+            return None;
+        }
+        let raw = attrs.get(self.attr.as_str())?;
+        let num = match raw {
+            Value::Number(n) => n.as_f64()? as f32,
+            Value::String(s) => s.trim().parse::<f32>().ok()?,
+            _ => return None,
+        };
+        if !num.is_finite() {
+            return None;
+        }
+        let mut value = num * self.scale.unwrap_or(1.0);
+        if let Some(min) = self.min {
+            value = value.max(min);
+        }
+        if let Some(max) = self.max {
+            value = value.min(max);
+        }
+        let key = self.property.style_key();
+        let prop_val = if self.property.is_number() {
+            key.number_value(value).ok()?
+        } else {
+            let len = match self.unit.unwrap_or_default() {
+                ParametricUnit::Px => Length::from(px(value)),
+                ParametricUnit::Percent => Length::from(relative(value / 100.0)),
+            };
+            key.length_value(len).ok()?
+        };
+        let mut out = Vec::with_capacity(2);
+        if let Some(base) = &self.base {
+            out.push(base.0.clone());
+        }
+        out.push(Style::from_decls(vec![StyleDecl::Set(key, prop_val)]));
+        Some(out)
+    }
 }
 
 /// Styles by part name: `Record<string, StyleProp<TextStyle>>`.
@@ -294,6 +479,10 @@ impl RichEditorStyles {
                 .nodes
                 .as_ref()
                 .is_some_and(|n| n.0.values().any(Style::is_typed))
+            || self
+                .node_rules
+                .as_ref()
+                .is_some_and(|rules| !rules.is_empty())
     }
 
     pub(crate) fn part(&self, part: Part) -> Option<&Style> {
@@ -360,9 +549,18 @@ fn lookup(map: Option<&BTreeMap<String, String>>, name: &str, attrs: &Attrs) -> 
         .collect()
 }
 
-/// The styles of a node's part, in order.
+/// The styles of a node's part, in order: static `nodes` matches followed by
+/// any matching parametric [`RichEditorStyles::node_rules`].
 pub(crate) fn node_styles(styles: &RichEditorStyles, node: &Node) -> Vec<Style> {
-    lookup_style(styles.nodes.as_ref(), node.ty().name(), node.attrs())
+    let mut out = lookup_style(styles.nodes.as_ref(), node.ty().name(), node.attrs());
+    if let Some(rules) = &styles.node_rules {
+        for rule in rules {
+            if let Some(mut computed) = rule.evaluate(node.ty().name(), node.attrs()) {
+                out.append(&mut computed);
+            }
+        }
+    }
+    out
 }
 
 /// The styles of a mark's part, in order.
@@ -409,5 +607,58 @@ mod tests {
             lookup(classes.nodes.as_ref(), "heading", &attrs),
             ["font-bold", "text-xl"]
         );
+    }
+
+    #[test]
+    fn parametric_node_style_drives_column_width_without_static_table() {
+        let mut rule = ParametricNodeStyle::new(
+            "column",
+            "width",
+            ParametricStyleProperty::FlexGrow,
+        );
+        rule.min = Some(8.0);
+        rule.max = Some(100.0);
+        rule.base = Some(PartStyle(Style::from_decls(vec![
+            StyleDecl::Set(
+                StyleKey::FlexBasis,
+                StyleKey::FlexBasis.length_value(Length::from(px(0.0))).unwrap(),
+            ),
+            StyleDecl::Set(
+                StyleKey::MinWidth,
+                StyleKey::MinWidth.length_value(Length::from(px(0.0))).unwrap(),
+            ),
+        ])));
+
+        let mut styles = RichEditorStyles::default();
+        styles.node_rules = Some(vec![rule.clone()]);
+        assert!(styles.blocks_typed());
+
+        // Arbitrary fractional / unclamped values evaluate cleanly without 93 static entries.
+        let mut attrs = Attrs::new();
+        attrs.insert("width".into(), Value::from(37.5));
+        let evaluated = rule.evaluate("column", &attrs).expect("column[width] matches");
+        assert_eq!(evaluated.len(), 2);
+        assert_eq!(evaluated[0], rule.base.as_ref().unwrap().0);
+        assert_eq!(
+            evaluated[1],
+            Style::from_decls(vec![StyleDecl::Set(
+                StyleKey::FlexGrow,
+                StyleKey::FlexGrow.number_value(37.5).unwrap(),
+            )])
+        );
+
+        // Clamping honors min/max bounds.
+        attrs.insert("width".into(), Value::from(3));
+        let clamped = rule.evaluate("column", &attrs).unwrap();
+        assert_eq!(
+            clamped[1],
+            Style::from_decls(vec![StyleDecl::Set(
+                StyleKey::FlexGrow,
+                StyleKey::FlexGrow.number_value(8.0).unwrap(),
+            )])
+        );
+
+        // Unrelated node types do not match.
+        assert!(rule.evaluate("paragraph", &attrs).is_none());
     }
 }

@@ -137,7 +137,7 @@ pub fn element_bits(tag: crate::Tag) -> u32 {
     on::ALL
         | match tag {
             Tag::Text => on::TEXT,
-            Tag::Image => on::IMAGE,
+            Tag::Image | Tag::Svg => on::IMAGE,
             Tag::Scroll => on::SCROLLING | on::SCROLL,
             Tag::List => on::SCROLLING | on::LIST,
             Tag::Input => on::INPUT,
@@ -602,6 +602,8 @@ export interface KeyEvent {
   cancelled: boolean;
   /** Whether an input method is composing when this transition happened (matching the W3C `KeyboardEvent.isComposing` flag). `false` when no composition is active. */
   isComposing: boolean;
+  /** Stops this key event from bubbling to ancestor `onKeyDown` / `onKeyUp` listeners. */
+  stopPropagation(): void;
 }
 
 /** Where the core placed an overlay: the payload of `onPosition`. */
@@ -637,6 +639,8 @@ export interface PressEvent {
   modifiers: Modifiers;
   /** Consecutive clicks at the same place: 1 for a click, 2 for a double click; 0 when not from a pointer (keyboard Enter / Space or an assistive technology's default action), as the DOM's `detail`. */
   clickCount: number;
+  /** Stops this press event from propagating to ancestor listeners. */
+  stopPropagation(): void;
 }
 
 /** Where the mouse is over a view, or where a button was released over it: the payload of `onMouseEnter`, `onMouseMove`, `onMouseLeave` and `onMouseUp` (GPUI's `MouseMoveEvent`). */
@@ -657,6 +661,8 @@ export interface MouseEvent {
   /** A pen's tilt in degrees, -90 to 90 (`PointerEvent.tiltX` / `tiltY`); 0 when not reported. */
   tiltX: number;
   tiltY: number;
+  /** Stops this pointer event from propagating to ancestor listeners. */
+  stopPropagation(): void;
 }
 
 /** A wheel over a view: the payload of `onWheel` (GPUI's `ScrollWheelEvent`, the DOM's `WheelEvent`). */
@@ -670,6 +676,8 @@ export interface WheelEvent {
   /** `"points"`: a precise device (a touchpad); `"lines"`: mouse wheel notches. */
   deltaMode: "points" | "lines";
   modifiers: Modifiers;
+  /** Stops this wheel event from propagating to ancestor listeners. */
+  stopPropagation(): void;
 }
 
 /** A touchpad pinch over a view: the payload of `onPinch` (GPUI's `PinchEvent`). */
@@ -689,7 +697,7 @@ export interface PinchEvent {
 export type MouseButton = "left" | "right" | "middle" | "back" | "forward";
 
 /** A non-primary mouse button click: the payload of `onAuxClick` (`nsh_core::AuxClickEvent`). */
-export type AuxClickEvent = Pick<MouseEvent, "position" | "pagePosition" | "modifiers"> &
+export type AuxClickEvent = Pick<MouseEvent, "position" | "pagePosition" | "modifiers" | "stopPropagation"> &
   ({ button: Exclude<MouseButton, "left"> } | { button: "other"; nativeButton: number });
 
 /** The kind of pointer behind an event (the DOM's `pointerType`). */
@@ -704,6 +712,8 @@ export interface ContextMenuEvent {
   modifiers: Modifiers;
   /** The pointer that asked for the menu, or `null` when the keyboard (Shift+F10, the Menu key) or an assistive technology's "show menu" action did: a menu opened then puts the keyboard focus on its first item. */
   pointerType: PointerType | null;
+  /** Stops this context-menu event from propagating to ancestor listeners. */
+  stopPropagation(): void;
 }
 
 /** Where a scroll view is: the payload of `onScroll`. */
