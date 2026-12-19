@@ -595,13 +595,25 @@ pub(crate) fn cursor_changed(surface: &Surface) {
 
 /// `SetJsResponder` / `ClearJsResponder`. Runs while the mounter applies a
 /// batch: it must not write animations (that borrows the mounter).
-pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
+/// `responder` is the view of the responder that took the touches.
+pub(crate) fn command(surface: &Rc<Surface>, responder: Option<&NshView>, command: &Command) {
     match command {
         Command::SetJsResponder { block } => {
             surface.input.js_block.set(*block);
             let Some(mut p) = surface.input.pointer.borrow_mut().take() else {
                 return;
             };
+            // A responder inside the view the press selects in (a scroll
+            // bar's thumb or track over a `TextView`, a slider in a
+            // selectable view) took the drag: it drags that control and
+            // selects no text. The grant comes from the core thread, so a
+            // selection the first moves started goes again here.
+            if let Mode::Select(selecting) = &p.mode
+                && responder.is_some_and(|r| r.is_within(selecting.ns()))
+            {
+                crate::text::clear(surface);
+                p.mode = Mode::Free;
+            }
             // Granted on a move: the JS gesture takes over from the native
             // press (a grant when the button goes down leaves inner presses
             // be, as they would have won the negotiation in React Native).
@@ -978,8 +990,8 @@ pub(crate) fn window_hidden(surface: &Surface, root: NodeId) {
     }
 }
 
-/// Cancels tracked non-primary mouse presses in `root` when its window resigns
-/// key status (`windowDidResignKey`).
+/// Cancels tracked non-primary mouse presses in `root` when its window is not
+/// key.
 pub(crate) fn window_deactivated(surface: &Surface, root: NodeId) {
     surface.input.aux_clicks.borrow_mut().cancel_surface(&root);
 }
@@ -993,6 +1005,44 @@ pub(crate) fn follows_pointer(window: &NSWindow) -> bool {
         return true;
     }
     !window.ignoresMouseEvents()
+}
+
+/// A window resigned key status (`windowDidResignKey`): cancels tracked
+/// non-primary presses and clears retained pointer/hover state unless key
+/// focus stayed inside one of the window's own overlay panels.
+pub(crate) fn window_resigned_key(surface: &Surface, root: NodeId) {
+    window_deactivated(surface, root);
+    let Some(view) = crate::window::root_view(surface, root) else {
+        return;
+    };
+    if view
+        .ns()
+        .window()
+        .is_some_and(|window| crate::popup::panel_owns_key(&window))
+    {
+        return;
+    }
+    clear_root_pointer(surface, &view);
+}
+
+/// The application resigned active (`NSApplicationDidResignActiveNotification`):
+/// clears retained pointer ownership and hover across every root so later
+/// commits (`content_moved` / `repick`) cannot re-hover stale coordinates
+/// while inactive or obscured by another application.
+pub(crate) fn app_deactivated(surface: &Surface) {
+    surface.input.window_press.borrow_mut().take();
+    clear_root_pointer(surface, &surface.root);
+    for root in crate::window::roots(surface) {
+        clear_root_pointer(surface, &root);
+    }
+}
+
+/// A native window-server drag (`performWindowDragWithEvent:`) started:
+/// AppKit runs the drag in a modal tracking loop without delivering mouse
+/// moves or exits to the root view, so clear retained hover up front.
+pub(crate) fn window_drag_started(surface: &Surface, window: &NSWindow) {
+    let root = root_in(surface, window);
+    clear_root_pointer(surface, &root);
 }
 
 fn pointer_root(surface: &Surface) -> Option<(PointerPosition, NshView)> {
@@ -1116,7 +1166,7 @@ pub(crate) fn content_moved(surface: &Surface, scrolled: Option<&NshView>) {
             hover_link(surface, None, x, y);
         }
     }
-    let t = crate::scroll::now();
+    let t = crate::scroll::real_now();
     let armed = input.repick.replace(true);
     let at = repick_deadline(armed, input.repick_at.get(), t, scrolled.is_some());
     input.repick_at.set(at);
@@ -1149,7 +1199,7 @@ fn repick(key: u64) {
     let Some(surface) = Surface::with_key(key) else {
         return;
     };
-    let wait = surface.input.repick_at.get() - crate::scroll::now();
+    let wait = surface.input.repick_at.get() - crate::scroll::real_now();
     if wait > 1.0 {
         later(wait.max(2.0) as u64, move || repick(key));
         return;
@@ -1244,7 +1294,7 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
         x,
         y,
     };
-    let time = event_time(event);
+    let time = event_time(surface, event);
     let input = &surface.input;
     // Every button's press and release puts the mouse there, the secondary
     // ones' too: a menu the app opens on a right click without a place
@@ -3431,10 +3481,11 @@ fn cancel_press(surface: &Rc<Surface>, p: &mut Pointer) {
     }
 }
 
-/// When `event` happened, in milliseconds since startup: the time of the
-/// touches and keys an event reports, so the two can be compared.
-pub(crate) fn event_time(event: &NSEvent) -> f64 {
-    event.timestamp() * 1000.0
+/// When `event` happened, in milliseconds on `surface`'s animation clock
+/// ([`Surface::clock`]): the time of the touches and keys an event
+/// reports, so the two can be compared, and with the frames.
+pub(crate) fn event_time(surface: &Surface, event: &NSEvent) -> f64 {
+    surface.clock(event.timestamp()) * 1000.0
 }
 
 /// The modifier keys of AppKit's `flags`.
@@ -4591,7 +4642,7 @@ fn embedded(root: &objc2_app_kit::NSView) -> bool {
 /// gesture, its glide, or wheel steps latched to a view.
 pub(crate) fn scrolling(surface: &Surface, event: &NSEvent) -> bool {
     let input = &surface.input;
-    let time = event_time(event);
+    let time = event_time(surface, event);
     let horizontal = event.scrollingDeltaX().abs() > event.scrollingDeltaY().abs();
     input.wheel.borrow().is_some()
         || (input.momentum.borrow().is_some() && time - input.momentum_last.get() < TOUCHPAD_IDLE)
@@ -4623,7 +4674,7 @@ pub(crate) fn begin_gesture(surface: &Rc<Surface>, ns_event: &NSEvent) {
         root.ns()
             .convertPoint_fromView(ns_event.locationInWindow(), None)
     });
-    let time = event_time(ns_event);
+    let time = event_time(surface, ns_event);
     gesture_event(
         surface,
         NSEventPhase::Began,

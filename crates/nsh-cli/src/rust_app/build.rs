@@ -843,6 +843,7 @@ pub(super) fn read_description(
                 specifier: set.specifier.clone(),
                 parts: parts.map(|p| p.parts.clone()).unwrap_or_default(),
                 split_changes: parts.is_some_and(|p| p.split_changes),
+                submodules: Vec::new(),
                 foreign: false,
                 split_package: parts.and_then(|p| p.split_package.clone()),
                 served_by: parts.and_then(|p| p.served_by.clone()),
@@ -871,18 +872,19 @@ pub(super) fn linked_through_cargo(
     defined: &[nsh_core::element::description::SetCrateDescription],
 ) -> Vec<crate::nshm::LockedRust> {
     sets.iter()
-        .filter(|set| {
-            crates
-                .get(set.entry)
-                .is_some_and(|krate| matches!(krate.link, Link::Cargo(_)))
-        })
         .filter_map(|set| {
+            let app_crate = crates.get(set.entry)?;
+            matches!(app_crate.link, Link::Cargo(_)).then_some((app_crate, set))
+        })
+        .filter_map(|(app_crate, set)| {
             let krate = defined.iter().find(|c| c.specifier == set.specifier)?;
             Some(crate::nshm::LockedRust {
                 name: krate.name.clone(),
                 version: krate.version.clone(),
                 source: None,
                 module: set.specifier.clone(),
+                dir: Some(app_crate.dir.clone()),
+                commit: None,
             })
         })
         .collect()
@@ -903,6 +905,13 @@ pub(super) fn check_specifiers(
         .chain(
             nsh_core::runtime::registries()
                 .iter()
+                .flat_map(nsh_core::element::Registry::sets)
+                .filter_map(|r| r.specifier()),
+        )
+        .chain(
+            crate::own_sets()
+                .iter()
+                .flat_map(nsh_core::element::Registry::sets)
                 .filter_map(|r| r.specifier()),
         )
         .chain(
@@ -947,10 +956,10 @@ pub(super) fn check_specifiers(
             );
         }
     }
-    // The web runtime exports a gate per set, or per part of a set
-    // registered in parts, named after its specifier and the part's name
-    // (`crate::web::ui_set_gate`), which writes some characters alike: two
-    // of them must still differ.
+    // The web runtime exports a gate per crate's set, which serves its
+    // submodules, or per part of a set registered in parts, named after
+    // its specifier and the part's name (`crate::web::ui_set_gate`), which
+    // writes some characters alike: two of them must still differ.
     let mut gates: Vec<(String, String)> = Vec::new();
     for (k, (set, split)) in sets.iter().zip(splits).enumerate() {
         if own(set.entry) != Some(k) && split.split_package.is_none() {
@@ -1512,7 +1521,7 @@ pub(super) fn toml_paths(text: &str) -> Vec<String> {
 pub(super) const EXTERNAL_HASH_CAP: u64 = 512 << 20;
 
 /// Feeds the files of a generated directory to `hash`, in order.
-pub(super) fn hash_dir(hash: &mut sha2::Sha256, dir: &Path) -> std::io::Result<()> {
+pub(crate) fn hash_dir(hash: &mut sha2::Sha256, dir: &Path) -> std::io::Result<()> {
     let mut budget = u64::MAX;
     hash_dir_limited(hash, dir, &mut budget)
 }

@@ -8,6 +8,7 @@ use std::{cell::RefCell, rc::Rc};
 use nsh_core::{
     Command, LayoutAnimation, MountItem, NodeId, ROOT_ID, Transform, TransformKind, ViewKind,
     ViewStyle,
+    detach_batch::{DetachAction, DetachBatch},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -71,6 +72,14 @@ pub(crate) struct Mounter {
     /// Animates the frame changes, insertions and removals of the rest of
     /// the batch.
     pub(crate) layout_animation: Option<LayoutAnimation>,
+    /// How the content of a view follows its next frame
+    /// (`MountItem::FrameContent`): the view, the mode and the size its
+    /// children are laid out at.
+    frame_content: Option<(
+        NodeId,
+        nsh_core::SharedResize,
+        nsh_core::Size<nsh_core::Points>,
+    )>,
     /// The surface lays out right to left.
     pub(crate) rtl: bool,
     /// The inputs whose value from JS this batch dropped as stale: a
@@ -82,9 +91,7 @@ pub(crate) struct Mounter {
     dirty_sticky: FxHashSet<NodeId>,
     /// Children queued for bulk removal from the same parent during consecutive
     /// `Remove` / `Delete` items, flushed in one $O(N)$ pass per parent.
-    pending_unparents: FxHashMap<usize, (NshView, Vec<NshView>)>,
-    /// Insertion order of keys in [`Self::pending_unparents`].
-    pending_unparent_order: Vec<usize>,
+    pending_unparents: DetachBatch<usize, NshView, NshView>,
     /// Whether [`Self::apply`] is currently inside a batch ending with
     /// [`Self::end_batch`]; standalone calls detach immediately.
     in_batch: bool,
@@ -98,11 +105,11 @@ impl Mounter {
             views,
             root,
             layout_animation: None,
+            frame_content: None,
             rtl: false,
             stale_values: Vec::new(),
             dirty_sticky: FxHashSet::default(),
-            pending_unparents: FxHashMap::default(),
-            pending_unparent_order: Vec::new(),
+            pending_unparents: DetachBatch::new(),
             in_batch: false,
         }
     }
@@ -113,21 +120,9 @@ impl Mounter {
         self.in_batch = true;
     }
 
-    fn flush_unparents_for(&mut self, parent_key: usize) {
-        if let Some((parent, children)) = self.pending_unparents.remove(&parent_key) {
-            parent.unparent_children(&children);
-        }
-    }
-
     pub(crate) fn flush_unparents(&mut self) {
-        if self.pending_unparent_order.is_empty() {
-            return;
-        }
-        let order = std::mem::take(&mut self.pending_unparent_order);
-        for key in order {
-            self.flush_unparents_for(key);
-        }
-        self.pending_unparents.clear();
+        self.pending_unparents
+            .flush(|_, parent, children| parent.unparent_children(&children));
     }
 
     /// Removes every view but the root.
@@ -150,6 +145,7 @@ impl Mounter {
         }
         self.views.insert(ROOT_ID, root);
         self.layout_animation = None;
+        self.frame_content = None;
         self.dirty_sticky.clear();
     }
 
@@ -165,6 +161,7 @@ impl Mounter {
             }
         }
         self.layout_animation = None;
+        self.frame_content = None;
         self.stale_values.clear();
         crate::selectable_view::end_batch(surface);
         crate::navigation::end_batch(surface);
@@ -182,9 +179,10 @@ impl Mounter {
     }
 
     pub(crate) fn apply(&mut self, surface: &Rc<Surface>, item: &MountItem) {
-        if !matches!(item, MountItem::Remove { .. } | MountItem::Delete { .. }) {
-            self.flush_unparents();
-        }
+        self.pending_unparents
+            .flush_before(item, |_, parent, children| {
+                parent.unparent_children(&children)
+            });
         if matches!(
             item,
             MountItem::Text { .. }
@@ -300,7 +298,12 @@ impl Mounter {
                     }
                 }
             }
+            MountItem::FrameContent { id, resize, size } => {
+                self.frame_content = Some((*id, *resize, *size));
+            }
             MountItem::Frame { id, frame } => {
+                // What `FrameContent` said holds for this frame alone.
+                let content = self.frame_content.take_if(|(v, ..)| v == id);
                 let Some(view) = &self.get(*id) else { return };
                 // A window's root takes its window's size, which the core
                 // lays it out at (`set_root_size`).
@@ -336,6 +339,9 @@ impl Mounter {
                     old,
                     self.layout_animation.as_ref(),
                 );
+                if let Some((_, resize, size)) = content {
+                    crate::transition::follow_content(view, resize, size);
+                }
                 match view.kind() {
                     ViewKind::Stack => crate::navigation::stack_resized(surface, view),
                     ViewKind::Canvas if !same_size => view.changed(),
@@ -496,9 +502,18 @@ impl Mounter {
             }
             MountItem::ViewProps { id, props } => {
                 let Some(view) = &self.get(*id) else { return };
-                view.state_mut().props = props.clone();
+                let mut old = std::mem::replace(&mut view.state_mut().props, props.clone());
                 crate::input::props_changed(surface, view);
                 crate::access::props_changed(view);
+
+                // Moving a Select highlight changes the trigger's active descendant.
+                // The popup paints the row. Only other changes can affect the trigger.
+                if old.accessibility.active_descendant != props.accessibility.active_descendant {
+                    old.accessibility.active_descendant = props.accessibility.active_descendant;
+                    if old == *props {
+                        return;
+                    }
+                }
             }
             MountItem::LayoutAnimation(a) => self.layout_animation = Some(*a),
             MountItem::Input { id, config } => {
@@ -580,32 +595,19 @@ impl Mounter {
             self.detach(surface, view);
             return;
         }
-        let view_key = view.ptr_id();
-        if self.pending_unparents.contains_key(&view_key) {
-            self.flush_unparents_for(view_key);
-        }
-        if matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem) {
-            self.flush_unparents();
+        if matches!(
+            self.pending_unparents.schedule_detach(
+                view.ptr_id(),
+                view.kind(),
+                || view.parent_view().map(|p| (p.ptr_id(), p.kind(), p)),
+                view.clone(),
+                |_, parent, children| parent.unparent_children(&children),
+            ),
+            DetachAction::Immediate
+        ) {
             self.detach(surface, view);
-            return;
-        }
-        let Some(parent) = view.parent_view() else {
-            crate::keyboard::forget(surface, view);
-            return;
-        };
-        if parent.kind() == ViewKind::Stack {
-            self.flush_unparents();
-            self.detach(surface, view);
-            return;
-        }
-        crate::keyboard::forget(surface, view);
-        let parent_key = parent.ptr_id();
-        if let Some((_, list)) = self.pending_unparents.get_mut(&parent_key) {
-            list.push(view.clone());
         } else {
-            self.pending_unparent_order.push(parent_key);
-            self.pending_unparents
-                .insert(parent_key, (parent, vec![view.clone()]));
+            crate::keyboard::forget(surface, view);
         }
     }
 
@@ -703,7 +705,7 @@ impl Mounter {
             Command::CloseEditMenu => crate::chrome::close_edit_menu(surface),
             Command::ImageInfo { .. } => crate::image::command(surface, id, command),
             Command::SetJsResponder { .. } | Command::ClearJsResponder => {
-                crate::input::command(surface, id, command);
+                crate::input::command(surface, view, command);
             }
             Command::Reload
             | Command::GoBack
@@ -800,7 +802,9 @@ fn redrawn(item: &MountItem) -> Redraw {
         | MountItem::GpuView { .. }
         | MountItem::NavShader { .. }
         // `Frame` and `ViewStyle` call `moved()` or `moved_translation_only()`
-        // themselves so pure 2D translations keep `content_changes` intact.
+        // themselves so pure 2D translations keep `content_changes` intact;
+        // `FrameContent` only holds for the `Frame` that follows it.
+        | MountItem::FrameContent { .. }
         | MountItem::Frame { .. }
         | MountItem::ViewStyle { .. } => Redraw::Nothing,
         MountItem::Text { id, .. }

@@ -1,7 +1,7 @@
 ---
 title: Tailwind
 description: TSX 中以原生方式解析的 Tailwind CSS 类及其在 Rust 中的类型化写法：class 与 classList，按下状态、深色模式和断点等变体，nsh.json 中的主题，以及构建时的类名检查。
-order: 33
+order: 40
 group: ui
 demo: guide-tailwind
 ---
@@ -327,6 +327,23 @@ view()
 - **与其他类名一样检查。** 不是应用主题（它的 `"theme"`，没有时为 UI 集合的或默认主题）中 token 的名称，在构建时会报告为未知类（`unknown class 'bg-chart-up'`）。要使用只有宿主或运行时设置的主题提供的 token，在应用的 `"theme"` 里也给它一个值：应用单独运行时显示这个值。
 
 读取主题的类和其他类一样，在它读取的内容每次变化时只解析一次：绘制时的开销与调色板颜色相同。主题没有对应 token 的类，首次解析时一次查找即可判定。
+
+### 只改几个 token
+
+`setTheme` 接收一整套主题，所以只改几个 token 时，展开应用自己的主题，只写不同的部分。颜色在每种外观下各有一个值：`light` 和 `dark` 都要写；数字写在应用主题原本写它的位置，通常是 `theme`。
+
+```tsx
+import { setTheme } from "nsh";
+import theme from "./theme.json"; // nsh.json 里 `"theme"` 指向的文件
+
+const { light, dark } = theme.cssVars;
+setTheme({
+  ...theme,
+  cssVars: { ...theme.cssVars, light: { ...light, primary: "#4f46e5" }, dark: { ...dark, primary: "#4f46e5" } },
+});
+```
+
+其他 token 都保持原值，`setTheme(null)` 恢复应用自己的主题。
 
 ### TSX 中的 `token()`
 

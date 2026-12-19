@@ -166,7 +166,7 @@ impl ScriptSandbox {
             };
         }
 
-        let (allocator, exhausted) = HeapAllocator::new(limits.memory_bytes);
+        let (allocator, exhausted, _) = HeapAllocator::new(limits.memory_bytes);
         let rt = match Runtime::new_with_alloc(allocator) {
             Ok(rt) => rt,
             Err(err) => {

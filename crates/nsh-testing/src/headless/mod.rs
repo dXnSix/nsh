@@ -441,10 +441,10 @@ pub struct Headless {
     /// The color the user picks on the screen ([`Headless::on_screen_color`]).
     screen_color: Option<nsh_core::Hsla>,
     /// The paths the user picks in the open dialog
-    /// ([`Headless::on_pick_paths`]).
+    /// ([`Headless::on_open_dialog`]).
     picked_paths: Vec<std::path::PathBuf>,
     /// The path the user chooses in the save dialog
-    /// ([`Headless::on_pick_save_path`]).
+    /// ([`Headless::on_save_dialog`]).
     save_path: Option<std::path::PathBuf>,
     /// The URLs whose images fail to load ([`Headless::fail_images`]).
     failing_images: Vec<stub::Url>,
@@ -1402,20 +1402,21 @@ impl Headless {
 
     /// The platform has file dialogs, a file manager and a trash
     /// ([`nsh_core::platform::Environment::file_requests`]), and the user
-    /// picks `paths` whenever the app shows the open dialog (`pick_paths`;
-    /// none cancels). Opening, revealing and trashing paths then succeed
-    /// without touching them (trashing says nowhere they went); every
-    /// request is in [`Screen::file_requests`].
-    pub fn on_pick_paths(&mut self, paths: Vec<std::path::PathBuf>) -> Result<(), String> {
+    /// picks `paths` whenever the app shows an open dialog
+    /// (`FileDialog::open_file` / `open_files` / `open_folder` /
+    /// `open_folders`; none cancels). Opening, revealing and trashing paths
+    /// then succeed without touching them (trashing says nowhere they went);
+    /// every request is in [`Screen::file_requests`].
+    pub fn on_open_dialog(&mut self, paths: Vec<std::path::PathBuf>) -> Result<(), String> {
         self.picked_paths = paths;
-        self.set_environment("onPickPaths", |env| env.file_requests = true)
+        self.set_environment("onOpenDialog", |env| env.file_requests = true)
     }
 
-    /// As [`Headless::on_pick_paths`], for the save dialog
-    /// (`pick_save_path`): the user chooses `path`; `None` cancels.
-    pub fn on_pick_save_path(&mut self, path: Option<std::path::PathBuf>) -> Result<(), String> {
+    /// As [`Headless::on_open_dialog`], for the save dialog
+    /// (`FileDialog::save_file`): the user chooses `path`; `None` cancels.
+    pub fn on_save_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), String> {
         self.save_path = path;
-        self.set_environment("onPickSavePath", |env| env.file_requests = true)
+        self.set_environment("onSaveDialog", |env| env.file_requests = true)
     }
 
     /// Leaves the picks steps ask for to the caller: a step returns with
@@ -1797,6 +1798,15 @@ impl Headless {
             control.resize(size);
             control.set_environment(self.environment);
         }
+        // `windowSize()` is the app's primary window's size, as on a
+        // desktop platform; the hidden host's only while it shows none.
+        if let Some(windows) = &self.windows {
+            let size = windows.primary_size().unwrap_or(self.viewport);
+            if size != self.environment.window {
+                self.environment.window = size;
+                control.set_environment(self.environment);
+            }
+        }
     }
 
     /// A pointer acts in the window view `id` is in: the platform activates
@@ -2110,6 +2120,21 @@ impl Headless {
         Some(batch)
     }
 
+    /// Once the quiet window has elapsed, a finite animation can end only
+    /// on a frame or with another batch. On the system clock, passing the
+    /// elapsed deadline to `pump` would poll and flush the engine between
+    /// frames. A manual clock takes its frames immediately.
+    fn quiet_deadline(&self, quiet_at: Instant, end: Instant) -> Instant {
+        match self.animator.next_frame() {
+            Some(frame)
+                if frame > quiet_at && !self.clock.is_manual() && self.animator.finishing() =>
+            {
+                frame.min(end)
+            }
+            _ => quiet_at.min(end),
+        }
+    }
+
     /// Applies batches until none comes for `quiet` and no native
     /// animation that ends by itself runs, or for `limit` at most: false if
     /// the limit ended it.
@@ -2122,7 +2147,7 @@ impl Headless {
             if self.clock.is_manual() && self.clock.now() >= clock_end {
                 return false;
             }
-            match self.pump((last + quiet).min(end)) {
+            match self.pump(self.quiet_deadline(last + quiet, end)) {
                 Pumped::Batch => last = Instant::now(),
                 Pumped::Error | Pumped::Exited => return true,
                 Pumped::Timeout => {
@@ -2389,7 +2414,7 @@ impl Headless {
                 Some(at) if !framing => at,
                 _ => now + FRAME,
             };
-            match self.pump(wake.min(last + QUIET).min(end)) {
+            match self.pump(self.quiet_deadline(last + QUIET, wake.min(end))) {
                 Pumped::Batch => last = Instant::now(),
                 Pumped::Error | Pumped::Exited => return true,
                 Pumped::Timeout => {}
@@ -2546,13 +2571,38 @@ impl Headless {
     }
 
     /// The step `back`: goes back as the user does (a header's back button,
-    /// the back key): in the newest modal, else the whole screen, the
-    /// innermost stack that can go back tells its top page (`onBackPress`,
-    /// when it listens) and pops it (`onDismiss`) unless the page keeps the
-    /// user (`popOnBack={false}`); without one, the newest dialog gets a
-    /// close attempt (`onCancel`, reason `"cancel"`) and closes when
-    /// `closeOnEscape`. Fails when there is nothing to go back from.
+    /// the back key, or Escape on desktop OSes). On macOS, Windows, and Linux,
+    /// Escape keymap bindings (including open `<Overlay onCancel>` components
+    /// such as `Popover`, `Menu`, and `Select`) and a focused `closeOnEscape`
+    /// app window dismiss first, matching those native hosts (and TUI); on the
+    /// web, the real host runs `history.back()`, not Escape, so `back` goes
+    /// straight to navigation. Otherwise, in the newest modal, else the whole
+    /// screen, the innermost stack that can go back tells its top page
+    /// (`onBackPress`, when it listens) and pops it (`onDismiss`) unless the
+    /// page keeps the user (`popOnBack={false}`); without one, the newest
+    /// dialog gets a close attempt (`onCancel`, reason `"cancel"`) and closes
+    /// when `closeOnEscape`. Fails when there is nothing to go back from.
     pub fn back(&mut self) -> Result<(), String> {
+        self.step("back");
+        if matches!(self.environment.os, Os::MacOs | Os::Windows | Os::Linux)
+            && self.desktop_escape_back()
+        {
+            return self.done();
+        }
+        if !self.go_back(true) {
+            return Err(format!(
+                "{}; {}",
+                failure::NOTHING_TO_GO_BACK_FROM,
+                self.on_screen()
+            ));
+        }
+        self.done()
+    }
+
+    /// Runs [`Self::go_back`] as a settled `"back"` step without re-running
+    /// desktop Escape keymap/window checks (for callers like
+    /// `keyboard.press("escape")` that have already run them).
+    pub(super) fn back_step(&mut self) -> Result<(), String> {
         self.step("back");
         if !self.go_back(true) {
             return Err(format!(
@@ -3629,6 +3679,12 @@ impl Headless {
         let Some(input) = self.screen.input(id) else {
             return;
         };
+        // The platforms give a Return during a composition to the input
+        // method: it commits what is composed and submits nothing.
+        if input.composition.is_some() {
+            self.commit_composition(id);
+            return;
+        }
         let behavior = input.config.submit();
         let payload = EventPayload::Text {
             text: input.text.clone(),
@@ -3683,7 +3739,7 @@ impl Headless {
                 .map_or(Points::ZERO, |s| if s.horizontal { s.x } else { s.y })
         };
         let start = at(&self.screen);
-        let target = (start + distance).clamp(Points::ZERO, self.screen.scroll_end(id));
+        let mut target = (start + distance).clamp(Points::ZERO, self.screen.scroll_end(id));
         if (target - start).abs() < px(0.5) {
             return Err(format!(
                 "`{selector}` cannot scroll by {}: it is at {} of {}",
@@ -3697,11 +3753,13 @@ impl Headless {
             EventPayload::Scroll(s.map_or(Point::default(), |s| point(s.x, s.y)))
         };
         self.send(id, EventKind::ScrollDragStart, offset(&self.screen));
-        // The core may shift the offset meanwhile (`ScrollBy`): each frame
-        // moves on from where the view is.
+        // The core or the app may shift the offset meanwhile (`ScrollBy`,
+        // `scrollTo`): as under a finger, the drag's end moves with it.
         let mut frames = ((target - start).abs() / SCROLL_STEP).ceil() as usize * 2 + 10;
+        let mut set = start;
         loop {
             let now = at(&self.screen);
+            target = (target + now - set).clamp(Points::ZERO, self.screen.scroll_end(id));
             if (target - now).abs() < px(0.5) || frames == 0 {
                 break;
             }
@@ -3711,6 +3769,7 @@ impl Headless {
             } else {
                 (now - SCROLL_STEP).max(target)
             };
+            set = next;
             let Some(scroll) = self.screen.scroll_mut(id) else {
                 break;
             };
@@ -3916,6 +3975,51 @@ mod tests {
             .child(text("the guide").test_id("guide").underline())
             .child(" or ")
             .child(text("this").test_id("marked").bg(rgb(0xfde68a)))
+    }
+
+    #[test]
+    fn a_long_animation_waits_for_frames_past_the_quiet_window() {
+        use nsh_core::animation::{AnimationOp, Driver, Easing};
+
+        let mut app = Headless::start(EngineConfig::new(crate::windowed_root::<Linked>())).unwrap();
+        app.first_render().unwrap();
+        let quiet_at = Instant::now();
+        let end = quiet_at + SETTLE;
+        assert_eq!(app.quiet_deadline(quiet_at, end), quiet_at);
+        // A progress bar that runs for the length of a song.
+        app.animator
+            .apply(&MountItem::Animation(AnimationOp::CreateValue {
+                node: 1,
+                value: 0.0,
+            }));
+        app.animator
+            .apply(&MountItem::Animation(AnimationOp::Start {
+                node: 1,
+                animation: 1,
+                driver: Driver::Timing {
+                    to: 1.0,
+                    duration_ms: 240_000.0,
+                    easing: Easing::Linear,
+                    delay_ms: 0.0,
+                    frame_rate: None,
+                },
+            }));
+        app.animator.tick(&mut app.screen);
+        let frame = app.animator.next_frame().unwrap();
+        assert!(frame > quiet_at);
+        assert_eq!(app.quiet_deadline(quiet_at, end), frame.min(end));
+        assert_eq!(app.quiet_deadline(quiet_at, quiet_at), quiet_at);
+
+        // Both ways of settling still respect their limits and leave the
+        // animation running for the next step.
+        let limit = QUIET + FRAME * 2;
+        let started = Instant::now();
+        assert!(!app.idle_on_system_clock(limit));
+        assert!(started.elapsed() >= limit);
+        let started = Instant::now();
+        assert!(!app.quiet(QUIET, limit));
+        assert!(started.elapsed() >= limit);
+        assert!(app.animator.finishing());
     }
 
     #[test]
@@ -4502,6 +4606,101 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{os:?}: {e}"));
             }
         }
+    }
+
+    /// Two titled pages in a stack, the second over the first with a
+    /// button at the bar's end, and a page with a title item and one with
+    /// its header hidden.
+    #[component]
+    fn TitledPages() -> impl IntoElement {
+        let page = signal("message");
+        nsh_core::element::stack()
+            .flex_1()
+            .child(
+                nsh_core::element::screen()
+                    .title("Inbox")
+                    .child(text("inbox list")),
+            )
+            .child(dynamic(move || match page.get() {
+                "message" => nsh_core::element::screen()
+                    .title("Message")
+                    .header_right(
+                        view()
+                            .test_id("reply")
+                            .size(px(44.0))
+                            .on_press(move || page.set("titled")),
+                    )
+                    .child(text("message body"))
+                    .into_element(),
+                "titled" => nsh_core::element::screen()
+                    .title("Thread")
+                    .header_title(text("Thread item"))
+                    .child(
+                        view()
+                            .test_id("hide")
+                            .size(px(44.0))
+                            .on_press(move || page.set("bare")),
+                    )
+                    .into_element(),
+                _ => nsh_core::element::screen()
+                    .title("Bare")
+                    .header_visible(false)
+                    .child(text("bare body"))
+                    .into_element(),
+            }))
+    }
+
+    /// iOS's and Android's bars show a page's `title` themselves: headless
+    /// runs show it in the bar's row, a header on iOS (as its navigation
+    /// bar marks it) and plain text on Android, unless a title item stands
+    /// in for it or the header is hidden. Desktops show the page's own
+    /// header only.
+    #[test]
+    fn a_system_bar_shows_the_page_title() {
+        for os in [Os::Ios, Os::Android] {
+            let mut config = EngineConfig::new(Root::of::<TitledPages>());
+            config.viewport = Size::new(px(390.0), px(800.0));
+            config.environment.os = os;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            let screen = app.screen();
+            assert!(screen.shows("Message"), "{os:?}: {:?}", screen.texts());
+            assert!(!screen.shows("Inbox"), "{os:?}: {:?}", screen.texts());
+            assert_eq!(
+                screen.count("role:header[Message]").unwrap(),
+                usize::from(os == Os::Ios),
+                "{os:?}"
+            );
+            // In the bar's row, before the button at its end.
+            let title = screen.layout("text:Message").unwrap().expect("the title");
+            let reply = screen.layout("id:reply").unwrap().expect("the button");
+            assert_eq!(title.bounds.size.height, px(44.0), "{os:?}: {title:?}");
+            assert_eq!(title.bounds.origin.y, px(0.0), "{os:?}: {title:?}");
+            assert!(
+                title.bounds.origin.x + title.bounds.size.width <= reply.bounds.origin.x,
+                "{os:?}: {title:?} {reply:?}"
+            );
+            // A title item stands in for the bar's title.
+            app.press("id:reply").unwrap();
+            app.wait_for("Thread item").unwrap();
+            assert!(!app.shows("Thread"), "{os:?}: {:?}", app.screen().texts());
+            // A hidden header shows no title.
+            app.press("id:hide").unwrap();
+            app.wait_for("bare body").unwrap();
+            assert!(!app.shows("Bare"), "{os:?}: {:?}", app.screen().texts());
+            // Back on the first page, its title is in the bar.
+            app.back().unwrap();
+            app.wait_for("inbox list").unwrap();
+            assert!(app.shows("Inbox"), "{os:?}: {:?}", app.screen().texts());
+        }
+        let mut config = EngineConfig::new(crate::windowed_root::<TitledPages>());
+        config.viewport = Size::new(px(390.0), px(800.0));
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        assert!(app.shows("message body"), "{:?}", app.screen().texts());
+        assert!(!app.shows("Message"), "{:?}", app.screen().texts());
     }
 
     /// A press whose task finishes a turn later, with no time passing.
@@ -5558,6 +5757,44 @@ mod tests {
             error.starts_with("`id:rows` cannot scroll by 10: it is at "),
             "{error}"
         );
+    }
+
+    /// Rows whose app moves the list 1000 points on as it passes 100 and
+    /// 3000, as a chat does when older messages land above.
+    #[component]
+    fn ShiftedRows() -> impl IntoElement {
+        let rows = element_ref();
+        scroll()
+            .test_id("rows")
+            .flex_1()
+            .element_ref(&rows)
+            .on_scroll(move |e: &ScrollEvent| {
+                let y = e.offset.y.0;
+                if (100.0..200.0).contains(&y) || (3000.0..3100.0).contains(&y) {
+                    rows.scroll_to(point(px(0.0), e.offset.y + px(1000.0)), false);
+                }
+            })
+            .children((0..100).map(|i| view().h(px(50.0)).child(text(format!("Row {i}")))))
+    }
+
+    #[test]
+    fn a_drag_keeps_the_offset_the_app_moved_meanwhile() {
+        let mut app =
+            Headless::start(EngineConfig::new(crate::windowed_root::<ShiftedRows>())).unwrap();
+        app.first_render().unwrap();
+        let Pick::One(rows) = app
+            .screen()
+            .scroll_view(&Selector::parse("id:rows").unwrap())
+        else {
+            panic!("one list");
+        };
+        let y = |app: &Headless| app.screen().scroll(rows).unwrap().y;
+        // The drag moves 500 on its own, the app 1000 more.
+        app.scroll("id:rows", px(500.0)).unwrap();
+        assert_eq!(y(&app), px(1500.0));
+        // Not past the end: 2000 on its own and 1000 from the app pass it.
+        app.scroll("id:rows", px(2000.0)).unwrap();
+        assert_eq!(y(&app), app.screen().scroll_end(rows));
     }
 
     /// A card that pans, a button, a pad listening to touches and a list
@@ -7364,8 +7601,7 @@ mod tests {
         view()
             .child(text(move || format!("Saved {}", saved.get())))
             .child(text("Save").on_press(move |_: &()| {
-                let dialog = nsh_core::file_dialog::SaveDialog::new().file_name("Untitled.md");
-                let path = pick_save_path(dialog);
+                let path = file_dialog().file_name("Untitled.md").save_file();
                 spawn(async move {
                     let path = match path.await {
                         Ok(Some(path)) => path,
@@ -7387,7 +7623,7 @@ mod tests {
         app.press("Save").unwrap();
         app.wait_for("Saved unavailable").unwrap();
         assert!(app.screen().file_requests().is_empty());
-        app.on_pick_save_path(None).unwrap();
+        app.on_save_dialog(None).unwrap();
         app.press("Save").unwrap();
         app.wait_for("Saved cancelled").unwrap();
         // Absolute on every OS the tests run on: reveal refuses the rest.
@@ -7396,7 +7632,7 @@ mod tests {
         } else {
             "/docs/a.md"
         };
-        app.on_pick_save_path(Some(docs.into())).unwrap();
+        app.on_save_dialog(Some(docs.into())).unwrap();
         app.press("Save").unwrap();
         app.wait_for(&format!("Saved {docs} true")).unwrap();
         let requests = app.screen().file_requests();
@@ -7638,7 +7874,12 @@ mod tests {
         nsh_core::element::desktop::window()
             .id("main")
             .default_size(Size::new(px(1280.0), px(820.0)))
-            .content(|| view().flex_1().test_id("root"))
+            .content(|| {
+                view().flex_1().test_id("root").child(text(|| {
+                    let size = nsh_core::element::window();
+                    format!("window {}x{}", size.width.0, size.height.0)
+                }))
+            })
     }
 
     /// Waits for view `selector` to be laid out at `want`, and fails with
@@ -7671,12 +7912,15 @@ mod tests {
         // No size given: the window's own default size.
         let mut app = start(false);
         laid_out_at(&mut app, "id:root", Size::new(px(1280.0), px(820.0)));
+        // `windowSize()` is that window's, not the hidden host's.
+        reports_window(&mut app, "window 1280x820");
 
         // A size given: the window is that size, as laid out and as the
         // platform reports it.
         let mut app = start(true);
         let viewport = Size::new(px(1440.0), px(1200.0));
         laid_out_at(&mut app, "id:root", viewport);
+        reports_window(&mut app, "window 1440x1200");
         let state = app.window_state("main").unwrap().unwrap();
         assert_eq!(state.content_bounds.size, viewport);
 
@@ -7684,6 +7928,17 @@ mod tests {
         let short = Size::new(px(1440.0), px(700.0));
         app.set_viewport(short).unwrap();
         laid_out_at(&mut app, "id:root", short);
+        reports_window(&mut app, "window 1440x700");
+    }
+
+    /// Waits for the app to show `want` (its `windowSize()`), and fails with
+    /// what it shows.
+    fn reports_window(app: &mut Headless, want: &str) {
+        let selector = format!("text:{want}");
+        let waited = app.wait_until(&selector, Duration::from_secs(2), |s| {
+            s.layout(&selector).ok().flatten().is_some()
+        });
+        assert!(waited.is_ok(), "the app does not show {want:?}");
     }
 
     /// `root` on Linux, the platform whose views get the keyboard focus

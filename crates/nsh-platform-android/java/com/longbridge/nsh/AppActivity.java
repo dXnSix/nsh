@@ -9,6 +9,7 @@ import android.os.Bundle;
 public final class AppActivity extends Activity {
     private NshView view;
     private ShareReceiver shares;
+    private final SamsungPen samsungPen = new SamsungPen();
 
     /** Created by the system from the manifest. */
     public AppActivity() {}
@@ -22,6 +23,12 @@ public final class AppActivity extends Activity {
             this.view = view;
             this.shares = shares;
         }
+    }
+
+    /** The S Pen's side button on Samsung devices, as the standard stylus button ({@link SamsungPen}). */
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        return samsungPen.dispatch(e, super::dispatchTouchEvent);
     }
 
     @Override
@@ -58,7 +65,7 @@ public final class AppActivity extends Activity {
         handleIntent(intent, state == null);
         if (rustApp()) view.runRustApp("nsh");
         // A newer signed package of the app's code it downloaded runs instead.
-        else view.loadAssetBundle("nsh", true);
+        else view.loadAssetBundle("nsh");
     }
 
     /** A Rust app (`nsh package --rust` sets the manifest's `com.longbridge.nsh.RUST`). */

@@ -218,7 +218,7 @@ pub(crate) fn composited_image(window: &NSWindow) -> Result<CFRetained<CGImage>,
 /// `window`, its sheets and its visible child windows (popups: overlays,
 /// menus, tooltips, select lists), frontmost first (the order the window
 /// server composites them in).
-fn front_to_back(window: &NSWindow, windows: &mut Vec<Retained<NSWindow>>) {
+pub(crate) fn front_to_back(window: &NSWindow, windows: &mut Vec<Retained<NSWindow>>) {
     if let Some(sheet) = window.attachedSheet() {
         front_to_back(&sheet, windows);
     }

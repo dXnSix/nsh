@@ -49,6 +49,7 @@ mod events;
 mod file_drop;
 mod focus;
 mod geom;
+mod headless;
 mod host_settings;
 mod image;
 mod input;

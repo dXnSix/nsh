@@ -292,16 +292,18 @@ pub use crate::{
         toolbar_group, toolbar_separator,
     },
     tooltip::{Tooltip, TooltipElement, TooltipEvent, TooltipProps, tooltip},
-    tree::{Tree, TreeApi, TreeElement, TreeEntry, TreeEvent, TreeItem, TreeProps, tree},
+    tree::{
+        Tree, TreeApi, TreeElement, TreeEntry, TreeEvent, TreeItem, TreeItemPress, TreeProps, tree,
+    },
 };
 #[cfg(feature = "editor")]
 pub use crate::{
     diff::{
         DiffAnnotation, DiffChange, DiffDecoration, DiffExpand, DiffFile, DiffFileStatus, DiffHunk,
         DiffHunkBounds, DiffIndicators, DiffInline, DiffLayout, DiffLine, DiffLineRange,
-        DiffSeparator, DiffSide, DiffStats, DiffStatsOptions, DiffView, DiffViewApi,
-        DiffViewClasses, DiffViewElement, DiffViewEvent, DiffViewPart, DiffViewProps,
-        DiffViewStyles, diff_view,
+        DiffRevealOptions, DiffSeparator, DiffSide, DiffStats, DiffStatsOptions, DiffView,
+        DiffViewApi, DiffViewClasses, DiffViewElement, DiffViewEvent, DiffViewPart, DiffViewProps,
+        DiffViewStyles, DiffVisibleLines, DiffVisibleRange, diff_view,
     },
     editor::{
         Editor, EditorApi, EditorBlock, EditorBlockPlacement, EditorBounds, EditorClasses,
@@ -628,6 +630,27 @@ pub fn specs() -> Vec<Arc<ComponentSpec>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn select_item_declares_keywords() {
+        let declarations = nsh_core::element::declarations(&super::registry(), &[]);
+        let item = declarations
+            .split_once("export interface SelectItem")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(item.contains("keywords?: (string)[];"), "{item}");
+        let entry = declarations
+            .split_once("export interface SelectEntry")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(!entry.contains("keywords"), "{entry}");
+    }
+
     /// A `ToggleGroup` may leave its axis out, keeping both pairs of arrow
     /// keys and no orientation: the generated declaration says so.
     #[test]
@@ -945,7 +968,7 @@ mod web_gates {
 
     use crate::parts::{self, Part};
 
-    thread_local! {
+    nsh_core::pooled_thread_local! {
         static GATED: RefCell<Vec<Part>> = const { RefCell::new(Vec::new()) };
     }
 

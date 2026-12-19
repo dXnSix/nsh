@@ -315,8 +315,33 @@ fn export_name(n: &ModuleExportName<'_>) -> String {
     }
 }
 
-/// The primitives `program` imports: local name -> what its tag compiles to.
-fn imported_primitives(
+/// The built-in primitives `program` imports: local name -> what its tag compiles to.
+pub(crate) fn imported_primitives(program: &Program<'_>) -> HashMap<String, Compiled> {
+    let mut out = HashMap::new();
+    for statement in &program.body {
+        let Statement::ImportDeclaration(i) = statement else {
+            continue;
+        };
+        let module = i.source.value.as_str();
+        for spec in i.specifiers.iter().flatten() {
+            let ImportDeclarationSpecifier::ImportSpecifier(s) = spec else {
+                continue;
+            };
+            let imported = export_name(&s.imported);
+            if let Some(&(.., compiled)) = PRIMITIVES
+                .iter()
+                .find(|(m, e, _)| *m == module && *e == imported)
+            {
+                out.insert(s.local.name.to_string(), compiled);
+            }
+        }
+    }
+    out
+}
+
+/// The primitives `program` imports (built-in and UI-set): local name -> what
+/// its tag compiles to.
+fn imported_primitives_with(
     program: &Program<'_>,
     set_primitives: &HashMap<(String, String), ResolvedPrimitive>,
 ) -> HashMap<String, ResolvedPrimitive> {
@@ -370,7 +395,7 @@ pub(crate) fn transform<'a>(
         used: [false; HELPERS.len()],
         vars: Cell::new(0),
         components: &modules.components,
-        primitives: imported_primitives(program, &modules.primitives),
+        primitives: imported_primitives_with(program, &modules.primitives),
         stamps: stamp.map(|module| Stamps::new(module, source)),
         templates: Vec::new(),
         template_ids: HashMap::new(),

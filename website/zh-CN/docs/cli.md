@@ -1,8 +1,8 @@
 ---
 title: 命令行
 description: NSH 的全部子命令与参数：init、build、test、check、theme、dev、run、package，以及签名相关的 keygen、certify、publish、verify、symbolicate 和 revoke。
-order: 6
-group: start
+order: 10
+group: tools
 ---
 
 # 命令行
@@ -78,7 +78,7 @@ nsh init [DIR] [--name <NAME>] [--template <ts|rust|mixed>] [--nsh-source <DIR>]
 ## nsh run
 
 ```sh
-nsh run [ENTRY] [--app <DIR>] [--target macos|linux|windows|ios|android|gpui|tui|web|tizen-web|tizen|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--auto-reload] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--idiom tv|desktop] [--background] [--sign <IDENTITY>] [--extension <ENTRY>]... [-- <ARG>...]
+nsh run [ENTRY] [--app <DIR>] [--target macos|linux|windows|ios|android|gpui|tui|web|tizen-web|tizen|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--auto-reload] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--idiom tv|desktop] [--background] [--headless] [--sign <IDENTITY>] [--extension <ENTRY>]... [-- <ARG>...]
 ```
 
 ```sh
@@ -109,6 +109,7 @@ nsh run my-app/App.tsx --target web
 | `--display <N>` | 主显示器 | 窗口在哪个显示器上居中打开：`1` 是主显示器（带菜单栏的那个），`2` 是下一个，依此类推；没有这个编号的显示器时在主显示器上打开（`--target macos`，TSX 入口）。 |
 | `--idiom <IDIOM>` | `nsh.json` 的 `dev.idiom`，否则为宿主自己的 | 应用以哪类设备运行：`tv` 让它像在电视上一样运行（`platform.tv`、`tv={{…}}` 属性、移动端行为），从而在本机上构建 10 英尺布局和焦点；`desktop` 让 Web 页面无论浏览器的指针和宽度如何都以桌面界面风格运行（[电视](./platform-specific.md#在桌面上构建电视布局)）。适用于 `--target gpui`（窗口尺寸不变：`--window-size 1920x1080` 显示电视的整个屏幕）和 `--target web`；其他宿主以其设备自己的界面风格运行，会拒绝该参数。 |
 | `--background` | | 应用不会成为当前活跃的应用，和 `nsh test` 运行应用的方式一样：窗口照常显示，键盘留在你正在输入的应用里，发给它窗口的输入（驱动它的 agent、UI 测试）照样能到达。在 macOS 上它运行时没有 Dock 图标和菜单栏。用于不需要你盯着的运行，比如你工作时 agent 在检查一处改动（`--target macos`、`linux`、`windows` 和 `gpui`，TSX 入口）。 |
+| `--headless` | | 应用完全不出现在本机屏幕上，运行期间启动的东西也随它一起结束：和 `nsh test --target <TARGET> --headless` 运行应用的方式相同（[不显示窗口](./testing-and-trace.md#不显示窗口)），供 agent 或脚本操作（支持附着的 host 上用 `nsh test --attach`）或读取日志（`--target macos`、`linux`、`windows`、`gpui`、`ios` 和 `android`，TSX 入口）。 |
 | `--sign <IDENTITY>` | ad hoc 签名 | 给 macOS 宿主签名的代码签名身份，与 `nsh package --sign` 取值相同，比如 `"Apple Development: …"`。宿主的签名从此每次构建都保持不变，应用的 Rust 代码重新编译后仍能访问它的钥匙串项（[macOS](./macos.md#为开发宿主签名)）（`--target macos`）。 |
 | `--extension <ENTRY>` | | 在应用之上运行的[扩展包](./extensions.md)入口或目录，运行方式和已安装的扩展相同。它和应用一起构建和提供，修改它会让应用重新加载。可写多次。应用需在 `nsh.json` 的 `"extensions"` 里声明它提供的 API。仅限 TSX 入口。 |
 
@@ -140,7 +141,7 @@ nsh dev [ENTRY] [--app <DIR>] [--target macos|linux|windows|ios|android|gpui|tui
 ## nsh test
 
 ```sh
-nsh test [PATH] [--filter <NAME>] [--release] [--coverage] [--trace] [--fps] [--junit <FILE>] [--jobs <N>] [--target <TARGET>] [--browser <PATH>] [--web-host <JS>] [--device <DEVICE>] [--display <N>] [--foreground] [--idiom tv|desktop] [--attach[=<PORT>]]
+nsh test [PATH] [--filter <NAME>] [--release] [--coverage] [--trace] [--fps] [--junit <FILE>] [--jobs <N>] [--target <TARGET>] [--browser <PATH>] [--web-host <JS>] [--device <DEVICE>] [--display <N>] [--foreground] [--headless] [--idiom tv|desktop] [--attach[=<PORT>]]
 ```
 
 以无界面方式运行应用的测试（[测试](./testing-and-trace.md)）：运行目录 `PATH`（默认为当前目录；跳过隐藏目录、`node_modules`、`target` 和 Git 忽略的内容，除非 `PATH` 就是这个目录）中的测试文件（`*.test.tsx`、`*.test.ts`，导入 `nsh/test`），或者测试文件 `PATH` 本身。如果传入的是带有自己 Rust crate 的应用（`nsh.json` `"rust"`：Rust 应用，或带 crate 的 TSX 应用）的目录，它会先在目录中每个 crate 自己的目录下运行 `cargo test`，并把每个 Rust 测试与 TypeScript 测试一起显示和计数，归在其测试目标的文件下（`src/lib.rs › tests::adds`）；只有 Rust 测试的 Rust 应用也这样测试。每个测试文件在各自的引擎上运行，测试打开的每个应用又在另一个全新的引擎上运行。它为每个测试打印一行；失败时还会打印抛出的内容、它在测试文件中的位置和屏幕上的文字。只要有失败，就以非零退出码结束。如果传入的是应用入口（`nsh test App.tsx`；Rust 应用为 `nsh test nsh.json`），它会在真实网络下打开应用，让它运行 1.2 s，然后执行标准输入给出的步骤（`await app.press("Add")`，其中 `app` 就是这个应用）。TSX 应用在 CLI 自己的进程里运行；带有自己 Rust crate 的应用在用这些 crate 构建的无界面运行器中运行，由 CLI 为它构建入口。除非测试以 Android 打开应用（`open` 的 `platform`），无界面运行按 iOS 处理：`platform.os` 为 `"ios"`，`ios:` 类和 `ios={{…}}` 属性都会生效。
@@ -164,6 +165,7 @@ nsh test [PATH] [--filter <NAME>] [--release] [--coverage] [--trace] [--fps] [--
 | `--device <DEVICE>` | 配合 `--target ios`：应用在哪个模拟器里运行，按名称（`"iPhone 16 Pro"`）或 UDID 指定。默认：已启动的模拟器，否则启动最新的 iPhone。配合 `--target android`：应用在哪台设备或模拟器上运行，按序列号（`adb devices` 列出的）指定。默认：`ANDROID_SERIAL` 指定的那台，否则第一台。 配合 `--target tizen`：电视或模拟器的 `sdb` 序列号（`192.168.1.5:26101`）。默认：`sdb devices` 列出的唯一一台。 配合 `--attach`：会话里接收步骤的宿主，按会话终端里显示的名字或按 `--target` 的平台名（`gpui`）指定。默认：最后连上的那个。 |
 | `--display <N>` | 配合 `--target macos` 或 `gpui`：应用窗口在哪个显示器上居中打开：`1` 是主显示器（在 macOS 上是带菜单栏的那个），`2` 是下一个，依此类推；没有这个编号的显示器时在主显示器上打开。默认在副显示器（主显示器之外的第一个，且不是它的镜像）上打开，让测试运行占用一块单独的屏幕；只有一个显示器时在主显示器上打开。测试在每个显示器上的运行结果相同。 |
 | `--foreground` | 配合 `--target macos`、`windows`、`gpui` 或 `linux`：让应用成为当前活跃的应用，和用户使用时一样。默认应用在后台运行：窗口照常显示，键盘留在你正在输入的应用里，测试的点击、按键和快捷键直接发给这些窗口。在 Linux 桌面上，后台的按键直接输入到控件里，和 Wayland 上一样；测试 Tab、方向键或输入法时请带上 `--foreground`。在没有人输入的显示器上（Xvfb），Linux 应用无论是否带这个选项都按前台方式运行。依赖应用处于活跃状态的测试（`lifecycle()` 随应用是否活跃而变），或 `examples/gallery/tools/perf.py` 这类性能测量（它会传入该选项），应带上它运行。 |
+| `--headless` | 配合 `--target`：应用完全不出现在本机屏幕上，运行结束后也不留下它启动的任何进程。host、输入和截图都是平台自己的，和有窗口时一样（[不显示窗口](./testing-and-trace.md#不显示窗口)）。在 iOS 和 Android 上，应用运行在 NSH 自己的模拟器里：和 `--device` 指定的设备同款，否则是最新的 iPhone，或已安装的最新 Android 系统镜像。不带 `--target` 的运行，以及 `web` 和 `tui`，本来就不显示任何东西。不能和 `--foreground`、`--attach` 一起用。 |
 | `--idiom <IDIOM>` | 测试打开的应用以哪种界面风格运行，覆盖 `nsh.json` 的 `dev.idiom`，与 `nsh run` 相同：`tv` 让它们像在电视上一样运行（`platform.tv`、`tv={{…}}` 属性），从而在本机上测试电视的布局和焦点；`desktop` 以桌面运行。适用于 `--target gpui` 和 `--target web`（覆盖测试的 `open` 给出的桌面 `platform`）；其他目标和 headless 运行会拒绝该参数，并忽略 `nsh.json` 中的设置，同时给出警告（[电视](./platform-specific.md#在桌面上构建电视布局)）。 |
 | `--attach[=<PORT>]` | 驱动正在运行的 `nsh run` 或 `nsh dev` 会话里的应用，就在它的窗口里，保持原样，而不是另开一个：`PORT` 上的会话，否则本机正在运行的那个（同时有几个时选当前应用的）。执行标准输入给出的步骤，或执行一个测试文件，文件里的 `open` 附着到这个应用；结束后应用照常运行。只接受本机（[驱动正在运行的会话](./testing-and-trace.md#驱动正在运行的会话)）。 |
 | `--web-host <JS>` | headless 运行时测试打开的应用所用的 Web 页面宿主模块（默认：`nsh.json` 的 `web.host`；它导出 `createHost(player)`）：它应答应用的 [`host`](../modules/nsh.md#host) 调用，它的 `player.hostEvent` 会送到 `host.on`（[测试](./testing-and-trace.md#页面的宿主)）。只用于 headless 运行；`--target web` 运行 `nsh.json` 的 `web.host`。 |
@@ -186,7 +188,7 @@ NSH 生成的文件都放在 `.nsh/` 下：类型声明、runner 源码，以及
 nsh check [ENTRY] [--tsc <TSC>] [--format <FORMAT>] [-- <TSC ARGS>...]
 ```
 
-对应用做类型检查。带有自己 Rust crate 的应用（`nsh.json` `"rust"`）会先在每个 crate 自己的目录下用 `cargo check --all-targets` 检查它（包括它的测试）；Cargo 报错时以非零退出码结束。Rust 应用（`"root"`）随后只检查它所拥有的 TypeScript：有 `tsconfig.json`（`nsh init --template rust` 为 `App.test.tsx` 写入的那个）时，它的测试文件也会做类型检查。TypeScript 检查会刷新 `.nsh/types` 和 `.nsh/tsconfig.json`，然后以应用的 `tsconfig.json` 运行 `tsc -p <应用目录> --noEmit`。它使用原生编译器 TypeScript 7，不需要 Node：第一次运行时从 npm registry 下载（约 9 MB），按 NSH 记录的校验和校验，并保存在 NSH 的缓存里（macOS 上为 `~/Library/Caches/nsh`，Linux 上为 `~/.cache/nsh`，Windows 上为 `%LOCALAPPDATA%\nsh`，或 `NSH_CACHE`）。有类型错误时以非零退出码结束。`tsconfig.json` 没有继承 `./.nsh/tsconfig.json`（NSH 在那里维护它的 TypeScript 设置）时会给出警告（[项目结构](./project-structure.md)）。
+对应用做类型检查。带有自己 Rust crate 的应用（`nsh.json` `"rust"`）会先在每个 crate 自己的目录下用 `cargo check --all-targets` 检查它（包括它的测试）；Cargo 报错时以非零退出码结束。Rust 应用（`"root"`）随后只检查它所拥有的 TypeScript：有 `tsconfig.json`（`nsh init --template rust` 为 `App.test.tsx` 写入的那个）时，它的测试文件也会做类型检查。TypeScript 检查会刷新 `.nsh/types` 和 `.nsh/tsconfig.json`，然后以应用的 `tsconfig.json` 运行 `tsc -p <应用目录> --noEmit`。它使用原生编译器 TypeScript 7，不需要 Node：第一次运行时从 npm registry 下载（约 9 MB），按 NSH 记录的校验和校验，并保存在 NSH 的缓存里（macOS 上为 `~/Library/Caches/nsh`，Linux 上为 `~/.cache/nsh`，Windows 上为 `%LOCALAPPDATA%\nsh`，或 `NSH_CACHE`）。有类型错误时以非零退出码结束。`tsconfig.json` 没有继承 `./.nsh/tsconfig.json`（NSH 在那里维护它的 TypeScript 设置）时会给出警告（[项目结构](./project-structure.md)）。按锁定版本附带的 [API 记录](./nshm.md#recording-its-api)，`nsh.json` 接受的某个 Rust nshm 版本缺少应用用到的内容时，它也会给出警告。
 
 | 参数 | 说明 |
 |---|---|
@@ -196,9 +198,11 @@ nsh check [ENTRY] [--tsc <TSC>] [--format <FORMAT>] [-- <TSC ARGS>...]
 
 编译器下载停滞时，命令会报告超时和下载 URL。
 
+在 TSX 和 JSX 中，`nsh check` 会用运行时的 WGSL 编译器检查 [Shader](../elements/shader.md) 等元素的静态 `source`。源码无效时会发出警告，指出表达式在文件中的位置，并在编译器能定位问题时给出 WGSL 字符串内的行号和列号。
+
 ### JSON 输出
 
-`nsh check --format json` 在 stdout 输出一个 JSON 文档，进度行仍在 stderr。它列出类型错误、NSH 自身源码检查的警告（未知的 Tailwind 类、语言文件、`capabilities.fs` 根目录、`nsh.json` 的键），以及中止检查的错误（缺少 `tsconfig.json`、crate 编译失败）。文件路径相对于 `root`，即应用目录。`errors` 不为零时以非零退出码结束。
+`nsh check --format json` 在 stdout 输出一个 JSON 文档，进度行仍在 stderr。它列出类型错误、NSH 自身源码检查的警告（未知的 Tailwind 类、无效的 WGSL、语言文件、`capabilities.fs` 根目录、`nsh.json` 的键），以及中止检查的错误（缺少 `tsconfig.json`、crate 编译失败）。文件路径相对于 `root`，即应用目录。`errors` 不为零时以非零退出码结束。
 
 ```json
 {
@@ -219,9 +223,12 @@ nsh check [ENTRY] [--tsc <TSC>] [--format <FORMAT>] [-- <TSC ARGS>...]
 | `TS<编号>` | `tsc` | error 或 warning | TypeScript 的诊断，带文件、行和列。 |
 | `tsc` | `tsc` | error | `tsc` 失败但没有给出自己的诊断；消息中是它的输出。 |
 | `nsh-unknown-class` | `nsh` | warning | `class`、`classList` 或 `contentContainerClass` 中 Tailwind 和应用主题都没有定义的类。 |
+| `nsh-invalid-shader` | `nsh` | warning | 静态 `source` 中的 WGSL 编译失败。 |
 | `nsh-locale` | `nsh` | warning | 某个语言缺少的键，或各语言之间不一致的 `%{name}` 占位符。 |
 | `nsh-fs-root` | `nsh` | warning | 在某个平台上不授予任何权限的 `capabilities.fs` 根目录。 |
 | `nsh-tsconfig` | `nsh` | warning | `tsconfig.json` 没有继承 `./.nsh/tsconfig.json`。 |
+| `nsh-nshm-requirement` | `nsh` | warning | 按 nshm 的 [API 记录](./nshm.md#recording-its-api)，`nsh.json` 接受的某个 Rust nshm 版本早于首次提供应用所用内容的版本。 |
+| `nsh-nshm-untagged` | `nsh` | warning | 来自 Git 的 nshm 锁定在其版本标签以外的提交上，宿主无法区分二者。 |
 | `nsh-warning` | `nsh` | warning | 其他警告，例如 NSH 忽略的 `nsh.json` 键。 |
 | `nsh-error` | `nsh` | error | 中止检查的错误，下面附有详情（crate 编译失败时是 Cargo 的错误）。 |
 
@@ -280,7 +287,7 @@ nsh package [ENTRY] --target ios|ios-simulator|android|macos|linux|windows|web|t
 | `--id <ID>` | Bundle identifier，例如 `com.example.app`。 |
 | `--app-version <VERSION>` | 版本号，例如 `1.2.0`。 |
 | `--build <BUILD>` | 构建号。 |
-| `--icon <ICON>` | 应用图标：正方形 PNG，最好是 1024×1024。 |
+| `--icon <ICON>` | 应用图标：SVG、正方形 PNG（最好是 1024×1024），iOS 和 macOS 也支持 Icon Composer 的 `.icon`。 |
 | `--sign <IDENTITY>` | iOS 设备和 macOS：代码签名身份，例如 `"Apple Development: …"` 或 `"Developer ID Application: …"`。在 macOS 上启用 Hardened Runtime 和安全时间戳；`-` 为 ad hoc 签名。不传时 iOS 和 macOS 包都不签名（[未签名的包](./packaging.md#未签名的包)）。`tizen-web` 和 `tizen`：Tizen SDK 的 `tz` 签名所用的证书配置（默认：`nsh.json` 的 `tizen.signing`）。 |
 | `--profile <FILE>` | iOS 设备：描述文件（`.mobileprovision`），entitlements 取自其中。可以重复传入，给每个应用扩展（`nsh.json` `ios.extensions`）各传一个。macOS：应用的描述文件（`.provisionprofile`），会被嵌入，授予只有描述文件才能授予的 entitlements 和应用身份；配合 `--format pkg` 时为 Mac App Store 描述文件（见[打包](./packaging.md#the-mac-app-store)）。 |
 | `--installer-sign <IDENTITY>` | macOS `--format pkg`：为安装包签名的身份，例如 `"3rd Party Mac Developer Installer: …"`。 |
@@ -391,6 +398,14 @@ nsh component remove <NAME>...
 nsh compat record [DIR] [--features <FEATURE>,...]
 ```
 
+## nsh compat check
+
+供 CI 检查 Rust nshm 的 API 记录：记录与 `nsh compat record` 现在写出的一致，`cargo package` 会把它随包发布，并且在一条兼容的版本线内，它保留了不高于 crate 当前版本的最高已发布版本的 API（[在 CI 中检查它](./nshm.md#checking-it-in-ci)）。`--features` 与 `record` 一样决定如何描述 crate。`--baseline` 改为与另一个已发布版本或某个目录中的 crate 比较。`--format json` 在 stdout 上把结果输出为一个带稳定代码的 JSON 文档。nshm 兼容或没有已发布的版本可比较时以 0 退出，不兼容时以 1 退出，读不到任何已发布版本时以 2 退出。
+
+```sh
+nsh compat check [DIR] [--features <FEATURE>,...] [--baseline <VERSION|PATH>] [--format json]
+```
+
 ## 签名命令
 
 这些命令用于生成和校验签名包（`.nshpkg`）：嵌入 NSH 的应用会下载这些应用包，并在运行前进行校验。[签名包](./signed-packages.md)介绍了整个模型（由离线保存的根密钥为某些应用 id 认证 release 密钥）。
@@ -439,6 +454,7 @@ nsh publish [ENTRY] --key <KEY.secret> --cert <CERT> [-o <OUT>] [--id <ID>] [--a
 ```
 
 以 release 模式构建应用并签名为一个包。元数据来自 `nsh.json`，可被参数覆盖。
+按 Rust nshm 的 [API 记录](./nshm.md#recording-its-api)，包要求的 nshm 版本缺少它用到的内容时，发布失败（[签名包](./signed-packages.md#native-code-a-package-needs)）。
 
 加 `--extension` 时构建的是宿主应用的[扩展包](./extensions.md)：入口的默认导出就是宿主应用用自己的 API 调用的 `activate`。
 

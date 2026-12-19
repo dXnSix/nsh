@@ -882,11 +882,15 @@ impl Writer<'_> {
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
                 .clamp(1, 6);
-            format!(
-                "{} {}",
-                "#".repeat(level as usize),
-                self.inline(node.content())
-            )
+            // A final run of hashes after a space or tab closes an ATX
+            // heading. Escaping the first hash keeps the whole run as text.
+            let mut title = self.inline(node.content());
+            let end = title.trim_end_matches([' ', '\t']);
+            let before = end.trim_end_matches('#');
+            if before.len() < end.len() && before.ends_with([' ', '\t']) {
+                title.insert(before.len(), '\\');
+            }
+            format!("{} {title}", "#".repeat(level as usize))
         } else if name == n.blockquote {
             prefix_lines(&self.blocks(node), "> ", ">")
         } else if name == n.code_block {
@@ -1185,14 +1189,14 @@ fn code_span(text: &str) -> String {
     format!("{fence}{pad}{text}{pad}{fence}")
 }
 
-/// A link destination and title: angle brackets when the URL has spaces
+/// A link or image destination and title: angle brackets when the URL has spaces
 /// or parentheses, the title quoted with its quotes escaped.
 fn destination(url: &str, title: &str) -> String {
-    let url = if url.contains([' ', '(', ')', '<', '>']) || url.is_empty() {
-        format!("<{}>", url.replace('<', "\\<").replace('>', "\\>"))
-    } else {
-        url.to_string()
-    };
+    // Escape literal backslashes before adding escapes for angle brackets.
+    let mut url = url.replace('\\', "\\\\");
+    if url.contains([' ', '(', ')', '<', '>']) || url.is_empty() {
+        url = format!("<{}>", url.replace('<', "\\<").replace('>', "\\>"));
+    }
     if title.is_empty() {
         url
     } else {
@@ -1327,6 +1331,32 @@ mod tests {
             Some(&Value::from("rust"))
         );
         assert_eq!(doc.child(4).ty().name(), "horizontalRule");
+    }
+
+    #[test]
+    fn headings_keep_literal_trailing_hashes() {
+        for (md, expected) in [
+            ("# Version \\#\n", "# Version \\#\n"),
+            ("Version ##\n==========\n", "# Version \\##\n"),
+            ("## **Version** &#35;\n", "## **Version** \\#\n"),
+            ("# Version\t\\###\n", "# Version\t\\###\n"),
+            ("# C#\n", "# C#\n"),
+            ("# \\##\n", "# \\##\n"),
+            ("# Version # tag\n", "# Version # tag\n"),
+            ("# Version ###\n", "# Version\n"),
+            ("Paragraph #\n", "Paragraph #\n"),
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
+    fn heading_hashes_before_trailing_whitespace_are_escaped() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        let doc = f.parse(&schema, "# Version &#35;&#32;&#9;\n").unwrap();
+        assert_eq!(f.serialize(&doc).unwrap(), "# Version \\# \t\n");
     }
 
     #[test]
@@ -1627,6 +1657,26 @@ mod tests {
         ] {
             let (_, out) = round_trip(md);
             assert_eq!(out, md);
+        }
+    }
+
+    #[test]
+    fn link_destinations_preserve_backslashes() {
+        for md in [r"[folder](C:\\docs\\)", r"[guide](guides\\#intro)"] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn image_destinations_preserve_backslashes() {
+        for md in [
+            r#"![plan](<C:\\My Docs\\> "Plan")"#,
+            r"![chart](plots\\#1.png)",
+            r"![arrow](<a\\\>b>)",
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), md);
         }
     }
 

@@ -123,9 +123,9 @@ ops::CoalescedSample.tilt_x                                      # a pen tilt in
 ops::CoalescedSample.tilt_y                                      # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
 ops::CoalescedSample.timestamp                                   # time
 ops::Command::RenderCanvas.scale                                 # pixels per point, a ratio
-core::Core::scroll_listener ->                                   # time and a zoom scale factor (the sizes it gives are typed)
-core::Core::set_font_scale(scale)                                # a font scale factor
-core::Core::set_zoom(scale)                                      # a zoom scale factor
+core::viewport::Core::scroll_listener ->                         # time and a zoom scale factor (the sizes it gives are typed)
+core::config::Core::set_font_scale(scale)                        # a font scale factor
+core::viewport::Core::set_zoom(scale)                            # a zoom scale factor
 core::ui_scale::Core::set_ui_scale(scale)                        # a UI scale factor
 core::ui_scale::Core::ui_scale ->                                # a UI scale factor
 core::ui_scale::EventPayload::unscale(scale)                     # a UI scale factor
@@ -217,6 +217,7 @@ ops::ScrollProp::EventThrottle.0                                 # time
 ops::ScrollProp::MaxZoom.0                                       # a zoom scale factor
 ops::ScrollProp::MinZoom.0                                       # a zoom scale factor
 ops::ScrollProp::Zoom.0                                          # a zoom scale factor
+ops::SharedResize::scale_to ->                                   # a scale factor of a shared element's content (with its offset in points)
 ops::TouchEvent.timestamp                                        # time
 ops::TouchPoint.pressure                                         # a pressure, 0..1 as the DOM PointerEvent's
 ops::TouchPoint.tilt_x                                           # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
@@ -296,6 +297,9 @@ ops::WheelDelta::xy ->                                           # a delta in it
 shader::NavShaderSpec.duration                                   # time (milliseconds, as JS gives it)
 shader::builtins(scale)                                          # pixels per point, a ratio
 shader::builtins(time)                                           # time
+shader::ShaderLayer.frame_rate                                   # a frame rate (Hz)
+shader::ShaderLayer::with_frame_rate(hz)                         # a frame rate (Hz)
+ops::Prop::ShaderFrameRate.0                                     # a frame rate (Hz)
 shader::ShaderLayer.render_scale                                 # a fraction of the device's pixels per point, a ratio
 shader::ShaderLayer::with_render_scale(scale)                    # a fraction of the device's pixels per point, a ratio
 ops::Prop::ShaderRenderScale.0                                   # a fraction of the device's pixels per point, a ratio
@@ -305,6 +309,7 @@ text::ResolvedTextStyle.line_height_multiple                     # a multiple of
 time::Clock::unix_ms ->                                          # time (milliseconds since the epoch: `Date.now()`)
 time::unix_ms ->                                                 # time
 transition::Extra.scale                                          # a scale factor
+transition::Live::content_scale ->                               # a scale factor of a shared element's content (with its offset in points)
 transition::Live::opacity ->                                     # an opacity factor
 transition::Live::deadline ->                                    # time
 transition::Live::deadline(now)                                  # time
@@ -377,6 +382,7 @@ element::audio::Sound::play(rate)                                     # a playba
 element::audio::Sound::play(volume)                                   # audio volume, 0..1
 element::builder::Image::fade_duration(ms)                            # time
 element::builder::Interactive::long_press_delay(ms)                   # time
+element::builder::ListElement::load_more_at_start_threshold(viewports) # in viewport lengths (a ratio)
 element::builder::Text::max_font_size_multiplier(multiplier)          # a font scale factor
 element::builder::Text::shrink_to_fit(min_scale)                      # a font scale factor
 element::element_ref::ElementRef::seek(seconds)                       # time
@@ -399,6 +405,7 @@ element::host::Painter::miter_limit(limit)                            # a ratio 
 element::host::Scroll::zoom(scale)                                    # a zoom scale factor
 element::host::Scroll::zoom_range(max)                                # a zoom scale factor
 element::host::Scroll::zoom_range(min)                                # a zoom scale factor
+element::host::ShaderView::frame_rate(hz)                             # a frame rate (Hz)
 element::host::ShaderView::render_scale(scale)                        # a fraction of the device's pixels per point, a ratio
 element::host::Video::progress_interval(ms)                           # time
 element::host::Video::rate(rate)                                      # a playback rate multiplier

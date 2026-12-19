@@ -82,6 +82,7 @@ mod features;
 mod hack;
 // nshx only: a release of the fork takes the fork's crates at its tag.
 mod nshx_tag;
+mod patches;
 mod prebuild;
 mod workspace;
 

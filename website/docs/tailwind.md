@@ -1,7 +1,7 @@
 ---
 title: Tailwind
 description: Tailwind CSS classes resolved natively in TSX and their typed equivalents in Rust - class and classList, variants for pressed states, dark mode and breakpoints, the theme in nsh.json, and the build-time class check.
-order: 33
+order: 40
 group: ui
 demo: guide-tailwind
 ---
@@ -346,6 +346,23 @@ A class reads the theme's token of its name: `bg-primary` is the token `primary`
 - **Checked like other classes.** A name that is no token of the app's theme (its `"theme"`, else the UI sets' or the default one) is an unknown class when building (`unknown class 'bg-chart-up'`). To use a token only the embedding app or a theme set while the app runs provides, give it a value in the app's `"theme"` too: that value shows when the app runs on its own.
 
 Classes reading the theme are resolved once per change of what they read, like any other class: drawing them costs what a palette color does. A class the theme has no token for is told by one lookup when it is first parsed.
+
+### Changing a few tokens
+
+`setTheme` takes a whole theme, so to change a few tokens, spread the app's theme and write only what differs. A color has a value per appearance: write it in `light` and `dark` both; a number goes where the app's theme writes it, usually `theme`.
+
+```tsx
+import { setTheme } from "nsh";
+import theme from "./theme.json"; // the file `"theme"` in nsh.json names
+
+const { light, dark } = theme.cssVars;
+setTheme({
+  ...theme,
+  cssVars: { ...theme.cssVars, light: { ...light, primary: "#4f46e5" }, dark: { ...dark, primary: "#4f46e5" } },
+});
+```
+
+Every other token keeps its value, and `setTheme(null)` gives the app's own theme back.
 
 ### `token()` in TSX
 

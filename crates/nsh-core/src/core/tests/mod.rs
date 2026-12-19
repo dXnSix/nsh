@@ -1898,6 +1898,8 @@ mod rust_windows;
 
 mod rust_menus;
 
+mod rust_shared_elements;
+
 /// A container `2` with `style` and empty children `4`, `6`, ... with
 /// theirs, laid out at the root; the children's frames.
 fn grid_frames(
@@ -5548,6 +5550,9 @@ mod lists;
 mod misc;
 mod overlays;
 mod scroll;
+mod shared_crossfade;
+mod shared_layout;
+mod shared_scope;
 mod styles;
 mod text_1;
 mod text_2;

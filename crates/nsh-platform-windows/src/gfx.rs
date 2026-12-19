@@ -743,7 +743,6 @@ impl SwapChain {
     }
 
     /// A transparent window's (composed, premultiplied alpha).
-    #[cfg(test)]
     pub(crate) fn premultiplied(&self) -> bool {
         self.premultiplied
     }

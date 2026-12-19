@@ -456,12 +456,10 @@ const KEYFRAMES = `
    the first one shows at once. */
 @starting-style { .nsh-bar.nsh-faded > div { opacity: 0; } }
 .nsh-dark .nsh-bar > div { background: rgba(255,255,255,.55); }
-/* Underlines unbroken, as the native backends draw them (skipping
-   descenders left a link's "gp" without one), and clear of the text: a
-   browser's auto position touches the baseline. A run's own
-   textUnderlineOffset (its style class) replaces the offset. */
-.nsh-run { position: absolute; white-space: pre; text-decoration-skip-ink: none;
-  text-underline-offset: 0.2em; }
+/* Underlines take the browser's own position and skip the descenders
+   they cross (text-decoration-skip-ink: auto), as the native backends draw
+   them. A run's own textUnderlineOffset (its style class) sets the offset. */
+.nsh-run { position: absolute; white-space: pre; }
 .nsh-run.nsh-rtl { direction: rtl; unicode-bidi: bidi-override; }
 .nsh-run-bg { position: absolute; pointer-events: none; }
 .nsh-border { position: absolute; inset: 0; pointer-events: none; }
@@ -485,6 +483,8 @@ const KEYFRAMES = `
 .nsh-box-none { pointer-events: none; }
 .nsh-inert, .nsh-inert * { pointer-events: none !important; }
 .nsh-clip { overflow: clip; }
+/* A shared element's move clips its children to its moving bounds, whatever its \`overflow\` (\`op_fc\`). */
+.nsh-move-clip.nsh-move-clip { overflow: clip; }
 /* \`hitSlop\`: a view takes presses this far around its bounds, as on the native backends. The browser hit-tests
    the box around it as the view: outside its parent too, under the views drawn over it, and cut by an ancestor
    that clips its overflow. */
@@ -1861,6 +1861,9 @@ class Player {
     this.measureUses = 0;
     this.metricsCache = new Map();
     this.layoutAnimation = null;
+    // The batches applied (`apply`): a view styled twice in one starts
+    // its transition from the first style (`op_s`).
+    this.batchCount = 0;
     // Views created and removed while a layout animation is configured.
     this.appearing = [];
     this.disappearing = [];
@@ -3248,8 +3251,15 @@ class Player {
    */
   keepDeadline() {
     if (this.trapped || !this.wasm?.nsh_deadline) return;
+    // Through `call` like every other entry: run inside another call into
+    // the engine (a microtask or timer reached from a batch being applied),
+    // the engine still holds its state, so the query waits until it returns.
+    this.call((wasm) => this.keepDeadlineAt(wasm));
+  }
+
+  keepDeadlineAt(wasm) {
     const now = performance.now();
-    const at = this.wasm.nsh_deadline(now);
+    const at = wasm.nsh_deadline(now);
     if (at < 0) return;
     // One timer at a time: the one waiting for an earlier deadline
     // schedules the next when it fires.
@@ -3559,6 +3569,7 @@ class Player {
   // Mounting ------------------------------------------------------------
 
   apply(batch) {
+    this.batchCount += 1;
     this.measureBatchBaselines(batch);
     // The inputs whose value from JS the batch dropped as stale: a
     // selection JS set with it in the batch is stale too (its offsets are
@@ -4217,8 +4228,12 @@ class Player {
     // does a sticky cell's (the browser keeps it in its track).
     const update = this.layoutAnimation?.update;
     const from = update && el._frame && !el._track && !this.navigated(el, el.parentNode) ? this.shownFrame(el) : null;
+    // What `op_fc` said holds for this frame alone.
+    const content = this.frameContent?.[0] === id ? this.frameContent : null;
+    if (content) this.frameContent = null;
     el._frameAnimation?.cancel();
     el._frameAnimation = null;
+    this.endContent(el);
     const resized = !el._frame || el._frame[2] !== w || el._frame[3] !== h;
     // A stack laid out at no size (`display: none`: a tab not selected) or
     // at one again changes whether it shows (`stackShown`).
@@ -4244,8 +4259,13 @@ class Player {
     if (from && from.some((v, i) => v !== el._frame[i])) {
       const box = (f) => ({ left: `${f[0]}px`, top: `${f[1]}px`, width: `${f[2]}px`, height: `${f[3]}px` });
       const a = this.animateLayout(el, [box(from), box(el._frame)], update);
-      a.onfinish = () => { if (el._frameAnimation === a) el._frameAnimation = null; };
+      a.onfinish = () => {
+        if (el._frameAnimation !== a) return;
+        el._frameAnimation = null;
+        this.endContent(el);
+      };
       el._frameAnimation = a;
+      if (content) this.followContent(el, content, from, update);
     }
     // A canvas moved keeps its pixels (rows of a table move every scroll).
     if (el._kind === "canvas" && resized) this.drawSoon(el);
@@ -4318,7 +4338,17 @@ class Player {
   op_s([, id, css, border, tint, transform, ...corners]) {
     const el = this.view(id);
     if (!el) return;
-    swapClass(el, "_class", this.styleClass(css));
+    const name = this.styleClass(css);
+    // Styled twice in one batch, the second time with a transition (a
+    // shared element's corners, a `sharedBounds` view fading in): the
+    // first style is where the transition starts, so the browser takes it
+    // in before the second replaces it, as it would one batch apart.
+    if (el._styledIn === this.batchCount && name !== el._class && el.isConnected) {
+      const t = CLASSES.rules.get(name)?.style.transitionProperty;
+      if (t && t !== "none") void getComputedStyle(el).opacity;
+    }
+    el._styledIn = this.batchCount;
+    swapClass(el, "_class", name);
     if (el._screen) this.screenFill(el);
     const nextTransform = transform || "";
     if (nextTransform !== (el._transform || "")) {
@@ -4407,9 +4437,11 @@ class Player {
     // (`setTransientTransform`) is not overridden.
     if (!ms || !keyframes || !el.animate || el._transientTransform) return;
     const a = el.animate(keyframes, { duration: ms, fill: "none" });
-    // Aligned with the frame the samples start at, not the next one.
-    const t = document.timeline?.currentTime;
-    if (t != null && start > 0) a.startTime = Math.min(start, t);
+    // Aligned with the frame the samples start at, not the next one. When a
+    // task held the frame, `start` can be later than the timeline's time;
+    // starting there keeps the animation in step with the graph (the inline
+    // values show until then) instead of running ahead of it (#6419).
+    if (start > 0) a.startTime = start;
     a.onfinish = () => {
       if (el._handoff === a) el._handoff = null;
       a.cancel();
@@ -5118,14 +5150,15 @@ class Player {
   }
 
   /** Input `el`'s field is a Tab stop while its view and its content box
-   * have an area (`seenByKeys`) and neither it nor a view it is in is
+   * have an area (`seenByKeys`), its view is not hidden from assistive
+   * technologies (`props.hidden`), and neither it nor a view it is in is
    * disabled (`keysOff`); one that hides or is disabled with the focus in
    * it gives the focus up, as a hidden Tab stop does. */
   fieldStop(el) {
     const field = el._field;
     if (!field) return;
     const c = el._content;
-    const seen = this.seenByKeys(el) && (!c || (c[2] > 0 && c[3] > 0)) && !this.keysOff(el);
+    const seen = this.seenByKeys(el) && (!c || (c[2] > 0 && c[3] > 0)) && !el._props?.hidden && !this.keysOff(el);
     if (seen) field.removeAttribute("tabindex");
     else field.tabIndex = -1;
     if (!seen && document.activeElement === field) field.blur();
@@ -5225,6 +5258,62 @@ class Player {
     this.layoutAnimation = this.reduceMotion() ? null : { create, update, delete: del };
   }
 
+  /** How the content of view `id` follows its next frame, a shared
+   * element's move (`MountItem::FrameContent`): `mode` 0 clips it, 1 also
+   * scales it from `w` × `h`, the size it is laid out at. */
+  op_fc([, id, mode, w, h]) {
+    this.frameContent = [id, mode, w, h];
+  }
+
+  /** While `el` moves from `from` to its frame with `t`, its children are
+   * clipped to its moving bounds (its border drawn over them, as for a view
+   * that clips), and with `mode` 1 scaled from the size they are laid out
+   * at to the bounds' width, centered (`SharedResize::scale_to`). The scale
+   * is linear in the bounds' size, so each child's runs from its start to
+   * its end on the frame's curve: its own `translate` and `scale` over its
+   * place and transform, about its transform origin. */
+  followContent(el, [, mode, w, h], from, t) {
+    el.classList.add("nsh-move-clip");
+    const run = { border: false, anims: [] };
+    el._contentRun = run;
+    if (el._border && !el._borderOver) {
+      el.appendChild(el._border);
+      run.border = true;
+    }
+    if (mode !== 1 || !(w > 0)) return;
+    const fit = (bw, bh) => {
+      const k = bw / w;
+      return [k, (bw - w * k) / 2, (bh - h * k) / 2];
+    };
+    const ends = [fit(from[2], from[3]), fit(el._frame[2], el._frame[3])];
+    for (const c of el.children) {
+      if (c._kind === undefined || !c._frame) continue;
+      const [ox, oy] = getComputedStyle(c).transformOrigin.split(" ").map((v) => parseFloat(v) || 0);
+      const px = c._frame[0] + ox;
+      const py = c._frame[1] + oy;
+      const frames = ends.map(([k, ax, ay]) => ({
+        translate: `${(k - 1) * px + ax}px ${(k - 1) * py + ay}px`,
+        scale: `${k}`,
+      }));
+      run.anims.push(this.animateLayout(c, frames, t));
+    }
+  }
+
+  /** `el`'s move ended (or another frame replaced it): its children show as
+   * its style says again. */
+  endContent(el) {
+    const run = el._contentRun;
+    if (!run) return;
+    el._contentRun = null;
+    el.classList.remove("nsh-move-clip");
+    for (const a of run.anims) a.cancel();
+    if (run.border && el._border?.parentNode === el && !el._borderOver) {
+      let next = el.firstChild;
+      while (next && (next === el._border || next._kind === undefined)) next = next.nextSibling;
+      el.insertBefore(el._border, next);
+    }
+  }
+
   /** Views whose frames, appearing and disappearing belong to navigation. */
   navigated(el, parent) {
     return NAVIGATED.has(el._kind) || parent?._kind === "stack";
@@ -5255,6 +5344,7 @@ class Player {
    * disappear. */
   endLayoutAnimation() {
     this.layoutAnimation = null;
+    this.frameContent = null;
     const appearing = this.appearing;
     const disappearing = this.disappearing;
     if (appearing.length) this.appearing = [];
@@ -5582,11 +5672,24 @@ class Player {
   // dialog's `transitionShader` runs over the stack or the root
   // (`shaderNav`). A view renders when what it reads changed (size,
   // uniforms, animated slots, pictures) or, reading the time or running a
-  // transition, on every animation frame while it is in sight.
+  // transition, on animation frames while it is in sight. A fill can
+  // limit the frames driven only by time.
 
-  op_sh([, id, layer]) {
+  op_sh(item) {
+    const [, id, layer] = item;
     const el = this.view(id);
     if (!el) return;
+    // Changed constant words only. The live buffer also holds the latest
+    // animated values, and the view keeps its clock and pictures.
+    if (typeof layer === "number") {
+      const s = el._shader;
+      if (!s) return;
+      for (let i = 2; i < item.length; i += 2) s.words[item[i]] = item[i + 1];
+      // A new layer also retries a refused frame and restores its effect.
+      if (s.failed) return this.op_sh(["sh", id, { ...s.layer, words: s.words }]);
+      this.shaderDirty(el);
+      return;
+    }
     if (!layer) {
       this.dropShader(el);
       return;
@@ -6415,6 +6518,12 @@ class Player {
       }
       const runs = (s.layer.animated && s.since != null) || Boolean(s.running);
       if (!el._shaderVisible || !(s.dirty || runs || s.stale)) continue;
+      const hz = s.layer.frameRate;
+      const changed = s.dirty || s.stale;
+      if (hz && !changed && !s.running && t + 1e-6 < s.nextFrame) {
+        again = true;
+        continue;
+      }
       if (!shared) {
         shared = true;
         this.shareBackdrops();
@@ -6426,6 +6535,13 @@ class Player {
       if (!this.renderShader(el, now)) {
         this.shaderFailed(el);
         continue;
+      }
+      if (hz) {
+        // As in the native shader clock, keep fractional display ticks,
+        // and start afresh after a change or a missed interval.
+        const step = 1000 / hz;
+        if (changed || s.nextFrame == null || t >= s.nextFrame + step) s.nextFrame = t;
+        s.nextFrame += step;
       }
       again ||= runs;
     }
@@ -10554,7 +10670,7 @@ class Player {
       case "pickScreenColor": this.pickScreenColor(args[0]); break;
       case "renderCanvas": this.renderCanvas(...args); break;
       case "pickImages": this.pickImages(args[0], args[1], args[2], args[3], args[4]); break;
-      case "pickFiles": this.pickFiles(args[0], args[1], args[2], args[3], args[4]); break;
+      case "pickFiles": this.pickFiles(args[0], args[1], args[2], args[3]); break;
       case "hostCall": this.hostCall(args[0], args[1], args[2]); break;
       case "hostPost": this.hostPost(args[0], args[1]); break;
       // `ref.command(name, args)` of a registered native component.
@@ -11362,17 +11478,14 @@ class Player {
    * `Picker.pickFiles`: a file input offering `accept` (empty: any file). The
    * bytes and names stay as they are; a file larger than `maxBytes` is not
    * read (its `size` tells first): it answers with its name and size only.
-   * With `folder` (`Picker.pickFolder`) the input picks a folder
-   * (`webkitdirectory`) and each file keeps its path in it
-   * (`webkitRelativePath`). A cancelled input sends none.
+   * A cancelled input sends none.
    */
-  pickFiles(request, limit, accept, maxBytes, folder) {
+  pickFiles(request, limit, accept, maxBytes) {
     const app = this.app;
     const input = document.createElement("input");
     input.type = "file";
     if (accept) input.accept = accept;
     input.multiple = limit > 1;
-    input.webkitdirectory = !!folder;
     input.style.display = "none";
     let answered = false;
     const answer = async (files) => {
@@ -11380,14 +11493,10 @@ class Player {
       answered = true;
       input.remove();
       const picked = [];
-      if (folder && files.length > limit) {
-        console.warn(`nsh: the picked folder holds more than ${limit} files: the others are left out`);
-      }
       for (const file of files.slice(0, limit)) {
-        const relativePath = file.webkitRelativePath ?? "";
         if (file.size > maxBytes) {
           console.warn(`nsh: the picked ${file.name} is not read: larger than ${maxBytes} bytes`);
-          picked.push({ name: file.name, type: file.type, bytes: null, size: file.size, lastModified: file.lastModified, relativePath });
+          picked.push({ name: file.name, type: file.type, bytes: null, size: file.size, lastModified: file.lastModified });
           continue;
         }
         try {
@@ -11396,7 +11505,6 @@ class Player {
             type: file.type,
             bytes: new Uint8Array(await file.arrayBuffer()),
             lastModified: file.lastModified,
-            relativePath,
           });
         } catch {
           // Unreadable: left out.
@@ -11411,9 +11519,6 @@ class Player {
           } else {
             this.withStrings([p.name, p.type], (np, nl, tp, tl) =>
               w.nsh_picked_file(np, nl, tp, tl, ...this.giveFile(p), 0, 0, p.lastModified));
-          }
-          if (p.relativePath) {
-            this.withStrings([p.relativePath], (rp, rl) => w.nsh_picked_relative_path(rp, rl));
           }
         }
         return w.nsh_picked(request);
@@ -12892,20 +12997,19 @@ class Player {
       if (this.back()) e.preventDefault();
       return;
     }
-    if (plain && !e.shiftKey && this.arrowFocus(e, inRoot ? focus : null)) {
+    if (plain && !e.shiftKey && !focus?.closest?.("video") && this.arrowFocus(e, inRoot ? focus : null)) {
       e.preventDefault();
       return;
     }
-    if (plain && this.scrollKey(e, inRoot ? focus : null)) e.preventDefault();
+    if (plain && !focus?.closest?.("video") && this.scrollKey(e, inRoot ? focus : null)) e.preventDefault();
   }
 
-  /** Tab (`back`: with Shift) in the newest modal: past its last stop (its
-   * first going back), or from outside it, the focus wraps around to the
-   * stop at its other end, as on the native targets; it never leaves for
-   * the page or the views behind. True when it moved the focus. */
+  /** Tab (`back`: with Shift) in the newest alert or modal: past its last
+   * stop (its first going back), or from outside it, the focus wraps around
+   * to the stop at its other end, as on the native targets; it never leaves
+   * for the page or the views behind. True when it moved the focus. */
   trapTab(back, focus) {
-    if (this.dialogs?.length) return false;
-    const modal = this.topModal();
+    const modal = this.dialogs?.[this.dialogs.length - 1] ?? this.topModal();
     if (!modal) return false;
     const stops = [...modal.querySelectorAll(TAB_STOPS)]
       .filter((el) => el.tabIndex >= 0 && !el.disabled && !el.closest("[inert]") && el.getClientRects().length > 0);
@@ -14317,7 +14421,7 @@ class Player {
       clearTimeout(leaveTimer);
       leaveTimer = 0;
       current = null;
-      if (target && target !== el && target._events.has("onFileDragLeave")) this.event(target._id, "onFileDragLeave");
+      if (target && (target !== el || !el?._events.has("onFileDrop")) && target._events.has("onFileDragLeave")) this.event(target._id, "onFileDragLeave");
       if (!el?._events.has("onFileDrop")) return;
       e.preventDefault();
       if (!hasFiles(e)) {
@@ -15087,11 +15191,11 @@ class Player {
     p.pressure = 0;
     if (p.touchPath.length) this.touchEvent(cancelled ? 3 : 2, e.pointerId);
     this.pointers.delete(e.pointerId);
+    for (const v of p.states) this.setState(v, PRESSED, false);
     if (this.twoFinger) {
       this.endTwoFinger();
       return;
     }
-    for (const v of p.states) this.setState(v, PRESSED, false);
     if (p.mode === "pan") {
       // Released after a pause: no speed left.
       this.track(p, performance.now());
@@ -15266,14 +15370,31 @@ class Player {
     if (t.zoom) {
       const f = t.focus ?? [t.zoom.clientWidth / 2, t.zoom.clientHeight / 2];
       this.zoomEnded(t.zoom, f[0], f[1]);
-      this.pointers.clear();
-      return;
+    } else {
+      const scale = t.scale ?? 1;
+      const rotation = t.rotation ?? 0;
+      if (t.el._gestures?.pinch) this.call((w) => w.nsh_transform_gesture(t.el._id, 0, 2, scale));
+      if (t.el._gestures?.rotation) this.call((w) => w.nsh_transform_gesture(t.el._id, 1, 2, rotation));
     }
-    const scale = t.scale ?? 1;
-    const rotation = t.rotation ?? 0;
-    if (t.el._gestures?.pinch) this.call((w) => w.nsh_transform_gesture(t.el._id, 0, 2, scale));
-    if (t.el._gestures?.rotation) this.call((w) => w.nsh_transform_gesture(t.el._id, 1, 2, rotation));
-    this.pointers.clear();
+    // Fingers still down stay tracked so their own lift or cancel reports
+    // their touch end, but they no longer press, pan or scroll.
+    for (const p of this.pointers.values()) {
+      p.press = null;
+      p.longPress = null;
+      p.pressed = false;
+      clearTimeout(p.longTimer);
+      p.pan = null;
+      p.panScrolls = null;
+      p.scroll = null;
+      p.scrolls = null;
+      p.zoom = null;
+      p.pinch = null;
+      p.gate = null;
+      p.gateScrolls = null;
+      p.mode = null;
+      for (const v of p.states ?? []) this.setState(v, PRESSED, false);
+      p.states = [];
+    }
   }
 }
 

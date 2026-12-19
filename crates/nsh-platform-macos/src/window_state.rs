@@ -377,7 +377,7 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
         return;
     };
     let key = surface.key();
-    let changed_block = RcBlock::new(move |_: NonNull<NSNotification>| {
+    let changed_block = RcBlock::new(move |notification: NonNull<NSNotification>| {
         if let Some(surface) = Surface::with_key(key) {
             if let Target::Own(_) = target {
                 with_watch(&surface, target, |w| {
@@ -385,6 +385,14 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
                     w.settle_pending.set(false);
                 });
             }
+            // SAFETY: AppKit passes a live notification on the main thread,
+            // and `NSWindowDidResignKeyNotification` is an immutable AppKit constant.
+            let resigned_key = unsafe {
+                notification
+                    .as_ref()
+                    .name()
+                    .isEqualToString(NSWindowDidResignKeyNotification)
+            };
             // Ordered in where nothing said so (an embedding app showing
             // its own window): a full screen held meanwhile begins.
             let (miniaturized, is_key) = with_watch(&surface, target, |w| {
@@ -399,7 +407,9 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
                 Target::Main => ROOT_ID,
                 Target::Own(id) => id,
             };
-            if !is_key {
+            if resigned_key {
+                crate::input::window_resigned_key(&surface, id);
+            } else if !is_key {
                 crate::input::window_deactivated(&surface, id);
             }
             if miniaturized {

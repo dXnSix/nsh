@@ -317,7 +317,7 @@ fn current_graph_ptr() -> *mut r::Graph<Rust> {
     ptr::null_mut()
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// The graph entered on this thread ([`Runtime::enter`]).
     #[allow(
         clippy::missing_const_for_thread_local,
@@ -1070,6 +1070,23 @@ fn finish_signal_update(handle: Handle, value: Rc<dyn Any>) {
     }
 }
 
+/// Writes back the value [`Signal::update`] took out of its signal when the
+/// update returns, and when it unwinds: a panic in the update must not leave
+/// the signal empty for every later read. What the update changed before
+/// panicking stays and notifies.
+struct UpdateGuard<T: 'static> {
+    handle: Handle,
+    value: Option<Rc<T>>,
+}
+
+impl<T: 'static> Drop for UpdateGuard<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.value.take() {
+            finish_signal_update(self.handle, value);
+        }
+    }
+}
+
 impl<T: 'static> Signal<T> {
     /// The value (a clone), subscribing the running computation.
     #[track_caller]
@@ -1119,6 +1136,8 @@ impl<T: 'static> Signal<T> {
     #[track_caller]
     pub fn set(&self, value: T) {
         self.handle.expect("a signal");
+        #[cfg(debug_assertions)]
+        r::warn_write(Rust, self.handle.id);
         write_signal(self.handle, value);
     }
 
@@ -1128,6 +1147,8 @@ impl<T: 'static> Signal<T> {
         if !self.handle.live() {
             return false;
         }
+        #[cfg(debug_assertions)]
+        r::warn_write(Rust, self.handle.id);
         write_signal(self.handle, value)
     }
 
@@ -1140,11 +1161,16 @@ impl<T: 'static> Signal<T> {
         T: Clone,
     {
         let taken = take_signal_value(self.handle);
-        let mut shared = taken
+        let shared = taken
             .and_then(|v| v.downcast::<T>().ok())
             .expect("a signal holds its type");
-        f(Rc::make_mut(&mut shared));
-        finish_signal_update(self.handle, shared);
+        let mut update = UpdateGuard {
+            handle: self.handle,
+            value: Some(shared),
+        };
+        if let Some(value) = &mut update.value {
+            f(Rc::make_mut(value));
+        }
     }
 
     /// Its node.

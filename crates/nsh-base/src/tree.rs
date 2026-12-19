@@ -32,7 +32,8 @@
 //! (nothing selected) the first enabled row, where Down starts. The arrows
 //! move the selection between the rows shown (the WAI-ARIA tree view
 //! pattern, which `gpui-base`'s Left / Right extend; Return on a leaf and
-//! a double press are its default action, `onAction`; in a right-to-left
+//! a double press are its default action, `onAction`; every press of a
+//! row is `onItemPress`, with its clicks; in a right-to-left
 //! layout Left and Right trade places, as the pattern says), and the
 //! cursor's row takes the screen reader's focus as it moves and as the
 //! tree takes the keyboard focus.
@@ -538,11 +539,30 @@ pub enum TreeEvent {
     /// The user pressed the empty space of the tree outside any row (never
     /// emitted when pressing a row or when the tree is disabled).
     PressEmpty,
+    /// An enabled item's row was pressed (each press, after the selection
+    /// and the expansion it makes, before a double press's `onAction`):
+    /// its id and the clicks in a row, for an app that opens a file on a
+    /// single press (`clicks < 2`), as `DataTable`'s `onRowPress`. The
+    /// keys never report it.
+    #[args(event)]
+    ItemPress(TreeItemPress),
+}
+
+/// A press of an item's row (`onItemPress`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+#[non_exhaustive]
+pub struct TreeItemPress {
+    /// The item's id.
+    pub id: SharedString,
+    /// The presses in a row: 1 for a click or a tap, 2 for a double
+    /// press, 0 for a screen reader's activation (`PressEvent::clicks`).
+    pub clicks: u32,
 }
 
 /// The methods of a [`Tree`]'s ref.
 pub struct TreeApi {
     focus: ElementRef,
+    disabled: Prop<bool>,
     reveal: Rc<dyn Fn(&str) -> bool>,
     toggle: Rc<dyn Fn(&str) -> bool>,
 }
@@ -550,9 +570,11 @@ pub struct TreeApi {
 #[methods]
 impl TreeApi {
     /// Takes the keyboard focus, as Tab reaching the tree does
-    /// (`gpui-base`'s `TreeState::focus`).
+    /// (`gpui-base`'s `TreeState::focus`). A disabled tree stays unfocused.
     pub fn focus(&self) {
-        self.focus.focus();
+        if !self.disabled.get_untracked() {
+            self.focus.focus();
+        }
     }
 
     /// Brings the item of `id` into view (`gpui-base`'s
@@ -767,6 +789,19 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
     effect(move || {
         flat.with(|_| ());
         untracked(|| a11y.set(None));
+    });
+    // Turning disabled drops keyboard focus and any pending screen reader
+    // focus so no row keeps projected focus or resumes keys on re-enable.
+    effect(move || {
+        if props.disabled.get() {
+            untracked(|| {
+                a11y.set(None);
+                if focused.get_untracked() {
+                    focused.set(false);
+                    root.blur();
+                }
+            });
+        }
     });
     // The rows wholly in view, as the list last said, and a row to bring
     // there once it says.
@@ -989,17 +1024,21 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
 
     let desktop = is_desktop();
     let press = Rc::new(move |node: usize, clicks: u32| {
-        if props.disabled.get_untracked() || !flat.with_untracked(|f| f.0.enabled(node)) {
+        if props.disabled.get_untracked() {
             return;
         }
+        let Some(id) = flat.with_untracked(|f| f.0.id(node).filter(|_| f.0.enabled(node))) else {
+            return;
+        };
         select_node(node, false);
         if props.expand_on_press.get_untracked() {
             set_open(node, !is_open(node));
         }
         // The keys go on from the row pressed.
-        if desktop && !focused.get_untracked() {
+        if desktop && !focused.get_untracked() && !props.disabled.get_untracked() {
             root.focus();
         }
+        cx.emit(TreeEvent::ItemPress(TreeItemPress { id, clicks }));
         // The second press of a double press (a triple one acts once).
         if clicks == 2 {
             act(node);
@@ -1007,6 +1046,7 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
     });
     cx.methods(TreeApi {
         focus: root,
+        disabled: props.disabled,
         reveal: Rc::new(move |id| {
             let Some(node) = flat.with_untracked(|f| f.0.find(id)) else {
                 return false;
@@ -1098,6 +1138,12 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
             ..AccessibilityState::default()
         })
         .on_focus(move || {
+            if props.disabled.get_untracked() {
+                focused.set(false);
+                a11y.set(None);
+                root.blur();
+                return;
+            }
             focused.set(true);
             // The screen reader's focus goes to the row the keys act on.
             untracked(|| {
@@ -1134,10 +1180,10 @@ fn row(m: TreeModel, at: Position) -> AnyElement {
     let node = computed(move || shown.with(|s| s.rows.get(at.index()).map(|&n| n as usize)));
     let flat = m.flat;
     let entry = computed(move || node.get().and_then(|n| flat.with(|f| f.0.entry(n))));
-    let disabled = {
-        let tree = m.disabled;
-        computed(move || tree.get() || entry.with(|e| e.as_ref().is_some_and(|e| e.disabled)))
-    };
+    let tree_disabled = m.disabled;
+    let disabled = computed(move || {
+        tree_disabled.get() || entry.with(|e| e.as_ref().is_some_and(|e| e.disabled))
+    });
     let selected = {
         let lit = m.selected;
         computed(move || node.get().is_some_and(|n| lit.is(n)))
@@ -1161,8 +1207,10 @@ fn row(m: TreeModel, at: Position) -> AnyElement {
         let Some(n) = node.get() else { return };
         if a11y.get() == Some(n) {
             untracked(|| {
-                me.set_accessibility_focus();
                 a11y.set(None);
+                if !tree_disabled.get_untracked() {
+                    me.set_accessibility_focus();
+                }
             });
         }
     });
@@ -1191,7 +1239,7 @@ fn row(m: TreeModel, at: Position) -> AnyElement {
             expanded: expanded.get(),
             ..AccessibilityState::default()
         })
-        .project_focused(move || at_cursor.get() && focused.get())
+        .project_focused(move || at_cursor.get() && focused.get() && !tree_disabled.get())
         .app_class(m.item_class)
         .inline_style(move || m.item_style.get())
         .element_ref(&me)

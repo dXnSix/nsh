@@ -30,7 +30,7 @@ use std::{cell::Cell, rc::Rc};
 
 pub(crate) use nsh_core::transition::Live;
 use nsh_core::{
-    AttributedText, Bounds, LayoutAnimation, Points, ViewKind, ViewStyle,
+    AttributedText, Bounds, LayoutAnimation, Points, SharedResize, Size, ViewKind, ViewStyle,
     transition::{self, Extra},
 };
 
@@ -82,7 +82,8 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
     let live = s.live.get_or_insert_with(Box::default);
     f(live);
     if live.ticking() {
-        // The tick drops it once idle.
+        // A transition can join an already capped keyframe animation.
+        surface.uncap();
     } else if live.idle() {
         s.live = None;
     } else {
@@ -97,13 +98,16 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
         let cosmetic_update = cosmetic_flag.clone();
         surface.on_view_frame_cosmetic(view_id, cosmetic_flag, move |surface, now| {
             let next = tick(surface, &view, now * 1000.0);
-            let cosmetic = !matches!(next, Next::Done)
-                && view
-                    .state()
-                    .live
-                    .as_ref()
-                    .is_some_and(|l| l.only_endless_keyframes());
-            cosmetic_update.set(cosmetic);
+            if !matches!(next, Next::Done) {
+                let s = view.state();
+                let cosmetic = s.live.as_ref().is_some_and(|l| l.only_endless_keyframes());
+                cosmetic_update.set(cosmetic);
+                if let Some(hz) = s.live.as_ref().and_then(|live| live.frame_rate()) {
+                    surface.cap_frame(hz);
+                }
+            } else {
+                cosmetic_update.set(false);
+            }
             next
         });
     }
@@ -204,6 +208,18 @@ pub(crate) fn frame_changed(
     // The old frame shows until the first tick.
     let to = std::mem::replace(&mut view.state_mut().frame, old);
     animate(surface, view, |live| live.move_frame(old, to, t));
+}
+
+/// The frame move [`frame_changed`] just started is a shared element's
+/// (`MountItem::FrameContent`): while it runs, the view's children are
+/// clipped to its moving frame (`ViewState::clips`), and with
+/// [`SharedResize::Scale`] drawn scaled to it
+/// ([`Live::content_scale`]). Nothing when the frame did not animate.
+pub(crate) fn follow_content(view: &NshView, resize: SharedResize, size: Size<Points>) {
+    if let Some(live) = view.state_mut().live.as_deref_mut() {
+        live.follow_content(resize, size);
+    }
+    view.changed();
 }
 
 /// `view`'s style changed from `old` (the new one is in its state).

@@ -1,8 +1,8 @@
 ---
 title: 设备与环境
 description: 读取窗口尺寸、配色方案、字体缩放、安全区域、平台、像素密度和布局方向，并在它们变化时作出响应。
-order: 47
-group: ui
+order: 100
+group: interaction
 demo: guide-device
 ---
 
@@ -652,7 +652,8 @@ let haptics_supported = os() == Os::Ios || (os() == Os::Android && os_version().
 为 `false`。Tizen Web 应用（`.wgt`）是浏览器：`platform.os` 为 `"web"`，由页面把界面风格设为 `"tv"`（[电视](./platform-specific.md#电视)）。
 
 在终端中（[终端后端](./tui.md)），`platform.idiom` 为 `"terminal"`，`platform.desktop` 为 `true`，`platform.os` 是本机自己的系统。
-`colorScheme()` 跟随终端的背景色，`reduceMotion()` 为 `true`，安全区域和键盘高度为 0。
+`colorScheme()` 跟随终端的背景色，`reduceMotion()` 为 `true`，键盘高度为 0。终端至少有两行时，挂载 `ToastStack`
+会在根视图底部留出一行安全区，其他 inset 均为 0。
 
 ## 应用数据目录
 
