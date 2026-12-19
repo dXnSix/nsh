@@ -16,6 +16,19 @@ use crate::{
     text::TextEngine,
 };
 
+fn node_kind_name(node: &Node) -> &'static str {
+    if node.kind == Kind::Image
+        && node
+            .rare()
+            .image
+            .as_ref()
+            .is_some_and(|image| image.svg_tag)
+    {
+        return "svg";
+    }
+    kind_name(node.kind)
+}
+
 fn kind_name(kind: Kind) -> &'static str {
     match kind {
         Kind::View => "view",
@@ -438,7 +451,7 @@ impl<M: TextEngine> Core<M> {
         let parent = (node.parent != NO_KEY).then(|| self.nodes[node.parent as usize].id);
         DevNode {
             id: node.id,
-            kind: kind_name(node.kind),
+            kind: node_kind_name(node),
             parent,
             children: node
                 .children
@@ -899,6 +912,7 @@ mod tree_tests {
                     anchor: "App".into(),
                     line: 3,
                     column: 10,
+                    instance_key: None,
                 })
             }
             fn instances(&self, _: NodeId) -> Vec<DevInstance> {

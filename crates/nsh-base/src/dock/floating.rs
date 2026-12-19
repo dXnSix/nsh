@@ -1040,7 +1040,7 @@ fn native_floating_window(a: AreaCx, win_id: SharedString, owner_window_id: Stri
     let mut win_display = resolved_display;
     let mut win_default_mode = Some(saved_mode);
     let mut restore_bounds = false;
-    let mut custom_overrode_geometry = false;
+    let has_restored_bounds = resolved_bounds.is_some();
 
     let custom_attrs = if let Some(over) = custom {
         if let Some(k) = over.kind {
@@ -1052,13 +1052,15 @@ fn native_floating_window(a: AreaCx, win_id: SharedString, owner_window_id: Stri
         if let Some(m) = over.modal {
             modal = m;
         }
-        if let Some(s) = over.default_size {
-            win_default_size = s;
-            custom_overrode_geometry = true;
-        }
-        if let Some(pos) = over.default_position {
-            win_default_pos = Some(pos);
-            custom_overrode_geometry = true;
+        // `default_size` and `default_position` are fallback defaults when no
+        // restored bounds exist; they must NEVER clobber restored placement.
+        if !has_restored_bounds {
+            if let Some(s) = over.default_size {
+                win_default_size = s;
+            }
+            if let Some(pos) = over.default_position {
+                win_default_pos = Some(pos);
+            }
         }
         if let Some(d) = over.display {
             win_display = Some(d);
@@ -1079,7 +1081,7 @@ fn native_floating_window(a: AreaCx, win_id: SharedString, owner_window_id: Stri
         attrs.merge(&over_attrs);
     }
 
-    let initial_placement = if custom_overrode_geometry || restore_bounds {
+    let initial_placement = if restore_bounds {
         None
     } else {
         resolved_bounds
@@ -1094,6 +1096,9 @@ fn native_floating_window(a: AreaCx, win_id: SharedString, owner_window_id: Stri
         .restore_bounds(restore_bounds)
         .attributes(attrs)
         .open(true);
+    if let Some(placement) = initial_placement {
+        w = w.initial_placement(placement);
+    }
     if let Some(p) = parent {
         w = w.parent(p);
     }
@@ -1132,15 +1137,6 @@ fn native_floating_window(a: AreaCx, win_id: SharedString, owner_window_id: Stri
     .content(move || {
         let win_ref = desktop::current_window();
         a.register_native_window(content_id.clone(), win_ref.clone());
-
-        // Apply resolved outer-frame placement + mode once on mount so desktop
-        // platforms restore exact outer bounds without outer-vs-content drift.
-        let placement_applied = stored(false);
-        if !placement_applied.replace(true)
-            && let Some(placement) = initial_placement
-        {
-            win_ref.set_placement(placement);
-        }
 
         // Sync settled OS placement (normal bounds, mode, display, and display
         // bounds) back into `Area` — including the initial settled report after

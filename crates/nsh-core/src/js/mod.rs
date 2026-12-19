@@ -234,7 +234,7 @@ mod tests {
         ));
         assert!(elements.contains("export type WindowsBackdropMaterial = \"blur\";"));
         assert!(elements.contains(
-            "export type AuxClickEvent = Pick<MouseEvent, \"position\" | \"pagePosition\" | \"modifiers\"> &\n  ({ button: Exclude<MouseButton, \"left\"> } | { button: \"other\"; nativeButton: number });"
+            "export type AuxClickEvent = Pick<MouseEvent, \"position\" | \"pagePosition\" | \"modifiers\" | \"stopPropagation\"> &\n  ({ button: Exclude<MouseButton, \"left\"> } | { button: \"other\"; nativeButton: number });"
         ));
         for (interface, prop) in [
             ("HostProps", "  onPress?: (e: PressEvent) => void;"),

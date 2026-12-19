@@ -96,6 +96,7 @@ pub(crate) mod virtual_list;
 pub(crate) mod watch;
 
 pub(crate) use events::download_target;
+pub use events::{stop_propagation, with_propagation_scope};
 
 /// Whether this build carries the text of declarations: the documentation
 /// and TypeScript of the specs, which only make `.nsh/types` (feature
@@ -283,7 +284,8 @@ pub use crate::{
     FpsMode, Haptic, HapticImpact, HapticNotification, HeaderSystemItem, HeaderTitleAlign,
     KeyCapture, KeyEvent, KeyboardAppearance, KeyboardDismissMode, KeyboardTaps, KeyboardType,
     KeyframeAnimation, Keyframes, LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition,
-    ListAlignment, ListScrollPosition, ListViewport, MacOsBackdrop, MacOsBackdropBlending,
+    GridItemPlacement, GridTrackGeometry, ListAlignment, ListScrollPosition, ListViewport,
+    MacOsBackdrop, MacOsBackdropBlending,
     MacOsBackdropMaterial, MacOsBackdropState, MacOsViewProps, Measurement, ModalAnimation,
     ModalPresentation, MouseButton, MouseEvent, PanActivation, PanDirection, PanEdge,
     PasteBehavior, PasteEvent, PastedFile, PinchEvent, PinchPhase, PointerEvents, PointerType,

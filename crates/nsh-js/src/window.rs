@@ -2732,7 +2732,7 @@ mod tests {
             .map(|(_, content)| content.as_str())
             .expect("nsh/types.d.ts generated");
         assert!(core_dts.contains(
-            "measure(): Promise<{ bounds: Bounds; pagePosition: Point; windowId?: string; screenPosition?: Point } | null>;"
+            "measure(): Promise<{ bounds: Bounds; pagePosition: Point; transformedBounds?: Bounds; windowId?: string; screenPosition?: Point } | null>;"
         ));
         assert!(core_dts.contains("screenX?: number;"));
         assert!(core_dts.contains("screenY?: number;"));

@@ -206,6 +206,7 @@ mod imp {
             anchor: s.anchor,
             line: s.line,
             column: s.column,
+            instance_key: s.instance_key,
         }
     }
 
@@ -481,6 +482,15 @@ mod imp {
             self.host.dispatch_event(id, event, payload);
         }
 
+        pub(crate) fn dispatch_event_with_propagation(
+            &self,
+            id: NodeId,
+            event: EventKind,
+            payload: &EventPayload,
+        ) -> bool {
+            self.host.dispatch_event_with_propagation(id, event, payload)
+        }
+
         pub(crate) fn deliver(&self, event: nsh_core::element::JsEvent) {
             self.host.deliver(event);
         }
@@ -704,6 +714,15 @@ mod stub {
         }
 
         pub(crate) fn dispatch_event(&self, _: NodeId, _: EventKind, _: &EventPayload) {
+            match *self {}
+        }
+
+        pub(crate) fn dispatch_event_with_propagation(
+            &self,
+            _: NodeId,
+            _: EventKind,
+            _: &EventPayload,
+        ) -> bool {
             match *self {}
         }
 

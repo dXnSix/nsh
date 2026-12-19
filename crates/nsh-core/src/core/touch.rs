@@ -12,6 +12,8 @@
 //! block native scroll views through the same command, which the core
 //! sends for both ([`Core::block_native`]).
 
+use std::time::{Duration, Instant};
+
 use super::Core;
 use crate::{
     Command, EventKind, EventPayload, NodeId, ROOT_ID, TextEngine, TouchEvent, TouchPhase,
@@ -20,7 +22,40 @@ use crate::{
         ClaimRequest, Listener, PanGesture, ResponderEvent,
         responder::{ClaimPhase, ResponderEl},
     },
+    geometry::{Point, Points},
 };
+
+/// Maximum interval between consecutive clicks at the same screen location
+/// to increment `clickCount` even across reactive subtree replacements.
+const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(500);
+/// Maximum pointer drift (points on each axis) between consecutive clicks.
+const MULTI_CLICK_SLOP: f32 = 4.0;
+/// Maximum interval for an ancestor pointer event from the same gesture to be
+/// suppressed after a descendant called `stopPropagation()`.
+const PROPAGATION_STOP_WINDOW: Duration = Duration::from_millis(50);
+
+/// Tracks consecutive primary clicks per window/position so reactive subtree
+/// updates that re-mount views between click 1 and click 2 preserve `clickCount`.
+#[derive(Debug, Clone, Copy)]
+struct ClickTracker {
+    window: NodeId,
+    page: Point<Points>,
+    at: Instant,
+    count: u32,
+    /// True after `PressDown` until `PressUp`/`Press` finishes.
+    in_press: bool,
+    /// True after `PressDown` until the matching `Press` is delivered
+    /// (since platforms deliver `PressDown -> PressUp -> Press` for one click).
+    pending_press: bool,
+}
+
+/// Records the most recent descendant `stopPropagation()` call for pointer events.
+#[derive(Debug, Clone, Copy)]
+struct StoppedPropagation {
+    node: NodeId,
+    kind: EventKind,
+    at: Instant,
+}
 
 /// Whose responder blocks native scroll views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +92,10 @@ pub(crate) struct TouchState {
     /// ([`Command::CancelPress`]): its release reports nothing, and it
     /// shows no `active:` styles, until the next press begins.
     pub(super) cancelled: Option<NodeId>,
+    /// Multi-click tracker preserving `clickCount` across reactive subtree updates.
+    click_tracker: Option<ClickTracker>,
+    /// Most recent descendant `stopPropagation()` for pointer event suppression.
+    stopped_propagation: Option<StoppedPropagation>,
 }
 
 impl TouchState {
@@ -544,5 +583,131 @@ impl<T: TextEngine> Core<T> {
     fn aux_node_live(&self, id: NodeId) -> bool {
         self.key(id)
             .is_ok_and(|key| self.nodes[key as usize].created && self.in_tree(key))
+    }
+
+    /// Stabilizes `PressEvent::clicks` (`clickCount` in JS) across reactive
+    /// subtree updates that replace or re-mount a target view between
+    /// consecutive clicks at the same screen location.
+    ///
+    /// Keyboard / assistive-technology activations (`clicks == 0`) are left
+    /// untouched.
+    pub fn normalize_press_click_count(
+        &mut self,
+        id: NodeId,
+        kind: EventKind,
+        payload: &mut EventPayload,
+    ) {
+        if !matches!(
+            kind,
+            EventKind::PressDown | EventKind::Press | EventKind::PressUp
+        ) {
+            return;
+        }
+        let EventPayload::Press(press) = payload else {
+            return;
+        };
+        if press.clicks == 0 {
+            return;
+        }
+        let window = self
+            .key(id)
+            .map(|k| self.key_window(k))
+            .unwrap_or(ROOT_ID);
+        let now = crate::time::now();
+        let page = press.page_position;
+        let close_to = |prev: &ClickTracker| {
+            prev.window == window
+                && now.saturating_duration_since(prev.at) <= MULTI_CLICK_WINDOW
+                && (prev.page.x.0 - page.x.0).abs() <= MULTI_CLICK_SLOP
+                && (prev.page.y.0 - page.y.0).abs() <= MULTI_CLICK_SLOP
+        };
+        match kind {
+            EventKind::PressDown => {
+                let count = match self.components.touch.click_tracker {
+                    Some(prev) if prev.in_press && close_to(&prev) => prev.count.max(press.clicks),
+                    Some(prev) if close_to(&prev) => (prev.count + 1).max(press.clicks),
+                    _ => press.clicks.max(1),
+                };
+                press.clicks = count;
+                self.components.touch.click_tracker = Some(ClickTracker {
+                    window,
+                    page,
+                    at: now,
+                    count,
+                    in_press: true,
+                    pending_press: true,
+                });
+            }
+            EventKind::Press => {
+                let count = match self.components.touch.click_tracker {
+                    Some(prev) if (prev.in_press || prev.pending_press) && close_to(&prev) => {
+                        prev.count.max(press.clicks)
+                    }
+                    Some(prev) if close_to(&prev) => (prev.count + 1).max(press.clicks),
+                    _ => press.clicks.max(1),
+                };
+                press.clicks = count;
+                self.components.touch.click_tracker = Some(ClickTracker {
+                    window,
+                    page,
+                    at: now,
+                    count,
+                    in_press: false,
+                    pending_press: false,
+                });
+            }
+            EventKind::PressUp => {
+                if let Some(prev) = self.components.touch.click_tracker.as_mut()
+                    && close_to(prev)
+                {
+                    press.clicks = prev.count.max(press.clicks);
+                    prev.in_press = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Records that a listener on `id` called `stopPropagation()` for `kind`.
+    pub fn note_propagation_stopped(&mut self, id: NodeId, kind: EventKind) {
+        self.components.touch.stopped_propagation = Some(StoppedPropagation {
+            node: id,
+            kind,
+            at: crate::time::now(),
+        });
+    }
+
+    /// Clears any recorded pointer propagation stop (e.g. when a new event
+    /// starts on an unrelated node).
+    pub fn clear_propagation_stopped(&mut self) {
+        self.components.touch.stopped_propagation = None;
+    }
+
+    /// Returns `true` when `id` is a strict ancestor of a node that just called
+    /// `stopPropagation()` for the same pointer `kind` within the active gesture.
+    pub fn is_suppressed_by_descendant_stop(&self, id: NodeId, kind: EventKind) -> bool {
+        let Some(stopped) = self.components.touch.stopped_propagation else {
+            return false;
+        };
+        if stopped.kind != kind || stopped.node == id {
+            return false;
+        }
+        if crate::time::now().saturating_duration_since(stopped.at) > PROPAGATION_STOP_WINDOW {
+            return false;
+        }
+        let Ok(mut cur) = self.key(stopped.node) else {
+            return false;
+        };
+        while cur != super::NO_KEY {
+            let parent = self.nodes[cur as usize].parent;
+            if parent == super::NO_KEY {
+                break;
+            }
+            if self.nodes[parent as usize].id == id {
+                return true;
+            }
+            cur = parent;
+        }
+        false
     }
 }

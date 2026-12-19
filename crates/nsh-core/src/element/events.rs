@@ -1,7 +1,32 @@
 //! Typed native events: what the `on_*` methods of elements hand their
 //! listeners, decoded from the platform's [`EventPayload`].
 
-use std::{borrow::Cow, cell::RefCell, rc::Weak, sync::Arc};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    rc::Weak,
+    sync::Arc,
+};
+
+thread_local! {
+    static PROPAGATION_STOPPED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the currently executing pointer or keyboard event listener as having
+/// stopped propagation to ancestor views (Rust equivalent of JS
+/// `event.stopPropagation()`).
+pub fn stop_propagation() {
+    PROPAGATION_STOPPED.with(|flag| flag.set(true));
+}
+
+/// Runs `f` inside a fresh event-propagation scope, restoring any enclosing
+/// scope on exit, and returns `(result, propagation_stopped)`.
+pub fn with_propagation_scope<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let outer = PROPAGATION_STOPPED.with(|flag| flag.replace(false));
+    let out = f();
+    let stopped = PROPAGATION_STOPPED.with(|flag| flag.replace(outer));
+    (out, stopped)
+}
 
 use super::{builder::Listener, task::Executor};
 use crate::{

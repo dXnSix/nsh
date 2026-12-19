@@ -878,6 +878,7 @@ pub(crate) fn encode(
                     | Command::Reveal(_)
                     | Command::Measure { .. }
                     | Command::MeasureScrollPosition { .. }
+                    | Command::MeasureGridTracks { .. }
                     | Command::WindowAtScreenPoint { .. }
                     | Command::ScrollToEnd { .. }
                     // Desktops only.

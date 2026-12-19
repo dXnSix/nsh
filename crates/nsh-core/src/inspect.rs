@@ -305,6 +305,27 @@ pub struct DevSource {
     pub line: u32,
     /// 1-based column, in characters.
     pub column: u32,
+    /// Per-instance `<Each>` iteration key path (e.g. `"row-2"` or `"sec-1/row-2"`),
+    /// disambiguating sibling runtime instances sharing one source stamp.
+    pub instance_key: Option<String>,
+}
+
+impl DevSource {
+    /// Canonical source-stamp key (`"<module>:<line>:<column>"`).
+    pub fn stamp_key(&self) -> String {
+        format!("{}:{}:{}", self.module, self.line, self.column)
+    }
+
+    /// Stable per-instance dev node ID (`"<module>:<line>:<column>@<instance_key>"`
+    /// inside `<Each>`, or `"<module>:<line>:<column>"` outside `<Each>`).
+    pub fn instance_id(&self) -> String {
+        match &self.instance_key {
+            Some(key) if !key.is_empty() => {
+                format!("{}:{}:{}@{key}", self.module, self.line, self.column)
+            }
+            _ => self.stamp_key(),
+        }
+    }
 }
 
 /// An instance of a hot component that rendered a node.

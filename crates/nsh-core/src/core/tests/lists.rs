@@ -4297,3 +4297,120 @@ fn a_row_around_a_text_stops_at_the_text_max_width() {
         assert_eq!(row.size.width.0, 144.0, "{style:?}");
     }
 }
+
+#[test]
+fn parked_spare_list_cells_detach_focus_test_id_and_events_then_restore() {
+    let mut c = core();
+    thousand_rows(&mut c);
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 25);
+    c.commit();
+
+    // Add a focusable row child with a testID inside cell 4.
+    let child_id = 950;
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: child_id,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: child_id,
+                prop: Prop::TestId(Some("row-cell-4".into())),
+            },
+            Op::SetProp {
+                id: child_id,
+                prop: Prop::Focusable(Some(true)),
+            },
+            Op::Listen {
+                id: child_id,
+                event: EventKind::Press,
+                enabled: true,
+            },
+            Op::Insert {
+                parent: cells[4],
+                child: child_id,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert!(!c.is_node_parked(child_id));
+
+    // Shrink count to 2 so cell 4 becomes parked (`spare`).
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::Count(2),
+        }],
+    );
+    let parked_batch = c.commit().expect("parking emits ViewProps");
+    assert!(c.is_node_parked(cells[4]));
+    assert!(c.is_node_parked(child_id));
+
+    // Descendant's mounted ViewProps must have test_id cleared, focusable=false,
+    // pointer_events=None, and accessibility.hidden=true.
+    let child_props = parked_batch
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            MountItem::ViewProps { id, props } if *id == child_id => Some(props.as_ref()),
+            _ => None,
+        })
+        .expect("parked descendant ViewProps emitted");
+    assert_eq!(child_props.test_id, None);
+    assert_eq!(child_props.focusable, Some(false));
+    assert_eq!(child_props.pointer_events, crate::props::PointerEvents::None);
+    assert!(child_props.accessibility.hidden);
+
+    // Focusing a parked descendant must be dropped (zero focus theft).
+    apply(
+        &mut c,
+        vec![Op::Command {
+            id: child_id,
+            command: Command::Focus,
+        }],
+    );
+    if let Some(focus_batch) = c.commit() {
+        assert!(
+            !focus_batch.items.iter().any(|item| matches!(
+                item,
+                MountItem::Command { id, command: Command::Focus } if *id == child_id
+            )),
+            "parked cell descendant must never receive Command::Focus"
+        );
+    }
+
+    // Input events targeting parked descendants are dropped (`component_event` absorbs them).
+    assert!(c.component_event(child_id, EventKind::Press, &EventPayload::None));
+
+    // Growing count back and answering binds unparks all 25 spare cells
+    // (including cell 4) and restores testID & focusability.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::Count(1000),
+        }],
+    );
+    c.commit();
+    assert!(render_binds(&mut c, &mut next_id, &mut cells, 50.0) > 0);
+    let restored_batch = c.commit().expect("unparking emits ViewProps");
+    assert!(!c.is_node_parked(child_id));
+    let restored_props = restored_batch
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            MountItem::ViewProps { id, props } if *id == child_id => Some(props.as_ref()),
+            _ => None,
+        })
+        .expect("restored descendant ViewProps emitted");
+    assert_eq!(restored_props.test_id.as_deref(), Some("row-cell-4"));
+    assert_eq!(restored_props.focusable, Some(true));
+    assert!(!restored_props.accessibility.hidden);
+}

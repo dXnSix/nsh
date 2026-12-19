@@ -138,6 +138,7 @@ pub(crate) const PRIMITIVES: &[(&str, &str, Compiled)] = &[
         Compiled::Host("screentransition"),
     ),
     ("nsh", "Image", Compiled::Host("image")),
+    ("nsh", "Svg", Compiled::Host("svg")),
     ("nsh", "WebView", Compiled::Host("webview")),
     ("nsh", "Video", Compiled::Host("video")),
     ("nsh", "List", Compiled::List),
@@ -3455,5 +3456,20 @@ mod set_primitives_tests {
         assert!(code.contains("_$cond(() => true,"), "{code}");
         assert!(code.contains("_$each(() => [1],"), "{code}");
         assert!(!code.contains(r#"from "ui/primitives""#), "{code}");
+    }
+
+    #[test]
+    fn svg_primitive_compiles_to_svg_host_element() {
+        let code = flat(
+            &compile(
+                r#"import { Svg } from "nsh";
+                declare const src: () => string;
+                export const a = <Svg src={src()} class="w-6 h-6" />;"#,
+            )
+            .unwrap(),
+        );
+        assert!(code.contains(r#"_$element("svg")"#), "{code}");
+        assert!(code.contains(r#"_$bindProp(__nsh_hv0, "src""#), "{code}");
+        assert!(!code.contains(r#"from "nsh""#), "{code}");
     }
 }

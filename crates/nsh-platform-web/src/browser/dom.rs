@@ -435,6 +435,7 @@ impl Dom {
                 // `ref.measureScrollPosition()` names what it measures.
                 let command = match args.index(1)?.index(0)?.as_string().as_deref() {
                     Some("scrollPosition") => nsh_core::Command::MeasureScrollPosition { call },
+                    Some("gridTracks") => nsh_core::Command::MeasureGridTracks { call },
                     _ => nsh_core::Command::Measure { call },
                 };
                 self.bindings

@@ -2215,9 +2215,27 @@ pub struct EngineControl {
     /// and an event cannot be delivered: the platform's last stop
     /// acknowledgement goes here.
     downloads: nsh_core::webview::downloads::DownloadCleanup,
+    /// Monotonic tree revision incremented on every non-empty `Core::commit()`.
+    tree_revision: Arc<std::sync::atomic::AtomicU64>,
+    /// Push subscribers notified whenever `tree_revision` advances.
+    tree_revision_listeners: Arc<std::sync::Mutex<Vec<nsh_core::TreeRevisionListener>>>,
 }
 
 impl EngineControl {
+    /// Monotonic revision counter of committed tree updates for this engine surface.
+    pub fn tree_revision(&self) -> u64 {
+        self.tree_revision.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Registers a push callback notified whenever `Core::commit()` advances
+    /// [`Self::tree_revision`], retiring 100 ms DevTools polling loops.
+    pub fn on_tree_revision(&self, listener: nsh_core::TreeRevisionListener) {
+        self.tree_revision_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(listener);
+    }
+
     /// Delivers an input event (and its data) to a node.
     pub fn dispatch_event(&self, id: NodeId, event: EventKind, payload: EventPayload) {
         self.enqueue_event(id, event, payload, None);
@@ -2676,10 +2694,15 @@ impl Engine {
         let (tx, rx) = crossbeam_channel::unbounded();
         let modality = Arc::default();
         let downloads = nsh_core::webview::downloads::DownloadCleanup::new();
+        let tree_revision = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let tree_revision_listeners: Arc<std::sync::Mutex<Vec<nsh_core::TreeRevisionListener>>> =
+            Arc::default();
         setup(&EngineControl {
             tx: tx.clone(),
             modality: Arc::clone(&modality),
             downloads: downloads.clone(),
+            tree_revision: Arc::clone(&tree_revision),
+            tree_revision_listeners: Arc::clone(&tree_revision_listeners),
         });
         let engine_tx = tx.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2688,6 +2711,8 @@ impl Engine {
         let engine_quit_listeners = quit_listeners.clone();
         let host = config.host.clone();
         let engine_downloads = downloads.clone();
+        let engine_rev = Arc::clone(&tree_revision);
+        let engine_rev_listeners = Arc::clone(&tree_revision_listeners);
         let thread = std::thread::Builder::new()
             .name("nsh-engine".into())
             .stack_size(ENGINE_STACK_SIZE)
@@ -2700,6 +2725,8 @@ impl Engine {
                     engine_stop,
                     engine_quit_listeners,
                     engine_downloads,
+                    engine_rev,
+                    engine_rev_listeners,
                     resources,
                 )
             })?;
@@ -2708,6 +2735,8 @@ impl Engine {
                 tx,
                 modality,
                 downloads,
+                tree_revision,
+                tree_revision_listeners,
             },
             thread: Some(thread),
             host,
@@ -2828,6 +2857,8 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     stop: Arc<std::sync::atomic::AtomicBool>,
     quit_listeners: Arc<std::sync::atomic::AtomicBool>,
     downloads: nsh_core::webview::downloads::DownloadCleanup,
+    tree_revision: Arc<std::sync::atomic::AtomicU64>,
+    tree_revision_listeners: Arc<std::sync::Mutex<Vec<nsh_core::TreeRevisionListener>>>,
     resources: LaunchResources,
 ) {
     let (tx, rx) = messages;
@@ -2872,6 +2903,16 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
         return;
     };
     driver.state.core.set_download_cleanup(downloads);
+    driver.state.core.set_tree_revision_listener(Some(Arc::new(move |rev| {
+        tree_revision.store(rev, std::sync::atomic::Ordering::Release);
+        let listeners = tree_revision_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for listener in listeners {
+            listener(rev);
+        }
+    })));
     driver.quit_listeners = quit_listeners;
     driver.sync_quit_listeners();
     drive(&mut driver, &rx);
@@ -2989,10 +3030,15 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
         let (tx, rx) = crossbeam_channel::unbounded();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let downloads = nsh_core::webview::downloads::DownloadCleanup::new();
+        let tree_revision = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let tree_revision_listeners: Arc<std::sync::Mutex<Vec<nsh_core::TreeRevisionListener>>> =
+            Arc::default();
         let control = EngineControl {
             tx: tx.clone(),
             modality: Arc::default(),
             downloads: downloads.clone(),
+            tree_revision: Arc::clone(&tree_revision),
+            tree_revision_listeners: Arc::clone(&tree_revision_listeners),
         };
         setup(&control);
         let resources = LaunchResources::open(&config);
@@ -3004,6 +3050,16 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
             Driver::start(config, text_engine, Rc::new(sink), tx, &rx, stop, resources)
         })?;
         driver.state.core.set_download_cleanup(downloads);
+        driver.state.core.set_tree_revision_listener(Some(Arc::new(move |rev| {
+            tree_revision.store(rev, std::sync::atomic::Ordering::Release);
+            let listeners = tree_revision_listeners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            for listener in listeners {
+                listener(rev);
+            }
+        })));
         Some(LocalEngine {
             driver: ManuallyDrop::new(driver),
             rx,
@@ -5057,7 +5113,9 @@ impl<M: TextEngine> State<M> {
         let mut events = std::mem::take(&mut self.events);
         for event in events.drain(..) {
             match event {
-                JsEvent::Event(id, event, payload) => {
+                JsEvent::Event(id, event, mut payload) => {
+                    self.core
+                        .normalize_press_click_count(id, event, &mut payload);
                     if matches!(event, EventKind::KeyDown | EventKind::KeyUp) {
                         dispatch_key(
                             script,
@@ -5067,10 +5125,20 @@ impl<M: TextEngine> State<M> {
                             event,
                             &payload,
                         );
-                    } else if !self.core.component_event(id, event, &payload)
-                        && let Some(script) = script
-                    {
-                        script.dispatch_event(id, event, &payload);
+                    } else if self.core.is_suppressed_by_descendant_stop(id, event) {
+                        // Suppressed by a descendant listener's `stopPropagation()`.
+                    } else {
+                        let (handled, rust_stopped) =
+                            self.core
+                                .component_event_with_propagation(id, event, &payload);
+                        if rust_stopped {
+                            self.core.note_propagation_stopped(id, event);
+                        } else if !handled
+                            && let Some(script) = script
+                            && script.dispatch_event_with_propagation(id, event, &payload)
+                        {
+                            self.core.note_propagation_stopped(id, event);
+                        }
                     }
                 }
                 JsEvent::LayoutListener {
@@ -6017,13 +6085,17 @@ fn dispatch_key<M: TextEngine>(
 ) {
     core.key_path(id, path);
     for node in path.iter().copied() {
-        core.component_event(node, event, payload);
+        let (_, rust_stopped) = core.component_event_with_propagation(node, event, payload);
+        if rust_stopped {
+            break;
+        }
         // A node with no listener (Rust or JS) hears nothing: no event
         // object is built for it.
         if core.listens(node, event)
             && let Some(script) = script
+            && script.dispatch_event_with_propagation(node, event, payload)
         {
-            script.dispatch_event(node, event, payload);
+            break;
         }
     }
     path.clear();
@@ -6199,6 +6271,9 @@ fn handle<M: TextEngine>(
             if let EventPayload::Touch(touch) = &mut payload {
                 state.core.stamp_touch_window(touch);
             }
+            state
+                .core
+                .normalize_press_click_count(id, event, &mut payload);
             // Key transitions bubble to the focused view's enabled
             // ancestors within its window, for Rust and JS listeners
             // alike, from this one platform event.
@@ -6213,8 +6288,18 @@ fn handle<M: TextEngine>(
                 );
                 return true;
             }
+            if state.core.is_suppressed_by_descendant_stop(id, event) {
+                return true;
+            }
             // Events on a Rust component's parts are the component's.
-            if state.core.component_event(id, event, &payload) {
+            let (handled, rust_stopped) = state
+                .core
+                .component_event_with_propagation(id, event, &payload);
+            if rust_stopped {
+                state.core.note_propagation_stopped(id, event);
+                return true;
+            }
+            if handled {
                 return true;
             }
             if let EventPayload::Touch(touch) = payload {
@@ -6225,7 +6310,9 @@ fn handle<M: TextEngine>(
             }
             let Some(script) = script else { return true };
             let start = state.trace.then(Instant::now);
-            script.dispatch_event(id, event, &payload);
+            if script.dispatch_event_with_propagation(id, event, &payload) {
+                state.core.note_propagation_stopped(id, event);
+            }
             if let Some(start) = start {
                 // The handler, its microtasks and the decode of what it
                 // committed.
@@ -7089,6 +7176,8 @@ mod download_cleanup_tests {
             tx,
             modality: Arc::default(),
             downloads: cleanup.clone(),
+            tree_revision: Arc::default(),
+            tree_revision_listeners: Arc::default(),
         };
         drop(rx);
 

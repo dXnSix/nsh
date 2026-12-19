@@ -1677,6 +1677,7 @@ pub(super) struct Components {
     /// Lists to tell where their viewports start once this commit is laid
     /// out ([`crate::element::ElementRef::measure_scroll_position`]).
     pub(super) scroll_positions: Vec<(NodeId, AnswerSlot<Option<crate::ListScrollPosition>>)>,
+    pub(super) grid_tracks: Vec<(NodeId, AnswerSlot<Option<crate::GridTrackGeometry>>)>,
     /// Elements whose transitions' time to tell once this commit is
     /// styled ([`crate::element::ElementRef::transition_time`]).
     pub(super) transition_times: Vec<(NodeId, AnswerSlot<std::time::Duration>)>,
@@ -1867,6 +1868,7 @@ impl Default for Components {
             animations: FxHashMap::default(),
             measures: Vec::new(),
             scroll_positions: Vec::new(),
+            grid_tracks: Vec::new(),
             transition_times: Vec::new(),
             text_contents: Vec::new(),
             presses: Vec::new(),
@@ -8003,6 +8005,17 @@ impl<M: TextEngine> Core<M> {
     /// A native event on node `id`: true when a component handled it (its
     /// own parts' events never reach JS, which does not know them).
     pub fn component_event(&mut self, id: NodeId, kind: EventKind, payload: &EventPayload) -> bool {
+        self.component_event_with_propagation(id, kind, payload).0
+    }
+
+    /// Like [`Self::component_event`], also returning whether a Rust listener
+    /// called [`crate::element::stop_propagation`].
+    pub fn component_event_with_propagation(
+        &mut self,
+        id: NodeId,
+        kind: EventKind,
+        payload: &EventPayload,
+    ) -> (bool, bool) {
         let _entered = self.components.runtime.enter();
         self.flush_js_children();
         // A Rust text block's final layout, for its `on_text_layout`.
@@ -8013,11 +8026,13 @@ impl<M: TextEngine> Core<M> {
         // One batch per event: effects run once after the handler, with
         // every write it made (reads inside still see each write; a
         // component API the handler uses runs them first, `reactive::flush`).
-        let handled = crate::reactive::handler_batch(crate::element::reactive::Rust, || {
-            self.dispatch_event(id, kind, payload)
+        let (handled, stopped) = crate::element::with_propagation_scope(|| {
+            crate::reactive::handler_batch(crate::element::reactive::Rust, || {
+                self.dispatch_event(id, kind, payload)
+            })
         });
         self.flush_component_emits();
-        handled
+        (handled, stopped)
     }
 
     /// The view around `id` a context menu on it goes to instead, and the
@@ -8282,6 +8297,29 @@ impl<M: TextEngine> Core<M> {
     }
 
     fn dispatch_event(&mut self, id: NodeId, kind: EventKind, payload: &EventPayload) -> bool {
+        // Parked/recycled `<List>` cells and their descendants never receive
+        // interactive pointer, keyboard, or focus events.
+        if self.is_node_parked(id)
+            && matches!(
+                kind,
+                EventKind::Press
+                    | EventKind::PressDown
+                    | EventKind::PressUp
+                    | EventKind::LongPress
+                    | EventKind::MouseEnter
+                    | EventKind::MouseMove
+                    | EventKind::MouseLeave
+                    | EventKind::MouseUp
+                    | EventKind::AuxClick
+                    | EventKind::ContextMenu
+                    | EventKind::KeyDown
+                    | EventKind::KeyUp
+                    | EventKind::Focus
+                    | EventKind::ChangeText
+            )
+        {
+            return true;
+        }
         // A built-in menu yields to the app's around it.
         if kind == EventKind::ContextMenu
             && let EventPayload::ContextMenu(event) = payload
@@ -9148,6 +9186,9 @@ impl<M: TextEngine> Core<M> {
             Action::Measure(id, answer) => self.components.measures.push((id, answer)),
             Action::MeasureScrollPosition(id, answer) => {
                 self.components.scroll_positions.push((id, answer))
+            }
+            Action::MeasureGridTracks(id, answer) => {
+                self.components.grid_tracks.push((id, answer))
             }
             Action::Evaluate(node, script, timeout, answer) => {
                 self.start_web_evaluation(node, script, timeout, answer)

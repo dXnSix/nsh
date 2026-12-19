@@ -882,6 +882,14 @@ impl Window {
         self
     }
 
+    /// Explicit outer-frame placement applied atomically when the window is
+    /// created (fitted onto live displays). Wins over `default_size`,
+    /// `default_position`, `default_mode`, and stored `restore_bounds`.
+    pub fn initial_placement(mut self, placement: WindowPlacement) -> Self {
+        self.options.initial_placement = Some(placement);
+        self
+    }
+
     /// Its title (a value, a signal or a closure).
     pub fn title(mut self, title: impl IntoReactive<String>) -> Self {
         match title.into_reactive() {
