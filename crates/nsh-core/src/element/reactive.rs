@@ -78,6 +78,24 @@ pub(crate) struct RustData {
     /// Where each component places its JS children, by host: the owner they
     /// see the context of ([`children_owner`]).
     children_owners: rustc_hash::FxHashMap<crate::NodeId, Owner>,
+    /// Active text geometry during `EventKind::TextLayout` dispatch, shared
+    /// across plugin DLLs via [`ReactiveTlsBridge`].
+    pub(crate) text_geometry: Option<crate::TextGeometry>,
+    /// Event propagation stop flag for the active Rust event dispatch scope,
+    /// shared across plugin DLLs via [`ReactiveTlsBridge`].
+    pub(crate) propagation_stopped: bool,
+    /// Active webview download target during `on_download` / `on_download_pending`
+    /// dispatch, shared across plugin DLLs via [`ReactiveTlsBridge`].
+    pub(crate) download_target: Option<(crate::NodeId, std::rc::Weak<super::Executor>)>,
+    /// Rust renderer keys whose last placement went, drained by `release_unplaced`,
+    /// shared across plugin DLLs via [`ReactiveTlsBridge`].
+    pub(crate) unplaced_renderers: Vec<(Rc<dyn super::renderer::Release>, super::SharedString)>,
+    /// Host node whose props JS is currently decoding (`__decoding_props_of`),
+    /// shared across plugin DLLs via [`ReactiveTlsBridge`].
+    pub(crate) decoding_host: crate::NodeId,
+    /// Active `<ThemeScope>` modifier token resolver, shared across plugin DLLs
+    /// via [`ReactiveTlsBridge`].
+    pub(crate) scope_token_resolver: Option<std::sync::Arc<dyn super::ScopeTokenResolver>>,
     /// The slot places views marked for a design tool, by the owner of the
     /// view that marked them ([`super::design_slot`]).
     #[cfg(feature = "inspect")]
@@ -2241,5 +2259,53 @@ mod bridge_tests {
 
         let _entered = runtime.enter();
         owner.dispose();
+    }
+
+    #[test]
+    fn reactive_tls_bridge_shares_text_geometry_and_event_propagation() {
+        let _lock = BRIDGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let runtime = Runtime::default();
+        let engine = crate::ApproxTextEngine;
+        let text = std::sync::Arc::new(crate::AttributedText {
+            text: "Hello from bridged DLL".to_owned(),
+            ..Default::default()
+        });
+        let prepared = crate::TextEngine::prepare(&engine, &text);
+        let layout = crate::TextEngine::layout(
+            &engine,
+            &prepared,
+            crate::geometry::size(crate::geometry::Points(400.0), crate::geometry::Points(80.0)),
+        );
+        let geometry = crate::TextGeometry::new(
+            std::rc::Rc::new(engine),
+            layout,
+            text,
+            &[],
+        );
+
+        let _guard = BridgeGuard::install(&MOCK_BRIDGE);
+        MOCK_GRAPH.with(|g| g.set(runtime.graph.get().cast::<c_void>()));
+
+        // Local TLS stays null (simulating a dynamically loaded plugin DLL).
+        assert!(CURRENT.with(Cell::get).is_null());
+        assert!(crate::text::GeometryScope::current().is_none());
+        {
+            let _geo_scope = crate::text::GeometryScope::enter(geometry);
+            let bridged = crate::text::GeometryScope::current()
+                .expect("GeometryScope must be visible through ReactiveTlsBridge");
+            assert!(!bridged.lines().is_empty());
+        }
+        assert!(crate::text::GeometryScope::current().is_none());
+
+        let ((), stopped) = crate::element::with_propagation_scope(|| {
+            crate::element::stop_propagation();
+        });
+        assert!(stopped, "stop_propagation must propagate through ReactiveTlsBridge");
+
+        let decoded_host = crate::element::renderer::__decoding_props_of(42, || {
+            try_with_data(|d| d.decoding_host).unwrap_or(0)
+        });
+        assert_eq!(decoded_host, 42);
     }
 }

@@ -16,12 +16,25 @@ crate::pooled_thread_local! {
 /// stopped propagation to ancestor views (Rust equivalent of JS
 /// `event.stopPropagation()`).
 pub fn stop_propagation() {
+    if super::reactive::try_with_data(|d| d.propagation_stopped = true).is_some() {
+        return;
+    }
     PROPAGATION_STOPPED.with(|flag| flag.set(true));
 }
 
 /// Runs `f` inside a fresh event-propagation scope, restoring any enclosing
 /// scope on exit, and returns `(result, propagation_stopped)`.
 pub fn with_propagation_scope<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    if let Some(outer) =
+        super::reactive::try_with_data(|d| std::mem::replace(&mut d.propagation_stopped, false))
+    {
+        let out = f();
+        let stopped = super::reactive::try_with_data(|d| {
+            std::mem::replace(&mut d.propagation_stopped, outer)
+        })
+        .unwrap_or(false);
+        return (out, stopped);
+    }
     let outer = PROPAGATION_STOPPED.with(|flag| flag.replace(false));
     let out = f();
     let stopped = PROPAGATION_STOPPED.with(|flag| flag.replace(outer));
@@ -353,25 +366,48 @@ crate::pooled_thread_local! {
 /// lives (the previous target is restored when it drops).
 pub(crate) struct DownloadTarget {
     previous: Option<(crate::NodeId, Weak<Executor>)>,
+    via_runtime: bool,
 }
 
 impl Drop for DownloadTarget {
     fn drop(&mut self) {
+        let previous = self.previous.take();
+        if self.via_runtime {
+            let _ = super::reactive::try_with_data(|d| d.download_target = previous);
+            return;
+        }
         DOWNLOAD_TARGET.with(|target| {
-            *target.borrow_mut() = self.previous.take();
+            *target.borrow_mut() = previous;
         });
     }
 }
 
 /// Sets the web view a download event dispatched now belongs to.
 pub(crate) fn download_target(node: crate::NodeId, executor: Weak<Executor>) -> DownloadTarget {
-    let previous = DOWNLOAD_TARGET.with(|target| target.borrow_mut().replace((node, executor)));
-    DownloadTarget { previous }
+    let mut incoming = Some((node, executor));
+    if let Some(previous) =
+        super::reactive::try_with_data(|d| std::mem::replace(&mut d.download_target, incoming.take()))
+    {
+        return DownloadTarget {
+            previous,
+            via_runtime: true,
+        };
+    }
+    let previous = DOWNLOAD_TARGET.with(|target| std::mem::replace(&mut *target.borrow_mut(), incoming));
+    DownloadTarget {
+        previous,
+        via_runtime: false,
+    }
 }
 
 /// The handle of download `id` of the web view being dispatched to, or
 /// `None` outside a download event's dispatch.
 fn download_handle(id: String) -> Option<crate::webview::DownloadHandle> {
+    if let Some(Some((node, executor))) =
+        super::reactive::try_with_data(|d| d.download_target.clone())
+    {
+        return Some(crate::webview::DownloadHandle::new(node, executor, id));
+    }
     DOWNLOAD_TARGET.with(|target| {
         target
             .borrow()
