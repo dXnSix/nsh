@@ -2382,7 +2382,10 @@ mod tests {
 
     #[test]
     fn page_background_follows_tokens_and_appearance() {
-        use nsh_core::{Command, element::Tokens};
+        use nsh_core::{
+            Command,
+            element::{Token, Tokens},
+        };
         use nsh_engine::ColorScheme;
 
         gtk_test::run(|| {
@@ -2392,10 +2395,10 @@ mod tests {
                 env.color_scheme = color_scheme;
                 surface.set_environment(env);
             };
-            let theme = |background| {
+            let theme = |background: Option<nsh_core::Hsla>| {
                 let mut tokens = Tokens::default();
                 if let Some(color) = background {
-                    tokens.set_color("background", color);
+                    tokens.insert("background", Token::Color(color));
                 }
                 apply(
                     &surface,
@@ -2416,7 +2419,7 @@ mod tests {
             };
             let color = |hex| crate::decor::rgba(rgb(hex).into());
             scheme(ColorScheme::Light);
-            theme(Some(AdaptiveColor::rgb(0xf8fafc, 0x101318)));
+            theme(Some(rgb(0xf8fafc).into()));
             apply(
                 &surface,
                 &[
@@ -2437,10 +2440,11 @@ mod tests {
             end_batch(&surface);
             assert_eq!(fill(), color(0xf8fafc));
             scheme(ColorScheme::Dark);
+            theme(Some(rgb(0x101318).into()));
             assert_eq!(fill(), color(0x101318));
 
             // Changing a theme without changing appearance updates mounted pages.
-            theme(Some(AdaptiveColor::rgb(0xffffff, 0x000000).opacity(0.5)));
+            theme(Some(nsh_core::Hsla::from(rgb(0x000000)).opacity(0.5)));
             assert_eq!(fill(), color(0x121212));
             theme(None);
             assert_eq!(fill(), color(0x242424));

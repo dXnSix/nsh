@@ -1236,7 +1236,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             surface
                 .nav
                 .borrow_mut()
-                .set_background(surface, tokens.color("background").unwrap_or_default());
+                .set_background(surface, tokens.color("background").unwrap_or_default().into());
         }
         Command::ExitApp => {
             // Closing destroys the window, whose handler stops the surface:

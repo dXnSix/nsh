@@ -316,6 +316,7 @@ fn export_name(n: &ModuleExportName<'_>) -> String {
 }
 
 /// The built-in primitives `program` imports: local name -> what its tag compiles to.
+#[cfg(feature = "bundle")]
 pub(crate) fn imported_primitives(program: &Program<'_>) -> HashMap<String, Compiled> {
     let mut out = HashMap::new();
     for statement in &program.body {

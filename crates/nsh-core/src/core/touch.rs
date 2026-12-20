@@ -12,7 +12,7 @@
 //! block native scroll views through the same command, which the core
 //! sends for both ([`Core::block_native`]).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::Core;
 use crate::{
@@ -23,6 +23,7 @@ use crate::{
         responder::{ClaimPhase, ResponderEl},
     },
     geometry::{Point, Points},
+    time::Instant,
 };
 
 /// Maximum interval between consecutive clicks at the same screen location

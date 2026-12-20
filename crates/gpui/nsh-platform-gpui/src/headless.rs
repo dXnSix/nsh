@@ -5,6 +5,7 @@
 /// Runs the app headless from now on: on the main thread, before its first
 /// window.
 #[cfg(target_os = "macos")]
+#[cfg_attr(not(feature = "platform"), allow(dead_code))]
 pub(crate) fn enable() {
     if let Some(mtm) = objc2::MainThreadMarker::new() {
         nsh_platform_apple::headless::enable(mtm);
@@ -13,6 +14,7 @@ pub(crate) fn enable() {
 
 /// On Linux the app's display is the one nobody sees.
 #[cfg(target_os = "linux")]
+#[cfg_attr(not(feature = "platform"), allow(dead_code))]
 pub(crate) fn enable() {}
 
 #[cfg(windows)]
@@ -62,6 +64,7 @@ mod hide {
         OWNER.load(Ordering::Relaxed)
     }
 
+    #[cfg_attr(not(feature = "platform"), allow(dead_code))]
     pub(crate) fn enable() {
         // SAFETY: a plain window of a system class, without a parent.
         let owner = unsafe {
