@@ -635,7 +635,7 @@ fn ItemTrigger() -> impl IntoElement {
     let choice = move |name: &'static str| {
         menu_item()
             .checked(move || Some(status.get() == name))
-            .on_select(move || {
+            .on_select(move |_: &_| {
                 status.set(name);
                 log.update(|l| l.push(format!("chose {name}")));
             })
@@ -649,14 +649,14 @@ fn ItemTrigger() -> impl IntoElement {
                 .trigger(view().test_id("file").h(px(30.0)).child(text("File")))
                 .child(
                     menu_item()
-                        .on_select(move || log.update(|l| l.push("chose new".into())))
+                        .on_select(move |_: &_| log.update(|l| l.push("chose new".into())))
                         .child(text("New")),
                 )
                 .child(
                     submenu()
                         .trigger(
                             menu_item()
-                                .on_select(move || log.update(|l| l.push("chose status".into())))
+                                .on_select(move |_: &_| log.update(|l| l.push("chose status".into())))
                                 .child(view().test_id("status").child(text("Status"))),
                         )
                         .child(choice("Away"))

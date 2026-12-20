@@ -403,12 +403,14 @@ impl<M: TextEngine> Core<M> {
         {
             self.release_responder();
         }
-        if let Some(pressed_id) = self.components.touch.pressed
-            && self
-                .key(pressed_id)
-                .is_ok_and(|k| self.is_within(k, subtree))
-        {
-            self.hold_pressed(None);
+        for side in [Side::Js, Side::Rust, Side::Drag] {
+            if let Some(pressed_id) = self.components.touch.pressed[side as usize]
+                && self
+                    .key(pressed_id)
+                    .is_ok_and(|k| self.is_within(k, subtree))
+            {
+                self.hold_pressed(side, None);
+            }
         }
         let within_nodes: Vec<NodeId> = self
             .components

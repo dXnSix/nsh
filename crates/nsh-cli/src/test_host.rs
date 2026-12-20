@@ -733,6 +733,7 @@ mod tests {
                 foreground,
                 None,
                 false,
+                false,
             )
             .err();
             assert_eq!(err.map(|e| e.to_string()).as_deref(), Some(message));
@@ -746,6 +747,7 @@ mod tests {
             None,
             false,
             None,
+            false,
             false,
         )
         .err();

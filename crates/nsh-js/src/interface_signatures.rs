@@ -16,7 +16,7 @@ use nsh_core::{
 
 use crate::{Host, HostOptions};
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The service `Startups.keep` keeps.
     static KEPT: RefCell<Option<JsStartable>> = const { RefCell::new(None) };
     /// The context `Startups.keepContext` keeps.

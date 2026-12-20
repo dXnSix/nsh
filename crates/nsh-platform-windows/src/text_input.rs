@@ -7412,7 +7412,7 @@ mod tests {
             cfg.multiline = multiline;
             cfg.caret_hidden = true;
             cfg.select_text_on_focus = true;
-            cfg.selection_color = Some(Color(0xa855_f7ff));
+            cfg.selection_color = Some(Color::from_srgb_u32(0xa855_f7ff));
             config(&surface, &view, &cfg);
             set_focus(&surface, Some(&view));
             input.active.set(true);

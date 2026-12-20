@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-thread_local! {
+crate::pooled_thread_local! {
     static PROPAGATION_STOPPED: Cell<bool> = const { Cell::new(false) };
 }
 

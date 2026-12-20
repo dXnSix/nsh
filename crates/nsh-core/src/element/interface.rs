@@ -484,7 +484,7 @@ pub(crate) mod __private {
         <JsHandle as JsValue>::from_js(value)
     }
 
-    thread_local! {
+    crate::pooled_thread_local! {
         /// The interfaces whose classes are being listed (one naming itself
         /// stops there).
         static LISTING: RefCell<Vec<TypeId>> = const { RefCell::new(Vec::new()) };

@@ -2171,7 +2171,7 @@ fn negative_arbitrary_tracking() {
 
 #[test]
 fn pointer_events() {
-    use crate::props::PointerEvents as P;
+    use crate::PointerEvents as P;
     let resolve = |classes: &str, env: ClassEnvironment, states: u16| {
         styled_with(classes, env, (390.0, 844.0), states)
             .1
@@ -2378,13 +2378,14 @@ fn font_tokens_are_tailwinds_sans_and_mono() {
     stacks.set_font(crate::FONT_SANS, "\"Inter\", \"Noto Sans SC\", sans-serif");
     stacks.set_font(crate::FONT_MONO, "'JetBrains Mono', Menlo, monospace");
     stacks.set_font("font-display", "'ACME, Inc', My_Font, serif");
+    stacks.set_font("display", "'ACME, Inc', My_Font, serif");
     theme.set_tokens(&stacks);
     assert_eq!(
-        styled_in(&theme, "font-sans").text.font_family,
+        styled_in(&theme, "font-(--font-sans)").text.font_family,
         Some(FontFamily::new("\"Inter\", \"Noto Sans SC\", sans-serif"))
     );
     assert_eq!(
-        styled_in(&theme, "font-mono").text.font_family,
+        styled_in(&theme, "font-(--font-mono)").text.font_family,
         Some(FontFamily::new("'JetBrains Mono', Menlo, monospace"))
     );
     assert_eq!(

@@ -1466,9 +1466,9 @@ impl<C> LayoutTree<C> {
             let context = as_leaf.or_else(|| n.context.as_deref().map(&mut copy));
             let mut c = LayoutNode::new(n.style.clone(), context);
             c.role = n.role;
-            c.holder = n.holder;
-            c.unstyled = n.unstyled;
-            c.boxed = n.boxed;
+            c.set_flag(FLAG_HOLDER, n.holder());
+            c.set_flag(FLAG_UNSTYLED, n.unstyled());
+            c.set_flag(FLAG_BOXED, n.boxed());
             c.aligned = n.aligned;
             // What its parent gave the root: its copy is laid out with it
             // ([`Self::layout_copy`]).

@@ -2309,7 +2309,7 @@ struct HotBundlerSetup<'a> {
     assets: Arc<Mutex<Vec<PathBuf>>>,
     natives: Arc<Mutex<std::collections::BTreeSet<String>>>,
     preloads: Arc<Mutex<std::collections::BTreeSet<String>>>,
-    globs: Arc<Mutex<Vec<plugin::SearchedGlob>>>,
+    globs: Arc<Mutex<Vec<crate::GlobDir>>>,
     set_assets: Arc<plugin::set_assets::SetAssets>,
     allow_design_modules: bool,
     strict_design_isolation: bool,

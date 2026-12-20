@@ -2952,10 +2952,10 @@ mod command_tests {
             with_app.command,
             Command::Test {
                 app: Some(ref dir),
-                ref path,
+                ref paths,
                 ..
             } if dir == std::path::Path::new(".")
-                && path == std::path::Path::new("../../tests/tsx/canvas")
+                && paths == &[std::path::PathBuf::from("../../tests/tsx/canvas")]
         ));
     }
 

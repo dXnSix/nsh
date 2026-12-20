@@ -3310,7 +3310,10 @@ fn a_header_style_without_typed_styles_clears_the_headers_typed_colors() {
         })
     };
     let first = config(&c.commit().unwrap()).expect("a screen");
-    assert_eq!(first.background_color, Some(crate::Color(0x00ff00ff)));
+    assert_eq!(
+        first.background_color,
+        Some(crate::Color::from_srgb_u32(0x00ff00ff))
+    );
     let typed = TYPED.with(Cell::get).expect("mounted");
     {
         let _entered = c.components.runtime.enter();

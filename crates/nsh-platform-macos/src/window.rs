@@ -2162,7 +2162,7 @@ fn window_look(transparent: bool, backdrop: Backdrop) -> WindowLook {
 /// transparent fallback (`rgba(0, 0, 0, 0)`) must never clear an opaque
 /// `NSWindow`'s background color.
 fn opaque_surface_color(color: Option<nsh_core::Color>) -> Option<nsh_core::Color> {
-    color.filter(|c| c.0 & 0xff == 0xff)
+    color.filter(|c| c.to_linear_srgb_f32().3 >= 1.0)
 }
 
 /// The opaque `NSWindow` background color for `surface`: its opaque surface

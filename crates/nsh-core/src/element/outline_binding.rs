@@ -62,7 +62,7 @@ fn updating_resolved_tokens_redraws_the_outline_at_its_new_width() {
     assert_eq!(outline.style, BorderStyle::Solid);
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     static WIDTH: std::cell::Cell<Option<Signal<AbsoluteLength>>> = const { std::cell::Cell::new(None) };
 }
 

@@ -5822,7 +5822,7 @@ mod tests {
             {
                 let mut s = card.state_mut();
                 s.style.borders.widths = Edges::all(Points(bw));
-                s.style.borders.colors = [Color(0xffff_ffff); 4];
+                s.style.borders.colors = [Color::from_srgb_u32(0xffff_ffff); 4];
             }
             let into = target(&gfx, size);
             draw_into(&surface, &gfx, &into, scale, false, None, None, None).unwrap();
@@ -5929,7 +5929,7 @@ mod tests {
                 {
                     let mut s = row.state_mut();
                     s.style.borders.widths.bottom = Points(1.0);
-                    s.style.borders.colors = [Color(0xffff_ffff); 4];
+                    s.style.borders.colors = [Color::from_srgb_u32(0xffff_ffff); 4];
                 }
                 let into = target(&gfx, size);
                 draw_into(&surface, &gfx, &into, scale, false, None, None, None).unwrap();
@@ -5973,7 +5973,7 @@ mod tests {
                     s.style.border_radius = Points(10.0);
                     s.style.continuous_corners = continuous;
                     s.style.borders.widths = Edges::all(Points(1.0));
-                    s.style.borders.colors = [Color(0xffff_ffff); 4];
+                    s.style.borders.colors = [Color::from_srgb_u32(0xffff_ffff); 4];
                 }
                 let into = target(&gfx, size);
                 draw_into(&surface, &gfx, &into, scale, false, None, None, None).unwrap();
@@ -6037,7 +6037,7 @@ mod tests {
                 let mut s = card.state_mut();
                 s.style.outline.width = Points(ow);
                 s.style.outline.offset = Points(off);
-                s.style.outline.color = Color(0xffff_ffff);
+                s.style.outline.color = Color::from_srgb_u32(0xffff_ffff);
             }
             let into = target(&gfx, size);
             draw_into(&surface, &gfx, &into, scale, false, None, None, None).unwrap();
@@ -6089,13 +6089,13 @@ mod tests {
             {
                 let mut s = card.state_mut();
                 s.style.borders.widths = Edges::all(Points(1.0));
-                s.style.borders.colors = [Color(0x00ff_00ff); 4];
+                s.style.borders.colors = [Color::from_srgb_u32(0x00ff_00ff); 4];
                 s.style.effects = Some(std::sync::Arc::new(Effects {
                     box_shadows: vec![BoxShadow {
                         inset: true,
                         offset_y: Points(4.0),
                         blur: Points::ZERO,
-                        color: Color(0xff00_00ff),
+                        color: Color::from_srgb_u32(0xff00_00ff),
                         ..BoxShadow::default()
                     }],
                     ..Effects::default()

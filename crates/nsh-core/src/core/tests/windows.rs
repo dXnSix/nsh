@@ -2649,7 +2649,7 @@ fn first_window_size_yields_to_restored_placement_and_still_consumes_override() 
     main_open.options.id = "main".into();
     main_open.options.kind = WindowKind::Normal;
     main_open.options.default_size = Some(size_pt(1280.0, 820.0));
-    main_open.options.restore_bounds = true;
+    main_open.options.restore_bounds = Some(true);
 
     let mut aside_open = OpenWindow::default();
     aside_open.options.id = "aside".into();

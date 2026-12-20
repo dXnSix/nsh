@@ -5444,7 +5444,7 @@ mod tests {
         // A field, and a component's invisible keyboard input (a
         // `RichEditor`'s) that holds the same recent typing.
         let mut sink = nsh_core::InputConfig::default();
-        sink.style.color = nsh_core::Color(0);
+        sink.style.color = nsh_core::Color::TRANSPARENT;
         screen.apply(&batch(vec![
             create(2, ViewKind::Input),
             frame(2, 0.0, 0.0, 60.0, 20.0),

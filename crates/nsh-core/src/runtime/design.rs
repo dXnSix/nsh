@@ -79,7 +79,7 @@ pub const MOUNT_WINDOW: &str = "mounted";
 pub type JsPropOverrideHook =
     Box<dyn Fn(&str, Option<&serde_json::Map<String, JsonValue>>) -> bool>;
 
-thread_local! {
+crate::pooled_thread_local! {
     static JS_PROP_OVERRIDE_HOOK: std::cell::RefCell<Option<JsPropOverrideHook>> =
         const { std::cell::RefCell::new(None) };
     static LIVE_JS_PROP_STAMPS: std::cell::RefCell<std::collections::HashSet<String>> =
@@ -1002,6 +1002,7 @@ pub fn batch_item_targets(item: &crate::MountItem) -> ([Option<crate::NodeId>; 2
         | M::Remove { id }
         | M::Delete { id }
         | M::Frame { id, .. }
+        | M::FrameContent { id, .. }
         | M::Overflow { id, .. }
         | M::ViewStyle { id, .. }
         | M::Text { id, .. }
@@ -2471,7 +2472,7 @@ pub(crate) mod layers {
             dirty: bool,
         }
 
-        thread_local! {
+        crate::pooled_thread_local! {
             static STATE: RefCell<State> = RefCell::default();
         }
 

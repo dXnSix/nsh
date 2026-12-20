@@ -1181,7 +1181,7 @@ fn wheel_event(
                             .is_some_and(|s| s.behavior.enabled)
                 },
                 |v| crate::scroll::can_scroll(v, dx, dy),
-                |_| false,
+                crate::scroll::pinches,
                 |v| v.state().props.pan_scroll_handoff,
                 mod_held,
             )?;

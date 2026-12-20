@@ -1538,7 +1538,7 @@ pub(crate) fn set_signal(cx: *mut JsContext, obj: JsValue, value: JsValue) {
 pub(crate) fn track(cx: *mut JsContext, obj: JsValue) {
     let class = unsafe { graph(cx) }.data.classes.signal;
     if let Some(id) = unsafe { node_of(cx, obj, class) } {
-        let value = r::read(Js(cx), id);
+        let value = r::read(Js::new(cx), id);
         // SAFETY: the reference the read returned.
         unsafe { qjs::JS_FreeValue(cx, value) };
     }
@@ -1554,7 +1554,7 @@ pub(crate) fn is_tracking(cx: *mut JsContext) -> bool {
 pub(crate) fn read_signal(cx: *mut JsContext, obj: JsValue) -> Option<JsValue> {
     let class = unsafe { graph(cx) }.data.classes.signal;
     let id = unsafe { node_of(cx, obj, class) }?;
-    Some(r::read(Js(cx), id))
+    Some(r::read(Js::new(cx), id))
 }
 
 /// The number signal object `obj` holds (untracked), if it holds one.

@@ -1256,7 +1256,7 @@ impl<M: TextEngine> Core<M> {
     /// animation or an animated value bound to it).
     fn covers_its_bounds(&self, key: Key, style: &ViewStyle) -> bool {
         self.nodes[key as usize].rare().animated.is_empty()
-            && style.background_color.0 & 0xff == 0xff
+            && style.background_color.to_linear_srgb_f32().3 >= 1.0
             && style.opacity >= 1.0
             && !style.hidden
             && style.transform.is_identity()

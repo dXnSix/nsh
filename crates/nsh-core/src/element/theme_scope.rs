@@ -56,7 +56,7 @@ impl ScopeTokenResolverSlot {
     }
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// Thread-local active [`ScopeTokenResolver`] for the engine running on
     /// this thread (accessible to both Rust components and JS `ThemeScope`
     /// rendering).

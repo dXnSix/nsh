@@ -65,11 +65,11 @@ fn background(ops: &[CanvasOp], (w, h): (f32, f32)) -> bool {
             | CanvasOp::LineJoin(_)
             | CanvasOp::LineWidth(_)
             | CanvasOp::StrokeStyle(_) => {}
-            CanvasOp::FillStyle(Paint::Color(c)) => opaque = c.0 & 0xff == 0xff,
+            CanvasOp::FillStyle(Paint::Color(c)) => opaque = c.to_linear_srgb_f32().3 >= 1.0,
             CanvasOp::FillStyle(Paint::Gradient(g)) => {
                 opaque = matches!(g.shape, GradientShape::Linear {start, end} if start != end)
                     && !g.stops.is_empty()
-                    && g.stops.iter().all(|(_, c)| c.0 & 0xff == 0xff);
+                    && g.stops.iter().all(|(_, c)| c.to_linear_srgb_f32().3 >= 1.0);
             }
             CanvasOp::FillRect(
                 [
@@ -204,12 +204,12 @@ mod tests {
             point(Points(0.), Points(0.)),
             point(Points(100.), Points(60.)),
         )
-        .add_color_stop(Percentage(0.0), Color(0x001122ff))
-        .add_color_stop(Percentage(1.0), Color(0x334455ff));
+        .add_color_stop(Percentage(0.0), Color::from_srgb_u32(0x001122ff))
+        .add_color_stop(Percentage(1.0), Color::from_srgb_u32(0x334455ff));
         let mut ops = vec![
             CanvasOp::FillStyle(Paint::Gradient(Arc::new(gradient))),
             CanvasOp::FillRect([0., 0., 100., 60.].map(Num::Const)),
-            CanvasOp::FillStyle(Paint::Color(Color(0x77990066))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x77990066))),
         ];
         for i in 0..MIN_OPS {
             let x = (i % 100) as f32 + 0.25;
@@ -240,7 +240,7 @@ mod tests {
             assert!(!eligible(&ops, size));
             ops.pop();
         }
-        ops[0] = CanvasOp::FillStyle(Paint::Color(Color(0x001122fe)));
+        ops[0] = CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0x001122fe)));
         assert!(!eligible(&ops, size));
     }
 
@@ -334,7 +334,7 @@ mod tests {
             }
         }
         let mut changed = scene();
-        changed[0] = CanvasOp::FillStyle(Paint::Color(Color(0xff4400ff)));
+        changed[0] = CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(0xff4400ff)));
         set(changed);
         assert_eq!(USED.get(), initial);
     }

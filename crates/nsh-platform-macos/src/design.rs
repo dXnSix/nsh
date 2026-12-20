@@ -1160,9 +1160,13 @@ mod tests {
         let e_after = wheel_event(900.0, NSPoint::new(100.0, 200.0), 0, 10, t0 + 0.25)
             .expect("third wheel event");
 
-        let ms0 = crate::input::event_time(&e0);
-        let ms_same = crate::input::event_time(&e_same);
-        let ms_after = crate::input::event_time(&e_after);
+        // SAFETY: a detached hierarchy with no windows, on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let surface =
+            crate::surface::Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
+        let ms0 = crate::input::event_time(&surface, &e0);
+        let ms_same = crate::input::event_time(&surface, &e_same);
+        let ms_after = crate::input::event_time(&surface, &e_after);
         assert!(ms0 > 0.0);
         assert!(ms_same - ms0 < 200.0);
         assert!(ms_after - ms0 >= 200.0);

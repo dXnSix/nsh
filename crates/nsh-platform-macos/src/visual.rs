@@ -1996,7 +1996,7 @@ impl InsetCaster {
                 CGPoint::new(edge / side, edge / side),
                 CGSize::new(SLICE_MIDDLE / side, SLICE_MIDDLE / side),
             ));
-            slice.setOpacity((shape.shadow.color.0 & 0xff) as f32 / 255.0);
+            slice.setOpacity(shape.shadow.color.to_linear_srgb_f32().3);
             self.layer.setPath(None);
             self.layer.setShadowPath(None);
             self.layer.setShadowOpacity(0.0);
@@ -2052,7 +2052,7 @@ impl InsetShape {
         let side = 2.0 * self.edge() + SLICE_MIDDLE;
         let pixels = (side * SLICE_SCALE) as usize;
         let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(side, side));
-        let color = cg_color(Color(s.color.0 | 0xff));
+        let color = cg_color(s.color.opaque());
         let hole = offset(
             grow(bounds, -(s.spread.0 as CGFloat)),
             s.offset_x.0,
@@ -2684,7 +2684,7 @@ mod tests {
         let shadow = BoxShadow {
             offset_y: px(2.0),
             blur: px(8.0),
-            color: Color(0x0000_0080),
+            color: Color::from_srgb_u32(0x0000_0080),
             inset: true,
             ..BoxShadow::default()
         };
@@ -2734,7 +2734,7 @@ mod tests {
                 shadow: BoxShadow {
                     offset_y: px(offset_y),
                     blur: px(8.0),
-                    color: Color(0xff00_0040),
+                    color: Color::from_srgb_u32(0xff00_0040),
                     inset: true,
                     ..BoxShadow::default()
                 },

@@ -31,7 +31,7 @@ use crate::{
     web,
 };
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The calls into JS running on this thread, of every VM
     /// ([`Host::guarded`], [`BetweenTurns::run`]): none between JS's turns.
     static ENTERED: Cell<usize> = const { Cell::new(0) };
@@ -5778,8 +5778,10 @@ source.set(2);"#,
         let key = EventPayload::Key(ke);
         assert!(host.dispatch_event_with_propagation(stopped_id, EventKind::KeyDown, &key));
 
-        let mut pe = nsh_core::PressEvent::default();
-        pe.clicks = 2;
+        let pe = nsh_core::PressEvent {
+            clicks: 2,
+            ..Default::default()
+        };
         let press = EventPayload::Press(pe);
         assert!(host.dispatch_event_with_propagation(stopped_id, EventKind::Press, &press));
         assert!(!host.dispatch_event_with_propagation(passing_id, EventKind::Press, &press));

@@ -889,6 +889,9 @@ pub(crate) fn native_use(entry: &Path) -> Result<nsh_bundler::NativeUse, BuildEr
         ui_sets: crate::ui_sets().to_vec(),
         app: AppInfo::default(),
         asset_root_from: None,
+        app_dir: None,
+        context: None,
+        allow_design_modules: false,
         validate_output: false,
         extension: None,
     })?;

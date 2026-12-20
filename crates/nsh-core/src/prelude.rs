@@ -339,7 +339,7 @@ pub use crate::{
         next_notification_press, next_open_files, next_open_text, next_second_instance,
         next_url_scheme_open, next_url_scheme_open_for, notification_permission, on_back_press,
         on_back_progress, on_key, on_key_char, on_key_with, open_path, open_url, os, os_version,
-        perf_stats, pick_files, pick_images, pick_paths, pick_save_path, pick_screen_color,
+        perf_stats, pick_files, pick_images, pick_screen_color,
         pixel_ratio, platform_name, prefetch_image, provide_context, provide_look_provider,
         reads_active_descendants, reduce_motion, register_font, request_animation_frame,
         request_notification_permission, reserved_regions, resolve_scope_appearance,

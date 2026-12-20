@@ -279,7 +279,7 @@ impl<M: TextEngine> Core<M> {
     /// Computes mounted [`ViewProps`] for `key`, additionally detaching parked
     /// `<List>` cells and their descendants from focus, pointer hit-testing,
     /// accessibility, and `testID` queries.
-    fn mounted_props_for(&self, key: Key) -> Box<ViewProps> {
+    pub(super) fn mounted_props_for(&self, key: Key) -> Box<ViewProps> {
         let mut props = self.nodes[key as usize].mounted_props();
         if self.is_in_parked_cell(key) {
             props.accessibility.hidden = true;
@@ -293,7 +293,7 @@ impl<M: TextEngine> Core<M> {
     /// Re-emits mounted [`ViewProps`] for descendants of a cell whose parked
     /// (`spare`) state just flipped so their `testID`, `focusable`,
     /// `pointerEvents`, and `accessibility` stay gated in lockstep with the cell.
-    fn sync_parked_subtree(&mut self, cell: Key, parked: bool) {
+    pub(super) fn sync_parked_subtree(&mut self, cell: Key, parked: bool) {
         let mut stack: Vec<Key> = self.nodes[cell as usize].children.clone();
         while let Some(k) = stack.pop() {
             let (created, id, should_emit, children) = {

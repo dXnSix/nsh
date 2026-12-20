@@ -1859,8 +1859,8 @@ test src/lib.rs - App (line 3) ... ok
             Some("iPhone 16"),
             None,
             false,
-            false,
             None,
+            false,
             None,
         )
         .err();
@@ -2328,6 +2328,7 @@ test("b passes", () => { expect(2).toBe(2); });
             None,
             None,
             false,
+            None,
             false,
             None,
         )
@@ -2374,6 +2375,7 @@ test("fails first", () => { expect(1).toBe(1); });
             None,
             None,
             false,
+            None,
             false,
             None,
         )
@@ -2404,6 +2406,7 @@ test("fails first", () => { expect(1).toBe(1); });
             None,
             None,
             false,
+            None,
             false,
             None,
         )
@@ -2491,6 +2494,7 @@ test("fail {i}", () => {{ throw new Error("boom {i}"); }});
             None,
             None,
             false,
+            None,
             false,
             None,
         )
@@ -2628,6 +2632,7 @@ test("axb", () => { throw new Error("should not match literal a.b"); });
             None,
             None,
             false,
+            None,
             false,
             None,
         )

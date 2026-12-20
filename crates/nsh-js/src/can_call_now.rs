@@ -14,7 +14,7 @@ use crate::{Host, HostOptions};
 /// What `Caller.keep` keeps: a function, an object and a stand-in.
 type Kept = (Callback<(), i64>, JsHandle, JsSpeaker);
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The values `Caller.keep` keeps.
     static KEPT: RefCell<Option<Kept>> = const { RefCell::new(None) };
     /// What the callers' drops answered.

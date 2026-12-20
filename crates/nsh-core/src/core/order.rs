@@ -98,7 +98,7 @@ impl<M: TextEngine> Core<M> {
     /// `mp`, preserving exact tree + `zIndex` order by inserting in descending
     /// `(stack_rank, flat_pos)` order so every `before` anchor is already in
     /// `mp`.
-    fn mount_flat_into(&mut self, mp: Key, subtree: Key) {
+    pub(super) fn mount_flat_into(&mut self, mp: Key, subtree: Key) {
         self.queue_overlays_in(subtree, false);
         let mut flat_sub = Vec::new();
         self.collect_flat_children(subtree, &mut flat_sub);

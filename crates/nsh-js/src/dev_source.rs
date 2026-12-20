@@ -604,7 +604,7 @@ fn describe(cx: *mut JsContext, v: JsValue) -> PropValue {
 
 // --- Dev reactive prop override bridge (`__nsh_prop_override` / `design.overrideJsProps`) ---
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// Active QuickJS contexts on this thread (most recently installed last)
     /// so `nsh_core::runtime::design::override_js_props` dispatches into the
     /// live engine's reactive signal map synchronously on the JS thread.

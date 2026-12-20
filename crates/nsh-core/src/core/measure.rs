@@ -2383,8 +2383,10 @@ mod tests {
         assert!(!c.is_suppressed_by_descendant_stop(8, EventKind::Press));
 
         // Atomic <Window> initial_placement populates OpenWindow.placement directly on creation.
-        let mut open = crate::desktop::OpenWindow::default();
-        open.options = crate::desktop::WindowOptions::new("inspector-float");
+        let mut open = crate::desktop::OpenWindow {
+            options: crate::desktop::WindowOptions::new("inspector-float"),
+            ..Default::default()
+        };
         let restored = crate::desktop::WindowPlacement::new(
             crate::desktop::WindowMode::Normal,
             crate::geometry::rect(120.0, 90.0, 640.0, 480.0),

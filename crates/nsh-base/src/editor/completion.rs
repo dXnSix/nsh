@@ -482,8 +482,30 @@ struct Menu {
     kinds: bool,
 }
 
+/// Whether `prefix` ending at byte offset `end` in `st.buffer` ended with one
+/// of `triggers` (checking `ends_with` before slicing so multi-byte UTF-8
+/// characters near `end` never slice mid-codepoint).
+pub(crate) fn match_trigger_at<S: AsRef<str>>(
+    st: &State,
+    triggers: &[S],
+    end: usize,
+    prefix: &str,
+) -> Option<String> {
+    triggers
+        .iter()
+        .map(AsRef::as_ref)
+        .find(|t| {
+            !t.is_empty()
+                && prefix.ends_with(t.chars().next_back().unwrap_or(' '))
+                && end >= t.len()
+                && st.buffer.slice(end - t.len()..end) == *t
+        })
+        .map(str::to_owned)
+}
+
 /// Whether typing `text` at the primary caret (which must be empty) ended with
 /// one of `triggers` in the buffer.
+#[cfg(test)]
 pub(crate) fn match_trigger<S: AsRef<str>>(
     st: &State,
     triggers: &[S],
@@ -493,17 +515,7 @@ pub(crate) fn match_trigger<S: AsRef<str>>(
     if !primary.is_empty() {
         return None;
     }
-    let caret = primary.head;
-    triggers
-        .iter()
-        .map(AsRef::as_ref)
-        .find(|t| {
-            !t.is_empty()
-                && text.ends_with(t.chars().next_back().unwrap_or(' '))
-                && caret >= t.len()
-                && st.buffer.slice(caret - t.len()..caret) == *t
-        })
-        .map(str::to_owned)
+    match_trigger_at(st, triggers, primary.head, text)
 }
 
 /// Resolves an explicit completion item `range` (authored at `request_pos`)
@@ -917,7 +929,7 @@ impl Ed {
         }
         let next = {
             let st = self.st.borrow();
-            let mut inner = self.completion.inner.borrow_mut();
+            let inner = self.completion.inner.borrow();
             let primary = st.selections.primary();
             let caret = primary.head;
             let last = text.chars().next_back();
@@ -929,15 +941,7 @@ impl Ed {
                         self.props
                             .completion_trigger_characters
                             .with_untracked(|all| {
-                                all.iter()
-                                    .find(|t| {
-                                        !t.is_empty()
-                                            && prefix
-                                                .ends_with(t.chars().next_back().unwrap_or(' '))
-                                            && end >= t.len()
-                                            && st.buffer.slice(end - t.len()..end) == t.as_str()
-                                    })
-                                    .map(|t| (end, t.to_string()))
+                                match_trigger_at(&st, all, end, prefix).map(|t| (end, t))
                             })
                     };
                     find_at(caret, text).or_else(|| {

@@ -5149,6 +5149,7 @@ mod tests {
             style: "nsh-page.1.css",
             prefetch: "nsh-prefetch.1.js",
             start: "nsh-start.1.js",
+            scripts: &[],
         });
         let viewport = "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover\">";
         assert!(html.contains(viewport), "{html}");

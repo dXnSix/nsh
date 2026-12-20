@@ -8,7 +8,7 @@ use nsh_core::{element::Registry, prelude::*};
 
 use crate::{Host, HostOptions};
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The `Keeper`s dropped so far on this thread.
     static DROPPED: Cell<usize> = const { Cell::new(0) };
     /// An object kept outside any instance (a root).
