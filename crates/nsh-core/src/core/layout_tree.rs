@@ -2753,8 +2753,8 @@ mod tests {
         // A node's style is shared, not kept in it ([`super::LayoutTree::share`]).
         let node = std::mem::size_of::<super::LayoutNode<u64>>();
         eprintln!("LayoutNode {node} B");
-        // Wide-gamut `Color` (`[f32; 4]`) adds 12 bytes over packed `u32`.
-        assert!(node <= 432, "LayoutNode grew to {node} bytes");
+        // Wide-gamut `Color` (`[f32; 4]`) adds 24 bytes across `Role::{fill, border_color}` over packed `u32`.
+        assert!(node <= 444, "LayoutNode grew to {node} bytes");
     }
 
     #[test]

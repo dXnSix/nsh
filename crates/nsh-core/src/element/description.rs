@@ -1784,16 +1784,16 @@ mod tests {
     #[test]
     fn submodules_say_the_set_that_serves_them() {
         fn nested() -> Registry {
-            let mut deep = Registry::ui_set("test/split/charts/deep");
+            let mut deep = Registry::ui_set("test/nested/charts/deep");
             deep.register::<Plain>();
-            let mut charts = Registry::ui_set("test/split/charts");
+            let mut charts = Registry::ui_set("test/nested/charts");
             charts.submodule(deep);
-            let mut set = Registry::ui_set("test/split");
+            let mut set = Registry::ui_set("test/nested");
             set.submodule(charts);
             set
         }
         fn under() -> Registry {
-            Registry::ui_set("test/split/extra")
+            Registry::ui_set("test/nested/extra")
         }
         fn none() -> Option<Split> {
             None
@@ -1804,8 +1804,8 @@ mod tests {
             submodules_from_json(&json).unwrap(),
             [
                 None,
-                of("test/split"),
-                of("test/split"),
+                of("test/nested"),
+                of("test/nested"),
                 None,
                 None,
                 of("test/split"),

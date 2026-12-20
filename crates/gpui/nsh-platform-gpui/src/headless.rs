@@ -17,8 +17,10 @@ pub(crate) fn enable() {
 #[cfg_attr(not(feature = "platform"), allow(dead_code))]
 pub(crate) fn enable() {}
 
+#[cfg(all(windows, feature = "platform"))]
+pub(crate) use hide::enable;
 #[cfg(windows)]
-pub(crate) use hide::{enable, owner};
+pub(crate) use hide::owner;
 
 /// A hook hides each top-level window of the main thread before it shows,
 /// the system's for the app too (menus, message boxes).

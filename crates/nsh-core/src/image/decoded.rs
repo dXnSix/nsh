@@ -357,6 +357,17 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
         let candidates: Vec<u32> = {
             let naturals = lock(&self.shared.naturals);
             let meta = naturals.get(&exact.source)?;
+            // Vectors (SVGs) and icon-sized exact decodes must rasterize at
+            // their exact pixel size instead of reusing a larger cached
+            // bitmap: bilinear downsampling softens thin strokes (for example
+            // when display DPI scales down from 200% to 125% or 150%).
+            let exact_only = match meta.natural {
+                Natural::Vector(_) => true,
+                Natural::Pixels(w, h) => exact.longest <= EXACT_SIDE && w.max(h) <= EXACT_NATURAL,
+            };
+            if exact_only {
+                return None;
+            }
             let mut larger: Vec<u32> = meta
                 .buckets
                 .iter()
@@ -933,5 +944,52 @@ mod tests {
         budget.clear();
         assert_eq!(budget.used(), 0);
         assert_eq!(images.natural(source), None);
+    }
+
+    #[test]
+    fn cached_does_not_reuse_larger_bucket_for_vectors_or_exact_icons() {
+        let budget = Budget::new(4096);
+        let images = Images::new(&budget, |_, _| unreachable!("must not decode"));
+        let request_for = |source: &str, side: f32, scale: f32| Request {
+            location: Location::Url(source.into()),
+            context: Context::default(),
+            declared: None,
+            want: Want {
+                size: crate::geometry::size(Points(side), Points(side)),
+                scale,
+                mode: ResizeMode::Contain,
+            },
+            frames: Frames::All,
+            priority: Priority::Visible,
+            progress: None,
+        };
+
+        // Vector (SVG) decoded at 32px (2x) must NOT reuse 32px when scaling down to 20px (1.25x).
+        let svg = "data:image/svg+xml;nsh-key=vec-dpi";
+        images.decoded(
+            Key {
+                source: svg.into(),
+                longest: 32,
+                frames: Frames::All,
+            },
+            Ok((32_u32, Natural::Vector(crate::geometry::size(Points(24.0), Points(24.0))), 32)),
+            false,
+        );
+        assert!(images.cached(&request_for(svg, 16.0, 2.0)).is_some());
+        assert!(images.cached(&request_for(svg, 16.0, 1.25)).is_none());
+
+        // Icon-sized raster (exact decode <= 64px from <= 1024px natural) must NOT reuse 32px for 20px.
+        let icon = "http://127.0.0.1:8790/icon.png";
+        images.decoded(
+            Key {
+                source: icon.into(),
+                longest: 32,
+                frames: Frames::All,
+            },
+            Ok((32_u32, Natural::Pixels(128, 128), 32)),
+            false,
+        );
+        assert!(images.cached(&request_for(icon, 16.0, 2.0)).is_some());
+        assert!(images.cached(&request_for(icon, 16.0, 1.25)).is_none());
     }
 }
