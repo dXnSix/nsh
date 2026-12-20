@@ -41,6 +41,7 @@ const PROPAGATION_STOP_WINDOW: Duration = Duration::from_millis(50);
 struct ClickTracker {
     window: NodeId,
     page: Point<Points>,
+    modifiers: crate::keymap::Modifiers,
     at: Instant,
     count: u32,
     /// True after `PressDown` until `PressUp`/`Press` finishes.
@@ -618,8 +619,10 @@ impl<T: TextEngine> Core<T> {
             .unwrap_or(ROOT_ID);
         let now = crate::time::now();
         let page = press.page_position;
+        let modifiers = press.modifiers;
         let close_to = |prev: &ClickTracker| {
             prev.window == window
+                && prev.modifiers == modifiers
                 && now.saturating_duration_since(prev.at) <= MULTI_CLICK_WINDOW
                 && (prev.page.x.0 - page.x.0).abs() <= MULTI_CLICK_SLOP
                 && (prev.page.y.0 - page.y.0).abs() <= MULTI_CLICK_SLOP
@@ -635,6 +638,7 @@ impl<T: TextEngine> Core<T> {
                 self.components.touch.click_tracker = Some(ClickTracker {
                     window,
                     page,
+                    modifiers,
                     at: now,
                     count,
                     in_press: true,
@@ -653,6 +657,7 @@ impl<T: TextEngine> Core<T> {
                 self.components.touch.click_tracker = Some(ClickTracker {
                     window,
                     page,
+                    modifiers,
                     at: now,
                     count,
                     in_press: false,
