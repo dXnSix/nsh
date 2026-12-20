@@ -3010,7 +3010,7 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
         let message = format!("the app did not start: {reason}");
         log::error!("{message}");
         sink.report(&AppError::new(AppErrorKind::Load, &message));
-        None
+        std::panic::resume_unwind(panic);
     });
     let Some(mut driver) = started else {
         return;
