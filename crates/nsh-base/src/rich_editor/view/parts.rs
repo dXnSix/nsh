@@ -629,8 +629,10 @@ mod tests {
             ),
         ])));
 
-        let mut styles = RichEditorStyles::default();
-        styles.node_rules = Some(vec![rule.clone()]);
+        let styles = RichEditorStyles {
+            node_rules: Some(vec![rule.clone()]),
+            ..Default::default()
+        };
         assert!(styles.blocks_typed());
 
         // Arbitrary fractional / unclamped values evaluate cleanly without 93 static entries.

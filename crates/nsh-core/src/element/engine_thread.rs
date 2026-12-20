@@ -119,7 +119,7 @@ pub trait CallTasks {
     }
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// The JS hosts of this thread's VMs ([`register_call_tasks`]).
     static CALL_TASKS: RefCell<Vec<Weak<dyn CallTasks>>> = const { RefCell::new(Vec::new()) };
 }

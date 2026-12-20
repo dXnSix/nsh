@@ -1,7 +1,7 @@
 ---
 title: Web
 description: 用 TSX 或 Rust 和 Native Shell 组件构建 HTML 和 CSS 界面，在浏览器里开发 Web 应用，并发布到任意静态托管服务或 CDN。
-order: 16
+order: 80
 group: platforms
 demo: counter
 ---
@@ -108,6 +108,9 @@ wasm-bindgen = "=0.2.129"
 web-sys = { version = "0.3", features = ["WebSocket", "MessageEvent"] }
 futures-channel = "0.3"
 ```
+
+在应用自己的 crate 里这样固定。发布给其他应用用的 crate（例如 [nshm](./nshm.md)）写 `0.2.129`，不加 `=`：那里的精确版本
+会与应用的锁文件里已有的其他版本冲突，Cargo 随之无法选定版本。
 
 浏览器的回调（收到消息、页面的定时器）会唤醒应用的任务，任务随即运行：
 

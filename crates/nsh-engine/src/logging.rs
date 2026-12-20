@@ -178,7 +178,7 @@ impl Drop for TlsAlive {
     fn drop(&mut self) {}
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// Sentinel with a destructor so `try_with` returns `Err(AccessError)`
     /// once thread-local storage on this thread has been torn down (for
     /// example during process exit or thread shutdown).

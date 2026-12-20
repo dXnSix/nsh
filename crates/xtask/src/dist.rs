@@ -262,7 +262,7 @@ pub(crate) fn dist() -> anyhow::Result<()> {
         .into_iter()
         .filter(|_| android)
     {
-        let built = android::build(true, dev, &abis, false)?;
+        let built = android::build(true, dev, &abis, false, None)?;
         let dest = out.join("runtime/android").join(name);
         copy(&built.join("classes.dex"), &dest.join("classes.dex"))?;
         for abi in &abis {
@@ -327,7 +327,8 @@ pub(crate) fn dist() -> anyhow::Result<()> {
         crate::ios::xcframeworks(
             &out.join("embed/ios"),
             &out.join("work"),
-            crate::ios::Options::default(),
+            &crate::ios::Options::default(),
+            None,
         )?;
         fs::remove_dir_all(out.join("work"))?;
     }

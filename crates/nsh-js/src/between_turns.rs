@@ -12,7 +12,7 @@ use nsh_core::{element::Registry, js::Limits, prelude::*};
 
 use crate::{Host, HostOptions};
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// What `Holder.keep` keeps: an object and its stand-in.
     static KEPT: RefCell<Option<(JsHandle, JsStore)>> = const { RefCell::new(None) };
     /// What `Holder.keepFn` keeps.

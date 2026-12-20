@@ -19,7 +19,7 @@ use nsh_core::{
 
 use crate::{Host, HostOptions};
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// What the started tasks did, in order.
     static RAN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// What the starters' drops answered.

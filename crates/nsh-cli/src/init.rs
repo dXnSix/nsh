@@ -702,6 +702,10 @@ mod tests {
             base.contains("\"ESNext.Disposable\""),
             "`using` type-checks"
         );
+        assert!(
+            base.contains("\"allowImportingTsExtensions\": true"),
+            "explicit .ts/.tsx relative imports type-check"
+        );
         assert!(base.contains("./types/nsh/globals.d.ts"));
         // Every file it lists is written.
         assert!(dir.join(".nsh/types/nsh/set-assets.d.ts").is_file());

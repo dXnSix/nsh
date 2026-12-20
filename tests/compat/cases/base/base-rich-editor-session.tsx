@@ -70,9 +70,18 @@ function App() {
     step("Schema", () => `${tiny.nodes.join(",")} ${tiny.marks.length} ${tiny.topNode}`);
     step("Parse", () => `${tiny.parse("a\nb").content?.length} ${schema.parseMarkdown("# H").content?.[0].type}`);
     step("References", () => schema.serialize(schema.parseMarkdown("[Guide][doc]\n\n[doc]: /guide")).trim());
+    step("Destinations", () => {
+      const md = schema.serialize(schema.parseMarkdown(String.raw`[guide](docs\\#intro)![plan](<My Docs\\#1.png>)`));
+      const nodes = schema.parseMarkdown(md).content?.[0].content;
+      return `${nodes?.[0].marks?.[0].attrs?.href} ${nodes?.[1].attrs?.src}`;
+    });
     step("Code span", () => {
       const md = schema.serialize(schema.parseMarkdown("`  a  `"));
       return `[${schema.parseMarkdown(md).content?.[0].content?.[0].text}]`;
+    });
+    step("Heading hashes", () => {
+      const md = schema.serialize(schema.parseMarkdown("Issue ###\n---"));
+      return schema.parseMarkdown(md).content?.[0].content?.[0].text ?? "";
     });
     step("Serialize", () => tiny.serialize(tiny.parse("a\nb"), "text").replace("\n", "|"));
     step("Check", () => schema.check({ type: "doc", content: [{ type: "heading", content: [{ type: "text", text: "x" }] }] }).content?.[0].attrs?.level as unknown as string);

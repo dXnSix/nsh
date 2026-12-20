@@ -401,7 +401,7 @@ fn surface_theme() -> Option<Memo<Arc<BaseLook>>> {
     }))
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// Cached `(tokens, look)` for the most recent `ThemeScope` fallback read.
     static SCOPED: RefCell<Option<(Arc<Tokens>, Arc<BaseLook>)>> = const { RefCell::new(None) };
 }

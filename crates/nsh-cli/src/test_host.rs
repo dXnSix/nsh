@@ -10,7 +10,7 @@
 use std::{
     path::Path,
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -39,7 +39,8 @@ const CONNECT: Duration = Duration::from_secs(60);
 /// lets the apps of the hosts that run them in the background
 /// ([`runs_in_background`]) become the active app; `idiom` is the one the
 /// GPUI host and the web page start them in ([`DevIdiom::for_test`]), in
-/// place of the host's own; `release` builds the app's crates and NSH's
+/// place of the host's own; `headless` keeps everything off this machine's
+/// screen ([`crate::headless`]); `release` builds the app's crates and NSH's
 /// optimized, as in a package.
 #[allow(
     clippy::too_many_arguments,
@@ -54,6 +55,7 @@ pub(crate) fn starter(
     display: Option<usize>,
     foreground: bool,
     idiom: Option<DevIdiom>,
+    headless: bool,
     release: bool,
 ) -> anyhow::Result<StartHost> {
     if browser.is_some() && !matches!(target, Target::Web | Target::TizenWeb) {
@@ -83,8 +85,8 @@ pub(crate) fn starter(
         Target::Web => return crate::test_web::starter(browser, false, idiom, release),
         // The same page with the TV shim, in the TV idiom.
         Target::TizenWeb => return crate::test_web::starter(browser, true, None, release),
-        Target::Ios => return crate::test_ios::starter(work, fps, device, release),
-        Target::Android => return crate::test_android::starter(work, device, release),
+        Target::Ios => return crate::test_ios::starter(work, fps, device, headless, release),
+        Target::Android => return crate::test_android::starter(work, device, headless, release),
         Target::Tizen => return crate::test_tizen::starter(work, device),
         _ => {}
     }
@@ -98,12 +100,63 @@ pub(crate) fn starter(
     }
     // Built (in a checkout) or found once, before the first test.
     let host = crate::runtime::test_host(target.platform())?;
+    let off_screen = if headless {
+        OffScreen::of(target, work)?
+    } else {
+        OffScreen::No
+    };
     Ok(Arc::new(move |entry: &Path, options: &HostOptions| {
         start(
-            target, &host, entry, options, fps, display, foreground, idiom, release,
+            target,
+            &host,
+            entry,
+            options,
+            fps,
+            display,
+            foreground,
+            idiom,
+            &off_screen,
+            release,
         )
         .map(|h| Box::new(h) as Box<dyn Host>)
     }))
+}
+
+/// How a desktop host's windows stay off this machine's screen
+/// (`--headless`).
+pub(crate) enum OffScreen {
+    /// They show.
+    No,
+    /// The host keeps them off itself (its `--headless`).
+    Host,
+    /// The host runs on a display nobody sees.
+    Display(crate::headless::VirtualDisplay),
+}
+
+impl OffScreen {
+    /// How `target`'s host does it on this machine; a virtual display's
+    /// files go in `work`.
+    pub(crate) fn of(target: Target, work: &Path) -> anyhow::Result<OffScreen> {
+        Ok(match target {
+            // In memory: it has no screen to keep off.
+            Target::Tui => OffScreen::No,
+            Target::Linux | Target::Gpui if cfg!(target_os = "linux") => {
+                OffScreen::Display(crate::headless::VirtualDisplay::start(work)?)
+            }
+            _ => OffScreen::Host,
+        })
+    }
+
+    /// Has `command`, which starts the host, do it.
+    pub(crate) fn apply(&self, command: &mut Command) {
+        match self {
+            OffScreen::No => {}
+            OffScreen::Host => {
+                command.arg("--headless");
+            }
+            OffScreen::Display(display) => display.apply(command),
+        }
+    }
 }
 
 /// Whether `target`'s host runs a test's apps in the background (its
@@ -172,8 +225,13 @@ pub(crate) fn host_target(target: Target) -> nsh_testing::HostTarget {
 /// A host running one app for a test.
 struct TestHost {
     server: DevServer,
-    child: Child,
+    child: Arc<Mutex<Child>>,
+    /// A run that is stopped takes the host with it.
+    #[expect(dead_code, reason = "held while the host runs")]
+    on_stop: crate::headless::OnStop,
+    /// One that is killed too.
     #[cfg(windows)]
+    #[expect(dead_code, reason = "held while the host runs")]
     job: Option<crate::run::KillOnClose>,
     #[cfg(unix)]
     pgid: Option<libc::pid_t>,
@@ -201,11 +259,11 @@ impl Drop for TestHost {
         #[cfg(unix)]
         {
             if let Some(pgid) = self.pgid {
-                let mut reaped = matches!(self.child.try_wait(), Ok(Some(_)));
+                let mut reaped = matches!(lock(&self.child).try_wait(), Ok(Some(_)));
                 if !reaped && !ui::stop_requested() {
                     let grace = Instant::now() + Duration::from_millis(150);
                     while Instant::now() < grace {
-                        if matches!(self.child.try_wait(), Ok(Some(_))) {
+                        if matches!(lock(&self.child).try_wait(), Ok(Some(_))) {
                             reaped = true;
                             break;
                         }
@@ -221,7 +279,7 @@ impl Drop for TestHost {
                     }
                     let deadline = Instant::now() + Duration::from_secs(3);
                     while Instant::now() < deadline {
-                        if !reaped && matches!(self.child.try_wait(), Ok(Some(_))) {
+                        if !reaped && matches!(lock(&self.child).try_wait(), Ok(Some(_))) {
                             reaped = true;
                         }
                         if reaped && !group_alive() {
@@ -236,8 +294,7 @@ impl Drop for TestHost {
                             libc::kill(-pgid, libc::SIGKILL);
                         }
                         if !reaped {
-                            let _ = self.child.kill();
-                            let _ = self.child.wait();
+                            end(&self.child);
                         }
                     }
                 }
@@ -250,15 +307,14 @@ impl Drop for TestHost {
                 let deadline = Instant::now() + wait;
                 let mut reaped = false;
                 while Instant::now() < deadline {
-                    if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    if matches!(lock(&self.child).try_wait(), Ok(Some(_))) {
                         reaped = true;
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 if !reaped {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
+                    end(&self.child);
                 }
             }
         }
@@ -274,7 +330,7 @@ impl Drop for TestHost {
             let deadline = Instant::now() + wait;
             let mut reaped = false;
             while Instant::now() < deadline {
-                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                if matches!(lock(&self.child).try_wait(), Ok(Some(_))) {
                     reaped = true;
                     break;
                 }
@@ -285,8 +341,7 @@ impl Drop for TestHost {
                 if let Some(job) = &self.job {
                     job.terminate();
                 }
-                let _ = self.child.kill();
-                let _ = self.child.wait();
+                end(&self.child);
             }
             // Drop the kill-on-close job handle before `self.data` drops so
             // any child holding files open inside `self.data` is terminated first.
@@ -310,6 +365,7 @@ fn start(
     display: Option<usize>,
     foreground: bool,
     idiom: Option<DevIdiom>,
+    off_screen: &OffScreen,
     release: bool,
 ) -> Result<TestHost, String> {
     let server = serve(entry, options, release, target)?;
@@ -396,6 +452,7 @@ fn start(
         // (Xwayland on a Wayland desktop).
         command.env_remove("WAYLAND_DISPLAY");
     }
+    off_screen.apply(&mut command);
     if let Some(size) = options.size {
         command.args([
             "--window-size",
@@ -405,24 +462,22 @@ fn start(
     #[cfg(windows)]
     crate::run::KillOnClose::prepare(&mut command);
     #[cfg_attr(not(windows), allow(unused_mut))]
-    let (mut child, output) = match ui::quiet(&mut command) {
-        Ok(spawned) => spawned,
-        Err(e) => {
-            return Err(format!("cannot start {}: {e}", host.display()));
-        }
-    };
+    let (mut child, output) =
+        ui::quiet(&mut command).map_err(|e| format!("cannot start {}: {e}", host.display()))?;
     #[cfg(windows)]
-    let job = match crate::run::KillOnClose::assign_suspended(&mut child) {
-        Ok(job) => job,
-        Err(e) => {
-            return Err(format!("cannot start {} in job: {e}", host.display()));
-        }
-    };
+    let job = crate::run::KillOnClose::assign_suspended(&mut child)
+        .map_err(|e| format!("cannot start {} in job: {e}", host.display()))?;
     #[cfg(unix)]
     let pgid = background_host.then_some(child.id() as libc::pid_t);
-    let mut test_host = TestHost {
+    let child = Arc::new(Mutex::new(child));
+    let on_stop = crate::headless::OnStop::new({
+        let child = child.clone();
+        move || end(&child)
+    });
+    let test_host = TestHost {
         server,
-        child,
+        child: child.clone(),
+        on_stop,
         #[cfg(windows)]
         job,
         #[cfg(unix)]
@@ -434,13 +489,15 @@ fn start(
         if ui::stop_requested() {
             return Err("interrupted".to_owned());
         }
-        if let Ok(Some(status)) = test_host.child.try_wait() {
+        if let Ok(Some(status)) = lock(&child).try_wait() {
             return Err(format!(
                 "the host exited with {status} before it connected{}",
                 indented(&output.text())
             ));
         }
         if Instant::now() >= deadline {
+            // Gone before its data directory is.
+            end(&child);
             return Err(format!(
                 "the host did not connect in {} s{}",
                 CONNECT.as_secs(),
@@ -450,6 +507,17 @@ fn start(
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok(test_host)
+}
+
+fn lock(child: &Mutex<Child>) -> std::sync::MutexGuard<'_, Child> {
+    child.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Ends the host at once.
+fn end(child: &Mutex<Child>) {
+    let mut child = lock(child);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// The entry `open` names (a file, or an app's directory: its entry, or
@@ -549,6 +617,7 @@ pub(crate) fn serve_on(
     )
     .map_err(|e| format!("cannot start a dev server: {e}"))?;
     server.serve_files(initial_files);
+    server.serve_files(build::crate_assets().map(|a| (a.path, a.source)));
     server.test_session();
     // What the app starts with and what answers its requests: the test's.
     server.set_test_storage(options.storage.clone());
@@ -664,6 +733,7 @@ mod tests {
                 foreground,
                 None,
                 false,
+                false,
             )
             .err();
             assert_eq!(err.map(|e| e.to_string()).as_deref(), Some(message));
@@ -677,6 +747,7 @@ mod tests {
             None,
             false,
             None,
+            false,
             false,
         )
         .err();
@@ -759,6 +830,7 @@ mod tests {
                 true,
                 None,
                 false,
+                false,
             )
             .err();
             assert_eq!(
@@ -770,6 +842,28 @@ mod tests {
         for target in [Target::Macos, Target::Windows, Target::Gpui, Target::Linux] {
             assert!(runs_in_background(target), "{target:?}");
         }
+    }
+
+    /// A host that keeps its windows off the screen itself is told to; one
+    /// that has no screen is not.
+    #[test]
+    fn a_headless_host_is_told_so() {
+        let args = |target| {
+            let mut command = Command::new("host");
+            OffScreen::of(target, Path::new("."))
+                .unwrap()
+                .apply(&mut command);
+            command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(args(Target::Macos), ["--headless"]);
+        assert_eq!(args(Target::Windows), ["--headless"]);
+        if !cfg!(target_os = "linux") {
+            assert_eq!(args(Target::Gpui), ["--headless"]);
+        }
+        assert!(args(Target::Tui).is_empty());
     }
 
     /// `--display` goes with the hosts that place windows on a display: the
@@ -794,6 +888,7 @@ mod tests {
                 Some(2),
                 false,
                 None,
+                false,
                 false,
             )
             .err();
@@ -831,6 +926,7 @@ mod tests {
                 None,
                 false,
                 None,
+                false,
                 false,
             )
             .err();
@@ -883,7 +979,8 @@ mod tests {
         .unwrap();
         drop(TestHost {
             server,
-            child,
+            child: Arc::new(Mutex::new(child)),
+            on_stop: crate::headless::OnStop::new(|| {}),
             #[cfg(windows)]
             job: None,
             #[cfg(unix)]

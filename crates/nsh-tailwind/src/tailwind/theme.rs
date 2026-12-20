@@ -797,7 +797,7 @@ impl ClassTokens {
                     out.push_str(&css.replace(' ', "_"));
                 }
                 Token::Font(f) if hint == Some("family-name") => {
-                    out.push_str(&f.replace(' ', "_"));
+                    out.push_str(&escape_arbitrary_font(f));
                 }
                 token => {
                     let n = number(token)?;
@@ -1101,6 +1101,13 @@ fn substitute_deferred_variables(utility: &str, unhinted_probe: &str) -> Option<
     }
     out.push_str(rest);
     named.then_some((out, used_unhinted))
+}
+
+/// Encodes a font family list for an arbitrary Tailwind value (`[...]`),
+/// escaping `_` as `\_` before turning spaces into `_` so `arbitrary()`
+/// recovers the exact value.
+fn escape_arbitrary_font(family: &str) -> String {
+    family.replace('_', r"\_").replace(' ', "_")
 }
 
 /// The type hint an arbitrary value starts with before its `var()`

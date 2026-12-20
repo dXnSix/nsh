@@ -14,7 +14,8 @@ use rustc_hash::FxHashMap;
 
 use super::{
     DiffAnnotation, DiffChange, DiffDecoration, DiffExpand, DiffFile, DiffHunk, DiffInline,
-    DiffLayout, DiffLineRange, DiffSide, DiffStats, DiffViewEvent, DiffViewProps,
+    DiffLayout, DiffLineRange, DiffRevealOptions, DiffSide, DiffStats, DiffViewEvent,
+    DiffViewProps, DiffVisibleLines, DiffVisibleRange,
     files::{self, Files, Joined, Segment},
     geometry::{self, Geometry},
     layout::{self, Expansions, Layout, Options, Row},
@@ -40,7 +41,9 @@ const TAB: usize = 4;
 /// numbered.
 pub(crate) struct Side {
     pub(crate) text: String,
-    rope: Rope,
+    /// The text as a rope, made the first time a line of it is highlighted
+    /// (a patch's sides are highlighted by their segments, so they never make one).
+    rope: std::cell::OnceCell<Rope>,
     /// The start of every line.
     starts: Vec<usize>,
     pub(crate) highlighter: Option<Highlighter>,
@@ -60,7 +63,7 @@ pub(crate) struct Side {
 impl Side {
     fn new(text: String, numbers: Vec<(usize, usize)>) -> Side {
         let mut side = Side {
-            rope: Rope::new(),
+            rope: std::cell::OnceCell::new(),
             text: String::new(),
             starts: Vec::new(),
             highlighter: None,
@@ -78,9 +81,14 @@ impl Side {
             return;
         }
         if let Some(highlighter) = &mut self.highlighter {
-            super::highlight::edit(highlighter, &mut self.rope, &self.text, text);
+            if self.rope.get().is_none() {
+                let _ = self.rope.set(Rope::from_str(&self.text));
+            }
+            if let Some(rope) = self.rope.get_mut() {
+                super::highlight::edit(highlighter, rope, &self.text, text);
+            }
         } else {
-            self.rope = Rope::from_str(text);
+            self.rope = std::cell::OnceCell::new();
         }
         self.text.clear();
         self.text.push_str(text);
@@ -420,6 +428,9 @@ impl State {
             (&mut self.new, new, numbers.1, segments.1),
         ] {
             side.highlighter = None;
+            // The segments highlight the side now. A rope kept from the texts
+            // would stay unused: `replace_text` keeps it when the text is the same.
+            side.rope = std::cell::OnceCell::new();
             files::retain_highlighters(&mut side.segments, &mut segments);
             side.replace_text(&text);
             side.numbers = numbers;
@@ -512,7 +523,8 @@ impl State {
         self.rows = if self.files.any() {
             let headers =
                 self.files.count() > 1 || props.render_file_header.get_untracked().is_some();
-            self.files.rows(options.layout, headers)
+            self.files
+                .rows(&self.old.text, &self.new.text, options.layout, headers)
         } else {
             layout::rows(
                 &self.model,
@@ -684,6 +696,111 @@ impl State {
         Some(self.geometry.top(row) + self.geometry.text_height(row) + offset)
     }
 
+    /// The lines each side shows in rows `rows`, as runs of consecutive
+    /// lines (a patch's counted in their files).
+    pub(crate) fn visible_lines(&self, rows: Range<usize>) -> DiffVisibleRange {
+        let mut out = DiffVisibleRange::default();
+        let end = rows.end.min(self.rows.len());
+        for row in &self.rows[rows.start.min(end)..end] {
+            for (which, side, runs) in [
+                (DiffSide::Old, &self.old, &mut out.old),
+                (DiffSide::New, &self.new, &mut out.new),
+            ] {
+                let Some(at) = line_at(row, which) else {
+                    continue;
+                };
+                let (path, line) = match self.files.file_of(which, at) {
+                    Some(file) => (
+                        self.files.path(file),
+                        side.number(at).saturating_sub(1) as u32,
+                    ),
+                    None => (None, at as u32),
+                };
+                match runs.last_mut() {
+                    Some(run) if run.path.as_deref() == path && run.end + 1 == line => {
+                        run.end = line;
+                    }
+                    _ => runs.push(DiffVisibleLines {
+                        path: path.map(|p| SharedString::from(p.to_string())),
+                        start: line,
+                        end: line,
+                    }),
+                }
+            }
+        }
+        out
+    }
+
+    /// The line of `which`'s text that the app's line `line` of that side
+    /// is (`revealLine`'s, a decoration's): with a patch, line `line` of
+    /// the file at `path`, `None` without a path or where the patch does
+    /// not show that line; with two texts the line itself (`path` is not
+    /// read). `None` past the side's last line.
+    pub(crate) fn text_line(
+        &self,
+        which: DiffSide,
+        path: Option<&str>,
+        line: usize,
+    ) -> Option<usize> {
+        let side = match which {
+            DiffSide::Old => &self.old,
+            DiffSide::New => &self.new,
+        };
+        if !self.files.any() {
+            return (line < side.lines()).then_some(line);
+        }
+        let path = path?;
+        let (_, lines) = self
+            .files
+            .lines(which, side.lines())
+            .find(|(p, _)| *p == path)?;
+        file_runs(side, lines).find_map(|(at, first, count)| {
+            (first..first + count)
+                .contains(&line)
+                .then(|| at + (line - first))
+        })
+    }
+
+    /// Expands the unchanged lines collapsed around line `line` of
+    /// `which`'s text from the separator's nearer end (the first gap's
+    /// from below, the last's from above, as their separators expand),
+    /// until the line shows with `context` lines past it toward the
+    /// separator. Lays nothing out: the caller does.
+    pub(crate) fn expand_to(&mut self, which: DiffSide, line: usize, context: usize) {
+        let lines = |h: &model::Hunk| match which {
+            DiffSide::Old => h.old.clone(),
+            DiffSide::New => h.new.clone(),
+        };
+        let hunks = &self.model.hunks;
+        let gap = hunks.partition_point(|h| lines(h).end <= line);
+        if hunks.get(gap).is_some_and(|h| lines(h).start <= line) {
+            // A change's lines always show.
+            return;
+        }
+        let from = gap.checked_sub(1).map_or(0, |g| lines(&hunks[g]).end);
+        let to = hunks.get(gap).map_or(
+            match which {
+                DiffSide::Old => self.model.old_lines,
+                DiffSide::New => self.model.new_lines,
+            },
+            |h| lines(h).start,
+        );
+        let (first, last) = (gap == 0, gap == hunks.len());
+        // Lines of the gap above the line and below it.
+        let above = line.saturating_sub(from);
+        let below = to.saturating_sub(line + 1);
+        let up = !last && (first || below < above);
+        // What each end shows without expanding: its context lines.
+        let shown = |edge_of_file: bool| if edge_of_file { 0 } else { context };
+        if up {
+            let want = (below + 1 + context).saturating_sub(shown(last));
+            self.expansions.show(gap, true, want);
+        } else {
+            let want = (above + 1 + context).saturating_sub(shown(first));
+            self.expansions.show(gap, false, want);
+        }
+    }
+
     /// The row showing line `line` of `side`, `None` while none does (it
     /// is collapsed).
     pub(crate) fn row_of(&self, side: DiffSide, line: usize) -> Option<usize> {
@@ -848,6 +965,7 @@ fn drawn_font(family: SharedString, size: Points, line_height: Points) -> Font {
     Font {
         family,
         size: size * scale,
+        weight: FontWeight::NORMAL,
         line_height: crate::terminal::row_height(line_height * scale),
     }
 }
@@ -928,19 +1046,7 @@ fn resolve_decorations(
     // text, its line in the file from 0, lines)`: a hunk's lines each.
     let mut runs: FxHashMap<&str, Vec<(usize, usize, usize)>> = FxHashMap::default();
     for (path, lines) in files.lines(which, side.lines()) {
-        let numbers = &side.numbers;
-        let from = numbers.partition_point(|(first, _)| *first < lines.start);
-        let to = numbers.partition_point(|(first, _)| *first < lines.end);
-        let file = runs.entry(path).or_default();
-        for k in from..to {
-            let (first, number) = numbers[k];
-            let next = numbers
-                .get(k + 1)
-                .map_or(lines.end, |(f, _)| (*f).min(lines.end));
-            if next > first {
-                file.push((first, number.saturating_sub(1), next - first));
-            }
-        }
+        runs.entry(path).or_default().extend(file_runs(side, lines));
     }
     let whole = [(0, 0, side.lines())];
     let bounds = |d: &DiffDecoration| {
@@ -1011,6 +1117,22 @@ fn resolve_decorations(
             .then_with(|| priority(a).cmp(&priority(b)))
     });
     out
+}
+
+/// Where the lines of a patch's file show in `side`'s text, given its
+/// `lines` there: runs of `(first line in the text, its line in the file
+/// from 0, lines)`, a hunk's lines each.
+fn file_runs(side: &Side, lines: Range<usize>) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+    let numbers = &side.numbers;
+    let from = numbers.partition_point(|(first, _)| *first < lines.start);
+    let to = numbers.partition_point(|(first, _)| *first < lines.end);
+    (from..to).filter_map(move |k| {
+        let (first, number) = numbers[k];
+        let next = numbers
+            .get(k + 1)
+            .map_or(lines.end, |(f, _)| (*f).min(lines.end));
+        (next > first).then(|| (first, number.saturating_sub(1), next - first))
+    })
 }
 
 /// The bytes of UTF-16 columns of a side's lines, for the line asked last
@@ -1318,6 +1440,8 @@ pub(crate) struct Dv {
 enum Jump {
     File(String),
     Hunk(usize),
+    /// A line of a side's text (`revealLine`), and where it goes.
+    Line(DiffSide, usize, ScrollAlignment),
 }
 
 impl Dv {
@@ -1362,6 +1486,7 @@ impl Dv {
         dv.follow_props();
         dv.report_scroll();
         dv.report_hunk_bounds();
+        dv.report_visible_range();
         dv
     }
 
@@ -1416,12 +1541,16 @@ impl Dv {
             dv.bump();
         });
         let dv = self.clone();
+        // The first run always lays the rows out, so the layout effect below
+        // can skip its own first run.
+        let first = std::cell::Cell::new(true);
         effect(move || {
             let old = dv.props.old_value.get();
             let new = dv.props.new_value.get();
             let patch_text = dv.props.patch.get();
             let language = dv.props.language.get();
             let ignore_whitespace = dv.props.ignore_whitespace.get();
+            let first_run = first.replace(false);
             let (model_changed, syntax_changed) = {
                 let mut st = dv.st.borrow_mut();
                 let (model_changed, syntax_changed) = match (old, new, patch_text) {
@@ -1448,13 +1577,15 @@ impl Dv {
                         (model_changed, syntax_changed)
                     }
                 };
-                if model_changed {
+                if model_changed || first_run {
                     st.relayout(&dv.props);
                 }
                 (model_changed, syntax_changed)
             };
-            if model_changed {
+            if model_changed || first_run {
                 dv.bump();
+            }
+            if model_changed {
                 untracked(|| dv.texts_changed());
             } else if syntax_changed {
                 dv.hl_rev.update(|r| *r += 1);
@@ -1467,12 +1598,18 @@ impl Dv {
             }
         });
         let dv = self.clone();
+        // The patch effect above laid the rows out with these props on its
+        // first run.
+        let first = std::cell::Cell::new(true);
         effect(move || {
             dv.props.layout.get();
             dv.props.context_lines.get();
             dv.props.expand_all.get();
             dv.props.soft_wrap.get();
             dv.props.render_file_header.get();
+            if first.replace(false) {
+                return;
+            }
             dv.st.borrow_mut().relayout(&dv.props);
             dv.bump();
         });
@@ -1692,6 +1829,50 @@ impl Dv {
         self.bump();
     }
 
+    pub(crate) fn reveal_line(&self, side: DiffSide, line: usize, options: DiffRevealOptions) {
+        let path = options.path.as_deref();
+        let (at, patch) = {
+            let st = self.st.borrow();
+            (st.text_line(side, path, line), st.files.any())
+        };
+        let Some(at) = at else {
+            let side = match side {
+                DiffSide::Old => "old",
+                DiffSide::New => "new",
+            };
+            match (patch, path) {
+                (true, None) => log::warn!("DiffView.revealLine: a patch's line needs a `path`"),
+                (true, Some(path)) => log::warn!(
+                    "DiffView.revealLine: line {line} of the {side} side of `{path}` is not in the diff"
+                ),
+                (false, _) => {
+                    log::warn!("DiffView.revealLine: line {line} of the {side} side out of range")
+                }
+            }
+            return;
+        };
+        if self.st.borrow().row_of(side, at).is_none() {
+            match path.filter(|_| patch) {
+                // A patch shows all of its files' lines but a collapsed file's.
+                Some(path) => self.set_file_collapsed(path, Some(false)),
+                None => {
+                    {
+                        let mut st = self.st.borrow_mut();
+                        let context = self.props.context_lines.get_untracked() as usize;
+                        st.expand_to(side, at, context);
+                        st.relayout(&self.props);
+                    }
+                    self.bump();
+                    self.schedule_highlight();
+                }
+            }
+        }
+        if self.wait_for_layout(Jump::Line(side, at, options.vertical)) {
+            return;
+        }
+        self.scroll_to_line(side, at, options.vertical, options.animated);
+    }
+
     // Files.
 
     pub(crate) fn files(&self) -> Vec<DiffFile> {
@@ -1796,6 +1977,7 @@ impl Dv {
                 Jump::Hunk(index) if index < dv.st.borrow().model.hunks.len() => {
                     dv.scroll_to_hunk(index, false)
                 }
+                Jump::Line(side, line, vertical) => dv.scroll_to_line(side, line, vertical, false),
                 _ => {}
             }
         });
@@ -1898,10 +2080,11 @@ impl Dv {
                         let start = first.saturating_sub(GUESS_CONTEXT);
                         let start_offset = side.starts.get(start).copied().unwrap_or(0);
                         if let Some(h) = &mut side.highlighter {
+                            let rope = side.rope.get_or_init(|| Rope::from_str(&side.text));
                             let guess = (first > h.frontier().saturating_add(GUESS_DISTANCE))
-                                .then(|| h.guess(&side.rope, start, start_offset, last))
+                                .then(|| h.guess(rope, start, start_offset, last))
                                 .flatten();
-                            let job = h.job(&side.rope, last + LOOKAHEAD, SLICE);
+                            let job = h.job(rope, last + LOOKAHEAD, SLICE);
                             if guess.is_some() || job.is_some() {
                                 work.push((index, None, guess, job));
                             }
@@ -1962,6 +2145,7 @@ mod tests {
             Font {
                 family: "monospace".into(),
                 size: px(12.0),
+                weight: FontWeight::NORMAL,
                 line_height: px(18.0),
             },
             px(8.0),
@@ -1974,7 +2158,11 @@ mod tests {
         let highlighter = side.highlighter.as_mut().unwrap();
         assert!(
             highlighter
-                .highlight(&side.rope, lines, std::time::Duration::MAX)
+                .highlight(
+                    side.rope.get_or_init(|| Rope::from_str(&side.text)),
+                    lines,
+                    std::time::Duration::MAX,
+                )
                 .1
         );
     }
@@ -2025,7 +2213,13 @@ mod tests {
         assert!(!kept.is_empty());
         assert!(state.set_texts(before, after, false));
         assert_eq!(state.new.tokens(1), kept);
-        assert_eq!(state.new.rope, after);
+        assert_eq!(
+            state
+                .new
+                .rope
+                .get_or_init(|| Rope::from_str(&state.new.text)),
+            after
+        );
         assert!(!state.set_texts(before, after, false));
         parse(&mut state.new);
         let fresh = rust_diff(before, after);
@@ -2047,7 +2241,14 @@ mod tests {
         let kept = state.new.tokens(1);
         let worker = state.new.highlighter.as_mut().unwrap();
         let job = worker
-            .job(&state.new.rope, 10, std::time::Duration::MAX)
+            .job(
+                state
+                    .new
+                    .rope
+                    .get_or_init(|| Rope::from_str(&state.new.text)),
+                10,
+                std::time::Duration::MAX,
+            )
             .unwrap();
         assert!(state.set_texts(before, after, false));
         assert_eq!(state.new.tokens(0), kept);
@@ -2074,6 +2275,24 @@ mod tests {
         assert!(state.set_syntax(Syntax::Plain));
         state.make_highlighters();
         assert!(state.new.tokens(0).is_empty());
+    }
+
+    #[cfg(feature = "highlight")]
+    #[test]
+    fn a_patch_drops_the_rope_of_a_side_it_highlights_by_segments() {
+        // The patch's sides have the texts' lines, so `replace_text` finds
+        // the same text and keeps the rope it made for the texts.
+        let mut state = rust_diff("old\n", "new\n");
+        assert!(state.old.rope.get().is_some());
+        assert!(state.new.rope.get().is_some());
+        let joined = files::join(
+            "--- a/main.rs\n+++ b/main.rs\n@@ -1 +1 @@\n-old\n+new\n",
+            Some("rs"),
+            false,
+        );
+        state.set_patch(joined, false);
+        assert!(state.old.rope.get().is_none());
+        assert!(state.new.rope.get().is_none());
     }
 
     #[test]
@@ -2215,6 +2434,7 @@ mod tests {
             font: Font {
                 family: "monospace".into(),
                 size: px(12.0),
+                weight: FontWeight::NORMAL,
                 line_height: px(18.0),
             },
             column: px(8.0),
@@ -2342,6 +2562,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(14.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         for &(split, action_rows) in &[(true, false), (false, false), (true, true), (false, true)] {
@@ -2429,6 +2650,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(14.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
 
@@ -2500,6 +2722,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(14.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let mut st = State::new(font, px(8.0));
@@ -2530,6 +2753,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(14.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let mut st = State::new(font, px(8.0));

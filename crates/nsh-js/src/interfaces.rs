@@ -14,7 +14,7 @@ use nsh_core::{element::Registry, prelude::*};
 
 use crate::{Host, HostOptions};
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The greeter `Hall.keep` keeps.
     static KEPT: RefCell<Option<JsGreeter>> = const { RefCell::new(None) };
     /// What the default `hear` heard.

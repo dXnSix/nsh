@@ -183,7 +183,7 @@ jobs:
       # GTK 4 and GStreamer: the examples' crates (`gallery-rs`, `rust-exports`) are built
       # for this machine too (GTK's Linux platform plays sounds and videos with GStreamer).
       - name: Install clang, GTK 4 and GStreamer
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang libclang-dev libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
       # The Android runtime: `javac` + `d8` (Java 17), the SDK's
       # `platforms;android-35` and an NDK: the image's default
       # (`ANDROID_NDK_HOME`, 27). QuickJS's bindings, generated with the
@@ -265,7 +265,7 @@ jobs:
       # list runs no app with a Rust crate (`examples.sh`), so nothing here
       # is built against GTK.
       - name: Install clang and LLVM
-        run: sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -290,7 +290,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install clang, GTK 4, WebKitGTK and GStreamer
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev xvfb xauth at-spi2-core python3 libxtst6 libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good fonts-noto-color-emoji
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev xvfb xauth at-spi2-core python3 libxtst6 libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good fonts-noto-color-emoji
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -372,7 +372,7 @@ jobs:
           echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
       - name: Install GPUI, Vulkan and Xvfb dependencies
         run: |
-          sudo apt-get update
+          (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update
           sudo apt-get install -y \
             clang libclang-dev build-essential pkg-config \
             libasound2-dev libfontconfig-dev libfreetype-dev libssl-dev \
@@ -717,7 +717,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nsh-test-tmp"
           echo "TMPDIR=$RUNNER_TEMP/nsh-test-tmp" >> "$GITHUB_ENV"
       - name: Install clang, LLVM, GTK 4, WebKitGTK and GStreamer
-        run: sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -768,11 +768,10 @@ jobs:
         run: |
           # rust-exports registers a GPU view renderer, so its web runtime
           # takes the wasm-bindgen glue path; the CLI must match the crate.
-          v=$(sed -n 's/^wasm-bindgen = "=\(.*\)"/\1/p' Cargo.toml)
-          if [ -n "$v" ]; then
-            curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$v/wasm-bindgen-$v-x86_64-unknown-linux-musl.tar.gz" | tar xz -C "$RUNNER_TEMP"
-            echo "$RUNNER_TEMP/wasm-bindgen-$v-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
-          fi
+          v=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"/\1/p;}' Cargo.lock)
+          case "$v" in *[!0-9.]* | "") echo "expected one wasm-bindgen in Cargo.lock, got: $v" >&2; exit 1 ;; esac
+          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$v/wasm-bindgen-$v-x86_64-unknown-linux-musl.tar.gz" | tar xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/wasm-bindgen-$v-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
       - name: Publish a TSX app with a Rust crate for the web
         run: |
           ./target/debug/nsh package examples/rust-exports --target web -o target/rust-exports-web

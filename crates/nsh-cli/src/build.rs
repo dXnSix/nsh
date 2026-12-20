@@ -877,6 +877,27 @@ pub(crate) fn compile_release(
     )
 }
 
+/// What the app of `entry` uses of the native modules
+/// (`nsh_bundler::Bundle::native_use`), from a release bundle that is not
+/// compiled to bytecode: `nsh check` reads it.
+pub(crate) fn native_use(entry: &Path) -> Result<nsh_bundler::NativeUse, BuildError> {
+    let bundle = nsh_bundler::bundle(&BundleOptions {
+        entry: entry.to_path_buf(),
+        minify: false,
+        development: false,
+        split: false,
+        ui_sets: crate::ui_sets().to_vec(),
+        app: AppInfo::default(),
+        asset_root_from: None,
+        app_dir: None,
+        context: None,
+        allow_design_modules: false,
+        validate_output: false,
+        extension: None,
+    })?;
+    Ok(bundle.native_use)
+}
+
 /// The identity a package of `config`'s app carries (after `--id`,
 /// `--name`, `--version` and `--build`, with the defaults the package
 /// writers use: [`crate::package::name_and_id`], `1.0.0`, build `1`), so

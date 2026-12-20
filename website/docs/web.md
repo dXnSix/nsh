@@ -1,7 +1,7 @@
 ---
 title: Web
 description: Build web apps in TSX or Rust with Native Shell components rendered as HTML and CSS, develop in the browser, and publish to any static host or CDN.
-order: 16
+order: 80
 group: platforms
 demo: counter
 ---
@@ -98,6 +98,10 @@ wasm-bindgen = "=0.2.129"
 web-sys = { version = "0.3", features = ["WebSocket", "MessageEvent"] }
 futures-channel = "0.3"
 ```
+
+Pin it this way in the app's own crate. A crate published for other apps, such as an [nshm](./nshm.md), asks for
+`0.2.129` without the `=`: an exact version there conflicts with any other version the app's lock already holds, and
+Cargo then fails to select a version.
 
 The browser's callbacks (a message arriving, a timer of the page's) wake the app's tasks, which run at once:
 

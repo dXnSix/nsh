@@ -513,6 +513,47 @@ fn after_answer_follows_a_rust_owners_render() {
     assert_eq!(ANSWERED.with(|a| a.borrow().clone()), [2]);
 }
 
+thread_local! {
+    /// How often `PickTwice`'s effect ran.
+    static PICK_RUNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Writes two signals in its `Pick`'s change handler; an effect reads both.
+#[component]
+fn PickTwice() -> impl IntoElement {
+    let a = signal(0u32);
+    let b = signal(0u32);
+    crate::element::effect(move || {
+        let _ = (a.get(), b.get());
+        PICK_RUNS.with(|r| r.set(r.get() + 1));
+    });
+    pick().on_change(move |_: &u32| {
+        a.update(|n| *n += 1);
+        b.update(|n| *n += 1);
+    })
+}
+
+/// A Rust owner's handler of a component's event runs in one batch, as a
+/// view's listener: two writes run a dependent effect once (#6525).
+#[test]
+fn a_rust_owners_component_event_handler_runs_in_one_batch() {
+    PICK_RUNS.with(|r| r.set(0));
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<PickTwice>(|| ()));
+    let batch = c.commit().unwrap();
+    let pick = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the pick");
+    let before = PICK_RUNS.with(|r| r.get());
+    assert!(c.component_event(pick, EventKind::Press, &EventPayload::None));
+    assert_eq!(PICK_RUNS.with(|r| r.get()) - before, 1);
+}
+
 fn core_with_tally() -> Core<FakeEngine> {
     let mut c = core();
     let mut registry = Registry::new();
@@ -6040,6 +6081,96 @@ fn virtual_lists_follow_their_end() {
     assert_eq!(scrolled(&c.commit().unwrap()), 0.0);
 }
 
+#[component]
+fn ToggleFollowEndChat() -> impl IntoElement {
+    let tall = signal(false);
+    let follow = signal(true);
+    view()
+        .flex_1()
+        .child(
+            view()
+                .h(px(20.0))
+                .on_press(move |_: &()| tall.update(|t| *t = !*t)),
+        )
+        .child(
+            view()
+                .h(px(20.0))
+                .on_press(move |_: &()| follow.update(|f| *f = !*f)),
+        )
+        .child(
+            list(20, move |at| {
+                view().h(move || {
+                    px(if tall.get() && at.is_last() {
+                        120.0
+                    } else {
+                        40.0
+                    })
+                })
+            })
+            .estimated_item_size(px(40.0))
+            .follow_end(move || follow.get().then_some(px(10.0)))
+            .flex_1(),
+        )
+}
+
+#[test]
+fn virtual_lists_toggle_follow_end_reactively() {
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<ToggleFollowEndChat>(|| ()));
+    let batch = c.commit().unwrap();
+    let list = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Create {
+                id,
+                kind: ViewKind::Scroll,
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("a list");
+    let buttons: Vec<NodeId> = batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let [grow_button, toggle_follow_button] = buttons[..] else {
+        panic!("expected two buttons, got {buttons:?}");
+    };
+    let scrolled = |batch: &MountBatch| -> f32 {
+        batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::ScrollBy { id, dy, .. } if *id == list => Some(dy.0),
+                _ => None,
+            })
+            .sum()
+    };
+
+    // Start at the end (20 rows of 40 in 440 points).
+    c.set_scroll_offset(list, point(px(0.0), px(800.0 - 440.0)), 0);
+    assert!(c.commit().is_none(), "every row is bound already");
+
+    // Disable follow_end reactively without remounting: growing the last row
+    // leaves the scroll offset alone.
+    assert!(c.component_event(toggle_follow_button, EventKind::Press, &EventPayload::None));
+    assert!(c.commit().is_some());
+    assert!(c.component_event(grow_button, EventKind::Press, &EventPayload::None));
+    assert_eq!(scrolled(&c.commit().unwrap()), 0.0);
+
+    // Shrink back, re-enable follow_end, and grow again: it follows the end.
+    assert!(c.component_event(grow_button, EventKind::Press, &EventPayload::None));
+    assert_eq!(scrolled(&c.commit().unwrap()), 0.0);
+    assert!(c.component_event(toggle_follow_button, EventKind::Press, &EventPayload::None));
+    assert!(c.commit().is_some());
+    assert!(c.component_event(grow_button, EventKind::Press, &EventPayload::None));
+    assert_eq!(scrolled(&c.commit().unwrap()), 80.0);
+}
+
 thread_local! {
     /// How many times `Opened` was made on this thread.
     static SETUPS: Cell<u32> = const { Cell::new(0) };
@@ -8047,17 +8178,12 @@ fn PathActions() -> impl IntoElement {
     view()
         .child(text(move || format!("paths {}", shown.get())))
         .child(view().h(px(10.0)).on_press(move |_: &()| {
-            let picked = pick_paths(
-                crate::file_dialog::OpenDialog::files()
-                    .multiple(true)
-                    .filter(crate::file_dialog::FileFilter::new(
-                        "Markdown",
-                        [".MD", "markdown"],
-                    )),
-            );
+            let picked = file_dialog()
+                .filter(FileFilter::new("Markdown", [".MD", "markdown"]))
+                .open_files();
             spawn(async move {
                 let picked = picked.await;
-                let paths = picked.as_ref().ok().cloned().flatten().unwrap_or_default();
+                let paths = picked.as_ref().ok().cloned().unwrap_or_default();
                 let trashed = match paths.first() {
                     Some(first) => Some(move_to_trash(first.clone()).await),
                     None => None,
@@ -8098,7 +8224,7 @@ fn file_requests(items: Vec<MountItem>) -> Vec<(u32, crate::file_dialog::FileReq
 
 #[test]
 fn the_platform_answers_file_requests() {
-    use crate::file_dialog::{FileFilter, FileRequest, OpenDialog};
+    use crate::file_dialog::{FileDialog, FileFilter, FileRequest, OpenDialogKind};
     let mut c = core();
     c.set_environment(crate::element::Environment {
         file_requests: true,
@@ -8106,9 +8232,9 @@ fn the_platform_answers_file_requests() {
     });
     let requests = file_requests(press_path_actions(&mut c));
     // The dialog gets the extensions as it takes them.
-    let expected = OpenDialog::files()
-        .multiple(true)
-        .filter(FileFilter::new("Markdown", ["md", "markdown"]));
+    let expected = FileDialog::new()
+        .filter(FileFilter::new("Markdown", ["md", "markdown"]))
+        .into_open_dialog(OpenDialogKind::Files, true);
     assert_eq!(requests.len(), 1);
     let (pick, request) = requests.into_iter().next().unwrap();
     assert_eq!(request, FileRequest::OpenDialog(expected));
@@ -8138,7 +8264,7 @@ fn the_platform_answers_file_requests() {
     assert_eq!(
         shown.last().unwrap(),
         &format!(
-            r#"paths Ok(Some({picked:?})) Some(Err("no trash on this volume")) Err("`notes.md` is not an absolute path")"#
+            r#"paths Ok({picked:?}) Some(Err("no trash on this volume")) Err("`notes.md` is not an absolute path")"#
         )
     );
 }
@@ -8169,7 +8295,7 @@ fn a_cancelled_dialog_is_no_error() {
     let shown = run_until(&mut c, |s| s.iter().any(|t| t.starts_with("paths O")));
     assert_eq!(
         shown.last().unwrap(),
-        r#"paths Ok(None) None Err("`notes.md` is not an absolute path")"#
+        r#"paths Ok([]) None Err("`notes.md` is not an absolute path")"#
     );
 }
 

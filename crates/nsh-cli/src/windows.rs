@@ -328,6 +328,7 @@ fn installer(
     let exe_name = exe_file_name(&paths.exe);
     let icon = paths.dir.join("nsh").join("icon.ico");
     let icon_rel = Path::new(stem.as_str()).join("nsh").join("icon.ico");
+    let arch = crate::msix::arch(&paths.exe).unwrap_or("x64");
     let script = inno_script(&InnoApp {
         name,
         id,
@@ -342,6 +343,7 @@ fn installer(
             .is_file()
             .then(|| icon_rel.to_string_lossy().replace('/', "\\")),
         schemes: &config.schemes,
+        arch,
         removes: uninstall_removes(config, id),
     });
     fs::write(script_path, script).with_context(|| format!("write {}", script_path.display()))?;
@@ -468,6 +470,8 @@ struct InnoApp<'a> {
     icon: Option<String>,
     /// URL schemes registered per user under `HKCU\Software\Classes\<scheme>`.
     schemes: &'a [String],
+    /// Target architecture (`"x64"` or `"arm64"`).
+    arch: &'a str,
     /// What the uninstaller deletes besides the installation, as Inno
     /// Setup names it ([`uninstall_removes`]): written as is.
     removes: Vec<String>,
@@ -491,8 +495,12 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     s.push_str("DisableProgramGroupPage=yes\n");
     s.push_str("DisableDirPage=auto\n");
     s.push_str("PrivilegesRequired=lowest\n");
-    s.push_str("ArchitecturesAllowed=x64compatible\n");
-    s.push_str("ArchitecturesInstallIn64BitMode=x64compatible\n");
+    let inno_arch = match app.arch {
+        "arm64" => "arm64",
+        _ => "x64compatible",
+    };
+    s.push_str(&format!("ArchitecturesAllowed={inno_arch}\n"));
+    s.push_str(&format!("ArchitecturesInstallIn64BitMode={inno_arch}\n"));
     s.push_str("MinVersion=10.0.17763\n");
     s.push_str(&format!("OutputBaseFilename={}\n", esc(app.setup)));
     s.push_str("Compression=lzma2\nSolidCompression=yes\nWizardStyle=modern\n");
@@ -1263,6 +1271,7 @@ mod tests {
             setup: "Hopper {Lab}-setup",
             icon: None,
             schemes: &[],
+            arch: "x64",
             removes: Vec::new(),
         });
         assert!(script.contains("AppId=com.example.hopper\n"));
@@ -1273,6 +1282,7 @@ mod tests {
         assert!(script.contains(r#"AppUserModelID: "com.example.hopper""#));
         assert!(script.contains(r#"Type: filesandordirs; Name: "{app}\nsh""#));
         assert!(script.contains("{cm:LaunchProgram,Hopper %7bLab%7d}"));
+        assert!(script.contains("ArchitecturesAllowed=x64compatible\n"));
         assert!(!script.contains("SetupIconFile"));
         assert!(!script.contains("[Registry]"));
     }
@@ -1289,6 +1299,7 @@ mod tests {
             setup: "Hopper {Lab}-setup",
             icon: None,
             schemes: &schemes,
+            arch: "x64",
             removes: Vec::new(),
         });
         assert!(script.contains("\n[Registry]\n"), "{script}");
@@ -1311,6 +1322,25 @@ mod tests {
     }
 
     #[test]
+    fn installer_scripts_emit_arm64_for_arm64_executables() {
+        let script = inno_script(&InnoApp {
+            name: "Hopper",
+            id: "com.example.hopper",
+            version: "1.0.0",
+            source: "Hopper",
+            exe: "Hopper.exe",
+            setup: "Hopper-arm64-setup",
+            icon: None,
+            schemes: &[],
+            arch: "arm64",
+            removes: Vec::new(),
+        });
+        assert!(script.contains("ArchitecturesAllowed=arm64\n"));
+        assert!(script.contains("ArchitecturesInstallIn64BitMode=arm64\n"));
+        assert!(script.contains("MinVersion=10.0.17763\n"));
+    }
+
+    #[test]
     fn installer_scripts_keep_the_display_name_and_use_the_output_stem() {
         let script = inno_script(&InnoApp {
             name: "My?App",
@@ -1321,6 +1351,7 @@ mod tests {
             setup: "MyApp-setup",
             icon: None,
             schemes: &[],
+            arch: "x64",
             removes: Vec::new(),
         });
         assert!(script.contains("AppName=My?App\n"));
@@ -1393,6 +1424,7 @@ mod tests {
             setup: "Hopper-setup",
             icon: None,
             schemes: &[],
+            arch: "x64",
             removes: vec![r"{userappdata}\com.example.hopper\engine".into()],
         });
         assert!(script.contains("\n[UninstallDelete]\nType: filesandordirs; Name: \"{userappdata}\\com.example.hopper\\engine\"\n"), "{script}");
@@ -1409,6 +1441,7 @@ mod tests {
             setup: "Hopper-setup",
             icon: None,
             schemes: &[],
+            arch: "x64",
             removes: Vec::new(),
         });
         let code = &script[script.find("\n[Code]\n").expect("a [Code] section")..];
@@ -1437,6 +1470,7 @@ mod tests {
             setup: "O'Hare {Lab}-setup",
             icon: None,
             schemes: &[],
+            arch: "x64",
             removes: Vec::new(),
         });
         let code = &script[script.find("\n[Code]\n").expect("a [Code] section")..];

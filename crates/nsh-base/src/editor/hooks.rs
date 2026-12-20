@@ -371,7 +371,7 @@ impl Ed {
         effect(move || {
             ed.props.soft_wrap.get();
             if !first.replace(false) {
-                ed.scroll_x.set(px(0.0));
+                untracked(|| ed.scroll_x.set(px(0.0)));
             }
         });
         let ed = self.clone();
@@ -738,6 +738,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(13.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let measure: Rc<dyn Fn(&str) -> Points> =

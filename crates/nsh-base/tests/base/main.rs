@@ -20,6 +20,8 @@ mod dialog;
 mod diff;
 mod diff_decorations;
 mod diff_highlight;
+mod diff_reveal;
+mod diff_visible_range;
 mod dock;
 mod dock_floating;
 mod drag_and_drop;
