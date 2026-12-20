@@ -88,7 +88,7 @@ impl PartialEq for Fresh {
 }
 
 /// Releases what a Rust renderer made for a key no placement holds.
-trait Release {
+pub(crate) trait Release {
     fn release(&self, key: &SharedString);
 }
 
@@ -117,7 +117,10 @@ crate::pooled_thread_local! {
 /// commit as its old one went keeps its content). Whether one was
 /// released.
 pub(crate) fn release_unplaced() -> bool {
-    let unplaced = UNPLACED.with(|u| std::mem::take(&mut *u.borrow_mut()));
+    let mut unplaced = super::reactive::try_with_data(|d| std::mem::take(&mut d.unplaced_renderers))
+        .unwrap_or_default();
+    let tls_unplaced = UNPLACED.with(|u| std::mem::take(&mut *u.borrow_mut()));
+    unplaced.extend(tls_unplaced);
     let any = !unplaced.is_empty();
     for (renderer, key) in unplaced {
         renderer.release(&key);
@@ -183,13 +186,32 @@ crate::pooled_thread_local! {
 /// `host`: a renderer it makes is that component's.
 #[doc(hidden)]
 pub fn __decoding_props_of<R>(host: NodeId, f: impl FnOnce() -> R) -> R {
-    struct Restore(NodeId);
+    struct Restore {
+        previous: NodeId,
+        via_runtime: bool,
+    }
     impl Drop for Restore {
         fn drop(&mut self) {
-            DECODING.with(|d| d.set(self.0));
+            if self.via_runtime {
+                let _ = super::reactive::try_with_data(|d| d.decoding_host = self.previous);
+            } else {
+                DECODING.with(|d| d.set(self.previous));
+            }
         }
     }
-    let _restore = Restore(DECODING.with(|d| d.replace(host)));
+    let _restore = if let Some(previous) =
+        super::reactive::try_with_data(|d| std::mem::replace(&mut d.decoding_host, host))
+    {
+        Restore {
+            previous,
+            via_runtime: true,
+        }
+    } else {
+        Restore {
+            previous: DECODING.with(|d| d.replace(host)),
+            via_runtime: false,
+        }
+    };
     f()
 }
 
@@ -208,7 +230,10 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
     /// being decoded ([`__decoding_props_of`]).
     #[doc(hidden)]
     pub fn __js(prop: &'static str) -> Self {
-        Self::__js_of(prop, DECODING.with(Cell::get))
+        let host = super::reactive::try_with_data(|d| d.decoding_host)
+            .filter(|&id| id != 0)
+            .unwrap_or_else(|| DECODING.with(Cell::get));
+        Self::__js_of(prop, host)
     }
 
     /// The app's function in prop `prop` of the component on node `host`.
@@ -347,7 +372,17 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
             if m.uses == 0 {
                 drop(made);
                 let r: Rc<dyn Release> = r;
-                UNPLACED.with(|u| u.borrow_mut().push((r, key)));
+                let mut item = Some((r, key));
+                if super::reactive::try_with_data(|d| {
+                    if let Some(pair) = item.take() {
+                        d.unplaced_renderers.push(pair);
+                    }
+                })
+                .is_none()
+                    && let Some(pair) = item
+                {
+                    UNPLACED.with(|u| u.borrow_mut().push(pair));
+                }
             }
         });
         let el = content.get().0;

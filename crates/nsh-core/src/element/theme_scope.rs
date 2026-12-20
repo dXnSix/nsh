@@ -72,9 +72,11 @@ struct ScopeResolverVersion(u64);
 /// Registers or clears the active [`ScopeTokenResolver`] used by
 /// [`ThemeScope`] when resolving `modifiers` overrides.
 pub fn set_scope_token_resolver(resolver: Option<Arc<dyn ScopeTokenResolver>>) {
+    let mirrored = resolver.clone();
     SCOPE_TOKEN_RESOLVER.with(|cell| {
         *cell.borrow_mut() = resolver;
     });
+    let _ = super::reactive::try_with_data(|d| d.scope_token_resolver = mirrored);
     if let Some(version) = try_global::<ScopeResolverVersion>() {
         version.update(|v| v.0 = v.0.wrapping_add(1));
     }
@@ -86,8 +88,9 @@ pub(crate) fn scope_token_resolver() -> Option<Arc<dyn ScopeTokenResolver>> {
     if let Some(version) = try_global::<ScopeResolverVersion>() {
         let _ = version.get();
     }
-    SCOPE_TOKEN_RESOLVER
-        .with(|cell| cell.borrow().clone())
+    super::reactive::try_with_data(|d| d.scope_token_resolver.clone())
+        .flatten()
+        .or_else(|| SCOPE_TOKEN_RESOLVER.with(|cell| cell.borrow().clone()))
         .or_else(|| engine_context::<ScopeTokenResolverSlot>().map(|slot| slot.get()))
 }
 

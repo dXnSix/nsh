@@ -4319,22 +4319,53 @@ crate::pooled_thread_local! {
 /// The geometry of the text block whose `TextLayout` event is being
 /// dispatched, for [`crate::Text::on_text_layout`]: the event's payload
 /// crosses threads, the engine does not.
-pub(crate) struct GeometryScope(Option<TextGeometry>);
+///
+/// Stored on the entered reactive runtime (`RustData::text_geometry`) when one
+/// is active so dynamically loaded plugin DLLs bridged via `ReactiveTlsBridge`
+/// receive `on_text_layout` geometry identically to statically linked code;
+/// falls back to the thread-local `GEOMETRY` slot outside a reactive runtime.
+pub(crate) struct GeometryScope {
+    previous: Option<TextGeometry>,
+    via_runtime: bool,
+}
 
 impl GeometryScope {
     pub(crate) fn enter(geometry: TextGeometry) -> Self {
-        Self(GEOMETRY.with(|g| g.replace(Some(geometry))))
+        let mut incoming = Some(geometry);
+        if let Some(previous) =
+            crate::element::reactive::try_with_data(|d| std::mem::replace(&mut d.text_geometry, incoming.take()))
+        {
+            return Self {
+                previous,
+                via_runtime: true,
+            };
+        }
+        Self {
+            previous: GEOMETRY.with(|g| g.replace(incoming)),
+            via_runtime: false,
+        }
     }
 
     /// The geometry of the event being dispatched, if any.
     pub(crate) fn current() -> Option<TextGeometry> {
+        if let Some(Some(geometry)) =
+            crate::element::reactive::try_with_data(|d| d.text_geometry.clone())
+        {
+            return Some(geometry);
+        }
         GEOMETRY.with(|g| g.borrow().clone())
     }
 }
 
 impl Drop for GeometryScope {
     fn drop(&mut self) {
-        let previous = self.0.take();
+        let previous = self.previous.take();
+        if self.via_runtime {
+            if crate::element::reactive::try_with_data(|d| d.text_geometry = previous).is_some() {
+                return;
+            }
+            return;
+        }
         GEOMETRY.with(|g| *g.borrow_mut() = previous);
     }
 }
