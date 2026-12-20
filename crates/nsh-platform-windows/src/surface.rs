@@ -2980,7 +2980,7 @@ mod tests {
         let window = TestWindow(
             crate::window::create(&surface, "NSH frame request", (320, 240), None, false).unwrap(),
         );
-        let ticker = crate::window::Ticker::start(window.0).unwrap();
+        let ticker = crate::window::Ticker::start(window.0, true).unwrap();
         ticker.pause();
         // Keep the thread parked. Only the main thread's schedule matters.
         ticker.ticked(Some((0.1, None)));

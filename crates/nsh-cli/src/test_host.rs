@@ -231,7 +231,6 @@ struct TestHost {
     on_stop: crate::headless::OnStop,
     /// One that is killed too.
     #[cfg(windows)]
-    #[expect(dead_code, reason = "held while the host runs")]
     job: Option<crate::run::KillOnClose>,
     #[cfg(unix)]
     pgid: Option<libc::pid_t>,
