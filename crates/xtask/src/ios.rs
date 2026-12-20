@@ -271,8 +271,12 @@ fn rust_runtime(
 /// that never calls `ui_sets!`). A runtime crate's (`app_sets`) defines its
 /// sets.
 fn check_exports(object: &Path, header: &Path, app_sets: bool) -> anyhow::Result<()> {
+    // Pass `--no-llvm-bc` so Xcode's `nm` reads the linked Mach-O symbol table
+    // instead of trying to parse embedded LLVM bitcode emitted by a newer rustc
+    // LLVM version than the host Xcode (e.g. rustc LLVM 23 on Xcode 26.6 / Apple
+    // LLVM 21, which otherwise fails with `Unknown attribute kind (105)`).
     let output = Command::new("xcrun")
-        .args(["nm", "-g"])
+        .args(["nm", "--no-llvm-bc", "-g"])
         .arg(object)
         .output()
         .context("run nm")?;
