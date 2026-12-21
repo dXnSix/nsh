@@ -69,6 +69,8 @@ pub(crate) struct MacNative {
     key: u64,
     /// The last left button press, which the next one may follow.
     last_click: Mutex<Option<Click>>,
+    /// Click count of an active [`Native::drag_and_hold`] awaiting [`Native::drop_at`].
+    held_drag_clicks: Mutex<isize>,
     /// The window pointer input goes to, by its root node.
     target: Mutex<NodeId>,
 }
@@ -78,8 +80,43 @@ impl MacNative {
         MacNative {
             key,
             last_click: Mutex::new(None),
+            held_drag_clicks: Mutex::new(1),
             target: Mutex::new(ROOT_ID),
         }
+    }
+
+    /// Presses left mouse button at `from` and drags along `drag_path(from, to)`
+    /// without releasing, recording the click count for [`Native::drop_at`].
+    fn drag_hold_inner(
+        &self,
+        from: Point<Points>,
+        to: Point<Points>,
+    ) -> Result<Point<Points>, String> {
+        self.activate();
+        let (x, y) = (f64::from(from.x.0), f64::from(from.y.0));
+        let clicks = self
+            .on_target(move |_, window| {
+                let clicks = self.click_count(window, x, y);
+                synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
+                mouse(window, NSEventType::LeftMouseDown, x, y, clicks);
+                clicks
+            })
+            .ok_or_else(|| "the window is gone".to_owned())?;
+        *self
+            .held_drag_clicks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = clicks;
+        std::thread::sleep(nsh_testing::agent::LANDING);
+        let mut last = from;
+        for at in nsh_testing::agent::drag_path(from, to) {
+            std::thread::sleep(nsh_testing::agent::FRAME);
+            let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
+            self.on_target(move |_, window| {
+                mouse(window, NSEventType::LeftMouseDragged, x, y, clicks);
+            });
+            last = at;
+        }
+        Ok(last)
     }
 
     fn target(&self) -> NodeId {
@@ -586,29 +623,32 @@ impl Native for MacNative {
         options: nsh_testing::DragOptions,
     ) -> Result<(), String> {
         nsh_testing::agent::refuse_custom_drag("drag", options)?;
-        self.activate();
-        let (x, y) = (f64::from(from.x.0), f64::from(from.y.0));
-        let clicks = self
-            .on_target(move |_, window| {
-                let clicks = self.click_count(window, x, y);
-                synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
-                mouse(window, NSEventType::LeftMouseDown, x, y, clicks);
-                clicks
-            })
-            .unwrap_or(1);
-        std::thread::sleep(nsh_testing::agent::LANDING);
-        let mut last = from;
-        for at in nsh_testing::agent::drag_path(from, to) {
-            std::thread::sleep(nsh_testing::agent::FRAME);
-            let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
-            self.on_target(move |_, window| {
-                mouse(window, NSEventType::LeftMouseDragged, x, y, clicks);
-            });
-            last = at;
-        }
-        let (x, y) = (f64::from(last.x.0), f64::from(last.y.0));
-        self.on_target(move |_, window| mouse(window, NSEventType::LeftMouseUp, x, y, clicks));
+        let last = self.drag_hold_inner(from, to)?;
+        self.drop_at(last)
+    }
+
+    fn drag_and_hold(
+        &self,
+        from: Point<Points>,
+        to: Point<Points>,
+        options: nsh_testing::DragOptions,
+    ) -> Result<(), String> {
+        nsh_testing::agent::refuse_custom_drag("dragAndHold", options)?;
+        self.drag_hold_inner(from, to)?;
         Ok(())
+    }
+
+    fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
+        let clicks = {
+            let mut held = self
+                .held_drag_clicks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *held, 1)
+        };
+        let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
+        self.on_target(move |_, window| mouse(window, NSEventType::LeftMouseUp, x, y, clicks))
+            .ok_or_else(|| "the window is gone".to_owned())
     }
 
     fn type_text(&self, text: &str) {
