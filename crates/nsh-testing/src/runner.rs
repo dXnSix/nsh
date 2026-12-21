@@ -65,6 +65,9 @@ pub struct TestRequest {
     /// Collect coverage of sources relative to this app directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_root: Option<PathBuf>,
+    /// Send `--trace` batches to stderr instead of stdout (e.g. under `--reporter json`).
+    #[serde(default)]
+    pub trace_stderr: bool,
 }
 
 /// A line a runner writes on its standard error for `nsh`.
@@ -302,9 +305,13 @@ pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
         only_tests: None,
         bail: request.bail,
         retry: request.retry,
-        trace: request
-            .trace
-            .then(|| Arc::new(Mutex::new(Box::new(std::io::stdout()) as _))),
+        trace: request.trace.then(|| {
+            if request.trace_stderr {
+                Arc::new(Mutex::new(Box::new(std::io::stderr()) as _))
+            } else {
+                Arc::new(Mutex::new(Box::new(std::io::stdout()) as _))
+            }
+        }),
         // On a real platform, `nsh` runs the test files itself: the apps run
         // in hosts built with the app's crates.
         host: None,
@@ -375,10 +382,17 @@ mod tests {
                         screen: Some(vec!["1".into()]),
                         location: Some(crate::FailureLocation::new("App.test.tsx", 3, Some(5))),
                         code: Some("ERR_NSH_TEST_DISABLED".into()),
+                        error_kind: None,
                         matcher: Some("toBe".into()),
                         expected: Some("2".into()),
                         actual: Some("1".into()),
                         path: Some("$.items[2].price".into()),
+                        diagnostics: Vec::new(),
+                        selector: None,
+                        cover: None,
+                        failure_packet_path: None,
+                        som_wireframe_path: None,
+                        capsule_path: None,
                     }),
                     attempts: 2,
                 },
@@ -459,6 +473,7 @@ mod tests {
             bail: Some(2),
             retry: 1,
             trace: false,
+            trace_stderr: false,
             verbose: false,
             page_host: None,
             coverage_root: Some(PathBuf::from("/app")),

@@ -191,6 +191,14 @@ impl LinuxNative {
     /// `None` where there is no XTest (Wayland), and the agent keeps to the
     /// widgets' signals; else what `f` says (false: it typed nothing).
     fn real_keys(&self, f: impl FnOnce(&Xtest) -> bool + Send + 'static) -> Option<bool> {
+        // Never invoke XTest under Wayland or headless Smithay sessions.
+        if std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var("GDK_BACKEND")
+                .map(|v| v.eq_ignore_ascii_case("wayland"))
+                .unwrap_or(false)
+        {
+            return None;
+        }
         // The focus first, handled before the keys come: GTK drops a key
         // that comes with the window's focus-in.
         let moved = self
@@ -397,6 +405,12 @@ impl Native for LinuxNative {
         });
     }
 
+    fn capabilities(&self) -> nsh_dev::protocol::TargetCapabilities {
+        let mut caps = nsh_dev::protocol::TargetCapabilities::desktop();
+        caps.compose = false;
+        caps
+    }
+
     fn mouse(&self) -> bool {
         true
     }
@@ -405,6 +419,23 @@ impl Native for LinuxNative {
         let (x, y) = (at.x.0, at.y.0);
         self.sim(false, move |s| {
             crate::input::simulate(s, Simulated::ContextMenu(x, y))
+        })
+        .ok_or_else(|| "the window is gone".to_owned())
+    }
+
+    fn press_button(&self, at: Point<Points>, button: nsh_core::MouseButton) -> Result<(), String> {
+        let (x, y) = (at.x.0, at.y.0);
+        self.sim(false, move |s| {
+            crate::input::simulate(s, Simulated::PressButton(x, y, button))
+        })
+        .ok_or_else(|| "the window is gone".to_owned())
+    }
+
+    fn wheel(&self, at: Point<Points>, delta: Point<Points>) -> Result<(), String> {
+        let (x, y) = (at.x.0, at.y.0);
+        let (dx, dy) = (delta.x.0, delta.y.0);
+        self.sim(false, move |s| {
+            crate::input::simulate(s, Simulated::Wheel(x, y, dx, dy))
         })
         .ok_or_else(|| "the window is gone".to_owned())
     }

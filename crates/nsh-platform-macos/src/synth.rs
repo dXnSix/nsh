@@ -85,6 +85,7 @@ fn nanoseconds(event: &NSEvent) -> i64 {
     (event.timestamp() * 1e9).round() as i64
 }
 
+#[allow(dead_code)]
 pub(crate) fn mouse(window: &NSWindow, kind: NSEventType, x: f64, y: f64, clicks: isize) {
     mouse_with(window, kind, x, y, clicks, NSEventModifierFlags::empty());
 }
@@ -211,7 +212,34 @@ pub(crate) fn wheel_with(
     momentum: i64,
     at: f64,
 ) {
-    use objc2_core_graphics::{CGEvent, CGEventField, CGScrollEventUnit};
+    wheel_with_mods(
+        window,
+        x,
+        y,
+        dx,
+        dy,
+        phase,
+        momentum,
+        at,
+        NSEventModifierFlags::empty(),
+    );
+}
+
+/// Like [`wheel_with`], carrying modifier flags `mods` on the synthesized
+/// scroll event.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wheel_with_mods(
+    window: &NSWindow,
+    x: f64,
+    y: f64,
+    dx: i32,
+    dy: i32,
+    phase: Option<i64>,
+    momentum: i64,
+    at: f64,
+    mods: NSEventModifierFlags,
+) {
+    use objc2_core_graphics::{CGEvent, CGEventField, CGEventFlags, CGScrollEventUnit};
     // Content follows the fingers (or the wheel), so a positive `dy`
     // (content up) is a negative delta.
     let unit = match phase {
@@ -221,6 +249,22 @@ pub(crate) fn wheel_with(
     let Some(event) = CGEvent::new_scroll_wheel_event2(None, unit, 2, -dy, -dx, 0) else {
         return;
     };
+    let mut cg_flags = CGEventFlags(0);
+    if mods.contains(NSEventModifierFlags::Shift) {
+        cg_flags |= CGEventFlags::MaskShift;
+    }
+    if mods.contains(NSEventModifierFlags::Control) {
+        cg_flags |= CGEventFlags::MaskControl;
+    }
+    if mods.contains(NSEventModifierFlags::Option) {
+        cg_flags |= CGEventFlags::MaskAlternate;
+    }
+    if mods.contains(NSEventModifierFlags::Command) {
+        cg_flags |= CGEventFlags::MaskCommand;
+    }
+    if cg_flags.0 != 0 {
+        CGEvent::set_flags(Some(&event), cg_flags);
+    }
     // A window-less event's `locationInWindow` is its screen point, which
     // `sendEvent:` takes as a window point: place it so that they match.
     let p = to_window(window, x, y);
@@ -268,6 +312,67 @@ pub(crate) fn wheel_with(
     });
     if let Some(view) = view {
         crate::view::scripted(&ns, || view.scrollWheel(&ns));
+    }
+}
+
+/// Posts a non-primary mouse button press or release (`button_number`: 2 =
+/// middle, 3 = back, 4 = forward) at `(x, y)` in content points of `window`.
+pub(crate) fn other_mouse_button(
+    window: &NSWindow,
+    x: f64,
+    y: f64,
+    button_number: i64,
+    down: bool,
+    mods: NSEventModifierFlags,
+) {
+    use objc2_core_graphics::{CGEvent, CGEventField, CGEventFlags, CGEventType, CGMouseButton};
+    let kind = if down {
+        NSEventType::OtherMouseDown
+    } else {
+        NSEventType::OtherMouseUp
+    };
+    let (target, at) = target_window(window, kind, to_window(window, x, y));
+    let main_height = objc2_app_kit::NSScreen::screens(MainThreadMarker::from(&*target))
+        .firstObject()
+        .map_or(0.0, |s| s.frame().size.height);
+    let screen_pt = target.convertPointToScreen(at);
+    let cg_pt = objc2_core_foundation::CGPoint::new(screen_pt.x, main_height - screen_pt.y);
+    let cg_type = if down {
+        CGEventType::OtherMouseDown
+    } else {
+        CGEventType::OtherMouseUp
+    };
+    let Some(cg) = CGEvent::new_mouse_event(None, cg_type, cg_pt, CGMouseButton::Center) else {
+        return;
+    };
+    CGEvent::set_integer_value_field(Some(&cg), CGEventField::MouseEventButtonNumber, button_number);
+    CGEvent::set_integer_value_field(
+        Some(&cg),
+        CGEventField::MouseEventWindowUnderMousePointer,
+        target.windowNumber() as i64,
+    );
+    CGEvent::set_integer_value_field(Some(&cg), CGEventField::MouseEventClickState, 1);
+    let mut cg_flags = CGEventFlags(0);
+    if mods.contains(NSEventModifierFlags::Shift) {
+        cg_flags |= CGEventFlags::MaskShift;
+    }
+    if mods.contains(NSEventModifierFlags::Control) {
+        cg_flags |= CGEventFlags::MaskControl;
+    }
+    if mods.contains(NSEventModifierFlags::Option) {
+        cg_flags |= CGEventFlags::MaskAlternate;
+    }
+    if mods.contains(NSEventModifierFlags::Command) {
+        cg_flags |= CGEventFlags::MaskCommand;
+    }
+    if cg_flags.0 != 0 {
+        CGEvent::set_flags(Some(&cg), cg_flags);
+    }
+    CGEvent::set_timestamp(Some(&cg), (timestamp() * 1e9) as u64);
+    if let Some(ns) = NSEvent::eventWithCGEvent(&cg) {
+        remember(&ns);
+        NSApplication::sharedApplication(MainThreadMarker::from(&*target))
+            .postEvent_atStart(&ns, false);
     }
 }
 

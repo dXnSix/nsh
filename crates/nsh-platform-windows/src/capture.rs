@@ -105,6 +105,15 @@ fn capture_or_drawn(
     hwnd: HWND,
     root: Option<&NshView>,
 ) -> Result<(Vec<u8>, u32, u32), String> {
+    // In headless/offscreen mode (`--mode offscreen` / `--headless`), render
+    // directly via the in-process Direct2D/D3D11 (WARP-capable) offscreen
+    // surface instead of calling `PrintWindow` against DWM, avoiding any
+    // desktop-session or foreground focus dependency.
+    if crate::headless::is_enabled() {
+        let (mut rgba, w, h) = drawn_rgba(surface, hwnd, root)?;
+        overlays(surface, hwnd, &mut rgba, w, h);
+        return Ok((rgba, w, h));
+    }
     match capture_rgba(hwnd) {
         Ok((mut rgba, w, h)) => {
             // What shows over the window out of its own picture: the popups
@@ -114,7 +123,9 @@ fn capture_or_drawn(
         }
         Err(err) => {
             log::debug!("windows: PrintWindow: {err}; drawing the window offscreen");
-            drawn_rgba(surface, hwnd, root)
+            let (mut rgba, w, h) = drawn_rgba(surface, hwnd, root)?;
+            overlays(surface, hwnd, &mut rgba, w, h);
+            Ok((rgba, w, h))
         }
     }
 }
@@ -148,22 +159,16 @@ pub(crate) fn compose(
     dx: i32,
     dy: i32,
 ) {
-    let (pw, ph) = (over.width as i32, over.height as i32);
-    let left = dx.max(0);
-    let top = dy.max(0);
-    let right = (dx + pw).min(w as i32);
-    let bottom = (dy + ph).min(h as i32);
-    for y in top..bottom {
-        for x in left..right {
-            let s = ((y - dy) as usize * pw as usize + (x - dx) as usize) * 4;
-            let d = (y as usize * w as usize + x as usize) * 4;
-            let clear = 255 - over.data[s + 3] as u32;
-            // (Premultiplied BGRA over straight RGBA.)
-            rgba[d] = (over.data[s + 2] as u32 + rgba[d] as u32 * clear / 255) as u8;
-            rgba[d + 1] = (over.data[s + 1] as u32 + rgba[d + 1] as u32 * clear / 255) as u8;
-            rgba[d + 2] = (over.data[s + 2] as u32 + rgba[d + 2] as u32 * clear / 255) as u8;
-        }
-    }
+    crate::capture_overlay::compose_bgra_over_rgba(
+        rgba,
+        w,
+        h,
+        &over.data,
+        over.width,
+        over.height,
+        dx,
+        dy,
+    );
 }
 
 /// The window's client area as DWM composes it: straight RGBA rows.

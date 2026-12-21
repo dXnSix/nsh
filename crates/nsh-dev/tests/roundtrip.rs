@@ -557,6 +557,7 @@ fn a_test_session_asks_its_host_for_steps_and_hears_their_outcomes() {
                         },
                         other => StepOutcome::Failed {
                             message: format!("cannot {other:?}"),
+                            kind: None,
                         },
                     };
                     answering.get().expect("client").step_done(id, outcome);
@@ -665,6 +666,7 @@ fn attached_host(
                         },
                         other => StepOutcome::Failed {
                             message: format!("cannot {other:?}"),
+                            kind: None,
                         },
                     };
                     answering.get().expect("client").step_done(id, outcome);
@@ -1470,6 +1472,7 @@ fn a_test_pastes_a_large_file_into_its_host() {
         },
         other => StepOutcome::Failed {
             message: format!("cannot {other:?}"),
+            kind: None,
         },
     });
     // 20 MB of text: more than a WebSocket frame takes by default.
@@ -1504,6 +1507,7 @@ fn a_paste_beyond_the_message_limit_fails_with_its_size() {
         },
         other => StepOutcome::Failed {
             message: format!("cannot {other:?}"),
+            kind: None,
         },
     });
     let err = server

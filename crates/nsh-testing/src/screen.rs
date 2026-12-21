@@ -1345,9 +1345,17 @@ impl Screen {
     /// several match, when the matched span is empty, or when the last part
     /// is not a span name.
     pub fn span_style(&self, selector: &str) -> Result<nsh_core::ResolvedTextStyle, String> {
-        let selector = Selector::parse(selector)?;
-        let scope = selector.scope().map(|s| self.resolve(&s));
-        let last = selector.parts.last().expect("a selector has a part");
+        self.span_style_typed(selector).map_err(|e| e.message)
+    }
+
+    /// Like [`Self::span_style`], returning a typed [`crate::failure::StepError`].
+    pub(crate) fn span_style_typed(
+        &self,
+        selector: &str,
+    ) -> Result<nsh_core::ResolvedTextStyle, crate::failure::StepError> {
+        let parsed = Selector::parse(selector)?;
+        let scope = parsed.scope().map(|s| self.resolve(&s));
+        let last = parsed.parts.last().expect("a selector has a part");
         let texts: Vec<(NodeId, &nsh_core::AttributedText)> = self
             .by_layer()
             .into_iter()
@@ -1400,9 +1408,9 @@ impl Screen {
                 }
             }
             Matcher::Label(_) | Matcher::Role { .. } | Matcher::View(_) => {
-                return Err(format!(
+                return Err(crate::failure::StepError::new(format!(
                     "`{selector}`: a span is named by `id:<testID>` or `text:<text>`"
-                ));
+                )));
             }
         };
         if let Some(n) = last.nth {
@@ -1410,13 +1418,17 @@ impl Screen {
         }
         let (id, start) = match hits.as_slice() {
             [(id, Some(start))] => (*id, *start),
-            [(_, None)] => return Err(format!("span `{selector}` has no characters")),
-            [] => return Err(crate::failure::not_found("span", selector)),
+            [(_, None)] => {
+                return Err(crate::failure::StepError::new(format!(
+                    "span `{selector}` has no characters"
+                )));
+            }
+            [] => return Err(crate::failure::StepError::not_found_err("span", selector)),
             many => {
-                return Err(format!(
+                return Err(crate::failure::StepError::new(format!(
                     "`{selector}` matches {} spans; add `nth=<n>` or name the text views to look in",
                     many.len()
-                ));
+                )));
             }
         };
         self.nodes
@@ -1424,7 +1436,7 @@ impl Screen {
             .and_then(|v| v.attributed.as_ref())
             .and_then(|text| text.span_at(start))
             .map(|span| span.style)
-            .ok_or_else(|| crate::failure::not_found("span", selector))
+            .ok_or_else(|| crate::failure::StepError::not_found_err("span", selector))
     }
 
     /// The style of the view `selector` names: its `backgroundColor` (when
@@ -2774,19 +2786,31 @@ impl Screen {
         }
     }
 
-    /// Whether the view `selector` names takes input: neither it nor a view
-    /// around it is disabled, and an input is editable; an error when none
-    /// or several match.
-    pub fn enabled(&self, selector: &str) -> Result<bool, String> {
+    /// Whether the view `selector` names takes input, returning a typed
+    /// [`crate::failure::StepError`].
+    pub(crate) fn enabled_typed(
+        &self,
+        selector: &str,
+    ) -> Result<bool, crate::failure::StepError> {
         let parsed = Selector::parse(selector)?;
         match self.resolve(&parsed)[..] {
             [id] => {
                 Ok(!self.disabled_from(id, None)
                     && self.input(id).is_none_or(|i| i.config.editable))
             }
-            [] => Err(crate::failure::not_found("view", selector)),
-            ref all => Err(format!("`{selector}` matches {} views", all.len())),
+            [] => Err(crate::failure::StepError::not_found_err("view", selector)),
+            ref all => Err(crate::failure::StepError::new(format!(
+                "`{selector}` matches {} views",
+                all.len()
+            ))),
         }
+    }
+
+    /// Whether the view `selector` names takes input: neither it nor a view
+    /// around it is disabled, and an input is editable; an error when none
+    /// or several match.
+    pub fn enabled(&self, selector: &str) -> Result<bool, String> {
+        self.enabled_typed(selector).map_err(|e| e.message)
     }
 
     /// Whether the view `selector` names is in a selectable view (it or a

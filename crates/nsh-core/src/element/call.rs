@@ -67,11 +67,27 @@ impl fmt::Debug for AnyValue {
 pub trait ToJs: 'static {
     /// The value as a JS value of `host`.
     fn to_js_value<'a>(self: Box<Self>, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError>;
+    /// The value as a JS value of `host`, preserving structured [`super::Thrown`] errors.
+    #[doc(hidden)]
+    fn to_js_thrown<'a>(
+        self: Box<Self>,
+        host: &'a dyn JsHost,
+    ) -> Result<JsOwned<'a>, super::Thrown> {
+        self.to_js_value(host)
+            .map_err(|e| super::Thrown::Error(e.0))
+    }
 }
 
 impl<T: super::Ret + 'static> ToJs for T {
     fn to_js_value<'a>(self: Box<Self>, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
         (*self).into_js(host)
+    }
+
+    fn to_js_thrown<'a>(
+        self: Box<Self>,
+        host: &'a dyn JsHost,
+    ) -> Result<JsOwned<'a>, super::Thrown> {
+        (*self).into_js_thrown(host)
     }
 }
 

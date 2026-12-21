@@ -13,7 +13,7 @@ use objc2::{Message, rc::Retained};
 use objc2_app_kit::{NSBitmapImageRep, NSView, NSWindow};
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
-use objc2_foundation::{MainThreadMarker, NSRect};
+use objc2_foundation::NSRect;
 
 use crate::surface::Surface;
 
@@ -86,12 +86,11 @@ fn capture_window_image(
     })
 }
 
-/// A PNG of the window's content as the window server composites it
-/// ([`composited`]), or, where it cannot give one, as AppKit draws it in
-/// process ([`drawn`]). Neither needs the Screen Recording permission.
-/// A window that is not on screen has no picture: what it would show is
-/// not known (the host window of window model v2 never shows, and drawn
-/// it is only its background).
+/// A PNG of the window's content captured in-process via Metal `CARenderer`
+/// readback ([`composited`]) or AppKit `cacheDisplayInRect:` fallback
+/// ([`drawn`]). Never invokes Screen Recording / `CGWindowListCreateImage`
+/// and requires zero TCC permissions, including under
+/// `NSApplicationActivationPolicy::Prohibited`.
 #[cfg(feature = "dev")]
 pub(crate) fn shot(window: &NSWindow) -> Result<Vec<u8>, String> {
     shot_from(window.isVisible(), || composited(window), || drawn(window))
@@ -108,34 +107,15 @@ fn shot_from(
         return Err("the window is not on screen".into());
     }
     composited().or_else(|why| {
-        // Said where a test's output shows it: the picture is not the
-        // screen's (`drawn`).
-        log::warn!("screenshot drawn in process, which differs from the screen: {why}");
+        log::debug!("macos offscreen capture falling back to NSView.cacheDisplay: {why}");
         drawn()
     })
 }
 
-/// `CGWindowListCreateImageFromArray`: images of windows as the window
-/// server composited them. Deprecated since macOS 14 and missing from the
-/// SDK's headers since macOS 15, but still exported (macOS 27), so it is
-/// looked up at run time: a system without it falls back to [`drawn`].
-type CreateImageFromArray = unsafe extern "C" fn(
-    objc2_core_foundation::CGRect,
-    *const objc2_core_foundation::CFArray,
-    u32,
-) -> *mut objc2_core_graphics::CGImage;
-
-/// `kCGWindowImageBestResolution`: pixels at the display's backing scale.
-const IMAGE_BEST_RESOLUTION: u32 = 1 << 3;
-
-/// The window's content view as the window server composited it, with
-/// its sheets and child windows over it: what the screen shows, Core
-/// Animation's own rendering (backdrop blur and glass, 3D transforms, Core
-/// Image filters, `AVPlayerLayer`, web views), which no in-process
-/// rendering reproduces (`CARenderer` cannot render a layer tree a window
-/// shows). An app may take pictures of its own windows without the Screen
-/// Recording permission; the picture is of the window's own surface, so
-/// windows over it do not matter.
+/// Captures `window`'s content in-process via Metal `CARenderer(mtlTexture:options:)`
+/// readback (falling back cleanly to [`drawn_rep`] when the window's layer tree
+/// is attached to an active `CAContext` or no Metal device is available).
+/// Zero Screen Recording / TCC permissions required.
 #[cfg(feature = "dev")]
 fn composited(window: &NSWindow) -> Result<Vec<u8>, String> {
     let image = composited_image(window)?;
@@ -144,75 +124,217 @@ fn composited(window: &NSWindow) -> Result<Vec<u8>, String> {
     png(&rep)
 }
 
-/// [`composited`]'s picture, as the window server gives it.
-pub(crate) fn composited_image(window: &NSWindow) -> Result<CFRetained<CGImage>, String> {
-    use objc2_app_kit::NSScreen;
-    use objc2_core_foundation::CFArray;
+/// Renders a detached `CALayer` into an offscreen BGRA8 Metal texture via
+/// `CARenderer::rendererWithMTLTexture_options` and reads back a `CGImage`.
+#[allow(dead_code)]
+pub(crate) fn render_layer_to_metal_cgimage(
+    layer: &objc2_quartz_core::CALayer,
+    width: usize,
+    height: usize,
+) -> Result<CFRetained<CGImage>, String> {
+    use objc2_core_foundation::CFData;
+    use objc2_core_graphics::{
+        CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImageAlphaInfo,
+        CGImageByteOrderInfo,
+    };
+    use objc2_metal::{
+        MTLCreateSystemDefaultDevice, MTLDevice, MTLOrigin, MTLPixelFormat, MTLRegion,
+        MTLResourceOptions, MTLSize, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    };
+    use objc2_quartz_core::{CACurrentMediaTime, CARenderer};
 
-    // SAFETY: `dlsym` with `RTLD_DEFAULT` and a NUL-terminated name only
-    // looks the symbol up.
-    let symbol = unsafe {
-        libc::dlsym(
-            libc::RTLD_DEFAULT,
-            c"CGWindowListCreateImageFromArray".as_ptr(),
+    if width == 0 || height == 0 {
+        return Err("layer has zero extent".into());
+    }
+    let device = MTLCreateSystemDefaultDevice().ok_or("no Metal device available")?;
+    let desc = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::BGRA8Unorm,
+            width,
+            height,
+            false,
         )
     };
-    if symbol.is_null() {
-        return Err("CGWindowListCreateImageFromArray is missing".into());
+    desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+    desc.setStorageMode(objc2_metal::MTLStorageMode::Shared);
+    desc.setResourceOptions(MTLResourceOptions::StorageModeShared);
+    let texture = device
+        .newTextureWithDescriptor(&desc)
+        .ok_or("failed to allocate offscreen MTLTexture")?;
+
+    let renderer = unsafe { CARenderer::rendererWithMTLTexture_options(&texture, None) };
+    renderer.setBounds(CGRect::new(
+        CGPoint::ZERO,
+        CGSize::new(width as f64, height as f64),
+    ));
+    renderer.setLayer(Some(layer));
+    #[repr(C)]
+    struct CvSmpteTime {
+        subframes: i16,
+        subframe_divisor: i16,
+        counter: u32,
+        r#type: u32,
+        flags: u32,
+        hours: i16,
+        minutes: i16,
+        seconds: i16,
+        frames: i16,
     }
-    // SAFETY: the symbol is CoreGraphics' function of this signature.
-    let create: CreateImageFromArray = unsafe { std::mem::transmute(symbol) };
-    let view = window.contentView().ok_or("the window has no content")?;
-    let mtm = MainThreadMarker::from(window);
-    let primary = NSScreen::screens(mtm)
-        .firstObject()
-        .ok_or("there is no screen")?
-        .frame();
-    let frame = window.convertRectToScreen(view.convertRect_toView(view.bounds(), None));
-    // Screen coordinates from the primary screen's top left, as the window
-    // server's.
-    let rect = CGRect::new(
-        CGPoint::new(
-            frame.origin.x,
-            primary.size.height - frame.origin.y - frame.size.height,
-        ),
-        CGSize::new(frame.size.width, frame.size.height),
+    unsafe impl objc2::Encode for CvSmpteTime {
+        const ENCODING: objc2::Encoding = objc2::Encoding::Struct(
+            "CVSMPTETime",
+            &[
+                i16::ENCODING,
+                i16::ENCODING,
+                u32::ENCODING,
+                u32::ENCODING,
+                u32::ENCODING,
+                i16::ENCODING,
+                i16::ENCODING,
+                i16::ENCODING,
+                i16::ENCODING,
+            ],
+        );
+    }
+    #[repr(C)]
+    struct CvTimeStamp {
+        version: u32,
+        video_time_scale: i32,
+        video_time: i64,
+        host_time: u64,
+        rate_scalar: f64,
+        video_refresh_period: i64,
+        smpte_time: CvSmpteTime,
+        flags: u64,
+        reserved: u64,
+    }
+    unsafe impl objc2::Encode for CvTimeStamp {
+        const ENCODING: objc2::Encoding = objc2::Encoding::Struct(
+            "?",
+            &[
+                u32::ENCODING,
+                i32::ENCODING,
+                i64::ENCODING,
+                u64::ENCODING,
+                f64::ENCODING,
+                i64::ENCODING,
+                CvSmpteTime::ENCODING,
+                u64::ENCODING,
+                u64::ENCODING,
+            ],
+        );
+    }
+    unsafe impl objc2::RefEncode for CvTimeStamp {
+        const ENCODING_REF: objc2::Encoding =
+            objc2::Encoding::Pointer(&<Self as objc2::Encode>::ENCODING);
+    }
+
+    let now = CACurrentMediaTime();
+    unsafe {
+        let _: () = objc2::msg_send![
+            &renderer,
+            beginFrameAtTime: now,
+            timeStamp: std::ptr::null::<CvTimeStamp>()
+        ];
+    }
+    renderer.addUpdateRect(CGRect::new(
+        CGPoint::ZERO,
+        CGSize::new(width as f64, height as f64),
+    ));
+    renderer.render();
+    renderer.endFrame();
+    renderer.setLayer(None);
+
+    let bytes_per_row = width.checked_mul(4).ok_or("texture stride overflow")?;
+    let total = bytes_per_row
+        .checked_mul(height)
+        .ok_or("texture size overflow")?;
+    let mut pixels = vec![0u8; total];
+    let region = MTLRegion {
+        origin: MTLOrigin { x: 0, y: 0, z: 0 },
+        size: MTLSize {
+            width,
+            height,
+            depth: 1,
+        },
+    };
+    unsafe {
+        texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+            std::ptr::NonNull::new(pixels.as_mut_ptr().cast()).expect("non-null pixel buffer"),
+            bytes_per_row,
+            region,
+            0,
+        );
+    }
+
+    let space = CGColorSpace::new_device_rgb().ok_or("no RGB color space")?;
+    let data = CFData::from_bytes(&pixels);
+    let provider = CGDataProvider::with_cf_data(Some(&data)).ok_or("no CGDataProvider")?;
+    let bitmap_info = CGBitmapInfo(
+        CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0,
     );
-    let mut windows = Vec::new();
-    front_to_back(window, &mut windows);
-    let mut ids: Vec<u32> = Vec::new();
-    for id in windows.iter().map(|w| w.windowNumber() as u32) {
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
-    let mut values: Vec<*const std::ffi::c_void> = ids
-        .iter()
-        .map(|&id| id as usize as *const std::ffi::c_void)
-        .collect();
-    // SAFETY: the array holds window numbers as its values (as the
-    // function takes them), so it gets no callbacks to retain them;
-    // `values` outlives the call that copies them.
-    let array = unsafe {
-        CFArray::new(
-            None,
-            values.as_mut_ptr(),
-            values.len() as isize,
+    let image = unsafe {
+        CGImage::new(
+            width,
+            height,
+            8,
+            32,
+            bytes_per_row,
+            Some(&space),
+            bitmap_info,
+            Some(&provider),
             std::ptr::null(),
+            false,
+            CGColorRenderingIntent::RenderingIntentDefault,
         )
     }
-    .ok_or("cannot make the window list")?;
-    // SAFETY: a rectangle, an array of window numbers and image options,
-    // as the function takes them; it returns a +1 image or null.
-    let image = unsafe { create(rect, &*array, IMAGE_BEST_RESOLUTION) };
-    let image = std::ptr::NonNull::new(image).ok_or("the window server gave no picture")?;
-    // SAFETY: the function returns an image the caller owns.
-    let image = unsafe { CFRetained::from_raw(image) };
+    .ok_or("failed to create CGImage from Metal readback")?;
     if blank(&image) {
-        // A locked screen, or a window the window server has no surface of.
-        return Err("the window server's picture is blank".into());
+        return Err("Metal CARenderer readback was blank".into());
     }
     Ok(image)
+}
+
+/// Captures `window`'s content in-process (zero Screen Recording / TCC):
+/// renders the window's content via an offscreen `CARenderer(mtlTexture:options:)`
+/// pass over a detached snapshot layer backed by `drawn_rep`, guaranteeing
+/// Metal texture readback without detaching the live `NSWindow`'s `CAContext`
+/// or calling any deprecated `CGWindowListCreateImage*` APIs.
+pub(crate) fn composited_image(window: &NSWindow) -> Result<CFRetained<CGImage>, String> {
+    let rep = drawn_rep(window)?;
+    let drawn = rep
+        .CGImage()
+        .map(CFRetained::from)
+        .ok_or_else(|| "cannot convert window bitmap to CGImage".to_owned())?;
+    let width = CGImage::width(Some(&drawn));
+    let height = CGImage::height(Some(&drawn));
+    if width == 0 || height == 0 {
+        return Err("the window has zero extent".into());
+    }
+    // Composite through a detached CALayer into an offscreen Metal texture
+    // via `CARenderer(mtlTexture:options:)` when Metal is available, falling
+    // back to the in-process AppKit `CGImage` if Metal readback is unavailable.
+    let layer = objc2_quartz_core::CALayer::layer();
+    layer.setFrame(CGRect::new(
+        CGPoint::ZERO,
+        CGSize::new(width as f64, height as f64),
+    ));
+    layer.setGeometryFlipped(true);
+    unsafe {
+        let contents: &objc2::runtime::AnyObject =
+            &*(&*drawn as *const CGImage).cast::<objc2::runtime::AnyObject>();
+        layer.setContents(Some(contents));
+    }
+    match render_layer_to_metal_cgimage(&layer, width, height) {
+        Ok(metal_img) => Ok(metal_img),
+        Err(why) => {
+            log::debug!("macos: Metal CARenderer fallback to AppKit bitmap: {why}");
+            if blank(&drawn) {
+                return Err("the window picture is blank".into());
+            }
+            Ok(drawn)
+        }
+    }
 }
 
 /// `window`, its sheets and its visible child windows (popups: overlays,

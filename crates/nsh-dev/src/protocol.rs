@@ -93,6 +93,261 @@ impl DevExtension {
     }
 }
 
+/// Closed execution fidelity tier for `nsh test` (`--mode headless|offscreen|live`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionFidelity {
+    /// In-process headless engine with structural wireframes and Silent Oracles.
+    #[default]
+    Headless,
+    /// In-process offscreen native render-target capture with zero focus steal.
+    OffscreenNative,
+    /// Live visible native window E2E execution.
+    LiveE2e,
+}
+
+/// Closed taxonomy of typed test step and assertion failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestErrorKind {
+    /// No view or menu item matched the selector.
+    NotFound,
+    /// The matched view, scroll view, or menu item is disabled.
+    Disabled,
+    /// Another view or system bar covers the target view.
+    Covered,
+    /// A wait or first-render deadline elapsed.
+    TimedOut,
+    /// `back()` found nothing to navigate back from.
+    NoBack,
+    /// The option or step is not supported by the active target capabilities.
+    Unsupported,
+    /// The application threw an uncaught exception or stopped unexpectedly.
+    AppUncaught,
+    /// An `expect(...)` assertion did not hold.
+    AssertionFailed,
+}
+
+impl TestErrorKind {
+    /// Stable JS `error.code` for step failures (`None` for uncaught app errors
+    /// and plain assertion failures that do not carry an `ERR_NSH_TEST_*` code).
+    pub const fn code(self) -> Option<&'static str> {
+        match self {
+            Self::NotFound => Some("ERR_NSH_TEST_NOT_FOUND"),
+            Self::Disabled => Some("ERR_NSH_TEST_DISABLED"),
+            Self::Covered => Some("ERR_NSH_TEST_COVERED"),
+            Self::TimedOut => Some("ETIMEDOUT"),
+            Self::NoBack => Some("ERR_NSH_TEST_NO_BACK"),
+            Self::Unsupported => Some("ERR_NSH_TEST_UNSUPPORTED"),
+            Self::AppUncaught | Self::AssertionFailed => None,
+        }
+    }
+
+    /// Stable snake_case identifier used in `FailurePacket.errorKind`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotFound => "not_found",
+            Self::Disabled => "disabled",
+            Self::Covered => "covered",
+            Self::TimedOut => "timed_out",
+            Self::NoBack => "no_back",
+            Self::Unsupported => "unsupported",
+            Self::AppUncaught => "app_uncaught",
+            Self::AssertionFailed => "assertion_failed",
+        }
+    }
+}
+
+/// Negotiated test capabilities advertised by a host in [`ClientMessage::Hello`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TargetCapabilities {
+    /// Platform has a pointer/mouse (`hover`, `rightClick`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mouse: bool,
+    /// Platform supports mouse hover events.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hover: bool,
+    /// Platform supports mouse wheel events (`app.wheel`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wheel: bool,
+    /// Platform supports auxiliary mouse button presses (`middle`/`back`/`forward`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub press_button: bool,
+    /// Platform supports holding modifier keys across pointer actions (`keyboard.down`/`up`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_keys: bool,
+    /// Platform supports split `dragAndHold` + `drop`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drag_and_hold: bool,
+    /// Platform supports dropping file URIs (`app.dropFiles`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drop_files: bool,
+    /// Platform supports IME composition (`app.compose`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compose: bool,
+    /// Platform supports structured clipboard paste (`app.paste`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paste: bool,
+    /// Platform supports browser history `forward()`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward: bool,
+    /// Platform supports pausing/resuming a manual clock (`clock.pause`/`resume`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clock_pause: bool,
+    /// Platform exposes engine `workCounts()`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work_counts: bool,
+    /// Platform supports non-focus-stealing offscreen native pixel capture.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offscreen_capture: bool,
+    /// Platform honors explicit viewport width/height sizing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sized_viewport: bool,
+    /// Platform supports multiple application windows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multi_window: bool,
+}
+
+impl TargetCapabilities {
+    /// Full capability set supported by the in-process headless driver.
+    pub const fn headless() -> Self {
+        Self {
+            mouse: true,
+            hover: true,
+            wheel: true,
+            press_button: true,
+            hold_keys: true,
+            drag_and_hold: true,
+            drop_files: true,
+            compose: true,
+            paste: true,
+            forward: false,
+            clock_pause: true,
+            work_counts: true,
+            offscreen_capture: false,
+            sized_viewport: true,
+            multi_window: true,
+        }
+    }
+
+    /// Standard desktop host capability set (macOS, Windows, Linux).
+    pub const fn desktop() -> Self {
+        Self {
+            mouse: true,
+            hover: true,
+            wheel: true,
+            press_button: true,
+            hold_keys: true,
+            drag_and_hold: true,
+            drop_files: true,
+            compose: true,
+            paste: true,
+            forward: false,
+            clock_pause: true,
+            work_counts: true,
+            offscreen_capture: true,
+            sized_viewport: true,
+            multi_window: true,
+        }
+    }
+
+    /// Web browser target capability set.
+    pub const fn web() -> Self {
+        Self {
+            mouse: true,
+            hover: true,
+            wheel: true,
+            press_button: true,
+            hold_keys: true,
+            drag_and_hold: true,
+            drop_files: false,
+            compose: false,
+            paste: true,
+            forward: true,
+            clock_pause: false,
+            work_counts: true,
+            offscreen_capture: true,
+            sized_viewport: true,
+            multi_window: false,
+        }
+    }
+}
+
+/// Severity of a captured [`RuntimeDiagnostic`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticLevel {
+    /// Error severity (`console.error`, `unhandled_rejection`, `uncaught_exception`).
+    Error,
+    /// Warning severity (`console.warn`).
+    Warn,
+}
+
+impl DiagnosticLevel {
+    /// Stable wire string for this severity.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+        }
+    }
+}
+
+/// A structured runtime diagnostic captured from the app's JS VM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeDiagnostic {
+    /// Diagnostic severity (`error` or `warn`).
+    pub level: DiagnosticLevel,
+    /// Diagnostic source (`console.error`, `console.warn`, `unhandled_rejection`, `uncaught_exception`).
+    pub source: String,
+    /// Formatted diagnostic text.
+    pub message: String,
+}
+
+/// Engine work counters serialized for [`TestStep::WorkCounts`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TestWorkCounts {
+    /// Ops applied (`Core::apply`).
+    #[serde(default)]
+    pub ops: u64,
+    /// Commits that changed something.
+    #[serde(default)]
+    pub commits: u64,
+    /// Mount items in those commits' batches.
+    #[serde(default)]
+    pub mount_items: u64,
+    /// Layouts computed rather than taken from cache.
+    #[serde(default)]
+    pub layouts: u64,
+    /// Text measurements computed rather than taken from cache.
+    #[serde(default)]
+    pub text_measures: u64,
+    /// Layouts taken from cache.
+    #[serde(default)]
+    pub layout_cache_hits: u64,
+    /// Text measurements taken from cache.
+    #[serde(default)]
+    pub text_cache_hits: u64,
+    /// Class styles taken from the resolved style cache.
+    #[serde(default)]
+    pub style_cache_hits: u64,
+    /// Class styles resolved on cache miss.
+    #[serde(default)]
+    pub style_cache_misses: u64,
+    /// List cells handed out to bind.
+    #[serde(default)]
+    pub list_binds: u64,
+    /// Texts prepared for typesetting.
+    #[serde(default)]
+    pub text_prepares: u64,
+    /// Final text layouts shared from the measure cache.
+    #[serde(default)]
+    pub text_layout_shared: u64,
+}
+
 /// A build a host runs ([`ClientMessage::Hello`]).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunningBuild {
@@ -147,6 +402,9 @@ pub enum ClientMessage {
         /// each build as it comes.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reload_prompt: bool,
+        /// Negotiated test capabilities advertised by this host's `Native` impl.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capabilities: Option<TargetCapabilities>,
     },
     /// The developer chose to reload a host that asked
     /// ([`ServerMessage::RestartReady`]): the server starts the session
@@ -1244,6 +1502,13 @@ pub enum TestStep {
         /// The app's id for the window (`"main"`: the main window).
         id: String,
     },
+    /// The work counters the app's core recorded since it started
+    /// (`app.workCounts()`): a [`TestWorkCounts`].
+    WorkCounts,
+    /// Captured runtime diagnostics (`console.error`, `console.warn`,
+    /// unhandled promise rejections) since the app started: a list of
+    /// [`RuntimeDiagnostic`]s.
+    Diagnostics,
     /// A question about the host's model of the app or about its views,
     /// from a test agent that runs elsewhere (the web: `nsh` acts through
     /// the browser, the page knows the app).
@@ -1387,6 +1652,10 @@ pub enum SceneQuery {
     /// Whether a native animation runs that ends by itself (not one
     /// looping forever).
     Animating,
+    /// The work counters the app's core recorded since it started.
+    WorkCounts,
+    /// Captured runtime diagnostics from the app's JS VM.
+    Diagnostics,
     /// Where to press to answer the dialog shown: its button `button`, or
     /// outside it (`None`).
     DialogPoint {
@@ -1661,7 +1930,20 @@ pub enum StepOutcome {
     Failed {
         /// Why, with what is on screen.
         message: String,
+        /// Closed typed error classification (`None` for unclassified errors).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<TestErrorKind>,
     },
+}
+
+impl StepOutcome {
+    /// Convenience constructor for [`StepOutcome::Failed`].
+    pub fn failed(message: impl Into<String>, kind: Option<TestErrorKind>) -> Self {
+        Self::Failed {
+            message: message.into(),
+            kind,
+        }
+    }
 }
 
 /// Messages from `nsh test --attach` to the dev server, at [`ATTACH_PATH`].
@@ -1730,6 +2012,9 @@ pub struct AttachHost {
     /// Whether it takes steps ([`ClientMessage::Hello`]'s `attach`).
     #[serde(default)]
     pub steps: bool,
+    /// Negotiated test capabilities reported in [`ClientMessage::Hello`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<TargetCapabilities>,
 }
 
 /// Format of a bundle payload.
@@ -1906,6 +2191,7 @@ mod tests {
             attach: false,
             reload_prompt: false,
             running: None,
+            capabilities: None,
         };
         let text = serde_json::to_string(&hello).unwrap();
         assert!(text.contains(r#""platform":"tizen""#), "{text}");

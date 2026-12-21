@@ -64,6 +64,17 @@ use crate::{
 /// most), so what the app keeps alive shows in a trace.
 const IDLE_MS: u32 = 1200;
 
+/// Execution fidelity mode for `nsh test --mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum TestMode {
+    /// In-process headless NSH engine (default without `--target`).
+    Headless,
+    /// Native platform host rendered offscreen with zero focus steal or TCC.
+    Offscreen,
+    /// Visible foreground platform host.
+    Live,
+}
+
 /// Runs the tests `paths` name, of the app whose entry is `entry`: test files,
 /// the test files in directories (an app's), or a single app entry with the
 /// steps standard input gives.
@@ -91,17 +102,41 @@ pub(crate) fn test(
     web_host: Option<PathBuf>,
     device: Option<&str>,
     display: Option<usize>,
-    foreground: bool,
+    mut foreground: bool,
     idiom: Option<crate::run::DevIdiom>,
-    headless: bool,
+    mode: Option<TestMode>,
+    mut headless: bool,
+    background: bool,
+    failure_dir: Option<PathBuf>,
+    capsule_on_failure: Option<PathBuf>,
     attach: Option<Option<u16>>,
 ) -> anyhow::Result<ExitCode> {
     if paths.is_empty() {
         bail!("at least one path is required");
     }
-    if reporter == Reporter::Json && trace {
-        bail!("--reporter json cannot be combined with --trace (both write to stdout)");
+    match mode {
+        Some(TestMode::Headless) => {
+            if target.is_some() {
+                bail!("--mode headless runs in-process without --target; use --mode offscreen with --target");
+            }
+            headless = false;
+            foreground = false;
+        }
+        Some(TestMode::Offscreen) => {
+            headless = true;
+            foreground = false;
+        }
+        Some(TestMode::Live) => {
+            headless = false;
+            foreground = true;
+        }
+        None => {
+            if background {
+                foreground = false;
+            }
+        }
     }
+    nsh_testing::set_artifact_dirs(failure_dir.clone(), capsule_on_failure.clone());
     if target == Some(crate::run::Target::Android)
         && let Some(id) = crate::package::read_config(entry)?.id
     {
@@ -368,6 +403,7 @@ pub(crate) fn test(
                 bail: remaining_bail,
                 retry,
                 trace,
+                trace_stderr: reporter == Reporter::Json,
                 verbose: ui::verbose(),
                 page_host,
                 coverage_root: tally
@@ -400,7 +436,14 @@ pub(crate) fn test(
                 only_tests: None,
                 bail: bail_limit,
                 retry,
-                trace: trace.then(|| Arc::new(Mutex::new(Box::new(std::io::stdout()) as _))),
+                trace: trace.then(|| {
+                    let writer: Box<dyn std::io::Write + Send> = if reporter == Reporter::Json {
+                        Box::new(std::io::stderr())
+                    } else {
+                        Box::new(std::io::stdout())
+                    };
+                    Arc::new(Mutex::new(writer))
+                }),
                 host,
                 target: host_target,
                 page_host,
@@ -1010,10 +1053,17 @@ fn in_runner(
     announce: bool,
     said: &mut dyn FnMut(Said),
 ) -> anyhow::Result<()> {
-    let mut child = Command::new(runner)
-        .arg(serde_json::to_string(request)?)
+    let mut cmd = Command::new(runner);
+    cmd.arg(serde_json::to_string(request)?)
         .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = nsh_testing::configured_failure_dir() {
+        cmd.env("NSH_TEST_FAILURE_DIR", dir);
+    }
+    if let Some(dir) = nsh_testing::configured_capsule_dir() {
+        cmd.env("NSH_TEST_CAPSULE_DIR", dir);
+    }
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("run {}", runner.display()))?;
     let mut input = child.stdin.take().context("the runner's standard input")?;
@@ -1860,7 +1910,11 @@ test src/lib.rs - App (line 3) ... ok
             None,
             false,
             None,
+            None,
             false,
+            false,
+            None,
+            None,
             None,
         )
         .err();
@@ -2329,7 +2383,11 @@ test("b passes", () => { expect(2).toBe(2); });
             None,
             false,
             None,
+            None,
             false,
+            false,
+            None,
+            None,
             None,
         )
         .unwrap();
@@ -2376,7 +2434,11 @@ test("fails first", () => { expect(1).toBe(1); });
             None,
             false,
             None,
+            None,
             false,
+            false,
+            None,
+            None,
             None,
         )
         .unwrap();
@@ -2407,7 +2469,11 @@ test("fails first", () => { expect(1).toBe(1); });
             None,
             false,
             None,
+            None,
             false,
+            false,
+            None,
+            None,
             None,
         )
         .unwrap();
@@ -2472,10 +2538,25 @@ test("fail {i}", () => {{ throw new Error("boom {i}"); }});
     }
 
     #[test]
-    fn json_reporter_rejects_trace_flag() {
-        let err = test(
-            &[PathBuf::from("App.test.ts")],
-            Path::new("App.tsx"),
+    fn json_reporter_allows_trace_flag_on_stderr() {
+        let root = std::env::temp_dir().join(format!("nsh-test-json-trace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("nsh.json"), "{}").unwrap();
+        std::fs::write(root.join("App.tsx"), "export {};\n").unwrap();
+        let file = root.join("Trace.test.ts");
+        std::fs::write(
+            &file,
+            r#"import { expect, test } from "nsh/test";
+test("json with trace succeeds", () => {
+  expect(1 + 1).toBe(2);
+});
+"#,
+        )
+        .unwrap();
+        let code = test(
+            &[file],
+            &root.join("App.tsx"),
             Vec::new(),
             false,
             None,
@@ -2495,14 +2576,16 @@ test("fail {i}", () => {{ throw new Error("boom {i}"); }});
             None,
             false,
             None,
+            Some(TestMode::Headless),
+            false,
             false,
             None,
+            None,
+            None,
         )
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("--reporter json") && err.to_string().contains("--trace"),
-            "{err}"
-        );
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2633,7 +2716,11 @@ test("axb", () => { throw new Error("should not match literal a.b"); });
             None,
             false,
             None,
+            None,
             false,
+            false,
+            None,
+            None,
             None,
         )
         .unwrap();

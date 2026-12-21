@@ -1,25 +1,191 @@
-//! The failures of steps a test may expect, and their `code`s: the
-//! drivers (headless, a real platform's agent) fail with messages for
-//! people, made here, and `nsh/test` gives the error of each a `code`
-//! ([`code_of`]) a test matches instead of the message, which may change:
+//! The failures of steps a test may expect, and their typed [`TestErrorKind`]
+//! error codes: the drivers (headless, a real platform's agent) return
+//! [`StepError`] carrying a closed [`TestErrorKind`] alongside the human
+//! message, and `nsh/test` attaches the stable `code` directly from
+//! [`TestErrorKind::code`] (zero string-parsing heuristics):
 //! `await expect(app.press("Pay")).rejects.toMatchObject({ code:
 //! "ERR_NSH_TEST_DISABLED" })`.
 
-use std::time::Duration;
+use std::{fmt, time::Duration};
+
+pub(crate) use nsh_dev::protocol::TestErrorKind;
+
+/// Typed step failure carrying a closed [`TestErrorKind`] (when the failure
+/// corresponds to a stable error code) alongside the human-readable message and
+/// optional selector/covering metadata for Failure Packet generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepError {
+    /// Closed failure classification, or `None` for uncategorized/generic errors.
+    pub kind: Option<TestErrorKind>,
+    /// Human-readable error message.
+    pub message: String,
+    /// Selector involved in the failure, when known.
+    pub selector: Option<String>,
+    /// Description/selector of the covering element for [`TestErrorKind::Covered`].
+    pub cover: Option<String>,
+}
+
+impl StepError {
+    /// Creates an uncategorized step error with `message`.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            kind: None,
+            message: message.into(),
+            selector: None,
+            cover: None,
+        }
+    }
+
+    /// Creates a typed step error with `kind` and `message`.
+    pub fn typed(kind: TestErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind: Some(kind),
+            message: message.into(),
+            selector: None,
+            cover: None,
+        }
+    }
+
+    /// Attaches the failing `selector`.
+    #[must_use]
+    pub fn with_selector(mut self, selector: impl Into<String>) -> Self {
+        self.selector = Some(selector.into());
+        self
+    }
+
+    /// Attaches the covering view identifier for [`TestErrorKind::Covered`].
+    #[must_use]
+    pub fn with_cover(mut self, cover: impl Into<String>) -> Self {
+        self.cover = Some(cover.into());
+        self
+    }
+
+    /// Appends extra context (e.g. `on screen: [...]`) while preserving `kind`,
+    /// `selector`, and `cover`.
+    #[must_use]
+    pub fn with_context(mut self, suffix: &str) -> Self {
+        self.message.push_str(suffix);
+        self
+    }
+
+    /// Returns the stable `ERR_NSH_TEST_*` / `ETIMEDOUT` code for this error.
+    pub fn code(&self) -> Option<&'static str> {
+        self.kind.and_then(TestErrorKind::code)
+    }
+
+    /// Convenience constructor for [`TestErrorKind::NotFound`].
+    pub fn not_found_err(what: &str, selector: impl fmt::Display) -> Self {
+        let sel = selector.to_string();
+        let msg = not_found(what, &sel);
+        Self::typed(TestErrorKind::NotFound, msg).with_selector(sel)
+    }
+
+    /// Convenience constructor for [`TestErrorKind::Disabled`].
+    pub fn disabled_err(selector: impl fmt::Display, what: &str) -> Self {
+        let sel = selector.to_string();
+        let msg = disabled(&sel, what);
+        Self::typed(TestErrorKind::Disabled, msg).with_selector(sel)
+    }
+
+    /// Convenience constructor for [`TestErrorKind::Covered`].
+    pub fn covered_err(selector: impl fmt::Display, cover: impl Into<String>) -> Self {
+        let sel = selector.to_string();
+        let cover_str = cover.into();
+        let msg = covered(&sel, &cover_str);
+        Self::typed(TestErrorKind::Covered, msg)
+            .with_selector(sel)
+            .with_cover(cover_str)
+    }
+
+    /// Convenience constructor for [`TestErrorKind::TimedOut`].
+    pub fn timed_out_err(message: impl Into<String>) -> Self {
+        Self::typed(TestErrorKind::TimedOut, message)
+    }
+
+    /// Convenience constructor for [`TestErrorKind::NoBack`].
+    pub fn no_back_err(message: impl Into<String>) -> Self {
+        Self::typed(TestErrorKind::NoBack, message)
+    }
+
+    /// Convenience constructor for [`TestErrorKind::Unsupported`].
+    pub fn unsupported_err(message: impl Into<String>) -> Self {
+        Self::typed(TestErrorKind::Unsupported, message)
+    }
+
+    /// Convenience constructor for a capability not advertised by the target.
+    pub fn unsupported_capability(what: &str, capability: &str) -> Self {
+        Self::typed(
+            TestErrorKind::Unsupported,
+            unsupported_here(
+                what,
+                &format!("the active target does not advertise capability `{capability}`"),
+            ),
+        )
+    }
+
+    /// Convenience constructor for [`TestErrorKind::AppUncaught`].
+    pub fn app_uncaught_err(message: impl Into<String>) -> Self {
+        Self::typed(TestErrorKind::AppUncaught, message)
+    }
+
+    /// Converts this error into a JS `Error` carrying its stable `code`,
+    /// `errorKind`, and optional `selector`/`cover` properties.
+    #[cfg(feature = "js")]
+    pub(crate) fn into_js_error(self) -> nsh_core::element::JsError {
+        let mut err = nsh_core::element::JsError::Error(self.message);
+        if let Some(kind) = self.kind {
+            if let Some(code) = kind.code() {
+                err = err.with_code(code);
+            }
+            err = err.with("errorKind", kind.as_str());
+        }
+        if let Some(selector) = self.selector {
+            err = err.with("selector", selector);
+        }
+        if let Some(cover) = self.cover {
+            err = err.with("cover", cover);
+        }
+        err
+    }
+}
+
+impl fmt::Display for StepError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StepError {}
+
+impl From<String> for StepError {
+    fn from(message: String) -> Self {
+        Self::new(message)
+    }
+}
+
+impl From<&str> for StepError {
+    fn from(message: &str) -> Self {
+        Self::new(message)
+    }
+}
 
 /// No view on screen matches the selector (a menu has no such item).
 #[cfg(feature = "js")]
+#[allow(dead_code)]
 pub(crate) const NOT_FOUND: &str = "ERR_NSH_TEST_NOT_FOUND";
 /// The view the selector names is disabled (a scroll view the user cannot
 /// scroll, a disabled menu item).
 #[cfg(feature = "js")]
+#[allow(dead_code)]
 pub(crate) const DISABLED: &str = "ERR_NSH_TEST_DISABLED";
 /// Another view is drawn over the one the selector names and would take
 /// a real press (an overlay over a button).
 #[cfg(feature = "js")]
+#[allow(dead_code)]
 pub(crate) const COVERED: &str = "ERR_NSH_TEST_COVERED";
 /// `back()` found nothing to go back from.
 #[cfg(feature = "js")]
+#[allow(dead_code)]
 pub(crate) const NO_BACK: &str = "ERR_NSH_TEST_NO_BACK";
 /// A wait ran out of time (`waitFor`, `waitUntil`, the app's first
 /// render).
@@ -30,6 +196,7 @@ pub(crate) const TIMED_OUT: &str = nsh_core::element::codes::TIMED_OUT;
 /// device, the embedding app's handlers), or a step it cannot take
 /// (`forward` off the web).
 #[cfg(feature = "js")]
+#[allow(dead_code)]
 pub(crate) const UNSUPPORTED: &str = "ERR_NSH_TEST_UNSUPPORTED";
 
 /// No `what` (`"view"`, `"pressable view"`, `"input"`, ...) matches
@@ -250,102 +417,37 @@ pub(crate) fn more(chars: usize, texts: usize) -> String {
     }
 }
 
-/// The `code` of a step's failure `message`, made by this module's
-/// functions (with what is on screen after them); `None` for any other
-/// failure (the app threw, a selector that does not parse, ...).
-#[cfg(feature = "js")]
-pub(crate) fn code_of(message: &str) -> Option<&'static str> {
-    // Each form starts in a way no other failure does: an app's error
-    // reads "the app threw: ...", so its text never decides.
-    let quoted = message.starts_with('`');
-    if message.starts_with("no ") && message.contains(" matches `")
-        || message.starts_with("the menu has no item ")
-    {
-        Some(NOT_FOUND)
-    } else if quoted
-        && (message.contains("` is disabled") || message.contains("` does not scroll: "))
-        || (message.starts_with("the menu item ") || message.starts_with("the submenu "))
-            && message.ends_with(" is disabled")
-    {
-        Some(DISABLED)
-    } else if quoted && message.contains("` is covered: ") {
-        Some(COVERED)
-    } else if quoted && message.contains(" never happened in ")
-        || message.starts_with("the app rendered nothing in ")
-    {
-        Some(TIMED_OUT)
-    } else if message.starts_with(NOTHING_TO_GO_BACK_FROM) {
-        Some(NO_BACK)
-    } else if message.starts_with("open(")
-        && (message.contains("` is unsupported on --target ")
-            || message.contains("` is unsupported with --attach: "))
-        || quoted && message.contains("` is unsupported here: ")
-    {
-        Some(UNSUPPORTED)
-    } else {
-        None
-    }
-}
-
-#[cfg(all(test, feature = "js"))]
-mod tests {
+#[cfg(test)]
+mod step_error_tests {
     use super::*;
 
     #[test]
-    fn each_failure_says_its_code() {
-        let on_screen = "; on screen: [\"Pay\"]";
-        let cases = [
-            (
-                not_found("pressable view", "Pay") + on_screen,
-                Some(NOT_FOUND),
-            ),
-            (not_found("span", "id:x"), Some(NOT_FOUND)),
-            (no_menu_item("Paste"), Some(NOT_FOUND)),
-            (
-                disabled("Pay", "pressable view") + on_screen,
-                Some(DISABLED),
-            ),
-            (disabled("id:list", "scroll view"), Some(DISABLED)),
-            (menu_disabled("Paste", false), Some(DISABLED)),
-            (covered("Save", "the view `Overlay`"), Some(COVERED)),
-            (menu_disabled("Share", true), Some(DISABLED)),
-            (
-                never_happened("`Saved` showing", Duration::from_millis(5)) + on_screen,
-                Some(TIMED_OUT),
-            ),
-            (rendered_nothing(Duration::from_secs(30)), Some(TIMED_OUT)),
-            (
-                format!("{NOTHING_TO_GO_BACK_FROM}{on_screen}"),
-                Some(NO_BACK),
-            ),
-            (
-                unsupported(
-                    "./App.tsx",
-                    "width",
-                    "ios",
-                    "the device's screen has its own size",
-                ),
-                Some(UNSUPPORTED),
-            ),
-            (web_only("forward"), Some(UNSUPPORTED)),
-            (
-                unsupported_here("keyboard.down", "holding keys runs headless only for now"),
-                Some(UNSUPPORTED),
-            ),
-            (
-                crate::driver::headless_only("setLifecycle"),
-                Some(UNSUPPORTED),
-            ),
-            ("open(\"./App.tsx\"): the engine did not start".into(), None),
-            ("`Pay` matches 2 pressable views".into(), None),
-            (
-                "the app threw: no view matches `x` is disabled".into(),
-                None,
-            ),
-        ];
-        for (message, code) in cases {
-            assert_eq!(code_of(&message), code, "{message}");
-        }
+    fn typed_step_errors_carry_closed_error_codes() {
+        assert_eq!(
+            StepError::not_found_err("pressable view", "Pay").code(),
+            Some("ERR_NSH_TEST_NOT_FOUND")
+        );
+        assert_eq!(
+            StepError::disabled_err("Pay", "pressable view").code(),
+            Some("ERR_NSH_TEST_DISABLED")
+        );
+        assert_eq!(
+            StepError::covered_err("Save", "the view `Overlay`").code(),
+            Some("ERR_NSH_TEST_COVERED")
+        );
+        assert_eq!(
+            StepError::timed_out_err("timeout").code(),
+            Some(nsh_core::element::codes::TIMED_OUT)
+        );
+        assert_eq!(
+            StepError::no_back_err(NOTHING_TO_GO_BACK_FROM).code(),
+            Some("ERR_NSH_TEST_NO_BACK")
+        );
+        assert_eq!(
+            StepError::unsupported_capability("wheel", "wheel").code(),
+            Some("ERR_NSH_TEST_UNSUPPORTED")
+        );
+        assert_eq!(StepError::new("generic failure").code(), None);
     }
 }
 

@@ -418,6 +418,10 @@ impl Native for WindowsNative {
             .unwrap_or_else(|| Err(self.gone()))
     }
 
+    fn capabilities(&self) -> nsh_dev::protocol::TargetCapabilities {
+        nsh_dev::protocol::TargetCapabilities::desktop()
+    }
+
     fn mouse(&self) -> bool {
         true
     }
