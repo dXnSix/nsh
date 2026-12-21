@@ -252,7 +252,8 @@ pub fn read_capsule(path: &Path) -> Result<LoadedCapsule, String> {
         }
     }
 
-    let manifest_bytes = manifest_bytes.ok_or_else(|| "capsule missing manifest.json".to_owned())?;
+    let manifest_bytes =
+        manifest_bytes.ok_or_else(|| "capsule missing manifest.json".to_owned())?;
     let manifest: ReplayCapsuleManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| format!("invalid manifest.json: {e}"))?;
 

@@ -9,10 +9,8 @@ use nsh_testing::{
 
 #[test]
 fn capsule_roundtrip_verifies_hashes_and_detects_tampering() {
-    let dir = std::env::temp_dir().join(format!(
-        "nsh-testing-req07-capsule-{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("nsh-testing-req07-capsule-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 

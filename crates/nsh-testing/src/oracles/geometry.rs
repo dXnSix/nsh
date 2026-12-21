@@ -30,8 +30,8 @@ pub fn evaluate(
         let selector = node_selector(node);
 
         // 1. Zero-size interactive or explicitly test-ID-tagged leaf controls.
-        let is_interactive =
-            matches!(node.kind, ViewKind::Input) || (node.test_id.is_some() && node.scroll.is_none());
+        let is_interactive = matches!(node.kind, ViewKind::Input)
+            || (node.test_id.is_some() && node.scroll.is_none());
         if is_interactive && (w <= 0.0 || h <= 0.0) {
             out.push(advisory_warning(
                 WarningCategory::Geometry,
@@ -67,26 +67,33 @@ pub fn evaluate(
         }
 
         // 3. Text overflowing a clipping ancestor.
-        if node.kind == ViewKind::Text && w > 0.0 && h > 0.0 {
-            if let Some(clipper) = nearest_clipping_ancestor(node, &by_id) {
-                let cx = clipper.bounds.origin.x.0;
-                let cy = clipper.bounds.origin.y.0;
-                let cw = clipper.bounds.size.width.0;
-                let ch = clipper.bounds.size.height.0;
-                if x < cx - 0.5 || y < cy - 0.5 || x + w > cx + cw + 0.5 || y + h > cy + ch + 0.5 {
-                    out.push(advisory_warning(
-                        WarningCategory::Geometry,
-                        "geometry.clipped_text",
-                        format!("text `{selector}` overflows its clipping ancestor `view:{}`", clipper.id),
-                        target_path,
-                        Some(&selector),
-                        json!({
-                            "textFrame": { "x": x, "y": y, "width": w, "height": h },
-                            "clipFrame": { "x": cx, "y": cy, "width": cw, "height": ch }
-                        }),
-                        Some("Allow text wrapping, ellipsis truncation, or widen the clipping container."),
-                    ));
-                }
+        if node.kind == ViewKind::Text
+            && w > 0.0
+            && h > 0.0
+            && let Some(clipper) = nearest_clipping_ancestor(node, &by_id)
+        {
+            let cx = clipper.bounds.origin.x.0;
+            let cy = clipper.bounds.origin.y.0;
+            let cw = clipper.bounds.size.width.0;
+            let ch = clipper.bounds.size.height.0;
+            if x < cx - 0.5 || y < cy - 0.5 || x + w > cx + cw + 0.5 || y + h > cy + ch + 0.5 {
+                out.push(advisory_warning(
+                    WarningCategory::Geometry,
+                    "geometry.clipped_text",
+                    format!(
+                        "text `{selector}` overflows its clipping ancestor `view:{}`",
+                        clipper.id
+                    ),
+                    target_path,
+                    Some(&selector),
+                    json!({
+                        "textFrame": { "x": x, "y": y, "width": w, "height": h },
+                        "clipFrame": { "x": cx, "y": cy, "width": cw, "height": ch }
+                    }),
+                    Some(
+                        "Allow text wrapping, ellipsis truncation, or widen the clipping container.",
+                    ),
+                ));
             }
         }
 

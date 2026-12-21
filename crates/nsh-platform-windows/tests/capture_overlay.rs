@@ -31,9 +31,9 @@ fn bgra_overlay_preserves_distinct_red_green_blue_channels() {
 #[test]
 fn semi_transparent_blue_over_red_blends_without_channel_swap_and_clips_bounds() {
     // 2x2 opaque red base: RGBA [255, 0, 0, 255].
-    let mut base = vec![255, 0, 0, 255].repeat(4);
+    let mut base = [255, 0, 0, 255].repeat(4);
     // 2x2 premultiplied BGRA overlay: ~50% alpha pure blue -> [B=128, G=0, R=0, A=128].
-    let overlay_bgra = vec![128, 0, 0, 128].repeat(4);
+    let overlay_bgra = [128, 0, 0, 128].repeat(4);
 
     // Offset by (1, 1) so only bottom-right pixel (1, 1) overlaps and out-of-bounds is clipped.
     compose_bgra_over_rgba(&mut base, 2, 2, &overlay_bgra, 2, 2, 1, 1);

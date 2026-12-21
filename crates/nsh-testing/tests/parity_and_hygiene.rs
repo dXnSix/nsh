@@ -106,7 +106,10 @@ impl Native for RecordingNative {
         Ok(())
     }
     fn press_button(&self, at: Point<Points>, button: MouseButton) -> Result<(), String> {
-        self.record(format!("press_button:{button:?}:{:.0},{:.0}", at.x.0, at.y.0));
+        self.record(format!(
+            "press_button:{button:?}:{:.0},{:.0}",
+            at.x.0, at.y.0
+        ));
         Ok(())
     }
     fn type_text(&self, _: &str) {}
@@ -140,10 +143,14 @@ fn agent_routes_desktop_parity_steps_and_diagnostics() {
     let model = Arc::new(Model::default());
     let mut events = EventMask::default();
     events.set(EventKind::Press, true);
-    let mut props1 = ViewProps::default();
-    props1.test_id = Some("source".into());
-    let mut props2 = ViewProps::default();
-    props2.test_id = Some("target".into());
+    let props1 = ViewProps {
+        test_id: Some("source".into()),
+        ..Default::default()
+    };
+    let props2 = ViewProps {
+        test_id: Some("target".into()),
+        ..Default::default()
+    };
     model.apply(&MountBatch {
         items: vec![
             MountItem::Create {
@@ -229,7 +236,10 @@ fn agent_routes_desktop_parity_steps_and_diagnostics() {
         }),
         StepOutcome::Done { .. }
     ));
-    assert!(matches!(agent.take(TestStep::Drop), StepOutcome::Done { .. }));
+    assert!(matches!(
+        agent.take(TestStep::Drop),
+        StepOutcome::Done { .. }
+    ));
     assert!(matches!(
         agent.take(TestStep::HoldKeys {
             keys: "shift".into(),
@@ -275,10 +285,8 @@ fn agent_routes_desktop_parity_steps_and_diagnostics() {
 
 #[test]
 fn headless_captures_work_counts_and_runtime_diagnostics() {
-    let dir = std::env::temp_dir().join(format!(
-        "nsh-testing-req05-hygiene-{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("nsh-testing-req05-hygiene-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("nsh.json"), "{}").unwrap();
@@ -350,7 +358,11 @@ test("workCounts increments and failure collects runtime diagnostics", async () 
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].status, TestStatus::Failed);
     let failure = results[0].failure.as_ref().expect("failure");
-    let sources: Vec<&str> = failure.diagnostics.iter().map(|d| d.source.as_str()).collect();
+    let sources: Vec<&str> = failure
+        .diagnostics
+        .iter()
+        .map(|d| d.source.as_str())
+        .collect();
     assert!(
         sources.contains(&"console.warn"),
         "expected console.warn in {sources:?} (failure: {})",

@@ -5,6 +5,7 @@
 /// Composites `over_bgra` (`pw × ph` pixels of premultiplied BGRA) over `rgba`
 /// (`w × h` pixels of straight RGBA rows), placing `over_bgra`'s top-left at
 /// `(dx, dy)` in `rgba`. Pixels outside `rgba` are clipped.
+#[allow(clippy::too_many_arguments)]
 pub fn compose_bgra_over_rgba(
     rgba: &mut [u8],
     w: u32,

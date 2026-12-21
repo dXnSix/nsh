@@ -323,7 +323,7 @@ impl Testing {
         let opening = blocking(move || session.open(&entry, launch));
         let (app, storage, requests) = serve(server.as_ref(), opening)
             .await
-            .map_err(|e| JsError::Error(e))?
+            .map_err(JsError::Error)?
             .map_err(|e| JsError::Error(e.to_string()))?
             .map_err(step_error)?;
         Ok(App {
@@ -1374,7 +1374,11 @@ impl JsValue for DragTo {
 
 impl DragTo {
     /// How far the pointer moves from the middle of what `from` names.
-    fn resolve(self, app: &mut dyn Driver, from: &str) -> Result<Point<Points>, failure::StepError> {
+    fn resolve(
+        self,
+        app: &mut dyn Driver,
+        from: &str,
+    ) -> Result<Point<Points>, failure::StepError> {
         let target = match self {
             Self::By(by) => return Ok(nsh_core::geometry::point(by.x, by.y)),
             Self::Onto(target) => target,
@@ -2675,7 +2679,10 @@ impl AppWindow {
     /// current directory, on this machine) when given. A real platform's
     /// (`nsh test --target`), which draws the window; a headless run draws
     /// nothing. Rejects when the window is not open.
-    pub async fn screenshot(this: Instance<Self>, path: Option<String>) -> Result<Vec<u8>, JsError> {
+    pub async fn screenshot(
+        this: Instance<Self>,
+        path: Option<String>,
+    ) -> Result<Vec<u8>, JsError> {
         let (app, id) = this.with(|w| (w.steps.app.clone(), w.id.clone()));
         let bytes = on_app(&app, move |a| a.window_screenshot(&id))
             .await
@@ -3429,11 +3436,12 @@ impl App {
     /// (relative to the current directory, on this machine) when given: a
     /// real platform's (`nsh test --target`), which draws the app; a
     /// headless run draws nothing.
-    pub async fn screenshot(this: Instance<Self>, path: Option<String>) -> Result<Vec<u8>, JsError> {
+    pub async fn screenshot(
+        this: Instance<Self>,
+        path: Option<String>,
+    ) -> Result<Vec<u8>, JsError> {
         let app = this.with(|a| a.steps.app.clone());
-        let bytes = on_app(&app, |a| a.screenshot())
-            .await
-            .map_err(step_error)?;
+        let bytes = on_app(&app, |a| a.screenshot()).await.map_err(step_error)?;
         if let Some(path) = path {
             save_screenshot(path, bytes.clone())
                 .await

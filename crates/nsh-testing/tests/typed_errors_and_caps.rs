@@ -33,7 +33,11 @@ fn test_error_kind_roundtrips_and_maps_stable_codes() {
             Some("ERR_NSH_TEST_COVERED"),
         ),
         (TestErrorKind::TimedOut, "timed_out", Some("ETIMEDOUT")),
-        (TestErrorKind::NoBack, "no_back", Some("ERR_NSH_TEST_NO_BACK")),
+        (
+            TestErrorKind::NoBack,
+            "no_back",
+            Some("ERR_NSH_TEST_NO_BACK"),
+        ),
         (
             TestErrorKind::Unsupported,
             "unsupported",
@@ -262,5 +266,9 @@ fn agent_missing_view_returns_typed_not_found_and_preserves_capabilities() {
         }
         other => panic!("expected Failed(NotFound), got {other:?}"),
     }
-    let _ = (HostOptions::default(), HostTarget::default(), Mutex::new(()));
+    let _ = (
+        HostOptions::default(),
+        HostTarget::default(),
+        Mutex::new(()),
+    );
 }

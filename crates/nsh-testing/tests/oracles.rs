@@ -36,10 +36,8 @@ fn box_node(
 
 #[test]
 fn silent_oracles_detect_all_four_categories_with_deterministic_fingerprints() {
-    let dir = std::env::temp_dir().join(format!(
-        "nsh-testing-req07-oracles-{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("nsh-testing-req07-oracles-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let jsonl = dir.join("warnings.jsonl");
@@ -49,9 +47,33 @@ fn silent_oracles_detect_all_four_categories_with_deterministic_fingerprints() {
         box_node(0, ViewKind::View, Some("root"), 0.0, 0.0, 390.0, 844.0),
         box_node(1, ViewKind::View, Some("dup-id"), 10.0, 10.0, 100.0, 40.0),
         box_node(2, ViewKind::View, Some("dup-id"), 30.0, 20.0, 100.0, 40.0),
-        box_node(3, ViewKind::Input, Some("zero-input"), 10.0, 100.0, 0.0, 0.0),
-        box_node(4, ViewKind::View, Some("offscreen-btn"), 500.0, 100.0, 80.0, 32.0),
-        box_node(5, ViewKind::Input, Some("tiny-input"), 10.0, 160.0, 16.0, 16.0),
+        box_node(
+            3,
+            ViewKind::Input,
+            Some("zero-input"),
+            10.0,
+            100.0,
+            0.0,
+            0.0,
+        ),
+        box_node(
+            4,
+            ViewKind::View,
+            Some("offscreen-btn"),
+            500.0,
+            100.0,
+            80.0,
+            32.0,
+        ),
+        box_node(
+            5,
+            ViewKind::Input,
+            Some("tiny-input"),
+            10.0,
+            160.0,
+            16.0,
+            16.0,
+        ),
     ];
 
     // 2. A11y: interactive button missing accessible name.
@@ -100,7 +122,10 @@ fn silent_oracles_detect_all_four_categories_with_deterministic_fingerprints() {
 
     // Re-running on identical snapshot deduplicates inside the same runner.
     let dup = runner1.evaluate_settled(&snapshot);
-    assert!(dup.is_empty(), "same runner must deduplicate by fingerprint");
+    assert!(
+        dup.is_empty(),
+        "same runner must deduplicate by fingerprint"
+    );
 
     // Independent runner produces bit-identical SHA-256 fingerprints.
     let mut runner2 = OracleRunner::with_output(None, WarningPolicyMode::Advisory);
@@ -108,11 +133,22 @@ fn silent_oracles_detect_all_four_categories_with_deterministic_fingerprints() {
     let fp1: Vec<&str> = first.iter().map(|w| w.fingerprint.as_str()).collect();
     let fp2: Vec<&str> = second.iter().map(|w| w.fingerprint.as_str()).collect();
     assert_eq!(fp1, fp2, "fingerprints must be deterministic");
-    assert!(fp1.iter().all(|fp| fp.starts_with("sha256:") && fp.len() == 71));
+    assert!(
+        fp1.iter()
+            .all(|fp| fp.starts_with("sha256:") && fp.len() == 71)
+    );
 
     // Verify all 4 categories fired.
-    assert!(first.iter().any(|w| w.category == WarningCategory::Geometry));
-    assert!(first.iter().any(|w| w.category == WarningCategory::Reactivity));
+    assert!(
+        first
+            .iter()
+            .any(|w| w.category == WarningCategory::Geometry)
+    );
+    assert!(
+        first
+            .iter()
+            .any(|w| w.category == WarningCategory::Reactivity)
+    );
     assert!(first.iter().any(|w| w.category == WarningCategory::A11y));
     assert!(first.iter().any(|w| w.category == WarningCategory::Hygiene));
 

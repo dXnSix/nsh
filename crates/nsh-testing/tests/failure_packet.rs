@@ -28,10 +28,28 @@ fn node(id: u32, test_id: Option<&str>, x: f32, y: f32, w: f32, h: f32) -> Layou
 #[test]
 fn failure_packet_bounds_diff_redacts_secrets_and_renders_som_svg() {
     let before: Vec<LayoutNode> = (1..=80)
-        .map(|i| node(i, Some(&format!("item-{i}")), 10.0, (i as f32) * 10.0, 80.0, 20.0))
+        .map(|i| {
+            node(
+                i,
+                Some(&format!("item-{i}")),
+                10.0,
+                (i as f32) * 10.0,
+                80.0,
+                20.0,
+            )
+        })
         .collect();
     let mut after: Vec<LayoutNode> = (1..=80)
-        .map(|i| node(i, Some(&format!("item-{i}")), 12.0, (i as f32) * 10.0, 80.0, 20.0))
+        .map(|i| {
+            node(
+                i,
+                Some(&format!("item-{i}")),
+                12.0,
+                (i as f32) * 10.0,
+                80.0,
+                20.0,
+            )
+        })
         .collect();
     after.push(node(999, Some("submit-button"), 20.0, 300.0, 120.0, 40.0));
     after.push(node(1000, Some("modal-backdrop"), 0.0, 0.0, 390.0, 844.0));
@@ -75,7 +93,10 @@ fn failure_packet_bounds_diff_redacts_secrets_and_renders_som_svg() {
     });
 
     assert!(packet.tree_diff.len() <= MAX_DIFF_NODES);
-    assert!(packet.truncated, "80+ changed nodes must mark truncated=true");
+    assert!(
+        packet.truncated,
+        "80+ changed nodes must mark truncated=true"
+    );
     assert_eq!(packet.error_kind, "covered");
     assert!(
         packet
@@ -92,7 +113,10 @@ fn failure_packet_bounds_diff_redacts_secrets_and_renders_som_svg() {
         "packet exceeded 32 KiB: {} bytes",
         json.len()
     );
-    assert!(!json.contains("supersecretvalue"), "password leaked: {json}");
+    assert!(
+        !json.contains("supersecretvalue"),
+        "password leaked: {json}"
+    );
     assert!(!json.contains("sk-live-secret"), "api key leaked: {json}");
     assert!(!json.contains("eyJhbGciOi"), "JWT leaked: {json}");
     assert!(redact_secrets("Bearer abcdefghijklmnop").contains("[REDACTED]"));

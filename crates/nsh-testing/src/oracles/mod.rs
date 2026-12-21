@@ -252,7 +252,10 @@ impl OracleRunner {
             snapshot.layout_nodes,
             snapshot.target_path,
         ));
-        found.extend(hygiene::evaluate(snapshot.diagnostics, snapshot.target_path));
+        found.extend(hygiene::evaluate(
+            snapshot.diagnostics,
+            snapshot.target_path,
+        ));
 
         let mut fresh = Vec::new();
         for mut warning in found {

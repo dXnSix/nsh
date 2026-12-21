@@ -643,7 +643,7 @@ fn drive(
                     }
                 }
                 report(&result);
-                out.push(result);
+                out.push(*result);
             }
             Ok(Event::Done) => return Ok(out),
             Ok(Event::Error(error)) => match error.kind {
@@ -905,7 +905,7 @@ fn set_files(sets: &[Registry]) -> Vec<(String, PathBuf)> {
 /// What the test file's VM reports.
 enum Event {
     /// A test ended.
-    Result(TestResult),
+    Result(Box<TestResult>),
     /// Every test ended.
     Done,
     /// The VM's error: the test file failed to load, a callback threw.
@@ -1442,7 +1442,7 @@ impl Session {
         let mut layout_nodes = Vec::new();
         let mut accessibility = None;
         let mut work_counts = None;
-        if let Some(app) = apps.iter().rev().next() {
+        if let Some(app) = apps.last() {
             let mut app = app.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(driver) = app.as_mut() {
                 screen = driver.texts().ok();
@@ -1930,23 +1930,23 @@ impl Run {
                 (TestStatus::Failed, Some(*failure))
             }
         };
-        let _ = self.session.events.send(Event::Result(TestResult {
+        let _ = self.session.events.send(Event::Result(Box::new(TestResult {
             name,
             elapsed,
             status,
             failure,
             attempts,
-        }));
+        })));
     }
 
     fn skip(&self, name: String, status: TestStatus) {
-        let _ = self.session.events.send(Event::Result(TestResult {
+        let _ = self.session.events.send(Event::Result(Box::new(TestResult {
             name,
             elapsed: Duration::ZERO,
             status,
             failure: None,
             attempts: 0,
-        }));
+        })));
     }
 }
 
@@ -2203,10 +2203,7 @@ async fn within<T>(time: Duration, starts: &Starts, future: impl Future<Output =
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        failure::UNSUPPORTED,
-        module::Entries,
-    };
+    use crate::{failure::UNSUPPORTED, module::Entries};
 
     fn launch() -> Launch {
         Launch {
@@ -2287,7 +2284,9 @@ mod tests {
         linked.url_scheme = Some("myapp://item/42".into());
         let error = check(&linked, &macos).unwrap_err();
         assert!(
-            error.message.contains("`url` is unsupported on --target macos"),
+            error
+                .message
+                .contains("`url` is unsupported on --target macos"),
             "{error}"
         );
         assert_eq!(error.kind, Some(TestErrorKind::Unsupported));
@@ -2349,7 +2348,10 @@ mod tests {
                 .contains("`platform` is unsupported on --target ios"),
             "{error}"
         );
-        assert!(error.message.contains("the app runs on ios there"), "{error}");
+        assert!(
+            error.message.contains("the app runs on ios there"),
+            "{error}"
+        );
         assert_eq!(error.kind, Some(TestErrorKind::Unsupported));
         assert_eq!(error.code(), Some(UNSUPPORTED));
         assert!(check(&android, &macos).is_err());

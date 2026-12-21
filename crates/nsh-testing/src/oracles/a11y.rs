@@ -14,15 +14,7 @@ use crate::screen::LayoutNode;
 pub const MIN_TARGET_POINTS: f32 = 24.0;
 
 const INTERACTIVE_ROLES: &[&str] = &[
-    "button",
-    "link",
-    "textbox",
-    "checkbox",
-    "switch",
-    "radio",
-    "tab",
-    "menuitem",
-    "combobox",
+    "button", "link", "textbox", "checkbox", "switch", "radio", "tab", "menuitem", "combobox",
     "slider",
 ];
 
