@@ -461,6 +461,7 @@ fn fetch(
         declared: source.size,
         want,
         frames,
+        current_color: None,
         priority,
         progress,
     };
@@ -573,6 +574,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         declared: None,
         want: Want::natural(1.0),
         frames: Frames::First,
+        current_color: None,
         priority: Priority::Prefetch,
         progress: None,
     };
@@ -1901,6 +1903,7 @@ mod tests {
             natural,
             longest,
             frames: Frames::All,
+            current_color: None,
         };
         decode(bytes, &target)
     }
@@ -1911,6 +1914,7 @@ mod tests {
             natural: Some(Natural::Pixels(2, 1)),
             longest: 2,
             frames: Frames::First,
+            current_color: None,
         };
         let picture = from_rgba((2, 1, &[255, 0, 0, 255, 0, 0, 255, 128]), &target).unwrap();
         assert_eq!(picture.natural, Natural::Pixels(2, 1));
@@ -1925,6 +1929,7 @@ mod tests {
             natural: Some(Natural::Pixels(400, 200)),
             longest: 100,
             frames: Frames::First,
+            current_color: None,
         };
         let picture = from_rgba((400, 200, &rgba), &target).unwrap();
         assert_eq!(picture.natural, Natural::Pixels(400, 200));
@@ -2236,6 +2241,7 @@ mod tests {
                 declared: None,
                 want,
                 frames: Frames::All,
+                current_color: None,
                 priority: Priority::Visible,
                 progress: None,
             };

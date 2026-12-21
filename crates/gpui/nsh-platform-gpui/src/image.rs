@@ -327,9 +327,10 @@ fn upright(bytes: &[u8]) -> Option<Natural> {
 }
 
 /// Draws an SVG, its longest side `longest` pixels (premultiplied RGBA),
-/// into one straight BGRA frame.
-fn decode_svg(bytes: &[u8], longest: u32) -> Result<Pixels, String> {
-    let raster = nsh_core::svg::rasterize(bytes, longest.max(1)).map_err(|e| e.to_string())?;
+/// into one straight BGRA frame, applying an optional inherited `currentColor`.
+fn decode_svg(bytes: &[u8], longest: u32, current_color: Option<Color>) -> Result<Pixels, String> {
+    let raster = nsh_core::svg::rasterize_with_color(bytes, longest.max(1), current_color)
+        .map_err(|e| e.to_string())?;
     let mut data = raster.pixels;
     unpremultiply(&mut data);
     swap_red_blue(&mut data);
@@ -348,7 +349,7 @@ fn decode_svg(bytes: &[u8], longest: u32) -> Result<Pixels, String> {
 fn decode(bytes: &[u8], target: &Target) -> Result<Pixels, String> {
     let longest = target.longest;
     if nsh_core::svg::sniff(bytes) {
-        return decode_svg(bytes, longest);
+        return decode_svg(bytes, longest, target.current_color);
     }
     if target.frames == Frames::All
         && let Some(format) = animation::format(bytes)
@@ -517,6 +518,7 @@ pub(crate) fn load_menu_icon(
         &source.at_pixel_ratio(scale),
         nsh_core::desktop::menu_icon::want(scale),
         Frames::First,
+        None,
         Priority::Visible,
         None,
         Box::new(done),
@@ -1017,6 +1019,7 @@ fn fetch(
     source: &ImageSource,
     want: Want,
     frames: Frames,
+    current_color: Option<Color>,
     priority: Priority,
     progress: Option<Progress>,
     done: Done,
@@ -1043,6 +1046,7 @@ fn fetch(
         declared: source.size,
         want,
         frames,
+        current_color,
         priority,
         progress,
     };
@@ -1117,6 +1121,7 @@ pub(crate) fn load_bitmap(
         &source,
         Want::natural(scale.max(1.0)),
         Frames::First,
+        None,
         Priority::Normal,
         None,
         Box::new(done),
@@ -1166,6 +1171,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         declared: None,
         want: Want::natural(1.0),
         frames: Frames::First,
+        current_color: None,
         priority: Priority::Prefetch,
         progress: None,
     };
@@ -1576,9 +1582,10 @@ pub(crate) fn set(
         image.owner = (surface.key(), id);
         let same_source = image.source.as_ref() == source;
         let same_placeholder = image.options.placeholder == options.placeholder;
+        let same_current_color = image.options.current_color == options.current_color;
         image.mode = mode;
         image.options = options.clone();
-        if same_source && same_placeholder {
+        if same_source && same_placeholder && same_current_color {
             drop(s);
             view.changed();
             // A new resize mode may show it larger.
@@ -1586,7 +1593,7 @@ pub(crate) fn set(
             return;
         }
         image.generation += 1;
-        if !same_source {
+        if !same_source || !same_current_color {
             image.source = source.cloned();
             image.image = None;
             image.lease = Lease::none();
@@ -1637,7 +1644,7 @@ pub(crate) fn set(
 /// Starts the loads `view` waits for: its source's, then its placeholder's
 /// (not needed when the source is in memory).
 fn start(surface: &Rc<Surface>, view: &NshView) {
-    let (generation, events, owner, source, frame, mode) = {
+    let (generation, events, owner, source, frame, mode, current_color) = {
         let s = view.state();
         let (events, frame) = (s.events, s.frame.size);
         let Some(image) = s.image.as_ref() else {
@@ -1654,6 +1661,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             source,
             frame,
             image.mode,
+            image.options.current_color,
         )
     };
     let id = owner.1;
@@ -1699,6 +1707,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             &source,
             want,
             Frames::All,
+            current_color,
             Priority::Visible,
             progress,
             Box::new(done),
@@ -1743,6 +1752,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             &placeholder,
             want,
             Frames::All,
+            None,
             Priority::Visible,
             None,
             Box::new(done),
@@ -1759,7 +1769,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
 /// `view`'s frame changed: an image now shown larger than it was decoded
 /// loads the larger size, showing the smaller one meanwhile.
 pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
-    let (generation, owner, source, want) = {
+    let (generation, owner, source, want, current_color) = {
         let s = view.state();
         let frame = s.frame.size;
         let Some(image) = s.image.as_ref() else {
@@ -1780,7 +1790,13 @@ pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
         if longest <= w.max(h) {
             return;
         }
-        (image.generation, image.owner, source.clone(), want)
+        (
+            image.generation,
+            image.owner,
+            source.clone(),
+            want,
+            image.options.current_color,
+        )
     };
     let done = move |result: Result<(Picture, Lease), String>| {
         let Some(view) = owner_view(owner) else {
@@ -1810,6 +1826,7 @@ pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
         &source,
         want,
         Frames::All,
+        current_color,
         Priority::Visible,
         None,
         Box::new(done),
@@ -2139,8 +2156,38 @@ mod tests {
             natural: Natural::of(bytes),
             longest,
             frames: Frames::All,
+            current_color: None,
         };
         decode(bytes, &target)
+    }
+
+    #[test]
+    fn decodes_svg_with_inherited_current_color() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"><rect width="4" height="4" fill="currentColor"/></svg>"#;
+        let pixel_for = |current_color: Option<Color>| {
+            let pixels = super::decode(
+                svg,
+                &Target {
+                    natural: Natural::of(svg),
+                    longest: 4,
+                    frames: Frames::First,
+                    current_color,
+                },
+            )
+            .unwrap();
+            let raw = pixels.image.as_bytes(0).unwrap();
+            [raw[0], raw[1], raw[2], raw[3]]
+        };
+        // BGRA straight alpha: default black, inherited white, inherited red.
+        assert_eq!(pixel_for(None), [0, 0, 0, 255]);
+        assert_eq!(
+            pixel_for(Some(Color::rgba(255, 255, 255, 255))),
+            [255, 255, 255, 255]
+        );
+        assert_eq!(
+            pixel_for(Some(Color::rgba(255, 0, 0, 255))),
+            [0, 0, 255, 255]
+        );
     }
 
     #[test]
@@ -2173,6 +2220,7 @@ mod tests {
                 natural: Natural::of(&bytes),
                 longest: 16,
                 frames: Frames::First,
+                current_color: None,
             },
         )
         .unwrap();

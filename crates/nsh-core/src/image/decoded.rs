@@ -146,6 +146,8 @@ pub struct Target {
     pub longest: u32,
     /// The frames to keep.
     pub frames: Frames,
+    /// Inherited CSS `currentColor` for `<Svg>` rasterization (`None` for rasters).
+    pub current_color: Option<crate::style::Color>,
 }
 
 /// A decoded image's entry key.
@@ -157,6 +159,8 @@ pub struct Key {
     pub longest: u32,
     /// The frames kept.
     pub frames: Frames,
+    /// Inherited CSS `currentColor` for `<Svg>` rasterization (`None` for rasters).
+    pub current_color: Option<crate::style::Color>,
 }
 
 /// A decoded image.
@@ -181,6 +185,8 @@ pub struct Request {
     pub want: Want,
     /// The frames its view needs.
     pub frames: Frames,
+    /// Inherited CSS `currentColor` for `<Svg>` rasterization (`None` for rasters).
+    pub current_color: Option<crate::style::Color>,
     /// Where it goes in the queues.
     pub priority: Priority,
     /// Hears the download's progress.
@@ -214,10 +220,10 @@ impl<V> Clone for Images<V> {
 
 struct SourceMeta {
     natural: Natural,
-    /// Resident `(longest, frames)` buckets kept in `memory` for this source
+    /// Resident `(longest, frames, current_color)` buckets kept in `memory` for this source
     /// (with duplicate entries briefly during in-place key replacement until
     /// `on_evict` removes the superseded bucket).
-    buckets: Vec<(u32, Frames)>,
+    buckets: Vec<(u32, Frames, Option<crate::style::Color>)>,
 }
 
 struct Shared<V> {
@@ -274,9 +280,15 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
             {
                 let mut naturals = lock(&retained);
                 if let Some(meta) = naturals.get_mut(&key.source) {
-                    if let Some(pos) = meta.buckets.iter().position(|&(longest, frames)| {
-                        longest == key.longest && frames == key.frames
-                    }) {
+                    if let Some(pos) =
+                        meta.buckets
+                            .iter()
+                            .position(|&(longest, frames, current_color)| {
+                                longest == key.longest
+                                    && frames == key.frames
+                                    && current_color == key.current_color
+                            })
+                    {
                         meta.buckets.swap_remove(pos);
                     }
                     if meta.buckets.is_empty() {
@@ -328,11 +340,13 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
             natural,
             longest,
             frames: request.frames,
+            current_color: request.current_color,
         };
         let key = Key {
             source: source.to_owned(),
             longest,
             frames: request.frames,
+            current_color: request.current_color,
         };
         (key, target)
     }
@@ -371,8 +385,11 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
             let mut larger: Vec<u32> = meta
                 .buckets
                 .iter()
-                .filter_map(|&(longest, frames)| {
-                    (frames == exact.frames && longest > exact.longest).then_some(longest)
+                .filter_map(|&(longest, frames, current_color)| {
+                    (frames == exact.frames
+                        && current_color == exact.current_color
+                        && longest > exact.longest)
+                        .then_some(longest)
                 })
                 .collect();
             larger.sort_unstable();
@@ -384,6 +401,7 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
                 source: exact.source.clone(),
                 longest,
                 frames: exact.frames,
+                current_color: exact.current_color,
             };
             if let Some(hit) = self.memory.get(&fallback) {
                 return Some(hit);
@@ -515,7 +533,9 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
                             buckets: Vec::new(),
                         });
                     entry.natural = natural;
-                    entry.buckets.push((key.longest, key.frames));
+                    entry
+                        .buckets
+                        .push((key.longest, key.frames, key.current_color));
                 }
                 let lease = if transient {
                     self.memory
@@ -569,6 +589,7 @@ mod tests {
             source: source.into(),
             longest,
             frames: Frames::All,
+            current_color: None,
         }
     }
 
@@ -836,6 +857,7 @@ mod tests {
                 declared: None,
                 want: Want::natural(1.0),
                 frames: Frames::All,
+                current_color: None,
                 priority: crate::image::loader::Priority::Visible,
                 progress: None,
             };
@@ -892,6 +914,7 @@ mod tests {
                 source: source.into(),
                 longest: 1024,
                 frames: Frames::All,
+                current_color: None,
             },
             Ok((1024_u32, natural, 1024)),
             false,
@@ -901,6 +924,7 @@ mod tests {
                 source: source.into(),
                 longest: 512,
                 frames: Frames::All,
+                current_color: None,
             },
             Ok((512_u32, natural, 512)),
             false,
@@ -916,6 +940,7 @@ mod tests {
                 mode: ResizeMode::Contain,
             },
             frames,
+            current_color: None,
             priority: Priority::Visible,
             progress: None,
         };
@@ -960,6 +985,7 @@ mod tests {
                 mode: ResizeMode::Contain,
             },
             frames: Frames::All,
+            current_color: None,
             priority: Priority::Visible,
             progress: None,
         };
@@ -971,6 +997,7 @@ mod tests {
                 source: svg.into(),
                 longest: 32,
                 frames: Frames::All,
+                current_color: None,
             },
             Ok((32_u32, Natural::Vector(crate::geometry::size(Points(24.0), Points(24.0))), 32)),
             false,
@@ -985,6 +1012,7 @@ mod tests {
                 source: icon.into(),
                 longest: 32,
                 frames: Frames::All,
+                current_color: None,
             },
             Ok((32_u32, Natural::Pixels(128, 128), 32)),
             false,

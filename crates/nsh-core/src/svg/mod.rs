@@ -325,13 +325,39 @@ fn options(with_text: bool) -> usvg::Options<'static> {
     options
 }
 
-/// Parses an SVG (or gzip-compressed SVG), loading the system fonts only when
-/// the document actually lays out text.
-fn parse(bytes: &[u8]) -> Result<usvg::Tree, Error> {
+/// Parses an SVG (or gzip-compressed SVG), optionally supplying an inherited
+/// `currentColor` on the root `<svg>` element when it declares no `color`
+/// attribute of its own, loading the system fonts only when the document
+/// actually lays out text.
+fn parse_with_color(
+    bytes: &[u8],
+    current_color: Option<crate::style::Color>,
+) -> Result<usvg::Tree, Error> {
     let text = text_of(bytes)?;
     let doc = xml(&text)?;
     let has_text = check_text(&doc)?;
-    parse_tree(doc, &text, &options(has_text))
+    let marked;
+    let (doc, text_ref) = if let Some(color) = current_color
+        && doc.root_element().attribute("color").is_none()
+    {
+        let [r, g, b, _] = color.to_srgb_u32().to_be_bytes();
+        let at = root_attributes_at(&doc, &text);
+        marked = format!(
+            "{} color=\"#{r:02x}{g:02x}{b:02x}\"{}",
+            &text[..at],
+            &text[at..]
+        );
+        (xml(&marked)?, marked.as_str())
+    } else {
+        (doc, text.as_ref())
+    };
+    parse_tree(doc, text_ref, &options(has_text))
+}
+
+/// Parses an SVG (or gzip-compressed SVG), loading the system fonts only when
+/// the document actually lays out text.
+fn parse(bytes: &[u8]) -> Result<usvg::Tree, Error> {
+    parse_with_color(bytes, None)
 }
 
 /// Parses an SVG for a canvas drawing, which drops text, without loading the
@@ -1359,8 +1385,18 @@ pub fn reported_size(size: Size<Points>) -> Size<DevicePixels> {
 /// Draws an SVG with its longest side `max_px` pixels long, keeping its
 /// aspect ratio (within [`MAX_SIDE`] and [`MAX_PIXELS`]).
 pub fn rasterize(bytes: &[u8], max_px: u32) -> Result<Raster, Error> {
+    rasterize_with_color(bytes, max_px, None)
+}
+
+/// Like [`rasterize`], supplying an inherited CSS `currentColor` when the root
+/// `<svg>` element does not declare its own `color` attribute.
+pub fn rasterize_with_color(
+    bytes: &[u8],
+    max_px: u32,
+    current_color: Option<crate::style::Color>,
+) -> Result<Raster, Error> {
     guarded(|| {
-        let tree = parse(bytes)?;
+        let tree = parse_with_color(bytes, current_color)?;
         draw(&tree, max_px as f32, MAX_SIDE)
     })
 }

@@ -730,6 +730,7 @@ fn fetch(
         declared: source.size,
         want,
         frames,
+        current_color: None,
         priority,
         progress,
     };
@@ -908,6 +909,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         declared: None,
         want: Want::natural(1.0),
         frames: Frames::First,
+        current_color: None,
         priority: Priority::Prefetch,
         progress: None,
     };
@@ -2548,6 +2550,7 @@ mod tests {
             natural: Natural::of(bytes),
             longest,
             frames: Frames::All,
+            current_color: None,
         };
         decode(bytes, &target)
     }
@@ -2995,6 +2998,7 @@ mod tests {
                 declared: source.size,
                 want: Want::natural(1.0),
                 frames: Frames::First,
+                current_color: None,
                 priority: Priority::Visible,
                 progress: None,
             };

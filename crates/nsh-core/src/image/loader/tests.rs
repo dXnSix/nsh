@@ -782,6 +782,7 @@ fn request(context: &Context, uri: &str, side: f32) -> Request {
             mode: ResizeMode::Cover,
         },
         frames: Frames::All,
+        current_color: None,
         priority: Priority::Visible,
         progress: None,
     }
@@ -948,6 +949,7 @@ fn cancelling_last_images_load_after_decode_is_queued_removes_queued_decode() {
             declared: None,
             want: Want::natural(1.0),
             frames: Frames::First,
+            current_color: None,
             priority: Priority::Visible,
             progress: None,
         },

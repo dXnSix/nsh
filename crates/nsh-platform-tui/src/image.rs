@@ -310,6 +310,7 @@ impl Loader {
             declared: None,
             want: Want::natural(1.0),
             frames: Frames::First,
+            current_color: None,
             priority: Priority::Prefetch,
             progress: None,
         };
@@ -577,6 +578,7 @@ impl ImageView {
                 mode: self.mode,
             },
             frames: Frames::First,
+            current_color: None,
             priority: Priority::Visible,
             progress: None,
         };
