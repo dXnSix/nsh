@@ -205,13 +205,21 @@ impl SpanTags {
     }
 }
 
-/// What one display row shows: its spans, whether a fold ends it (the
-/// placeholder after the text) and its line's number when it starts the
-/// line.
+/// What one display row's text shows: its spans and whether a fold ends it
+/// (the placeholder after the text). Independent of line-level background
+/// styling (`RowLineDecoration`) so toggling `line_class` / `line_style`
+/// decorations never rebuilds `<Text>` span nodes.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub(crate) struct RowContent {
+pub(crate) struct RowSpans {
     pub(crate) spans: Vec<Span>,
     pub(crate) folded: bool,
+}
+
+/// Line-level styling for one display row: the decorations whose line styles
+/// cover the row's line, and any non-default line height when larger text
+/// makes it taller than a line.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct RowLineDecoration {
     /// The decorations whose line styles cover the row's line.
     pub(crate) line_decorations: Vec<usize>,
     /// The row's height as the app's values are (the core grows it by the
@@ -1157,12 +1165,13 @@ impl State {
         })
     }
 
-    /// The content of display row `row`, with what an input method is
-    /// composing when it shows there (`composing`, from
-    /// [`Self::composing`]).
-    pub(crate) fn row_content(&self, row: usize, composing: Option<&Composing>) -> RowContent {
+    /// The spans and fold placeholder state of display row `row`, with what an
+    /// input method is composing when it shows there (`composing`, from
+    /// [`Self::composing`]). Excludes line-level decorations so line highlight
+    /// churn never invalidates text spans.
+    pub(crate) fn row_spans(&self, row: usize, composing: Option<&Composing>) -> RowSpans {
         if row >= self.display.row_count() {
-            return RowContent::default();
+            return RowSpans::default();
         }
         let info = self.display.row(row).clone();
         let row_text = self.display.row_text(&self.buffer, row);
@@ -1413,11 +1422,21 @@ impl State {
                 .binary_search_by_key(&info.line, |f| f.start)
                 .is_ok()
             && self.row_is_last_of_line(row);
+        RowSpans { spans, folded }
+    }
+
+    /// Line-level decorations and non-default row height for display row `row`.
+    pub(crate) fn row_line_decoration(&self, row: usize) -> RowLineDecoration {
+        if row >= self.display.row_count() {
+            return RowLineDecoration::default();
+        }
+        let line = self.display.row(row).line;
+        let line_start = self.buffer.line_start(line);
         let line_decorations = app_highlight::near(
             &self.decorations,
             &self.decoration_reach,
             line_start,
-            self.buffer.line_end(info.line),
+            self.buffer.line_end(line),
         )
         .map(|(_, m)| m)
         .filter(|m| {
@@ -1425,7 +1444,7 @@ impl State {
             // break) styles this line only, as its gutter and ruler marks.
             let first = self.buffer.line_of(m.range.start);
             let last = self.last_line_of(&m.range);
-            info.line >= first && info.line <= last
+            line >= first && line <= last
         })
         .map(|m| m.item)
         .filter(|i| {
@@ -1433,10 +1452,9 @@ impl State {
             d.line_class.is_some() || d.line_style.is_some()
         })
         .collect();
+        let scale = self.font_scale.max(f32::EPSILON);
         let height = self.display.row_height(row);
-        RowContent {
-            spans,
-            folded,
+        RowLineDecoration {
             line_decorations,
             line_height: (height != self.line_height()).then(|| height / scale),
         }
@@ -2712,7 +2730,7 @@ mod tests {
     }
 
     fn spans(st: &State, line: usize) -> Vec<(String, Option<Token>, usize)> {
-        st.row_content(st.display.line_row(line), st.composing().as_ref())
+        st.row_spans(st.display.line_row(line), st.composing().as_ref())
             .spans
             .into_iter()
             .map(|span| (span.text, span.token, span.decorations.len()))
@@ -2780,7 +2798,7 @@ mod tests {
             st.composition = Some("ni".to_owned());
             let row = st.display.line_row(st.buffer.line_of(at));
             let spans = st
-                .row_content(row, st.composing().as_ref())
+                .row_spans(row, st.composing().as_ref())
                 .spans
                 .into_iter()
                 .map(|s| (s.text, s.token, s.decorations.len(), s.composition))
@@ -2829,7 +2847,7 @@ mod tests {
         st.selections = Selections::single(Selection::caret(11));
         st.composition = Some("ni".to_owned());
         assert_eq!(
-            st.row_content(st.display.line_row(0), st.composing().as_ref())
+            st.row_line_decoration(st.display.line_row(0))
                 .line_decorations,
             vec![0]
         );
@@ -2849,7 +2867,7 @@ mod tests {
         let stale = st.composing().unwrap();
         assert_eq!(stale.at, 2);
         let text = |st: &State| -> String {
-            st.row_content(0, Some(&stale))
+            st.row_spans(0, Some(&stale))
                 .spans
                 .into_iter()
                 .map(|s| s.text)
@@ -2888,7 +2906,7 @@ mod tests {
             st.composition = Some("ni".to_owned());
         };
         let fonts = |st: &State| -> Vec<(String, Option<SpanFont>, bool)> {
-            st.row_content(0, st.composing().as_ref())
+            st.row_spans(0, st.composing().as_ref())
                 .spans
                 .into_iter()
                 .map(|s| (s.text, s.font, s.composition))
@@ -3019,9 +3037,9 @@ mod tests {
             vec![("line".to_owned(), None, 1), (" 1200".to_owned(), None, 0)]
         );
         let row = st.display.line_row(1200);
-        assert_eq!(st.row_content(row, None).line_decorations, vec![2000]);
+        assert_eq!(st.row_line_decoration(row).line_decorations, vec![2000]);
         let row = st.display.line_row(1600);
-        assert!(st.row_content(row, None).line_decorations.is_empty());
+        assert!(st.row_line_decoration(row).line_decorations.is_empty());
         // Edits keep the window right: a line inserted above shifts all.
         insert(&mut st, 0, "\n");
         assert_eq!(spans(&st, 1201)[0], ("line".to_owned(), None, 1));
@@ -3038,7 +3056,7 @@ mod tests {
         // empty range at line 2's start is on line 2.
         decorate(&mut st, vec![line((1, 0), (2, 0)), line((2, 0), (2, 0))]);
         let lines = |l: usize| {
-            st.row_content(st.display.line_row(l), None)
+            st.row_line_decoration(st.display.line_row(l))
                 .line_decorations
         };
         assert!(lines(0).is_empty());
@@ -3182,7 +3200,7 @@ mod tests {
     }
 
     fn tag_spans(st: &State, line: usize) -> Vec<(String, bool, bool)> {
-        st.row_content(st.display.line_row(line), None)
+        st.row_spans(st.display.line_row(line), None)
             .spans
             .into_iter()
             .map(|span| (span.text, span.tags.unnecessary, span.tags.deprecated))
@@ -3233,7 +3251,7 @@ mod tests {
         // Tagged hints draw no underline under their text; the others
         // underline it in their severity's color, the most serious on top.
         let severities = |st: &State, line: usize| -> Vec<_> {
-            st.row_content(st.display.line_row(line), None)
+            st.row_spans(st.display.line_row(line), None)
                 .spans
                 .into_iter()
                 .map(|span| span.tags.severity)
@@ -3302,7 +3320,7 @@ mod tests {
     }
 
     fn row_parts(st: &State, line: usize) -> Vec<(String, Option<usize>)> {
-        st.row_content(st.display.line_row(line), None)
+        st.row_spans(st.display.line_row(line), None)
             .spans
             .into_iter()
             .map(|span| (span.text, span.label.map(|l| l.item)))
@@ -3582,7 +3600,7 @@ mod tests {
                     rebuilt.push('\n');
                 }
                 assert_eq!(rebuilt.len(), info.range.start, "seed {seed}");
-                for span in st.row_content(row, None).spans {
+                for span in st.row_spans(row, None).spans {
                     if let Some(label) = span.label {
                         let mark = labels.next().unwrap();
                         assert_eq!(label.item, mark.item.item, "seed {seed}");
@@ -3666,7 +3684,7 @@ mod tests {
             st.sync_labels();
             st.composition = Some("ni".to_owned());
             let spans = st
-                .row_content(0, st.composing().as_ref())
+                .row_spans(0, st.composing().as_ref())
                 .spans
                 .into_iter()
                 .map(|s| (s.text, s.label.map(|l| l.item), s.composition))
@@ -3718,7 +3736,7 @@ mod tests {
         assert_eq!(st.display.row_top(1), px(40.0));
         // The label is one span in that font: the run does not cut it.
         let spans: Vec<(String, Option<usize>, Option<SpanFont>)> = st
-            .row_content(0, None)
+            .row_spans(0, None)
             .spans
             .into_iter()
             .map(|s| (s.text, s.label.map(|l| l.item), s.font))
@@ -3765,7 +3783,7 @@ mod tests {
         assert_eq!(st.offset_at(Pt::new(px(17.0), px(35.0))), 1);
         assert_eq!(st.offset_at(Pt::new(px(0.0), px(45.0))), line1);
         // Its row's text is drawn at the app's size, as tall as the row.
-        let content = st.row_content(0, None);
+        let content = st.row_spans(0, None);
         let big = Some(SpanFont {
             family: "monospace".into(),
             size: px(26.0),
@@ -3773,10 +3791,10 @@ mod tests {
         });
         assert_eq!(content.spans.len(), 1);
         assert_eq!(content.spans[0].font, big);
-        assert_eq!(content.line_height, Some(px(40.0)));
+        assert_eq!(st.row_line_decoration(0).line_height, Some(px(40.0)));
         // The code is a span in its family.
         let fonts: Vec<(String, Option<SpanFont>)> = st
-            .row_content(1, None)
+            .row_spans(1, None)
             .spans
             .into_iter()
             .map(|s| (s.text, s.font))
@@ -3794,7 +3812,7 @@ mod tests {
                 (" here".to_owned(), None),
             ]
         );
-        assert_eq!(st.row_content(1, None).line_height, None);
+        assert_eq!(st.row_line_decoration(1).line_height, None);
 
         // Typing in the heading: it stays large, the rows below in place.
         insert(&mut st, 2, "X");
@@ -3809,7 +3827,7 @@ mod tests {
         // Without them every row is a line tall again.
         decorate(&mut st, vec![]);
         assert_eq!(st.display.row_top(2), px(40.0));
-        assert_eq!(st.row_content(1, None).line_height, None);
+        assert_eq!(st.row_line_decoration(1).line_height, None);
     }
 
     #[test]
@@ -3831,7 +3849,7 @@ mod tests {
         };
         decorate(&mut st, vec![inner, outer, invalid]);
         let fonts: Vec<(String, Option<SpanFont>)> = st
-            .row_content(0, None)
+            .row_spans(0, None)
             .spans
             .into_iter()
             .map(|s| (s.text, s.font))
@@ -3876,8 +3894,8 @@ mod tests {
         // Drawn at 52 points in an 80 point row; the view gives the core
         // the app's values, which it grows.
         assert_eq!(st.display.row_height(0), px(80.0));
-        let content = st.row_content(0, None);
-        assert_eq!(content.line_height, Some(px(40.0)));
+        let content = st.row_spans(0, None);
+        assert_eq!(st.row_line_decoration(0).line_height, Some(px(40.0)));
         assert_eq!(
             content.spans[0].font,
             Some(SpanFont {
@@ -3910,7 +3928,7 @@ mod tests {
         // Measured at 12pt/char instead of base 8pt/char, without growing rows.
         assert_eq!(st.display.row_height(0), px(20.0));
         assert_eq!(st.display.row_top(1), px(20.0));
-        assert_eq!(st.row_content(0, None).line_height, None);
+        assert_eq!(st.row_line_decoration(0).line_height, None);
         assert_eq!(st.caret_point(3).x, px(36.0));
         assert_eq!(st.caret_point(9).x, px(120.0));
         st.selections = Selections::single(Selection {
@@ -3935,7 +3953,7 @@ mod tests {
             st.label_key(1, Some(&span_font)),
             st.label_key(1, Some(&normal_font))
         );
-        let spans = st.row_content(0, None).spans;
+        let spans = st.row_spans(0, None).spans;
         assert_eq!(spans[0].font, Some(span_font.clone()));
 
         // Composition inside a semibold run takes that weight.
@@ -3943,7 +3961,7 @@ mod tests {
         st.composition = Some("ni".to_owned());
         assert_eq!(st.composing().map(|c| c.width), Some(px(24.0)));
         assert_eq!(
-            st.row_content(0, st.composing().as_ref()).spans[1].font,
+            st.row_spans(0, st.composing().as_ref()).spans[1].font,
             Some(span_font)
         );
     }
@@ -3984,7 +4002,7 @@ mod tests {
             ],
         );
         let fonts: Vec<(String, Option<SpanFont>)> = st
-            .row_content(0, None)
+            .row_spans(0, None)
             .spans
             .into_iter()
             .map(|s| (s.text, s.font))
@@ -4209,7 +4227,7 @@ mod tests {
             h.highlight(&rope, 1, std::time::Duration::from_secs(5));
         }
         let before: Vec<_> = st
-            .row_content(0, None)
+            .row_spans(0, None)
             .spans
             .into_iter()
             .filter_map(|s| s.token)
@@ -4225,7 +4243,7 @@ mod tests {
         st.relayout();
 
         let after: Vec<_> = st
-            .row_content(0, None)
+            .row_spans(0, None)
             .spans
             .into_iter()
             .filter_map(|s| s.token)
@@ -4506,7 +4524,7 @@ mod tests {
             ],
         );
         let got: Vec<(String, SpanTags)> = st
-            .row_content(0, None)
+            .row_spans(0, None)
             .spans
             .into_iter()
             .map(|s| (s.text, s.tags))
@@ -4588,7 +4606,7 @@ mod tests {
         st.set_decorations(marks, items);
 
         let got: Vec<(String, Option<Token>, Vec<usize>)> = st
-            .row_content(0, None)
+            .row_spans(0, None)
             .spans
             .into_iter()
             .map(|s| (s.text, s.token, s.decorations))
@@ -4631,7 +4649,7 @@ mod tests {
         decorate(&mut st, items);
 
         let got: Vec<(String, Option<usize>, Vec<usize>)> = st
-            .row_content(0, None)
+            .row_spans(0, None)
             .spans
             .into_iter()
             .map(|s| (s.text, s.label.map(|l| l.item), s.decorations))
@@ -4716,7 +4734,7 @@ mod tests {
         // Reassemble all wrapped rows of line 0 and verify exact text + whole-file decoration.
         let mut joined = String::new();
         for r in 0..line0_rows {
-            let content = st.row_content(r, None);
+            let content = st.row_spans(r, None);
             assert!(!content.spans.is_empty());
             for span in &content.spans {
                 assert!(
@@ -4729,7 +4747,7 @@ mod tests {
         assert_eq!(joined, line0);
 
         // Middle wrapped row starts with the semantic-token override and carries the font run.
-        let mid_content = st.row_content(mid, None);
+        let mid_content = st.row_spans(mid, None);
         assert_eq!(mid_content.spans[0].token, Some(Token::Comment));
         assert_eq!(mid_content.spans[0].font.as_ref(), Some(&menlo));
         assert!(mid_content.spans[0].decorations.contains(&2));
@@ -4770,7 +4788,7 @@ mod tests {
             row: 0,
             width: px(16.0),
         };
-        let row0_spans = st.row_content(0, Some(&at_row0_end)).spans;
+        let row0_spans = st.row_spans(0, Some(&at_row0_end)).spans;
         assert_eq!(row0_spans.len(), 2);
         assert_eq!(row0_spans[1].text, "ni");
         assert!(row0_spans[1].composition);
@@ -4783,7 +4801,7 @@ mod tests {
             row: 1,
             width: px(16.0),
         };
-        let row1_spans = st.row_content(1, Some(&at_row1_start)).spans;
+        let row1_spans = st.row_spans(1, Some(&at_row1_start)).spans;
         assert_eq!(row1_spans.len(), 2);
         assert_eq!(row1_spans[0].text, "ni");
         assert!(row1_spans[0].composition);
@@ -4796,10 +4814,7 @@ mod tests {
             row: 0,
             width: px(16.0),
         };
-        assert_eq!(
-            st.row_content(0, Some(&at_token_start)).spans[0].token,
-            None
-        );
+        assert_eq!(st.row_spans(0, Some(&at_token_start)).spans[0].token, None);
 
         // Empty row with both composition and an inline label.
         decorate(&mut st, vec![labeled(1, 0, 0, "E")]);
@@ -4810,7 +4825,7 @@ mod tests {
             width: px(16.0),
         };
         let empty_spans: Vec<(String, bool, Option<usize>)> = st
-            .row_content(empty_row, Some(&on_empty))
+            .row_spans(empty_row, Some(&on_empty))
             .spans
             .into_iter()
             .map(|s| (s.text, s.composition, s.label.map(|l| l.item)))
@@ -4832,7 +4847,7 @@ mod tests {
             width: px(16.0),
         };
         let clipped: Vec<(String, Option<Token>, bool)> = st
-            .row_content(multi_row, Some(&stale_mid_char))
+            .row_spans(multi_row, Some(&stale_mid_char))
             .spans
             .into_iter()
             .map(|s| (s.text, s.token, s.composition))
@@ -4844,6 +4859,311 @@ mod tests {
                 ("da".to_owned(), Some(Token::Keyword), true),
                 ("一b".to_owned(), Some(Token::Keyword), false),
             ]
+        );
+    }
+
+    #[test]
+    fn line_decorations_across_60_rows_do_not_rebuild_row_spans_or_text_nodes() {
+        use std::{
+            cell::{Cell, RefCell},
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+        };
+
+        use nsh_core::{
+            MountItem, Size, ViewKind,
+            element::{Runtime, create_root},
+            prelude::*,
+        };
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        use super::super::{EditorDecoration, EditorRange, editor};
+
+        // 1. State + reactive memo isolation across 60 rows.
+        let text = (0..65)
+            .map(|i| format!("const item{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let st = Rc::new(RefCell::new(state(&text)));
+        let apply_decos = |st: &Rc<RefCell<State>>, items: Vec<EditorDecoration>| {
+            let mut st = st.borrow_mut();
+            let indexes: Vec<usize> = (0..items.len()).collect();
+            let marks = diagnostics::resolve(&st.buffer, &indexes, |i| items[*i].range);
+            st.set_decorations(marks, items);
+        };
+
+        let range_60 = EditorRange::new(EditorPosition::new(0, 0), EditorPosition::new(60, 0));
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let span_rebuilds = Rc::new(Cell::new(0usize));
+        let line_updates = Rc::new(Cell::new(0usize));
+        let (owner, (marks_rev, row_memos)) = create_root(|| {
+            let marks_rev = signal(0u64);
+            let mut row_memos = Vec::new();
+            for row in 0..60 {
+                let st_spans = st.clone();
+                let spans_memo = computed(move || {
+                    marks_rev.get();
+                    st_spans.borrow().row_spans(row, None)
+                });
+                let st_line = st.clone();
+                let line_memo = computed(move || {
+                    marks_rev.get();
+                    st_line.borrow().row_line_decoration(row)
+                });
+                let sr = span_rebuilds.clone();
+                effect(move || {
+                    let _ = spans_memo.get();
+                    sr.set(sr.get() + 1);
+                });
+                let lu = line_updates.clone();
+                effect(move || {
+                    let _ = line_memo.get();
+                    lu.set(lu.get() + 1);
+                });
+                row_memos.push((spans_memo, line_memo));
+            }
+            (marks_rev, row_memos)
+        });
+        span_rebuilds.set(0);
+        line_updates.set(0);
+
+        // Apply a 60-line background decoration, then clear it.
+        apply_decos(
+            &st,
+            vec![EditorDecoration {
+                range: range_60,
+                line_class: Some("bg-muted".into()),
+                line_style: Some(nsh_core::element::Style::default().with(
+                    nsh_core::StyleKey::BackgroundColor,
+                    nsh_core::PropertyValue::Color(Some(nsh_core::Color::rgba(10, 20, 30, 40))),
+                )),
+                ..Default::default()
+            }],
+        );
+        marks_rev.update(|r| *r += 1);
+
+        for (_, line_memo) in &row_memos {
+            assert_eq!(line_memo.get_untracked().line_decorations, vec![0]);
+        }
+        assert_eq!(
+            span_rebuilds.get(),
+            0,
+            "adding 60-row line_decorations must cause 0 RowSpans rebuilds"
+        );
+        assert_eq!(
+            line_updates.get(),
+            60,
+            "all 60 rows must update RowLineDecoration"
+        );
+
+        apply_decos(&st, Vec::new());
+        marks_rev.update(|r| *r += 1);
+
+        for (_, line_memo) in &row_memos {
+            assert!(line_memo.get_untracked().line_decorations.is_empty());
+        }
+        assert_eq!(
+            span_rebuilds.get(),
+            0,
+            "toggling 60-row line_decorations must trigger 0 RowSpans rebuilds"
+        );
+        assert_eq!(line_updates.get(), 120);
+        owner.dispose();
+        drop(_entered);
+
+        // 2. Full headless Editor DOM test: toggling 60-line line_decorations
+        //    must produce 0 `<Text>` create or delete churn.
+        #[component]
+        fn LineDecoHarness() -> impl IntoElement {
+            let active = signal(false);
+            let lines = (0..65)
+                .map(|i| format!("const row_{i} = {i};"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let decos = move || {
+                if active.get() {
+                    vec![EditorDecoration {
+                        range: EditorRange::new(
+                            EditorPosition::new(0, 0),
+                            EditorPosition::new(60, 0),
+                        ),
+                        line_class: Some("bg-muted".into()),
+                        ..Default::default()
+                    }]
+                } else {
+                    Vec::new()
+                }
+            };
+            view()
+                .w(px(600.0))
+                .h(px(1400.0))
+                .child(
+                    view()
+                        .test_id("toggle")
+                        .w(px(40.0))
+                        .h(px(20.0))
+                        .on_press(move || active.update(|a| *a = !*a)),
+                )
+                .child(
+                    editor()
+                        .default_value(lines)
+                        .decorations(decos)
+                        .w(px(600.0))
+                        .h(px(1360.0)),
+                )
+        }
+
+        let config = EngineConfig {
+            viewport: Size::new(px(600.0), px(1400.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<LineDecoHarness>())
+        };
+        let mut app = Headless::start(config).expect("headless editor starts");
+        let recording = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let text_creates = Arc::new(AtomicUsize::new(0));
+        let node_deletes = Arc::new(AtomicUsize::new(0));
+        {
+            let recording = recording.clone();
+            let text_creates = text_creates.clone();
+            let node_deletes = node_deletes.clone();
+            app.observe(move |_, batch| {
+                if !recording.load(Ordering::Relaxed) {
+                    return;
+                }
+                for item in &batch.items {
+                    match item {
+                        MountItem::Create {
+                            kind: ViewKind::Text,
+                            ..
+                        } => {
+                            text_creates.fetch_add(1, Ordering::Relaxed);
+                        }
+                        MountItem::Delete { .. } => {
+                            node_deletes.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+        app.first_render().expect("initial render");
+        recording.store(true, Ordering::Relaxed);
+
+        // Toggle 60-line background highlight ON then OFF.
+        app.press("id:toggle").expect("toggle line_decorations on");
+        app.press("id:toggle").expect("toggle line_decorations off");
+
+        assert_eq!(
+            text_creates.load(Ordering::Relaxed),
+            0,
+            "60-row line_decorations toggle must create 0 <Text> span nodes"
+        );
+        assert_eq!(
+            node_deletes.load(Ordering::Relaxed),
+            0,
+            "60-row line_decorations toggle must delete 0 nodes"
+        );
+    }
+
+    #[test]
+    fn reveal_position_and_scroll_to_line_bump_text_rev_only_when_unfolding() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        use nsh_core::{Size, prelude::*};
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        use super::super::{EditorEvent, EditorProps, controller::Ed};
+
+        static RAN: AtomicBool = AtomicBool::new(false);
+        RAN.store(false, Ordering::SeqCst);
+
+        #[component]
+        fn RevealProbe(cx: Scope<EditorEvent>) -> impl IntoElement {
+            let text = (0..12)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let props = EditorProps {
+                default_value: Prop::from(Some(SharedString::from(text))),
+                folding: Prop::from(true),
+                ..Default::default()
+            };
+            let ed = Ed::new(props, cx);
+            let rev0 = ed.text_rev.get_untracked();
+
+            // Unfolded buffer: reveal_position and scroll_to_line must NOT bump text_rev.
+            ed.reveal_position(EditorPosition::new(4, 0), false);
+            assert_eq!(
+                ed.text_rev.get_untracked(),
+                rev0,
+                "reveal_position on unfolded buffer must not bump text_rev"
+            );
+            ed.scroll_to_line(5);
+            assert_eq!(
+                ed.text_rev.get_untracked(),
+                rev0,
+                "scroll_to_line on unfolded buffer must not bump text_rev"
+            );
+
+            // Fold lines 2..7, then reveal inside the fold -> unfolds and bumps text_rev once.
+            assert!(
+                ed.st
+                    .borrow_mut()
+                    .set_folds(vec![FoldRange { start: 2, end: 7 }])
+            );
+            ed.reveal_position(EditorPosition::new(4, 0), false);
+            assert!(
+                ed.st.borrow().folded().is_empty(),
+                "reveal_position inside a fold must unfold it"
+            );
+            assert_eq!(
+                ed.text_rev.get_untracked(),
+                rev0 + 1,
+                "reveal_position unfolding a fold must bump text_rev once"
+            );
+
+            // Re-fold lines 2..7, then scroll_to_line inside the fold -> unfolds and bumps once.
+            assert!(
+                ed.st
+                    .borrow_mut()
+                    .set_folds(vec![FoldRange { start: 2, end: 7 }])
+            );
+            ed.scroll_to_line(5);
+            assert!(
+                ed.st.borrow().folded().is_empty(),
+                "scroll_to_line inside a fold must unfold it"
+            );
+            assert_eq!(
+                ed.text_rev.get_untracked(),
+                rev0 + 2,
+                "scroll_to_line unfolding a fold must bump text_rev once"
+            );
+
+            // Calling scroll_to_line again when already unfolded leaves text_rev unchanged.
+            ed.scroll_to_line(5);
+            assert_eq!(ed.text_rev.get_untracked(), rev0 + 2);
+
+            RAN.store(true, Ordering::SeqCst);
+            let _ = Arc::new(());
+            view()
+        }
+
+        let config = EngineConfig {
+            viewport: Size::new(px(400.0), px(300.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<RevealProbe>())
+        };
+        let mut app = Headless::start(config).expect("headless probe starts");
+        app.first_render().expect("probe renders");
+        assert!(
+            RAN.load(Ordering::SeqCst),
+            "RevealProbe assertions must run"
         );
     }
 }

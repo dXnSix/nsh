@@ -773,53 +773,34 @@ fn input(mtm: MainThreadMarker, message: &Value) {
                 .max(1.0);
             if (width, height) != (frame.size.width, frame.size.height) {
                 window.setContentSize(NSSize::new(width, height));
+                if let Some(root_layer) = content.layer() {
+                    let new_height = content.frame().size.height;
+                    let flipped = content.isFlipped();
+                    for view in root_views(&content) {
+                        view.reapply_design_viewport(&root_layer, new_height, flipped);
+                    }
+                }
                 tick();
             }
         }
     }
 }
 
-/// Sharpens visible content/overlay layers inside a zoomed live design window's
-/// viewport slice (`scale` pixels a point) without resizing or cropping the
-/// hosted `NSWindow`, or restores normal backing density when cleared.
+/// Sharpens visible content/overlay layers inside a zoomed live design window
+/// (`ScaleOnly` uncropped or `Cropped` slice at `scale` pixels a point) without
+/// resizing or cropping the hosted `NSWindow`, persisting the active viewport
+/// on the root view across subsequent resizes/redraws, or restores normal
+/// backing density when cleared.
 fn viewport(content: &NSView, frame: NSRect, body: &Value) {
     let Some(root_layer) = content.layer() else {
         return;
     };
-    let parsed = (|| {
-        let scale = body["scale"].as_f64()?;
-        let width = body["width"].as_f64()?;
-        let height = body["height"].as_f64()?;
-        let x = body["x"].as_f64().unwrap_or(0.0);
-        let y = body["y"].as_f64().unwrap_or(0.0);
-        if !(scale.is_finite()
-            && scale > 0.0
-            && width.is_finite()
-            && width > 0.0
-            && height.is_finite()
-            && height > 0.0
-            && x.is_finite()
-            && y.is_finite())
-        {
-            return None;
-        }
-        let x = x.max(0.0);
-        let y = y.max(0.0);
-        let rect = if content.isFlipped() {
-            objc2_core_foundation::CGRect::new(
-                objc2_core_foundation::CGPoint::new(x, y),
-                objc2_core_foundation::CGSize::new(width, height),
-            )
-        } else {
-            objc2_core_foundation::CGRect::new(
-                objc2_core_foundation::CGPoint::new(x, frame.size.height - y - height),
-                objc2_core_foundation::CGSize::new(width, height),
-            )
-        };
-        Some((rect, scale.clamp(0.01, 16.0)))
-    })();
+    let request = core::parse_viewport_request(body);
+    let parsed = request.map(|req| {
+        crate::view::MacDesignViewport::from_request(req, frame.size.height, content.isFlipped())
+    });
     for view in root_views(content) {
-        view.apply_design_viewport(&root_layer, parsed);
+        view.set_design_viewport(&root_layer, request, parsed);
     }
 }
 
@@ -1196,5 +1177,209 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(!delivering());
+    }
+
+    #[test]
+    fn mac_design_viewport_from_request_supports_scale_only_cropped_and_clear() {
+        let resolve = |body: &Value, frame_height: f64, is_flipped: bool| {
+            core::parse_viewport_request(body).map(|req| {
+                crate::view::MacDesignViewport::from_request(req, frame_height, is_flipped)
+            })
+        };
+        assert_eq!(
+            resolve(&serde_json::json!({ "id": "mounted" }), 600.0, true),
+            None
+        );
+        assert_eq!(
+            resolve(
+                &serde_json::json!({ "id": "mounted", "scale": 4.0, "maxPixels": 2048.0 }),
+                600.0,
+                true,
+            ),
+            Some(crate::view::MacDesignViewport::ScaleOnly {
+                scale: 4.0,
+                max_pixels: 2048.0,
+            })
+        );
+        assert_eq!(
+            resolve(
+                &serde_json::json!({
+                    "id": "mounted",
+                    "x": 10.0,
+                    "y": 20.0,
+                    "width": 100.0,
+                    "height": 80.0,
+                    "scale": 3.0
+                }),
+                600.0,
+                false,
+            ),
+            Some(crate::view::MacDesignViewport::Cropped {
+                rect: objc2_core_foundation::CGRect::new(
+                    objc2_core_foundation::CGPoint::new(10.0, 500.0),
+                    objc2_core_foundation::CGSize::new(100.0, 80.0),
+                ),
+                scale: 3.0,
+            })
+        );
+    }
+
+    #[test]
+    fn scale_only_viewport_persists_across_resize_and_redraw_on_macos() {
+        use nsh_core::{
+            AttributedText, MountItem, Points, ROOT_ID, ResolvedTextStyle, Size, TextEngine,
+            ViewKind,
+            geometry::{Bounds, Point},
+        };
+
+        // SAFETY: detached surface hierarchy with no OS window, on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let surface =
+            crate::surface::Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
+        surface.root.ns().setWantsLayer(true);
+        let root_layer = surface.root.ns().layer().expect("root layer");
+
+        let engine = crate::text::CoreTextEngine::default();
+        let mut text = AttributedText::default();
+        text.push(
+            "Crisp",
+            ResolvedTextStyle {
+                font_size: Points(14.0),
+                line_height: Points(20.0),
+                ..ResolvedTextStyle::default()
+            },
+        );
+        let text = std::sync::Arc::new(text);
+        let prepared = engine.prepare(&text);
+        let text_size = engine.measure(&prepared, Some(Points(100.0)));
+        let text_layout = engine.layout(&prepared, text_size);
+
+        let apply = |items: &[MountItem]| {
+            let mut mounter = surface.mounter.borrow_mut();
+            for item in items {
+                mounter.apply(&surface, item);
+            }
+        };
+
+        // Mount a text child inside a container (exercising leaf-layer text).
+        apply(&[
+            MountItem::Create {
+                id: 10,
+                kind: ViewKind::View,
+            },
+            MountItem::Create {
+                id: 11,
+                kind: ViewKind::Text,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: 10,
+                before: None,
+            },
+            MountItem::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+            MountItem::Frame {
+                id: 10,
+                frame: Bounds::new(
+                    Point::new(Points(0.0), Points(0.0)),
+                    Size::new(Points(160.0), Points(80.0)),
+                ),
+            },
+            MountItem::Frame {
+                id: 11,
+                frame: Bounds::new(
+                    Point::new(Points(8.0), Points(8.0)),
+                    Size::new(Points(100.0), Points(24.0)),
+                ),
+            },
+            MountItem::Text {
+                id: 11,
+                text,
+                layout: text_layout,
+                content: Bounds::new(Point::default(), text_size),
+            },
+        ]);
+
+        let text_view = surface
+            .mounter
+            .borrow()
+            .views
+            .get(&11)
+            .cloned()
+            .expect("mounted text view");
+        text_view.redraw();
+
+        // Initially at default backing scale (2.0 for detached view).
+        let scale_of =
+            |v: &crate::view::NshView| v.test_content_scale().expect("text content layer exists");
+        assert!((scale_of(&text_view) - 2.0).abs() < 1e-3);
+
+        // Apply `ScaleOnly` at 4.0× (uncropped, max_pixels = 4096).
+        let req = core::DesignViewportRequest::ScaleOnly {
+            scale: 4.0,
+            max_pixels: 4096.0,
+        };
+        let resolved = crate::view::MacDesignViewport::from_request(req, 80.0, true);
+        surface
+            .root
+            .set_design_viewport(&root_layer, Some(req), Some(resolved));
+        assert!(
+            (scale_of(&text_view) - 4.0).abs() < 1e-3,
+            "ScaleOnly must raise text layer contentsScale to 4.0"
+        );
+
+        // Simulate a live drag-resize frame: grow frames, redraw, and run draw_zoomed.
+        // The persisted ScaleOnly viewport must survive resize/redraw instead of
+        // dropping back to 2.0 display backing scale.
+        apply(&[
+            MountItem::Frame {
+                id: 10,
+                frame: Bounds::new(
+                    Point::new(Points(0.0), Points(0.0)),
+                    Size::new(Points(240.0), Points(120.0)),
+                ),
+            },
+            MountItem::Frame {
+                id: 11,
+                frame: Bounds::new(
+                    Point::new(Points(8.0), Points(8.0)),
+                    Size::new(Points(180.0), Points(32.0)),
+                ),
+            },
+        ]);
+        text_view.redraw();
+        text_view.draw_zoomed(2.0, 1.0);
+        assert!(
+            (scale_of(&text_view) - 4.0).abs() < 1e-3,
+            "ScaleOnly must persist across resize, redraw, and draw_zoomed (got {})",
+            scale_of(&text_view)
+        );
+
+        // Re-applying after host setContentSize with tighter max_pixels clamps cleanly.
+        let clamped_req = core::DesignViewportRequest::ScaleOnly {
+            scale: 4.0,
+            max_pixels: 540.0,
+        };
+        let clamped_resolved =
+            crate::view::MacDesignViewport::from_request(clamped_req, 120.0, true);
+        surface
+            .root
+            .set_design_viewport(&root_layer, Some(clamped_req), Some(clamped_resolved));
+        assert!(
+            (scale_of(&text_view) - 3.0).abs() < 1e-3,
+            "540 / 180 = 3.0x clamped scale expected, got {}",
+            scale_of(&text_view)
+        );
+
+        // Clearing the viewport restores display backing scale (2.0).
+        surface.root.set_design_viewport(&root_layer, None, None);
+        assert!(
+            (scale_of(&text_view) - 2.0).abs() < 1e-3,
+            "clearing viewport must restore backing scale 2.0, got {}",
+            scale_of(&text_view)
+        );
     }
 }

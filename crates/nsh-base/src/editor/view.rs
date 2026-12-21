@@ -25,7 +25,7 @@ use super::{
     EditorBlock, EditorDecoration, EditorDiagnosticSeverity, EditorPart, EditorProps,
     controller::Ed,
     state::{
-        GutterMark, GutterPlace, RowContent, RulerMark, ShownBlock, SpanFont, SpanLabel, SpanTags,
+        GutterMark, GutterPlace, RowSpans, RulerMark, ShownBlock, SpanFont, SpanLabel, SpanTags,
     },
 };
 use crate::{
@@ -1332,13 +1332,21 @@ fn row_view(ed: Ed, slot: ReadSignal<(usize, usize)>) -> impl IntoElement {
             composing.with(|c| c.as_ref().filter(|c| c.row == row).cloned())
         })
     };
-    let content = {
+    let row_spans = {
         let ed = ed.clone();
         computed(move || {
             ed.text_rev.get();
             ed.hl_rev.get();
             ed.marks_rev.get();
-            composing.with(|c| ed.st.borrow().row_content(row(), c.as_ref()))
+            composing.with(|c| ed.st.borrow().row_spans(row(), c.as_ref()))
+        })
+    };
+    let line_decoration = {
+        let ed = ed.clone();
+        computed(move || {
+            ed.text_rev.get();
+            ed.marks_rev.get();
+            ed.st.borrow().row_line_decoration(row())
         })
     };
     let indent = {
@@ -1379,8 +1387,8 @@ fn row_view(ed: Ed, slot: ReadSignal<(usize, usize)>) -> impl IntoElement {
             .collect();
         let st = line_ed.st.borrow();
         classes.extend(
-            content
-                .with(|c| c.line_decorations.clone())
+            line_decoration
+                .with(|d| d.line_decorations.clone())
                 .into_iter()
                 .filter_map(|i| {
                     st.decoration_items
@@ -1412,8 +1420,8 @@ fn row_view(ed: Ed, slot: ReadSignal<(usize, usize)>) -> impl IntoElement {
                 .collect();
             let st = ed.st.borrow();
             styles.extend(
-                content
-                    .with(|c| c.line_decorations.clone())
+                line_decoration
+                    .with(|d| d.line_decorations.clone())
                     .into_iter()
                     .filter_map(|i| {
                         st.decoration_items
@@ -1425,7 +1433,7 @@ fn row_view(ed: Ed, slot: ReadSignal<(usize, usize)>) -> impl IntoElement {
             // A row with larger text is taller, and so is its text's
             // line (the others take the root's): in the binding the row
             // has, no style of its own for the rows that need none.
-            match content.with(|c| c.line_height) {
+            match line_decoration.with(|d| d.line_height) {
                 Some(height) => style.with(
                     nsh_core::StyleKey::LineHeight,
                     nsh_core::PropertyValue::LineHeight(nsh_core::LineHeight::from(height)),
@@ -1449,18 +1457,20 @@ fn row_view(ed: Ed, slot: ReadSignal<(usize, usize)>) -> impl IntoElement {
             // unfolds): over the hit tree, any other row's glyphs would keep
             // presses and drags on them from the rows' box below.
             .pointer_events(move || {
-                if content.with(|c| c.folded) {
+                if row_spans.with(|c| c.folded) {
                     PointerEvents::Auto
                 } else {
                     PointerEvents::None
                 }
             })
-            .child(dynamic(move || spans(span_ed.clone(), slot, content.get()))),
+            .child(dynamic(move || {
+                spans(span_ed.clone(), slot, row_spans.get())
+            })),
     )
 }
 
 /// The spans of the content of the row in `slot`.
-fn spans(ed: Ed, slot: ReadSignal<(usize, usize)>, content: RowContent) -> Vec<AnyElement> {
+fn spans(ed: Ed, slot: ReadSignal<(usize, usize)>, content: RowSpans) -> Vec<AnyElement> {
     let props = ed.props;
     let mut out: Vec<AnyElement> = Vec::with_capacity(content.spans.len() + 1);
     // Read here, in the row's own scope: the spans are made again when the

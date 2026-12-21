@@ -1155,7 +1155,7 @@ impl Ed {
     }
 
     /// An input method's composition started, changed or ended: its text
-    /// shows at the caret, in the caret's row (`State::row_content`), and
+    /// shows at the caret, in the caret's row (`State::row_spans`), and
     /// the text waits for the commit, which asks for no completions (the
     /// input method offers its own candidates).
     pub(crate) fn composition(&self, composing: bool, text: &str, start: Option<usize>) {
@@ -1699,7 +1699,7 @@ impl Ed {
     }
 
     /// Tells the app the folded ranges when they changed (`onFoldChange`).
-    fn report_folds(&self) {
+    pub(crate) fn report_folds(&self) {
         {
             let mut st = self.st.borrow_mut();
             if st.reported_folds.as_slice() == st.folded() {
@@ -1953,14 +1953,16 @@ impl Ed {
     }
 
     pub(crate) fn scroll_to_line(&self, line: usize) {
-        let offset = {
+        let (offset, unfolded) = {
             let mut st = self.st.borrow_mut();
             let offset = st.buffer.line_start(line);
-            st.reveal(offset);
-            offset
+            let unfolded = st.reveal(offset);
+            (offset, unfolded)
         };
-        self.bump_text();
-        self.report_folds();
+        if unfolded {
+            self.bump_text();
+            self.report_folds();
+        }
         self.reveal_offset(offset, false);
     }
 

@@ -476,6 +476,20 @@ runtime::design::DesignViewport.y                                # wire JSON vie
 runtime::design::DesignViewport.width                            # wire JSON viewport width (points)
 runtime::design::DesignViewport.height                           # wire JSON viewport height (points)
 runtime::design::DesignViewport.scale                            # pixels per point, a ratio
+runtime::design::DEFAULT_VIEWPORT_MAX_PIXELS                     # backing pixel edge limit for ScaleOnly live viewports
+runtime::design::DesignViewportRequest::ScaleOnly.scale          # pixels per point, a ratio
+runtime::design::DesignViewportRequest::ScaleOnly.max_pixels     # backing pixel edge limit for ScaleOnly live viewports
+runtime::design::DesignViewportTarget.scale                      # pixels per point, a ratio
+runtime::design::DesignViewportTarget.origin                     # draw origin in content points for platform render targets
+runtime::design::clamp_scale_only ->                             # pixels per point, a ratio
+runtime::design::clamp_scale_only(requested_scale)               # pixels per point, a ratio
+runtime::design::clamp_scale_only(max_pixels)                    # backing pixel edge limit
+runtime::design::clamp_scale_only(logical_width)                 # window logical width in points
+runtime::design::clamp_scale_only(logical_height)                # window logical height in points
+runtime::design::clamp_scale_only(min_scale)                     # pixels per point, a ratio
+runtime::design::resolve_design_viewport_target(display_scale)   # pixels per point, a ratio
+runtime::design::should_retire_design_swap_chain(presented_scale) # pixels per point, a ratio
+runtime::design::should_retire_design_swap_chain(wanted_scale)   # pixels per point, a ratio
 runtime::design::DesignWindow.scale                              # pixels per point, a ratio
 runtime::design::ForeignSurfaceFrameReady.scale                  # pixels per point, a ratio
 runtime::design::ForeignSurfaceFrameReady::new(scale)            # pixels per point, a ratio

@@ -873,6 +873,7 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
         input.cursor_changed.set(true);
     }
     crate::file_drop::invalidate_subtree(surface, view);
+    prune_tracking_subtree(input, view);
     clear_removed_captures(surface, view);
     let mut left = Vec::new();
     input.hovered.borrow_mut().retain(|v| {
@@ -897,6 +898,37 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
         input.last.set(None);
     }
     crate::text_input::removed(surface, view);
+}
+
+/// Prunes `view` and any descendants from the surface's per-node input tracking
+/// sets so deleted or removed views never accumulate dead `NodeId` entries.
+fn prune_tracking_subtree(input: &Input, view: &NshView) {
+    let mut hover = input.hover_tracked.borrow_mut();
+    let mut mouse = input.mouse_tracked.borrow_mut();
+    let mut parts = input.window_parts.borrow_mut();
+    if hover.is_empty() && mouse.is_empty() && parts.is_empty() {
+        return;
+    }
+    fn walk(
+        view: &NshView,
+        hover: &mut FxHashSet<NodeId>,
+        mouse: &mut FxHashSet<NodeId>,
+        parts: &mut FxHashSet<NodeId>,
+    ) {
+        let id = view.id();
+        hover.remove(&id);
+        mouse.remove(&id);
+        parts.remove(&id);
+        if hover.is_empty() && mouse.is_empty() && parts.is_empty() {
+            return;
+        }
+        view.with_children(|children| {
+            for child in children {
+                walk(child, hover, mouse, parts);
+            }
+        });
+    }
+    walk(view, &mut hover, &mut mouse, &mut parts);
 }
 
 /// Whether node `id` is `root` or a mounted descendant of `root`.
@@ -4883,6 +4915,68 @@ mod tests {
         assert!(!surface.input.window_parts.borrow().is_empty());
         reset(&surface);
         assert!(surface.input.window_parts.borrow().is_empty());
+    }
+
+    #[test]
+    fn removed_prunes_hover_mouse_and_window_part_tracking_sets() {
+        use nsh_core::MountItem;
+
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 100.0);
+
+        let apply = |item: MountItem| surface.mounter.borrow_mut().apply(&surface, &item);
+
+        // Create a container holding hover-tracked, mouse-tracked, and window-part children,
+        // plus a standalone tracked sibling deleted directly.
+        for id in [2, 3, 4, 5, 6] {
+            apply(MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            });
+        }
+        for (parent, child) in [(ROOT_ID, 2), (2, 3), (2, 4), (2, 5), (ROOT_ID, 6)] {
+            apply(MountItem::Insert {
+                parent,
+                child,
+                before: None,
+            });
+        }
+
+        let hover_view = surface.view(3).expect("hover view");
+        track_states(&surface, &hover_view, HOVERED);
+
+        let mouse_view = surface.view(4).expect("mouse view");
+        mouse_view
+            .state_mut()
+            .events
+            .set(EventKind::MouseMove, true);
+        events_changed(&surface, &mouse_view);
+
+        let part_view = surface.view(5).expect("window part view");
+        part_view.state_mut().props.window_drag = Some(true);
+        props_changed(&surface, &part_view);
+
+        let solo_view = surface.view(6).expect("solo view");
+        solo_view.state_mut().events.set(EventKind::MouseMove, true);
+        solo_view.state_mut().props.window_drag = Some(true);
+        events_changed(&surface, &solo_view);
+        props_changed(&surface, &solo_view);
+
+        assert_eq!(surface.input.hover_tracked.borrow().len(), 3);
+        assert_eq!(surface.input.mouse_tracked.borrow().len(), 2);
+        assert_eq!(surface.input.window_parts.borrow().len(), 2);
+
+        // Removing the container must prune all descendant NodeIds from all 3 sets.
+        apply(MountItem::Remove { id: 2 });
+        assert_eq!(surface.input.hover_tracked.borrow().len(), 1);
+        assert_eq!(surface.input.mouse_tracked.borrow().len(), 1);
+        assert_eq!(surface.input.window_parts.borrow().len(), 1);
+
+        // Deleting the remaining standalone view leaves all 3 tracking sets at 0.
+        apply(MountItem::Delete { id: 6 });
+        assert_eq!(surface.input.hover_tracked.borrow().len(), 0);
+        assert_eq!(surface.input.mouse_tracked.borrow().len(), 0);
+        assert_eq!(surface.input.window_parts.borrow().len(), 0);
     }
 
     #[test]
