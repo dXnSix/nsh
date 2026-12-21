@@ -481,6 +481,12 @@ pub trait Ret: Sized {
     fn ts_type(types: &mut TsTypes) -> String;
     /// The value for JS.
     fn into_js<'a>(self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError>;
+    /// The value for JS, allowing structured [`Thrown`] errors (such as
+    /// assertion payloads carrying `matcher`/`expected`/`actual`/`path` fields).
+    #[doc(hidden)]
+    fn into_js_thrown<'a>(self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, Thrown> {
+        self.into_js(host).map_err(|e| Thrown::Error(e.0))
+    }
     /// Adds the classes the type names (an instance's).
     #[doc(hidden)]
     fn classes(_out: &mut Vec<&'static ClassDef>) {}
@@ -886,10 +892,7 @@ pub(crate) mod __private {
 
     /// The result of a synchronous call as a JS value.
     pub fn ret<T: Ret>(host: &dyn JsHost, value: T) -> Result<JsRaw, Thrown> {
-        value
-            .into_js(host)
-            .map(JsOwned::into_raw)
-            .map_err(|e| Thrown::Error(e.0))
+        value.into_js_thrown(host).map(JsOwned::into_raw)
     }
 
     /// [`ret`] of a `Result`: an `Err` throws an `Error` with its message

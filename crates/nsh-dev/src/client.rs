@@ -10,7 +10,7 @@ use tungstenite::{Message, WebSocket, protocol::WebSocketConfig, stream::MaybeTl
 
 use crate::protocol::{
     BundleFormat, ClientMessage, HostPlatform, LogLevel, MAX_MESSAGE_SIZE, PROTOCOL_VERSION,
-    RunningBuild, ServerMessage, StepOutcome, TestStep,
+    RunningBuild, ServerMessage, StepOutcome, TargetCapabilities, TestStep,
 };
 
 /// Something the dev server told the host. Hosts ignore events they do not
@@ -185,6 +185,8 @@ pub struct HostInfo {
     /// `auto_reload`), and the
     /// ones before an attached session's steps, apply as they come.
     pub reload_prompt: bool,
+    /// Negotiated test capabilities advertised by this host's `Native` impl.
+    pub capabilities: Option<TargetCapabilities>,
 }
 
 impl HostInfo {
@@ -199,6 +201,7 @@ impl HostInfo {
             tests: false,
             attach: false,
             reload_prompt: false,
+            capabilities: None,
         }
     }
 }
@@ -295,6 +298,7 @@ impl DevClient {
             attach: host.attach,
             running: None,
             reload_prompt: host.reload_prompt,
+            capabilities: host.capabilities,
         };
         // The build the app reached, across reconnects. Hosts check each
         // patch's base themselves, so a patch the app could not apply only

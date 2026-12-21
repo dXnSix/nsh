@@ -53,8 +53,11 @@ pub(crate) fn path(label: &str) -> Vec<String> {
 }
 
 /// The action of `items` labelled `label` (a submenu's: `"Share > Mail"`)
-/// that can be chosen.
-pub(crate) fn find<'a>(items: &'a [MenuItem], label: &str) -> Result<&'a MenuAction, String> {
+/// that can be chosen, returning a typed [`crate::failure::StepError`].
+pub(crate) fn find_typed<'a>(
+    items: &'a [MenuItem],
+    label: &str,
+) -> Result<&'a MenuAction, crate::failure::StepError> {
     let mut level = items;
     let parts: Vec<&str> = label.split(" > ").collect();
     for (n, part) in parts.iter().enumerate() {
@@ -66,22 +69,45 @@ pub(crate) fn find<'a>(items: &'a [MenuItem], label: &str) -> Result<&'a MenuAct
         });
         let Some(item) = found else {
             let shown: Vec<String> = entries(items).into_iter().map(|e| e.label).collect();
-            return Err(format!(
-                "{}; it has {shown:?}",
-                crate::failure::no_menu_item(label)
-            ));
+            return Err(crate::failure::StepError::typed(
+                crate::failure::TestErrorKind::NotFound,
+                format!(
+                    "{}; it has {shown:?}",
+                    crate::failure::no_menu_item(label)
+                ),
+            )
+            .with_selector(label));
         };
         match item {
             MenuItem::Action(action) if !action.enabled => {
-                return Err(crate::failure::menu_disabled(label, false));
+                return Err(crate::failure::StepError::typed(
+                    crate::failure::TestErrorKind::Disabled,
+                    crate::failure::menu_disabled(label, false),
+                )
+                .with_selector(label));
             }
             MenuItem::Action(action) => return Ok(action),
             MenuItem::Submenu { enabled: false, .. } => {
-                return Err(crate::failure::menu_disabled(part, true));
+                return Err(crate::failure::StepError::typed(
+                    crate::failure::TestErrorKind::Disabled,
+                    crate::failure::menu_disabled(part, true),
+                )
+                .with_selector(label));
             }
             MenuItem::Submenu { items, .. } => level = items,
             MenuItem::Separator => unreachable!("not found"),
         }
     }
-    Err(crate::failure::no_menu_item(label))
+    Err(crate::failure::StepError::typed(
+        crate::failure::TestErrorKind::NotFound,
+        crate::failure::no_menu_item(label),
+    )
+    .with_selector(label))
+}
+
+/// The action of `items` labelled `label` (a submenu's: `"Share > Mail"`)
+/// that can be chosen.
+#[allow(dead_code)]
+pub(crate) fn find<'a>(items: &'a [MenuItem], label: &str) -> Result<&'a MenuAction, String> {
+    find_typed(items, label).map_err(|e| e.message)
 }

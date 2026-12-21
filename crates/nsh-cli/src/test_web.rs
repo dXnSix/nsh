@@ -96,8 +96,16 @@ impl Host for WebHost {
         // The agent's own waits end each step, as a host's do.
         match self.agent.take(step) {
             StepOutcome::Done { value } => Ok(value),
-            StepOutcome::Failed { message } => Err(message),
+            StepOutcome::Failed { message, .. } => Err(message),
         }
+    }
+
+    fn step_outcome(&self, step: TestStep, _: Duration) -> StepOutcome {
+        self.agent.take(step)
+    }
+
+    fn capabilities(&self) -> Option<nsh_dev::protocol::TargetCapabilities> {
+        Some(nsh_dev::protocol::TargetCapabilities::web())
     }
 }
 
@@ -172,6 +180,7 @@ fn start(
     let native = WebNative {
         page: page.clone(),
         server: server.clone(),
+        held_modifiers: Mutex::new(0),
     };
     Ok(WebHost {
         agent: Agent::new(scene, Box::new(native)),
@@ -200,6 +209,7 @@ fn set_size(page: &Page, width: Points, height: Points) -> Result<(), String> {
 struct WebNative {
     page: Arc<Page>,
     server: Arc<DevServer>,
+    held_modifiers: Mutex<u32>,
 }
 
 /// Modifier bits of the protocol's input events.
@@ -316,6 +326,13 @@ impl WebNative {
         }
     }
 
+    fn held_modifiers(&self) -> u32 {
+        *self
+            .held_modifiers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     fn mouse(&self, kind: &str, at: Point<Points>, buttons: u32) {
         self.call(
             "Input.dispatchMouseEvent",
@@ -327,6 +344,7 @@ impl WebNative {
                 // Playwright sends it.
                 "button": if kind == "mouseMoved" && buttons == 0 { "none" } else { "left" },
                 "buttons": buttons,
+                "modifiers": self.held_modifiers(),
                 "clickCount": 1,
             }),
         );
@@ -471,6 +489,103 @@ impl Native for WebNative {
         Ok(())
     }
 
+    fn drag_and_hold(
+        &self,
+        from: Point<Points>,
+        to: Point<Points>,
+        options: nsh_testing::DragOptions,
+    ) -> Result<(), String> {
+        nsh_testing::agent::refuse_custom_drag("dragAndHold", options)?;
+        self.mouse("mouseMoved", from, 0);
+        self.mouse("mousePressed", from, 1);
+        std::thread::sleep(nsh_testing::agent::LANDING);
+        for at in nsh_testing::agent::drag_path(from, to) {
+            std::thread::sleep(FRAME);
+            self.mouse("mouseMoved", at, 1);
+        }
+        Ok(())
+    }
+
+    fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
+        self.mouse("mouseMoved", at, 1);
+        self.mouse("mouseReleased", at, 0);
+        Ok(())
+    }
+
+    fn hold_keys(&self, keys: &str, down: bool) -> Result<(), String> {
+        let mut bits = 0u32;
+        for name in keys.split('+') {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "mod" => bits |= if cfg!(target_os = "macos") { META } else { CTRL },
+                "ctrl" | "control" => bits |= CTRL,
+                "alt" | "option" => bits |= ALT,
+                "shift" => bits |= SHIFT,
+                "meta" | "cmd" | "command" | "super" | "win" => bits |= META,
+                other => {
+                    return Err(format!(
+                        "`{other}` is no modifier key: mod, shift, alt, ctrl or meta"
+                    ));
+                }
+            }
+        }
+        let mut held = self
+            .held_modifiers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if down {
+            *held |= bits;
+        } else {
+            *held &= !bits;
+        }
+        Ok(())
+    }
+
+    fn wheel(&self, at: Point<Points>, delta: Point<Points>) -> Result<(), String> {
+        self.mouse("mouseMoved", at, 0);
+        self.call(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseWheel",
+                "x": at.x.0,
+                "y": at.y.0,
+                "deltaX": delta.x.0,
+                "deltaY": delta.y.0,
+                "modifiers": self.held_modifiers(),
+            }),
+        );
+        Ok(())
+    }
+
+    fn press_button(&self, at: Point<Points>, button: nsh_core::MouseButton) -> Result<(), String> {
+        let (name, mask) = match button {
+            nsh_core::MouseButton::Left => ("left", 1),
+            nsh_core::MouseButton::Right => ("right", 2),
+            nsh_core::MouseButton::Middle => ("middle", 4),
+            nsh_core::MouseButton::Back => ("back", 8),
+            nsh_core::MouseButton::Forward => ("forward", 16),
+        };
+        self.mouse("mouseMoved", at, 0);
+        for kind in ["mousePressed", "mouseReleased"] {
+            self.call(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": kind,
+                    "x": at.x.0,
+                    "y": at.y.0,
+                    "button": name,
+                    "buttons": if kind == "mousePressed" { mask } else { 0 },
+                    "modifiers": self.held_modifiers(),
+                    "clickCount": 1,
+                }),
+            );
+        }
+        Ok(())
+    }
+
+    fn capabilities(&self) -> nsh_dev::protocol::TargetCapabilities {
+        nsh_dev::protocol::TargetCapabilities::web()
+    }
+
     fn mouse(&self) -> bool {
         true
     }
@@ -552,6 +667,7 @@ impl Native for WebNative {
                     "y": at.y.0,
                     "button": "right",
                     "buttons": if kind == "mousePressed" { 2 } else { 0 },
+                    "modifiers": self.held_modifiers(),
                     "clickCount": 1,
                 }),
             );
@@ -700,6 +816,15 @@ impl Native for WebNative {
 
     fn screenshot(&self) -> Result<Vec<u8>, String> {
         use base64::Engine as _;
+        // Wait for web fonts to finish loading so screenshots stay deterministic.
+        let _ = self.page.call(
+            "Runtime.evaluate",
+            json!({
+                "expression": "document.fonts ? document.fonts.ready.then(() => true) : true",
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+        );
         let shot = self
             .page
             .call("Page.captureScreenshot", json!({ "format": "png" }))?;

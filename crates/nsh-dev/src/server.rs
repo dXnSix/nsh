@@ -437,12 +437,33 @@ impl DevServer {
             .any(|host| host.steps.is_some())
     }
 
+    /// Negotiated test capabilities of the latest connected host taking test steps.
+    pub fn tester_capabilities(&self) -> Option<crate::protocol::TargetCapabilities> {
+        self.shared
+            .hosts
+            .lock()
+            .expect("hosts lock")
+            .iter()
+            .rev()
+            .find(|host| host.steps.is_some())
+            .and_then(|host| host.capabilities)
+    }
+
     /// Asks the host that connected last of those taking test steps to
     /// take `step`, and waits for its outcome, `timeout` at most: what a
     /// query gives (`null` for actions), or why it failed. Blocks: call it
     /// off the server's threads.
     pub fn step(&self, step: TestStep, timeout: Duration) -> Result<serde_json::Value, String> {
-        take_step(&self.shared, None, step, timeout)
+        match take_step_outcome(&self.shared, None, step, timeout) {
+            StepOutcome::Done { value } => Ok(value),
+            StepOutcome::Failed { message, .. } => Err(message),
+        }
+    }
+
+    /// Like [`DevServer::step`], returning the typed [`StepOutcome`] including
+    /// [`crate::protocol::TestErrorKind`].
+    pub fn step_outcome(&self, step: TestStep, timeout: Duration) -> StepOutcome {
+        take_step_outcome(&self.shared, None, step, timeout)
     }
 
     /// How many connected hosts ask before reloading: a change to the
@@ -614,26 +635,32 @@ impl DevServer {
 }
 
 /// Asks `host` (the host that connected last of those taking steps when
-/// `None`) to take `step`, and waits for its outcome, `timeout` at most.
+/// `None`) to take `step`, and waits for its typed [`StepOutcome`], `timeout` at most.
 /// Blocks: call it off the server's threads.
-fn take_step(
+fn take_step_outcome(
     shared: &Shared,
     host: Option<u64>,
     step: TestStep,
     timeout: Duration,
-) -> Result<serde_json::Value, String> {
+) -> StepOutcome {
     let (connection, host) = {
         let hosts = shared.hosts.lock().expect("hosts lock");
         let mut takers = hosts
             .iter()
             .filter_map(|h| h.steps.clone().map(|steps| (h.id, steps)));
         match host {
-            None => takers
-                .next_back()
-                .ok_or("no host that takes test steps is connected")?,
-            Some(id) => takers
-                .find(|(taker, _)| *taker == id)
-                .ok_or("the host left, or takes no steps")?,
+            None => match takers.next_back() {
+                Some(found) => found,
+                None => {
+                    return StepOutcome::failed("no host that takes test steps is connected", None);
+                }
+            },
+            Some(id) => match takers.find(|(taker, _)| *taker == id) {
+                Some(found) => found,
+                None => {
+                    return StepOutcome::failed("the host left, or takes no steps", None);
+                }
+            },
         }
     };
     let id = shared.next_step.fetch_add(1, Ordering::Relaxed);
@@ -641,11 +668,14 @@ fn take_step(
     // A host closes the connection on a message larger than it takes.
     let size = encoded_size(&message);
     if size > MAX_MESSAGE_SIZE {
-        return Err(format!(
-            "the step is {} MiB encoded, more than the {} MiB a message to the host carries",
-            size.div_ceil(1 << 20),
-            MAX_MESSAGE_SIZE >> 20
-        ));
+        return StepOutcome::failed(
+            format!(
+                "the step is {} MiB encoded, more than the {} MiB a message to the host carries",
+                size.div_ceil(1 << 20),
+                MAX_MESSAGE_SIZE >> 20
+            ),
+            None,
+        );
     }
     let (tx, rx) = std::sync::mpsc::channel();
     shared
@@ -655,26 +685,30 @@ fn take_step(
         .insert(id, (connection, tx));
     if host.send(message).is_err() {
         shared.steps.lock().expect("steps lock").remove(&id);
-        return Err("the host left".into());
+        return StepOutcome::failed("the host left", None);
     }
     let outcome = rx.recv_timeout(timeout);
     shared.steps.lock().expect("steps lock").remove(&id);
     match outcome {
-        Ok(StepOutcome::Done { value }) => Ok(value),
-        Ok(StepOutcome::Failed { message }) => Err(message),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
-            "the host did not take the step in {} s",
-            timeout.as_secs_f64()
-        )),
+        Ok(outcome) => outcome,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => StepOutcome::failed(
+            format!("the host did not take the step in {} s", timeout.as_secs_f64()),
+            Some(crate::protocol::TestErrorKind::TimedOut),
+        ),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) if size > OLD_HOST_FRAME_SIZE => {
-            Err(format!(
-                "the host left while taking a {} MiB step (hosts built with an older nsh take \
-                 at most {} MiB)",
-                size.div_ceil(1 << 20),
-                OLD_HOST_FRAME_SIZE >> 20
-            ))
+            StepOutcome::failed(
+                format!(
+                    "the host left while taking a {} MiB step (hosts built with an older nsh take \
+                     at most {} MiB)",
+                    size.div_ceil(1 << 20),
+                    OLD_HOST_FRAME_SIZE >> 20
+                ),
+                None,
+            )
         }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("the host left".into()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            StepOutcome::failed("the host left", None)
+        }
     }
 }
 
@@ -967,6 +1001,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
         attach,
         running,
         reload_prompt,
+        capabilities,
     } = serde_json::from_str(&text)?
     else {
         return Err("expected hello".into());
@@ -1033,6 +1068,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
         build,
         takes_steps.then(|| step_tx.clone()),
         host.prompts,
+        capabilities,
     );
     if testing {
         // Before the first bundle: what the app starts with.
@@ -1221,6 +1257,8 @@ struct ConnectedHost {
     /// What sends it a message, when it takes steps (a test session's, or
     /// an attached development session's).
     steps: Option<tokio::sync::mpsc::UnboundedSender<ServerMessage>>,
+    /// Negotiated test capabilities advertised in `ClientMessage::Hello`.
+    capabilities: Option<crate::protocol::TargetCapabilities>,
 }
 
 /// A host connected after its hello: counted, listed and reported until its
@@ -1240,6 +1278,7 @@ impl<'a> Connection<'a> {
         build: Option<u64>,
         steps: Option<tokio::sync::mpsc::UnboundedSender<ServerMessage>>,
         prompts: bool,
+        capabilities: Option<crate::protocol::TargetCapabilities>,
     ) -> Self {
         let id = shared.next_connection.fetch_add(1, Ordering::Relaxed);
         shared
@@ -1251,6 +1290,7 @@ impl<'a> Connection<'a> {
                 device: device.to_owned(),
                 platform,
                 steps,
+                capabilities,
             });
         shared.clients.fetch_add(1, Ordering::Relaxed);
         if prompts {
@@ -1423,6 +1463,7 @@ async fn serve_attach(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
             device: host.device.clone(),
             platform: host.platform,
             steps: host.steps.is_some(),
+            capabilities: host.capabilities,
         })
         .collect();
     send_attach(&mut socket, &AttachReply::Hosts { hosts }).await?;
@@ -1438,17 +1479,16 @@ async fn serve_attach(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
             continue;
         };
         let outcome = if matches!(step, TestStep::Quit) {
-            Err("an attached session leaves the app running: it does not quit it".to_owned())
+            StepOutcome::failed(
+                "an attached session leaves the app running: it does not quit it",
+                Some(crate::protocol::TestErrorKind::Unsupported),
+            )
         } else {
             let shared = shared.clone();
             tokio::task::spawn_blocking(move || {
-                take_step(&shared, Some(host), step, Duration::from_millis(timeout_ms))
+                take_step_outcome(&shared, Some(host), step, Duration::from_millis(timeout_ms))
             })
             .await?
-        };
-        let outcome = match outcome {
-            Ok(value) => StepOutcome::Done { value },
-            Err(message) => StepOutcome::Failed { message },
         };
         send_attach(&mut socket, &AttachReply::StepDone { id, outcome }).await?;
     }

@@ -362,17 +362,35 @@ enum Command {
         /// focus on this machine (`--target gpui` and `web`).
         #[arg(long, value_enum)]
         idiom: Option<run::DevIdiom>,
+        /// Execution fidelity mode:
+        /// - `headless`: in-process headless NSH engine without `--target`.
+        /// - `offscreen`: native platform host offscreen without focus steal or TCC.
+        /// - `live`: visible foreground platform host.
+        #[arg(long, value_enum, conflicts_with = "attach")]
+        mode: Option<test::TestMode>,
         /// With `--target`: nothing of the apps shows on this machine's
         /// screen, and nothing the run started is left running after it.
-        /// The hosts and their rendering are the platform's own, pictures
-        /// included. On macOS, Windows and GPUI the windows stay off the
-        /// screen; on Linux they open on a virtual display (Xvfb); on iOS
-        /// and Android the apps run in a simulator or emulator of NSH's own
-        /// without a window, like the one `--device` names, else the newest.
-        /// Runs without `--target`, and on `web` and `tui`, never show
-        /// anything.
+        /// Alias for `--mode offscreen`.
         #[arg(long, conflicts_with_all = ["foreground", "attach"])]
         headless: bool,
+        /// Hidden alias for `--mode offscreen` / background host execution.
+        #[arg(long, hide = true, conflicts_with_all = ["foreground", "attach"])]
+        background: bool,
+        /// Directory where bounded Failure Packets (`<slug>.failure.json`) and
+        /// Set-of-Mark SVG wireframes (`<slug>.svg`) are written on failure.
+        /// Zero files are written when all tests pass.
+        #[arg(long, value_name = "DIR", env = "NSH_TEST_FAILURE_DIR")]
+        failure_dir: Option<PathBuf>,
+        /// Record deterministic `.tinto-capsule.zip` replay capsules on test
+        /// failure (optional output directory; defaults to `.nsh/test/capsules`).
+        #[arg(
+            long,
+            value_name = "DIR",
+            num_args = 0..=1,
+            default_missing_value = ".nsh/test/capsules",
+            env = "NSH_TEST_CAPSULE_DIR"
+        )]
+        capsule_on_failure: Option<PathBuf>,
         /// Drive the app of a development session that runs already (`nsh
         /// run`, `nsh dev`) in the window it shows, as it is, instead of
         /// opening one: the session on this port, else the one running on
@@ -1886,7 +1904,11 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             display,
             foreground,
             idiom,
+            mode,
             headless,
+            background,
+            failure_dir,
+            capsule_on_failure,
             attach,
         } => {
             ios_device::set_signing(sign, profile);
@@ -1912,7 +1934,11 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 display.map(|n| n as usize),
                 foreground,
                 idiom,
+                mode,
                 headless,
+                background,
+                failure_dir,
+                capsule_on_failure,
                 attach,
             );
         }

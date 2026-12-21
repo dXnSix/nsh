@@ -31,11 +31,14 @@
 
 #[cfg(feature = "agent")]
 pub mod agent;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod capsule;
 mod drag;
 #[cfg(feature = "js")]
 mod driver;
 mod duration;
 mod failure;
+pub mod failure_packet;
 // An engine on a thread of its own: not in WebAssembly, where only the
 // agent's model runs (the web's page).
 #[cfg(not(target_arch = "wasm32"))]
@@ -43,6 +46,7 @@ mod headless;
 pub mod menu;
 #[cfg(feature = "js")]
 mod module;
+pub mod oracles;
 #[cfg(feature = "js")]
 mod page_host;
 #[cfg(any(feature = "agent", feature = "js"))]
@@ -64,6 +68,7 @@ mod trace;
 mod values;
 #[cfg(any(feature = "agent", feature = "js"))]
 mod window_json;
+pub mod wireframe_svg;
 
 #[cfg(feature = "bundle")]
 use std::{path::Path, sync::Arc};
@@ -83,9 +88,13 @@ pub use self::headless::{
     StubHandler, StubNetwork, StubReply, StubResponse, StubRoute, WAIT, default_answer,
     print_batch, start,
 };
+pub use nsh_dev::protocol::{
+    DiagnosticLevel, ExecutionFidelity, RuntimeDiagnostic, TargetCapabilities, TestErrorKind,
+    TestWorkCounts,
+};
 pub use self::{
     drag::DragOptions,
-    failure::{SCREEN_TEXT_LIMIT, screen_texts},
+    failure::{SCREEN_TEXT_LIMIT, StepError, screen_texts},
     root::{RootProps, WindowedRoot, WindowedRootWith, windowed_root, windowed_root_with},
     screen::{LayoutNode, LayoutScroll, LayoutText, Pick, Screen},
     storage::MemoryStorage,
@@ -101,7 +110,8 @@ pub use self::{
     },
     run::{
         BailCounter, Built, Compile, Entry, Failure, FailureLocation, HostOptions, HostTarget,
-        Output, StartHost, TestFilter, TestResult, TestRun, TestStatus, extract_location, run_file,
+        Output, StartHost, TestFilter, TestResult, TestRun, TestStatus, configured_capsule_dir,
+        configured_failure_dir, extract_location, run_file, set_artifact_dirs,
     },
     runner::{PROTOCOL, Reply, RunnerMessage, TestRequest, runner},
 };

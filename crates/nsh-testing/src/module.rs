@@ -323,8 +323,8 @@ impl Testing {
         let opening = blocking(move || session.open(&entry, launch));
         let (app, storage, requests) = serve(server.as_ref(), opening)
             .await
-            .map_err(step_error)?
-            .map_err(|e| step_error(e.to_string()))?
+            .map_err(JsError::Error)?
+            .map_err(|e| JsError::Error(e.to_string()))?
             .map_err(step_error)?;
         Ok(App {
             steps: Steps {
@@ -1374,15 +1374,19 @@ impl JsValue for DragTo {
 
 impl DragTo {
     /// How far the pointer moves from the middle of what `from` names.
-    fn resolve(self, app: &mut dyn Driver, from: &str) -> Result<Point<Points>, String> {
+    fn resolve(
+        self,
+        app: &mut dyn Driver,
+        from: &str,
+    ) -> Result<Point<Points>, failure::StepError> {
         let target = match self {
             Self::By(by) => return Ok(nsh_core::geometry::point(by.x, by.y)),
             Self::Onto(target) => target,
         };
-        let mut middle = |selector: &str| -> Result<(f32, f32), String> {
+        let mut middle = |selector: &str| -> Result<(f32, f32), failure::StepError> {
             let l = app
                 .layout(selector)?
-                .ok_or_else(|| format!("no view matches `{selector}`"))?;
+                .ok_or_else(|| failure::StepError::not_found_err("view", selector))?;
             Ok((l.x + l.width / 2.0, l.y + l.height / 2.0))
         };
         let (a, b) = (middle(from)?, middle(&target)?);
@@ -2596,9 +2600,12 @@ impl Clock {
 
     /// Sets the wall time (`Date.now()`, `new Date()`) to `time`, moving no
     /// timer.
-    pub fn set_system_time(&self, time: Time) -> Result<(), String> {
+    pub fn set_system_time(&self, time: Time) -> Result<(), JsError> {
         let mut app = self.steps.app.lock().unwrap_or_else(|e| e.into_inner());
-        app.as_mut().ok_or(CLOSED)?.set_system_time(time.0)
+        app.as_mut()
+            .ok_or_else(|| JsError::Error(CLOSED.to_owned()))?
+            .set_system_time(time.0)
+            .map_err(step_error)
     }
 
     /// Pauses the clock, as Playwright's `clock.pauseAt` does at the
@@ -2607,22 +2614,25 @@ impl Clock {
     /// now and leave the clock where it is; a frame the app asks for waits
     /// for the next move, and native animations keep their values. Waits
     /// (`wait`, `waitFor`, `waitUntil`) wait in real time only and reject
-    /// at their timeout. Headless, and on Windows with `--target windows`,
-    /// where the platform's animations are timed by the held clock: they
-    /// stand until `runFor` moves it, so a screenshot after it shows that
-    /// moment. The other real platforms reject it with
-    /// `ERR_NSH_TEST_UNSUPPORTED` for now.
-    pub fn pause(&self) -> Result<(), String> {
+    /// at their timeout. Supported on targets advertising the `clockPause`
+    /// capability; others reject with `ERR_NSH_TEST_UNSUPPORTED`.
+    pub fn pause(&self) -> Result<(), JsError> {
         let mut app = self.steps.app.lock().unwrap_or_else(|e| e.into_inner());
-        app.as_mut().ok_or(CLOSED)?.pause_clock()
+        app.as_mut()
+            .ok_or_else(|| JsError::Error(CLOSED.to_owned()))?
+            .pause_clock()
+            .map_err(step_error)
     }
 
     /// Resumes the clock after `pause()`: steps and waits move it
-    /// again while the app animates. The animations a platform held to
-    /// the clock (Windows) go on from where they stood.
-    pub fn resume(&self) -> Result<(), String> {
+    /// again while the app animates. Animations held to the clock resume
+    /// from where they stood.
+    pub fn resume(&self) -> Result<(), JsError> {
         let mut app = self.steps.app.lock().unwrap_or_else(|e| e.into_inner());
-        app.as_mut().ok_or(CLOSED)?.resume_clock()
+        app.as_mut()
+            .ok_or_else(|| JsError::Error(CLOSED.to_owned()))?
+            .resume_clock()
+            .map_err(step_error)
     }
 }
 
@@ -2669,11 +2679,18 @@ impl AppWindow {
     /// current directory, on this machine) when given. A real platform's
     /// (`nsh test --target`), which draws the window; a headless run draws
     /// nothing. Rejects when the window is not open.
-    pub async fn screenshot(this: Instance<Self>, path: Option<String>) -> Result<Vec<u8>, String> {
+    pub async fn screenshot(
+        this: Instance<Self>,
+        path: Option<String>,
+    ) -> Result<Vec<u8>, JsError> {
         let (app, id) = this.with(|w| (w.steps.app.clone(), w.id.clone()));
-        let bytes = on_app(&app, move |a| a.window_screenshot(&id)).await?;
+        let bytes = on_app(&app, move |a| a.window_screenshot(&id))
+            .await
+            .map_err(step_error)?;
         if let Some(path) = path {
-            save_screenshot(path, bytes.clone()).await?;
+            save_screenshot(path, bytes.clone())
+                .await
+                .map_err(JsError::Error)?;
         }
         Ok(bytes)
     }
@@ -2720,9 +2737,10 @@ impl Keyboard {
     }
 
     /// Holds modifier keys down (`"mod"`, `"shift"`, `"alt"`, `"ctrl"`,
-    /// `"meta"`, joined by `+`) until `up`: the presses, drags and hovers
-    /// meanwhile carry them (a Mod-click, a Shift-drag). Headless and on Linux;
-    /// elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
+    /// `"meta"`, joined by `+`) until `up`: the presses, drags, hovers, and
+    /// wheel turns meanwhile carry them (a Mod-click, a Shift-drag).
+    /// Supported on targets advertising the `holdKeys` capability; others
+    /// reject with `ERR_NSH_TEST_UNSUPPORTED`.
     pub async fn down(this: Instance<Self>, keys: String) -> Result<(), JsError> {
         let steps = this.with(|k| k.steps.clone());
         steps.run(move |app| app.hold_keys(&keys, true)).await
@@ -2757,8 +2775,8 @@ impl App {
     /// button instead: the view and those around it listening hear
     /// `onMouseUp` with that `button`, followed by `onAuxClick` unless back
     /// navigation consumed `"back"`, and no `onPress` (the back button goes
-    /// back too, as in browsers). Desktops and the web, headless and on
-    /// Windows for now; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
+    /// back too, as in browsers). Supported on targets advertising the
+    /// `pressButton` capability; others reject with `ERR_NSH_TEST_UNSUPPORTED`.
     pub async fn press(
         this: Instance<Self>,
         selector: String,
@@ -2809,8 +2827,8 @@ impl App {
     /// points (positive `y`: content moves up, as DOM's `deltaY`). The
     /// nearest view there listening hears `onWheel`, with the modifier keys
     /// `keyboard.down` holds (Ctrl-wheel zoom); otherwise the scroll view
-    /// the platform's rule picks moves. Desktops and the web, headless and on
-    /// Windows for now; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
+    /// the platform's rule picks moves. Supported on targets advertising the
+    /// `wheel` capability; others reject with `ERR_NSH_TEST_UNSUPPORTED`.
     pub async fn wheel(this: Instance<Self>, selector: String, by: WheelBy) -> Result<(), JsError> {
         let delta = nsh_core::geometry::point(by.x, by.y);
         step(&this, move |app| app.wheel(&selector, delta)).await
@@ -2838,7 +2856,8 @@ impl App {
 
     /// Drags as `drag` does but keeps the finger down, so the test can look
     /// at the screen mid-drag (a drag preview, a drop line); `drop()` lifts
-    /// it. Headless, Linux and iOS; other native agents reject this step.
+    /// it. Supported on targets advertising the `dragAndHold` capability;
+    /// others reject with `ERR_NSH_TEST_UNSUPPORTED`.
     pub async fn drag_and_hold(
         this: Instance<Self>,
         selector: String,
@@ -2854,8 +2873,8 @@ impl App {
     /// web links (`http:`, `https:`, as a browser drags them) on the middle
     /// of what `selector` names: it, or the nearest view around it
     /// listening, hears `onFileDrop`, the links in its `links`; any other
-    /// URL rejects. Desktops, headless, on Linux and
-    /// on macOS for now.
+    /// URL rejects. Supported on targets advertising the `dropFiles`
+    /// capability.
     pub async fn drop_files(
         this: Instance<Self>,
         selector: String,
@@ -2907,7 +2926,8 @@ impl App {
     /// place of what it composed, without changing its value
     /// (`onCompositionChange`); the input is laid out with it. An empty
     /// `text` ends the composition with nothing committed: end it so before
-    /// the next step on the input. Headless, on macOS, Windows, iOS and Android for now.
+    /// the next step on the input. Supported on targets advertising the
+    /// `compose` capability.
     pub async fn compose(
         this: Instance<Self>,
         selector: String,
@@ -3036,7 +3056,7 @@ impl App {
                     on_app(&app, move |a| a.next_frame(clock_left)),
                 )
                 .await
-                .and_then(|framed| framed)
+                .map_err(JsError::Error)?
                 .map_err(step_error)?;
                 // A paused clock (`clock.pause()`) does not move: the wait
                 // goes on in real time only.
@@ -3049,7 +3069,7 @@ impl App {
                 on_app(&app, move |a| a.next_change(wait)),
             )
             .await
-            .and_then(|changed| changed)
+            .map_err(JsError::Error)?
             .map_err(step_error)?;
         }
     }
@@ -3098,8 +3118,9 @@ impl App {
     /// The style of the characters `selector` names, from the first
     /// character. `id:<testID>` names a nested text. `text:<text>` names
     /// where the text reads it. The parts before the last name the views
-    /// to look in (`id:note >> text:here`). Headless tests read this style;
-    /// an empty span reports an error because it has no first character.
+    /// to look in (`id:note >> text:here`). Supported headless and across
+    /// real `--target` hosts; an empty span reports an error because it has
+    /// no first character.
     pub fn span_style(&self, selector: String) -> Result<SpanStyle, JsError> {
         self.with(|app| app.span_style(&selector).map(SpanStyle::from))
     }
@@ -3172,14 +3193,16 @@ impl App {
     }
 
     /// What the app's storage holds now.
-    pub fn storage(&self) -> Result<Entries, String> {
+    pub fn storage(&self) -> Result<Entries, JsError> {
         if let Some(storage) = &self.storage {
             return Ok(Entries(storage.entries()));
         }
         // On a real host: as the host's app keeps it.
         let mut app = self.steps.app.lock().unwrap_or_else(|e| e.into_inner());
-        let driver = app.as_mut().ok_or(CLOSED)?;
-        Ok(Entries(driver.storage()?))
+        let driver = app
+            .as_mut()
+            .ok_or_else(|| JsError::Error(CLOSED.to_owned()))?;
+        Ok(Entries(driver.storage().map_err(step_error)?))
     }
 
     /// Goes back as the user does (a header's back button, swiping a sheet
@@ -3272,7 +3295,8 @@ impl App {
     /// would vary with the machine:
     /// `const before = app.workCounts(); await app.press("id:more");`
     /// `expect(app.workCounts().textMeasures - before.textMeasures).toBe(1)`.
-    /// Headless runs only.
+    /// Supported headless and across real `--target` hosts advertising
+    /// `workCounts`.
     pub fn work_counts(&self) -> Result<WorkCounts, JsError> {
         self.with(|app| Ok(app.work_counts()?.into()))
     }
@@ -3399,11 +3423,11 @@ impl App {
     }
 
     /// The requests the app made, in order.
-    pub fn requests(&self) -> Result<Vec<StubRequest>, String> {
+    pub fn requests(&self) -> Result<Vec<StubRequest>, JsError> {
         let requests = self
             .requests
             .as_ref()
-            .ok_or_else(|| headless_only("`requests()`"))?;
+            .ok_or_else(|| step_error(headless_only("`requests()`")))?;
         Ok(requests.requests().iter().map(StubRequest::from).collect())
     }
 
@@ -3412,11 +3436,16 @@ impl App {
     /// (relative to the current directory, on this machine) when given: a
     /// real platform's (`nsh test --target`), which draws the app; a
     /// headless run draws nothing.
-    pub async fn screenshot(this: Instance<Self>, path: Option<String>) -> Result<Vec<u8>, String> {
+    pub async fn screenshot(
+        this: Instance<Self>,
+        path: Option<String>,
+    ) -> Result<Vec<u8>, JsError> {
         let app = this.with(|a| a.steps.app.clone());
-        let bytes = on_app(&app, |a| a.screenshot()).await?;
+        let bytes = on_app(&app, |a| a.screenshot()).await.map_err(step_error)?;
         if let Some(path) = path {
-            save_screenshot(path, bytes.clone()).await?;
+            save_screenshot(path, bytes.clone())
+                .await
+                .map_err(JsError::Error)?;
         }
         Ok(bytes)
     }
@@ -3553,8 +3582,11 @@ impl App {
     }
 
     /// `f` with the app as it is now (the batches that came applied); a
-    /// failure has the `code` it says ([`step_error`]).
-    fn with<R>(&self, f: impl FnOnce(&mut dyn Driver) -> Result<R, String>) -> Result<R, JsError> {
+    /// failure carries its typed [`failure::StepError`] code directly.
+    fn with<R>(
+        &self,
+        f: impl FnOnce(&mut dyn Driver) -> Result<R, failure::StepError>,
+    ) -> Result<R, JsError> {
         let mut app = self.steps.app.lock().unwrap_or_else(|e| e.into_inner());
         let Some(app) = app.as_deref_mut() else {
             return Err(JsError::Error(CLOSED.to_owned()));
@@ -3568,41 +3600,40 @@ impl App {
 /// else as [`default_answer`] says.
 async fn step(
     this: &Instance<App>,
-    f: impl FnOnce(&mut dyn Driver) -> Result<(), String> + Send + 'static,
+    f: impl FnOnce(&mut dyn Driver) -> Result<(), failure::StepError> + Send + 'static,
 ) -> Result<(), JsError> {
     this.with(|a| a.steps.clone()).run(f).await
 }
 
-/// A step's failure as JS gets it: an `Error` with the `code` its message
-/// says ([`failure::code_of`]), which tests match instead of the message.
-fn step_error(message: String) -> JsError {
-    match failure::code_of(&message) {
-        Some(code) => JsError::Error(message).with_code(code),
-        None => JsError::Error(message),
-    }
+/// A step's failure as JS gets it: an `Error` carrying the typed `code`,
+/// `errorKind`, and optional `selector`/`cover` from [`failure::StepError`].
+fn step_error(error: failure::StepError) -> JsError {
+    error.into_js_error()
 }
 
 impl Steps {
     /// Runs the step `f` on a blocking thread, then answers the dialogs it
-    /// showed ([`step`]); a failure has the `code` it says ([`step_error`]).
+    /// showed ([`step`]); a failure carries its typed [`failure::StepError`].
     async fn run(
         &self,
-        f: impl FnOnce(&mut dyn Driver) -> Result<(), String> + Send + 'static,
+        f: impl FnOnce(&mut dyn Driver) -> Result<(), failure::StepError> + Send + 'static,
     ) -> Result<(), JsError> {
         self.run_step(f).await.map_err(step_error)
     }
 
     async fn run_step(
         &self,
-        f: impl FnOnce(&mut dyn Driver) -> Result<(), String> + Send + 'static,
-    ) -> Result<(), String> {
+        f: impl FnOnce(&mut dyn Driver) -> Result<(), failure::StepError> + Send + 'static,
+    ) -> Result<(), failure::StepError> {
         let Steps {
             app,
             server,
             dialog,
             pick,
         } = self;
-        serve(server.as_deref(), on_app(app, f)).await??;
+        serve(server.as_deref(), on_app(app, f))
+            .await
+            .map_err(failure::StepError::new)??;
         loop {
             let pending = on_app(app, |a| Ok(a.pending_dialog())).await?;
             let Some(shown) = pending else {
@@ -3614,7 +3645,8 @@ impl Steps {
                 let files = match handler {
                     Some(handler) => handler
                         .call_async(PickRequest::from(&asked))
-                        .await?
+                        .await
+                        .map_err(failure::StepError::new)?
                         .unwrap_or_default()
                         .into_iter()
                         .map(PickFile::into_picked)
@@ -3625,22 +3657,28 @@ impl Steps {
                     server.as_deref(),
                     on_app(app, move |a| a.answer_pick(files)),
                 )
-                .await??;
+                .await
+                .map_err(failure::StepError::new)??;
                 continue;
             };
             let handler = dialog.borrow().clone();
             let answer = match handler {
-                Some(handler) => match handler.call_async((&shown).into()).await? {
+                Some(handler) => match handler
+                    .call_async((&shown).into())
+                    .await
+                    .map_err(failure::StepError::new)?
+                {
                     Some(text) => headless::DialogAnswer::Press(text),
                     None => headless::DialogAnswer::Dismiss,
                 },
-                None => default_answer(&shown)?,
+                None => default_answer(&shown).map_err(failure::StepError::new)?,
             };
             serve(
                 server.as_deref(),
                 on_app(app, move |a| a.answer_dialog(answer)),
             )
-            .await??;
+            .await
+            .map_err(failure::StepError::new)??;
         }
     }
 }
@@ -3655,15 +3693,17 @@ async fn save_screenshot(path: String, bytes: Vec<u8>) -> Result<(), String> {
 /// `f` with the app `app`, on a blocking thread.
 async fn on_app<R: Send + 'static>(
     app: &OpenApp,
-    f: impl FnOnce(&mut dyn Driver) -> Result<R, String> + Send + 'static,
-) -> Result<R, String> {
+    f: impl FnOnce(&mut dyn Driver) -> Result<R, failure::StepError> + Send + 'static,
+) -> Result<R, failure::StepError> {
     let app = app.clone();
     blocking(move || {
         let mut app = app.lock().unwrap_or_else(|e| e.into_inner());
-        f(app.as_deref_mut().ok_or(CLOSED)?)
+        f(app
+            .as_deref_mut()
+            .ok_or_else(|| failure::StepError::new(CLOSED))?)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| failure::StepError::new(e.to_string()))?
 }
 
 /// What a test expects of a value (`expect`); each check throws when it
@@ -4081,8 +4121,8 @@ impl Expectation {
             (None, false) => "",
         };
         Check::new(move |host| {
-            let value = value.get(host)?;
-            let (holds, wanted) = holds(host, value.get())?;
+            let value = value.get(host).map_err(JsError::Error)?;
+            let (holds, wanted) = holds(host, value.get()).map_err(JsError::Error)?;
             if holds != not {
                 return Ok(());
             }
@@ -4116,14 +4156,17 @@ impl Expectation {
                     (message, Some(shown), None, None)
                 }
             };
-            crate::run::record_assertion(crate::run::AssertionDetail {
-                message: message.clone(),
-                matcher: matcher_name,
-                expected,
-                actual,
-                path,
-            });
-            Err(message)
+            let mut err = JsError::Error(message).with("matcher", matcher_name);
+            if let Some(expected) = expected {
+                err = err.with("expected", expected);
+            }
+            if let Some(actual) = actual {
+                err = err.with("actual", actual);
+            }
+            if let Some(path) = path {
+                err = err.with("path", path);
+            }
+            Err(err)
         })
     }
 }
@@ -4192,16 +4235,19 @@ impl Rejection {
             .err()
             .map(|e| error_json(&e));
         Ok(Check::new(move |host| {
-            let subset = subset.get(host)?;
-            subset_of(subset.get())?;
+            let subset = subset.get(host).map_err(JsError::Error)?;
+            subset_of(subset.get()).map_err(JsError::Error)?;
             let error = match &error {
-                Some(json) => Some(JsOwned::new(host, host.json(json).map_err(|e| e.0)?)),
+                Some(json) => Some(JsOwned::new(
+                    host,
+                    host.json(json).map_err(|e| JsError::Error(e.0))?,
+                )),
                 None => None,
             };
             let (holds, mismatch) = match &error {
                 Some(error) => {
                     let mismatch = values::first_subset_mismatch(error.get(), subset.get())
-                        .map_err(|e| e.0)?;
+                        .map_err(|e| JsError::Error(e.0))?;
                     (mismatch.is_none(), mismatch)
                 }
                 None => (false, None),
@@ -4235,18 +4281,24 @@ impl Rejection {
                     (message, Some(subset), None, None)
                 }
             };
-            crate::run::record_assertion(crate::run::AssertionDetail {
-                message: message.clone(),
-                matcher: if not {
-                    "rejects.not.toMatchObject".into()
+            let mut err = JsError::Error(message).with(
+                "matcher",
+                if not {
+                    "rejects.not.toMatchObject"
                 } else {
-                    "rejects.toMatchObject".into()
+                    "rejects.toMatchObject"
                 },
-                expected,
-                actual,
-                path,
-            });
-            Err(message)
+            );
+            if let Some(expected) = expected {
+                err = err.with("expected", expected);
+            }
+            if let Some(actual) = actual {
+                err = err.with("actual", actual);
+            }
+            if let Some(path) = path {
+                err = err.with("path", path);
+            }
+            Err(err)
         }))
     }
 }
@@ -4352,9 +4404,9 @@ fn thrown(
     subject: &str,
     what: &str,
     matcher: &'static str,
-) -> Result<(), String> {
+) -> Result<(), JsError> {
     let holds = match (error, expected) {
-        (Some(error), Some(expected)) => expected.matches(host, error)?,
+        (Some(error), Some(expected)) => expected.matches(host, error).map_err(JsError::Error)?,
         (Some(_), None) => true,
         (None, _) => false,
     };
@@ -4371,14 +4423,14 @@ fn thrown(
         Some(actual) => format!("expected {subject} {not_}{what}{wanted}; it threw {actual}"),
         None => format!("expected {subject} {not_}{what}{wanted}; it did not"),
     };
-    crate::run::record_assertion(crate::run::AssertionDetail {
-        message: message.clone(),
-        matcher: matcher.to_owned(),
-        expected: expected_desc,
-        actual: actual_desc,
-        path: None,
-    });
-    Err(message)
+    let mut err = JsError::Error(message).with("matcher", matcher);
+    if let Some(expected) = expected_desc {
+        err = err.with("expected", expected);
+    }
+    if let Some(actual) = actual_desc {
+        err = err.with("actual", actual);
+    }
+    Err(err)
 }
 
 /// `error` as failure messages say it: its class, message and `code`

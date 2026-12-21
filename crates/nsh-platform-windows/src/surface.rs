@@ -47,6 +47,7 @@ enum Message {
     /// An app error, as text, and whether the app did not start
     /// ([`nsh_engine::AppErrorKind::Load`]).
     Error(String, bool),
+    Diagnostic(log::Level, String, String),
     Frame,
     HotUpdateFailed,
     /// The engine laid a root out at this size ([`MountSink::resized`],
@@ -133,6 +134,14 @@ impl MountSink for Sink {
     fn report(&self, error: &nsh_engine::AppError) {
         let load = error.kind == nsh_engine::AppErrorKind::Load;
         self.send(Message::Error(error.to_string(), load));
+    }
+
+    fn diagnostic(&self, level: log::Level, source: &str, message: &str) {
+        self.send(Message::Diagnostic(
+            level,
+            source.to_owned(),
+            message.to_owned(),
+        ));
     }
 
     fn request_frame(&self) {
@@ -1838,6 +1847,14 @@ impl Surface {
                 if load && let Some(f) = &*self.on_load_failed.borrow() {
                     f(&message);
                 }
+            }
+            Message::Diagnostic(level, source, message) => {
+                #[cfg(feature = "dev")]
+                if let Some(model) = &*self.test_model.borrow() {
+                    model.diagnostic(level, &source, &message);
+                }
+                #[cfg(not(feature = "dev"))]
+                let _ = (level, source, message);
             }
             Message::Frame => {
                 self.js_frame.set(true);

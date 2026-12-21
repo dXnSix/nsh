@@ -79,27 +79,34 @@ impl Attachment {
         step: TestStep,
         timeout: Duration,
     ) -> Result<serde_json::Value, String> {
+        match self.step_outcome(host, step, timeout) {
+            StepOutcome::Done { value } => Ok(value),
+            StepOutcome::Failed { message, .. } => Err(message),
+        }
+    }
+
+    /// Like [`AttachClient::step`], returning the typed [`StepOutcome`].
+    pub fn step_outcome(&self, host: u64, step: TestStep, timeout: Duration) -> StepOutcome {
         let mut socket = self.socket.lock().unwrap_or_else(|e| e.into_inner());
         let id = socket.next;
         socket.next += 1;
-        socket.send(&AttachRequest::Step {
+        if let Err(message) = socket.send(&AttachRequest::Step {
             id,
             host,
             step,
             timeout_ms: timeout.as_millis().min(u128::from(u64::MAX)) as u64,
-        })?;
+        }) {
+            return StepOutcome::failed(message, None);
+        }
         let deadline = Instant::now() + timeout + ROUND_TRIP;
         loop {
-            match socket.read(deadline)? {
-                AttachReply::StepDone { id: done, outcome } if done == id => {
-                    return match outcome {
-                        StepOutcome::Done { value } => Ok(value),
-                        StepOutcome::Failed { message } => Err(message),
-                    };
+            match socket.read(deadline) {
+                Ok(AttachReply::StepDone { id: done, outcome }) if done == id => return outcome,
+                Ok(AttachReply::Refused { message }) => {
+                    return StepOutcome::failed(message, None);
                 }
-                AttachReply::Refused { message } => return Err(message),
-                // An earlier step's, which its caller gave up on.
-                _ => {}
+                Ok(_) => {}
+                Err(message) => return StepOutcome::failed(message, None),
             }
         }
     }

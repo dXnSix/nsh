@@ -398,6 +398,7 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
         .filter_map(|set| set.specifier().map(str::to_owned))
         .collect();
     host.tests = true;
+    host.capabilities = Some(nsh_dev::protocol::TargetCapabilities::desktop());
     // A dev tool observing the app keeps the surface's model for itself:
     // `nsh test --attach` would replace it, so the host takes no attached
     // steps then.

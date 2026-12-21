@@ -54,14 +54,15 @@ use nsh_core::{
     geometry::{Bounds, Point, Points, Size, point, px},
 };
 use nsh_dev::protocol::{
-    AccessibilityNode, LayoutNode, PickTarget, SceneQuery, SpanStyle, StepOutcome,
-    TestClipboardItem, TestStep, ViewLayout, ViewStyle,
+    AccessibilityNode, DiagnosticLevel, LayoutNode, PickTarget, RuntimeDiagnostic, SceneQuery,
+    SpanStyle, StepOutcome, TargetCapabilities, TestClipboardItem, TestErrorKind, TestStep,
+    TestWorkCounts, ViewLayout, ViewStyle,
 };
 
 mod forward;
 
 pub use self::forward::{Outgoing, Send as SendOutgoing};
-use crate::{DragOptions, MemoryStorage, screen::Screen, selector::Selector};
+use crate::{DragOptions, MemoryStorage, failure::StepError, screen::Screen, selector::Selector};
 pub use crate::{remote::RemoteKey, screen::Pick};
 
 /// How far a dragging finger moves in a display frame, as headless drags
@@ -284,6 +285,7 @@ impl nsh_core::inspect::DevDriver for ObservedDriver {
             Ok(step) => self.agent.take(step),
             Err(e) => StepOutcome::Failed {
                 message: format!("not a test step: {e}"),
+                kind: None,
             },
         };
         serde_json::to_value(outcome).unwrap_or(serde_json::Value::Null)
@@ -486,10 +488,15 @@ struct State {
     /// [`KEPT_ERRORS`], as a development session's app may run long
     /// without a step looking.
     errors: Vec<String>,
+    /// Captured runtime diagnostics (`console.error`/`warn`, unhandled
+    /// rejections, uncaught exceptions), bounded to [`KEPT_DIAGNOSTICS`].
+    diagnostics: Vec<RuntimeDiagnostic>,
 }
 
 /// How many of the app's errors a [`Model`] keeps for the next step.
 const KEPT_ERRORS: usize = 64;
+/// How many runtime diagnostics a [`Model`] retains.
+const KEPT_DIAGNOSTICS: usize = 256;
 
 impl Model {
     /// A model for a dev tool to observe the app with in a normal dev
@@ -547,6 +554,76 @@ impl Model {
         state.errors.push(message.into());
         drop(state);
         self.changed.notify_all();
+    }
+
+    /// Records a runtime diagnostic (`console.error`/`warn`, unhandled
+    /// promise rejection, uncaught exception) for inclusion in failure
+    /// packets and Silent Oracles.
+    pub fn diagnostic(&self, level: log::Level, source: &str, message: &str) {
+        let level = match level {
+            log::Level::Error => DiagnosticLevel::Error,
+            _ => DiagnosticLevel::Warn,
+        };
+        let mut state = self.lock();
+        if state.diagnostics.len() == KEPT_DIAGNOSTICS {
+            state.diagnostics.remove(0);
+        }
+        state.diagnostics.push(RuntimeDiagnostic {
+            level,
+            source: source.to_owned(),
+            message: message.to_owned(),
+        });
+    }
+
+    /// Returns all captured runtime diagnostics.
+    pub fn diagnostics(&self) -> Vec<RuntimeDiagnostic> {
+        self.lock().diagnostics.clone()
+    }
+
+    /// Reads deterministic engine work counts (`ops`, `commits`,
+    /// `mount_items`, `layouts`, `text_measures`) from the attached engine.
+    pub fn work_counts(&self) -> Result<TestWorkCounts, String> {
+        let engine = self
+            .setup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|s| s.engine.clone());
+        let Some(engine) = engine else {
+            return Err(crate::failure::unsupported_here(
+                "workCounts()",
+                "the app's engine is not attached to this test session",
+            ));
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            engine.work_counts(move |counts| {
+                let _ = tx.send(counts);
+            });
+            let counts = rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| String::from("the app's engine did not answer workCounts() in 5 s"))?;
+            let mut out = TestWorkCounts::default();
+            out.ops = counts.ops;
+            out.commits = counts.commits;
+            out.mount_items = counts.mount_items;
+            out.layouts = counts.layouts;
+            out.text_measures = counts.text_measures;
+            out.layout_cache_hits = counts.layout_cache_hits;
+            out.text_cache_hits = counts.text_cache_hits;
+            out.style_cache_hits = counts.style_cache_hits;
+            out.style_cache_misses = counts.style_cache_misses;
+            out.list_binds = counts.list_binds;
+            out.text_prepares = counts.text_prepares;
+            out.text_layout_shared = counts.text_layout_shared;
+            Ok(out)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = engine;
+            Ok(TestWorkCounts::default())
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -835,7 +912,7 @@ impl Model {
             let _ = (engine, clock, held);
             Err(crate::failure::unsupported_here(
                 if held { "clock.pause" } else { "clock.resume" },
-                "with `--target` it runs on Windows, Linux and macOS only for now; run the test without `--target`",
+                "the active target does not advertise capability `clockPause`",
             ))
         }
         // (Windows, Linux and macOS time their animations by the engine's clock
@@ -1212,6 +1289,17 @@ pub trait Scene: Send + Sync {
     fn send_host_event(&self, name: &str, data: serde_json::Value) -> Result<(), String>;
     /// The URLs the app opened ([`Model::opened_urls`]).
     fn opened_urls(&self) -> Result<Vec<String>, String>;
+    /// Deterministic engine work counts since startup (`TestStep::WorkCounts`).
+    fn work_counts(&self) -> Result<TestWorkCounts, String> {
+        Err(crate::failure::unsupported_here(
+            "workCounts()",
+            "the active target does not advertise capability `workCounts`",
+        ))
+    }
+    /// Captured runtime diagnostics (`TestStep::Diagnostics`).
+    fn diagnostics(&self) -> Result<Vec<RuntimeDiagnostic>, String> {
+        Ok(Vec::new())
+    }
     /// The ids of the app's open windows, in opening order
     /// (`app.windowIds()`). Off the desktops (the web) there are none.
     fn window_ids(&self) -> Result<Vec<String>, String> {
@@ -1484,6 +1572,12 @@ impl Scene for Model {
     fn opened_urls(&self) -> Result<Vec<String>, String> {
         Ok(Model::opened_urls(self))
     }
+    fn work_counts(&self) -> Result<TestWorkCounts, String> {
+        Model::work_counts(self)
+    }
+    fn diagnostics(&self) -> Result<Vec<RuntimeDiagnostic>, String> {
+        Ok(Model::diagnostics(self))
+    }
 }
 
 /// `pick` as a [`SceneQuery::Pick`]'s answer: `{"one": id}`, `"none"`,
@@ -1617,6 +1711,8 @@ pub fn answer(model: &Model, step: &TestStep) -> Option<Result<serde_json::Value
         }
         TestStep::Layout { selector } => model.layout(selector).and_then(|l| json(to_value(l))),
         TestStep::LayoutTree => model.layout_nodes().and_then(|n| json(to_value(n))),
+        TestStep::WorkCounts => model.work_counts().and_then(|c| json(to_value(c))),
+        TestStep::Diagnostics => json(to_value(model.diagnostics())),
         TestStep::Accessibility { selector } => model
             .accessibility(selector.as_deref())
             .and_then(|a| json(to_value(a))),
@@ -1687,6 +1783,8 @@ pub fn answer(model: &Model, step: &TestStep) -> Option<Result<serde_json::Value
                 .send_host_event(name, data.clone())
                 .map(|()| Value::Null),
             SceneQuery::OpenedUrls => Ok(Value::from(model.opened_urls())),
+            SceneQuery::WorkCounts => model.work_counts().and_then(|c| json(to_value(c))),
+            SceneQuery::Diagnostics => json(to_value(model.diagnostics())),
             SceneQuery::Bounds { .. }
             | SceneQuery::TextBounds { .. }
             | SceneQuery::Viewport
@@ -1909,6 +2007,12 @@ impl Scene for RemoteScene {
     fn opened_urls(&self) -> Result<Vec<String>, String> {
         self.query(SceneQuery::OpenedUrls)
     }
+    fn work_counts(&self) -> Result<TestWorkCounts, String> {
+        self.query(SceneQuery::WorkCounts)
+    }
+    fn diagnostics(&self) -> Result<Vec<RuntimeDiagnostic>, String> {
+        self.query(SceneQuery::Diagnostics)
+    }
 }
 
 /// A key the agent presses.
@@ -2053,6 +2157,13 @@ pub trait Native: Send + Sync {
         to: Point<Points>,
         options: DragOptions,
     ) -> Result<(), String>;
+    /// Negotiated capability set supported by this native host.
+    fn capabilities(&self) -> TargetCapabilities {
+        let mut caps = TargetCapabilities::default();
+        caps.mouse = self.mouse();
+        caps.hover = self.mouse();
+        caps
+    }
     /// The platform has a mouse ([`Native::hover`]): the desktops and the
     /// web; not the phones.
     fn mouse(&self) -> bool {
@@ -2073,7 +2184,7 @@ pub trait Native: Send + Sync {
         let _ = (at, delta);
         Err(crate::failure::unsupported_here(
             "wheel",
-            "it runs headless and on Windows for now",
+            "the active target does not advertise capability `wheel`",
         ))
     }
     /// The mouse's secondary button pressed and released at `at` (a
@@ -2089,7 +2200,7 @@ pub trait Native: Send + Sync {
         let _ = (at, button);
         Err(crate::failure::unsupported_here(
             "press with a `button`",
-            "it runs headless and on Windows for now",
+            "the active target does not advertise capability `pressButton`",
         ))
     }
     /// The input that has the keyboard focus, where the platform can tell:
@@ -2101,18 +2212,20 @@ pub trait Native: Send + Sync {
     /// with it on the clipboard (the system's clipboard stays as it was).
     fn paste(&self, content: &nsh_core::PasteEvent) -> Result<(), String> {
         let _ = content;
-        Err(
-            "pasting in tests is not supported on this platform yet: run the test headless, \
-             on a desktop platform, iOS or the web"
-                .into(),
-        )
+        Err(crate::failure::unsupported_here(
+            "paste",
+            "the active target does not advertise capability `paste`",
+        ))
     }
     /// An input method composes `text` in the focused input: marked text
     /// at the caret, in place of what it composed; empty, the composition
     /// ends with nothing committed.
     fn compose(&self, text: &str) -> Result<(), String> {
         let _ = text;
-        Err("`compose` runs headless, on macOS, Windows, iOS and Android for now".into())
+        Err(crate::failure::unsupported_here(
+            "compose",
+            "the active target does not advertise capability `compose`",
+        ))
     }
     /// Chooses the action of the open context menu (`Menu.popup`) at the
     /// end of `path`: the labels of the submenus on the way, then its own.
@@ -2183,18 +2296,27 @@ pub trait Native: Send + Sync {
         options: DragOptions,
     ) -> Result<(), String> {
         let _ = (from, to, options);
-        Err("`dragAndHold` runs headless, on Linux, Windows and iOS for now".into())
+        Err(crate::failure::unsupported_here(
+            "dragAndHold",
+            "the active target does not advertise capability `dragAndHold`",
+        ))
     }
     /// Drops local files (`file:` URLs) at `at`, as a file manager's drag
     /// does.
     fn drop_files(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {
         let _ = (at, uris);
-        Err("`dropFiles` runs headless, on Linux, macOS and Windows for now".into())
+        Err(crate::failure::unsupported_here(
+            "dropFiles",
+            "the active target does not advertise capability `dropFiles`",
+        ))
     }
     /// Lets go of the button [`Native::drag_and_hold`] holds, at `at`.
     fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
         let _ = at;
-        Err("`drop` runs headless, on Linux, Windows and iOS for now".into())
+        Err(crate::failure::unsupported_here(
+            "drop",
+            "the active target does not advertise capability `dragAndHold`",
+        ))
     }
     /// Holds modifier keys down (`down`) or lets go of them: the presses,
     /// drags and hovers until then carry them. One that cannot refuses it.
@@ -2202,7 +2324,7 @@ pub trait Native: Send + Sync {
         let _ = keys;
         Err(crate::failure::unsupported_here(
             if down { "keyboard.down" } else { "keyboard.up" },
-            "holding keys runs headless, on Linux and Windows for now",
+            "the active target does not advertise capability `holdKeys`",
         ))
     }
     /// Types `text` into the focused input, key by key.
@@ -2469,6 +2591,7 @@ impl Tester {
                 id,
                 StepOutcome::Failed {
                     message: "the host runs no test session".into(),
+                    kind: None,
                 },
             );
         }
@@ -2618,18 +2741,28 @@ impl Agent {
         let question = matches!(step, TestStep::Scene { .. });
         let result = self.run(step);
         match (result, self.native.take_unanswered()) {
-            (Ok(_), Some(why)) if question => StepOutcome::Failed { message: why },
-            (Ok(value), _) => StepOutcome::Done { value },
-            (Err(message), Some(why)) if !message.contains(&why) => StepOutcome::Failed {
-                message: format!("{message} ({why})"),
+            (Ok(_), Some(why)) if question => StepOutcome::Failed {
+                message: why,
+                kind: None,
             },
-            (Err(message), _) => StepOutcome::Failed { message },
+            (Ok(value), _) => StepOutcome::Done { value },
+            (Err(err), Some(why)) if !err.message.contains(&why) => StepOutcome::Failed {
+                message: format!("{} ({why})", err.message),
+                kind: err.kind,
+            },
+            (Err(err), _) => StepOutcome::Failed {
+                message: err.message,
+                kind: err.kind,
+            },
         }
     }
 
-    fn run(&self, step: TestStep) -> Result<serde_json::Value, String> {
+    fn run(&self, step: TestStep) -> Result<serde_json::Value, StepError> {
         use serde_json::Value;
-        let done = |r: Result<(), String>| r.map(|()| Value::Null);
+        let done = |r: Result<(), StepError>| r.map(|()| Value::Null);
+        let native_unsupported = |res: Result<(), String>| {
+            res.map_err(|msg| StepError::typed(TestErrorKind::Unsupported, msg))
+        };
         // What is on screen depends on the window: the scene knows it before
         // it answers.
         if !matches!(step, TestStep::Scene { .. }) {
@@ -2637,7 +2770,8 @@ impl Agent {
         }
         match step {
             TestStep::Ready { timeout_ms } => {
-                done(wire_time(timeout_ms).and_then(|timeout| self.ready(timeout)))
+                let timeout = wire_time(timeout_ms)?;
+                done(self.ready(timeout))
             }
             TestStep::Press { selector } => done(self.press(&selector, None)),
             TestStep::PressAt { selector, x, y } => {
@@ -2653,7 +2787,9 @@ impl Agent {
                     (Some(x), Some(y)) => Some(point(px(x), px(y))),
                     (None, None) => None,
                     _ => {
-                        return done(Err("`press_button` requires both `x` and `y`".into()));
+                        return done(Err(StepError::new(
+                            "`press_button` requires both `x` and `y`",
+                        )));
                     }
                 };
                 let button = match button {
@@ -2673,7 +2809,10 @@ impl Agent {
                 x,
                 y,
                 hold_ms,
-            } => done(self.drag(&selector, x, y, DragOptions::from_ms(hold_ms)?)),
+            } => {
+                let options = DragOptions::from_ms(hold_ms)?;
+                done(self.drag(&selector, x, y, options))
+            }
             TestStep::Hover { selector } => done(self.hover(&selector)),
             TestStep::Wheel { selector, x, y } => done(self.wheel(&selector, point(px(x), px(y)))),
             TestStep::RightClick { selector } => done(self.right_click(&selector)),
@@ -2696,48 +2835,67 @@ impl Agent {
             TestStep::Menu => {
                 let menu = self.scene.menu()?;
                 serde_json::to_value(menu.map(|m| crate::menu::entries(&m)))
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| StepError::new(e.to_string()))
             }
             TestStep::ChooseMenuItem { label } => done(self.choose_menu_item(&label)),
             TestStep::CloseMenu => done(self.close_menu()),
-            TestStep::Clipboard => self.scene.clipboard().map(Value::from),
-            TestStep::ClipboardItem => {
-                serde_json::to_value(self.scene.clipboard_item()?).map_err(|e| e.to_string())
+            TestStep::Clipboard => Ok(Value::from(self.scene.clipboard()?)),
+            TestStep::ClipboardItem => serde_json::to_value(self.scene.clipboard_item()?)
+                .map_err(|e| StepError::new(e.to_string())),
+            TestStep::HostSend { name, data } => {
+                self.scene.send_host_event(&name, data)?;
+                done(self.settled())
             }
-            TestStep::HostSend { name, data } => done(
-                self.scene
-                    .send_host_event(&name, data)
-                    .and_then(|()| self.settled()),
-            ),
-            TestStep::OpenedUrls => self.scene.opened_urls().map(Value::from),
+            TestStep::OpenedUrls => Ok(Value::from(self.scene.opened_urls()?)),
             TestStep::DragAndHold {
                 selector,
                 x,
                 y,
                 hold_ms,
-            } => done(self.drag_and_hold(&selector, x, y, DragOptions::from_ms(hold_ms)?)),
+            } => {
+                let options = DragOptions::from_ms(hold_ms)?;
+                done(self.drag_and_hold(&selector, x, y, options))
+            }
             TestStep::Drop => done(self.drop_held()),
             TestStep::Compose { selector, text } => done(self.compose(&selector, &text)),
-            TestStep::DropFiles { selector, uris } => done(
-                self.find(&selector, "view", PickTarget::View)
-                    .and_then(|(_, at)| self.native.drop_files(at, uris))
-                    .and_then(|()| self.settled()),
-            ),
-            TestStep::HoldKeys { keys, down } => done(
-                self.native
-                    .hold_keys(&keys, down)
-                    .and_then(|()| self.settled()),
-            ),
-            TestStep::PressKey { keys } => {
-                done(self.native.press_keys(&keys).and_then(|()| self.settled()))
+            TestStep::DropFiles { selector, uris } => {
+                let (_, at) = self.find(&selector, "view", PickTarget::View)?;
+                if !self.native.capabilities().drop_files {
+                    native_unsupported(self.native.drop_files(at, uris))?;
+                } else {
+                    self.native.drop_files(at, uris)?;
+                }
+                done(self.settled())
             }
-            TestStep::PressRemoteKey { key } => done(
-                RemoteKey::parse(&key)
-                    .and_then(|key| self.native.press_remote_key(key))
-                    .and_then(|()| self.settled()),
-            ),
-            TestStep::Back => done(self.native.back().and_then(|()| self.settled())),
-            TestStep::Forward => done(self.native.forward().and_then(|()| self.settled())),
+            TestStep::HoldKeys { keys, down } => {
+                if !self.native.capabilities().hold_keys {
+                    native_unsupported(self.native.hold_keys(&keys, down))?;
+                } else {
+                    self.native.hold_keys(&keys, down)?;
+                }
+                done(self.settled())
+            }
+            TestStep::PressKey { keys } => {
+                self.native.press_keys(&keys)?;
+                done(self.settled())
+            }
+            TestStep::PressRemoteKey { key } => {
+                let key = RemoteKey::parse(&key)?;
+                self.native.press_remote_key(key)?;
+                done(self.settled())
+            }
+            TestStep::Back => {
+                self.native.back()?;
+                done(self.settled())
+            }
+            TestStep::Forward => {
+                if !self.native.capabilities().forward {
+                    native_unsupported(self.native.forward())?;
+                } else {
+                    self.native.forward()?;
+                }
+                done(self.settled())
+            }
             TestStep::Wait { ms } => {
                 let time = wire_time(ms)?;
                 self.clear_quiet();
@@ -2745,15 +2903,26 @@ impl Agent {
                 done(self.check())
             }
             TestStep::Clock { change } => {
-                done(self.scene.move_clock(change).and_then(|()| self.settled()))
+                let is_hold = matches!(
+                    change,
+                    nsh_dev::protocol::ClockChange::Pause | nsh_dev::protocol::ClockChange::Resume
+                );
+                if let Err(msg) = self.scene.move_clock(change) {
+                    if is_hold && !self.native.capabilities().clock_pause {
+                        return Err(StepError::unsupported_err(msg));
+                    }
+                    return Err(StepError::new(msg));
+                }
+                done(self.settled())
             }
             TestStep::WaitFor {
                 selector,
                 timeout_ms,
                 gone,
-            } => done(
-                wire_time(timeout_ms).and_then(|timeout| self.wait_for(&selector, timeout, gone)),
-            ),
+            } => {
+                let timeout = wire_time(timeout_ms)?;
+                done(self.wait_for(&selector, timeout, gone))
+            }
             TestStep::NextChange { timeout_ms } => {
                 self.clear_quiet();
                 let seen = self.scene.activity()?.batches;
@@ -2785,21 +2954,25 @@ impl Agent {
                 self.scene.matches(&selector)? || self.system_control(&selector).is_some(),
             )),
             TestStep::Enabled { selector } => Ok(Value::from(self.scene.enabled(&selector)?)),
-            TestStep::SpanStyle { selector } => {
-                serde_json::to_value(self.scene.span_style(&selector)?).map_err(|e| e.to_string())
-            }
-            TestStep::ViewStyle { selector } => {
-                serde_json::to_value(self.scene.view_style(&selector)?).map_err(|e| e.to_string())
-            }
-            TestStep::Layout { selector } => {
-                serde_json::to_value(self.layout(&selector)?).map_err(|e| e.to_string())
-            }
-            TestStep::LayoutTree => {
-                serde_json::to_value(self.layout_nodes()?).map_err(|e| e.to_string())
-            }
+            TestStep::SpanStyle { selector } => serde_json::to_value(
+                self.scene.span_style(&selector)?,
+            )
+            .map_err(|e| StepError::new(e.to_string())),
+            TestStep::ViewStyle { selector } => serde_json::to_value(
+                self.scene.view_style(&selector)?,
+            )
+            .map_err(|e| StepError::new(e.to_string())),
+            TestStep::Layout { selector } => serde_json::to_value(self.layout(&selector)?)
+                .map_err(|e| StepError::new(e.to_string())),
+            TestStep::LayoutTree => serde_json::to_value(self.layout_nodes()?)
+                .map_err(|e| StepError::new(e.to_string())),
+            TestStep::WorkCounts => serde_json::to_value(self.scene.work_counts()?)
+                .map_err(|e| StepError::new(e.to_string())),
+            TestStep::Diagnostics => serde_json::to_value(self.scene.diagnostics()?)
+                .map_err(|e| StepError::new(e.to_string())),
             TestStep::Accessibility { selector } => {
                 serde_json::to_value(self.scene.accessibility(selector.as_deref())?)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| StepError::new(e.to_string()))
             }
             TestStep::Value { selector } => {
                 if let Some(text) = self.scene.input_value_text(&selector)? {
@@ -2810,12 +2983,10 @@ impl Agent {
                     .and_then(|id| self.native.input_text(id))
                     .map_or(Value::Null, Value::from))
             }
-            TestStep::Dialogs => {
-                serde_json::to_value(self.scene.dialogs()?).map_err(|e| e.to_string())
-            }
-            TestStep::PendingDialog => {
-                serde_json::to_value(self.scene.pending_dialog()?).map_err(|e| e.to_string())
-            }
+            TestStep::Dialogs => serde_json::to_value(self.scene.dialogs()?)
+                .map_err(|e| StepError::new(e.to_string())),
+            TestStep::PendingDialog => serde_json::to_value(self.scene.pending_dialog()?)
+                .map_err(|e| StepError::new(e.to_string())),
             TestStep::AnswerDialog { button } => done(self.answer_dialog(button.as_deref())),
             TestStep::Picks => {
                 let picks: Vec<nsh_dev::protocol::TestPick> = self
@@ -2824,7 +2995,7 @@ impl Agent {
                     .iter()
                     .map(crate::pick_protocol::to_wire_pick)
                     .collect();
-                serde_json::to_value(picks).map_err(|e| e.to_string())
+                serde_json::to_value(picks).map_err(|e| StepError::new(e.to_string()))
             }
             TestStep::PendingPick => {
                 let pending = self
@@ -2832,7 +3003,7 @@ impl Agent {
                     .pending_pick()?
                     .as_ref()
                     .map(crate::pick_protocol::to_wire_pick);
-                serde_json::to_value(pending).map_err(|e| e.to_string())
+                serde_json::to_value(pending).map_err(|e| StepError::new(e.to_string()))
             }
             TestStep::AnswerPick { files } => {
                 let files = files
@@ -2852,13 +3023,13 @@ impl Agent {
                     base64::engine::general_purpose::STANDARD.encode(png),
                 ))
             }
-            TestStep::SetViewport { width, height } => done(
-                self.native
-                    .resize(Points(width), Points(height))
-                    .and_then(|()| self.settled()),
-            ),
+            TestStep::SetViewport { width, height } => {
+                self.native.resize(Points(width), Points(height))?;
+                done(self.settled())
+            }
             TestStep::SetColorScheme { dark } => {
-                done(self.native.set_dark(dark).and_then(|()| self.settled()))
+                self.native.set_dark(dark)?;
+                done(self.settled())
             }
             TestStep::Quit => {
                 let released = self.release_held().map(|_| ());
@@ -2877,32 +3048,32 @@ impl Agent {
                 let root = self
                     .scene
                     .window_root(&id)?
-                    .ok_or_else(|| format!("no window {id:?} is open"))?;
-                done(
-                    self.native
-                        .press_window_close(root)
-                        .map_err(|e| format!("cannot press the close button of window {id:?}: {e}"))
-                        .and_then(|()| self.settled()),
-                )
+                    .ok_or_else(|| StepError::not_found_err("window", &id))?;
+                self.native
+                    .press_window_close(root)
+                    .map_err(|e| StepError::new(format!("cannot press the close button of window {id:?}: {e}")))?;
+                done(self.settled())
             }
             TestStep::WindowScreenshot { id } => {
                 use base64::Engine as _;
                 let root = self
                     .scene
                     .window_root(&id)?
-                    .ok_or_else(|| format!("no window {id:?} is open"))?;
+                    .ok_or_else(|| StepError::not_found_err("window", &id))?;
                 self.settled_unless_still()?;
                 let png = self
                     .native
                     .window_screenshot(root)
-                    .map_err(|e| format!("cannot take a picture of window {id:?}: {e}"))?;
+                    .map_err(|e| StepError::new(format!("cannot take a picture of window {id:?}: {e}")))?;
                 Ok(Value::from(
                     base64::engine::general_purpose::STANDARD.encode(png),
                 ))
             }
-            TestStep::Scene { query } => self.scene_query(query),
+            TestStep::Scene { query } => self.scene_query(query).map_err(StepError::new),
             // A step a newer nsh-dev added: this host does not know it yet.
-            step => Err(format!("this host does not support the step {step:?}; update nsh")),
+            step => Err(StepError::unsupported_err(format!(
+                "this host does not support the step {step:?}; update nsh"
+            ))),
         }
     }
 
@@ -2984,6 +3155,8 @@ impl Agent {
                 scene.send_host_event(&name, data).map(|()| Value::Null)
             }
             SceneQuery::OpenedUrls => scene.opened_urls().map(Value::from),
+            SceneQuery::WorkCounts => scene.work_counts().and_then(|c| json(to_value(c))),
+            SceneQuery::Diagnostics => scene.diagnostics().and_then(|d| json(to_value(d))),
             SceneQuery::Bounds { id } => {
                 json(to_value(self.native.bounds(id).map(|b| {
                     [b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0]
@@ -3010,7 +3183,7 @@ impl Agent {
 
     /// Waits for the first render of the app the last build loaded (not
     /// the one it replaced), `timeout` at most, then until the app is quiet.
-    fn ready(&self, timeout: Duration) -> Result<(), String> {
+    fn ready(&self, timeout: Duration) -> Result<(), StepError> {
         // The app the last build loaded: not the one it replaced, whose
         // batches came before.
         let before = self.scene.activity()?.batches_before_app;
@@ -3018,29 +3191,25 @@ impl Agent {
         let rendered = self.scene.activity()?.batches > before;
         self.check()?;
         if !rendered {
-            return Err(crate::failure::rendered_nothing(timeout));
+            return Err(StepError::timed_out_err(crate::failure::rendered_nothing(
+                timeout,
+            )));
         }
         self.settled()
     }
 
     /// The one view `pick` gave for `selector` (from [`Self::find`]).
-    fn picked(&self, pick: Pick, selector: &str, what: &str) -> Result<NodeId, String> {
+    fn picked(&self, pick: Pick, selector: &str, what: &str) -> Result<NodeId, StepError> {
         match pick {
             Pick::One(id) => Ok(id),
-            Pick::None => Err(format!(
-                "{}; {}",
-                crate::failure::not_found(what, selector),
-                self.on_screen()
-            )),
-            Pick::Many(n) => Err(format!(
+            Pick::None => Err(StepError::not_found_err(what, selector)
+                .with_context(&format!("; {}", self.on_screen()))),
+            Pick::Many(n) => Err(StepError::new(format!(
                 "`{selector}` matches {n} {what}s: say which (`{selector} >> nth=0`), or look inside \
                  a view around it (`id:list >> {selector}`)"
-            )),
-            Pick::Disabled => Err(format!(
-                "{}; {}",
-                crate::failure::disabled(selector, what),
-                self.on_screen()
-            )),
+            ))),
+            Pick::Disabled => Err(StepError::disabled_err(selector, what)
+                .with_context(&format!("; {}", self.on_screen()))),
         }
     }
 
@@ -3051,7 +3220,7 @@ impl Agent {
         selector: &str,
         what: &str,
         target: PickTarget,
-    ) -> Result<(NodeId, Point<Points>), String> {
+    ) -> Result<(NodeId, Point<Points>), StepError> {
         self.find_at(selector, what, target, None)
     }
 
@@ -3133,7 +3302,7 @@ impl Agent {
         what: &str,
         target: PickTarget,
         position: Option<Point<Points>>,
-    ) -> Result<(NodeId, Point<Points>), String> {
+    ) -> Result<(NodeId, Point<Points>), StepError> {
         Selector::parse(selector)?;
         self.settled_unless_still()?;
         let picked = self.scene.pick(selector, target)?;
@@ -3167,12 +3336,12 @@ impl Agent {
                     })
                     .or_else(|| self.native.bounds(view).map(|b| b.origin))
                     .ok_or_else(|| {
-                        format!(
+                        StepError::new(format!(
                             "`{selector}` has no bounds to place a press at {}, {}; {}",
                             position.x.0,
                             position.y.0,
                             self.on_screen()
-                        )
+                        ))
                     })?;
                 origin + position
             }
@@ -3180,11 +3349,8 @@ impl Agent {
         // What the system draws over the app (a header it scrolls under)
         // would take the press: the step fails rather than pressing it.
         if let Some(cover) = self.native.covered(view, at) {
-            return Err(format!(
-                "{}; {}",
-                crate::failure::covered(selector, &cover),
-                self.on_screen()
-            ));
+            return Err(StepError::covered_err(selector, cover)
+                .with_context(&format!("; {}", self.on_screen())));
         }
         Ok((id, at))
     }
@@ -3197,7 +3363,7 @@ impl Agent {
         id: NodeId,
         selector: &str,
         target: PickTarget,
-    ) -> Result<(NodeId, Point<Points>), String> {
+    ) -> Result<(NodeId, Point<Points>), StepError> {
         if let Some((canvas, center)) = self.scene.canvas_node(selector)? {
             return Ok((
                 canvas,
@@ -3266,7 +3432,7 @@ impl Agent {
     /// The middle of view `id` on screen, scrolled into view first when it
     /// is not: the innermost scroll view around it that hides it scrolls it
     /// towards its own middle, a gesture at a time, as a user would.
-    fn scroll_into_view(&self, id: NodeId, selector: &str) -> Result<Point<Points>, String> {
+    fn scroll_into_view(&self, id: NodeId, selector: &str) -> Result<Point<Points>, StepError> {
         self.scroll_point_into_view(id, selector, None)
     }
 
@@ -3277,7 +3443,7 @@ impl Agent {
         id: NodeId,
         selector: &str,
         local: Option<Point<Points>>,
-    ) -> Result<Point<Points>, String> {
+    ) -> Result<Point<Points>, StepError> {
         let (at, scrolled) = self.bring_into_view(id, selector, local)?;
         if !scrolled {
             return Ok(at);
@@ -3299,12 +3465,12 @@ impl Agent {
         id: NodeId,
         selector: &str,
         local: Option<Point<Points>>,
-    ) -> Result<(Point<Points>, bool), String> {
+    ) -> Result<(Point<Points>, bool), StepError> {
         let not_on_screen = || {
-            format!(
+            StepError::new(format!(
                 "`{selector}` is not on screen (it has no native view); {}",
                 self.on_screen()
-            )
+            ))
         };
         let scrollers = self.scene.scroll_ancestors(id)?;
         // The window the view is in: a window of the app's own is not the
@@ -3353,11 +3519,8 @@ impl Agent {
                 })
             });
             if under {
-                return Err(format!(
-                    "{}; {}",
-                    crate::failure::covered(selector, UNDER_INSETS),
-                    self.on_screen()
-                ));
+                return Err(StepError::covered_err(selector, UNDER_INSETS)
+                    .with_context(&format!("; {}", self.on_screen())));
             }
             Ok((at, scrolled))
         };
@@ -3422,11 +3585,8 @@ impl Agent {
                 // Its insets cover it from end to end (a keyboard over a
                 // short scroll view): no finger reaches it. One that is
                 // that small itself goes on as before.
-                return Err(format!(
-                    "{}; {}",
-                    crate::failure::covered(selector, UNDER_INSETS),
-                    self.on_screen()
-                ));
+                return Err(StepError::covered_err(selector, UNDER_INSETS)
+                    .with_context(&format!("; {}", self.on_screen())));
             }
             // The finger moves towards the start when the content moves
             // towards its end.
@@ -3478,10 +3638,10 @@ impl Agent {
             self.stopped(id)?;
             before = Some(at);
         }
-        Err(format!(
+        Err(StepError::new(format!(
             "`{selector}` did not come into view; {}",
             self.on_screen()
-        ))
+        )))
     }
 
     /// Where along scroll view `id` (at `bounds`) a finger lands to scroll
@@ -3539,7 +3699,7 @@ impl Agent {
         Ok(clear_spot(start, extent, along, &covered).unwrap_or(along))
     }
 
-    fn press(&self, selector: &str, position: Option<Point<Points>>) -> Result<(), String> {
+    fn press(&self, selector: &str, position: Option<Point<Points>>) -> Result<(), StepError> {
         let at = match self.find_at(selector, "pressable view", PickTarget::Pressable, position) {
             Ok((_, at)) => at,
             // Not one of the app's views on screen: a control the system
@@ -3587,7 +3747,7 @@ impl Agent {
         Some(bounds)
     }
 
-    fn long_press(&self, selector: &str) -> Result<(), String> {
+    fn long_press(&self, selector: &str) -> Result<(), StepError> {
         let (id, at) = self.find(selector, "pressable view", PickTarget::LongPressable)?;
         let hold = self
             .scene
@@ -3611,26 +3771,24 @@ impl Agent {
             self.scene
                 .move_clock(nsh_dev::protocol::ClockChange::RunFor { ms })
         });
-        moved.and_then(|()| self.settled())
+        moved?;
+        self.settled()
     }
 
     /// Focuses the input `selector` names by pressing it.
-    fn focus(&self, selector: &str) -> Result<(), String> {
+    fn focus(&self, selector: &str) -> Result<(), StepError> {
         let (id, at) = self.find(selector, "input", PickTarget::Input)?;
         self.native.press(at);
         self.settled()?;
         if let Some(focused) = self.native.focused()
             && focused != id
         {
-            return Err(crate::failure::covered(
-                selector,
-                &format!("`view:{focused}`"),
-            ));
+            return Err(StepError::covered_err(selector, format!("`view:{focused}`")));
         }
         Ok(())
     }
 
-    fn type_text(&self, selector: &str, text: &str) -> Result<(), String> {
+    fn type_text(&self, selector: &str, text: &str) -> Result<(), StepError> {
         // As the user types in the field they are in: a press first would
         // move its caret, collapsing a selection the typing replaces.
         let (id, _) = self.find(selector, "input", PickTarget::Input)?;
@@ -3649,20 +3807,20 @@ impl Agent {
         self.settled()
     }
 
-    fn submit(&self, selector: &str) -> Result<(), String> {
+    fn submit(&self, selector: &str) -> Result<(), StepError> {
         self.focus(selector)?;
         self.native.try_key(Key::Return)?;
         self.settled()
     }
 
-    fn clear(&self, selector: &str) -> Result<(), String> {
+    fn clear(&self, selector: &str) -> Result<(), StepError> {
         self.focus(selector)?;
         self.native.try_key(Key::SelectAll)?;
         self.native.try_key(Key::Backspace)?;
         self.settled()
     }
 
-    fn scroll(&self, selector: &str, distance: f32) -> Result<(), String> {
+    fn scroll(&self, selector: &str, distance: f32) -> Result<(), StepError> {
         let (id, at) = self.find(selector, "scroll view", PickTarget::ScrollView)?;
         let horizontal = self.scene.horizontal(id)?;
         let delta = if horizontal {
@@ -3674,34 +3832,45 @@ impl Agent {
         self.settled()
     }
 
-    fn paste(&self, selector: &str, content: &nsh_core::PasteEvent) -> Result<(), String> {
+    fn paste(&self, selector: &str, content: &nsh_core::PasteEvent) -> Result<(), StepError> {
         // As the user pastes into the field they are in: a press first
         // would move its caret, collapsing a selection the paste replaces.
         let (id, _) = self.find(selector, "input", PickTarget::Input)?;
         if self.native.focused() != Some(id) {
             self.focus(selector)?;
         }
-        self.native.paste(content)?;
+        if !self.native.capabilities().paste {
+            self.native
+                .paste(content)
+                .map_err(StepError::unsupported_err)?;
+        } else {
+            self.native.paste(content)?;
+        }
         self.settled()
     }
 
-    fn compose(&self, selector: &str, text: &str) -> Result<(), String> {
+    fn compose(&self, selector: &str, text: &str) -> Result<(), StepError> {
         // In the field the user is in: a press would commit what it composes.
         let (id, _) = self.find(selector, "input", PickTarget::Input)?;
         if self.native.focused() != Some(id) {
             self.focus(selector)?;
         }
-        self.native.compose(text)?;
+        if !self.native.capabilities().compose {
+            self.native
+                .compose(text)
+                .map_err(StepError::unsupported_err)?;
+        } else {
+            self.native.compose(text)?;
+        }
         self.settled()
     }
 
-    fn right_click(&self, selector: &str) -> Result<(), String> {
+    fn right_click(&self, selector: &str) -> Result<(), StepError> {
         if !self.native.mouse() {
-            return Err(
+            return Err(StepError::unsupported_err(
                 "this platform has no mouse to right-click with: run the test headless \
-                        as a desktop (`platform`), or on a desktop or the web"
-                    .into(),
-            );
+                 as a desktop (`platform`), or on a target advertising `rightClick`",
+            ));
         }
         let (_, at) = self.find(selector, "view", PickTarget::View)?;
         self.native.right_click(at)?;
@@ -3713,20 +3882,26 @@ impl Agent {
         selector: &str,
         position: Option<Point<Points>>,
         button: nsh_core::MouseButton,
-    ) -> Result<(), String> {
+    ) -> Result<(), StepError> {
         if !self.native.mouse() {
-            return Err(format!(
+            return Err(StepError::unsupported_err(format!(
                 "this platform has no mouse to press its {} button: run the test headless \
-                 as a desktop (`platform`), or on Windows",
+                 as a desktop (`platform`), or on a target advertising `pressButton`",
                 button.name()
-            ));
+            )));
         }
         let (_, at) = self.find_at(selector, "view", PickTarget::View, position)?;
-        self.native.press_button(at, button)?;
+        if !self.native.capabilities().press_button {
+            self.native
+                .press_button(at, button)
+                .map_err(StepError::unsupported_err)?;
+        } else {
+            self.native.press_button(at, button)?;
+        }
         self.settled()
     }
 
-    fn choose_menu_item(&self, label: &str) -> Result<(), String> {
+    fn choose_menu_item(&self, label: &str) -> Result<(), StepError> {
         let Some(items) = self.scene.menu()? else {
             // A menu the system draws for one of the app's views: the
             // platform finds the action by its label.
@@ -3734,50 +3909,54 @@ impl Agent {
                 self.native.choose_menu_item(&crate::menu::path(label))?;
                 return self.settled();
             }
-            return Err("no context menu is open".into());
+            return Err(StepError::new("no context menu is open"));
         };
-        crate::menu::find(&items, label)?;
+        crate::menu::find_typed(&items, label)?;
         self.native.choose_menu_item(&crate::menu::path(label))?;
         self.scene.menu_closed()?;
         self.settled()
     }
 
-    fn close_menu(&self) -> Result<(), String> {
+    fn close_menu(&self) -> Result<(), StepError> {
         if self.scene.menu()?.is_none() {
             if self.native.system_menu_open() {
                 self.native.close_menu()?;
                 return self.settled();
             }
-            return Err("no context menu is open".into());
+            return Err(StepError::new("no context menu is open"));
         }
         self.native.close_menu()?;
         self.scene.menu_closed()?;
         self.settled()
     }
 
-    fn hover(&self, selector: &str) -> Result<(), String> {
+    fn hover(&self, selector: &str) -> Result<(), StepError> {
         if !self.native.mouse() {
-            return Err(
+            return Err(StepError::unsupported_err(
                 "this platform has no mouse to hover with: run the test headless as a \
-                        desktop (`platform`), or on a desktop or the web"
-                    .into(),
-            );
+                 desktop (`platform`), or on a target advertising `hover`",
+            ));
         }
         let (_, at) = self.find(selector, "view", PickTarget::View)?;
         self.native.hover(at)?;
         self.settled()
     }
 
-    fn wheel(&self, selector: &str, delta: Point<Points>) -> Result<(), String> {
+    fn wheel(&self, selector: &str, delta: Point<Points>) -> Result<(), StepError> {
         if !self.native.mouse() {
-            return Err(
+            return Err(StepError::unsupported_err(
                 "this platform has no mouse to turn a wheel with: run the test headless as a \
-                 desktop (`platform`), or on Windows"
-                    .into(),
-            );
+                 desktop (`platform`), or on a target advertising `wheel`",
+            ));
         }
         let (_, at) = self.find(selector, "view", PickTarget::View)?;
-        self.native.wheel(at, delta)?;
+        if !self.native.capabilities().wheel {
+            self.native
+                .wheel(at, delta)
+                .map_err(StepError::unsupported_err)?;
+        } else {
+            self.native.wheel(at, delta)?;
+        }
         self.settled()
     }
 
@@ -3787,32 +3966,46 @@ impl Agent {
         x: f32,
         y: f32,
         options: DragOptions,
-    ) -> Result<(), String> {
+    ) -> Result<(), StepError> {
         self.release_held()?;
         let (_, at) = self.find(selector, "view", PickTarget::View)?;
         let to = Point::new(at.x + Points(x), at.y + Points(y));
-        self.native.drag_and_hold(at, to, options)?;
+        if !self.native.capabilities().drag_and_hold {
+            self.native
+                .drag_and_hold(at, to, options)
+                .map_err(StepError::unsupported_err)?;
+        } else {
+            self.native.drag_and_hold(at, to, options)?;
+        }
         *self.held.lock().unwrap() = Some(to);
         self.settled()
     }
 
     /// Clearing the owner follows a successful Up; a failed release can be retried.
-    fn release_held(&self) -> Result<bool, String> {
+    fn release_held(&self) -> Result<bool, StepError> {
         let mut held = self.held.lock().unwrap();
         let Some(at) = *held else { return Ok(false) };
-        self.native.drop_at(at)?;
+        if !self.native.capabilities().drag_and_hold {
+            self.native
+                .drop_at(at)
+                .map_err(StepError::unsupported_err)?;
+        } else {
+            self.native.drop_at(at)?;
+        }
         *held = None;
         Ok(true)
     }
 
-    fn drop_held(&self) -> Result<(), String> {
+    fn drop_held(&self) -> Result<(), StepError> {
         if !self.release_held()? {
-            return Err("`drop()` comes after `dragAndHold`: no pointer is down".into());
+            return Err(StepError::new(
+                "`drop()` comes after `dragAndHold`: no pointer is down",
+            ));
         }
         self.settled()
     }
 
-    fn drag(&self, selector: &str, x: f32, y: f32, options: DragOptions) -> Result<(), String> {
+    fn drag(&self, selector: &str, x: f32, y: f32, options: DragOptions) -> Result<(), StepError> {
         self.release_held()?;
         let (_, at) = self.find(selector, "view", PickTarget::View)?;
         let to = Point::new(at.x + Points(x), at.y + Points(y));
@@ -3820,16 +4013,16 @@ impl Agent {
         self.settled()
     }
 
-    fn answer_dialog(&self, button: Option<&str>) -> Result<(), String> {
+    fn answer_dialog(&self, button: Option<&str>) -> Result<(), StepError> {
         if self.scene.pending_dialog()?.is_none() {
-            return Err("no dialog to answer".into());
+            return Err(StepError::new("no dialog to answer"));
         }
         self.native.answer_dialog(button)?;
         self.scene.answered()?;
         self.settled()
     }
 
-    fn answer_pick(&self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String> {
+    fn answer_pick(&self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), StepError> {
         self.scene.answer_pick(files)?;
         self.settled()
     }
@@ -3838,7 +4031,7 @@ impl Agent {
     /// `timeout` at most. On a manual clock the wait moves it, a display
     /// frame at a time, looking after each frame, by `timeout` at most, as
     /// headless; it fails once that much real time passed too.
-    fn wait_for(&self, selector: &str, timeout: Duration, gone: bool) -> Result<(), String> {
+    fn wait_for(&self, selector: &str, timeout: Duration, gone: bool) -> Result<(), StepError> {
         Selector::parse(selector)?;
         let started = Instant::now();
         // On a manual clock: how far the wait moved it.
@@ -3860,11 +4053,12 @@ impl Agent {
             let left = timeout.saturating_sub(started.elapsed());
             if left.is_zero() && clock_left.is_none_or(|l| l.is_zero()) {
                 let what = if gone { "gone" } else { "showing" };
-                return Err(format!(
+                return Err(StepError::timed_out_err(format!(
                     "{}; {}",
                     crate::failure::never_happened(&format!("`{selector}` {what}"), timeout),
                     self.on_screen()
-                ));
+                ))
+                .with_selector(selector));
             }
             if let (Some(moved), Some(clock_left)) = (&mut moved, clock_left)
                 && !clock_left.is_zero()
@@ -3905,7 +4099,7 @@ impl Agent {
     /// opens, and the last one is older than [`QUIET`] (on a manual clock,
     /// `WaitFor` and `NextFrame` advance the clock with 2 ms waits without
     /// calling `settled()`, so the wait is never skipped).
-    fn settled_unless_still(&self) -> Result<(), String> {
+    fn settled_unless_still(&self) -> Result<(), StepError> {
         let settled = *self.quiet.lock().unwrap_or_else(|e| e.into_inner());
         if settled.is_some() && !self.scene.manual_clock() {
             let activity = self.scene.activity()?;
@@ -3919,7 +4113,7 @@ impl Agent {
     /// Waits until the app is quiet ([`QUIET`], nothing the platform
     /// changes by itself: [`Agent::changing`]), [`SETTLE`] at most, then
     /// fails if it threw meanwhile.
-    fn settled(&self) -> Result<(), String> {
+    fn settled(&self) -> Result<(), StepError> {
         let waiting = Instant::now();
         self.clear_quiet();
         // The input the step gave the app was sent to the engine, but the
@@ -3978,7 +4172,7 @@ impl Agent {
     /// app does meanwhile (a ticking timer, an animation of its own) does
     /// not hold the next gesture back, as it holds a step's end
     /// ([`Agent::settled`]).
-    fn stopped(&self, id: NodeId) -> Result<(), String> {
+    fn stopped(&self, id: NodeId) -> Result<(), StepError> {
         const STILL: usize = 3;
         let start = Instant::now();
         let mut last = self.native.bounds(id);
@@ -3997,9 +4191,11 @@ impl Agent {
     }
 
     /// Fails with the app's first error since the last look.
-    fn check(&self) -> Result<(), String> {
+    fn check(&self) -> Result<(), StepError> {
         match self.scene.take_errors()?.into_iter().next() {
-            Some(error) => Err(format!("the app threw: {error}")),
+            Some(error) => Err(StepError::app_uncaught_err(format!(
+                "the app threw: {error}"
+            ))),
             None => Ok(()),
         }
     }
@@ -4569,7 +4765,7 @@ mod tests {
             assert!(
                 matches!(
                     outcome,
-                    StepOutcome::Failed { ref message }
+                    StepOutcome::Failed { ref message, .. }
                         if message.contains("a long-press delay is milliseconds")
                 ),
                 "ms={ms}: {outcome:?}"
@@ -4897,7 +5093,7 @@ mod tests {
             });
             (outcome, pressed.lock().unwrap().clone())
         };
-        let under = |outcome: &StepOutcome| matches!(outcome, StepOutcome::Failed { message } if message.starts_with("`view:4` is covered: a press there reaches what draws over the edge of its scroll view"));
+        let under = |outcome: &StepOutcome| matches!(outcome, StepOutcome::Failed { message, .. } if message.starts_with("`view:4` is covered: a press there reaches what draws over the edge of its scroll view"));
         // Under the header, in a scroll view the gestures do not move (what
         // is there scrolls by itself, or flings undo them): it stays under.
         let (outcome, pressed) = press(Page {
@@ -4937,7 +5133,7 @@ mod tests {
             ..Page::default()
         });
         assert!(
-            matches!(&outcome, StepOutcome::Failed { message } if message.starts_with("`view:4` is covered: a press there reaches a navigation bar")),
+            matches!(&outcome, StepOutcome::Failed { message, .. } if message.starts_with("`view:4` is covered: a press there reaches a navigation bar")),
             "{outcome:?}"
         );
         assert!(pressed.is_empty());
@@ -4989,7 +5185,7 @@ mod tests {
             point(px(10.0), px(5.0)),
         );
         assert!(
-            matches!(&outcome, StepOutcome::Failed { message } if message.starts_with("`view:4` is covered: a press there reaches a navigation bar")),
+            matches!(&outcome, StepOutcome::Failed { message, .. } if message.starts_with("`view:4` is covered: a press there reaches a navigation bar")),
             "{outcome:?}"
         );
         assert!(pressed.is_empty());
@@ -5286,7 +5482,7 @@ mod tests {
             assert!(
                 matches!(
                     agent.take(TestStep::Press { selector: selector.into() }),
-                    StepOutcome::Failed { message } if message.starts_with("no pressable view matches")
+                    StepOutcome::Failed { message, .. } if message.starts_with("no pressable view matches")
                 ),
                 "{selector}"
             );
@@ -5372,26 +5568,29 @@ mod tests {
             }),
             StepOutcome::Failed {
                 message: "no pressable view matches `Nothing`; on screen: [\"Count: 1\", \"Add\"]"
-                    .into()
+                    .into(),
+                kind: Some(TestErrorKind::NotFound),
             }
         );
         assert_eq!(
             agent.take(TestStep::Back),
             StepOutcome::Failed {
-                message: "no back here".into()
+                message: "no back here".into(),
+                kind: None,
             }
         );
         // Only the web's native goes forward.
         assert_eq!(
             agent.take(TestStep::Forward),
             StepOutcome::Failed {
-                message: crate::failure::web_only("forward")
+                message: crate::failure::web_only("forward"),
+                kind: Some(TestErrorKind::Unsupported),
             }
         );
         // No input to type into.
         assert!(matches!(
             agent.take(TestStep::Type { selector: "Add".into(), text: "x".into() }),
-            StepOutcome::Failed { message } if message.starts_with("no input matches `Add`")
+            StepOutcome::Failed { message, .. } if message.starts_with("no input matches `Add`")
         ));
         assert!(typed.lock().unwrap().is_empty());
         drop(engine);
@@ -5438,7 +5637,7 @@ mod tests {
             },
         ] {
             assert!(
-                matches!(agent.take(step), StepOutcome::Failed { message } if message.contains("is covered") && message.contains("view:3"))
+                matches!(agent.take(step), StepOutcome::Failed { message, .. } if message.contains("is covered") && message.contains("view:3"))
             );
         }
         assert!(did.lock().unwrap().is_empty());
@@ -6324,6 +6523,7 @@ mod tests {
         };
         let failed = |message: &str| StepOutcome::Failed {
             message: message.into(),
+            kind: None,
         };
         assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
         let (add, _) = agent
@@ -6457,7 +6657,7 @@ mod tests {
                 key: "power".into(),
             });
             assert!(
-                matches!(&unknown, StepOutcome::Failed { message }
+                matches!(&unknown, StepOutcome::Failed { message, .. }
                     if message.starts_with("\"power\" is no TV remote key: a remote's keys are up, down,")),
                 "{unknown:?}"
             );
@@ -6639,7 +6839,7 @@ mod tests {
             x: None,
             y: None,
         }) {
-            StepOutcome::Failed { message } => {
+            StepOutcome::Failed { message, .. } => {
                 assert!(message.contains("no mouse"), "unexpected error: {message}");
             }
             other => panic!("expected phone failure, got {other:?}"),
@@ -6674,8 +6874,9 @@ mod tests {
             StepOutcome::Failed {
                 message: crate::failure::unsupported_here(
                     "press with a `button`",
-                    "it runs headless and on Windows for now",
+                    "the active target does not advertise capability `pressButton`",
                 ),
+                kind: Some(TestErrorKind::Unsupported),
             }
         );
         drop(engine);
@@ -7007,7 +7208,7 @@ mod tests {
             x: 0.0,
             y: 120.0,
         }) {
-            StepOutcome::Failed { message } => {
+            StepOutcome::Failed { message, .. } => {
                 assert!(message.contains("no mouse"), "unexpected error: {message}");
             }
             other => panic!("expected phone failure, got {other:?}"),
@@ -7041,8 +7242,9 @@ mod tests {
             StepOutcome::Failed {
                 message: crate::failure::unsupported_here(
                     "wheel",
-                    "it runs headless and on Windows for now",
+                    "the active target does not advertise capability `wheel`",
                 ),
+                kind: Some(TestErrorKind::Unsupported),
             }
         );
         drop(engine);
@@ -7316,6 +7518,7 @@ mod tests {
             agent.take(TestStep::AnswerPick { files: Vec::new() }),
             StepOutcome::Failed {
                 message: "no pick to answer".into(),
+                kind: None,
             }
         );
 
