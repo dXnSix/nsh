@@ -637,12 +637,36 @@ fn remove_stale(types: &Path, dir: &Path, definitions: &[(String, String)]) {
 /// takes its writer for stopped: renaming one into place takes moments.
 const ABANDONED: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-/// [`write_types`] for the app whose entry is `entry`.
+/// Resolves `(tsconfig_dir, app_dir)` where `.nsh/tsconfig.json` and `.nsh/types`
+/// should be written for `entry`, honoring an explicit `--app` directory override
+/// when the entry lives outside the app (e.g. a design tool's generated stage entry).
+fn types_target_dirs(
+    entry: &Path,
+    app_override: Option<&Path>,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    if let Some(app) = app_override {
+        let app = dunce::canonicalize(app).unwrap_or_else(|_| app.to_path_buf());
+        let dir = if app.join("tsconfig.json").is_file() {
+            app.clone()
+        } else {
+            nsh_bundler::app_dir::config_entry(&app)
+                .ok()
+                .flatten()
+                .and_then(|e| e.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| app.clone())
+        };
+        return Some((dir, app));
+    }
+    let entry = dunce::canonicalize(entry).ok()?;
+    let dir = entry.parent()?.to_path_buf();
+    let app = nsh_bundler::app_dir::app_dir_of(&entry);
+    Some((dir, app))
+}
+
+/// [`write_types`] for the app whose entry is `entry` (honoring `--app` when set).
 pub(crate) fn write_types_for(entry: &Path) {
-    if let Ok(entry) = dunce::canonicalize(entry)
-        && let Some(dir) = entry.parent()
-    {
-        write_types_of(dir, &nsh_bundler::app_dir::app_dir_of(&entry));
+    if let Some((dir, app)) = types_target_dirs(entry, crate::entry::app_dir_override()) {
+        write_types_of(&dir, &app);
     }
 }
 
@@ -1167,6 +1191,93 @@ export type HybridMeta = { id: string };\n";
         fs::write(&target, merged).unwrap();
         crate::check::check(&app.join("App.tsx"), None, &[])
             .expect("tsc should pass on merged hybrid .d.ts");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn write_types_with_app_override_targets_app_dir_and_emits_nshm_declarations() {
+        let root = directory("app-override-types");
+        let app = root.join("app");
+        let stage = root.join("stage");
+        let pkg = root.join("pkg");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        fs::create_dir_all(pkg.join("src")).unwrap();
+
+        fs::write(
+            pkg.join("src/index.tsx"),
+            "export function Widget(): string { return 'ok'; }\n",
+        )
+        .unwrap();
+        fs::write(
+            app.join("nsh.json"),
+            r#"{ "name": "Demo", "id": "dev.demo.app", "version": "0.1.0", "build": 1 }"#,
+        )
+        .unwrap();
+        fs::write(app.join("tsconfig.json"), nsh_bundler::TSCONFIG).unwrap();
+        fs::write(
+            app.join("nsh.lock"),
+            r#"{
+  "version": 2,
+  "packages": [
+    {
+      "name": "demo_widgets",
+      "version": "0.1.0",
+      "path": "../pkg",
+      "exports": {
+        "demo/widgets": "src/index.tsx"
+      }
+    }
+  ]
+}"#,
+        )
+        .unwrap();
+        // Seed a stale `.d.ts` inside `app/.nsh/types` that must be pruned.
+        fs::create_dir_all(app.join(".nsh/types/demo")).unwrap();
+        fs::write(app.join(".nsh/types/demo/obsolete.d.ts"), "export {};\n").unwrap();
+
+        let stage_entry = stage.join("Stage.tsx");
+        fs::write(&stage_entry, "export {};\n").unwrap();
+
+        let (dir, resolved_app) =
+            types_target_dirs(&stage_entry, Some(&app)).expect("target dirs with --app");
+        let canon_app = dunce::canonicalize(&app).unwrap();
+        assert_eq!(dir, canon_app);
+        assert_eq!(resolved_app, canon_app);
+
+        write_types_of(&dir, &resolved_app);
+
+        assert!(app.join(".nsh/tsconfig.json").is_file());
+        assert!(
+            app.join(".nsh/types/demo/widgets.d.ts").is_file(),
+            "nshm TSX export must be written into app/.nsh/types"
+        );
+        assert!(
+            !app.join(".nsh/types/demo/obsolete.d.ts").exists(),
+            "stale .d.ts must be pruned from app/.nsh/types"
+        );
+        assert!(
+            !stage.join(".nsh").exists(),
+            "stage dir must not receive .nsh/types when --app targets app dir"
+        );
+
+        // When `tsconfig.json` lives beside `"entry": "src/App.tsx"` instead of app root,
+        // `types_target_dirs` resolves `dir` to `app/src` while keeping `app` at the app root.
+        let nested = root.join("nested");
+        fs::create_dir_all(nested.join("src")).unwrap();
+        fs::write(
+            nested.join("nsh.json"),
+            r#"{ "name": "Nested", "id": "dev.demo.nested", "version": "0.1.0", "build": 1, "entry": "src/App.tsx" }"#,
+        )
+        .unwrap();
+        fs::write(nested.join("src/App.tsx"), "export {};\n").unwrap();
+        fs::write(nested.join("src/tsconfig.json"), nsh_bundler::TSCONFIG).unwrap();
+        let (nested_dir, nested_app) =
+            types_target_dirs(&stage_entry, Some(&nested)).expect("nested target dirs");
+        let canon_nested = dunce::canonicalize(&nested).unwrap();
+        assert_eq!(nested_dir, canon_nested.join("src"));
+        assert_eq!(nested_app, canon_nested);
 
         fs::remove_dir_all(root).unwrap();
     }
