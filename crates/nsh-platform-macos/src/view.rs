@@ -557,6 +557,53 @@ pub(crate) enum MacDesignViewport {
 }
 
 #[cfg(feature = "dev")]
+impl MacDesignViewport {
+    /// Converts a wire [`nsh_core::runtime::design::DesignViewportRequest`]
+    /// into macOS layer coordinates for a content view of height `frame_height`.
+    pub(crate) fn from_request(
+        request: nsh_core::runtime::design::DesignViewportRequest,
+        frame_height: f64,
+        is_flipped: bool,
+    ) -> Self {
+        match request {
+            nsh_core::runtime::design::DesignViewportRequest::ScaleOnly { scale, max_pixels } => {
+                Self::ScaleOnly { scale, max_pixels }
+            }
+            nsh_core::runtime::design::DesignViewportRequest::Cropped(vp) => {
+                let rect = if is_flipped {
+                    CGRect::new(CGPoint::new(vp.x, vp.y), CGSize::new(vp.width, vp.height))
+                } else {
+                    CGRect::new(
+                        CGPoint::new(vp.x, frame_height - vp.y - vp.height),
+                        CGSize::new(vp.width, vp.height),
+                    )
+                };
+                Self::Cropped {
+                    rect,
+                    scale: vp.scale,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "dev")]
+thread_local! {
+    /// Active design-mode live viewport request per root `ViewObj` pointer
+    /// (verified with a `Weak<ViewObj>` so dead pointers never collide and
+    /// `Ivars` stays within its 448-byte size budget).
+    static DESIGN_VIEWPORTS: RefCell<
+        std::collections::HashMap<
+            usize,
+            (
+                objc2::rc::Weak<ViewObj>,
+                nsh_core::runtime::design::DesignViewportRequest,
+            ),
+        >,
+    > = RefCell::new(std::collections::HashMap::new());
+}
+
+#[cfg(feature = "dev")]
 impl NshView {
     /// Temporarily raises `contentsScale` and redraws content/overlay layers
     /// intersecting `root_rect` (in `root_layer`'s coordinates) to `scale` for
@@ -630,6 +677,147 @@ impl NshView {
         }
     }
 
+    /// Persists `request` as this root view's active design-mode live viewport
+    /// (surviving `setContentSize` resizes, relayouts, and text redraws) and
+    /// applies the resolved sharpening across its subtree.
+    pub(crate) fn set_design_viewport(
+        &self,
+        root_layer: &CALayer,
+        request: Option<nsh_core::runtime::design::DesignViewportRequest>,
+        viewport: Option<MacDesignViewport>,
+    ) {
+        let key = Retained::as_ptr(&self.0) as usize;
+        DESIGN_VIEWPORTS.with_borrow_mut(|map| {
+            map.retain(|_, (weak, _)| weak.load().is_some());
+            match request {
+                Some(req) => {
+                    map.insert(key, (objc2::rc::Weak::from_retained(&self.0), req));
+                }
+                None => {
+                    map.remove(&key);
+                }
+            }
+        });
+        self.apply_design_viewport(root_layer, viewport);
+    }
+
+    /// Re-applies this root view's persisted design-mode live viewport (if any)
+    /// after a host window resize (`setContentSize`).
+    pub(crate) fn reapply_design_viewport(
+        &self,
+        root_layer: &CALayer,
+        frame_height: f64,
+        is_flipped: bool,
+    ) {
+        let key = Retained::as_ptr(&self.0) as usize;
+        let request = DESIGN_VIEWPORTS.with_borrow(|map| {
+            map.get(&key)
+                .filter(|(weak, _)| {
+                    weak.load().is_some_and(|live| {
+                        std::ptr::eq(Retained::as_ptr(&live), Retained::as_ptr(&self.0))
+                    })
+                })
+                .map(|(_, req)| *req)
+        });
+        if let Some(request) = request {
+            let resolved = MacDesignViewport::from_request(request, frame_height, is_flipped);
+            self.apply_design_viewport(root_layer, Some(resolved));
+        }
+    }
+
+    /// Walks up `parent_view()` to locate the nearest ancestor carrying a
+    /// persisted design-mode live viewport request.
+    fn active_design_viewport_owner(
+        &self,
+    ) -> Option<(NshView, nsh_core::runtime::design::DesignViewportRequest)> {
+        if DESIGN_VIEWPORTS.with_borrow(std::collections::HashMap::is_empty) {
+            return None;
+        }
+        let mut node = Some(self.clone());
+        while let Some(view) = node {
+            let key = Retained::as_ptr(&view.0) as usize;
+            let found = DESIGN_VIEWPORTS.with_borrow(|map| {
+                map.get(&key)
+                    .filter(|(weak, _)| {
+                        weak.load().is_some_and(|live| {
+                            std::ptr::eq(Retained::as_ptr(&live), Retained::as_ptr(&view.0))
+                        })
+                    })
+                    .map(|(_, req)| *req)
+            });
+            if let Some(req) = found {
+                return Some((view, req));
+            }
+            node = view.parent_view();
+        }
+        None
+    }
+
+    /// Computes the desired backing scale for a layer of `size` under an active
+    /// design viewport, or returns `normal` when none applies.
+    fn design_viewport_scale(
+        &self,
+        layer: Option<&CALayer>,
+        size: CGSize,
+        backing: CGFloat,
+        normal: CGFloat,
+    ) -> CGFloat {
+        let Some((owner, request)) = self.active_design_viewport_owner() else {
+            return normal;
+        };
+        match request {
+            nsh_core::runtime::design::DesignViewportRequest::ScaleOnly { scale, max_pixels }
+                if scale > backing =>
+            {
+                let eff = nsh_core::runtime::design::clamp_scale_only(
+                    scale,
+                    max_pixels.min(4096.0),
+                    size.width.max(1.0),
+                    size.height.max(1.0),
+                    backing,
+                );
+                eff.max(normal)
+            }
+            nsh_core::runtime::design::DesignViewportRequest::Cropped(vp) if vp.scale > backing => {
+                let overlaps = match (layer, owner.ns().layer()) {
+                    (Some(layer), Some(owner_layer)) => {
+                        let host = owner.ns().window().and_then(|w| w.contentView());
+                        let (root_layer, frame_height, is_flipped) = match host {
+                            Some(content) => (
+                                content.layer().unwrap_or(owner_layer),
+                                content.frame().size.height,
+                                content.isFlipped(),
+                            ),
+                            None => (
+                                owner_layer,
+                                owner.ns().frame().size.height,
+                                owner.ns().isFlipped(),
+                            ),
+                        };
+                        let MacDesignViewport::Cropped { rect: vp_rect, .. } =
+                            MacDesignViewport::from_request(
+                                nsh_core::runtime::design::DesignViewportRequest::Cropped(vp),
+                                frame_height,
+                                is_flipped,
+                            )
+                        else {
+                            unreachable!()
+                        };
+                        let in_root = layer.convertRect_toLayer(layer.bounds(), Some(&root_layer));
+                        rects_overlap(in_root, vp_rect)
+                    }
+                    _ => true,
+                };
+                if overlaps {
+                    content_density(vp.scale, 1.0, size).max(normal)
+                } else {
+                    normal
+                }
+            }
+            _ => normal,
+        }
+    }
+
     /// Sharpens content/overlay layers for a zoomed live design window:
     /// - `MacDesignViewport::ScaleOnly`: sharpens every layer in the subtree to
     ///   `scale` clamped by `max_pixels` (and 4096 px per layer) without
@@ -659,7 +847,7 @@ impl NshView {
             .map(|(l, _)| l.clone());
         for (i, surface) in [content, overlay].into_iter().enumerate() {
             if let Some(layer) = surface {
-                let normal = self.content_scale(layer.bounds().size);
+                let normal = self.base_content_scale(layer.bounds().size);
                 let desired = match viewport {
                     Some(MacDesignViewport::ScaleOnly {
                         scale: vp_scale,
@@ -717,6 +905,15 @@ impl NshView {
         for child in self.child_views() {
             child.apply_design_viewport(root_layer, viewport);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_content_scale(&self) -> Option<CGFloat> {
+        self.ivars()
+            .content
+            .borrow()
+            .as_deref()
+            .map(|(l, _)| l.contentsScale())
     }
 }
 
@@ -3760,6 +3957,16 @@ impl NshView {
             }
             return;
         }
+        if self.ivars().rastered.replace(false) {
+            // SAFETY: clear any stale prerendered `IOSurface` (e.g. built at
+            // display backing scale while `layer.contentsScale()` is elevated
+            // by an active design viewport) so Core Animation redraws via
+            // `drawLayer:inContext:` at the layer's current scale.
+            unsafe { layer.setContents(None) };
+            if layer.contentsRect() != crate::text::UNIT_RECT {
+                layer.setContentsRect(crate::text::UNIT_RECT);
+            }
+        }
         self.update_canvas_overlay();
         self.clear_canvas_painted();
         layer.setNeedsDisplay();
@@ -3890,9 +4097,9 @@ impl NshView {
             let layer = CALayer::new();
             layer.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*drawer)));
             layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
-            layer.setContentsScale(self.content_scale(bounds.size));
             layer.setZPosition(crate::decor::BEHIND / 4.0);
             host.addSublayer(&layer);
+            layer.setContentsScale(self.content_scale_for(&layer, bounds.size));
             c.overlay = Some((layer, drawer));
         }
         if let Some((layer, _)) = &c.overlay {
@@ -3900,7 +4107,7 @@ impl NshView {
                 layer.setFrame(bounds);
                 // A canvas that grew may no longer fit the 4096 pixel
                 // bound its density was picked under.
-                layer.setContentsScale(self.content_scale(bounds.size));
+                layer.setContentsScale(self.content_scale_for(layer, bounds.size));
             }
             layer.setNeedsDisplay();
         }
@@ -3927,7 +4134,7 @@ impl NshView {
                 let resized = layer.bounds().size != bounds.size;
                 self.set_content_frame(&layer, bounds);
                 if resized {
-                    layer.setContentsScale(self.content_scale(bounds.size));
+                    layer.setContentsScale(self.content_scale_for(&layer, bounds.size));
                 }
             }
             self.clip_content(&layer);
@@ -3936,6 +4143,8 @@ impl NshView {
         let host = self.with_body(NSView::layer)?;
         let layer = self.new_content_layer(bounds);
         host.addSublayer(&layer);
+        #[cfg(feature = "dev")]
+        layer.setContentsScale(self.content_scale_for(&layer, bounds.size));
         self.clip_content(&layer);
         Some((layer, true))
     }
@@ -4233,14 +4442,41 @@ impl NshView {
         self.backing_scale() * raster_zoom(self.inherited_scale() * self.layer_scale())
     }
 
-    /// The density its own content layer of `size` draws at for its place
-    /// in the tree.
-    fn content_scale(&self, size: CGSize) -> CGFloat {
+    /// The baseline density its own content layer of `size` draws at without
+    /// any active design-mode live viewport override.
+    fn base_content_scale(&self, size: CGSize) -> CGFloat {
         content_density(
             self.backing_scale(),
             raster_zoom(self.inherited_scale() * self.layer_scale()),
             size,
         )
+    }
+
+    /// The density its own content layer of `size` draws at for its place
+    /// in the tree, honoring any persisted design-mode live viewport.
+    fn content_scale(&self, size: CGSize) -> CGFloat {
+        let normal = self.base_content_scale(size);
+        #[cfg(feature = "dev")]
+        {
+            self.design_viewport_scale(None, size, self.backing_scale(), normal)
+        }
+        #[cfg(not(feature = "dev"))]
+        normal
+    }
+
+    /// Like [`Self::content_scale`], passing an attached `layer` so cropped
+    /// design viewports can check `rects_overlap` against the host root layer.
+    fn content_scale_for(&self, layer: &CALayer, size: CGSize) -> CGFloat {
+        let normal = self.base_content_scale(size);
+        #[cfg(feature = "dev")]
+        {
+            self.design_viewport_scale(Some(layer), size, self.backing_scale(), normal)
+        }
+        #[cfg(not(feature = "dev"))]
+        {
+            let _ = layer;
+            normal
+        }
     }
 
     /// Draws its content layers and its descendants' again at the density
@@ -4319,10 +4555,23 @@ impl NshView {
             return;
         }
         let update = |layer: &CALayer, clear_painted: bool| {
-            let factor = content_density(scale, zoom, layer.bounds().size);
-            if layer.contentsScale() != factor {
+            let base = content_density(scale, zoom, layer.bounds().size);
+            #[cfg(feature = "dev")]
+            let factor = self.design_viewport_scale(Some(layer), layer.bounds().size, scale, base);
+            #[cfg(not(feature = "dev"))]
+            let factor = base;
+            if (layer.contentsScale() - factor).abs() > 1e-3 {
                 if clear_painted {
                     self.clear_canvas_painted();
+                    if self.ivars().rastered.replace(false) {
+                        // SAFETY: clear stale prerendered `IOSurface` so Core
+                        // Animation redraws via `drawLayer:inContext:` at
+                        // `factor`.
+                        unsafe { layer.setContents(None) };
+                        if layer.contentsRect() != crate::text::UNIT_RECT {
+                            layer.setContentsRect(crate::text::UNIT_RECT);
+                        }
+                    }
                 }
                 layer.setContentsScale(factor);
                 layer.setNeedsDisplay();
