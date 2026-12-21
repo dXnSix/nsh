@@ -786,21 +786,6 @@ fn input(mtm: MainThreadMarker, message: &Value) {
     }
 }
 
-/// Converts a wire `"viewport"` body into macOS's `MacDesignViewport` target
-/// (`ScaleOnly` or `Cropped` in `root_layer` coordinates).
-fn resolve_macos_viewport(
-    body: &Value,
-    frame_height: f64,
-    is_flipped: bool,
-) -> Option<crate::view::MacDesignViewport> {
-    let request = core::parse_viewport_request(body)?;
-    Some(crate::view::MacDesignViewport::from_request(
-        request,
-        frame_height,
-        is_flipped,
-    ))
-}
-
 /// Sharpens visible content/overlay layers inside a zoomed live design window
 /// (`ScaleOnly` uncropped or `Cropped` slice at `scale` pixels a point) without
 /// resizing or cropping the hosted `NSWindow`, persisting the active viewport
@@ -1195,13 +1180,18 @@ mod tests {
     }
 
     #[test]
-    fn resolve_macos_viewport_supports_scale_only_cropped_and_clear() {
+    fn mac_design_viewport_from_request_supports_scale_only_cropped_and_clear() {
+        let resolve = |body: &Value, frame_height: f64, is_flipped: bool| {
+            core::parse_viewport_request(body).map(|req| {
+                crate::view::MacDesignViewport::from_request(req, frame_height, is_flipped)
+            })
+        };
         assert_eq!(
-            resolve_macos_viewport(&serde_json::json!({ "id": "mounted" }), 600.0, true),
+            resolve(&serde_json::json!({ "id": "mounted" }), 600.0, true),
             None
         );
         assert_eq!(
-            resolve_macos_viewport(
+            resolve(
                 &serde_json::json!({ "id": "mounted", "scale": 4.0, "maxPixels": 2048.0 }),
                 600.0,
                 true,
@@ -1212,7 +1202,7 @@ mod tests {
             })
         );
         assert_eq!(
-            resolve_macos_viewport(
+            resolve(
                 &serde_json::json!({
                     "id": "mounted",
                     "x": 10.0,
