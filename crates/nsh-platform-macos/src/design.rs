@@ -779,45 +779,46 @@ fn input(mtm: MainThreadMarker, message: &Value) {
     }
 }
 
-/// Sharpens visible content/overlay layers inside a zoomed live design window's
-/// viewport slice (`scale` pixels a point) without resizing or cropping the
-/// hosted `NSWindow`, or restores normal backing density when cleared.
+/// Converts a wire `"viewport"` body into macOS's `MacDesignViewport` target
+/// (`ScaleOnly` or `Cropped` in `root_layer` coordinates).
+fn resolve_macos_viewport(
+    body: &Value,
+    frame_height: f64,
+    is_flipped: bool,
+) -> Option<crate::view::MacDesignViewport> {
+    match core::parse_viewport_request(body)? {
+        core::DesignViewportRequest::ScaleOnly { scale, max_pixels } => {
+            Some(crate::view::MacDesignViewport::ScaleOnly { scale, max_pixels })
+        }
+        core::DesignViewportRequest::Cropped(vp) => {
+            let rect = if is_flipped {
+                objc2_core_foundation::CGRect::new(
+                    objc2_core_foundation::CGPoint::new(vp.x, vp.y),
+                    objc2_core_foundation::CGSize::new(vp.width, vp.height),
+                )
+            } else {
+                objc2_core_foundation::CGRect::new(
+                    objc2_core_foundation::CGPoint::new(vp.x, frame_height - vp.y - vp.height),
+                    objc2_core_foundation::CGSize::new(vp.width, vp.height),
+                )
+            };
+            Some(crate::view::MacDesignViewport::Cropped {
+                rect,
+                scale: vp.scale,
+            })
+        }
+    }
+}
+
+/// Sharpens visible content/overlay layers inside a zoomed live design window
+/// (`ScaleOnly` uncropped or `Cropped` slice at `scale` pixels a point) without
+/// resizing or cropping the hosted `NSWindow`, or restores normal backing
+/// density when cleared.
 fn viewport(content: &NSView, frame: NSRect, body: &Value) {
     let Some(root_layer) = content.layer() else {
         return;
     };
-    let parsed = (|| {
-        let scale = body["scale"].as_f64()?;
-        let width = body["width"].as_f64()?;
-        let height = body["height"].as_f64()?;
-        let x = body["x"].as_f64().unwrap_or(0.0);
-        let y = body["y"].as_f64().unwrap_or(0.0);
-        if !(scale.is_finite()
-            && scale > 0.0
-            && width.is_finite()
-            && width > 0.0
-            && height.is_finite()
-            && height > 0.0
-            && x.is_finite()
-            && y.is_finite())
-        {
-            return None;
-        }
-        let x = x.max(0.0);
-        let y = y.max(0.0);
-        let rect = if content.isFlipped() {
-            objc2_core_foundation::CGRect::new(
-                objc2_core_foundation::CGPoint::new(x, y),
-                objc2_core_foundation::CGSize::new(width, height),
-            )
-        } else {
-            objc2_core_foundation::CGRect::new(
-                objc2_core_foundation::CGPoint::new(x, frame.size.height - y - height),
-                objc2_core_foundation::CGSize::new(width, height),
-            )
-        };
-        Some((rect, scale.clamp(0.01, 16.0)))
-    })();
+    let parsed = resolve_macos_viewport(body, frame.size.height, content.isFlipped());
     for view in root_views(content) {
         view.apply_design_viewport(&root_layer, parsed);
     }
@@ -1196,5 +1197,45 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(!delivering());
+    }
+
+    #[test]
+    fn resolve_macos_viewport_supports_scale_only_cropped_and_clear() {
+        assert_eq!(
+            resolve_macos_viewport(&serde_json::json!({ "id": "mounted" }), 600.0, true),
+            None
+        );
+        assert_eq!(
+            resolve_macos_viewport(
+                &serde_json::json!({ "id": "mounted", "scale": 4.0, "maxPixels": 2048.0 }),
+                600.0,
+                true,
+            ),
+            Some(crate::view::MacDesignViewport::ScaleOnly {
+                scale: 4.0,
+                max_pixels: 2048.0,
+            })
+        );
+        assert_eq!(
+            resolve_macos_viewport(
+                &serde_json::json!({
+                    "id": "mounted",
+                    "x": 10.0,
+                    "y": 20.0,
+                    "width": 100.0,
+                    "height": 80.0,
+                    "scale": 3.0
+                }),
+                600.0,
+                false,
+            ),
+            Some(crate::view::MacDesignViewport::Cropped {
+                rect: objc2_core_foundation::CGRect::new(
+                    objc2_core_foundation::CGPoint::new(10.0, 500.0),
+                    objc2_core_foundation::CGSize::new(100.0, 80.0),
+                ),
+                scale: 3.0,
+            })
+        );
     }
 }

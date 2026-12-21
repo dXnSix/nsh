@@ -350,8 +350,14 @@ fn input(message: &Value) {
         set_window_live(id, active);
         return;
     }
+    if kind == "viewport" {
+        // Under Wayland design mode, both `Cropped` and `ScaleOnly` viewport
+        // sharpening requests parse cleanly as a no-op.
+        let _ = core::parse_viewport_request(body);
+        return;
+    }
     // Under Wayland design mode, pointer, wheel and keyboard input arrive
-    // through the tool's Wayland seat; viewport sharpening is a clean no-op.
+    // through the tool's Wayland seat.
     if kind != "resize" {
         return;
     }
@@ -404,5 +410,23 @@ mod tests {
         assert!(is_window_live("mounted"));
         input(&serde_json::json!({ "live": { "id": "mounted", "active": false } }));
         assert!(!is_window_live("mounted"));
+    }
+
+    #[test]
+    fn scale_only_viewport_is_clean_noop_on_linux() {
+        assert_eq!(
+            core::parse_viewport_request(&serde_json::json!({
+                "id": "mounted",
+                "scale": 4.0,
+                "maxPixels": 4096.0
+            })),
+            Some(core::DesignViewportRequest::ScaleOnly {
+                scale: 4.0,
+                max_pixels: 4096.0,
+            })
+        );
+        input(&serde_json::json!({
+            "viewport": { "id": "mounted", "scale": 4.0, "maxPixels": 4096.0 }
+        }));
     }
 }

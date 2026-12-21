@@ -116,10 +116,11 @@ pub(crate) struct AppWindow {
     /// Its client area in pixels, and its scale.
     pixels: Cell<(u32, u32)>,
     scale: Cell<f32>,
-    /// Design mode's requested cropped/scaled live viewport (`None`: full
-    /// window at its display's backing scale).
+    /// Design mode's requested live viewport (`None`: full window at its
+    /// display's backing scale; `ScaleOnly`: uncropped higher backing scale;
+    /// `Cropped`: cropped scaled slice).
     #[cfg(feature = "dev")]
-    viewport: Cell<Option<nsh_core::runtime::design::DesignViewport>>,
+    viewport: Cell<Option<nsh_core::runtime::design::DesignViewportRequest>>,
     /// The cropped/scaled live viewport actually presented in the swap chain.
     #[cfg(feature = "dev")]
     presented_viewport: Cell<Option<nsh_core::runtime::design::DesignViewport>>,
@@ -238,7 +239,7 @@ pub(crate) fn shared_surface_of(
     swap.as_ref().and_then(|s| s.shared_handle())
 }
 
-/// Sets design mode's cropped/scaled live viewport for the window showing
+/// Sets design mode's live viewport request for the window showing
 /// dialog root `id` (`None`: full window at its display's backing scale).
 /// Layout is untouched; only the swap chain's presented slice and density
 /// change.
@@ -246,7 +247,7 @@ pub(crate) fn shared_surface_of(
 pub(crate) fn set_design_viewport(
     surface: &Surface,
     id: NodeId,
-    viewport: Option<nsh_core::runtime::design::DesignViewport>,
+    viewport: Option<nsh_core::runtime::design::DesignViewportRequest>,
 ) {
     let Some(window) = get(surface, id) else {
         return;
@@ -1793,34 +1794,32 @@ fn paint_with_report(surface: &Rc<Surface>, window: &AppWindow, report_design: b
     #[cfg(not(feature = "dev"))]
     let web = window.web.borrow().upgrade();
     #[cfg(feature = "dev")]
-    let (size, scale, origin, wanted_viewport) = match window.viewport.get() {
-        Some(vp) => {
-            let pw = (vp.width * vp.scale).round().max(1.0) as u32;
-            let ph = (vp.height * vp.scale).round().max(1.0) as u32;
-            (
-                (pw, ph),
-                vp.scale as f32,
-                (vp.x as f32, vp.y as f32),
-                Some(nsh_core::runtime::design::DesignViewport {
-                    x: vp.x,
-                    y: vp.y,
-                    width: f64::from(pw) / vp.scale,
-                    height: f64::from(ph) / vp.scale,
-                    scale: vp.scale,
-                }),
-            )
-        }
-        None => (window.pixels.get(), window.scale.get(), (0.0, 0.0), None),
-    };
+    let nsh_core::runtime::design::DesignViewportTarget {
+        size,
+        scale,
+        origin,
+        wanted_viewport,
+    } = nsh_core::runtime::design::resolve_design_viewport_target(
+        window.viewport.get(),
+        window.pixels.get(),
+        window.scale.get(),
+    );
     #[cfg(not(feature = "dev"))]
     let (size, scale, origin) = (window.pixels.get(), window.scale.get(), (0.0, 0.0));
-    // When a design window's live viewport changes (cropped slice or scale),
-    // retire the old swap chain instead of resizing it in place: DWM would
-    // otherwise composite the newly resized buffers with the design tool's old
-    // transform for 1-2 frames before the TCP surface message arrives.
+    // When a design window's live viewport mode, cropped slice, or effective
+    // backing scale changes, retire the old swap chain instead of resizing it
+    // in place: DWM would otherwise composite the newly resized buffers with
+    // the design tool's old transform for 1-2 frames before the TCP surface
+    // message arrives. Ordinary logical resize during uncropped `ScaleOnly` at
+    // a constant effective scale reuses the shared swap chain in place.
     #[cfg(feature = "dev")]
     if crate::design::active()
-        && wanted_viewport != window.presented_viewport.get()
+        && nsh_core::runtime::design::should_retire_design_swap_chain(
+            window.presented_viewport.get(),
+            window.presented_scale.get(),
+            wanted_viewport,
+            scale,
+        )
         && let Ok(mut swap) = window.swap.try_borrow_mut()
         && swap.as_ref().is_some_and(|s| s.shared_handle().is_some())
         && let Some(old) = swap.take()

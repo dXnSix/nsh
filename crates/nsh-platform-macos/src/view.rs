@@ -545,6 +545,17 @@ fn rects_overlap(a: CGRect, b: CGRect) -> bool {
 }
 
 #[cfg(feature = "dev")]
+/// Resolved design-mode live viewport target for macOS `CALayer` sharpening.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum MacDesignViewport {
+    /// Sharpen every content/overlay layer across the subtree to `scale`,
+    /// bounded by `max_pixels` (and Core Animation's 4096 px per-layer cap).
+    ScaleOnly { scale: CGFloat, max_pixels: f64 },
+    /// Sharpen only layers intersecting `rect` (in `root_layer` coordinates) to
+    /// `scale`.
+    Cropped { rect: CGRect, scale: CGFloat },
+}
+
 impl NshView {
     /// Temporarily raises `contentsScale` and redraws content/overlay layers
     /// intersecting `root_rect` (in `root_layer`'s coordinates) to `scale` for
@@ -618,14 +629,18 @@ impl NshView {
         }
     }
 
-    /// Sharpens content/overlay layers intersecting `viewport` (in
-    /// `root_layer`'s coordinates) to `scale` for a zoomed live design window,
-    /// returning all other layers to their normal density. When `viewport` is
-    /// `None`, restores every layer in the subtree to normal density.
+    /// Sharpens content/overlay layers for a zoomed live design window:
+    /// - `MacDesignViewport::ScaleOnly`: sharpens every layer in the subtree to
+    ///   `scale` clamped by `max_pixels` (and 4096 px per layer) without
+    ///   `rects_overlap` clipping.
+    /// - `MacDesignViewport::Cropped`: sharpens only layers intersecting `rect`
+    ///   (in `root_layer`'s coordinates), returning all other layers to their
+    ///   normal density.
+    /// - `None`: restores every layer in the subtree to normal density.
     pub(crate) fn apply_design_viewport(
         &self,
         root_layer: &CALayer,
-        viewport: Option<(CGRect, CGFloat)>,
+        viewport: Option<MacDesignViewport>,
     ) {
         let backing = self.backing_scale();
         let content = self
@@ -645,7 +660,24 @@ impl NshView {
             if let Some(layer) = surface {
                 let normal = self.content_scale(layer.bounds().size);
                 let desired = match viewport {
-                    Some((vp_rect, vp_scale)) if vp_scale > backing => {
+                    Some(MacDesignViewport::ScaleOnly {
+                        scale: vp_scale,
+                        max_pixels,
+                    }) if vp_scale > backing => {
+                        let size = layer.bounds().size;
+                        let eff = nsh_core::runtime::design::clamp_scale_only(
+                            vp_scale,
+                            max_pixels.min(4096.0),
+                            size.width.max(1.0),
+                            size.height.max(1.0),
+                            backing,
+                        );
+                        eff.max(normal)
+                    }
+                    Some(MacDesignViewport::Cropped {
+                        rect: vp_rect,
+                        scale: vp_scale,
+                    }) if vp_scale > backing => {
                         let in_root = layer.convertRect_toLayer(layer.bounds(), Some(root_layer));
                         if rects_overlap(in_root, vp_rect) {
                             content_density(vp_scale, 1.0, layer.bounds().size).max(normal)

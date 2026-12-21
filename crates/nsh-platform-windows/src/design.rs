@@ -658,7 +658,7 @@ pub(crate) fn input(message: &Value) {
         ),
         "key" => key(&surface, body),
         "viewport" => {
-            let viewport = parse_viewport(body);
+            let viewport = core::parse_viewport_request(body);
             crate::app_window::set_design_viewport(&surface, root, viewport);
         }
         _ => {
@@ -670,35 +670,6 @@ pub(crate) fn input(message: &Value) {
             }
         }
     }
-}
-
-/// Parses a `viewport` body: `Some` when `scale`, `width` and `height` are
-/// positive finite numbers (`x`, `y` default to 0), `None` to reset to the
-/// full window at display backing scale.
-fn parse_viewport(body: &Value) -> Option<core::DesignViewport> {
-    let scale = body["scale"].as_f64()?;
-    let width = body["width"].as_f64()?;
-    let height = body["height"].as_f64()?;
-    let x = body["x"].as_f64().unwrap_or(0.0);
-    let y = body["y"].as_f64().unwrap_or(0.0);
-    if !(scale.is_finite()
-        && scale > 0.0
-        && width.is_finite()
-        && width > 0.0
-        && height.is_finite()
-        && height > 0.0
-        && x.is_finite()
-        && y.is_finite())
-    {
-        return None;
-    }
-    Some(core::DesignViewport {
-        x: x.max(0.0),
-        y: y.max(0.0),
-        width,
-        height,
-        scale: scale.clamp(0.01, 16.0),
-    })
 }
 
 /// Resizes `hwnd` so that its client area is `w` x `h` points.
@@ -1019,6 +990,83 @@ mod tests {
             crate::app_window::presented_scale_of(&surface, mount_id),
             Some(2.0),
             "presented_scale_of must track the viewport rasterization scale"
+        );
+
+        // Switch to uncropped `ScaleOnly`: presented_viewport clears to None,
+        // presented_scale reflects requested scale, and logical resize at the
+        // same effective scale reuses the shared swap-chain handle in place.
+        input(&serde_json::json!({
+            "viewport": { "id": "mounted", "scale": 4.0, "maxPixels": 4096.0 }
+        }));
+        let _ = crate::app_window::handle(
+            &surface,
+            mount_id,
+            mount_hwnd,
+            crate::window::WM_NSH_PAINT,
+            WPARAM(0),
+            LPARAM(0),
+        );
+        assert_eq!(
+            crate::app_window::presented_viewport_of(&surface, mount_id),
+            None,
+            "ScaleOnly must remain uncropped (presented_viewport == None)"
+        );
+        assert_eq!(
+            crate::app_window::presented_scale_of(&surface, mount_id),
+            Some(4.0),
+            "ScaleOnly must report effective rasterization scale via presented_scale_of"
+        );
+        let shared_before_resize = crate::app_window::shared_surface_of(&surface, mount_id)
+            .expect("ScaleOnly swap chain must expose shared surface handle");
+
+        // Grow logical size while staying under maxPixels: swap chain is resized
+        // in place with zero handle retirement.
+        input(&serde_json::json!({
+            "resize": { "id": "mounted", "width": 220.0, "height": 150.0 }
+        }));
+        let _ = crate::app_window::handle(
+            &surface,
+            mount_id,
+            mount_hwnd,
+            crate::window::WM_NSH_PAINT,
+            WPARAM(0),
+            LPARAM(0),
+        );
+        assert_eq!(
+            crate::app_window::presented_viewport_of(&surface, mount_id),
+            None
+        );
+        assert_eq!(
+            crate::app_window::presented_scale_of(&surface, mount_id),
+            Some(4.0)
+        );
+        assert_eq!(
+            crate::app_window::shared_surface_of(&surface, mount_id),
+            Some(shared_before_resize),
+            "logical resize at constant eff_scale must reuse shared DXGI swap chain in place"
+        );
+
+        // Tighter maxPixels clamps eff_scale below requested 4.0.
+        input(&serde_json::json!({
+            "viewport": { "id": "mounted", "scale": 4.0, "maxPixels": 440.0 }
+        }));
+        let _ = crate::app_window::handle(
+            &surface,
+            mount_id,
+            mount_hwnd,
+            crate::window::WM_NSH_PAINT,
+            WPARAM(0),
+            LPARAM(0),
+        );
+        assert_eq!(
+            crate::app_window::presented_viewport_of(&surface, mount_id),
+            None
+        );
+        let clamped_scale = crate::app_window::presented_scale_of(&surface, mount_id)
+            .expect("clamped ScaleOnly must still report presented_scale");
+        assert!(
+            clamped_scale < 4.0,
+            "tight maxPixels must clamp eff_scale below 4.0, got {clamped_scale}"
         );
 
         input(&serde_json::json!({ "live": { "id": "mounted", "active": false } }));

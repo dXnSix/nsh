@@ -698,13 +698,16 @@ impl Ed {
     }
 
     pub(crate) fn reveal_position(&self, position: EditorPosition, center: bool) {
-        let offset = {
+        let (offset, unfolded) = {
             let mut st = self.st.borrow_mut();
             let offset = st.offset_of(position);
-            st.reveal(offset);
-            offset
+            let unfolded = st.reveal(offset);
+            (offset, unfolded)
         };
-        self.bump_text();
+        if unfolded {
+            self.bump_text();
+            self.report_folds();
+        }
         self.reveal_offset(offset, center);
     }
 

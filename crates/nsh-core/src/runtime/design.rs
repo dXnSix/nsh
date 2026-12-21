@@ -433,6 +433,205 @@ pub struct DesignViewport {
     pub scale: f64,
 }
 
+/// Default maximum backing pixel edge for uncropped [`DesignViewportRequest::ScaleOnly`]
+/// live viewports when `maxPixels` is omitted from the wire payload.
+pub const DEFAULT_VIEWPORT_MAX_PIXELS: f64 = 4096.0;
+
+/// A parsed design-mode `"viewport"` wire command request:
+/// - `ScaleOnly`: render the full uncropped window at a higher backing scale
+///   bounded by `max_pixels` along the longest pixel edge.
+/// - `Cropped`: render only a cropped content slice at `scale`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DesignViewportRequest {
+    /// Uncropped window at `scale` pixels/point, clamped so neither backing
+    /// edge exceeds `max_pixels`.
+    ScaleOnly {
+        /// Requested backing pixels-per-point scale.
+        scale: f64,
+        /// Maximum backing pixels allowed along the longest surface edge.
+        max_pixels: f64,
+    },
+    /// Cropped content slice at `scale` pixels/point.
+    Cropped(DesignViewport),
+}
+
+/// Resolved render-target geometry for a design-mode window frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DesignViewportTarget {
+    /// Backing swap-chain / render-target dimensions in physical pixels.
+    pub size: (u32, u32),
+    /// Backing pixels-per-point rasterization scale.
+    pub scale: f32,
+    /// Top-left draw origin in content points (`(0.0, 0.0)` for uncropped).
+    pub origin: (f32, f32),
+    /// Cropped viewport slice actually targeted (`None` when uncropped).
+    pub wanted_viewport: Option<DesignViewport>,
+}
+
+/// Parses a `"viewport"` wire command body (`{ id, ... }`):
+/// - Clear: `{ "id": "mounted" }` -> `None`
+/// - `ScaleOnly`: `{ "id": "mounted", "scale": 4.0, "maxPixels": 4096 }` (with
+///   `width`/`height` omitted; `maxPixels` defaults to [`DEFAULT_VIEWPORT_MAX_PIXELS`])
+/// - `Cropped`: `{ "id": "mounted", "x": 0, "y": 0, "width": 200, "height": 80, "scale": 4.0 }`
+pub fn parse_viewport_request(body: &JsonValue) -> Option<DesignViewportRequest> {
+    let scale = body.get("scale")?.as_f64()?;
+    if !(scale.is_finite() && scale > 0.0) {
+        return None;
+    }
+    let scale = scale.clamp(0.01, 16.0);
+
+    let has_width = body.get("width").is_some_and(|v| !v.is_null());
+    let has_height = body.get("height").is_some_and(|v| !v.is_null());
+    if has_width || has_height {
+        let width = body.get("width")?.as_f64()?;
+        let height = body.get("height")?.as_f64()?;
+        let x = match body.get("x") {
+            None | Some(JsonValue::Null) => 0.0,
+            Some(v) => v.as_f64()?,
+        };
+        let y = match body.get("y") {
+            None | Some(JsonValue::Null) => 0.0,
+            Some(v) => v.as_f64()?,
+        };
+        if !(width.is_finite()
+            && width > 0.0
+            && height.is_finite()
+            && height > 0.0
+            && x.is_finite()
+            && y.is_finite())
+        {
+            return None;
+        }
+        return Some(DesignViewportRequest::Cropped(DesignViewport {
+            x: x.max(0.0),
+            y: y.max(0.0),
+            width,
+            height,
+            scale,
+        }));
+    }
+
+    let max_pixels = match body.get("maxPixels") {
+        None | Some(JsonValue::Null) => DEFAULT_VIEWPORT_MAX_PIXELS,
+        Some(v) => {
+            let px = v.as_f64()?;
+            if !(px.is_finite() && px > 0.0) {
+                return None;
+            }
+            px.max(1.0)
+        }
+    };
+    Some(DesignViewportRequest::ScaleOnly { scale, max_pixels })
+}
+
+/// Computes the effective pixels-per-point backing scale for an uncropped
+/// `ScaleOnly` design viewport: clamps `requested_scale` so neither logical
+/// edge exceeds `max_pixels`, while never dropping below `min_scale`.
+pub fn clamp_scale_only(
+    requested_scale: f64,
+    max_pixels: f64,
+    logical_width: f64,
+    logical_height: f64,
+    min_scale: f64,
+) -> f64 {
+    let floor = if min_scale.is_finite() && min_scale > 0.0 {
+        min_scale
+    } else {
+        1.0
+    };
+    let longest = logical_width.max(logical_height);
+    if !(longest.is_finite() && longest > 0.0) {
+        return floor;
+    }
+    let cap = if max_pixels.is_finite() && max_pixels > 0.0 {
+        max_pixels / longest
+    } else {
+        requested_scale
+    };
+    requested_scale.min(cap).max(floor)
+}
+
+/// Resolves the render target size, rasterization scale, draw origin, and
+/// reported cropped viewport for a design window frame.
+pub fn resolve_design_viewport_target(
+    request: Option<DesignViewportRequest>,
+    window_pixels: (u32, u32),
+    display_scale: f32,
+) -> DesignViewportTarget {
+    match request {
+        Some(DesignViewportRequest::Cropped(vp)) => {
+            let pw = (vp.width * vp.scale).round().max(1.0) as u32;
+            let ph = (vp.height * vp.scale).round().max(1.0) as u32;
+            DesignViewportTarget {
+                size: (pw, ph),
+                scale: vp.scale as f32,
+                origin: (vp.x as f32, vp.y as f32),
+                wanted_viewport: Some(DesignViewport {
+                    x: vp.x,
+                    y: vp.y,
+                    width: f64::from(pw) / vp.scale,
+                    height: f64::from(ph) / vp.scale,
+                    scale: vp.scale,
+                }),
+            }
+        }
+        Some(DesignViewportRequest::ScaleOnly { scale, max_pixels }) => {
+            let ds = f64::from(display_scale);
+            if !(ds.is_finite() && ds > 0.0) || window_pixels.0 == 0 || window_pixels.1 == 0 {
+                return DesignViewportTarget {
+                    size: window_pixels,
+                    scale: display_scale,
+                    origin: (0.0, 0.0),
+                    wanted_viewport: None,
+                };
+            }
+            let lw = f64::from(window_pixels.0) / ds;
+            let lh = f64::from(window_pixels.1) / ds;
+            if !(lw > 0.0 && lh > 0.0) {
+                return DesignViewportTarget {
+                    size: window_pixels,
+                    scale: display_scale,
+                    origin: (0.0, 0.0),
+                    wanted_viewport: None,
+                };
+            }
+            let eff_scale = clamp_scale_only(scale, max_pixels, lw, lh, ds);
+            let pw = (lw * eff_scale).round().max(1.0) as u32;
+            let ph = (lh * eff_scale).round().max(1.0) as u32;
+            DesignViewportTarget {
+                size: (pw, ph),
+                scale: eff_scale as f32,
+                origin: (0.0, 0.0),
+                wanted_viewport: None,
+            }
+        }
+        None => DesignViewportTarget {
+            size: window_pixels,
+            scale: display_scale,
+            origin: (0.0, 0.0),
+            wanted_viewport: None,
+        },
+    }
+}
+
+/// Whether a design-mode window should retire its existing shared DXGI swap
+/// chain before drawing the next frame instead of resizing it in place.
+///
+/// Retires only when switching viewport mode (`Cropped` vs uncropped), changing
+/// the cropped slice, or changing effective backing scale — never on ordinary
+/// logical window size growth during uncropped `ScaleOnly` live drag-resize.
+pub fn should_retire_design_swap_chain(
+    presented_viewport: Option<DesignViewport>,
+    presented_scale: f32,
+    wanted_viewport: Option<DesignViewport>,
+    wanted_scale: f32,
+) -> bool {
+    if !(presented_scale > 0.0 && presented_scale.is_finite()) {
+        return false;
+    }
+    wanted_viewport != presented_viewport || (wanted_scale - presented_scale).abs() > 1e-4
+}
+
 /// An open `beyond_root` overlay popup of a live design window, backed by its
 /// own shared composition surface handle (Windows DirectComposition).
 #[derive(Debug, Clone, PartialEq)]
@@ -4427,5 +4626,234 @@ mod format_tests {
             assert_eq!(src.stamp_key(), "src/List.tsx:14:6");
             assert_eq!(src.instance_id(), "src/List.tsx:14:6@row-3");
         }
+    }
+
+    #[test]
+    fn parse_viewport_request_handles_clear_scale_only_and_cropped() {
+        // Clear payload (omitted scale) resets to FullDefault (`None`).
+        assert_eq!(
+            parse_viewport_request(&serde_json::json!({ "id": "mounted" })),
+            None
+        );
+        assert_eq!(
+            parse_viewport_request(&serde_json::json!({ "id": "mounted", "scale": 0.0 })),
+            None
+        );
+        assert_eq!(
+            parse_viewport_request(&serde_json::json!({ "id": "mounted", "scale": -2.0 })),
+            None
+        );
+
+        // Uncropped ScaleOnly with explicit maxPixels.
+        assert_eq!(
+            parse_viewport_request(&serde_json::json!({
+                "id": "mounted",
+                "scale": 4.0,
+                "maxPixels": 2048.0,
+            })),
+            Some(DesignViewportRequest::ScaleOnly {
+                scale: 4.0,
+                max_pixels: 2048.0,
+            })
+        );
+
+        // Uncropped ScaleOnly with omitted or null maxPixels defaults to 4096.0.
+        assert_eq!(
+            parse_viewport_request(&serde_json::json!({
+                "id": "mounted",
+                "scale": 3.0,
+            })),
+            Some(DesignViewportRequest::ScaleOnly {
+                scale: 3.0,
+                max_pixels: DEFAULT_VIEWPORT_MAX_PIXELS,
+            })
+        );
+        assert_eq!(
+            parse_viewport_request(&serde_json::json!({
+                "id": "mounted",
+                "scale": 20.0,
+                "maxPixels": null,
+            })),
+            Some(DesignViewportRequest::ScaleOnly {
+                scale: 16.0,
+                max_pixels: DEFAULT_VIEWPORT_MAX_PIXELS,
+            })
+        );
+        // Invalid maxPixels rejects rather than silently defaulting.
+        assert_eq!(
+            parse_viewport_request(&serde_json::json!({
+                "id": "mounted",
+                "scale": 4.0,
+                "maxPixels": 0.0,
+            })),
+            None
+        );
+
+        // Cropped payload with explicit origin and default origin.
+        assert_eq!(
+            parse_viewport_request(&serde_json::json!({
+                "id": "mounted",
+                "x": 12.0,
+                "y": 24.0,
+                "width": 200.0,
+                "height": 80.0,
+                "scale": 4.0,
+            })),
+            Some(DesignViewportRequest::Cropped(DesignViewport {
+                x: 12.0,
+                y: 24.0,
+                width: 200.0,
+                height: 80.0,
+                scale: 4.0,
+            }))
+        );
+        assert_eq!(
+            parse_viewport_request(&serde_json::json!({
+                "id": "mounted",
+                "width": 100.0,
+                "height": 50.0,
+                "scale": 2.0,
+            })),
+            Some(DesignViewportRequest::Cropped(DesignViewport {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 50.0,
+                scale: 2.0,
+            }))
+        );
+        // Malformed cropped payload (e.g. non-positive width) must NOT fall back to ScaleOnly.
+        assert_eq!(
+            parse_viewport_request(&serde_json::json!({
+                "id": "mounted",
+                "width": 0.0,
+                "height": 50.0,
+                "scale": 2.0,
+            })),
+            None
+        );
+        assert_eq!(
+            parse_viewport_request(&serde_json::json!({
+                "id": "mounted",
+                "width": 100.0,
+                "scale": 2.0,
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn scale_only_clamps_against_max_pixels_and_avoids_swap_chain_retirement_on_resize() {
+        // Below max_pixels cap: logical 200x100 at display_scale 1.5 with requested 4.0.
+        let t1 = resolve_design_viewport_target(
+            Some(DesignViewportRequest::ScaleOnly {
+                scale: 4.0,
+                max_pixels: 4096.0,
+            }),
+            (300, 150),
+            1.5,
+        );
+        assert_eq!(t1.size, (800, 400));
+        assert_eq!(t1.scale, 4.0);
+        assert_eq!(t1.origin, (0.0, 0.0));
+        assert_eq!(t1.wanted_viewport, None);
+
+        // Logical size grows during drag from 200x100 -> 400x200 (still under 4096px cap):
+        // effective scale stays 4.0 -> zero swap-chain retirement!
+        let t2 = resolve_design_viewport_target(
+            Some(DesignViewportRequest::ScaleOnly {
+                scale: 4.0,
+                max_pixels: 4096.0,
+            }),
+            (600, 300),
+            1.5,
+        );
+        assert_eq!(t2.size, (1600, 800));
+        assert_eq!(t2.scale, 4.0);
+        assert_eq!(t2.origin, (0.0, 0.0));
+        assert_eq!(t2.wanted_viewport, None);
+        assert!(
+            !should_retire_design_swap_chain(
+                t1.wanted_viewport,
+                t1.scale,
+                t2.wanted_viewport,
+                t2.scale
+            ),
+            "ordinary logical size growth at constant eff_scale must reuse swap chain in place"
+        );
+
+        // Growing past max_pixels cap (logical 1600x800, max_pixels 4096 -> eff_scale = 2.56):
+        // target longest edge clamps to 4096 and eff_scale change triggers swap-chain retirement.
+        let t3 = resolve_design_viewport_target(
+            Some(DesignViewportRequest::ScaleOnly {
+                scale: 4.0,
+                max_pixels: 4096.0,
+            }),
+            (2400, 1200),
+            1.5,
+        );
+        assert_eq!(t3.size, (4096, 2048));
+        assert!((t3.scale - 2.56).abs() < 1e-4);
+        assert_eq!(t3.origin, (0.0, 0.0));
+        assert_eq!(t3.wanted_viewport, None);
+        assert!(
+            should_retire_design_swap_chain(
+                t2.wanted_viewport,
+                t2.scale,
+                t3.wanted_viewport,
+                t3.scale
+            ),
+            "eff_scale change under max_pixels clamping must retire swap chain"
+        );
+
+        // Never drops below display backing scale even when logical * display_scale > max_pixels.
+        let t_floor = resolve_design_viewport_target(
+            Some(DesignViewportRequest::ScaleOnly {
+                scale: 4.0,
+                max_pixels: 1024.0,
+            }),
+            (2000, 1000),
+            2.0,
+        );
+        assert_eq!(t_floor.scale, 2.0);
+        assert_eq!(t_floor.size, (2000, 1000));
+        assert_eq!(t_floor.wanted_viewport, None);
+
+        // Zero-sized window guards cleanly without NaN or panic.
+        let t_zero = resolve_design_viewport_target(
+            Some(DesignViewportRequest::ScaleOnly {
+                scale: 4.0,
+                max_pixels: 4096.0,
+            }),
+            (0, 0),
+            1.5,
+        );
+        assert_eq!(t_zero.size, (0, 0));
+        assert_eq!(t_zero.scale, 1.5);
+        assert_eq!(t_zero.wanted_viewport, None);
+
+        // Mode transitions: FullDefault -> ScaleOnly, ScaleOnly <-> Cropped at same scale,
+        // and first-frame (presented_scale == 0.0) behavior.
+        assert!(!should_retire_design_swap_chain(None, 0.0, None, 4.0));
+        assert!(should_retire_design_swap_chain(None, 1.5, None, 4.0));
+        let cropped = Some(DesignViewport {
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 80.0,
+            scale: 4.0,
+        });
+        assert!(
+            should_retire_design_swap_chain(None, 4.0, cropped, 4.0),
+            "switching from uncropped ScaleOnly to Cropped at same scale must retire"
+        );
+        assert!(
+            should_retire_design_swap_chain(cropped, 4.0, None, 4.0),
+            "switching from Cropped to uncropped ScaleOnly at same scale must retire"
+        );
+        assert!(
+            !should_retire_design_swap_chain(cropped, 4.0, cropped, 4.0),
+            "repainting the same Cropped slice must not retire"
+        );
     }
 }
