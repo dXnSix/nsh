@@ -71,6 +71,7 @@ use nsh_core::{
     platform::{InputModality, Os},
     text_edit::{char_len, clip_chars},
 };
+use nsh_dev::protocol::{DiagnosticLevel, RuntimeDiagnostic};
 use nsh_engine::{
     AppError, AppErrorKind, Clock, Engine, EngineConfig, EngineControl, Environment, MountSink,
 };
@@ -122,6 +123,7 @@ const WAIT_STEP: Duration = Duration::from_millis(100);
 struct ChannelSink {
     batches: Sender<MountBatch>,
     errors: Sender<AppError>,
+    diagnostics: Sender<RuntimeDiagnostic>,
     /// Set once the engine runs; drives `requestAnimationFrame` at 60 Hz.
     control: Arc<OnceLock<EngineControl>>,
     /// On a manual clock: the engine asked for a frame, which the driver
@@ -153,6 +155,18 @@ impl MountSink for ChannelSink {
 
     fn report(&self, error: &AppError) {
         let _ = self.errors.send(error.clone());
+    }
+
+    fn diagnostic(&self, level: log::Level, source: &str, message: &str) {
+        let level = match level {
+            log::Level::Error => DiagnosticLevel::Error,
+            _ => DiagnosticLevel::Warn,
+        };
+        let _ = self.diagnostics.send(RuntimeDiagnostic {
+            level,
+            source: source.to_owned(),
+            message: message.to_owned(),
+        });
     }
 
     fn request_frame(&self) {
@@ -187,6 +201,7 @@ struct Launched {
     engine: Engine,
     batches: Receiver<MountBatch>,
     errors: Receiver<AppError>,
+    diagnostics: Receiver<RuntimeDiagnostic>,
     /// On a manual clock: it asked for a frame.
     wanted: Option<Arc<AtomicBool>>,
     /// On the system's clock: frames asked for and not yet given.
@@ -240,6 +255,7 @@ where
     }
     let (batches, batches_rx) = crossbeam_channel::unbounded();
     let (errors, errors_rx) = crossbeam_channel::unbounded();
+    let (diagnostics, diagnostics_rx) = crossbeam_channel::unbounded();
     let control = Arc::new(OnceLock::new());
     let wanted = config.clock.is_manual().then(Arc::default);
     let frames = Arc::new(AtomicUsize::new(0));
@@ -247,6 +263,7 @@ where
     let sink = ChannelSink {
         batches,
         errors,
+        diagnostics,
         control: control.clone(),
         wanted: wanted.clone(),
         frames: frames.clone(),
@@ -272,6 +289,7 @@ where
         engine,
         batches: batches_rx,
         errors: errors_rx,
+        diagnostics: diagnostics_rx,
         wanted,
         frames,
         stopped,
@@ -417,6 +435,13 @@ pub struct Headless {
     stub: Option<(Arc<stub::Awaited>, Receiver<()>)>,
     batches: Receiver<MountBatch>,
     errors: Receiver<AppError>,
+    diagnostics_rx: Receiver<RuntimeDiagnostic>,
+    /// Runtime diagnostics (`console.error`/`warn`, unhandled rejections,
+    /// uncaught exceptions) captured since the app started.
+    diagnostics: Vec<RuntimeDiagnostic>,
+    /// Structured [`crate::failure::StepError`] recorded by the most recent
+    /// failing step so [`crate::driver::Driver`] never parses error strings.
+    last_error: std::cell::RefCell<Option<crate::failure::StepError>>,
     /// The app's errors seen while waiting, for the next check.
     seen: Vec<AppError>,
     /// The modifier keys held down (`keyboard.down`), which presses,
@@ -713,6 +738,7 @@ impl Headless {
             engine,
             batches,
             errors,
+            diagnostics,
             wanted,
             frames,
             stopped,
@@ -733,6 +759,9 @@ impl Headless {
             engine,
             batches,
             errors,
+            diagnostics_rx: diagnostics,
+            diagnostics: Vec::new(),
+            last_error: std::cell::RefCell::new(None),
             seen: Vec::new(),
             held: nsh_core::keymap::Modifiers::default(),
             focus_before: Vec::new(),
@@ -786,6 +815,56 @@ impl Headless {
     /// The app's clock (`EngineConfig::clock`).
     pub fn clock(&self) -> &Clock {
         &self.clock
+    }
+
+    /// Returns all captured runtime diagnostics (`console.error`/`warn`,
+    /// unhandled promise rejections, uncaught exceptions) so far.
+    pub fn diagnostics(&mut self) -> Vec<RuntimeDiagnostic> {
+        self.drain_diagnostics();
+        self.diagnostics.clone()
+    }
+
+    /// Drains and returns all captured runtime diagnostics.
+    pub fn take_diagnostics(&mut self) -> Vec<RuntimeDiagnostic> {
+        self.drain_diagnostics();
+        std::mem::take(&mut self.diagnostics)
+    }
+
+    fn drain_diagnostics(&mut self) {
+        const MAX_DIAGNOSTICS: usize = 256;
+        while let Ok(diag) = self.diagnostics_rx.try_recv() {
+            if self.diagnostics.len() >= MAX_DIAGNOSTICS {
+                self.diagnostics.remove(0);
+            }
+            self.diagnostics.push(diag);
+        }
+    }
+
+    pub(crate) fn record_error(&self, err: crate::failure::StepError) -> String {
+        let message = err.message.clone();
+        *self.last_error.borrow_mut() = Some(err);
+        message
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn run_typed<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, crate::failure::StepError> {
+        *self.last_error.borrow_mut() = None;
+        match f(self) {
+            Ok(v) => Ok(v),
+            Err(message) => {
+                if let Some(mut recorded) = self.last_error.borrow_mut().take() {
+                    if recorded.message != message {
+                        recorded.message = message;
+                    }
+                    Err(recorded)
+                } else {
+                    Err(crate::failure::StepError::new(message))
+                }
+            }
+        }
     }
 
     /// The step `clock.runFor(<ms>)`: moves the app's manual clock by
@@ -1180,10 +1259,9 @@ impl Headless {
     ) -> Result<(), String> {
         self.step(format!("nativeEvent({selector}, {name})"));
         let id = self.screen.native_view(selector)?.ok_or_else(|| {
-            format!(
-                "{}; {}",
-                failure::not_found("view", selector),
-                self.on_screen()
+            self.record_error(
+                crate::failure::StepError::not_found_err("view", selector)
+                    .with_context(&format!("; {}", self.on_screen())),
             )
         })?;
         if !self.screen.hears(id, EventKind::NativeEvent) {
@@ -2021,6 +2099,7 @@ impl Headless {
 
     /// Applies the batches that came, without waiting.
     fn drain(&mut self) -> bool {
+        self.drain_diagnostics();
         self.tick_held_press();
         let mut applied = false;
         while let Ok(batch) = self.batches.try_recv() {
@@ -2449,8 +2528,11 @@ impl Headless {
         while let Ok(error) = self.errors.try_recv() {
             self.seen.push(error);
         }
+        self.drain_diagnostics();
         for error in std::mem::take(&mut self.seen) {
-            failure(error)?;
+            if let Err(msg) = failure(error) {
+                return Err(self.record_error(crate::failure::StepError::app_uncaught_err(msg)));
+            }
         }
         if let Some(what) = self.screen.take_unsupported().first() {
             return Err(format!(
@@ -2590,11 +2672,11 @@ impl Headless {
             return self.done();
         }
         if !self.go_back(true) {
-            return Err(format!(
+            return Err(self.record_error(crate::failure::StepError::no_back_err(format!(
                 "{}; {}",
                 failure::NOTHING_TO_GO_BACK_FROM,
                 self.on_screen()
-            ));
+            ))));
         }
         self.done()
     }
@@ -2605,11 +2687,11 @@ impl Headless {
     pub(super) fn back_step(&mut self) -> Result<(), String> {
         self.step("back");
         if !self.go_back(true) {
-            return Err(format!(
+            return Err(self.record_error(crate::failure::StepError::no_back_err(format!(
                 "{}; {}",
                 failure::NOTHING_TO_GO_BACK_FROM,
                 self.on_screen()
-            ));
+            ))));
         }
         self.done()
     }
@@ -2704,7 +2786,9 @@ impl Headless {
                 Pumped::Timeout => {
                     if Instant::now() >= deadline {
                         self.check()?;
-                        return Err(failure::rendered_nothing(WAIT));
+                        return Err(self.record_error(crate::failure::StepError::timed_out_err(
+                            failure::rendered_nothing(WAIT),
+                        )));
                     }
                 }
             }
@@ -2795,11 +2879,11 @@ impl Headless {
             let over =
                 Instant::now() >= deadline && clock_end.is_none_or(|end| self.clock.now() >= end);
             if over {
-                return Err(format!(
+                return Err(self.record_error(crate::failure::StepError::timed_out_err(format!(
                     "{}; {}",
                     failure::never_happened(what, timeout),
                     self.on_screen()
-                ));
+                ))));
             }
         }
         Ok(())
@@ -2924,19 +3008,17 @@ impl Headless {
     fn picked(&self, pick: Pick, selector: &str, what: &str) -> Result<NodeId, String> {
         match pick {
             Pick::One(id) => Ok(id),
-            Pick::None => Err(format!(
-                "{}; {}",
-                failure::not_found(what, selector),
-                self.on_screen()
+            Pick::None => Err(self.record_error(
+                crate::failure::StepError::not_found_err(what, selector)
+                    .with_context(&format!("; {}", self.on_screen())),
             )),
             Pick::Many(n) => Err(format!(
                 "`{selector}` matches {n} {what}s: say which (`{selector} >> nth=0`), or look inside \
                  a view around it (`id:list >> {selector}`)"
             )),
-            Pick::Disabled => Err(format!(
-                "{}; {}",
-                failure::disabled(selector, what),
-                self.on_screen()
+            Pick::Disabled => Err(self.record_error(
+                crate::failure::StepError::disabled_err(selector, what)
+                    .with_context(&format!("; {}", self.on_screen())),
             )),
         }
     }
@@ -2998,10 +3080,9 @@ impl Headless {
             if let Some((to, inside)) = self.screen.routed_press(id, point) {
                 (id, routed) = (to, Some(inside));
             } else if let Some(cover) = self.screen.covering(id, point) {
-                return Err(format!(
-                    "{}; {}",
-                    failure::covered(selector, &self.screen.selector_of(cover)),
-                    self.on_screen()
+                return Err(self.record_error(
+                    crate::failure::StepError::covered_err(selector, self.screen.selector_of(cover))
+                        .with_context(&format!("; {}", self.on_screen())),
                 ));
             }
         } else if let Some(target) = self.screen.bounds_in_root(id) {
@@ -3037,10 +3118,9 @@ impl Headless {
             } else if (visible.is_some() || target.is_empty())
                 && let Some(cover) = self.screen.covering(id, point)
             {
-                return Err(format!(
-                    "{}; {}",
-                    failure::covered(selector, &self.screen.selector_of(cover)),
-                    self.on_screen()
+                return Err(self.record_error(
+                    crate::failure::StepError::covered_err(selector, self.screen.selector_of(cover))
+                        .with_context(&format!("; {}", self.on_screen())),
                 ));
             }
         }
@@ -3809,10 +3889,9 @@ impl Headless {
         let named = match self.screen.resolve(&parsed)[..] {
             [id] => id,
             [] => {
-                return Err(format!(
-                    "{}; {}",
-                    failure::not_found("view", selector),
-                    self.on_screen()
+                return Err(self.record_error(
+                    crate::failure::StepError::not_found_err("view", selector)
+                        .with_context(&format!("; {}", self.on_screen())),
                 ));
             }
             _ => {

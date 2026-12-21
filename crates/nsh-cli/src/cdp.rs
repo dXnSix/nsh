@@ -164,6 +164,11 @@ impl Browser {
                 // Playwright launches it).
                 "--blink-settings=primaryPointerType=4,availablePointerTypes=4,\
                  primaryHoverType=2,availableHoverTypes=2",
+                // Deterministic font rasterization and sRGB color profile for
+                // cross-machine visual parity in offscreen web captures.
+                "--font-render-hinting=none",
+                "--disable-lcd-text",
+                "--force-color-profile=srgb",
                 // No downloads of its own (components, Safe Browsing lists):
                 // they made a profile in the temp directory 150 MB.
                 "--disable-component-update",

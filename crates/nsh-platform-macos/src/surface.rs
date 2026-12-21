@@ -70,6 +70,7 @@ enum Message {
     /// painted ([`crate::text::prerender`]).
     Batch(MountBatch, Option<Instant>, crate::text::Rasters),
     Error(String),
+    Diagnostic(log::Level, String, String),
     Frame,
     HotUpdateFailed,
     /// The engine laid root `id` out at this size: the app's root
@@ -191,6 +192,14 @@ impl MountSink for Sink {
 
     fn report_error(&self, message: &str) {
         self.send(Message::Error(message.to_owned()));
+    }
+
+    fn diagnostic(&self, level: log::Level, source: &str, message: &str) {
+        self.send(Message::Diagnostic(
+            level,
+            source.to_owned(),
+            message.to_owned(),
+        ));
     }
 
     fn request_frame(&self) {
@@ -1092,6 +1101,14 @@ impl Surface {
                 if let Some(f) = &*self.on_error.borrow() {
                     f(&message);
                 }
+            }
+            Message::Diagnostic(level, source, message) => {
+                #[cfg(feature = "dev")]
+                if let Some(model) = &*self.test_model.borrow() {
+                    model.diagnostic(level, &source, &message);
+                }
+                #[cfg(not(feature = "dev"))]
+                let _ = (level, source, message);
             }
             Message::Frame => self.js_frame.set(true),
             Message::HotUpdateFailed => {

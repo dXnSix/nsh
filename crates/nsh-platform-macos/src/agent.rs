@@ -71,6 +71,10 @@ pub(crate) struct MacNative {
     last_click: Mutex<Option<Click>>,
     /// The window pointer input goes to, by its root node.
     target: Mutex<NodeId>,
+    /// Modifier keys held down via `keyboard.down` / `hold_keys`.
+    held_modifiers: Mutex<NSEventModifierFlags>,
+    /// Active drag-and-hold click count while pointer button stays down.
+    held_drag: Mutex<Option<isize>>,
 }
 
 impl MacNative {
@@ -79,7 +83,16 @@ impl MacNative {
             key,
             last_click: Mutex::new(None),
             target: Mutex::new(ROOT_ID),
+            held_modifiers: Mutex::new(NSEventModifierFlags::empty()),
+            held_drag: Mutex::new(None),
         }
+    }
+
+    fn held_modifiers(&self) -> NSEventModifierFlags {
+        *self
+            .held_modifiers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     fn target(&self) -> NodeId {
@@ -288,10 +301,16 @@ thread_local! {
 /// click, so the press would only ask to activate the app. As
 /// `WebViewRef.sendInput` hands a page its clicks (`native::web_input`),
 /// and the web view takes the keyboard focus, as a click gives it.
-fn mouse(window: &NSWindow, kind: NSEventType, x: f64, y: f64, clicks: isize) {
+fn mouse(
+    window: &NSWindow,
+    kind: NSEventType,
+    x: f64,
+    y: f64,
+    clicks: isize,
+    mods: NSEventModifierFlags,
+) {
     let mtm = MainThreadMarker::from(window);
-    let Some(event) = synth::mouse_event(window, kind, x, y, clicks, NSEventModifierFlags::empty())
-    else {
+    let Some(event) = synth::mouse_event(window, kind, x, y, clicks, mods) else {
         return;
     };
     let web = if kind == NSEventType::LeftMouseDown {
@@ -529,27 +548,29 @@ impl Native for MacNative {
     fn press(&self, at: Point<Points>) {
         self.activate();
         let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
+        let mods = self.held_modifiers();
         self.on_target(|_, window| {
             let clicks = self.click_count(window, x, y);
             // A real pointer arrives before it presses (hover state).
-            synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
-            mouse(window, NSEventType::LeftMouseDown, x, y, clicks);
-            mouse(window, NSEventType::LeftMouseUp, x, y, clicks);
+            synth::mouse_with(window, NSEventType::MouseMoved, x, y, 0, mods);
+            mouse(window, NSEventType::LeftMouseDown, x, y, clicks, mods);
+            mouse(window, NSEventType::LeftMouseUp, x, y, clicks, mods);
         });
     }
 
     fn long_press(&self, at: Point<Points>, hold: Duration) {
         self.activate();
         let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
+        let mods = self.held_modifiers();
         let clicks = self.on_target(|_, window| {
             let clicks = self.click_count(window, x, y);
-            synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
-            mouse(window, NSEventType::LeftMouseDown, x, y, clicks);
+            synth::mouse_with(window, NSEventType::MouseMoved, x, y, 0, mods);
+            mouse(window, NSEventType::LeftMouseDown, x, y, clicks, mods);
             clicks
         });
         std::thread::sleep(hold);
         let clicks = clicks.unwrap_or(1);
-        self.on_target(|_, window| mouse(window, NSEventType::LeftMouseUp, x, y, clicks));
+        self.on_target(|_, window| mouse(window, NSEventType::LeftMouseUp, x, y, clicks, mods));
     }
 
     fn scroll(&self, at: Point<Points>, delta: Point<Points>) {
@@ -588,11 +609,12 @@ impl Native for MacNative {
         nsh_testing::agent::refuse_custom_drag("drag", options)?;
         self.activate();
         let (x, y) = (f64::from(from.x.0), f64::from(from.y.0));
+        let mods = self.held_modifiers();
         let clicks = self
             .on_target(move |_, window| {
                 let clicks = self.click_count(window, x, y);
-                synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
-                mouse(window, NSEventType::LeftMouseDown, x, y, clicks);
+                synth::mouse_with(window, NSEventType::MouseMoved, x, y, 0, mods);
+                mouse(window, NSEventType::LeftMouseDown, x, y, clicks, mods);
                 clicks
             })
             .unwrap_or(1);
@@ -602,13 +624,94 @@ impl Native for MacNative {
             std::thread::sleep(nsh_testing::agent::FRAME);
             let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
             self.on_target(move |_, window| {
-                mouse(window, NSEventType::LeftMouseDragged, x, y, clicks);
+                mouse(window, NSEventType::LeftMouseDragged, x, y, clicks, mods);
             });
             last = at;
         }
         let (x, y) = (f64::from(last.x.0), f64::from(last.y.0));
-        self.on_target(move |_, window| mouse(window, NSEventType::LeftMouseUp, x, y, clicks));
+        self.on_target(move |_, window| {
+            mouse(window, NSEventType::LeftMouseUp, x, y, clicks, mods)
+        });
         Ok(())
+    }
+
+    fn drag_and_hold(
+        &self,
+        from: Point<Points>,
+        to: Point<Points>,
+        options: nsh_testing::DragOptions,
+    ) -> Result<(), String> {
+        nsh_testing::agent::refuse_custom_drag("dragAndHold", options)?;
+        self.activate();
+        let (x, y) = (f64::from(from.x.0), f64::from(from.y.0));
+        let mods = self.held_modifiers();
+        let clicks = self
+            .on_target(move |_, window| {
+                let clicks = self.click_count(window, x, y);
+                synth::mouse_with(window, NSEventType::MouseMoved, x, y, 0, mods);
+                mouse(window, NSEventType::LeftMouseDown, x, y, clicks, mods);
+                clicks
+            })
+            .ok_or_else(|| "the window is gone".to_owned())?;
+        *self.held_drag.lock().unwrap_or_else(|e| e.into_inner()) = Some(clicks);
+        std::thread::sleep(nsh_testing::agent::LANDING);
+        for at in nsh_testing::agent::drag_path(from, to) {
+            std::thread::sleep(nsh_testing::agent::FRAME);
+            let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
+            self.on_target(move |_, window| {
+                mouse(window, NSEventType::LeftMouseDragged, x, y, clicks, mods);
+            });
+        }
+        Ok(())
+    }
+
+    fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
+        let clicks = self
+            .held_drag
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or(1);
+        let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
+        let mods = self.held_modifiers();
+        self.on_target(move |_, window| {
+            mouse(window, NSEventType::LeftMouseDragged, x, y, clicks, mods);
+            mouse(window, NSEventType::LeftMouseUp, x, y, clicks, mods);
+        })
+        .ok_or_else(|| "the window is gone".to_owned())
+    }
+
+    fn hold_keys(&self, keys: &str, down: bool) -> Result<(), String> {
+        let mut flags = NSEventModifierFlags::empty();
+        for name in keys.split('+') {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "mod" | "cmd" | "command" | "meta" | "super" => {
+                    flags |= NSEventModifierFlags::Command;
+                }
+                "ctrl" | "control" => flags |= NSEventModifierFlags::Control,
+                "alt" | "option" => flags |= NSEventModifierFlags::Option,
+                "shift" => flags |= NSEventModifierFlags::Shift,
+                other => {
+                    return Err(format!(
+                        "`{other}` is no modifier key: mod, shift, alt, ctrl or meta"
+                    ));
+                }
+            }
+        }
+        let mut held = self
+            .held_modifiers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if down {
+            *held |= flags;
+        } else {
+            held.remove(flags);
+        }
+        Ok(())
+    }
+
+    fn capabilities(&self) -> nsh_dev::protocol::TargetCapabilities {
+        nsh_dev::protocol::TargetCapabilities::desktop()
     }
 
     fn type_text(&self, text: &str) {
@@ -651,9 +754,60 @@ impl Native for MacNative {
         // Another button's press ends a run of left clicks.
         *self.last_click.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
+        let mods = self.held_modifiers();
         self.on_target(move |_, window| {
-            synth::mouse(window, NSEventType::RightMouseDown, x, y, 1);
-            synth::mouse(window, NSEventType::RightMouseUp, x, y, 1);
+            synth::mouse_with(window, NSEventType::RightMouseDown, x, y, 1, mods);
+            synth::mouse_with(window, NSEventType::RightMouseUp, x, y, 1, mods);
+        })
+        .ok_or_else(|| "the window is gone".to_owned())
+    }
+
+    fn press_button(&self, at: Point<Points>, button: nsh_core::MouseButton) -> Result<(), String> {
+        match button {
+            nsh_core::MouseButton::Left => {
+                self.press(at);
+                Ok(())
+            }
+            nsh_core::MouseButton::Right => self.right_click(at),
+            nsh_core::MouseButton::Middle
+            | nsh_core::MouseButton::Back
+            | nsh_core::MouseButton::Forward => {
+                self.activate();
+                *self.last_click.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
+                let mods = self.held_modifiers();
+                let button_num = match button {
+                    nsh_core::MouseButton::Middle => 2,
+                    nsh_core::MouseButton::Back => 3,
+                    nsh_core::MouseButton::Forward => 4,
+                    _ => 2,
+                };
+                self.on_target(move |_, window| {
+                    synth::mouse_with(window, NSEventType::MouseMoved, x, y, 0, mods);
+                    synth::other_mouse_button(window, x, y, button_num, true, mods);
+                    synth::other_mouse_button(window, x, y, button_num, false, mods);
+                })
+                .ok_or_else(|| "the window is gone".to_owned())
+            }
+        }
+    }
+
+    fn wheel(&self, at: Point<Points>, delta: Point<Points>) -> Result<(), String> {
+        let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
+        let (dx, dy) = (delta.x.0.round() as i32, delta.y.0.round() as i32);
+        let mods = self.held_modifiers();
+        self.on_target(move |_, window| {
+            synth::wheel_with_mods(
+                window,
+                x,
+                y,
+                dx,
+                dy,
+                Some(2),
+                0,
+                synth::timestamp(),
+                mods,
+            );
         })
         .ok_or_else(|| "the window is gone".to_owned())
     }
@@ -678,17 +832,11 @@ impl Native for MacNative {
 
     fn hover(&self, at: Point<Points>) -> Result<(), String> {
         let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
+        let mods = self.held_modifiers();
         // Straight to the surface's input: AppKit hands a posted mouse
         // move to the first responder only, not to the view under it.
         self.on_target(move |surface, window| {
-            let event = synth::mouse_event(
-                window,
-                NSEventType::MouseMoved,
-                x,
-                y,
-                0,
-                objc2_app_kit::NSEventModifierFlags::empty(),
-            );
+            let event = synth::mouse_event(window, NSEventType::MouseMoved, x, y, 0, mods);
             if let Some(event) = event {
                 let target = self.target();
                 let root = (target != ROOT_ID)

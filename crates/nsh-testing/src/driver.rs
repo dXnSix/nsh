@@ -11,22 +11,36 @@ use nsh_core::{
     geometry::{Point, Points, Size},
     platform::{ColorScheme, Lifecycle, ReservedRegion, ReservedRegions},
 };
-use nsh_dev::protocol::{ClockChange, TestClipboardItem, TestMouseButton, TestStep, ViewStyle};
+use nsh_dev::protocol::{
+    ClockChange, RuntimeDiagnostic, StepOutcome, TargetCapabilities, TestClipboardItem,
+    TestMouseButton, TestStep, TestWorkCounts, ViewStyle,
+};
 use serde_json::Value;
 
 use crate::{
     DragOptions,
+    failure::StepError,
     headless::{DialogAnswer, Headless},
     module::{LocaleSettingsOptions, NetworkStateOptions},
 };
 
 /// An app a test opened, driven by steps and read by queries.
 pub(crate) trait Driver: Send {
+    /// Negotiated capability set of the target driving this app.
+    #[allow(dead_code)]
+    fn capabilities(&self) -> TargetCapabilities {
+        TargetCapabilities::default()
+    }
+    /// Captured runtime diagnostics (`console.error`/`warn`, unhandled rejections,
+    /// uncaught exceptions) since the app started.
+    fn diagnostics(&mut self) -> Result<Vec<RuntimeDiagnostic>, StepError> {
+        Ok(Vec::new())
+    }
     /// Names the step the batches that come next belong to (`--trace`).
     fn step(&mut self, name: &str);
     /// Presses `selector` at `at` in the view it names (its top left
     /// corner), else where a tap lands.
-    fn press(&mut self, selector: &str, at: Option<Point<Points>>) -> Result<(), String>;
+    fn press(&mut self, selector: &str, at: Option<Point<Points>>) -> Result<(), StepError>;
     /// Presses `selector` as `press` places it, with the mouse's `button`
     /// (middle, back or forward) instead of the primary one.
     fn press_button(
@@ -34,28 +48,28 @@ pub(crate) trait Driver: Send {
         selector: &str,
         at: Option<Point<Points>>,
         button: nsh_core::MouseButton,
-    ) -> Result<(), String> {
+    ) -> Result<(), StepError> {
         let _ = (selector, at, button);
-        Err(headless_only("press with a `button`"))
+        Err(StepError::unsupported_capability("press with a `button`", "pressButton"))
     }
-    fn long_press(&mut self, selector: &str) -> Result<(), String>;
-    fn type_text(&mut self, selector: &str, text: &str) -> Result<(), String>;
-    fn submit(&mut self, selector: &str) -> Result<(), String>;
-    fn clear(&mut self, selector: &str) -> Result<(), String>;
-    fn scroll(&mut self, selector: &str, distance: Points) -> Result<(), String>;
+    fn long_press(&mut self, selector: &str) -> Result<(), StepError>;
+    fn type_text(&mut self, selector: &str, text: &str) -> Result<(), StepError>;
+    fn submit(&mut self, selector: &str) -> Result<(), StepError>;
+    fn clear(&mut self, selector: &str) -> Result<(), StepError>;
+    fn scroll(&mut self, selector: &str, distance: Points) -> Result<(), StepError>;
     fn drag(
         &mut self,
         selector: &str,
         by: Point<Points>,
         options: DragOptions,
-    ) -> Result<(), String>;
+    ) -> Result<(), StepError>;
     /// An input method composes `text` in the input `selector` names.
-    fn compose(&mut self, selector: &str, text: &str) -> Result<(), String>;
+    fn compose(&mut self, selector: &str, text: &str) -> Result<(), StepError>;
     /// Drops local files (`file:` URLs) or web links (`http:`, `https:`)
     /// on what `selector` names.
-    fn drop_files(&mut self, selector: &str, uris: Vec<String>) -> Result<(), String> {
+    fn drop_files(&mut self, selector: &str, uris: Vec<String>) -> Result<(), StepError> {
         let _ = (selector, uris);
-        Err("`dropFiles` runs headless, on Linux and on macOS for now".into())
+        Err(StepError::unsupported_capability("dropFiles", "dropFiles"))
     }
     /// Drags without lifting, until [`Driver::drop_held`].
     fn drag_and_hold(
@@ -63,139 +77,138 @@ pub(crate) trait Driver: Send {
         selector: &str,
         by: Point<Points>,
         options: DragOptions,
-    ) -> Result<(), String> {
+    ) -> Result<(), StepError> {
         let _ = (selector, by, options);
-        Err("`dragAndHold` runs headless, on Linux and on iOS for now".into())
+        Err(StepError::unsupported_capability("dragAndHold", "dragAndHold"))
     }
     /// Lifts the finger `drag_and_hold` left down.
-    fn drop_held(&mut self) -> Result<(), String> {
-        Err("`drop` runs headless and on Linux for now".into())
+    fn drop_held(&mut self) -> Result<(), StepError> {
+        Err(StepError::unsupported_capability("drop", "dragAndHold"))
     }
     /// Several fingers at once, an action of each per tick (`app.touch`).
-    fn touch(&mut self, pointers: &[crate::TouchPointer]) -> Result<(), String> {
+    fn touch(&mut self, pointers: &[crate::TouchPointer]) -> Result<(), StepError> {
         let _ = pointers;
         Err(headless_only("touch"))
     }
-    fn press_key(&mut self, keys: &str) -> Result<(), String>;
+    fn press_key(&mut self, keys: &str) -> Result<(), StepError>;
     /// Presses the TV remote's key named `key` (`crate::remote`).
-    fn press_remote_key(&mut self, key: &str) -> Result<(), String>;
+    fn press_remote_key(&mut self, key: &str) -> Result<(), StepError>;
     /// Holds (`down`) or lets go of modifier keys for the pointer's steps.
-    fn hold_keys(&mut self, keys: &str, down: bool) -> Result<(), String> {
+    fn hold_keys(&mut self, keys: &str, down: bool) -> Result<(), StepError> {
         let _ = keys;
-        Err(headless_only(if down {
-            "keyboard.down"
-        } else {
-            "keyboard.up"
-        }))
+        Err(StepError::unsupported_capability(
+            if down { "keyboard.down" } else { "keyboard.up" },
+            "holdKeys",
+        ))
     }
-    fn hover(&mut self, selector: &str) -> Result<(), String>;
+    fn hover(&mut self, selector: &str) -> Result<(), StepError>;
     /// A mouse wheel turns over the middle of `selector` by `delta` points
     /// (positive: content moves up / left, as DOM's `deltaY`/`deltaX`),
     /// carrying the modifier keys `hold_keys` holds.
-    fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), String> {
+    fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), StepError> {
         let _ = (selector, delta);
-        Err(headless_only("wheel"))
+        Err(StepError::unsupported_capability("wheel", "wheel"))
     }
-    fn right_click(&mut self, selector: &str) -> Result<(), String>;
+    fn right_click(&mut self, selector: &str) -> Result<(), StepError>;
     /// Pastes `content` into the input `selector` names, as the user's
     /// paste does with it on the clipboard.
-    fn paste(&mut self, selector: &str, content: &nsh_core::PasteEvent) -> Result<(), String>;
-    fn choose_menu_item(&mut self, label: &str) -> Result<(), String>;
-    fn close_menu(&mut self) -> Result<(), String>;
-    fn back(&mut self) -> Result<(), String>;
+    fn paste(&mut self, selector: &str, content: &nsh_core::PasteEvent) -> Result<(), StepError>;
+    fn choose_menu_item(&mut self, label: &str) -> Result<(), StepError>;
+    fn close_menu(&mut self) -> Result<(), StepError>;
+    fn back(&mut self) -> Result<(), StepError>;
     /// Goes forward in the browser's history (`app.forward`): the web's
     /// alone.
-    fn forward(&mut self) -> Result<(), String> {
-        Err(crate::failure::web_only("forward"))
+    fn forward(&mut self) -> Result<(), StepError> {
+        Err(StepError::unsupported_err(crate::failure::web_only("forward")))
     }
-    fn wait(&mut self, time: Duration) -> Result<(), String>;
-    fn wait_for_within(&mut self, selector: &str, timeout: Duration) -> Result<(), String>;
-    fn wait_for_gone(&mut self, selector: &str, timeout: Duration) -> Result<(), String>;
-    fn next_change(&mut self, timeout: Duration) -> Result<(), String>;
+    fn wait(&mut self, time: Duration) -> Result<(), StepError>;
+    fn wait_for_within(&mut self, selector: &str, timeout: Duration) -> Result<(), StepError>;
+    fn wait_for_gone(&mut self, selector: &str, timeout: Duration) -> Result<(), StepError>;
+    fn next_change(&mut self, timeout: Duration) -> Result<(), StepError>;
     /// What `waitUntil` waits for between looks on a manual clock: moves it
     /// by a display frame (`timeout` at most) and applies what came; how
     /// far it moved (zero on the system's clock, where it is
     /// [`Driver::next_change`]).
-    fn next_frame(&mut self, timeout: Duration) -> Result<Duration, String>;
-    fn set_viewport(&mut self, size: Size<Points>) -> Result<(), String>;
-    fn set_color_scheme(&mut self, scheme: ColorScheme) -> Result<(), String>;
+    fn next_frame(&mut self, timeout: Duration) -> Result<Duration, StepError>;
+    fn set_viewport(&mut self, size: Size<Points>) -> Result<(), StepError>;
+    fn set_color_scheme(&mut self, scheme: ColorScheme) -> Result<(), StepError>;
     /// Whether the app is in use, as the system reports it (`lifecycle()`).
-    fn set_lifecycle(&mut self, state: Lifecycle) -> Result<(), String> {
+    fn set_lifecycle(&mut self, state: Lifecycle) -> Result<(), StepError> {
         let _ = state;
         Err(headless_only("setLifecycle"))
     }
     /// The system wakes from sleep (`wakeCount()`).
-    fn wake(&mut self) -> Result<(), String> {
+    fn wake(&mut self) -> Result<(), StepError> {
         Err(headless_only("wake"))
     }
     /// The device's network changes as `state` names (`network()`).
-    fn set_network_state(&mut self, state: NetworkStateOptions) -> Result<(), String> {
+    fn set_network_state(&mut self, state: NetworkStateOptions) -> Result<(), StepError> {
         let _ = state;
         Err(headless_only("setNetworkState"))
     }
     /// The regions the device reserves become `regions`
     /// (`reservedRegions()`), as when a display folds or unfolds.
-    fn set_reserved_regions(&mut self, regions: Vec<ReservedRegion>) -> Result<(), String> {
+    fn set_reserved_regions(&mut self, regions: Vec<ReservedRegion>) -> Result<(), StepError> {
         let _ = regions;
         Err(headless_only("setReservedRegions"))
     }
     /// The software keyboard over the viewport becomes `height` points tall
     /// (`keyboardFrame()`), as the platform reports it.
-    fn set_keyboard_height(&mut self, height: Points) -> Result<(), String> {
+    fn set_keyboard_height(&mut self, height: Points) -> Result<(), StepError> {
         let _ = height;
         Err(headless_only("setKeyboardHeight"))
     }
     /// The OS asks the app to show itself (`Application.on("reopen")`).
-    fn reopen(&mut self) -> Result<(), String> {
+    fn reopen(&mut self) -> Result<(), StepError> {
         Err(headless_only("reopen"))
     }
     /// The user asks to quit (`Application.on("quitRequest")`).
-    fn quit_request(&mut self) -> Result<(), String> {
+    fn quit_request(&mut self) -> Result<(), StepError> {
         Err(headless_only("quitRequest"))
     }
     /// The user's locale settings that `settings` names, as the system
     /// reports them (`localeSettings()`).
-    fn set_locale_settings(&mut self, settings: LocaleSettingsOptions) -> Result<(), String> {
+    fn set_locale_settings(&mut self, settings: LocaleSettingsOptions) -> Result<(), StepError> {
         let _ = settings;
         Err(headless_only("setLocaleSettings"))
     }
     /// The system hands the app a link that opens it (`openWithUrl`).
-    fn open_with_url(&mut self, url: &str) -> Result<(), String> {
+    fn open_with_url(&mut self, url: &str) -> Result<(), StepError> {
         let _ = url;
         Err(headless_only("openWithUrl"))
     }
     /// The images of `url` (a `*` glob) fail to load (`failImages`).
-    fn fail_images(&mut self, url: &str) -> Result<(), String> {
+    fn fail_images(&mut self, url: &str) -> Result<(), StepError> {
         let _ = url;
         Err(headless_only("failImages"))
     }
     /// The URLs matching `url` (a `*` glob) fail to open (`failOpenUrls`).
-    fn fail_open_urls(&mut self, url: &str) -> Result<(), String> {
+    fn fail_open_urls(&mut self, url: &str) -> Result<(), StepError> {
         let _ = url;
         Err(headless_only("failOpenUrls"))
     }
-    fn run_for(&mut self, time: Duration) -> Result<(), String>;
-    fn fast_forward(&mut self, time: Duration) -> Result<(), String>;
-    fn set_system_time(&mut self, at: std::time::SystemTime) -> Result<(), String>;
+    fn run_for(&mut self, time: Duration) -> Result<(), StepError>;
+    fn fast_forward(&mut self, time: Duration) -> Result<(), StepError>;
+    fn set_system_time(&mut self, at: std::time::SystemTime) -> Result<(), StepError>;
     /// Only the test's explicit steps move the manual clock from now on
     /// (`clock.pause`).
-    fn pause_clock(&mut self) -> Result<(), String> {
-        Err(headless_only("clock.pause"))
+    fn pause_clock(&mut self) -> Result<(), StepError> {
+        Err(StepError::unsupported_capability("clock.pause", "clockPause"))
     }
     /// Steps move the manual clock again while the app animates
     /// (`clock.resume`).
-    fn resume_clock(&mut self) -> Result<(), String> {
-        Err(headless_only("clock.resume"))
+    fn resume_clock(&mut self) -> Result<(), StepError> {
+        Err(StepError::unsupported_capability("clock.resume", "clockPause"))
     }
     /// The oldest dialog not answered yet.
     fn pending_dialog(&mut self) -> Option<AlertDialogRequest>;
-    fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), String>;
+    fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), StepError>;
     /// The oldest pick (`Picker.pickImages`, `Picker.pickFiles`) not answered yet.
     fn pending_pick(&mut self) -> Option<nsh_core::picker::Pick>;
     /// Answers the oldest pick with `files`.
-    fn answer_pick(&mut self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String>;
+    fn answer_pick(&mut self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), StepError>;
     /// The picks the app asked for, in order.
-    fn picks(&mut self) -> Result<Vec<nsh_core::picker::Pick>, String>;
+    fn picks(&mut self) -> Result<Vec<nsh_core::picker::Pick>, StepError>;
     /// Calls `method` of the fake a native module gives headless runs
     /// (`nsh_core::fake`), named `name`, with `args`; its answer.
     fn call_fake(
@@ -203,41 +216,41 @@ pub(crate) trait Driver: Send {
         name: &str,
         method: &str,
         args: &[nsh_core::JsonValue],
-    ) -> Result<nsh_core::JsonValue, String> {
+    ) -> Result<nsh_core::JsonValue, StepError> {
         let _ = (method, args);
         Err(headless_only(&format!("the fake {name:?}")))
     }
     /// The work the app's core did since it started (`app.workCounts()`).
-    fn work_counts(&mut self) -> Result<nsh_core::WorkCounts, String> {
-        Err(headless_only("`workCounts()`"))
+    fn work_counts(&mut self) -> Result<nsh_core::WorkCounts, StepError> {
+        Err(StepError::unsupported_capability("workCounts()", "workCounts"))
     }
     /// What the app asked of the speaker, in order.
-    fn audio_calls(&mut self) -> Result<Vec<crate::headless::AudioCall>, String> {
+    fn audio_calls(&mut self) -> Result<Vec<crate::headless::AudioCall>, StepError> {
         Err(headless_only("`audio()`"))
     }
     /// The players playing reach their end.
-    fn end_audio(&mut self) -> Result<(), String> {
+    fn end_audio(&mut self) -> Result<(), StepError> {
         Err(headless_only("ending a player"))
     }
-    fn texts(&mut self) -> Result<Vec<String>, String>;
+    fn texts(&mut self) -> Result<Vec<String>, StepError>;
     /// Why the app's engine stopped (its thread panicked), when no step
     /// failed with it yet: the test fails with it even when no step came
     /// after. Given once.
     fn unreported_stop(&mut self) -> Option<String> {
         None
     }
-    fn count(&mut self, selector: &str) -> Result<usize, String>;
-    fn enabled(&mut self, selector: &str) -> Result<bool, String>;
-    fn shows(&mut self, selector: &str) -> Result<bool, String>;
-    fn value(&mut self, selector: &str) -> Result<Option<String>, String>;
-    fn span_style(&mut self, selector: &str) -> Result<ResolvedTextStyle, String>;
-    fn view_style(&mut self, selector: &str) -> Result<Option<ViewStyle>, String>;
+    fn count(&mut self, selector: &str) -> Result<usize, StepError>;
+    fn enabled(&mut self, selector: &str) -> Result<bool, StepError>;
+    fn shows(&mut self, selector: &str) -> Result<bool, StepError>;
+    fn value(&mut self, selector: &str) -> Result<Option<String>, StepError>;
+    fn span_style(&mut self, selector: &str) -> Result<ResolvedTextStyle, StepError>;
+    fn view_style(&mut self, selector: &str) -> Result<Option<ViewStyle>, StepError>;
     /// The registered native component the view `selector` names hosts
     /// (`app.nativeProps`). A real platform runs the component itself.
     fn native_component(
         &mut self,
         selector: &str,
-    ) -> Result<Option<crate::screen::NativeComponent>, String> {
+    ) -> Result<Option<crate::screen::NativeComponent>, StepError> {
         let _ = selector;
         Err(headless_only("`nativeProps()`"))
     }
@@ -248,7 +261,7 @@ pub(crate) trait Driver: Send {
         selector: &str,
         name: &str,
         data: nsh_core::JsonValue,
-    ) -> Result<(), String> {
+    ) -> Result<(), StepError> {
         let _ = (name, data);
         Err(headless_only(&format!("`nativeEvent({selector:?})`")))
     }
@@ -258,239 +271,258 @@ pub(crate) trait Driver: Send {
     fn native_commands(
         &mut self,
         selector: &str,
-    ) -> Result<Option<Vec<crate::screen::NativeCommand>>, String> {
+    ) -> Result<Option<Vec<crate::screen::NativeCommand>>, StepError> {
         let _ = selector;
         Err(headless_only("`nativeCommands()`"))
     }
-    fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String>;
+    fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, StepError>;
     /// The views on screen with their frames, in tree order
     /// (`app.layoutTree`).
-    fn layout_nodes(&mut self) -> Result<Vec<crate::screen::LayoutNode>, String>;
+    fn layout_nodes(&mut self) -> Result<Vec<crate::screen::LayoutNode>, StepError>;
     fn accessibility(
         &mut self,
         selector: Option<&str>,
-    ) -> Result<Option<nsh_dev::protocol::AccessibilityNode>, String>;
-    fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, String>;
+    ) -> Result<Option<nsh_dev::protocol::AccessibilityNode>, StepError>;
+    fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, StepError>;
     /// The open context menu's actions, `None` when none is open.
-    fn menu(&mut self) -> Result<Option<Vec<crate::menu::Entry>>, String>;
-    fn clipboard(&mut self) -> Result<Option<String>, String>;
+    fn menu(&mut self) -> Result<Option<Vec<crate::menu::Entry>>, StepError>;
+    fn clipboard(&mut self) -> Result<Option<String>, StepError>;
     /// The item on the clipboard, every format (`app.clipboardItem`).
-    fn clipboard_item(&mut self) -> Result<Option<ClipboardItem>, String>;
+    fn clipboard_item(&mut self) -> Result<Option<ClipboardItem>, StepError>;
     /// The embedding app sends event `name` with `data` to the app
     /// (`app.host.send`), which then settles.
-    fn send_host_event(&mut self, name: &str, data: Value) -> Result<(), String>;
+    fn send_host_event(&mut self, name: &str, data: Value) -> Result<(), StepError>;
     /// The URLs the app opened, in order (`app.openedUrls`): recorded,
     /// never opened.
-    fn opened_urls(&mut self) -> Result<Vec<String>, String>;
+    fn opened_urls(&mut self) -> Result<Vec<String>, StepError>;
     /// A picture of the app: PNG bytes, or UTF-8 Cell JSON on the terminal target.
-    fn screenshot(&mut self) -> Result<Vec<u8>, String>;
+    fn screenshot(&mut self) -> Result<Vec<u8>, StepError>;
     /// The app's storage's entries, as a host keeps them (a headless
     /// engine's `App` reads its storage itself).
-    fn storage(&mut self) -> Result<std::collections::BTreeMap<String, String>, String> {
+    fn storage(&mut self) -> Result<std::collections::BTreeMap<String, String>, StepError> {
         Err(headless_only("reading the storage this way"))
     }
     /// The ids of the app's open windows, in opening order.
-    fn window_ids(&mut self) -> Result<Vec<String>, String>;
+    fn window_ids(&mut self) -> Result<Vec<String>, StepError>;
     /// Whether the app quit (`Application.quit()`, its Quit item, or the
     /// core quitting on its last window's close).
-    fn quit(&mut self) -> Result<bool, String> {
+    fn quit(&mut self) -> Result<bool, StepError> {
         Err(headless_only("reading whether the app quit"))
     }
     /// The state of the app's window `id` as the platform reports it;
     /// `None` while it is not open.
-    fn window_state(&mut self, id: &str) -> Result<Option<nsh_core::desktop::WindowState>, String>;
+    fn window_state(
+        &mut self,
+        id: &str,
+    ) -> Result<Option<nsh_core::desktop::WindowState>, StepError>;
     /// The user presses the close button of the app's window `id`.
-    fn press_window_close(&mut self, id: &str) -> Result<(), String>;
+    fn press_window_close(&mut self, id: &str) -> Result<(), StepError>;
     /// A picture of the app's window `id`, as [`Driver::screenshot`] is of
     /// the main window: PNG bytes of its content.
-    fn window_screenshot(&mut self, id: &str) -> Result<Vec<u8>, String>;
+    fn window_screenshot(&mut self, id: &str) -> Result<Vec<u8>, StepError>;
 }
 
 impl Driver for Headless {
+    fn capabilities(&self) -> TargetCapabilities {
+        TargetCapabilities::headless()
+    }
+    fn diagnostics(&mut self) -> Result<Vec<RuntimeDiagnostic>, StepError> {
+        Ok(Headless::diagnostics(self))
+    }
     fn step(&mut self, name: &str) {
         Headless::step(self, name);
     }
-    fn press(&mut self, selector: &str, at: Option<Point<Points>>) -> Result<(), String> {
-        self.press_with(selector, at)
+    fn press(&mut self, selector: &str, at: Option<Point<Points>>) -> Result<(), StepError> {
+        self.run_typed(|h| h.press_with(selector, at))
     }
-    fn long_press(&mut self, selector: &str) -> Result<(), String> {
-        Headless::long_press(self, selector)
+    fn long_press(&mut self, selector: &str) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::long_press(h, selector))
     }
-    fn type_text(&mut self, selector: &str, text: &str) -> Result<(), String> {
-        Headless::type_text(self, selector, text)
+    fn type_text(&mut self, selector: &str, text: &str) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::type_text(h, selector, text))
     }
-    fn submit(&mut self, selector: &str) -> Result<(), String> {
-        Headless::submit(self, selector)
+    fn submit(&mut self, selector: &str) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::submit(h, selector))
     }
-    fn clear(&mut self, selector: &str) -> Result<(), String> {
-        Headless::clear(self, selector)
+    fn clear(&mut self, selector: &str) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::clear(h, selector))
     }
-    fn scroll(&mut self, selector: &str, distance: Points) -> Result<(), String> {
-        Headless::scroll(self, selector, distance)
+    fn scroll(&mut self, selector: &str, distance: Points) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::scroll(h, selector, distance))
     }
     fn drag(
         &mut self,
         selector: &str,
         by: Point<Points>,
         options: DragOptions,
-    ) -> Result<(), String> {
-        Headless::drag(self, selector, by, options)
+    ) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::drag(h, selector, by, options))
     }
-    fn hold_keys(&mut self, keys: &str, down: bool) -> Result<(), String> {
-        Headless::hold_keys(self, keys, down)
+    fn hold_keys(&mut self, keys: &str, down: bool) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::hold_keys(h, keys, down))
     }
     fn drag_and_hold(
         &mut self,
         selector: &str,
         by: Point<Points>,
         options: DragOptions,
-    ) -> Result<(), String> {
-        Headless::drag_and_hold(self, selector, by, options)
+    ) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::drag_and_hold(h, selector, by, options))
     }
-    fn drop_files(&mut self, selector: &str, uris: Vec<String>) -> Result<(), String> {
-        Headless::drop_files(self, selector, uris)
+    fn drop_files(&mut self, selector: &str, uris: Vec<String>) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::drop_files(h, selector, uris))
     }
-    fn compose(&mut self, selector: &str, text: &str) -> Result<(), String> {
-        Headless::compose(self, selector, text)
+    fn compose(&mut self, selector: &str, text: &str) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::compose(h, selector, text))
     }
-    fn drop_held(&mut self) -> Result<(), String> {
-        Headless::drop_held(self)
+    fn drop_held(&mut self) -> Result<(), StepError> {
+        self.run_typed(Headless::drop_held)
     }
-    fn touch(&mut self, pointers: &[crate::TouchPointer]) -> Result<(), String> {
-        Headless::touch(self, pointers)
+    fn touch(&mut self, pointers: &[crate::TouchPointer]) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::touch(h, pointers))
     }
-    fn press_key(&mut self, keys: &str) -> Result<(), String> {
-        Headless::press_key(self, keys)
+    fn press_key(&mut self, keys: &str) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::press_key(h, keys))
     }
-    fn press_remote_key(&mut self, key: &str) -> Result<(), String> {
-        Headless::press_remote_key(self, key)
+    fn press_remote_key(&mut self, key: &str) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::press_remote_key(h, key))
     }
-    fn hover(&mut self, selector: &str) -> Result<(), String> {
-        Headless::hover(self, selector)
+    fn hover(&mut self, selector: &str) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::hover(h, selector))
     }
-    fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), String> {
-        Headless::wheel(self, selector, delta)
+    fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::wheel(h, selector, delta))
     }
     fn press_button(
         &mut self,
         selector: &str,
         at: Option<Point<Points>>,
         button: nsh_core::MouseButton,
-    ) -> Result<(), String> {
-        Headless::press_button(self, selector, at, button)
+    ) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::press_button(h, selector, at, button))
     }
-    fn right_click(&mut self, selector: &str) -> Result<(), String> {
-        Headless::right_click(self, selector)
+    fn right_click(&mut self, selector: &str) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::right_click(h, selector))
     }
-    fn paste(&mut self, selector: &str, content: &nsh_core::PasteEvent) -> Result<(), String> {
-        Headless::paste(self, selector, content)
+    fn paste(&mut self, selector: &str, content: &nsh_core::PasteEvent) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::paste(h, selector, content))
     }
-    fn choose_menu_item(&mut self, label: &str) -> Result<(), String> {
-        Headless::choose_menu_item(self, label)
+    fn choose_menu_item(&mut self, label: &str) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::choose_menu_item(h, label))
     }
-    fn close_menu(&mut self) -> Result<(), String> {
-        Headless::close_menu(self)
+    fn close_menu(&mut self) -> Result<(), StepError> {
+        self.run_typed(Headless::close_menu)
     }
-    fn back(&mut self) -> Result<(), String> {
-        Headless::back(self)
+    fn back(&mut self) -> Result<(), StepError> {
+        self.run_typed(Headless::back)
     }
-    fn wait(&mut self, time: Duration) -> Result<(), String> {
-        Headless::wait(self, time)
+    fn wait(&mut self, time: Duration) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::wait(h, time))
     }
-    fn wait_for_within(&mut self, selector: &str, timeout: Duration) -> Result<(), String> {
-        Headless::wait_for_within(self, selector, timeout)
+    fn wait_for_within(&mut self, selector: &str, timeout: Duration) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::wait_for_within(h, selector, timeout))
     }
-    fn wait_for_gone(&mut self, selector: &str, timeout: Duration) -> Result<(), String> {
-        Headless::wait_for_gone(self, selector, timeout)
+    fn wait_for_gone(&mut self, selector: &str, timeout: Duration) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::wait_for_gone(h, selector, timeout))
     }
-    fn next_change(&mut self, timeout: Duration) -> Result<(), String> {
-        Headless::next_change(self, timeout)
+    fn next_change(&mut self, timeout: Duration) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::next_change(h, timeout))
     }
-    fn next_frame(&mut self, timeout: Duration) -> Result<Duration, String> {
-        Headless::next_frame(self, timeout)
+    fn next_frame(&mut self, timeout: Duration) -> Result<Duration, StepError> {
+        self.run_typed(|h| Headless::next_frame(h, timeout))
     }
-    fn set_viewport(&mut self, size: Size<Points>) -> Result<(), String> {
-        Headless::set_viewport(self, size)
+    fn set_viewport(&mut self, size: Size<Points>) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::set_viewport(h, size))
     }
-    fn set_color_scheme(&mut self, scheme: ColorScheme) -> Result<(), String> {
+    fn set_color_scheme(&mut self, scheme: ColorScheme) -> Result<(), StepError> {
         let name = match scheme {
             ColorScheme::Dark => "dark",
             _ => "light",
         };
-        self.set_environment(&format!("setColorScheme({name})"), |e| {
-            e.color_scheme = scheme;
+        self.run_typed(|h| {
+            h.set_environment(&format!("setColorScheme({name})"), |e| {
+                e.color_scheme = scheme;
+            })
         })
     }
-    fn set_lifecycle(&mut self, state: Lifecycle) -> Result<(), String> {
-        self.set_environment(&format!("setLifecycle({})", state.name()), |e| {
-            e.lifecycle = state;
+    fn set_lifecycle(&mut self, state: Lifecycle) -> Result<(), StepError> {
+        self.run_typed(|h| {
+            h.set_environment(&format!("setLifecycle({})", state.name()), |e| {
+                e.lifecycle = state;
+            })
         })
     }
-    fn wake(&mut self) -> Result<(), String> {
-        self.set_environment("wake()", |e| e.wake_count = e.wake_count.wrapping_add(1))
+    fn wake(&mut self) -> Result<(), StepError> {
+        self.run_typed(|h| {
+            h.set_environment("wake()", |e| e.wake_count = e.wake_count.wrapping_add(1))
+        })
     }
-    fn set_network_state(&mut self, state: NetworkStateOptions) -> Result<(), String> {
+    fn set_network_state(&mut self, state: NetworkStateOptions) -> Result<(), StepError> {
         let what = format!("setNetworkState({})", state.label());
-        self.set_environment(&what, |e| state.apply(&mut e.network))
+        self.run_typed(|h| h.set_environment(&what, |e| state.apply(&mut e.network)))
     }
-    fn set_reserved_regions(&mut self, regions: Vec<ReservedRegion>) -> Result<(), String> {
+    fn set_reserved_regions(&mut self, regions: Vec<ReservedRegion>) -> Result<(), StepError> {
         let what = format!("setReservedRegions({} regions)", regions.len());
-        self.set_environment(&what, |e| {
-            e.reserved_regions = ReservedRegions::new(regions)
+        self.run_typed(|h| {
+            h.set_environment(&what, |e| {
+                e.reserved_regions = ReservedRegions::new(regions)
+            })
         })
     }
-    fn set_keyboard_height(&mut self, height: Points) -> Result<(), String> {
+    fn set_keyboard_height(&mut self, height: Points) -> Result<(), StepError> {
         let what = format!("setKeyboardHeight({})", height.0);
-        self.set_environment(&what, |e| e.keyboard_height = height)
+        self.run_typed(|h| h.set_environment(&what, |e| e.keyboard_height = height))
     }
-    fn reopen(&mut self) -> Result<(), String> {
-        Headless::reopen(self)
+    fn reopen(&mut self) -> Result<(), StepError> {
+        self.run_typed(Headless::reopen)
     }
-    fn quit_request(&mut self) -> Result<(), String> {
-        Headless::quit_request(self)
+    fn quit_request(&mut self) -> Result<(), StepError> {
+        self.run_typed(Headless::quit_request)
     }
-    fn set_locale_settings(&mut self, settings: LocaleSettingsOptions) -> Result<(), String> {
-        let pins = settings.pins("setLocaleSettings")?;
+    fn set_locale_settings(&mut self, settings: LocaleSettingsOptions) -> Result<(), StepError> {
+        let pins = settings
+            .pins("setLocaleSettings")
+            .map_err(StepError::new)?;
         let what = format!("setLocaleSettings({})", settings.label());
-        self.set_environment(&what, |e| pins.apply(e))
+        self.run_typed(|h| h.set_environment(&what, |e| pins.apply(e)))
     }
-    fn fail_images(&mut self, url: &str) -> Result<(), String> {
-        Headless::fail_images(self, url)
+    fn fail_images(&mut self, url: &str) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::fail_images(h, url))
     }
-    fn fail_open_urls(&mut self, url: &str) -> Result<(), String> {
-        Headless::fail_open_urls(self, url)
+    fn fail_open_urls(&mut self, url: &str) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::fail_open_urls(h, url))
     }
-    fn open_with_url(&mut self, url: &str) -> Result<(), String> {
-        Headless::open_with_url(self, url)
+    fn open_with_url(&mut self, url: &str) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::open_with_url(h, url))
     }
-    fn run_for(&mut self, time: Duration) -> Result<(), String> {
-        Headless::run_for(self, time)
+    fn run_for(&mut self, time: Duration) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::run_for(h, time))
     }
-    fn fast_forward(&mut self, time: Duration) -> Result<(), String> {
-        Headless::fast_forward(self, time)
+    fn fast_forward(&mut self, time: Duration) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::fast_forward(h, time))
     }
-    fn set_system_time(&mut self, at: std::time::SystemTime) -> Result<(), String> {
-        Headless::set_system_time(self, at)
+    fn set_system_time(&mut self, at: std::time::SystemTime) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::set_system_time(h, at))
     }
-    fn pause_clock(&mut self) -> Result<(), String> {
-        Headless::pause_clock(self)
+    fn pause_clock(&mut self) -> Result<(), StepError> {
+        self.run_typed(Headless::pause_clock)
     }
-    fn resume_clock(&mut self) -> Result<(), String> {
-        Headless::resume_clock(self)
+    fn resume_clock(&mut self) -> Result<(), StepError> {
+        self.run_typed(Headless::resume_clock)
     }
     fn pending_dialog(&mut self) -> Option<AlertDialogRequest> {
         Headless::pending_dialog(self).cloned()
     }
-    fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), String> {
-        Headless::answer_dialog(self, answer)
+    fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::answer_dialog(h, answer))
     }
     fn pending_pick(&mut self) -> Option<nsh_core::picker::Pick> {
         Headless::pending_pick(self)
     }
-    fn answer_pick(&mut self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String> {
-        Headless::answer_pick(self, files)
+    fn answer_pick(&mut self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::answer_pick(h, files))
     }
-    fn picks(&mut self) -> Result<Vec<nsh_core::picker::Pick>, String> {
+    fn picks(&mut self) -> Result<Vec<nsh_core::picker::Pick>, StepError> {
         self.catch_up();
         Ok(Headless::picks(self))
     }
@@ -499,24 +531,24 @@ impl Driver for Headless {
         name: &str,
         method: &str,
         args: &[nsh_core::JsonValue],
-    ) -> Result<nsh_core::JsonValue, String> {
-        Headless::call_fake(self, name, method, args)
+    ) -> Result<nsh_core::JsonValue, StepError> {
+        self.run_typed(|h| Headless::call_fake(h, name, method, args))
     }
-    fn work_counts(&mut self) -> Result<nsh_core::WorkCounts, String> {
+    fn work_counts(&mut self) -> Result<nsh_core::WorkCounts, StepError> {
         self.catch_up();
-        Headless::work_counts(self)
+        Ok(Headless::work_counts(self)?)
     }
-    fn audio_calls(&mut self) -> Result<Vec<crate::headless::AudioCall>, String> {
+    fn audio_calls(&mut self) -> Result<Vec<crate::headless::AudioCall>, StepError> {
         self.catch_up();
         Ok(Headless::audio_calls(self))
     }
-    fn end_audio(&mut self) -> Result<(), String> {
-        Headless::end_audio(self)
+    fn end_audio(&mut self) -> Result<(), StepError> {
+        self.run_typed(Headless::end_audio)
     }
     fn unreported_stop(&mut self) -> Option<String> {
         Headless::unreported_stop(self)
     }
-    fn texts(&mut self) -> Result<Vec<String>, String> {
+    fn texts(&mut self) -> Result<Vec<String>, StepError> {
         self.catch_up();
         Ok(self
             .screen()
@@ -525,120 +557,134 @@ impl Driver for Headless {
             .map(str::to_owned)
             .collect())
     }
-    fn count(&mut self, selector: &str) -> Result<usize, String> {
+    fn count(&mut self, selector: &str) -> Result<usize, StepError> {
         self.catch_up();
-        self.screen().count(selector)
+        self.screen().count(selector).map_err(StepError::new)
     }
-    fn enabled(&mut self, selector: &str) -> Result<bool, String> {
+    fn enabled(&mut self, selector: &str) -> Result<bool, StepError> {
         self.catch_up();
-        self.screen().enabled(selector)
+        self.screen().enabled_typed(selector)
     }
-    fn shows(&mut self, selector: &str) -> Result<bool, String> {
+    fn shows(&mut self, selector: &str) -> Result<bool, StepError> {
         self.catch_up();
-        self.screen().matches(selector)
+        self.screen().matches(selector).map_err(StepError::new)
     }
-    fn value(&mut self, selector: &str) -> Result<Option<String>, String> {
-        self.catch_up();
-        Ok(self.screen().input_text(selector)?.map(str::to_owned))
-    }
-    fn span_style(&mut self, selector: &str) -> Result<ResolvedTextStyle, String> {
-        self.catch_up();
-        self.screen().span_style(selector)
-    }
-    fn view_style(&mut self, selector: &str) -> Result<Option<ViewStyle>, String> {
+    fn value(&mut self, selector: &str) -> Result<Option<String>, StepError> {
         self.catch_up();
         Ok(self
             .screen()
-            .view_style_with_shadows(selector)?
+            .input_text(selector)
+            .map_err(StepError::new)?
+            .map(str::to_owned))
+    }
+    fn span_style(&mut self, selector: &str) -> Result<ResolvedTextStyle, StepError> {
+        self.catch_up();
+        self.screen().span_style_typed(selector)
+    }
+    fn view_style(&mut self, selector: &str) -> Result<Option<ViewStyle>, StepError> {
+        self.catch_up();
+        Ok(self
+            .screen()
+            .view_style_with_shadows(selector)
+            .map_err(StepError::new)?
             .map(crate::style_protocol::view_style))
     }
     fn native_component(
         &mut self,
         selector: &str,
-    ) -> Result<Option<crate::screen::NativeComponent>, String> {
+    ) -> Result<Option<crate::screen::NativeComponent>, StepError> {
         self.catch_up();
-        self.screen().native_component(selector)
+        self.screen()
+            .native_component(selector)
+            .map_err(StepError::new)
     }
     fn native_event(
         &mut self,
         selector: &str,
         name: &str,
         data: nsh_core::JsonValue,
-    ) -> Result<(), String> {
-        Headless::native_event(self, selector, name, data)
+    ) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::native_event(h, selector, name, data))
     }
     fn native_commands(
         &mut self,
         selector: &str,
-    ) -> Result<Option<Vec<crate::screen::NativeCommand>>, String> {
+    ) -> Result<Option<Vec<crate::screen::NativeCommand>>, StepError> {
         self.catch_up();
-        self.screen().native_commands(selector)
+        self.screen()
+            .native_commands(selector)
+            .map_err(StepError::new)
     }
-    fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String> {
+    fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, StepError> {
         self.catch_up();
         Ok(self
             .screen()
-            .layout(selector)?
+            .layout(selector)
+            .map_err(StepError::new)?
             .map(crate::screen::protocol_layout))
     }
-    fn layout_nodes(&mut self) -> Result<Vec<crate::screen::LayoutNode>, String> {
+    fn layout_nodes(&mut self) -> Result<Vec<crate::screen::LayoutNode>, StepError> {
         self.catch_up();
         Ok(self.screen().layout_nodes())
     }
     fn accessibility(
         &mut self,
         selector: Option<&str>,
-    ) -> Result<Option<nsh_dev::protocol::AccessibilityNode>, String> {
+    ) -> Result<Option<nsh_dev::protocol::AccessibilityNode>, StepError> {
         self.catch_up();
         Ok(self
             .screen()
-            .accessibility(selector)?
+            .accessibility(selector)
+            .map_err(StepError::new)?
             .map(crate::screen::protocol_accessibility))
     }
-    fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, String> {
+    fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, StepError> {
         self.catch_up();
         Ok(self.screen().dialogs().to_vec())
     }
-    fn menu(&mut self) -> Result<Option<Vec<crate::menu::Entry>>, String> {
+    fn menu(&mut self) -> Result<Option<Vec<crate::menu::Entry>>, StepError> {
         self.catch_up();
         Ok(Headless::menu(self))
     }
-    fn clipboard(&mut self) -> Result<Option<String>, String> {
+    fn clipboard(&mut self) -> Result<Option<String>, StepError> {
         self.catch_up();
         Ok(self.screen().clipboard().map(str::to_owned))
     }
-    fn clipboard_item(&mut self) -> Result<Option<ClipboardItem>, String> {
+    fn clipboard_item(&mut self) -> Result<Option<ClipboardItem>, StepError> {
         self.catch_up();
         Ok(self.screen().clipboard_item().cloned())
     }
-    fn send_host_event(&mut self, name: &str, data: Value) -> Result<(), String> {
-        Headless::send_host_event(self, name, data)
+    fn send_host_event(&mut self, name: &str, data: Value) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::send_host_event(h, name, data))
     }
-    fn opened_urls(&mut self) -> Result<Vec<String>, String> {
+    fn opened_urls(&mut self) -> Result<Vec<String>, StepError> {
         self.catch_up();
         Ok(self.screen().opened_urls().to_vec())
     }
-    fn screenshot(&mut self) -> Result<Vec<u8>, String> {
-        Err(
-            "a screenshot needs a real platform, which draws the app: run the test with `--target`"
-                .into(),
-        )
+    fn screenshot(&mut self) -> Result<Vec<u8>, StepError> {
+        Err(StepError::unsupported_capability(
+            "screenshot",
+            "screenshot",
+        ))
     }
-    fn window_ids(&mut self) -> Result<Vec<String>, String> {
-        Headless::window_ids(self)
+    fn window_ids(&mut self) -> Result<Vec<String>, StepError> {
+        self.run_typed(Headless::window_ids)
     }
-    fn quit(&mut self) -> Result<bool, String> {
+    fn quit(&mut self) -> Result<bool, StepError> {
         Ok(Headless::quit(self))
     }
-    fn window_state(&mut self, id: &str) -> Result<Option<nsh_core::desktop::WindowState>, String> {
-        Headless::window_state(self, id)
+    fn window_state(
+        &mut self,
+        id: &str,
+    ) -> Result<Option<nsh_core::desktop::WindowState>, StepError> {
+        self.run_typed(|h| Headless::window_state(h, id))
     }
-    fn press_window_close(&mut self, id: &str) -> Result<(), String> {
-        Headless::press_window_close(self, id)
+    fn press_window_close(&mut self, id: &str) -> Result<(), StepError> {
+        self.run_typed(|h| Headless::press_window_close(h, id))
     }
-    fn window_screenshot(&mut self, id: &str) -> Result<Vec<u8>, String> {
-        if Headless::window_state(self, id)?.is_none() {
-            return Err(format!("no window {id:?} is open"));
+    fn window_screenshot(&mut self, id: &str) -> Result<Vec<u8>, StepError> {
+        if self.run_typed(|h| Headless::window_state(h, id))?.is_none() {
+            return Err(StepError::not_found_err("window", id));
         }
         self.screenshot()
     }
@@ -651,6 +697,25 @@ pub trait Host: Send {
     /// Asks the host's agent to take `step`, waiting `timeout` at most:
     /// what a query gives (`null` for actions), or why it failed.
     fn step(&self, step: TestStep, timeout: Duration) -> Result<Value, String>;
+
+    /// Like [`Self::step`], preserving the typed [`TestErrorKind`] on
+    /// [`StepOutcome::Failed`]. Hosts that route through `nsh_dev` override
+    /// this so typed error kinds survive end to end without string parsing.
+    fn step_outcome(&self, step: TestStep, timeout: Duration) -> StepOutcome {
+        match self.step(step, timeout) {
+            Ok(value) => StepOutcome::Done { value },
+            Err(message) => StepOutcome::Failed {
+                message,
+                kind: None,
+            },
+        }
+    }
+
+    /// Negotiated [`TargetCapabilities`] advertised by the host in
+    /// `ClientMessage::Hello`.
+    fn capabilities(&self) -> Option<TargetCapabilities> {
+        None
+    }
 }
 
 /// How long a step may take on a host before the test gives up on it: its
@@ -694,7 +759,7 @@ impl Remote {
 
     /// Takes `step` on the host; an action names what a traced app's
     /// batches print under, as headless runs name it.
-    pub(crate) fn take(&self, step: TestStep) -> Result<Value, String> {
+    pub(crate) fn take(&self, step: TestStep) -> Result<Value, StepError> {
         if let Some(name) = step_name(&step) {
             *self.step.lock().unwrap_or_else(|e| e.into_inner()) = name;
         }
@@ -706,27 +771,36 @@ impl Remote {
             TestStep::Clock { .. } => CLOCK_STEP_TIMEOUT,
             _ => STEP_TIMEOUT,
         };
-        self.host.step(step, timeout)
+        match self.host.step_outcome(step, timeout) {
+            StepOutcome::Done { value } => Ok(value),
+            StepOutcome::Failed { message, kind } => Err(StepError {
+                kind,
+                message,
+                selector: None,
+                cover: None,
+            }),
+        }
     }
 
     /// Moves the app's manual clock as `change` says; `what` names the
     /// step when the app has none.
-    fn clock(&self, what: &str, change: ClockChange) -> Result<(), String> {
+    fn clock(&self, what: &str, change: ClockChange) -> Result<(), StepError> {
         if !self.manual_clock {
-            return Err(format!(
+            return Err(StepError::new(format!(
                 "clock.{what} needs a manual clock: open the app with one (`open(entry, {{ clock: {{}} }})`)"
-            ));
+            )));
         }
         self.action(TestStep::Clock { change })
     }
 
-    fn action(&self, step: TestStep) -> Result<(), String> {
+    fn action(&self, step: TestStep) -> Result<(), StepError> {
         self.take(step).map(drop)
     }
 
-    fn query<T: serde::de::DeserializeOwned>(&self, step: TestStep) -> Result<T, String> {
+    fn query<T: serde::de::DeserializeOwned>(&self, step: TestStep) -> Result<T, StepError> {
         let value = self.take(step)?;
-        serde_json::from_value(value).map_err(|e| format!("the host answered oddly: {e}"))
+        serde_json::from_value(value)
+            .map_err(|e| StepError::new(format!("the host answered oddly: {e}")))
     }
 }
 
@@ -832,11 +906,11 @@ fn step_name(step: &TestStep) -> Option<String> {
 }
 
 /// What a test asks of a real platform that only headless runs do.
-pub(crate) fn headless_only(what: &str) -> String {
-    crate::failure::unsupported_here(
+pub(crate) fn headless_only(what: &str) -> StepError {
+    StepError::unsupported_err(crate::failure::unsupported_here(
         what,
         "it runs headless only for now; run the test without `--target`",
-    )
+    ))
 }
 
 fn ms(time: Duration) -> u64 {
@@ -844,10 +918,16 @@ fn ms(time: Duration) -> u64 {
 }
 
 impl Driver for Remote {
+    fn capabilities(&self) -> TargetCapabilities {
+        self.host.capabilities().unwrap_or_default()
+    }
+    fn diagnostics(&mut self) -> Result<Vec<RuntimeDiagnostic>, StepError> {
+        self.query(TestStep::Diagnostics)
+    }
     fn step(&mut self, name: &str) {
         *self.step.lock().unwrap_or_else(|e| e.into_inner()) = name.to_owned();
     }
-    fn press(&mut self, selector: &str, at: Option<Point<Points>>) -> Result<(), String> {
+    fn press(&mut self, selector: &str, at: Option<Point<Points>>) -> Result<(), StepError> {
         self.action(match at {
             Some(at) => TestStep::PressAt {
                 selector: selector.into(),
@@ -864,7 +944,7 @@ impl Driver for Remote {
         selector: &str,
         at: Option<Point<Points>>,
         button: nsh_core::MouseButton,
-    ) -> Result<(), String> {
+    ) -> Result<(), StepError> {
         let button = match button {
             nsh_core::MouseButton::Middle => TestMouseButton::Middle,
             nsh_core::MouseButton::Back => TestMouseButton::Back,
@@ -880,28 +960,28 @@ impl Driver for Remote {
             y: at.map(|p| p.y.0),
         })
     }
-    fn long_press(&mut self, selector: &str) -> Result<(), String> {
+    fn long_press(&mut self, selector: &str) -> Result<(), StepError> {
         self.action(TestStep::LongPress {
             selector: selector.into(),
         })
     }
-    fn type_text(&mut self, selector: &str, text: &str) -> Result<(), String> {
+    fn type_text(&mut self, selector: &str, text: &str) -> Result<(), StepError> {
         self.action(TestStep::Type {
             selector: selector.into(),
             text: text.into(),
         })
     }
-    fn submit(&mut self, selector: &str) -> Result<(), String> {
+    fn submit(&mut self, selector: &str) -> Result<(), StepError> {
         self.action(TestStep::Submit {
             selector: selector.into(),
         })
     }
-    fn clear(&mut self, selector: &str) -> Result<(), String> {
+    fn clear(&mut self, selector: &str) -> Result<(), StepError> {
         self.action(TestStep::Clear {
             selector: selector.into(),
         })
     }
-    fn scroll(&mut self, selector: &str, distance: Points) -> Result<(), String> {
+    fn scroll(&mut self, selector: &str, distance: Points) -> Result<(), StepError> {
         self.action(TestStep::Scroll {
             selector: selector.into(),
             distance: distance.0,
@@ -912,7 +992,7 @@ impl Driver for Remote {
         selector: &str,
         by: Point<Points>,
         options: DragOptions,
-    ) -> Result<(), String> {
+    ) -> Result<(), StepError> {
         self.action(TestStep::Drag {
             hold_ms: options.hold_ms(),
             selector: selector.into(),
@@ -920,10 +1000,10 @@ impl Driver for Remote {
             y: by.y.0,
         })
     }
-    fn press_key(&mut self, keys: &str) -> Result<(), String> {
+    fn press_key(&mut self, keys: &str) -> Result<(), StepError> {
         self.action(TestStep::PressKey { keys: keys.into() })
     }
-    fn press_remote_key(&mut self, key: &str) -> Result<(), String> {
+    fn press_remote_key(&mut self, key: &str) -> Result<(), StepError> {
         self.action(TestStep::PressRemoteKey { key: key.into() })
     }
     fn drag_and_hold(
@@ -931,7 +1011,7 @@ impl Driver for Remote {
         selector: &str,
         by: Point<Points>,
         options: DragOptions,
-    ) -> Result<(), String> {
+    ) -> Result<(), StepError> {
         self.action(TestStep::DragAndHold {
             hold_ms: options.hold_ms(),
             selector: selector.into(),
@@ -939,45 +1019,45 @@ impl Driver for Remote {
             y: by.y.0,
         })
     }
-    fn drop_held(&mut self) -> Result<(), String> {
+    fn drop_held(&mut self) -> Result<(), StepError> {
         self.action(TestStep::Drop)
     }
-    fn compose(&mut self, selector: &str, text: &str) -> Result<(), String> {
+    fn compose(&mut self, selector: &str, text: &str) -> Result<(), StepError> {
         self.action(TestStep::Compose {
             selector: selector.into(),
             text: text.into(),
         })
     }
-    fn drop_files(&mut self, selector: &str, uris: Vec<String>) -> Result<(), String> {
+    fn drop_files(&mut self, selector: &str, uris: Vec<String>) -> Result<(), StepError> {
         self.action(TestStep::DropFiles {
             selector: selector.into(),
             uris,
         })
     }
-    fn hold_keys(&mut self, keys: &str, down: bool) -> Result<(), String> {
+    fn hold_keys(&mut self, keys: &str, down: bool) -> Result<(), StepError> {
         self.action(TestStep::HoldKeys {
             keys: keys.into(),
             down,
         })
     }
-    fn hover(&mut self, selector: &str) -> Result<(), String> {
+    fn hover(&mut self, selector: &str) -> Result<(), StepError> {
         self.action(TestStep::Hover {
             selector: selector.into(),
         })
     }
-    fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), String> {
+    fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), StepError> {
         self.action(TestStep::Wheel {
             selector: selector.into(),
             x: delta.x.0,
             y: delta.y.0,
         })
     }
-    fn right_click(&mut self, selector: &str) -> Result<(), String> {
+    fn right_click(&mut self, selector: &str) -> Result<(), StepError> {
         self.action(TestStep::RightClick {
             selector: selector.into(),
         })
     }
-    fn paste(&mut self, selector: &str, content: &nsh_core::PasteEvent) -> Result<(), String> {
+    fn paste(&mut self, selector: &str, content: &nsh_core::PasteEvent) -> Result<(), StepError> {
         self.action(TestStep::Paste {
             selector: selector.into(),
             text: content.text.clone(),
@@ -990,23 +1070,23 @@ impl Driver for Remote {
             uris: content.uris.clone(),
         })
     }
-    fn choose_menu_item(&mut self, label: &str) -> Result<(), String> {
+    fn choose_menu_item(&mut self, label: &str) -> Result<(), StepError> {
         self.action(TestStep::ChooseMenuItem {
             label: label.into(),
         })
     }
-    fn close_menu(&mut self) -> Result<(), String> {
+    fn close_menu(&mut self) -> Result<(), StepError> {
         self.action(TestStep::CloseMenu)
     }
-    fn back(&mut self) -> Result<(), String> {
+    fn back(&mut self) -> Result<(), StepError> {
         self.action(TestStep::Back)
     }
-    fn forward(&mut self) -> Result<(), String> {
+    fn forward(&mut self) -> Result<(), StepError> {
         self.action(TestStep::Forward)
     }
     // On a manual clock the app's time passes too, as headless, but not on
     // one the test paused: that wait is real time only.
-    fn wait(&mut self, time: Duration) -> Result<(), String> {
+    fn wait(&mut self, time: Duration) -> Result<(), StepError> {
         self.action(TestStep::Wait { ms: ms(time) })?;
         if self.manual_clock && !self.clock_held {
             self.action(TestStep::Clock {
@@ -1015,26 +1095,26 @@ impl Driver for Remote {
         }
         Ok(())
     }
-    fn wait_for_within(&mut self, selector: &str, timeout: Duration) -> Result<(), String> {
+    fn wait_for_within(&mut self, selector: &str, timeout: Duration) -> Result<(), StepError> {
         self.action(TestStep::WaitFor {
             selector: selector.into(),
             timeout_ms: ms(timeout),
             gone: false,
         })
     }
-    fn wait_for_gone(&mut self, selector: &str, timeout: Duration) -> Result<(), String> {
+    fn wait_for_gone(&mut self, selector: &str, timeout: Duration) -> Result<(), StepError> {
         self.action(TestStep::WaitFor {
             selector: selector.into(),
             timeout_ms: ms(timeout),
             gone: true,
         })
     }
-    fn next_change(&mut self, timeout: Duration) -> Result<(), String> {
+    fn next_change(&mut self, timeout: Duration) -> Result<(), StepError> {
         self.action(TestStep::NextChange {
             timeout_ms: ms(timeout),
         })
     }
-    fn next_frame(&mut self, timeout: Duration) -> Result<Duration, String> {
+    fn next_frame(&mut self, timeout: Duration) -> Result<Duration, StepError> {
         if !self.manual_clock {
             return self.next_change(timeout).map(|()| Duration::ZERO);
         }
@@ -1050,24 +1130,24 @@ impl Driver for Remote {
         self.action(TestStep::NextFrame { ms: by })?;
         Ok(Duration::from_millis(by))
     }
-    fn set_viewport(&mut self, size: Size<Points>) -> Result<(), String> {
+    fn set_viewport(&mut self, size: Size<Points>) -> Result<(), StepError> {
         self.action(TestStep::SetViewport {
             width: size.width.0,
             height: size.height.0,
         })
     }
-    fn set_color_scheme(&mut self, scheme: ColorScheme) -> Result<(), String> {
+    fn set_color_scheme(&mut self, scheme: ColorScheme) -> Result<(), StepError> {
         self.action(TestStep::SetColorScheme {
             dark: scheme == ColorScheme::Dark,
         })
     }
-    fn run_for(&mut self, time: Duration) -> Result<(), String> {
+    fn run_for(&mut self, time: Duration) -> Result<(), StepError> {
         self.clock("runFor", ClockChange::RunFor { ms: ms(time) })
     }
-    fn fast_forward(&mut self, time: Duration) -> Result<(), String> {
+    fn fast_forward(&mut self, time: Duration) -> Result<(), StepError> {
         self.clock("fastForward", ClockChange::FastForward { ms: ms(time) })
     }
-    fn set_system_time(&mut self, at: std::time::SystemTime) -> Result<(), String> {
+    fn set_system_time(&mut self, at: std::time::SystemTime) -> Result<(), StepError> {
         let unix_ms = match at.duration_since(std::time::UNIX_EPOCH) {
             Ok(since) => since.as_secs_f64() * 1000.0,
             Err(before) => -before.duration().as_secs_f64() * 1000.0,
@@ -1076,12 +1156,12 @@ impl Driver for Remote {
     }
     // (The platform decides whether it can hold its animations to the clock:
     // the app's side answers with an error where it cannot.)
-    fn pause_clock(&mut self) -> Result<(), String> {
+    fn pause_clock(&mut self) -> Result<(), StepError> {
         self.clock("pause", ClockChange::Pause)?;
         self.clock_held = true;
         Ok(())
     }
-    fn resume_clock(&mut self) -> Result<(), String> {
+    fn resume_clock(&mut self) -> Result<(), StepError> {
         self.clock("resume", ClockChange::Resume)?;
         self.clock_held = false;
         Ok(())
@@ -1089,13 +1169,14 @@ impl Driver for Remote {
     fn pending_dialog(&mut self) -> Option<AlertDialogRequest> {
         self.query(TestStep::PendingDialog).ok().flatten()
     }
-    fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), String> {
+    fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), StepError> {
         let button = match answer {
             DialogAnswer::Press(text) => Some(text),
             DialogAnswer::TypeAndPress { .. } => {
-                return Err("a native host answers a dialog with a button only: \
-                     type into its text field in a headless run"
-                    .into());
+                return Err(StepError::unsupported_err(
+                    "a native host answers a dialog with a button only: \
+                     type into its text field in a headless run",
+                ));
             }
             DialogAnswer::Dismiss => None,
         };
@@ -1106,69 +1187,86 @@ impl Driver for Remote {
             self.query(TestStep::PendingPick).ok().flatten();
         pick.map(crate::pick_protocol::from_wire_pick)
     }
-    fn answer_pick(&mut self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String> {
+    fn answer_pick(&mut self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), StepError> {
         let files = files
             .iter()
             .map(crate::pick_protocol::to_wire_picked_file)
             .collect();
         self.action(TestStep::AnswerPick { files })
     }
-    fn picks(&mut self) -> Result<Vec<nsh_core::picker::Pick>, String> {
+    fn picks(&mut self) -> Result<Vec<nsh_core::picker::Pick>, StepError> {
         let picks: Vec<nsh_dev::protocol::TestPick> = self.query(TestStep::Picks)?;
         Ok(picks
             .into_iter()
             .map(crate::pick_protocol::from_wire_pick)
             .collect())
     }
-    fn texts(&mut self) -> Result<Vec<String>, String> {
+    fn work_counts(&mut self) -> Result<nsh_core::WorkCounts, StepError> {
+        let wire: TestWorkCounts = self.query(TestStep::WorkCounts)?;
+        let mut out = nsh_core::WorkCounts::default();
+        out.ops = wire.ops;
+        out.commits = wire.commits;
+        out.mount_items = wire.mount_items;
+        out.layouts = wire.layouts;
+        out.text_measures = wire.text_measures;
+        out.layout_cache_hits = wire.layout_cache_hits;
+        out.text_cache_hits = wire.text_cache_hits;
+        out.style_cache_hits = wire.style_cache_hits;
+        out.style_cache_misses = wire.style_cache_misses;
+        out.list_binds = wire.list_binds;
+        out.text_prepares = wire.text_prepares;
+        out.text_layout_shared = wire.text_layout_shared;
+        Ok(out)
+    }
+    fn texts(&mut self) -> Result<Vec<String>, StepError> {
         self.query(TestStep::Texts)
     }
-    fn count(&mut self, selector: &str) -> Result<usize, String> {
+    fn count(&mut self, selector: &str) -> Result<usize, StepError> {
         self.query(TestStep::Count {
             selector: selector.into(),
         })
     }
-    fn enabled(&mut self, selector: &str) -> Result<bool, String> {
+    fn enabled(&mut self, selector: &str) -> Result<bool, StepError> {
         self.query(TestStep::Enabled {
             selector: selector.into(),
         })
     }
-    fn shows(&mut self, selector: &str) -> Result<bool, String> {
+    fn shows(&mut self, selector: &str) -> Result<bool, StepError> {
         self.query(TestStep::Shows {
             selector: selector.into(),
         })
     }
-    fn value(&mut self, selector: &str) -> Result<Option<String>, String> {
+    fn value(&mut self, selector: &str) -> Result<Option<String>, StepError> {
         self.query(TestStep::Value {
             selector: selector.into(),
         })
     }
-    fn view_style(&mut self, selector: &str) -> Result<Option<ViewStyle>, String> {
+    fn view_style(&mut self, selector: &str) -> Result<Option<ViewStyle>, StepError> {
         self.query(TestStep::ViewStyle {
             selector: selector.into(),
         })
     }
-    fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String> {
+    fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, StepError> {
         self.query(TestStep::Layout {
             selector: selector.into(),
         })
     }
-    fn layout_nodes(&mut self) -> Result<Vec<crate::screen::LayoutNode>, String> {
+    fn layout_nodes(&mut self) -> Result<Vec<crate::screen::LayoutNode>, StepError> {
         let nodes: Vec<nsh_dev::protocol::LayoutNode> = self.query(TestStep::LayoutTree)?;
         nodes
             .into_iter()
-            .map(crate::screen::from_protocol_layout_node)
+            .map(|n| crate::screen::from_protocol_layout_node(n).map_err(StepError::new))
             .collect()
     }
     fn accessibility(
         &mut self,
         selector: Option<&str>,
-    ) -> Result<Option<nsh_dev::protocol::AccessibilityNode>, String> {
+    ) -> Result<Option<nsh_dev::protocol::AccessibilityNode>, StepError> {
         self.query(TestStep::Accessibility {
             selector: selector.map(Into::into),
         })
     }
-    fn span_style(&mut self, selector: &str) -> Result<ResolvedTextStyle, String> {
+    fn span_style(&mut self, selector: &str) -> Result<ResolvedTextStyle, StepError> {
         let span: nsh_dev::protocol::SpanStyle = self.query(TestStep::SpanStyle {
             selector: selector.into(),
         })?;
@@ -1194,16 +1292,16 @@ impl Driver for Remote {
             ..ResolvedTextStyle::default()
         })
     }
-    fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, String> {
+    fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, StepError> {
         self.query(TestStep::Dialogs)
     }
-    fn menu(&mut self) -> Result<Option<Vec<crate::menu::Entry>>, String> {
+    fn menu(&mut self) -> Result<Option<Vec<crate::menu::Entry>>, StepError> {
         self.query(TestStep::Menu)
     }
-    fn clipboard(&mut self) -> Result<Option<String>, String> {
+    fn clipboard(&mut self) -> Result<Option<String>, StepError> {
         self.query(TestStep::Clipboard)
     }
-    fn clipboard_item(&mut self) -> Result<Option<ClipboardItem>, String> {
+    fn clipboard_item(&mut self) -> Result<Option<ClipboardItem>, StepError> {
         let item: Option<TestClipboardItem> = self.query(TestStep::ClipboardItem)?;
         Ok(item.map(|wire| {
             let mut item = ClipboardItem::default();
@@ -1212,44 +1310,48 @@ impl Driver for Remote {
             item
         }))
     }
-    fn send_host_event(&mut self, name: &str, data: Value) -> Result<(), String> {
+    fn send_host_event(&mut self, name: &str, data: Value) -> Result<(), StepError> {
         self.action(TestStep::HostSend {
             name: name.into(),
             data,
         })
     }
-    fn opened_urls(&mut self) -> Result<Vec<String>, String> {
+    fn opened_urls(&mut self) -> Result<Vec<String>, StepError> {
         self.query(TestStep::OpenedUrls)
     }
-    fn screenshot(&mut self) -> Result<Vec<u8>, String> {
+    fn screenshot(&mut self) -> Result<Vec<u8>, StepError> {
         use base64::Engine as _;
         let png: String = self.query(TestStep::Screenshot)?;
         base64::engine::general_purpose::STANDARD
             .decode(png)
-            .map_err(|e| format!("the host sent a broken picture: {e}"))
+            .map_err(|e| StepError::new(format!("the host sent a broken picture: {e}")))
     }
-    fn storage(&mut self) -> Result<std::collections::BTreeMap<String, String>, String> {
+    fn storage(&mut self) -> Result<std::collections::BTreeMap<String, String>, StepError> {
         self.query(TestStep::Scene {
             query: nsh_dev::protocol::SceneQuery::Storage,
         })
     }
-    fn window_ids(&mut self) -> Result<Vec<String>, String> {
+    fn window_ids(&mut self) -> Result<Vec<String>, StepError> {
         let value = self.query(TestStep::WindowIds)?;
-        serde_json::from_value(value).map_err(|e| format!("the host sent broken window ids: {e}"))
+        serde_json::from_value(value)
+            .map_err(|e| StepError::new(format!("the host sent broken window ids: {e}")))
     }
-    fn window_state(&mut self, id: &str) -> Result<Option<nsh_core::desktop::WindowState>, String> {
+    fn window_state(
+        &mut self,
+        id: &str,
+    ) -> Result<Option<nsh_core::desktop::WindowState>, StepError> {
         let value = self.take(TestStep::WindowState { id: id.into() })?;
-        crate::window_json::from_json(value)
+        crate::window_json::from_json(value).map_err(StepError::new)
     }
-    fn press_window_close(&mut self, id: &str) -> Result<(), String> {
+    fn press_window_close(&mut self, id: &str) -> Result<(), StepError> {
         self.action(TestStep::PressWindowClose { id: id.into() })
     }
-    fn window_screenshot(&mut self, id: &str) -> Result<Vec<u8>, String> {
+    fn window_screenshot(&mut self, id: &str) -> Result<Vec<u8>, StepError> {
         use base64::Engine as _;
         let png: String = self.query(TestStep::WindowScreenshot { id: id.into() })?;
         base64::engine::general_purpose::STANDARD
             .decode(png)
-            .map_err(|e| format!("the host sent a broken picture: {e}"))
+            .map_err(|e| StepError::new(format!("the host sent a broken picture: {e}")))
     }
 }
 
@@ -1388,9 +1490,10 @@ mod tests {
         );
         let read_err = remote.native_commands("id:wifi").unwrap_err();
         assert_eq!(
-            crate::failure::code_of(&read_err),
-            Some(crate::failure::UNSUPPORTED),
+            read_err.kind,
+            Some(nsh_dev::protocol::TestErrorKind::Unsupported),
             "{read_err}"
         );
+        assert_eq!(read_err.code(), Some(crate::failure::UNSUPPORTED));
     }
 }

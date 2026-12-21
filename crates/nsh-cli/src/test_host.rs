@@ -251,6 +251,24 @@ impl Host for TestHost {
         }
         self.server.step(step, timeout)
     }
+
+    fn step_outcome(
+        &self,
+        step: nsh_dev::protocol::TestStep,
+        timeout: Duration,
+    ) -> nsh_dev::protocol::StepOutcome {
+        if ui::stop_requested() && !matches!(step, nsh_dev::protocol::TestStep::Quit) {
+            return nsh_dev::protocol::StepOutcome::Failed {
+                message: "interrupted".to_owned(),
+                kind: None,
+            };
+        }
+        self.server.step_outcome(step, timeout)
+    }
+
+    fn capabilities(&self) -> Option<nsh_dev::protocol::TargetCapabilities> {
+        self.server.tester_capabilities()
+    }
 }
 
 impl Drop for TestHost {

@@ -309,7 +309,10 @@ impl Headless {
             return self.done();
         }
         let items = self.screen.menu().ok_or("no context menu is open")?;
-        let action = menu::find(items, label)?;
+        let action = match menu::find_typed(items, label) {
+            Ok(action) => action,
+            Err(err) => return Err(self.record_error(err)),
+        };
         let id = action.id;
         if id != 0 {
             self.menu_event(vec![("id", PayloadValue::Number(f64::from(id)))]);

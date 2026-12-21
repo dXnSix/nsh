@@ -1120,6 +1120,10 @@ pub trait MountSink: Send + 'static {
         self.report_error(&error.to_string());
     }
 
+    /// A structured runtime diagnostic from the app's JS VM (`console.error`,
+    /// `console.warn`, `unhandled_rejection`, `uncaught_exception`).
+    fn diagnostic(&self, _level: log::Level, _source: &str, _message: &str) {}
+
     /// JS or a component's task asked for a display frame
     /// (`requestAnimationFrame`, `nsh_core::element::next_frame`), or lists have
     /// overscan cells left to bind: call [`EngineControl::frame`] at the

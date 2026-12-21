@@ -108,6 +108,8 @@ fn out_of_memory(limits: &Limits) -> String {
 /// Receives JS errors: uncaught exceptions ([`Host::set_error_handler`])
 /// or unhandled promise rejections ([`Host::set_rejection_handler`]).
 pub type ErrorHandler = Box<dyn Fn(&JsError)>;
+/// Receives formatted JS `console.*` messages (`Host::set_console_handler`).
+pub type ConsoleHandler = Rc<dyn Fn(log::Level, &str)>;
 /// Told that an extension's activation failed
 /// ([`Host::set_extension_failure_handler`]): its id and what it threw.
 pub type ExtensionFailureHandler = Rc<dyn Fn(&str, &str)>;
@@ -127,6 +129,8 @@ pub(crate) struct Shared {
     timers: RefCell<Timers>,
     /// Per-VM host delegate for capability-gated exit requests.
     pub(crate) system_exit_handler: RefCell<Option<ExitHandler>>,
+    /// Per-VM console observer for runtime diagnostics (`console.warn`, `console.error`, ...).
+    pub(crate) on_console: RefCell<Option<ConsoleHandler>>,
     /// The embedding app's side of `nsh/host` (the engine's bridge).
     pub(crate) host_bridge: RefCell<Option<Rc<dyn nsh_core::host_channel::HostBridge>>>,
     pub(crate) system_websocket:
@@ -532,6 +536,11 @@ impl Host {
     /// error), as `unhandled rejection: <reason>`.
     pub fn set_rejection_handler(&mut self, handler: ErrorHandler) {
         self.on_rejection = Some(handler);
+    }
+
+    /// Sets an observer for JS `console.*` calls on this VM.
+    pub fn set_console_handler(&self, handler: ConsoleHandler) {
+        *self.shared.on_console.borrow_mut() = Some(handler);
     }
 
     /// Evaluates a bundle given as source.
@@ -2444,7 +2453,7 @@ fn add_timer<'js>(
 
 fn install<'js>(cx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
     let globals = cx.globals();
-    console::install(cx)?;
+    console::install(cx, shared.clone())?;
     web::install(cx.as_raw().as_ptr())?;
     crate::chunks::install(cx.as_raw().as_ptr()).map_err(|_| rquickjs::Error::Exception)?;
     crate::dom::install_globals(cx.as_raw().as_ptr());

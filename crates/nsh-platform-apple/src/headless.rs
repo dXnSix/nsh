@@ -83,7 +83,11 @@ pub fn is_enabled() -> bool {
 }
 
 /// Runs the app headless from now on: called once, before its first window.
-pub fn enable(_mtm: MainThreadMarker) {
+/// Enforces `NSApplicationActivationPolicy::Prohibited` so offscreen runs
+/// never steal foreground focus or appear in the Dock/App Switcher.
+pub fn enable(mtm: MainThreadMarker) {
+    NSApplication::sharedApplication(mtm)
+        .setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Prohibited);
     ORIGINALS.get_or_init(|| {
         let window = NSWindow::class();
         let app = NSApplication::class();

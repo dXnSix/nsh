@@ -58,6 +58,7 @@ enum Message {
     /// [`ROOT_ID`]: the surface's, [`MountSink::resized`]), after the batch
     /// that came of it, at an instant of its thread's.
     RootResized(NodeId, Size<Points>, Instant),
+    Diagnostic(log::Level, String, String),
 }
 
 thread_local! {
@@ -214,6 +215,14 @@ impl MountSink for Sink {
 
     fn report_error(&self, message: &str) {
         self.send(Message::Error(message.to_owned()));
+    }
+
+    fn diagnostic(&self, level: log::Level, source: &str, message: &str) {
+        self.send(Message::Diagnostic(
+            level,
+            source.to_owned(),
+            message.to_owned(),
+        ));
     }
 
     fn request_frame(&self) {
@@ -1071,6 +1080,14 @@ impl Surface {
                     f(&message);
                 }
             }
+            Message::Diagnostic(level, source, message) => {
+                #[cfg(feature = "dev")]
+                if let Some(model) = &*self.test_model.borrow() {
+                    model.diagnostic(level, &source, &message);
+                }
+                #[cfg(not(feature = "dev"))]
+                let _ = (level, source, message);
+            }
             Message::Frame => self.js_frame.set(true),
             Message::HotUpdateFailed => {
                 if let Some(f) = &*self.on_hot_update_failed.borrow() {
@@ -1263,7 +1280,10 @@ impl Surface {
             let lays_out = match &message {
                 Message::Batch(_) | Message::Frame => true,
                 Message::RootResized(i, ..) => *i == id,
-                Message::Error(_) | Message::HotUpdateFailed | Message::Run(_) => false,
+                Message::Error(_)
+                | Message::Diagnostic(..)
+                | Message::HotUpdateFailed
+                | Message::Run(_) => false,
             };
             if !lays_out {
                 self.held.borrow_mut().push(message);

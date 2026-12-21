@@ -1594,6 +1594,8 @@ pub(crate) enum Simulated {
     Hover(f32, f32),
     /// The secondary button pressed at `(x, y)` (a context menu).
     ContextMenu(f32, f32),
+    /// A specific mouse button pressed and released at `(x, y)`.
+    PressButton(f32, f32, MouseButton),
 }
 
 #[cfg(feature = "dev")]
@@ -1763,6 +1765,42 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
                 aux_click_up(surface, x, y, held, AuxClickButton::Right);
             }
         }
+        Simulated::PressButton(x, y, button) => match button {
+            MouseButton::Left => {
+                surface.input.button.set(Some(MouseButton::Left));
+                down(surface, Key::Mouse, x, y, time, held);
+                release_buttons(surface);
+                mouse_up(surface, x, y, held, MouseButton::Left);
+                up(surface, Key::Mouse, x, y, time, false);
+            }
+            MouseButton::Right => {
+                let unused = context_menu(surface, x, y, held) == SecondaryMenu::Unused;
+                if unused {
+                    aux_click_down(surface, x, y, AuxClickButton::Right);
+                } else {
+                    surface.input.aux_clicks.borrow_mut().cancel_button(
+                        &event_root(surface).state().id,
+                        &0,
+                        AuxClickButton::Right,
+                    );
+                }
+                mouse_up(surface, x, y, held, MouseButton::Right);
+                if unused {
+                    aux_click_up(surface, x, y, held, AuxClickButton::Right);
+                }
+            }
+            MouseButton::Middle | MouseButton::Back | MouseButton::Forward => {
+                let aux = match button {
+                    MouseButton::Middle => AuxClickButton::Middle,
+                    MouseButton::Back => AuxClickButton::Back,
+                    MouseButton::Forward => AuxClickButton::Forward,
+                    _ => AuxClickButton::Middle,
+                };
+                aux_click_down(surface, x, y, aux);
+                mouse_up(surface, x, y, held, button);
+                aux_click_up(surface, x, y, held, aux);
+            }
+        },
     }
 }
 

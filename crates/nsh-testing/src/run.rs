@@ -30,7 +30,7 @@ use nsh_core::{
     platform::{Idiom, Locale, LocaleSettings, Os},
     prelude::timer,
 };
-use nsh_dev::protocol::TestIdiom;
+use nsh_dev::protocol::{RuntimeDiagnostic, TestErrorKind, TestIdiom};
 use nsh_engine::{
     AppError, AppErrorKind, Bundle, Edges, Engine, EngineConfig, EngineControl, Environment,
     MountSink,
@@ -413,6 +413,29 @@ pub struct Failure {
     /// equality (`toEqual`) or subset matching (`toMatchObject`) failures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Structured failure classification (`not_found`, `disabled`, `covered`,
+    /// `timed_out`, `no_back`, `unsupported`, `app_uncaught`, `network`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<TestErrorKind>,
+    /// Runtime diagnostics (`console.error`/`warn`, unhandled rejections,
+    /// uncaught exceptions) captured on the app before it failed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<RuntimeDiagnostic>,
+    /// Selector involved in the failure, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    /// Covering element description when `error_kind == Some(TestErrorKind::Covered)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
+    /// Path to the emitted Failure Packet JSON (`<slug>.failure.json`), if written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_packet_path: Option<String>,
+    /// Path to the emitted Set-of-Marks SVG wireframe (`<slug>.svg`), if written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub som_wireframe_path: Option<String>,
+    /// Path to the emitted `.tinto-capsule.zip` replay capsule, if written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capsule_path: Option<String>,
 }
 
 impl Failure {
@@ -428,6 +451,13 @@ impl Failure {
             expected: None,
             actual: None,
             path: None,
+            error_kind: None,
+            diagnostics: Vec::new(),
+            selector: None,
+            cover: None,
+            failure_packet_path: None,
+            som_wireframe_path: None,
+            capsule_path: None,
         }
     }
 }
@@ -476,33 +506,18 @@ fn parse_frame_location(target: &str) -> Option<FailureLocation> {
     Some(FailureLocation::new(before_last, last_num, None))
 }
 
-/// Structured details captured when an `expect` matcher fails on the test VM
-/// thread, matched against the thrown error message in [`run`].
-#[derive(Debug, Clone)]
-pub(crate) struct AssertionDetail {
-    pub message: String,
-    pub matcher: String,
-    pub expected: Option<String>,
-    pub actual: Option<String>,
-    pub path: Option<String>,
-}
-
-thread_local! {
-    static LAST_ASSERTION: std::cell::RefCell<Option<AssertionDetail>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Records the most recent `expect` failure details on the current VM thread.
-pub(crate) fn record_assertion(detail: AssertionDetail) {
-    LAST_ASSERTION.with(|slot| *slot.borrow_mut() = Some(detail));
-}
-
-fn take_assertion() -> Option<AssertionDetail> {
-    LAST_ASSERTION.with(|slot| slot.borrow_mut().take())
-}
-
-fn clear_assertion() {
-    LAST_ASSERTION.with(|slot| *slot.borrow_mut() = None);
+/// Parses a serialized [`TestErrorKind`] string attached to a thrown JS error.
+fn parse_error_kind(raw: &str) -> Option<TestErrorKind> {
+    match raw {
+        "not_found" => Some(TestErrorKind::NotFound),
+        "disabled" => Some(TestErrorKind::Disabled),
+        "covered" => Some(TestErrorKind::Covered),
+        "timed_out" => Some(TestErrorKind::TimedOut),
+        "no_back" => Some(TestErrorKind::NoBack),
+        "unsupported" => Some(TestErrorKind::Unsupported),
+        "app_uncaught" => Some(TestErrorKind::AppUncaught),
+        _ => None,
+    }
 }
 
 /// Runs the tests of the test file `file` as `run` says, calling `report`
@@ -1057,9 +1072,14 @@ impl Session {
     }
 
     /// Starts the app at `entry` as `options` say, once it rendered.
-    pub(crate) fn open(&self, entry: &str, launch: Launch) -> Result<Opened, String> {
+    pub(crate) fn open(
+        &self,
+        entry: &str,
+        launch: Launch,
+    ) -> Result<Opened, crate::failure::StepError> {
         let path = self.dir.join(entry);
-        let path = dunce::canonicalize(&path).map_err(|e| format!("open({entry:?}): {e}"))?;
+        let path = dunce::canonicalize(&path)
+            .map_err(|e| crate::failure::StepError::new(format!("open({entry:?}): {e}")))?;
         if let Some(start) = &self.run.host {
             return self.open_on_host(entry, &path, launch, start);
         }
@@ -1226,7 +1246,7 @@ impl Session {
         app.answer_picks_myself();
         app.set_clipboard(launch.clipboard);
         app.step(format!("open({})", shown.display()));
-        app.first_render()?;
+        app.run_typed(Headless::first_render)?;
         let app: OpenApp = Arc::new(Mutex::new(Some(Box::new(app))));
         self.apps
             .lock()
@@ -1247,16 +1267,21 @@ impl Session {
         path: &Path,
         launch: Launch,
         start: &StartHost,
-    ) -> Result<Opened, String> {
+    ) -> Result<Opened, crate::failure::StepError> {
         // What the test fixes of the environment, whatever the platform
         // reports, and its clipboard (the app's calls never reach the
         // machine's).
         if let Some(tag) = &launch.locale
             && Locale::parse(tag).is_none()
         {
-            return Err(format!("open({entry:?}): {tag:?} is not a locale"));
+            return Err(crate::failure::StepError::new(format!(
+                "open({entry:?}): {tag:?} is not a locale"
+            )));
         }
-        let settings = launch.locale_settings.pins(&format!("open({entry:?})"))?;
+        let settings = launch
+            .locale_settings
+            .pins(&format!("open({entry:?})"))
+            .map_err(crate::failure::StepError::new)?;
         check_launch(entry, &launch, self.run.target.as_ref())?;
         // What the test gives is pinned, its defaults included; what it
         // leaves out is the platform's.
@@ -1350,7 +1375,7 @@ impl Session {
         let host = self
             .starts
             .time(|| start(path, &options))
-            .map_err(|e| format!("open({entry:?}): {e}"))?;
+            .map_err(|e| crate::failure::StepError::new(format!("open({entry:?}): {e}")))?;
         let remote = Remote::new(host, step, manual_clock);
         remote.take(nsh_dev::protocol::TestStep::Ready {
             timeout_ms: WAIT.as_millis() as u64 * 2,
@@ -1412,10 +1437,25 @@ impl Session {
     /// [`Self::close_apps_since`], on this thread.
     fn close_apps(&self, mark: usize) -> Closed {
         let mut apps = self.apps.lock().unwrap_or_else(|e| e.into_inner());
-        let screen = apps.iter().rev().find_map(|app| {
+        let mut screen = None;
+        let mut diagnostics = Vec::new();
+        let mut layout_nodes = Vec::new();
+        let mut accessibility = None;
+        let mut work_counts = None;
+        if let Some(app) = apps.iter().rev().next() {
             let mut app = app.lock().unwrap_or_else(|e| e.into_inner());
-            app.as_mut()?.texts().ok()
-        });
+            if let Some(driver) = app.as_mut() {
+                screen = driver.texts().ok();
+                if let Ok(diags) = driver.diagnostics() {
+                    diagnostics = diags;
+                }
+                if let Ok(nodes) = driver.layout_nodes() {
+                    layout_nodes = nodes;
+                }
+                accessibility = driver.accessibility(None).ok().flatten();
+                work_counts = driver.work_counts().ok();
+            }
+        }
         // An app open before `mark` (a `beforeAll`'s) that stopped meanwhile
         // fails what ran too, once.
         let stopped = apps.iter().find_map(|app| {
@@ -1430,7 +1470,14 @@ impl Session {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(app, ..)| apps.iter().any(|open| Arc::ptr_eq(open, app)));
-        Closed { screen, stopped }
+        Closed {
+            screen,
+            stopped,
+            diagnostics,
+            layout_nodes,
+            accessibility,
+            work_counts,
+        }
     }
 
     /// `performance.now()` in the test file while an app it opened runs on
@@ -1438,7 +1485,7 @@ impl Session {
     /// since the app started, the app's own `performance.now()`,
     /// unrounded. `None` without one: the system's. Headless only for now:
     /// an error when that app's clock is on a host (`--target`).
-    pub(crate) fn performance_now(&self) -> Result<Option<f64>, String> {
+    pub(crate) fn performance_now(&self) -> Result<Option<f64>, crate::failure::StepError> {
         let clocks = self.clocks.lock().unwrap_or_else(|e| e.into_inner());
         match clocks.last() {
             None => Ok(None),
@@ -1468,10 +1515,17 @@ impl Session {
 /// a test runs as it says or not at all. Every other option reaches the
 /// host (storage, network, the environment, the clipboard, a manual clock,
 /// `host.params`).
-fn check_launch(entry: &str, launch: &Launch, target: Option<&HostTarget>) -> Result<(), String> {
+fn check_launch(
+    entry: &str,
+    launch: &Launch,
+    target: Option<&HostTarget>,
+) -> Result<(), crate::failure::StepError> {
     let name = target.map_or("<target>", |t| t.name.as_str());
-    let unsupported =
-        |option: &str, why: &str| Err(crate::failure::unsupported(entry, option, name, why));
+    let unsupported = |option: &str, why: &str| {
+        Err(crate::failure::StepError::unsupported_err(
+            crate::failure::unsupported(entry, option, name, why),
+        ))
+    };
     // The host's dev host plays no handlers of the test's: the launch
     // parameters reach its engine, the handlers run headless.
     if launch.host_handlers {
@@ -1529,7 +1583,9 @@ fn check_launch(entry: &str, launch: &Launch, target: Option<&HostTarget>) -> Re
             ("host.params", !launch.host.params().is_empty()),
         ];
         if let Some((option, _)) = given.iter().find(|(_, set)| *set) {
-            return Err(crate::failure::unsupported_attached(entry, option));
+            return Err(crate::failure::StepError::unsupported_err(
+                crate::failure::unsupported_attached(entry, option),
+            ));
         }
         return Ok(());
     }
@@ -1719,7 +1775,7 @@ impl Run {
                     }
                 }
                 let closed = self.session.close_apps_since(mark).await;
-                if let Some(failure) = closed.failure(failed) {
+                if let Some(failure) = closed.failure(&suite.name_or("afterAll"), failed, true) {
                     self.report(
                         cx.name(&suite.name_or("afterAll")),
                         start.elapsed(),
@@ -1806,7 +1862,38 @@ impl Run {
             // The apps go before the next attempt (or next test) starts,
             // whatever this one left running.
             let closed = self.session.close_apps_since(mark).await;
-            outcome = match closed.failure(failed) {
+            let is_final_attempt = attempt == max_attempts;
+            // Always run advisory Silent Oracles on settled app state.
+            if (!closed.layout_nodes.is_empty()
+                || closed.accessibility.is_some()
+                || !closed.diagnostics.is_empty())
+                && let Some(warnings_path) = std::env::var_os("TINTO_TEST_WARNINGS_FILE")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            {
+                let mut runner = crate::oracles::OracleRunner::with_output(
+                    Some(warnings_path),
+                    crate::oracles::WarningPolicyMode::Advisory,
+                );
+                let viewport = closed
+                    .layout_nodes
+                    .first()
+                    .map(|n| (n.bounds.size.width.0, n.bounds.size.height.0))
+                    .unwrap_or((390.0, 844.0));
+                let delta = closed.work_counts.map(|c| {
+                    crate::failure_packet::WorkCountsDelta::between(Default::default(), c)
+                });
+                let snapshot = crate::oracles::SettledSnapshot {
+                    target_path: Some(&name),
+                    layout_nodes: &closed.layout_nodes,
+                    viewport,
+                    accessibility: closed.accessibility.as_ref(),
+                    work_counts_delta: delta,
+                    diagnostics: &closed.diagnostics,
+                };
+                let _ = runner.evaluate_settled(&snapshot);
+            }
+            outcome = match closed.failure(&name, failed, is_final_attempt) {
                 None => Ok(()),
                 Some(failure) => Err(failure),
             };
@@ -1886,6 +1973,46 @@ impl Suite {
     }
 }
 
+static FAILURE_DIR_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+static CAPSULE_DIR_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Configures process-wide `--failure-dir` and `--capsule-on-failure` output
+/// directories (overriding `NSH_TEST_FAILURE_DIR` / `NSH_TEST_CAPSULE_DIR`).
+pub fn set_artifact_dirs(failure_dir: Option<PathBuf>, capsule_dir: Option<PathBuf>) {
+    *FAILURE_DIR_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = failure_dir;
+    *CAPSULE_DIR_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = capsule_dir;
+}
+
+/// Returns the effective failure artifact directory (override or `NSH_TEST_FAILURE_DIR`).
+pub fn configured_failure_dir() -> Option<PathBuf> {
+    FAILURE_DIR_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .or_else(|| {
+            std::env::var_os("NSH_TEST_FAILURE_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+}
+
+/// Returns the effective replay capsule directory (override or `NSH_TEST_CAPSULE_DIR`).
+pub fn configured_capsule_dir() -> Option<PathBuf> {
+    CAPSULE_DIR_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .or_else(|| {
+            std::env::var_os("NSH_TEST_CAPSULE_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+}
+
 /// What closing a test's apps found ([`Session::close_apps_since`]).
 #[derive(Default)]
 struct Closed {
@@ -1895,23 +2022,102 @@ struct Closed {
     /// step failing with it: after the test's last step, it fails the test
     /// all the same.
     stopped: Option<String>,
+    /// Runtime diagnostics captured on the newest open app.
+    diagnostics: Vec<RuntimeDiagnostic>,
+    /// Final settled layout nodes for failure packet / wireframe / oracle analysis.
+    layout_nodes: Vec<crate::screen::LayoutNode>,
+    /// Final accessibility tree for silent oracle checks.
+    accessibility: Option<nsh_dev::protocol::AccessibilityNode>,
+    /// Final engine work counts snapshot.
+    work_counts: Option<nsh_core::WorkCounts>,
 }
 
 impl Closed {
     /// `failed`, the test's or hook's failure, given this screen; else a
-    /// failure for an app that stopped.
-    fn failure(self, failed: Option<Box<Failure>>) -> Option<Box<Failure>> {
-        match failed {
+    /// failure for an app that stopped. Emits Failure Packet + SoM SVG and/or
+    /// replay capsule ONLY on failure (zero files written on pass).
+    fn failure(
+        self,
+        test_name: &str,
+        failed: Option<Box<Failure>>,
+        emit_artifacts: bool,
+    ) -> Option<Box<Failure>> {
+        let mut failure = match failed {
             Some(mut failure) => {
                 failure.screen = failure.screen.or(self.screen);
-                Some(failure)
+                failure
             }
-            None => self.stopped.map(|message| {
+            None => {
+                let message = self.stopped?;
                 let mut failure = Failure::new(message);
                 failure.screen = self.screen;
+                failure.error_kind = Some(TestErrorKind::AppUncaught);
                 Box::new(failure)
-            }),
+            }
+        };
+        if !self.diagnostics.is_empty() && failure.diagnostics.is_empty() {
+            failure.diagnostics = self.diagnostics.clone();
         }
+        if emit_artifacts {
+            let failure_dir = configured_failure_dir();
+            let capsule_dir = configured_capsule_dir();
+            if failure_dir.is_some() || capsule_dir.is_some() {
+                let viewport = self
+                    .layout_nodes
+                    .first()
+                    .map(|n| (n.bounds.size.width.0, n.bounds.size.height.0))
+                    .unwrap_or((390.0, 844.0));
+                let delta = self.work_counts.map(|c| {
+                    crate::failure_packet::WorkCountsDelta::between(Default::default(), c)
+                });
+                let (mut packet, svg) = crate::failure_packet::FailurePacket::build_with_svg(
+                    &crate::failure_packet::FailurePacketInput {
+                        test_id: test_name,
+                        error_kind: failure.error_kind,
+                        message: &failure.message,
+                        selector: failure.selector.as_deref(),
+                        before_nodes: &[],
+                        after_nodes: &self.layout_nodes,
+                        target_box: None,
+                        covering_box: None,
+                        covering_label: failure.cover.as_deref(),
+                        diagnostics: &failure.diagnostics,
+                        work_counts_delta: delta,
+                        som_wireframe_path: None,
+                        viewport_width: viewport.0,
+                        viewport_height: viewport.1,
+                    },
+                );
+                if let Some(dir) = failure_dir
+                    && let Ok(paths) = crate::failure_packet::write_failure_artifacts(
+                        &dir,
+                        test_name,
+                        &mut packet,
+                        &svg,
+                    )
+                {
+                    failure.failure_packet_path = Some(paths.packet_path.display().to_string());
+                    failure.som_wireframe_path = Some(paths.svg_path.display().to_string());
+                }
+                if let Some(dir) = capsule_dir {
+                    let slug = crate::failure_packet::slugify(test_name);
+                    let capsule_file = dir.join(format!("{slug}.tinto-capsule.zip"));
+                    let recorder = crate::capsule::CapsuleRecorder::new(
+                        std::env::var("GIT_SHA").unwrap_or_else(|_| "HEAD".to_owned()),
+                        "nsh-test",
+                        test_name,
+                        0,
+                    );
+                    if recorder
+                        .write_zip(&capsule_file, Some(&mut packet), Some(&svg))
+                        .is_ok()
+                    {
+                        failure.capsule_path = Some(capsule_file.display().to_string());
+                    }
+                }
+            }
+        }
+        Some(failure)
     }
 }
 
@@ -1924,37 +2130,36 @@ async fn run(
     what: &str,
     starts: &Starts,
 ) -> Result<(), Box<Failure>> {
-    clear_assertion();
     match within(timeout, starts, body.call_async_traced(())).await {
-        Some(Ok(())) => {
-            clear_assertion();
-            Ok(())
-        }
+        Some(Ok(())) => Ok(()),
         Some(Err(thrown)) => {
-            let code = thrown
-                .thrown
-                .as_ref()
-                .and_then(|v| v.get("code"))
-                .and_then(|v| v.as_str())
-                .map(str::to_owned)
-                .or_else(|| crate::failure::code_of(&thrown.message).map(str::to_owned));
-            let assertion = take_assertion().filter(|a| a.message == thrown.message);
+            let field = |key: &str| {
+                thrown
+                    .thrown
+                    .as_ref()
+                    .and_then(|v| v.get(key))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            };
+            let code = field("code");
+            let error_kind = field("errorKind").and_then(|k| parse_error_kind(&k));
             let mut failure = Failure::new(thrown.message);
             failure.stack = thrown.stack;
             failure.code = code;
-            if let Some(detail) = assertion {
-                failure.matcher = Some(detail.matcher);
-                failure.expected = detail.expected;
-                failure.actual = detail.actual;
-                failure.path = detail.path;
-            }
+            failure.error_kind = error_kind;
+            failure.matcher = field("matcher");
+            failure.expected = field("expected");
+            failure.actual = field("actual");
+            failure.path = field("path");
+            failure.selector = field("selector");
+            failure.cover = field("cover");
             Err(Box::new(failure))
         }
         None => {
-            clear_assertion();
             let mut failure =
                 Failure::new(format!("{what} did not end in {}", shown_duration(timeout)));
             failure.code = Some(crate::failure::TIMED_OUT.to_owned());
+            failure.error_kind = Some(TestErrorKind::TimedOut);
             Err(Box::new(failure))
         }
     }
@@ -1999,7 +2204,7 @@ async fn within<T>(time: Duration, starts: &Starts, future: impl Future<Output =
 mod tests {
     use super::*;
     use crate::{
-        failure::{UNSUPPORTED, code_of},
+        failure::UNSUPPORTED,
         module::Entries,
     };
 
@@ -2049,13 +2254,16 @@ mod tests {
         sized.width = Some(Points(800.0));
         let error = check(&sized).unwrap_err();
         assert!(
-            error.starts_with("open(\"./App.tsx\"): `width` is unsupported with --attach"),
+            error
+                .message
+                .starts_with("open(\"./App.tsx\"): `width` is unsupported with --attach"),
             "{error}"
         );
-        assert_eq!(code_of(&error), Some(UNSUPPORTED));
+        assert_eq!(error.kind, Some(TestErrorKind::Unsupported));
+        assert_eq!(error.code(), Some(UNSUPPORTED));
         let mut stored = launch();
         stored.storage.0.insert("theme".into(), "dark".into());
-        assert!(check(&stored).unwrap_err().contains("`storage`"));
+        assert!(check(&stored).unwrap_err().message.contains("`storage`"));
     }
 
     #[test]
@@ -2079,10 +2287,11 @@ mod tests {
         linked.url_scheme = Some("myapp://item/42".into());
         let error = check(&linked, &macos).unwrap_err();
         assert!(
-            error.contains("`url` is unsupported on --target macos"),
+            error.message.contains("`url` is unsupported on --target macos"),
             "{error}"
         );
-        assert_eq!(code_of(&error), Some(UNSUPPORTED));
+        assert_eq!(error.kind, Some(TestErrorKind::Unsupported));
+        assert_eq!(error.code(), Some(UNSUPPORTED));
 
         // Reserved regions: the device reports its own, the test's are
         // headless only.
@@ -2090,10 +2299,13 @@ mod tests {
         folded.reserved_regions = Some(Vec::new());
         let error = check(&folded, &ios).unwrap_err();
         assert!(
-            error.contains("`reservedRegions` is unsupported on --target ios"),
+            error
+                .message
+                .contains("`reservedRegions` is unsupported on --target ios"),
             "{error}"
         );
-        assert_eq!(code_of(&error), Some(UNSUPPORTED));
+        assert_eq!(error.kind, Some(TestErrorKind::Unsupported));
+        assert_eq!(error.code(), Some(UNSUPPORTED));
 
         // The software keyboard: the device shows its own, the test's is
         // headless only. A height of 0 asks for none, which a device has.
@@ -2101,10 +2313,13 @@ mod tests {
         typing.keyboard_height = Some(Points(336.0));
         let error = check(&typing, &ios).unwrap_err();
         assert!(
-            error.contains("`keyboardHeight` is unsupported on --target ios"),
+            error
+                .message
+                .contains("`keyboardHeight` is unsupported on --target ios"),
             "{error}"
         );
-        assert_eq!(code_of(&error), Some(UNSUPPORTED));
+        assert_eq!(error.kind, Some(TestErrorKind::Unsupported));
+        assert_eq!(error.code(), Some(UNSUPPORTED));
         let mut no_keyboard = launch();
         no_keyboard.keyboard_height = Some(Points(0.0));
         assert_eq!(check(&no_keyboard, &ios), Ok(()));
@@ -2115,10 +2330,13 @@ mod tests {
         assert_eq!(check(&sized, &macos), Ok(()));
         let error = check(&sized, &ios).unwrap_err();
         assert!(
-            error.starts_with("open(\"./App.tsx\"): `height` is unsupported on --target ios"),
+            error
+                .message
+                .starts_with("open(\"./App.tsx\"): `height` is unsupported on --target ios"),
             "{error}"
         );
-        assert_eq!(code_of(&error), Some(UNSUPPORTED));
+        assert_eq!(error.kind, Some(TestErrorKind::Unsupported));
+        assert_eq!(error.code(), Some(UNSUPPORTED));
 
         // The platform: the target's own, a desktop's on a desktop or the
         // web, or none.
@@ -2126,11 +2344,14 @@ mod tests {
         android.platform = Some(Platform::Android);
         let error = check(&android, &ios).unwrap_err();
         assert!(
-            error.contains("`platform` is unsupported on --target ios"),
+            error
+                .message
+                .contains("`platform` is unsupported on --target ios"),
             "{error}"
         );
-        assert!(error.contains("the app runs on ios there"), "{error}");
-        assert_eq!(code_of(&error), Some(UNSUPPORTED));
+        assert!(error.message.contains("the app runs on ios there"), "{error}");
+        assert_eq!(error.kind, Some(TestErrorKind::Unsupported));
+        assert_eq!(error.code(), Some(UNSUPPORTED));
         assert!(check(&android, &macos).is_err());
         let mut own = launch();
         own.platform = Some(Platform::Ios);
@@ -2145,17 +2366,21 @@ mod tests {
         let mut handlers = launch();
         handlers.host_handlers = true;
         let error = check_launch("./App.tsx", &handlers, None).unwrap_err();
-        assert_eq!(code_of(&error), Some(UNSUPPORTED), "{error}");
+        assert_eq!(error.kind, Some(TestErrorKind::Unsupported), "{error}");
+        assert_eq!(error.code(), Some(UNSUPPORTED), "{error}");
 
         // So do the stand-ins of native modules.
         let mut fakes = launch();
         fakes.module_fakes = true;
         let error = check(&fakes, &macos).unwrap_err();
         assert!(
-            error.contains("`modules` is unsupported on --target macos"),
+            error
+                .message
+                .contains("`modules` is unsupported on --target macos"),
             "{error}"
         );
-        assert_eq!(code_of(&error), Some(UNSUPPORTED));
+        assert_eq!(error.kind, Some(TestErrorKind::Unsupported));
+        assert_eq!(error.code(), Some(UNSUPPORTED));
     }
 
     #[test]

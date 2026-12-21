@@ -118,7 +118,8 @@ pub use crate::{
     env::Release,
     error::JsError,
     host::{
-        ErrorHandler, ExtensionFailureHandler, Host, HostOptions, LineExtentMeasurer, TextMeasurer,
+        ConsoleHandler, ErrorHandler, ExtensionFailureHandler, Host, HostOptions,
+        LineExtentMeasurer, TextMeasurer,
     },
     net::{FetchEvent, FetchOp, HttpBody, HttpHead, HttpRequest, NetworkQueue, RequestId},
 };

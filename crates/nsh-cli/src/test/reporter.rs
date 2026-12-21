@@ -81,6 +81,8 @@ struct JsonFailure<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    error_kind: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     matcher: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expected: Option<&'a str>,
@@ -92,6 +94,14 @@ struct JsonFailure<'a> {
     stack: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     screen: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    diagnostics: Vec<&'a nsh_dev::protocol::RuntimeDiagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_packet_path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    som_wireframe_path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capsule_path: Option<&'a str>,
 }
 
 /// Formats the test run as a single compact versioned JSON document.
@@ -134,12 +144,17 @@ pub(crate) fn json_report(
                             message: f.message.as_str(),
                             location: f.location.as_ref(),
                             code: f.code.as_deref(),
+                            error_kind: f.error_kind.map(nsh_dev::protocol::TestErrorKind::as_str),
                             matcher: f.matcher.as_deref(),
                             expected: f.expected.as_deref(),
                             actual: f.actual.as_deref(),
                             path: f.path.as_deref(),
                             stack: f.stack.as_deref(),
                             screen: f.screen.as_deref(),
+                            diagnostics: f.diagnostics.iter().collect(),
+                            failure_packet_path: f.failure_packet_path.as_deref(),
+                            som_wireframe_path: f.som_wireframe_path.as_deref(),
+                            capsule_path: f.capsule_path.as_deref(),
                         }),
                     })
                     .collect(),

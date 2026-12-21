@@ -321,17 +321,35 @@ mod imp {
                 if let Some(trial) = error.extension.as_ref().and_then(|id| trials.get(id)) {
                     trial.failed(&error);
                 }
+                errors.diagnostic(log::Level::Error, "uncaught_exception", &message);
                 errors.report(&error);
             }));
-            // Unhandled rejections are logged only, as browsers do: the
-            // app's error handler and the overlay get exceptions.
-            let (map, stopping) = (symbolicator.clone(), stop.clone());
+            // Unhandled rejections are logged and surfaced as structured
+            // runtime diagnostics without halting normal app execution.
+            let (map, diag_sink, stopping) =
+                (symbolicator.clone(), sink.clone(), stop.clone());
             host.set_rejection_handler(Box::new(move |err| {
                 if stopping.load(Ordering::Relaxed) {
                     return;
                 }
                 let message = map.borrow_mut().rewrite(&err.message);
                 log::error!(target: "js", "unhandled rejection: {message}");
+                diag_sink.diagnostic(log::Level::Error, "unhandled_rejection", &message);
+            }));
+            let (diag_sink, stopping) = (sink.clone(), stop.clone());
+            host.set_console_handler(Rc::new(move |level, message| {
+                if stopping.load(Ordering::Relaxed) {
+                    return;
+                }
+                match level {
+                    log::Level::Error => {
+                        diag_sink.diagnostic(log::Level::Error, "console.error", message);
+                    }
+                    log::Level::Warn => {
+                        diag_sink.diagnostic(log::Level::Warn, "console.warn", message);
+                    }
+                    _ => {}
+                }
             }));
             // Canvas `measureText` measures on this thread.
             let line_engine = text_engine.clone();

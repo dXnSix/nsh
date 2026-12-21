@@ -13,7 +13,8 @@
 use std::{collections::HashSet, rc::Rc};
 
 use nsh_core::element::{
-    CallbackHandle, JsClass, JsHost, JsIn, JsKind, JsOwned, JsValue, PropError, Ret, TsTypes,
+    CallbackHandle, IntoThrown, JsClass, JsError, JsHost, JsIn, JsKind, JsOwned, JsValue,
+    PropError, Ret, Thrown, TsTypes,
 };
 
 /// A JS value as JS made it, kept to check later: what `expect` was
@@ -52,14 +53,15 @@ impl JsValue for Kept {
 
 /// A check a matcher makes once it can read the values: made as its result
 /// goes back to JS (which has the VM at hand), it throws (or rejects) with
-/// what did not hold.
+/// a structured [`JsError`] carrying assertion fields (`matcher`, `expected`,
+/// `actual`, `path`) directly on the thrown JS `Error`.
 pub struct Check(Box<CheckFn>);
 
-type CheckFn = dyn FnOnce(&dyn JsHost) -> Result<(), String>;
+type CheckFn = dyn FnOnce(&dyn JsHost) -> Result<(), JsError>;
 
 impl Check {
     /// The check `f` makes.
-    pub(crate) fn new(f: impl FnOnce(&dyn JsHost) -> Result<(), String> + 'static) -> Self {
+    pub(crate) fn new(f: impl FnOnce(&dyn JsHost) -> Result<(), JsError> + 'static) -> Self {
         Self(Box::new(f))
     }
 }
@@ -70,7 +72,15 @@ impl Ret for Check {
     }
 
     fn into_js<'a>(self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
-        (self.0)(host).map_err(PropError)?;
+        (self.0)(host).map_err(|e| match e {
+            JsError::Type(m) | JsError::Range(m) | JsError::Error(m) => PropError(m),
+            JsError::Fields(f) => PropError(f.message),
+        })?;
+        Ok(JsOwned::new(host, host.undefined()))
+    }
+
+    fn into_js_thrown<'a>(self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, Thrown> {
+        (self.0)(host).map_err(IntoThrown::into_thrown)?;
         Ok(JsOwned::new(host, host.undefined()))
     }
 }

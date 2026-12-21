@@ -803,138 +803,350 @@ fn write_avd(avds: &Path, name: &str, image: &SystemImage) -> anyhow::Result<()>
 
 // --- Linux ---------------------------------------------------------------------------------
 
-/// An X server of the run's own without a screen (Xvfb), which quits as this
-/// drops. Only the run's hosts connect to it: it takes the cookie in a file
-/// of the run's own.
+/// In-process Smithay headless Wayland compositor for `nsh test --target linux --mode offscreen`
+/// (and `--headless`). Binds a private socket (`WAYLAND_DISPLAY=nsh-test-<pid>-<n>`) under
+/// `XDG_RUNTIME_DIR=<work>` with `GDK_BACKEND=wayland` and defaults `GSK_RENDERER=cairo`
+/// (zero `Xvfb`, zero `XTest`, zero host desktop interference).
+#[cfg(target_os = "linux")]
 pub(crate) struct VirtualDisplay {
-    child: Child,
-    display: String,
-    cookie: PathBuf,
-    /// The server quits with this process; its cookie's file does not.
+    runtime_dir: PathBuf,
+    socket_name: String,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
     _on_stop: OnStop,
 }
 
-/// How long the X server may take to start.
-const DISPLAY_START: Duration = Duration::from_secs(30);
-
+#[cfg(target_os = "linux")]
 impl VirtualDisplay {
-    /// Starts one, its files in `work`.
+    /// Starts an in-process Smithay Wayland compositor whose socket lives in `work`.
     pub(crate) fn start(work: &Path) -> anyhow::Result<VirtualDisplay> {
-        fs::create_dir_all(work).with_context(|| format!("create {}", work.display()))?;
-        let cookie = work.join(format!("xauthority-{}", std::process::id()));
-        write_cookie(&cookie)?;
-        let mut command = Command::new("Xvfb");
-        command
-            // It chooses a free display and writes its number there.
-            .args(["-displayfd", "1"])
-            .args(["-screen", "0", "2560x1600x24"])
-            .args(["-nolisten", "tcp", "-noreset", "-auth"])
-            .arg(&cookie)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        quit_with_this_process(&mut command);
-        let child = command.spawn();
-        let mut server = VirtualDisplay {
-            child: match child {
-                Ok(child) => child,
-                Err(err) => {
-                    let _ = fs::remove_file(&cookie);
-                    if err.kind() == std::io::ErrorKind::NotFound {
-                        bail!(
-                            "--headless needs Xvfb: install `xvfb` (Debian, Ubuntu), `xorg-x11-server-Xvfb` (Fedora) or `xorg-server-xvfb` (Arch)"
-                        );
-                    }
-                    return Err(err).context("run Xvfb");
-                }
-            },
-            display: String::new(),
-            _on_stop: OnStop::new({
-                let cookie = cookie.clone();
-                move || drop(fs::remove_file(&cookie))
-            }),
-            cookie,
+        use std::{
+            os::unix::fs::PermissionsExt as _,
+            sync::atomic::AtomicBool,
+            thread,
         };
-        let out = server.child.stdout.take().context("Xvfb's output")?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            use std::io::BufRead as _;
-            let mut line = String::new();
-            let _ = std::io::BufReader::new(out).read_line(&mut line);
-            let _ = tx.send(line);
-        });
-        let number = rx.recv_timeout(DISPLAY_START).unwrap_or_default();
-        let number: u32 = number.trim().parse().context("Xvfb did not start")?;
-        server.display = format!(":{number}");
-        Ok(server)
+        use smithay::{
+            delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
+            delegate_xdg_shell,
+            input::{Seat, SeatHandler, SeatState, keyboard::XkbConfig},
+            output::{Mode, Output, PhysicalProperties, Subpixel},
+            reexports::{
+                calloop::{EventLoop, Interest, Mode as LoopMode, PostAction, generic::Generic},
+                wayland_protocols::xdg::shell::server::xdg_toplevel,
+                wayland_server::{
+                    Client, Display, DisplayHandle,
+                    backend::{ClientData, ClientId, DisconnectReason},
+                    protocol::{wl_buffer::WlBuffer, wl_seat::WlSeat, wl_surface::WlSurface},
+                },
+            },
+            utils::Serial,
+            wayland::{
+                buffer::BufferHandler,
+                compositor::{
+                    BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
+                    SurfaceAttributes, with_states,
+                },
+                output::OutputManagerState,
+                selection::{
+                    SelectionHandler,
+                    data_device::{
+                        ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
+                        ServerDndGrabHandler,
+                    },
+                },
+                shell::xdg::{
+                    PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+                },
+                shm::{ShmHandler, ShmState},
+                socket::ListeningSocketSource,
+            },
+        };
+
+        struct ClientState {
+            compositor_state: CompositorClientState,
+        }
+        impl ClientData for ClientState {
+            fn initialized(&self, _client_id: ClientId) {}
+            fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+        }
+
+        struct State {
+            display_handle: DisplayHandle,
+            compositor_state: CompositorState,
+            xdg_shell_state: XdgShellState,
+            shm_state: ShmState,
+            _output_manager_state: OutputManagerState,
+            seat_state: SeatState<Self>,
+            data_device_state: DataDeviceState,
+            started: Instant,
+        }
+
+        impl BufferHandler for State {
+            fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+        }
+        impl CompositorHandler for State {
+            fn compositor_state(&mut self) -> &mut CompositorState {
+                &mut self.compositor_state
+            }
+            fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+                &client.get_data::<ClientState>().unwrap().compositor_state
+            }
+            fn commit(&mut self, surface: &WlSurface) {
+                let time = self.started.elapsed().as_millis() as u32;
+                with_states(surface, |states| {
+                    let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                    let current = attrs.current();
+                    if let Some(BufferAssignment::NewBuffer(buf)) = current.buffer.take() {
+                        buf.release();
+                    }
+                    for cb in current.frame_callbacks.drain(..) {
+                        cb.done(time);
+                    }
+                });
+            }
+        }
+        impl XdgShellHandler for State {
+            fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+                &mut self.xdg_shell_state
+            }
+            fn new_toplevel(&mut self, surface: ToplevelSurface) {
+                surface.with_pending_state(|state| {
+                    state.states.set(xdg_toplevel::State::Activated);
+                });
+                surface.send_configure();
+            }
+            fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
+                let _ = surface.send_configure();
+            }
+            fn grab(&mut self, _surface: PopupSurface, _seat: WlSeat, _serial: Serial) {}
+            fn reposition_request(
+                &mut self,
+                surface: PopupSurface,
+                positioner: PositionerState,
+                token: u32,
+            ) {
+                surface.with_pending_state(|state| {
+                    state.geometry = positioner.get_geometry();
+                    state.positioner = positioner;
+                });
+                surface.send_repositioned(token);
+            }
+        }
+        impl ShmHandler for State {
+            fn shm_state(&self) -> &ShmState {
+                &self.shm_state
+            }
+        }
+        impl SeatHandler for State {
+            type KeyboardFocus = WlSurface;
+            type PointerFocus = WlSurface;
+            type TouchFocus = WlSurface;
+            fn seat_state(&mut self) -> &mut SeatState<Self> {
+                &mut self.seat_state
+            }
+            fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&WlSurface>) {}
+            fn cursor_image(
+                &mut self,
+                _seat: &Seat<Self>,
+                _image: smithay::input::pointer::CursorImageStatus,
+            ) {
+            }
+        }
+        impl SelectionHandler for State {
+            type SelectionUserData = ();
+        }
+        impl DataDeviceHandler for State {
+            fn data_device_state(&self) -> &DataDeviceState {
+                &self.data_device_state
+            }
+        }
+        impl ClientDndGrabHandler for State {}
+        impl ServerDndGrabHandler for State {}
+        impl smithay::wayland::output::OutputHandler for State {}
+
+        delegate_compositor!(State);
+        delegate_xdg_shell!(State);
+        delegate_shm!(State);
+        delegate_seat!(State);
+        delegate_data_device!(State);
+        delegate_output!(State);
+
+        static NEXT_SOCKET: AtomicUsize = AtomicUsize::new(1);
+        let runtime_dir = work.join(format!("wayland-{}", std::process::id()));
+        fs::create_dir_all(&runtime_dir)
+            .with_context(|| format!("create {}", runtime_dir.display()))?;
+        let _ = fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700));
+
+        let socket_name = format!(
+            "nsh-test-{}-{}",
+            std::process::id(),
+            NEXT_SOCKET.fetch_add(1, Ordering::Relaxed)
+        );
+        let socket_path = runtime_dir.join(&socket_name);
+        let _ = fs::remove_file(&socket_path);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let bind_path = socket_path.clone();
+
+        let thread = thread::Builder::new()
+            .name("nsh-headless-wayland".into())
+            .spawn(move || {
+                let Ok(mut event_loop) = EventLoop::<State>::try_new() else {
+                    let _ = ready_tx.send(Err("cannot create Wayland event loop".into()));
+                    return;
+                };
+                let Ok(mut display) = Display::<State>::new() else {
+                    let _ = ready_tx.send(Err("cannot create Smithay Wayland display".into()));
+                    return;
+                };
+                let dh = display.handle();
+                let compositor_state = CompositorState::new::<State>(&dh);
+                let xdg_shell_state = XdgShellState::new::<State>(&dh);
+                let shm_state = ShmState::new::<State>(&dh, vec![]);
+                let output_manager_state = OutputManagerState::new_with_xdg_output::<State>(&dh);
+                let mut seat_state = SeatState::new();
+                let mut seat = seat_state.new_wl_seat(&dh, "seat0");
+                let _ = seat.add_keyboard(XkbConfig::default(), 200, 25);
+                let _ = seat.add_pointer();
+                let data_device_state = DataDeviceState::new::<State>(&dh);
+
+                let output = Output::new(
+                    "headless-0".into(),
+                    PhysicalProperties {
+                        size: (0, 0).into(),
+                        subpixel: Subpixel::Unknown,
+                        make: "nsh".into(),
+                        model: "headless".into(),
+                    },
+                );
+                let mode = Mode {
+                    size: (2560, 1600).into(),
+                    refresh: 60_000,
+                };
+                output.change_current_state(Some(mode), None, None, Some((0, 0).into()));
+                output.set_preferred(mode);
+                let _output_global = output.create_global::<State>(&dh);
+
+                let listener = match ListeningSocketSource::with_name(&bind_path) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("bind {}: {e}", bind_path.display())));
+                        return;
+                    }
+                };
+                if let Err(e) =
+                    event_loop
+                        .handle()
+                        .insert_source(listener, |stream, _, state: &mut State| {
+                            let _ = state.display_handle.insert_client(
+                                stream,
+                                Arc::new(ClientState {
+                                    compositor_state: CompositorClientState::default(),
+                                }),
+                            );
+                        })
+                {
+                    let _ = ready_tx.send(Err(format!("register Wayland socket: {e}")));
+                    return;
+                }
+
+                let display_fd = display.backend().poll_fd();
+                let mut state = State {
+                    display_handle: dh,
+                    compositor_state,
+                    xdg_shell_state,
+                    shm_state,
+                    _output_manager_state: output_manager_state,
+                    seat_state,
+                    data_device_state,
+                    started: Instant::now(),
+                };
+                let fd_raw = std::os::fd::AsRawFd::as_raw_fd(&display_fd);
+                let _ = event_loop.handle().insert_source(
+                    Generic::new(
+                        // SAFETY: `display` outlives `event_loop` in this thread.
+                        unsafe { std::os::fd::BorrowedFd::borrow_raw(fd_raw) },
+                        Interest::READ,
+                        LoopMode::Level,
+                    ),
+                    |_, _, _| Ok(PostAction::Continue),
+                );
+                let _ = ready_tx.send(Ok(()));
+
+                while !stop_thread.load(Ordering::Relaxed) {
+                    let _ = display.dispatch_clients(&mut state);
+                    let _ = display.flush_clients();
+                    let _ = event_loop.dispatch(Some(Duration::from_millis(16)), &mut state);
+                }
+            })
+            .context("spawn Smithay headless Wayland thread")?;
+
+        match ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| anyhow::anyhow!("Smithay headless Wayland compositor did not start"))?
+        {
+            Ok(()) => {}
+            Err(msg) => bail!("{msg}"),
+        }
+
+        let stop_on_signal = stop.clone();
+        let cleanup_path = socket_path.clone();
+        Ok(VirtualDisplay {
+            runtime_dir,
+            socket_name,
+            stop,
+            thread: Some(thread),
+            _on_stop: OnStop::new(move || {
+                stop_on_signal.store(true, Ordering::Relaxed);
+                let _ = fs::remove_file(&cleanup_path);
+            }),
+        })
     }
 
-    /// Has `command` run on it, and on no other display.
+    /// Configures `command` to connect exclusively to this headless Wayland socket.
     pub(crate) fn apply(&self, command: &mut Command) {
         command
-            .env("DISPLAY", &self.display)
-            .env("XAUTHORITY", &self.cookie)
-            .env("GDK_BACKEND", "x11")
-            .env_remove("WAYLAND_DISPLAY")
+            .env("XDG_RUNTIME_DIR", &self.runtime_dir)
+            .env("WAYLAND_DISPLAY", &self.socket_name)
+            .env("GDK_BACKEND", "wayland")
+            .env_remove("DISPLAY")
+            .env_remove("XAUTHORITY")
             .env_remove("WAYLAND_SOCKET");
+        if std::env::var_os("GSK_RENDERER").is_none() {
+            command.env("GSK_RENDERER", "cairo");
+        }
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for VirtualDisplay {
     fn drop(&mut self) {
-        // SIGTERM, so that it removes its lock file and socket.
-        #[cfg(unix)]
-        // SAFETY: a plain signal to this process's own child, not yet waited
-        // for.
-        unsafe {
-            libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while matches!(self.child.try_wait(), Ok(None)) {
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let _ = fs::remove_file(&self.cookie);
+        let _ = fs::remove_file(self.runtime_dir.join(&self.socket_name));
     }
 }
 
-/// An `Xauthority` file with a new cookie for any display, readable by its
-/// user only.
-fn write_cookie(path: &Path) -> anyhow::Result<()> {
-    use std::io::Write as _;
+/// Non-Linux stub (`OffScreen::of` only starts `VirtualDisplay` on Linux).
+#[cfg(not(target_os = "linux"))]
+pub(crate) struct VirtualDisplay;
 
-    use ring::rand::SecureRandom as _;
-    let mut cookie = [0u8; 16];
-    ring::rand::SystemRandom::new()
-        .fill(&mut cookie)
-        .map_err(|_| anyhow::anyhow!("no random bytes"))?;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
-        .open(path)
-        .and_then(|mut file| file.write_all(&xauthority(&cookie)))
-        .with_context(|| format!("write {}", path.display()))
-}
-
-/// One entry of an `Xauthority` file: big-endian lengths before each field.
-fn xauthority(cookie: &[u8; 16]) -> Vec<u8> {
-    // `FamilyWild`: any address, any display.
-    let mut entry = vec![0xff, 0xff];
-    for field in [&b""[..], b"", b"MIT-MAGIC-COOKIE-1", cookie] {
-        entry.extend((field.len() as u16).to_be_bytes());
-        entry.extend(field);
+#[cfg(not(target_os = "linux"))]
+impl VirtualDisplay {
+    pub(crate) fn start(_work: &Path) -> anyhow::Result<VirtualDisplay> {
+        bail!("Smithay headless Wayland display is Linux-only")
     }
-    entry
+
+    pub(crate) fn apply(&self, _command: &mut Command) {}
 }
 
 /// Has the system end `command`'s process when this one ends, however it
 /// ends.
+#[allow(dead_code)]
 fn quit_with_this_process(command: &mut Command) {
     #[cfg(target_os = "linux")]
     {
@@ -1031,14 +1243,5 @@ mod tests {
             format!("system-images/android-36.1/google_apis/{HOST_ABI}/")
         );
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn the_cookie_file_has_one_entry_for_any_display() {
-        let entry = xauthority(&[7; 16]);
-        assert_eq!(&entry[..8], &[0xff, 0xff, 0, 0, 0, 0, 0, 18]);
-        assert_eq!(&entry[8..26], b"MIT-MAGIC-COOKIE-1");
-        assert_eq!(&entry[26..28], &[0, 16]);
-        assert_eq!(&entry[28..], &[7; 16]);
     }
 }
