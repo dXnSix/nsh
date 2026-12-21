@@ -6,17 +6,18 @@
 use jni::{
     JNIEnv,
     objects::{JByteArray, JClass, JFloatArray, JIntArray, JObject, JObjectArray, JString},
-    sys::{jfloat, jint},
+    sys::{jboolean, jfloat, jint},
 };
 
-/// `Native.svg(bytes, maxPx, density, size, intrinsic)`: draws the SVG `bytes` for a
-/// view `max_px` pixels on its longer side, with its shorter side that
-/// long, so it stays sharp in every resize mode (0: at its intrinsic size,
-/// `density` pixels per point), as premultiplied RGBA, and sets `size` to
-/// the raster's width and height and the SVG's intrinsic size in whole
-/// points, and `intrinsic` to its unrounded size in points; `max_px` below
-/// 0 only measures (an empty array). Null when the
-/// bytes are not an SVG or not a valid one. Called on the image threads.
+/// `Native.svg(bytes, maxPx, density, hasCurrentColor, currentColor, size, intrinsic)`:
+/// draws the SVG `bytes` for a view `max_px` pixels on its longer side, with its
+/// shorter side that long, so it stays sharp in every resize mode (0: at its
+/// intrinsic size, `density` pixels per point), optionally applying an inherited
+/// `currentColor` (`0xAARRGGBB` when `has_current_color != 0`), as premultiplied
+/// RGBA, and sets `size` to the raster's width and height and the SVG's intrinsic
+/// size in whole points, and `intrinsic` to its unrounded size in points; `max_px`
+/// below 0 only measures (an empty array). Null when the bytes are not an SVG or
+/// not a valid one. Called on the image threads.
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Native_svg<'local>(
     env: JNIEnv<'local>,
@@ -24,6 +25,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_svg<'local>(
     bytes: JByteArray<'local>,
     max_px: jint,
     density: jfloat,
+    has_current_color: jboolean,
+    current_color: jint,
     size: JIntArray<'local>,
     intrinsic: JFloatArray<'local>,
 ) -> JByteArray<'local> {
@@ -33,13 +36,15 @@ extern "system" fn Java_com_longbridge_nsh_Native_svg<'local>(
     if !nsh_core::svg::sniff(&bytes) {
         return JByteArray::default();
     }
+    let current_color = (has_current_color != 0)
+        .then(|| nsh_core::Color::from_srgb_u32((current_color as u32).rotate_left(8)));
     let drawn = match max_px {
         ..0 => nsh_core::svg::size(&bytes).map(|size| (0, 0, Vec::new(), size)),
-        0 => nsh_core::svg::rasterize_scaled(&bytes, density)
+        0 => nsh_core::svg::rasterize_scaled_with_color(&bytes, density, current_color)
             .map(|r| (r.width, r.height, r.pixels, r.size)),
         // Its shorter side at the view's longer one: sharp in every
         // resize mode.
-        n => nsh_core::svg::rasterize_covering(&bytes, n as u32)
+        n => nsh_core::svg::rasterize_covering_with_color(&bytes, n as u32, current_color)
             .map(|r| (r.width, r.height, r.pixels, r.size)),
     };
     let (width, height, pixels, points) = match drawn {

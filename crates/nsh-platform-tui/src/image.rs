@@ -107,7 +107,8 @@ fn decode(bytes: &ImageData, target: &Target) -> Result<(Picture, Natural), Stri
     #[cfg(feature = "svg")]
     if nsh_core::svg::sniff(bytes) {
         let raster =
-            nsh_core::svg::rasterize(bytes, target.longest.max(1)).map_err(|e| e.to_string())?;
+            nsh_core::svg::rasterize_with_color(bytes, target.longest.max(1), target.current_color)
+                .map_err(|e| e.to_string())?;
         let mut rgba = raster.pixels;
         unpremultiply(&mut rgba);
         return Ok((
@@ -394,6 +395,7 @@ pub(crate) struct ImageView {
     source: Option<ImageSource>,
     mode: ResizeMode,
     position: ObjectPosition,
+    current_color: Option<nsh_core::Color>,
     /// Counts source changes: a load of an earlier source is dropped.
     generation: u64,
     load: Option<Ticket>,
@@ -452,11 +454,13 @@ impl ImageView {
         source: Option<ImageSource>,
         mode: ResizeMode,
         position: ObjectPosition,
+        current_color: Option<nsh_core::Color>,
     ) {
         self.mode = mode;
         self.position = position;
-        if self.source != source {
+        if self.source != source || self.current_color != current_color {
             self.source = source;
+            self.current_color = current_color;
             self.generation += 1;
             self.load = None;
             self.asked = (0, 0);
@@ -578,7 +582,7 @@ impl ImageView {
                 mode: self.mode,
             },
             frames: Frames::First,
-            current_color: None,
+            current_color: self.current_color,
             priority: Priority::Visible,
             progress: None,
         };

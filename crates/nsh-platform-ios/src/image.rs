@@ -351,6 +351,9 @@ impl ImageLoader {
             m.map(f32::to_bits).hash(&mut h);
             key.push_str(&format!("m{:x}@", h.finish()));
         }
+        if let Some(color) = look.current_color {
+            key.push_str(&format!("cc{:08x}@", color.to_srgb_u32()));
+        }
         key.push_str(uri);
         key
     }
@@ -392,6 +395,7 @@ impl ImageLoader {
             scale,
             blur: look.blur as f64 * scale,
             matrix: look.matrix,
+            current_color: look.current_color,
         };
         self.next_id += 1;
         let id = self.next_id;
@@ -826,16 +830,18 @@ fn url(s: &str) -> Option<Retained<NSURL>> {
 }
 
 /// How a decoded image is changed: `blurRadius` plus `blur()` filters (in
-/// points), and the composed color matrix of the other filters.
+/// points), the composed color matrix of the other filters, and optional
+/// inherited `currentColor` for `<Svg>` rasterization.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct Look {
     pub(crate) blur: f32,
     pub(crate) matrix: Option<[f32; 20]>,
+    pub(crate) current_color: Option<nsh_core::Color>,
 }
 
 /// How to decode: the longer side in pixels (0: natural), the pixel size
 /// of a `cover` view, the screen scale, the blur radius in pixels, a color
-/// matrix.
+/// matrix, and optional inherited `currentColor` for SVGs.
 #[derive(Clone, Copy)]
 struct Decoding {
     max_pixels: u32,
@@ -843,6 +849,7 @@ struct Decoding {
     scale: f64,
     blur: f64,
     matrix: Option<[f32; 20]>,
+    current_color: Option<nsh_core::Color>,
 }
 
 /// Bytes of a download kept at most for `Image.prefetch` / `getSize`.
@@ -1109,8 +1116,8 @@ fn svg_size(size: Size<Points>) -> (u32, u32) {
 /// blurs and filters it as [`decode`] does bitmaps. Thread-safe.
 fn decode_svg(bytes: &[u8], d: Decoding) -> Option<DecodedImage> {
     let raster = match d.max_pixels {
-        0 => nsh_core::svg::rasterize_scaled(bytes, d.scale as f32),
-        n => nsh_core::svg::rasterize_covering(bytes, n),
+        0 => nsh_core::svg::rasterize_scaled_with_color(bytes, d.scale as f32, d.current_color),
+        n => nsh_core::svg::rasterize_covering_with_color(bytes, n, d.current_color),
     }
     .inspect_err(|e| log::warn!("{e}"))
     .ok()?;
@@ -1348,6 +1355,7 @@ fn decode(data: &CFData, d: Decoding) -> Option<DecodedImage> {
         scale,
         blur,
         matrix,
+        current_color: _,
     } = d;
     let filtered = blur > 0.0 || matrix.is_some();
     // SAFETY: valid data and option dictionaries of the documented types.
@@ -1477,6 +1485,7 @@ mod tests {
             scale,
             blur: 0.0,
             matrix: None,
+            current_color: None,
         }
     }
 

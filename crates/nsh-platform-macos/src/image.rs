@@ -1193,6 +1193,7 @@ fn fetch(
     source: &ImageSource,
     want: Want,
     frames: Frames,
+    current_color: Option<nsh_core::Color>,
     look: Look,
     priority: Priority,
     progress: Option<Progress>,
@@ -1220,7 +1221,7 @@ fn fetch(
         declared: source.size,
         want,
         frames,
-        current_color: None,
+        current_color,
         priority,
         progress,
     };
@@ -1350,7 +1351,7 @@ fn animation_plays(source: &CGImageSource) -> u32 {
 /// fits, any other's primary image); any thread.
 fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
     if nsh_core::svg::sniff(bytes) {
-        return decode_svg(bytes, target.longest);
+        return decode_svg(bytes, target.longest, target.current_color);
     }
     let data = CFData::from_bytes(bytes);
     // SAFETY: valid data and option dictionaries of the documented types.
@@ -1464,9 +1465,15 @@ fn from_rgba(data: &ImageData) -> Result<Picture, String> {
     ))
 }
 
-/// Draws an SVG, its longest side `longest` pixels; any thread.
-fn decode_svg(bytes: &[u8], longest: u32) -> Result<Picture, String> {
-    let raster = nsh_core::svg::rasterize(bytes, longest.max(1)).map_err(|e| e.to_string())?;
+/// Draws an SVG, its longest side `longest` pixels, applying an optional
+/// inherited `currentColor`; any thread.
+fn decode_svg(
+    bytes: &[u8],
+    longest: u32,
+    current_color: Option<nsh_core::Color>,
+) -> Result<Picture, String> {
+    let raster = nsh_core::svg::rasterize_with_color(bytes, longest.max(1), current_color)
+        .map_err(|e| e.to_string())?;
     let natural = Natural::Vector(raster.size);
     if let Some(surface) = rgba_surface(
         raster.width as usize,
@@ -1586,6 +1593,7 @@ pub(crate) fn load(
         &source,
         Want::natural(scale.max(1.0)),
         Frames::First,
+        None,
         Look::default(),
         Priority::Normal,
         None,
@@ -1638,6 +1646,7 @@ pub(crate) fn load_icon(
         &source.at_pixel_ratio(want.scale),
         want,
         Frames::First,
+        None,
         Look::default(),
         Priority::Visible,
         None,
@@ -1780,7 +1789,8 @@ pub(crate) fn set(
         image.surface = surface.key();
         let same_source = image.source.as_ref().map(|i| &i.uri) == source.map(|i| &i.uri);
         let same_look = image.options.placeholder == options.placeholder
-            && image.options.blur_radius == options.blur_radius;
+            && image.options.blur_radius == options.blur_radius
+            && image.options.current_color == options.current_color;
         image.options = options.clone();
         if same_source && same_look {
             false
@@ -1898,7 +1908,7 @@ fn want(view: &NshView) -> (Want, Look) {
 /// Requests the view's image (and placeholder) at its current size.
 fn start(surface: &Rc<Surface>, view: &NshView) {
     let (want, look) = want(view);
-    let (generation, epoch, source, placeholder, events, id, _prev_guard) = {
+    let (generation, epoch, source, placeholder, current_color, events, id, _prev_guard) = {
         let mut guard = view.state_mut();
         let s = &mut *guard;
         let (events, id) = (s.events, s.id);
@@ -1917,6 +1927,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             image.placeholder_epoch,
             image.source.clone(),
             placeholder,
+            image.options.current_color,
             events,
             id,
             prev_guard,
@@ -1967,6 +1978,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             &source,
             want,
             Frames::All,
+            current_color,
             look,
             Priority::Visible,
             progress,
@@ -2034,6 +2046,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
         &placeholder,
         want,
         Frames::All,
+        None,
         Look::default(),
         Priority::Visible,
         None,
@@ -2073,19 +2086,19 @@ fn resize_upgrade(
 fn resized(surface: &Surface, view: &NshView) {
     let view_id = view.id();
     let (want, look) = want(view);
-    let (generation, source) = {
+    let (generation, source, current_color) = {
         let s = view.state();
         let Some(image) = s.image.as_ref() else {
             return;
         };
-        let Some(upgrade) = resize_upgrade(image, want, |source| {
+        let Some((generation, source)) = resize_upgrade(image, want, |source| {
             context(surface, &source.uri)
                 .locate(source)
                 .map_or(1.0, |l| l.density())
         }) else {
             return;
         };
-        upgrade
+        (generation, source, image.options.current_color)
     };
     let weak = Weak::from_retained(&Retained::from(&**view as &ViewObj));
     let done = move |result: Result<(Picture, DisplayLease), String>| {
@@ -2113,6 +2126,7 @@ fn resized(surface: &Surface, view: &NshView) {
         &source,
         want,
         Frames::All,
+        current_color,
         look,
         Priority::Visible,
         None,

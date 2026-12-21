@@ -655,7 +655,17 @@ final class Mounter {
                     float y = b.getFloat();
                     int pixelFlags = b.getInt();
                     boolean pixelated = b.getInt() != 0;
-                    image(id, uri >= 0 ? (String) objects[uri] : null, mode, placeholder, px(blur), fade < 0 ? -1 : Math.round(fade), (pixelFlags & 1) != 0, (pixelFlags & 2) != 0);
+                    Integer currentColor = optColor(b);
+                    image(
+                            id,
+                            uri >= 0 ? (String) objects[uri] : null,
+                            mode,
+                            placeholder,
+                            px(blur),
+                            fade < 0 ? -1 : Math.round(fade),
+                            (pixelFlags & 1) != 0,
+                            (pixelFlags & 2) != 0,
+                            currentColor);
                     View iv = views.get(id);
                     if (iv instanceof ImageBox) {
                         ImageBox image = (ImageBox) iv;
@@ -3119,7 +3129,16 @@ final class Mounter {
 
     // --- Images ------------------------------------------------------------
 
-    private void image(int id, String uri, int mode, String placeholder, int blurPx, int fadeMs, boolean pixelSource, boolean pixelPlaceholder) {
+    private void image(
+            int id,
+            String uri,
+            int mode,
+            String placeholder,
+            int blurPx,
+            int fadeMs,
+            boolean pixelSource,
+            boolean pixelPlaceholder,
+            Integer currentColor) {
         View v = views.get(id);
         if (!(v instanceof ImageBox)) return;
         ImageBox image = (ImageBox) v;
@@ -3132,7 +3151,8 @@ final class Mounter {
                 && (placeholder == null ? image.placeholderUri == null : placeholder.equals(image.placeholderUri))
                 && blurPx == image.blurPx
                 && pixelSource == image.pixelSource
-                && pixelPlaceholder == image.pixelPlaceholder;
+                && pixelPlaceholder == image.pixelPlaceholder
+                && java.util.Objects.equals(currentColor, image.currentColor);
         if (same) {
             image.invalidate();
             return;
@@ -3153,6 +3173,7 @@ final class Mounter {
         image.blurPx = blurPx;
         image.pixelSource = pixelSource;
         image.pixelPlaceholder = pixelPlaceholder;
+        image.currentColor = currentColor;
         loadImage(image);
     }
 
@@ -3198,7 +3219,14 @@ final class Mounter {
             image.coverWidth = coverWidth;
             image.coverHeight = coverHeight;
             Images.Image cached = images.request(
-                    image.uri, maxPx, coverWidth, coverHeight, image.blurPx, image.pixelSource, image.callback);
+                    image.uri,
+                    maxPx,
+                    coverWidth,
+                    coverHeight,
+                    image.blurPx,
+                    image.pixelSource,
+                    image.currentColor,
+                    image.callback);
             if (cached != null) {
                 image.requestedPx = 0;
                 image.setImage(cached, 0);
@@ -3230,8 +3258,15 @@ final class Mounter {
 
     private void cancelImage(ImageBox image) {
         if (image.uri != null && image.requestedPx != 0) {
-            images.cancel(image.uri, image.requestedPx, image.coverWidth, image.coverHeight, image.blurPx,
-                    image.pixelSource, image.callback);
+            images.cancel(
+                    image.uri,
+                    image.requestedPx,
+                    image.coverWidth,
+                    image.coverHeight,
+                    image.blurPx,
+                    image.pixelSource,
+                    image.currentColor,
+                    image.callback);
         }
         if (image.placeholderUri != null && image.placeholderPx != 0) {
             images.cancel(image.placeholderUri, image.placeholderPx, image.placeholderCoverWidth,

@@ -512,9 +512,15 @@ fn decode_wic(bytes: &[u8], longest: u32) -> Result<Picture, String> {
     })
 }
 
-/// Draws an SVG, its longest side `longest` pixels, as premultiplied BGRA.
-fn decode_svg(bytes: &[u8], longest: u32) -> Result<Picture, String> {
-    let raster = nsh_core::svg::rasterize(bytes, longest.max(1)).map_err(|e| e.to_string())?;
+/// Draws an SVG, its longest side `longest` pixels, as premultiplied BGRA,
+/// applying an optional inherited `currentColor`.
+fn decode_svg(
+    bytes: &[u8],
+    longest: u32,
+    current_color: Option<nsh_core::Color>,
+) -> Result<Picture, String> {
+    let raster = nsh_core::svg::rasterize_with_color(bytes, longest.max(1), current_color)
+        .map_err(|e| e.to_string())?;
     let mut data = raster.pixels;
     for px in data.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
@@ -542,7 +548,7 @@ fn reported_size(natural: Natural) -> Size<DevicePixels> {
 fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
     let longest = target.longest;
     if nsh_core::svg::sniff(bytes) {
-        return decode_svg(bytes, longest);
+        return decode_svg(bytes, longest, target.current_color);
     }
     if target.frames == Frames::All
         && let Some(format) = animation::format(bytes)
@@ -698,11 +704,13 @@ impl Drop for Load {
 ///
 /// A cached picture is handed over before this returns: callers must not
 /// hold a borrow of view state that `done` takes.
+#[allow(clippy::too_many_arguments)]
 fn fetch(
     surface: &Surface,
     source: &ImageSource,
     want: Want,
     frames: Frames,
+    current_color: Option<nsh_core::Color>,
     priority: Priority,
     progress: Option<Progress>,
     done: Done,
@@ -730,7 +738,7 @@ fn fetch(
         declared: source.size,
         want,
         frames,
-        current_color: None,
+        current_color,
         priority,
         progress,
     };
@@ -794,6 +802,7 @@ pub(crate) fn load_menu_icon(
         &source.at_pixel_ratio(scale),
         nsh_core::desktop::menu_icon::want(scale),
         Frames::First,
+        None,
         Priority::Visible,
         None,
         Box::new(done),
@@ -860,6 +869,7 @@ pub(crate) fn load_bitmap(
         &source,
         Want::natural(scale.max(1.0)),
         Frames::First,
+        None,
         Priority::Normal,
         None,
         Box::new(done),
@@ -1266,16 +1276,17 @@ pub(crate) fn set(
         image.owner = (surface.key(), id);
         let same_source = image.source.as_ref() == source;
         let same_placeholder = image.options.placeholder == options.placeholder;
+        let same_current_color = image.options.current_color == options.current_color;
         image.mode = mode;
         image.options = options.clone();
-        if same_source && same_placeholder {
+        if same_source && same_placeholder && same_current_color {
             drop(s);
             view.changed();
             // A new resize mode may show it larger.
             resized(surface, view);
             return;
         }
-        if !same_source {
+        if !same_source || !same_current_color {
             image.generation += 1;
             image.source = source.cloned();
             image.image = None;
@@ -1357,7 +1368,7 @@ pub(crate) fn set(
 /// (not needed when the source is in memory).
 fn start(surface: &Rc<Surface>, view: &NshView) {
     let scale = crate::app_window::window_showing(surface, view).1;
-    let (generation, events, owner, source, frame, mode) = {
+    let (generation, events, owner, source, frame, mode, current_color) = {
         let s = view.state();
         let (events, frame) = (s.events, s.frame.size);
         let Some(image) = s.image.as_ref() else {
@@ -1375,6 +1386,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             source,
             frame,
             image.mode,
+            image.options.current_color,
         )
     };
     let id = owner.1;
@@ -1420,6 +1432,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             &source,
             want,
             Frames::All,
+            current_color,
             Priority::Visible,
             progress,
             Box::new(done),
@@ -1484,6 +1497,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             &placeholder,
             want,
             Frames::All,
+            None,
             Priority::Visible,
             None,
             Box::new(done),
@@ -1551,7 +1565,13 @@ fn reload_for_scale(surface: &Rc<Surface>, view: &NshView, scale: f32, scale_cha
                     let current = decoded_longest(picture);
                     if should_reload(picture.natural, current, longest, scale_changed) {
                         image.loaded_scale.set(scale);
-                        Some((image.generation, image.owner, source.clone(), want))
+                        Some((
+                            image.generation,
+                            image.owner,
+                            source.clone(),
+                            want,
+                            image.options.current_color,
+                        ))
                     } else {
                         None
                     }
@@ -1584,7 +1604,7 @@ fn reload_for_scale(surface: &Rc<Surface>, view: &NshView, scale: f32, scale_cha
         };
         (main_reload, placeholder_reload)
     };
-    if let Some((generation, owner, source, want)) = main_reload {
+    if let Some((generation, owner, source, want, current_color)) = main_reload {
         let done = move |result: Result<(Picture, Lease), String>| {
             let Some(view) = owner_view(owner) else {
                 return;
@@ -1615,6 +1635,7 @@ fn reload_for_scale(surface: &Rc<Surface>, view: &NshView, scale: f32, scale_cha
             &source,
             want,
             Frames::All,
+            current_color,
             Priority::Visible,
             None,
             Box::new(done),
@@ -1653,6 +1674,7 @@ fn reload_for_scale(surface: &Rc<Surface>, view: &NshView, scale: f32, scale_cha
             &source,
             want,
             Frames::All,
+            None,
             Priority::Visible,
             None,
             Box::new(done),
@@ -3010,6 +3032,7 @@ mod tests {
                 &source,
                 Want::natural(1.0),
                 Frames::First,
+                None,
                 Priority::Visible,
                 None,
                 Box::new(move |res| {

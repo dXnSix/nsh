@@ -4072,7 +4072,8 @@ impl Mounter {
         let same_source = same_decode
             && s.image.as_ref().map(|src| &src.uri) == source.as_ref().map(|src| &src.uri);
         let same_look = s.image_options.placeholder == options.placeholder
-            && s.image_options.blur_radius == options.blur_radius;
+            && s.image_options.blur_radius == options.blur_radius
+            && s.image_options.current_color == options.current_color;
         s.image_options = options;
         if same_source && same_look {
             return;
@@ -4226,6 +4227,7 @@ impl Mounter {
             let look = crate::image::Look {
                 blur: s.image_options.blur_radius.0 + nsh_core::blur_radius(filters).0,
                 matrix: nsh_core::compose_color_matrices(filters),
+                current_color: s.image_options.current_color,
             };
             let (source, placeholder) = (
                 s.image.as_ref().map(|s| (s.uri.clone(), s.data.clone())),

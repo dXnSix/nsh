@@ -515,7 +515,7 @@ impl Mounter {
                     options,
                 } => {
                     if let Some(image) = self.get_mut(id).and_then(|view| view.image.as_mut()) {
-                        image.set(source, resize_mode, options.position);
+                        image.set(source, resize_mode, options.position, options.current_color);
                     }
                 }
                 MountItem::ScrollContent { id, size } => {

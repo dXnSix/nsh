@@ -149,6 +149,7 @@ pub(crate) fn load_icon(
         source,
         want,
         Frames::First,
+        None,
         Priority::Normal,
         None,
         Box::new(move |result| {
@@ -224,10 +225,15 @@ fn animation(
     }))
 }
 
-/// Draws an SVG into a texture, its longest side `longest` pixels; any
-/// thread.
-fn decode_svg(bytes: &[u8], longest: u32) -> Result<Picture, String> {
-    let raster = nsh_core::svg::rasterize(bytes, longest.max(1)).map_err(|e| e.to_string())?;
+/// Draws an SVG into a texture, its longest side `longest` pixels, applying an
+/// optional inherited `currentColor`; any thread.
+fn decode_svg(
+    bytes: &[u8],
+    longest: u32,
+    current_color: Option<nsh_core::Color>,
+) -> Result<Picture, String> {
+    let raster = nsh_core::svg::rasterize_with_color(bytes, longest.max(1), current_color)
+        .map_err(|e| e.to_string())?;
     let (width, height) = (raster.width, raster.height);
     let pixels = glib::Bytes::from_owned(raster.pixels);
     let texture: gdk::Texture = gdk::MemoryTexture::new(
@@ -259,7 +265,7 @@ fn reported_size(natural: Natural) -> Size<DevicePixels> {
 /// the `image` crate, others with GDK's loaders first.
 fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
     if nsh_core::svg::sniff(bytes) {
-        return decode_svg(bytes, target.longest);
+        return decode_svg(bytes, target.longest, target.current_color);
     }
     let longest = target.longest;
     if target.frames == Frames::All
@@ -426,11 +432,13 @@ impl Drop for Load {
 ///
 /// A cached picture is handed over before this returns: callers must not
 /// hold a borrow of view state that `done` takes.
+#[allow(clippy::too_many_arguments)]
 fn fetch(
     surface: &Surface,
     source: &ImageSource,
     want: Want,
     frames: Frames,
+    current_color: Option<nsh_core::Color>,
     priority: Priority,
     progress: Option<Progress>,
     done: Done,
@@ -461,7 +469,7 @@ fn fetch(
         declared: source.size,
         want,
         frames,
-        current_color: None,
+        current_color,
         priority,
         progress,
     };
@@ -525,6 +533,7 @@ pub(crate) fn load_bitmap(
         &source,
         want,
         Frames::First,
+        None,
         Priority::Normal,
         None,
         Box::new(done),
@@ -822,16 +831,17 @@ pub(crate) fn set(
         let image = s.image.get_or_insert_with(Box::default);
         let same_source = image.source.as_ref() == source;
         let same_placeholder = image.options.placeholder == options.placeholder;
+        let same_current_color = image.options.current_color == options.current_color;
         image.mode = mode;
         image.options = options.clone();
-        if same_source && same_placeholder {
+        if same_source && same_placeholder && same_current_color {
             drop(s);
             view.changed();
             // A new resize mode may show it larger.
             resized(surface, view);
             return;
         }
-        if !same_source {
+        if !same_source || !same_current_color {
             image.generation += 1;
             image.source = source.cloned();
             image.image = None;
@@ -911,7 +921,7 @@ pub(crate) fn set(
 /// Starts the loads `view` waits for: its source's, then its placeholder's
 /// (not needed when the source is in memory).
 fn start(surface: &Rc<Surface>, view: &NshView) {
-    let (generation, events, id, source, frame, mode) = {
+    let (generation, events, id, source, frame, mode, current_color) = {
         let s = view.state();
         let (events, id, frame) = (s.events, s.id, s.frame.size);
         let Some(image) = s.image.as_ref() else {
@@ -921,7 +931,15 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             .source
             .clone()
             .filter(|_| image.image.is_none() && image.load.is_none());
-        (image.generation, events, id, source, frame, image.mode)
+        (
+            image.generation,
+            events,
+            id,
+            source,
+            frame,
+            image.mode,
+            image.options.current_color,
+        )
     };
     let want = want(view, frame, mode);
     let weak = view.downgrade();
@@ -965,6 +983,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             &source,
             want,
             Frames::All,
+            current_color,
             Priority::Visible,
             progress,
             Box::new(done),
@@ -1028,6 +1047,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             &placeholder,
             want,
             Frames::All,
+            None,
             Priority::Visible,
             None,
             Box::new(done),
@@ -1060,7 +1080,7 @@ pub(crate) fn resized(surface: &Surface, view: &NshView) {
     let Some(frame) = target_size(view) else {
         return;
     };
-    let (generation, source, want) = {
+    let (generation, source, want, current_color) = {
         let s = view.state();
         let Some(image) = s.image.as_ref() else {
             return;
@@ -1080,7 +1100,12 @@ pub(crate) fn resized(surface: &Surface, view: &NshView) {
         if !needs_reload(longest, shown) {
             return;
         }
-        (image.generation, source.clone(), want)
+        (
+            image.generation,
+            source.clone(),
+            want,
+            image.options.current_color,
+        )
     };
     let weak = view.downgrade();
     let done = move |result: Result<(Picture, Lease), String>| {
@@ -1108,6 +1133,7 @@ pub(crate) fn resized(surface: &Surface, view: &NshView) {
         &source,
         want,
         Frames::All,
+        current_color,
         Priority::Visible,
         None,
         Box::new(done),

@@ -216,19 +216,28 @@ final class Images {
         final String key;
         final String uri;
         final int maxPx, coverWidth, coverHeight, blurPx;
+        final Integer currentColor;
         final List<Callback> waiters = new ArrayList<>();
         /** A pixel buffer's copy into a bitmap ({@link #copyPixels}); null for other images, which download. */
         Future<?> task;
         /** The copy's own native handle, released once: by the copy, or by a cancel that comes first. */
         final AtomicLong handle = new AtomicLong();
 
-        Inflight(String key, String uri, int maxPx, int coverWidth, int coverHeight, int blurPx) {
+        Inflight(
+                String key,
+                String uri,
+                int maxPx,
+                int coverWidth,
+                int coverHeight,
+                int blurPx,
+                Integer currentColor) {
             this.key = key;
             this.uri = uri;
             this.maxPx = maxPx;
             this.coverWidth = coverWidth;
             this.coverHeight = coverHeight;
             this.blurPx = blurPx;
+            this.currentColor = currentColor;
         }
     }
 
@@ -281,13 +290,31 @@ final class Images {
     static final int UNSIZED = -1;
 
     static String key(String uri, int maxPx, int coverWidth, int coverHeight, int blurPx) {
+        return key(uri, maxPx, coverWidth, coverHeight, blurPx, null);
+    }
+
+    static String key(
+            String uri, int maxPx, int coverWidth, int coverHeight, int blurPx, Integer currentColor) {
         String size = coverWidth > 0 ? maxPx + "c" + coverWidth + "x" + coverHeight : String.valueOf(maxPx);
-        return blurPx > 0 ? size + "@" + blurPx + "@" + uri : size + "@" + uri;
+        String prefix = blurPx > 0 ? size + "@" + blurPx + "@" : size + "@";
+        if (currentColor != null) {
+            prefix = prefix + "cc" + String.format(java.util.Locale.ROOT, "%08x", currentColor) + "@";
+        }
+        return prefix + uri;
     }
 
     /** The cache key of a load: a pixel buffer's bitmap is the same for every view size, so its key has none. */
-    private static String key(String uri, int maxPx, int coverWidth, int coverHeight, int blurPx, boolean pixels) {
-        return pixels ? key(uri, 0, 0, 0, blurPx) : key(uri, maxPx, coverWidth, coverHeight, blurPx);
+    private static String key(
+            String uri,
+            int maxPx,
+            int coverWidth,
+            int coverHeight,
+            int blurPx,
+            boolean pixels,
+            Integer currentColor) {
+        return pixels
+                ? key(uri, 0, 0, 0, blurPx, null)
+                : key(uri, maxPx, coverWidth, coverHeight, blurPx, currentColor);
     }
 
     /**
@@ -296,7 +323,7 @@ final class Images {
      * Animated images are not cached (each view plays its own).
      */
     Image request(String uri, int maxPx, int blurPx, Callback callback) {
-        return request(uri, maxPx, 0, 0, blurPx, false, callback);
+        return request(uri, maxPx, 0, 0, blurPx, false, null, callback);
     }
 
     /**
@@ -306,7 +333,23 @@ final class Images {
      * at their own size ({@link #pixelSample}), whatever the view's.
      */
     Image request(String uri, int maxPx, int coverWidth, int coverHeight, int blurPx, boolean pixels, Callback callback) {
-        String key = key(uri, maxPx, coverWidth, coverHeight, blurPx, pixels);
+        return request(uri, maxPx, coverWidth, coverHeight, blurPx, pixels, null, callback);
+    }
+
+    /**
+     * As {@link #request(String, int, int, int, int, boolean, Callback)}, supplying an optional inherited
+     * {@code currentColor} ({@code 0xAARRGGBB}) for {@code <Svg>} rasterization and cache keying.
+     */
+    Image request(
+            String uri,
+            int maxPx,
+            int coverWidth,
+            int coverHeight,
+            int blurPx,
+            boolean pixels,
+            Integer currentColor,
+            Callback callback) {
+        String key = key(uri, maxPx, coverWidth, coverHeight, blurPx, pixels, currentColor);
         Image cached = Native.cachedImage(key);
         if (cached != null) return cached;
         Inflight existing = inflight.get(key);
@@ -314,7 +357,7 @@ final class Images {
             existing.waiters.add(callback);
             return null;
         }
-        Inflight request = new Inflight(key, uri, maxPx, coverWidth, coverHeight, blurPx);
+        Inflight request = new Inflight(key, uri, maxPx, coverWidth, coverHeight, blurPx, currentColor);
         request.waiters.add(callback);
         inflight.put(key, request);
         if (pixels) copyPixels(request);
@@ -441,7 +484,7 @@ final class Images {
                     int[] size = new int[4];
                     boolean svg;
                     try {
-                        svg = Native.svg(bytes, -1, 0, size, new float[2]) != null;
+                        svg = Native.svg(bytes, -1, 0, false, 0, size, new float[2]) != null;
                     } catch (Throwable e) {
                         String error = String.valueOf(e);
                         main.post(() -> info.done(0, 0, error));
@@ -462,11 +505,12 @@ final class Images {
         int svgPx = unsized ? 0 : request.maxPx, blurPx = request.blurPx;
         int maxPx = unsized ? displayPx() : request.maxPx;
         int coverWidth = unsized ? 0 : request.coverWidth, coverHeight = unsized ? 0 : request.coverHeight;
+        Integer currentColor = request.currentColor;
         POOL.submit(() -> {
             Image image = null;
             String error = null;
             try {
-                image = maybeSvg(bytes) ? decodeSvg(bytes, svgPx, blurPx) : null;
+                image = maybeSvg(bytes) ? decodeSvg(bytes, svgPx, blurPx, currentColor) : null;
                 if (image == null && animated(bytes)) image = decodeAnimated(bytes, maxPx, coverWidth, coverHeight);
                 if (image == null) image = decode(bytes, maxPx, coverWidth, coverHeight, blurPx);
                 if (image == null) error = "cannot decode " + uri;
@@ -520,11 +564,18 @@ final class Images {
      * An SVG drawn for a view {@code maxPx} long, its shorter side that long (0: its intrinsic size at the display's
      * density); null if it is none.
      */
-    private static Image decodeSvg(byte[] bytes, int maxPx, int blurPx) {
+    private static Image decodeSvg(byte[] bytes, int maxPx, int blurPx, Integer currentColor) {
         int[] size = new int[4];
         float density = android.content.res.Resources.getSystem().getDisplayMetrics().density;
         float[] intrinsic = new float[2];
-        byte[] pixels = Native.svg(bytes, maxPx, density, size, intrinsic);
+        byte[] pixels = Native.svg(
+                bytes,
+                maxPx,
+                density,
+                currentColor != null,
+                currentColor != null ? currentColor : 0,
+                size,
+                intrinsic);
         if (pixels == null) return null;
         Bitmap bitmap = bitmapFromRgba(pixels, size[0], size[1]);
         if (blurPx > 0) bitmap = Blur.blurred(bitmap, blurPx);
@@ -704,7 +755,7 @@ final class Images {
 
     /** `callback` no longer wants `uri`; cancels the load if nobody does. */
     void cancel(String uri, int maxPx, int blurPx, Callback callback) {
-        cancel(uri, maxPx, 0, 0, blurPx, false, callback);
+        cancel(uri, maxPx, 0, 0, blurPx, false, null, callback);
     }
 
     /**
@@ -712,7 +763,23 @@ final class Images {
      * ({@code pixels}), as {@link #request(String, int, int, int, int, boolean, Callback)} was.
      */
     void cancel(String uri, int maxPx, int coverWidth, int coverHeight, int blurPx, boolean pixels, Callback callback) {
-        String key = key(uri, maxPx, coverWidth, coverHeight, blurPx, pixels);
+        cancel(uri, maxPx, coverWidth, coverHeight, blurPx, pixels, null, callback);
+    }
+
+    /**
+     * As {@link #cancel(String, int, int, int, int, boolean, Callback)}, including the {@code currentColor} passed to
+     * {@link #request(String, int, int, int, int, boolean, Integer, Callback)}.
+     */
+    void cancel(
+            String uri,
+            int maxPx,
+            int coverWidth,
+            int coverHeight,
+            int blurPx,
+            boolean pixels,
+            Integer currentColor,
+            Callback callback) {
+        String key = key(uri, maxPx, coverWidth, coverHeight, blurPx, pixels, currentColor);
         Inflight request = inflight.get(key);
         if (request == null) return;
         request.waiters.remove(callback);

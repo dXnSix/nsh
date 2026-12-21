@@ -262,6 +262,152 @@ fn svg_raster_scaled() {
 }
 
 #[test]
+fn svg_raster_with_color_tints_current_color_and_preserves_none() {
+    use crate::style::Color;
+
+    let doc = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10" viewBox="0 0 20 10"><rect width="20" height="10" fill="currentColor"/></svg>"#;
+    let red = Color::from_srgb_u32(0xff00_00ff);
+    let blue = Color::from_srgb_u32(0x0000_ffff);
+
+    // `None` preserves default rendering without regression across all helpers.
+    assert_eq!(
+        rasterize_with_color(doc, 20, None).unwrap(),
+        rasterize(doc, 20).unwrap()
+    );
+    assert_eq!(
+        rasterize_scaled_with_color(doc, 2.0, None).unwrap(),
+        rasterize_scaled(doc, 2.0).unwrap()
+    );
+    assert_eq!(
+        rasterize_covering_with_color(doc, 20, None).unwrap(),
+        rasterize_covering(doc, 20).unwrap()
+    );
+    assert_eq!(
+        pixel(&rasterize_with_color(doc, 20, None).unwrap(), 10, 5),
+        [0, 0, 0, 255]
+    );
+
+    // Distinct `current_color` values produce distinct tinted RGBA pixels.
+    let r_fit = rasterize_with_color(doc, 20, Some(red)).unwrap();
+    let b_fit = rasterize_with_color(doc, 20, Some(blue)).unwrap();
+    assert_eq!((r_fit.width, r_fit.height), (20, 10));
+    assert_eq!(pixel(&r_fit, 10, 5), [255, 0, 0, 255]);
+    assert_eq!(pixel(&b_fit, 10, 5), [0, 0, 255, 255]);
+    assert_ne!(r_fit.pixels, b_fit.pixels);
+
+    let r_scaled = rasterize_scaled_with_color(doc, 2.0, Some(red)).unwrap();
+    let b_scaled = rasterize_scaled_with_color(doc, 2.0, Some(blue)).unwrap();
+    assert_eq!((r_scaled.width, r_scaled.height), (40, 20));
+    assert_eq!(pixel(&r_scaled, 20, 10), [255, 0, 0, 255]);
+    assert_eq!(pixel(&b_scaled, 20, 10), [0, 0, 255, 255]);
+    assert_ne!(r_scaled.pixels, b_scaled.pixels);
+
+    let r_cover = rasterize_covering_with_color(doc, 20, Some(red)).unwrap();
+    let b_cover = rasterize_covering_with_color(doc, 20, Some(blue)).unwrap();
+    assert_eq!((r_cover.width, r_cover.height), (40, 20));
+    assert_eq!(pixel(&r_cover, 20, 10), [255, 0, 0, 255]);
+    assert_eq!(pixel(&b_cover, 20, 10), [0, 0, 255, 255]);
+    assert_ne!(r_cover.pixels, b_cover.pixels);
+
+    // An explicit `color` attribute on the root `<svg>` takes precedence.
+    let explicit = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" color="#00ff00"><rect width="10" height="10" fill="currentColor"/></svg>"##;
+    assert_eq!(
+        pixel(
+            &rasterize_scaled_with_color(explicit, 1.0, Some(red)).unwrap(),
+            5,
+            5
+        ),
+        [0, 255, 0, 255]
+    );
+    assert_eq!(
+        pixel(
+            &rasterize_covering_with_color(explicit, 10, Some(blue)).unwrap(),
+            5,
+            5
+        ),
+        [0, 255, 0, 255]
+    );
+}
+
+#[test]
+fn svg_raster_image_cache_keys_separate_current_color() {
+    use std::sync::{Arc, mpsc};
+
+    use crate::{
+        ImageData,
+        image::{
+            Budget, Frames, Images, Natural, Request, Target, Want,
+            loader::{Context, Location, Priority},
+        },
+        style::Color,
+    };
+
+    let doc: &'static [u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10"><rect width="10" height="10" fill="currentColor"/></svg>"#;
+    let uri: Arc<str> = Arc::from("memory://current-color-cache-key.svg");
+    let data = ImageData::new(doc.to_vec());
+    let budget = Budget::new(1 << 20);
+    let images = Images::new(&budget, |bytes: &ImageData, target: &Target| {
+        let raster = rasterize_with_color(bytes, target.longest.max(1), target.current_color)
+            .map_err(|e| e.to_string())?;
+        let cost = raster.pixels.len();
+        let natural = Natural::Vector(raster.size);
+        Ok((raster, natural, cost))
+    });
+
+    let make_request = |current_color: Option<Color>| Request {
+        location: Location::Memory(uri.clone(), data.clone()),
+        context: Context::default(),
+        declared: None,
+        want: Want::natural(1.0),
+        frames: Frames::First,
+        current_color,
+        priority: Priority::Visible,
+        progress: None,
+    };
+
+    let red = Some(Color::from_srgb_u32(0xff00_00ff));
+    let blue = Some(Color::from_srgb_u32(0x0000_ffff));
+    let req_none = make_request(None);
+    let req_red = make_request(red);
+    let req_blue = make_request(blue);
+
+    let natural = Natural::Vector(pt(10.0, 10.0));
+    let key_none = images.key_of(&req_none, natural);
+    let key_red = images.key_of(&req_red, natural);
+    let key_blue = images.key_of(&req_blue, natural);
+    assert_ne!(key_none, key_red);
+    assert_ne!(key_red, key_blue);
+    assert_ne!(key_none, key_blue);
+
+    let load = |req: Request| {
+        let (tx, rx) = mpsc::channel();
+        let _ticket = images.load(
+            req,
+            Box::new(move |res| {
+                let _ = tx.send(res);
+            }),
+        );
+        rx.recv().unwrap().unwrap()
+    };
+
+    let (dec_none, _lease_none) = load(req_none.clone());
+    let (dec_red, _lease_red) = load(req_red.clone());
+    let (dec_blue, _lease_blue) = load(req_blue.clone());
+
+    assert_eq!(pixel(&dec_none.value, 5, 5), [0, 0, 0, 255]);
+    assert_eq!(pixel(&dec_red.value, 5, 5), [255, 0, 0, 255]);
+    assert_eq!(pixel(&dec_blue.value, 5, 5), [0, 0, 255, 255]);
+
+    // Subsequent cache lookups return the matching tinted raster for each color.
+    let (hit_none, _) = images.cached(&req_none).expect("none cached");
+    let (hit_red, _) = images.cached(&req_red).expect("red cached");
+    let (hit_blue, _) = images.cached(&req_blue).expect("blue cached");
+    assert_eq!(pixel(&hit_none.value, 5, 5), [0, 0, 0, 255]);
+    assert_eq!(pixel(&hit_red.value, 5, 5), [255, 0, 0, 255]);
+    assert_eq!(pixel(&hit_blue.value, 5, 5), [0, 0, 255, 255]);
+}
+
+#[test]
 fn svg_raster_oversampled() {
     let icon = rasterize_oversampled(ICON).unwrap();
     assert_eq!((icon.width, icon.height), (96, 96));

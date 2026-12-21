@@ -80,7 +80,25 @@ pub fn rasterize_covering(_bytes: &[u8], _px: u32) -> Result<Raster, Error> {
 }
 
 /// Always [`Error::Unsupported`].
+pub fn rasterize_covering_with_color(
+    _bytes: &[u8],
+    _px: u32,
+    _current_color: Option<crate::style::Color>,
+) -> Result<Raster, Error> {
+    Err(Error::Unsupported)
+}
+
+/// Always [`Error::Unsupported`].
 pub fn rasterize_scaled(_bytes: &[u8], _scale: f32) -> Result<Raster, Error> {
+    Err(Error::Unsupported)
+}
+
+/// Always [`Error::Unsupported`].
+pub fn rasterize_scaled_with_color(
+    _bytes: &[u8],
+    _scale: f32,
+    _current_color: Option<crate::style::Color>,
+) -> Result<Raster, Error> {
     Err(Error::Unsupported)
 }
 
