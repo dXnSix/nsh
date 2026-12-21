@@ -1408,8 +1408,18 @@ pub fn rasterize_with_color(
 /// that, so the raster is never enlarged, in any resize mode (`cover`
 /// included).
 pub fn rasterize_covering(bytes: &[u8], px: u32) -> Result<Raster, Error> {
+    rasterize_covering_with_color(bytes, px, None)
+}
+
+/// Like [`rasterize_covering`], supplying an inherited CSS `currentColor` when
+/// the root `<svg>` element does not declare its own `color` attribute.
+pub fn rasterize_covering_with_color(
+    bytes: &[u8],
+    px: u32,
+    current_color: Option<crate::style::Color>,
+) -> Result<Raster, Error> {
     guarded(|| {
-        let tree = parse(bytes)?;
+        let tree = parse_with_color(bytes, current_color)?;
         let size = tree.size();
         let (long, short) = (
             size.width().max(size.height()),
@@ -1423,8 +1433,18 @@ pub fn rasterize_covering(bytes: &[u8], px: u32) -> Result<Raster, Error> {
 /// display's scale factor; within [`MAX_SIDE`] and [`MAX_PIXELS`]): the
 /// raster of an image shown at its natural size.
 pub fn rasterize_scaled(bytes: &[u8], scale: f32) -> Result<Raster, Error> {
+    rasterize_scaled_with_color(bytes, scale, None)
+}
+
+/// Like [`rasterize_scaled`], supplying an inherited CSS `currentColor` when
+/// the root `<svg>` element does not declare its own `color` attribute.
+pub fn rasterize_scaled_with_color(
+    bytes: &[u8],
+    scale: f32,
+    current_color: Option<crate::style::Color>,
+) -> Result<Raster, Error> {
     guarded(|| {
-        let tree = parse(bytes)?;
+        let tree = parse_with_color(bytes, current_color)?;
         let size = tree.size();
         draw(&tree, size.width().max(size.height()) * scale, MAX_SIDE)
     })

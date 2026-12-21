@@ -607,7 +607,13 @@ final class SystemMenus {
         byte[] pixels;
         try {
             float density = android.content.res.Resources.getSystem().getDisplayMetrics().density;
-            pixels = Native.svg(svg.getBytes(java.nio.charset.StandardCharsets.UTF_8), px, density, size,
+            pixels = Native.svg(
+                    svg.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    px,
+                    density,
+                    false,
+                    0,
+                    size,
                     new float[2]);
         } catch (RuntimeException | LinkageError e) {
             return null;

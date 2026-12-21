@@ -304,7 +304,9 @@ shader::ShaderLayer.render_scale                                 # a fraction of
 shader::ShaderLayer::with_render_scale(scale)                    # a fraction of the device's pixels per point, a ratio
 ops::Prop::ShaderRenderScale.0                                   # a fraction of the device's pixels per point, a ratio
 svg::rasterize_scaled(scale)                                     # a scale factor (device pixels per point)
+svg::rasterize_scaled_with_color(scale)                          # a scale factor (device pixels per point)
 svg_off::rasterize_scaled(_scale)                                # a scale factor (device pixels per point); the no-`svg` stub
+svg_off::rasterize_scaled_with_color(_scale)                     # a scale factor (device pixels per point); the no-`svg` stub
 text::ResolvedTextStyle.line_height_multiple                     # a multiple of the font's line height
 time::Clock::unix_ms ->                                          # time (milliseconds since the epoch: `Date.now()`)
 time::unix_ms ->                                                 # time

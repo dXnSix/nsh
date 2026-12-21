@@ -318,6 +318,8 @@ pub(crate) fn encode(
                 e.int(pixel_flags);
                 // `imageRendering: "pixelated"`.
                 e.bool(options.rendering.is_pixelated());
+                // Inherited CSS `currentColor` for `<Svg>` rasterization.
+                opt_color(&mut e, options.current_color);
             }
             MountItem::ScrollConfig {
                 id,

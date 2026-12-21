@@ -122,12 +122,20 @@ final class Native {
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long
-     * (0: its intrinsic size, {@code density} pixels per point), as premultiplied RGBA, setting {@code size} to the
+     * (0: its intrinsic size, {@code density} pixels per point), optionally applying an inherited {@code currentColor}
+     * ({@code 0xAARRGGBB} when {@code hasCurrentColor} is true), as premultiplied RGBA, setting {@code size} to the
      * raster's width and height and the SVG's intrinsic size in whole points; {@code maxPx} below 0 only measures (an
      * empty array). {@code intrinsic} receives its unrounded width and height in points. Null when the bytes are
      * not a valid SVG. Any thread.
      */
-    static native byte[] svg(byte[] bytes, int maxPx, float density, int[] size, float[] intrinsic);
+    static native byte[] svg(
+            byte[] bytes,
+            int maxPx,
+            float density,
+            boolean hasCurrentColor,
+            int currentColor,
+            int[] size,
+            float[] intrinsic);
 
     /**
      * Fits each SVG in a square of {@code size} physical pixels. Each entry is premultiplied RGBA,

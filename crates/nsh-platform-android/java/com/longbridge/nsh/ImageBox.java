@@ -151,6 +151,8 @@ final class ImageBox extends View implements Node {
     String placeholderUri;
     int blurPx;
     int fadeMs = -1;
+    /** Inherited CSS {@code currentColor} ({@code 0xAARRGGBB}) for {@code <Svg>} rasterization, or null. */
+    Integer currentColor;
     /** Size the pending placeholder load decodes at, as {@link #requestedPx}. */
     int placeholderPx;
     /** The cover box the pending placeholder load decodes for, as {@link #coverWidth}. */
