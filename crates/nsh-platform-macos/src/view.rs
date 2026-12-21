@@ -544,8 +544,8 @@ fn rects_overlap(a: CGRect, b: CGRect) -> bool {
         && b.origin.y < a.origin.y + a.size.height
 }
 
-#[cfg(feature = "dev")]
 /// Resolved design-mode live viewport target for macOS `CALayer` sharpening.
+#[cfg(feature = "dev")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum MacDesignViewport {
     /// Sharpen every content/overlay layer across the subtree to `scale`,
@@ -556,6 +556,7 @@ pub(crate) enum MacDesignViewport {
     Cropped { rect: CGRect, scale: CGFloat },
 }
 
+#[cfg(feature = "dev")]
 impl NshView {
     /// Temporarily raises `contentsScale` and redraws content/overlay layers
     /// intersecting `root_rect` (in `root_layer`'s coordinates) to `scale` for
