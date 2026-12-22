@@ -4333,6 +4333,14 @@ pub trait Styled: Sized {
                         PropertyValue::FontFamily(Some(crate::FontFamily::new(family.trim()))),
                     );
                 }
+                if let Some(features) = t.font_feature_settings
+                    && let Some(parsed) = crate::FontFeatureSettings::parse(features.trim())
+                {
+                    s.value(
+                        StyleKey::FontFeatureSettings,
+                        PropertyValue::FontFeatureSettings(Some(parsed)),
+                    );
+                }
             });
         self
     }

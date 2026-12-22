@@ -230,6 +230,12 @@ pub(crate) enum Cursor {
     Crosshair,
     /// Four arrows.
     Move,
+    /// Open palm hand (`cursor: grab`).
+    Grab,
+    /// Closed grabbing fist (`cursor: grabbing`).
+    Grabbing,
+    /// Dual-arrow duplicate pointer (`cursor: copy`).
+    Copy,
     /// Not allowed.
     NotAllowed,
     /// Resize left and right.
@@ -730,10 +736,9 @@ fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::Help => Cursor::Help,
         C::Crosshair => Cursor::Crosshair,
         C::Move => Cursor::Move,
-        // Windows has no grab cursors: the hand offers to take, the four
-        // arrows show it is being moved.
-        C::Grab => Cursor::Hand,
-        C::Grabbing => Cursor::Move,
+        C::Grab => Cursor::Grab,
+        C::Grabbing => Cursor::Grabbing,
+        C::Copy => Cursor::Copy,
         C::NotAllowed => Cursor::NotAllowed,
         // Nor zoom cursors.
         C::ZoomIn | C::ZoomOut => Cursor::Crosshair,
@@ -4413,6 +4418,9 @@ mod tests {
         assert_eq!(css_cursor(C::Auto), None);
         assert_eq!(css_cursor(C::Default), Some(Cursor::Arrow));
         assert_eq!(css_cursor(C::Pointer), Some(Cursor::Hand));
+        assert_eq!(css_cursor(C::Grab), Some(Cursor::Grab));
+        assert_eq!(css_cursor(C::Grabbing), Some(Cursor::Grabbing));
+        assert_eq!(css_cursor(C::Copy), Some(Cursor::Copy));
         assert_eq!(css_cursor(C::NotAllowed), Some(Cursor::NotAllowed));
         assert_eq!(css_cursor(C::None), Some(Cursor::Hidden));
         assert_eq!(css_cursor(C::NwseResize), Some(Cursor::ResizeNwse));

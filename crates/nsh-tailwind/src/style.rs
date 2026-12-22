@@ -2832,7 +2832,16 @@ pub struct StyleType {
 /// The style properties the JS bridge decodes itself (objects and lists,
 /// `crates/nsh-js/src/protocol.rs`), for the TypeScript declarations.
 #[doc(hidden)]
-pub const OBJECT_STYLE_TYPES: &[StyleType] = &[];
+pub const OBJECT_STYLE_TYPES: &[StyleType] = if crate::DECLARATIONS {
+    &[StyleType {
+        name: "typography",
+        group: StyleGroup::Text,
+        ts: "string | { fontFamily?: string; fontSize?: number; fontWeight?: \"normal\" | \"bold\" | number | `${number}`; lineHeight?: number | `${number}px` | `${number}pt` | `${number}rem` | `${number}%` | `${number}em` | `${number}` | \"normal\"; letterSpacing?: number; fontFeatureSettings?: string }",
+        doc: Some("A composite typography token path (resolved reactively against the active theme and `<ThemeScope>`) or resolved typography object; explicit sibling text style keys override its fields."),
+    }]
+} else {
+    &[]
+};
 
 macro_rules! style_keys {
     ($($key:ident = $name:literal: $group:ident $ts:literal $($doc:literal)?),* $(,)?) => {
@@ -3013,7 +3022,7 @@ style_keys! {
     Color = "color": Text "ColorValue | AnimatedNode",
     FontSize = "fontSize": Text "number | `${number}em` | `${number}%`" "Points, or relative to the inherited font size as CSS's `em` and percentages (`\"0.875em\"`, `\"87.5%\"`), so a span scales with its paragraph.",
     FontWeight = "fontWeight": Text "\"normal\" | \"bold\" | number | `${number}`" "`\"normal\"` (400), `\"bold\"` (700) or 100–900.",
-    LineHeight = "lineHeight": Text "number",
+    LineHeight = "lineHeight": Text "number | `${number}px` | `${number}pt` | `${number}rem` | `${number}%` | `${number}em` | `${number}` | \"normal\"" "Points (`20`, `\"20px\"`, `\"1.25rem\"`), a unitless multiple (`\"1.5\"`), an em/percentage multiple (`\"1.5em\"`, `\"150%\"`), or `\"normal\"`.",
     FontFamily = "fontFamily": Text "string" "A system family or the name an imported font (`import Inter from \"./Inter.ttf\"`) evaluates to, or a list of them as CSS writes it, most preferred first (`\"Brand, 'Noto Sans SC', sans-serif\"`): characters the first lacks come from the next that has them.",
     FontStyle = "fontStyle": Text "\"normal\" | \"italic\"",
     LetterSpacing = "letterSpacing": Text "number",
@@ -3393,6 +3402,13 @@ pub enum StyleDecl {
     /// outline whose width the style sets. Applied before the classes, as
     /// [`StyleDecl::Default`].
     CurrentColor(StyleKey),
+    /// A composite typography value applied as inline defaults before explicit
+    /// sibling `StyleDecl::Set` declarations in the same [`StylePatch`].
+    Typography(Box<crate::theme_values::Typography>),
+    /// A composite typography design token path resolved reactively against
+    /// the node's active token scope (surface or `<ThemeScope>`) before
+    /// explicit sibling `StyleDecl::Set` declarations in the same [`StylePatch`].
+    TypographyToken(Arc<str>),
 }
 
 impl StyleDecl {
@@ -3426,7 +3442,10 @@ impl StyleDecl {
                 style.animated.push((*prop, *node));
                 Ok(())
             }
-            StyleDecl::Default(..) | StyleDecl::CurrentColor(_) => Ok(()),
+            StyleDecl::Default(..)
+            | StyleDecl::CurrentColor(_)
+            | StyleDecl::Typography(..)
+            | StyleDecl::TypographyToken(..) => Ok(()),
         }
     }
 }
@@ -3577,6 +3596,41 @@ impl StylePatch {
             .any(|d| matches!(d, StyleDecl::Set(k, _) if *k == key))
     }
 
+    /// Records a resolved composite typography value on this patch and applies
+    /// its fields to `style` beneath any explicit sibling declarations already
+    /// set in this patch.
+    pub fn push_typography(&mut self, style: &mut Style, typography: crate::theme_values::Typography) {
+        style.apply_typography(&typography);
+        // Re-apply explicit declarations already recorded so sibling keys
+        // override composite typography regardless of object key order.
+        for decl in &self.decls {
+            let _ = decl.apply(style);
+        }
+        self.decls.push(StyleDecl::Typography(Box::new(typography)));
+    }
+
+    /// Records a reactive composite typography token path on this patch
+    /// (resolved in `nsh-core` against the active surface or `<ThemeScope>` tokens).
+    pub fn push_typography_token(&mut self, token_path: impl Into<Arc<str>>) {
+        self.decls
+            .push(StyleDecl::TypographyToken(token_path.into()));
+    }
+
+    /// Whether any declaration in this patch references a runtime typography token path.
+    pub fn has_typography_tokens(&self) -> bool {
+        self.decls
+            .iter()
+            .any(|d| matches!(d, StyleDecl::TypographyToken(_)))
+    }
+
+    /// Names of any runtime typography tokens referenced by this patch.
+    pub fn typography_tokens(&self) -> impl Iterator<Item = &str> {
+        self.decls.iter().filter_map(|d| match d {
+            StyleDecl::TypographyToken(name) => Some(name.as_ref()),
+            _ => None,
+        })
+    }
+
     /// Applies every declaration to `style`, in order, resolving `rem`
     /// lengths against [`REM_SIZE`].
     pub fn apply(&self, style: &mut Style) {
@@ -3586,6 +3640,29 @@ impl StylePatch {
     /// Applies every declaration to `style`, in order, resolving `rem`
     /// lengths against `rem`.
     pub fn apply_with_rem(&self, style: &mut Style, rem: Points) {
+        self.apply_with_rem_and_tokens(style, rem, None);
+    }
+
+    /// Applies every declaration to `style`, resolving composite typography
+    /// tokens against `tokens` first (so explicit sibling keys in this patch
+    /// override them regardless of key order) and `rem` lengths against `rem`.
+    pub fn apply_with_rem_and_tokens(
+        &self,
+        style: &mut Style,
+        rem: Points,
+        tokens: Option<&crate::tailwind::ClassTokens>,
+    ) {
+        for decl in &self.decls {
+            match decl {
+                StyleDecl::Typography(typo) => style.apply_typography(typo),
+                StyleDecl::TypographyToken(name) => {
+                    if let Some(typo) = tokens.and_then(|t| t.typography(name)) {
+                        style.apply_typography(typo);
+                    }
+                }
+                _ => {}
+            }
+        }
         for decl in &self.decls {
             // Declarations were checked when they were recorded.
             let _ = decl.apply_with_rem(style, rem);
@@ -4968,30 +5045,91 @@ fn font_size(value: StyleValue<'_>) -> Result<(Option<Points>, Option<f32>), Sty
 
 fn line_height(value: StyleValue<'_>) -> Result<LineHeight, StyleError> {
     Ok(match value {
-        StyleValue::Null | StyleValue::Str("normal") => LineHeight::Normal,
-        StyleValue::Number(n) => LineHeight::Points(px(n)),
-        StyleValue::Str(s) if s.ends_with("px") || s.ends_with("pt") || s.ends_with("rem") => {
-            LineHeight::Points(px(css::length(s).ok_or(StyleError::InvalidValue)?))
-        }
-        StyleValue::Str(s) if s.ends_with('%') || s.ends_with("em") => {
-            let n = if let Some(n) = s.strip_suffix('%') {
-                css::number(n).map(|n| n / 100.0)
-            } else {
-                css::number(s.strip_suffix("em").unwrap_or(s))
+        StyleValue::Null => LineHeight::Normal,
+        StyleValue::Number(n) => {
+            if !n.is_finite() || n < 0.0 {
+                return Err(StyleError::InvalidValue);
             }
-            .filter(|n| *n >= 0.0)
-            .ok_or(StyleError::InvalidValue)?;
-            LineHeight::Em(n)
+            LineHeight::Points(px(n))
         }
-        StyleValue::Str(s) => LineHeight::Multiple(
-            css::number(s)
+        StyleValue::Str(raw) => {
+            let s = raw.trim();
+            if s == "normal" {
+                LineHeight::Normal
+            } else if s.ends_with("px") || s.ends_with("pt") || s.ends_with("rem") {
+                LineHeight::Points(px(css::length(s).ok_or(StyleError::InvalidValue)?))
+            } else if s.ends_with('%') || s.ends_with("em") {
+                let n = if let Some(n) = s.strip_suffix('%') {
+                    css::number(n).map(|n| n / 100.0)
+                } else {
+                    css::number(s.strip_suffix("em").unwrap_or(s))
+                }
                 .filter(|n| *n >= 0.0)
-                .ok_or(StyleError::InvalidValue)?,
-        ),
+                .ok_or(StyleError::InvalidValue)?;
+                LineHeight::Em(n)
+            } else {
+                LineHeight::Multiple(
+                    css::number(s)
+                        .filter(|n| *n >= 0.0)
+                        .ok_or(StyleError::InvalidValue)?,
+                )
+            }
+        }
     })
 }
 
+/// Parses a `lineHeight` inside a composite `typography` object (DTCG/CSS
+/// convention: a bare number is a unitless multiplier, while `"20px"` /
+/// `"1.25rem"` is a length in points and `"1.5"` is a unitless multiplier).
+pub fn typography_line_height(value: StyleValue<'_>) -> Result<LineHeight, StyleError> {
+    match value {
+        StyleValue::Number(n) => {
+            if !n.is_finite() || n < 0.0 {
+                return Err(StyleError::InvalidValue);
+            }
+            Ok(LineHeight::Multiple(n))
+        }
+        other => line_height(other),
+    }
+}
+
 impl Style {
+    /// Applies every set field of a composite [`crate::theme_values::Typography`]
+    /// onto `self.text`.
+    pub fn apply_typography(&mut self, typography: &crate::theme_values::Typography) {
+        if typography.size.0 > 0.0 {
+            let _ = self.apply_value(
+                StyleKey::FontSize,
+                &PropertyValue::FontSize(Some(typography.size), None),
+            );
+        }
+        if let Some(height) = typography.line_height {
+            let _ = self.apply_value(StyleKey::LineHeight, &PropertyValue::LineHeight(height));
+        }
+        if let Some(spacing) = typography.letter_spacing {
+            let _ = self.apply_value(
+                StyleKey::LetterSpacing,
+                &PropertyValue::LetterSpacing(Some(spacing), None),
+            );
+        }
+        if let Some(weight) = typography.font_weight
+            && let Ok(parsed) = StyleKey::FontWeight.number_value(weight)
+        {
+            let _ = self.apply_value(StyleKey::FontWeight, &parsed);
+        }
+        if let Some(family) = &typography.font_family
+            && let Ok(parsed) = StyleKey::FontFamily.parse_value(StyleValue::Str(family))
+        {
+            let _ = self.apply_value(StyleKey::FontFamily, &parsed);
+        }
+        if let Some(features) = &typography.font_feature_settings
+            && let Ok(parsed) =
+                StyleKey::FontFeatureSettings.parse_value(StyleValue::Str(features))
+        {
+            let _ = self.apply_value(StyleKey::FontFeatureSettings, &parsed);
+        }
+    }
+
     /// Gives the shadow layers a style wrote without a color the node's
     /// text color, `current` (CSS's `currentColor`).
     #[doc(hidden)]
@@ -6317,6 +6455,55 @@ mod tests {
                 s.text.line_height_em
             ),
             (None, None, None)
+        );
+    }
+
+    #[test]
+    fn typography_line_height_and_patch_override_order() {
+        use crate::theme_values::Typography;
+
+        assert_eq!(
+            typography_line_height(StyleValue::Number(1.5)),
+            Ok(LineHeight::Multiple(1.5))
+        );
+        assert_eq!(
+            typography_line_height(StyleValue::Str("1.5")),
+            Ok(LineHeight::Multiple(1.5))
+        );
+        assert_eq!(
+            typography_line_height(StyleValue::Str("20px")),
+            Ok(LineHeight::Points(px(20.0)))
+        );
+
+        let mut style = Style::default();
+        let mut patch = StylePatch::default();
+        // Explicit sibling key BEFORE `typography` still wins over composite defaults.
+        patch
+            .set(&mut style, "fontWeight", StyleValue::Number(700.0))
+            .unwrap();
+        let typo = Typography::new(px(14.0))
+            .with_font_weight(500.0)
+            .with_line_height(LineHeight::Multiple(1.5))
+            .with_font_feature_settings("'ss11' 1, 'liga' 0");
+        patch.push_typography(&mut style, typo);
+
+        assert_eq!(style.text.font_size, Some(px(14.0)));
+        assert_eq!(style.text.font_weight, Some(700));
+        assert_eq!(style.text.line_height_multiple, Some(1.5));
+        assert_eq!(
+            style.text.font_feature_settings,
+            FontFeatureSettings::parse("'ss11' 1, 'liga' 0")
+        );
+
+        // Replaying the patch onto a fresh Style produces the same precedence.
+        let mut replayed = Style::default();
+        patch.apply(&mut replayed);
+        assert_eq!(replayed.text.font_size, Some(px(14.0)));
+        assert_eq!(replayed.text.font_weight, Some(700));
+        assert_eq!(replayed.text.line_height_multiple, Some(1.5));
+        assert_eq!(
+            replayed.text.font_feature_settings,
+            FontFeatureSettings::parse("'ss11' 1, 'liga' 0")
         );
     }
 

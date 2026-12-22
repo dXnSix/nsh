@@ -282,6 +282,9 @@ fn targets(decls: &[Decl]) -> Vec<ClassTarget> {
                 | StyleDecl::CurrentColor(key) => ClassTarget::Style(*key),
                 StyleDecl::SetTransform(..) | StyleDecl::Transform(..) => ClassTarget::Transform,
                 StyleDecl::Animated(..) => ClassTarget::Part("Animated".to_owned()),
+                StyleDecl::Typography(..) | StyleDecl::TypographyToken(..) => {
+                    ClassTarget::Part("Typography".to_owned())
+                }
             },
             Decl::Part(part) => ClassTarget::Part(part_name(part)),
             Decl::AdaptivePart(pair) => ClassTarget::Part(part_name(&pair[0])),

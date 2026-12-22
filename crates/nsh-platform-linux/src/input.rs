@@ -587,6 +587,7 @@ fn cursor_name(cursor: Cursor) -> Option<&'static str> {
         Cursor::Move => "move",
         Cursor::Grab => "grab",
         Cursor::Grabbing => "grabbing",
+        Cursor::Copy => "copy",
         Cursor::NotAllowed => "not-allowed",
         Cursor::ZoomIn => "zoom-in",
         Cursor::ZoomOut => "zoom-out",
@@ -664,10 +665,112 @@ fn shows_ibeam_state(view: &NshView, s: &crate::view::ViewState) -> bool {
                 && !crate::selectable_view::cursor_above(view)))
 }
 
+fn copy_cursor() -> gdk::Cursor {
+    thread_local! {
+        static COPY: gdk::Cursor = {
+            const SIDE: u32 = 32;
+            let rgba = rasterize_copy_cursor_rgba(SIDE);
+            let bytes = glib::Bytes::from_owned(rgba);
+            let texture = gdk::MemoryTexture::new(
+                SIDE as i32,
+                SIDE as i32,
+                gdk::MemoryFormat::R8g8b8a8,
+                &bytes,
+                (SIDE * 4) as usize,
+            );
+            let fallback = gdk::Cursor::from_name("copy", None);
+            gdk::Cursor::from_texture(&texture, 3, 2, fallback.as_ref())
+        };
+    }
+    COPY.with(Clone::clone)
+}
+
+fn rasterize_copy_cursor_rgba(side: u32) -> Vec<u8> {
+    const PRIMARY: [(f32, f32); 4] = [(3.0, 2.0), (3.0, 17.5), (6.8, 13.8), (13.8, 13.8)];
+    const SECONDARY: [(f32, f32); 4] = [(9.5, 7.5), (9.5, 23.0), (13.3, 19.3), (20.3, 19.3)];
+    const BORDER: f32 = 1.35;
+    fn sdf_poly(verts: &[(f32, f32)], px: f32, py: f32) -> f32 {
+        let n = verts.len();
+        let mut min_d2 = f32::INFINITY;
+        let mut inside = false;
+        let mut j = n - 1;
+        for i in 0..n {
+            let (xi, yi) = verts[i];
+            let (xj, yj) = verts[j];
+            let (ex, ey) = (xj - xi, yj - yi);
+            let (wx, wy) = (px - xi, py - yi);
+            let denom = ex * ex + ey * ey;
+            let t = if denom > 0.0 {
+                ((wx * ex + wy * ey) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let (dx, dy) = (wx - ex * t, wy - ey * t);
+            min_d2 = min_d2.min(dx * dx + dy * dy);
+            if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi) {
+                inside = !inside;
+            }
+            j = i;
+        }
+        let d = min_d2.sqrt();
+        if inside { -d } else { d }
+    }
+    let mut out = vec![0u8; (side * side * 4) as usize];
+    const SAMPLES: usize = 2;
+    const INV: f32 = 1.0 / ((SAMPLES * SAMPLES) as f32);
+    for py in 0..side {
+        for px in 0..side {
+            let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for sy in 0..SAMPLES {
+                let y = ((py as f32 + (sy as f32 + 0.5) / SAMPLES as f32) / side as f32) * 32.0;
+                for sx in 0..SAMPLES {
+                    let x = ((px as f32 + (sx as f32 + 0.5) / SAMPLES as f32) / side as f32) * 32.0;
+                    let dp = sdf_poly(&PRIMARY, x, y);
+                    let (sr, sg, sb, sa) = if dp <= 0.0 {
+                        (0.07, 0.07, 0.07, 1.0)
+                    } else if dp <= BORDER {
+                        (1.0, 1.0, 1.0, 1.0)
+                    } else {
+                        let ds = sdf_poly(&SECONDARY, x, y);
+                        if ds <= 0.0 {
+                            (1.0, 1.0, 1.0, 1.0)
+                        } else if ds <= BORDER {
+                            (0.07, 0.07, 0.07, 1.0)
+                        } else {
+                            (0.0, 0.0, 0.0, 0.0)
+                        }
+                    };
+                    r += sr * sa;
+                    g += sg * sa;
+                    b += sb * sa;
+                    a += sa;
+                }
+            }
+            let alpha = (a * INV).clamp(0.0, 1.0);
+            if alpha > 1e-4 {
+                let inv_a = 1.0 / (a.max(1e-4));
+                let idx = ((py * side + px) * 4) as usize;
+                out[idx] = (r * inv_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                out[idx + 1] = (g * inv_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                out[idx + 2] = (b * inv_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                out[idx + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
 fn set_cursor(view: &NshView, over_link: bool) {
     let name = cursor_of(view, over_link);
+    if name == Some("copy") {
+        let custom = copy_cursor();
+        if view.cursor().as_ref() != Some(&custom) {
+            view.set_cursor(Some(&custom));
+        }
+        return;
+    }
     let current = view.cursor().and_then(|c| c.name());
-    if current.as_deref() != name {
+    if current.as_deref() != name || view.cursor().is_some_and(|c| c.texture().is_some()) {
         view.set_cursor_from_name(name);
     }
 }
@@ -4468,6 +4571,7 @@ mod tests {
         assert_eq!(cursor_name(Cursor::Auto), None);
         assert_eq!(cursor_name(Cursor::Default), Some("default"));
         assert_eq!(cursor_name(Cursor::Pointer), Some("pointer"));
+        assert_eq!(cursor_name(Cursor::Copy), Some("copy"));
         assert_eq!(cursor_name(Cursor::NotAllowed), Some("not-allowed"));
         assert_eq!(cursor_name(Cursor::NwseResize), Some("nwse-resize"));
         assert_eq!(cursor_name(Cursor::NeswResize), Some("nesw-resize"));

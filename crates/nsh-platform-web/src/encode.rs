@@ -774,9 +774,18 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
     if s.hidden {
         css.push_str("visibility:hidden;");
     }
-    let cursor = s.cursor.name();
-    if cursor != "auto" {
-        let _ = write!(css, "cursor:{cursor};");
+    match s.cursor {
+        nsh_core::Cursor::Auto => {}
+        nsh_core::Cursor::Copy => {
+            // Overlapping dual-arrow duplicate pointer matching desktop backends,
+            // with standard `copy` fallback.
+            css.push_str(
+                "cursor:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M8.5 6.5 L8.5 21 L12 17.6 L18.5 17.6 Z' fill='%23fff' stroke='%23111' stroke-width='1.35' stroke-linejoin='round'/%3E%3Cpath d='M2.5 1.5 L2.5 16 L6 12.6 L12.5 12.6 Z' fill='%23111' stroke='%23fff' stroke-width='1.35' stroke-linejoin='round'/%3E%3C/svg%3E\") 2 2,copy;",
+            );
+        }
+        other => {
+            let _ = write!(css, "cursor:{};", other.name());
+        }
     }
     let mut border_transition = String::new();
     if let Some(t) = &s.transition {

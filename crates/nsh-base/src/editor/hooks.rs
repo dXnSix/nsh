@@ -166,6 +166,13 @@ impl Hooks {
             hover: Rc::default(),
         }
     }
+
+    /// Subscribes to placement measurements and returns whether `place` has been
+    /// measured (`Some(...)`) at least once.
+    pub(super) fn is_placed(&self) -> bool {
+        self.placed.get();
+        self.place.borrow().is_some()
+    }
 }
 
 /// What is under a point of the rows' box.

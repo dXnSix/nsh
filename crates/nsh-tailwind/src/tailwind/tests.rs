@@ -1036,6 +1036,7 @@ fn resize_cursors_keep_their_shapes() {
         ("s-resize", Cursor::SResize),
         ("w-resize", Cursor::WResize),
         ("move", Cursor::Move),
+        ("copy", Cursor::Copy),
     ] {
         let mut inline = Style::default();
         inline.set("cursor", StyleValue::Str(name)).unwrap();
@@ -1137,6 +1138,7 @@ fn duration_easing_and_typography_tokens_make_classes() {
             line_height: Some(crate::LineHeight::Multiple(1.25)),
             letter_spacing: Some(crate::geometry::Points(-0.5)),
             font_weight: Some(650.0),
+            font_feature_settings: None,
         },
     );
     let mut theme = Theme::default();
@@ -4639,4 +4641,81 @@ fn non_positive_aspect_ratios_are_rejected() {
         |_| {},
     );
     assert_eq!(style.layout.aspect_ratio, Some(16.0 / 9.0));
+}
+
+#[test]
+fn typography_token_emits_font_feature_settings_default_and_json_roundtrips_line_height() {
+    use crate::{FontFeatureSettings, LineHeight, Token, Typography, geometry::px};
+
+    let features = "'ss11' 1, 'cv09' 1, 'liga' 0, 'calt' 0";
+    let mut tokens = ui_theme();
+    tokens.insert(
+        "theme.styles.text.size.default.title1Bold",
+        Token::Typography(
+            Typography::new(px(14.0))
+                .with_font_family("Inter")
+                .with_font_weight(600.0)
+                .with_line_height(LineHeight::Multiple(1.5))
+                .with_font_feature_settings(features),
+        ),
+    );
+    tokens.insert(
+        "theme.styles.text.size.default.pxLine",
+        Token::Typography(
+            Typography::new(px(14.0)).with_line_height(LineHeight::Points(px(20.0))),
+        ),
+    );
+
+    // Class resolution emits `Decl::Default(FontFeatureSettings, ...)`.
+    let mut theme = Theme::default();
+    theme.set_tokens(&tokens);
+    let s = styled_in(&theme, "text-(--theme.styles.text.size.default.title1Bold)");
+    assert_eq!(s.text.font_size, Some(px(14.0)));
+    assert_eq!(s.text.line_height_multiple, Some(1.5));
+    assert_eq!(
+        s.text.font_feature_settings,
+        FontFeatureSettings::parse(features)
+    );
+
+    // `token_to_json` emits unitless multiplier as `"1.5"` and points as `"20px"`,
+    // plus `fontFeatureSettings`, so passing the JSON object to `Style::set` never
+    // misparses `1.5` as `1.5px`.
+    let json_mult = tokens
+        .json("theme.styles.text.size.default.title1Bold")
+        .expect("title1Bold json");
+    assert_eq!(json_mult["lineHeight"], serde_json::json!("1.5"));
+    assert_eq!(json_mult["fontFeatureSettings"], serde_json::json!(features));
+    let mut inline = Style::default();
+    inline
+        .set(
+            "lineHeight",
+            crate::StyleValue::Str(json_mult["lineHeight"].as_str().unwrap()),
+        )
+        .unwrap();
+    inline
+        .set(
+            "fontFeatureSettings",
+            crate::StyleValue::Str(json_mult["fontFeatureSettings"].as_str().unwrap()),
+        )
+        .unwrap();
+    assert_eq!(inline.text.line_height, None);
+    assert_eq!(inline.text.line_height_multiple, Some(1.5));
+    assert_eq!(
+        inline.text.font_feature_settings,
+        FontFeatureSettings::parse(features)
+    );
+
+    let json_px = tokens
+        .json("theme.styles.text.size.default.pxLine")
+        .expect("pxLine json");
+    assert_eq!(json_px["lineHeight"], serde_json::json!("20px"));
+    let mut inline_px = Style::default();
+    inline_px
+        .set(
+            "lineHeight",
+            crate::StyleValue::Str(json_px["lineHeight"].as_str().unwrap()),
+        )
+        .unwrap();
+    assert_eq!(inline_px.text.line_height, Some(px(20.0)));
+    assert_eq!(inline_px.text.line_height_multiple, None);
 }

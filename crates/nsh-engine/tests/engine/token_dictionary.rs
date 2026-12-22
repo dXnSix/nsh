@@ -87,6 +87,7 @@ fn token_reads_strings_booleans_durations_easings_and_text_styles() {
             line_height: None,
             letter_spacing: None,
             font_weight: Some(650.0),
+            font_feature_settings: None,
         }),
     );
     let (_engine, rx) =

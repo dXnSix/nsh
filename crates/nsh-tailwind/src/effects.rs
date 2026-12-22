@@ -1391,6 +1391,8 @@ pub enum Cursor {
     Move,
     Grab,
     Grabbing,
+    /// Dual-arrow duplicate cursor (`copy`).
+    Copy,
     NotAllowed,
     ZoomIn,
     ZoomOut,
@@ -1440,6 +1442,7 @@ impl Cursor {
             Cursor::Move => "move",
             Cursor::Grab => "grab",
             Cursor::Grabbing => "grabbing",
+            Cursor::Copy => "copy",
             Cursor::NotAllowed => "not-allowed",
             Cursor::ZoomIn => "zoom-in",
             Cursor::ZoomOut => "zoom-out",
@@ -1465,7 +1468,8 @@ impl Cursor {
     pub fn parse(s: &str) -> Option<Cursor> {
         Some(match s {
             "auto" => Cursor::Auto,
-            "default" | "context-menu" | "alias" | "copy" | "cell" => Cursor::Default,
+            "default" | "context-menu" | "alias" | "cell" => Cursor::Default,
+            "copy" => Cursor::Copy,
             "pointer" => Cursor::Pointer,
             "text" | "vertical-text" => Cursor::Text,
             "wait" => Cursor::Wait,

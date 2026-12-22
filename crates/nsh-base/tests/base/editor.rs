@@ -3921,3 +3921,49 @@ fn read_only_editor_ignores_pastes() {
     see(&mut app, "Pasted -");
     see(&mut app, "Events []");
 }
+
+#[component]
+fn FirstMountRangeBounds() -> impl IntoElement {
+    let ed = component_ref();
+    let bounds_ready = signal(String::from("pending"));
+    let scroll_events = signal(0u32);
+    view()
+        .w(px(400.0))
+        .h(px(340.0))
+        .child(text(move || format!("Ready {}", bounds_ready.get())))
+        .child(text(move || format!("Scrolls {}", scroll_events.get())))
+        .child(
+            view().w(px(400.0)).h(px(300.0)).child(
+                editor()
+                    .component_ref(&ed)
+                    .default_value("line one\nline two\nline three")
+                    .read_only(true)
+                    .on_scroll(move |_: &EditorEvent| {
+                        scroll_events.update(|n| *n += 1);
+                        if let Some(api) = ed.api::<EditorApi>() {
+                            let line = nsh_base::EditorRange::new(
+                                nsh_base::EditorPosition::new(0, 0),
+                                nsh_base::EditorPosition::new(0, 4),
+                            );
+                            if !api.range_bounds(line).is_empty() {
+                                bounds_ready.set("ok".into());
+                            }
+                        }
+                    })
+                    .size_full(),
+            ),
+        )
+}
+
+#[test]
+fn measure_place_notifies_scroll_listeners_so_range_bounds_resolves_on_initial_mount() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(340.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<FirstMountRangeBounds>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready ok")
+        .expect("onScroll must fire after measure_place completes on initial mount so rangeBounds is non-empty");
+}

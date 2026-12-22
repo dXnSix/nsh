@@ -2467,11 +2467,10 @@ fn touch_or_pen(
             )
         };
         if hit.0 as u32 == HTCLIENT {
-            set_cursor(crate::input::cursor(
-                surface,
-                p.x as f32 / scale,
-                p.y as f32 / scale,
-            ));
+            set_cursor_for_dpi(
+                crate::input::cursor(surface, p.x as f32 / scale, p.y as f32 / scale),
+                dpi(hwnd),
+            );
         }
     }
     Some(LRESULT(0))
@@ -3068,11 +3067,10 @@ fn update_cursor(surface: &Rc<Surface>, hwnd: HWND, scale: f32) {
         let _ = GetCursorPos(&mut p);
         let _ = ScreenToClient(hwnd, &mut p);
     }
-    set_cursor(crate::input::cursor(
-        surface,
-        p.x as f32 / scale,
-        p.y as f32 / scale,
-    ));
+    set_cursor_for_dpi(
+        crate::input::cursor(surface, p.x as f32 / scale, p.y as f32 / scale),
+        dpi(hwnd),
+    );
 }
 
 /// A style batch does not trigger `WM_SETCURSOR`: apply its cursor at the
@@ -3129,8 +3127,14 @@ pub(crate) fn refresh_cursor(surface: &Rc<Surface>) {
     }
 }
 
-/// Sets the cursor shown over the window.
+/// Sets the cursor shown over the window at default 96 DPI.
+#[allow(dead_code)]
 pub(crate) fn set_cursor(cursor: crate::input::Cursor) {
+    set_cursor_for_dpi(cursor, 96);
+}
+
+/// Sets the cursor shown over the window, using `dpi` for custom synthesized cursors.
+pub(crate) fn set_cursor_for_dpi(cursor: crate::input::Cursor, dpi: u32) {
     use crate::input::Cursor;
     let id = match cursor {
         Cursor::Hidden => {
@@ -3143,6 +3147,34 @@ pub(crate) fn set_cursor(cursor: crate::input::Cursor) {
             // own stay valid while it shows them).
             unsafe { SetCursor(Some(HCURSOR(handle as *mut _))) };
             return;
+        }
+        Cursor::Grab => {
+            if let Some(c) = crate::cursors::custom_cursor(crate::cursors::CustomCursor::Grab, dpi)
+            {
+                // SAFETY: cached cursor handle owned by this UI thread.
+                unsafe { SetCursor(Some(c)) };
+                return;
+            }
+            IDC_HAND
+        }
+        Cursor::Grabbing => {
+            if let Some(c) =
+                crate::cursors::custom_cursor(crate::cursors::CustomCursor::Grabbing, dpi)
+            {
+                // SAFETY: cached cursor handle owned by this UI thread.
+                unsafe { SetCursor(Some(c)) };
+                return;
+            }
+            IDC_HAND
+        }
+        Cursor::Copy => {
+            if let Some(c) = crate::cursors::custom_cursor(crate::cursors::CustomCursor::Copy, dpi)
+            {
+                // SAFETY: cached cursor handle owned by this UI thread.
+                unsafe { SetCursor(Some(c)) };
+                return;
+            }
+            IDC_ARROW
         }
         Cursor::Arrow => IDC_ARROW,
         Cursor::Hand => IDC_HAND,

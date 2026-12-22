@@ -661,6 +661,7 @@ fn ns_cursor(cursor: Cursor) -> Retained<NSCursor> {
         Cursor::Crosshair => NSCursor::crosshairCursor(),
         Cursor::Move | Cursor::Grab => NSCursor::openHandCursor(),
         Cursor::Grabbing => NSCursor::closedHandCursor(),
+        Cursor::Copy => copy_cursor(),
         Cursor::NotAllowed => NSCursor::operationNotAllowedCursor(),
         Cursor::ZoomIn if supported(sel!(zoomInCursor)) => NSCursor::zoomInCursor(),
         Cursor::ZoomOut if supported(sel!(zoomOutCursor)) => NSCursor::zoomOutCursor(),
@@ -732,6 +733,132 @@ fn invisible_cursor() -> Retained<NSCursor> {
     NONE.with(Clone::clone)
 }
 
+/// Custom dual-arrow duplicate cursor (`cursor: copy`), rendered at 2× Retina
+/// (64×64 px -> 32×32 pt) with the hotspot at the primary arrow tip `(3, 2)`.
+fn copy_cursor() -> Retained<NSCursor> {
+    thread_local! {
+        static COPY: Retained<NSCursor> = make_copy_cursor();
+    }
+    COPY.with(Clone::clone)
+}
+
+fn make_copy_cursor() -> Retained<NSCursor> {
+    use objc2_app_kit::{NSBitmapImageRep, NSDeviceRGBColorSpace};
+    const PIXELS: isize = 64;
+    const LOGICAL: f64 = 32.0;
+    let rgba = rasterize_copy_cursor_rgba(PIXELS as u32);
+    // SAFETY: `NSBitmapImageRep` allocates its own RGBA8 backing buffer when
+    // `planes` is null; `NSDeviceRGBColorSpace` is an immutable AppKit constant.
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            <NSBitmapImageRep as AnyThread>::alloc(),
+            std::ptr::null_mut(),
+            PIXELS,
+            PIXELS,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            PIXELS * 4,
+            32,
+        )
+    };
+    let Some(rep) = rep else {
+        return NSCursor::dragCopyCursor();
+    };
+    // SAFETY: `bitmapData()` points to `PIXELS * PIXELS * 4` writable bytes
+    // owned by `rep`.
+    unsafe {
+        let dst = rep.bitmapData();
+        if !dst.is_null() {
+            std::ptr::copy_nonoverlapping(rgba.as_ptr(), dst, rgba.len());
+        }
+    }
+    let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(LOGICAL, LOGICAL));
+    image.addRepresentation(&rep);
+    NSCursor::initWithImage_hotSpot(
+        NSCursor::alloc(),
+        &image,
+        objc2_foundation::NSPoint::new(3.0, 2.0),
+    )
+}
+
+fn rasterize_copy_cursor_rgba(side: u32) -> Vec<u8> {
+    const PRIMARY: [(f32, f32); 4] = [(3.0, 2.0), (3.0, 17.5), (6.8, 13.8), (13.8, 13.8)];
+    const SECONDARY: [(f32, f32); 4] = [(9.5, 7.5), (9.5, 23.0), (13.3, 19.3), (20.3, 19.3)];
+    const BORDER: f32 = 1.35;
+    fn sdf_poly(verts: &[(f32, f32)], px: f32, py: f32) -> f32 {
+        let n = verts.len();
+        let mut min_d2 = f32::INFINITY;
+        let mut inside = false;
+        let mut j = n - 1;
+        for i in 0..n {
+            let (xi, yi) = verts[i];
+            let (xj, yj) = verts[j];
+            let (ex, ey) = (xj - xi, yj - yi);
+            let (wx, wy) = (px - xi, py - yi);
+            let denom = ex * ex + ey * ey;
+            let t = if denom > 0.0 {
+                ((wx * ex + wy * ey) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let (dx, dy) = (wx - ex * t, wy - ey * t);
+            min_d2 = min_d2.min(dx * dx + dy * dy);
+            if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi) {
+                inside = !inside;
+            }
+            j = i;
+        }
+        let d = min_d2.sqrt();
+        if inside { -d } else { d }
+    }
+    let mut out = vec![0u8; (side * side * 4) as usize];
+    const SAMPLES: usize = 2;
+    const INV: f32 = 1.0 / ((SAMPLES * SAMPLES) as f32);
+    for py in 0..side {
+        for px in 0..side {
+            let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for sy in 0..SAMPLES {
+                let y = ((py as f32 + (sy as f32 + 0.5) / SAMPLES as f32) / side as f32) * 32.0;
+                for sx in 0..SAMPLES {
+                    let x = ((px as f32 + (sx as f32 + 0.5) / SAMPLES as f32) / side as f32) * 32.0;
+                    let dp = sdf_poly(&PRIMARY, x, y);
+                    let (sr, sg, sb, sa) = if dp <= 0.0 {
+                        (0.07, 0.07, 0.07, 1.0)
+                    } else if dp <= BORDER {
+                        (1.0, 1.0, 1.0, 1.0)
+                    } else {
+                        let ds = sdf_poly(&SECONDARY, x, y);
+                        if ds <= 0.0 {
+                            (1.0, 1.0, 1.0, 1.0)
+                        } else if ds <= BORDER {
+                            (0.07, 0.07, 0.07, 1.0)
+                        } else {
+                            (0.0, 0.0, 0.0, 0.0)
+                        }
+                    };
+                    r += sr * sa;
+                    g += sg * sa;
+                    b += sb * sa;
+                    a += sa;
+                }
+            }
+            let alpha = (a * INV).clamp(0.0, 1.0);
+            if alpha > 1e-4 {
+                let idx = ((py * side + px) * 4) as usize;
+                // NSBitmapImageRep uses premultiplied RGBA8.
+                out[idx] = (r * INV * 255.0).round().clamp(0.0, 255.0) as u8;
+                out[idx + 1] = (g * INV * 255.0).round().clamp(0.0, 255.0) as u8;
+                out[idx + 2] = (b * INV * 255.0).round().clamp(0.0, 255.0) as u8;
+                out[idx + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
 /// The cursor over `view`: the innermost view's that asks for one (the
 /// I-beam over selectable text).
 fn cursor_at(view: &NshView) -> Cursor {
@@ -786,6 +913,26 @@ fn set_cursor_at(surface: &Surface, root: &NshView, x: f32, y: f32, always: bool
             }
             return;
         }
+        // A JS responder drag (e.g. canvas pan or Alt+drag duplicate) may
+        // switch dynamically between `Grabbing`, `Copy`, and `Default`.
+        if surface.input.js_block.get() {
+            if let Some(hit) = pick(root, x, y) {
+                let wanted = cursor_at(&hit.view);
+                if matches!(wanted, Cursor::Grabbing | Cursor::Copy)
+                    || matches!(
+                        surface.input.cursor.get(),
+                        Some(Cursor::Grabbing | Cursor::Copy)
+                    )
+                {
+                    if let Some(cursor) = cursor_to_set(always, surface.input.cursor.get(), wanted)
+                    {
+                        ns_cursor(cursor).set();
+                        surface.input.cursor.set(Some(cursor));
+                    }
+                    return;
+                }
+            }
+        }
         let Some(cursor) = cursor_to_set(always, surface.input.cursor.get(), Cursor::Grabbing)
         else {
             return;
@@ -802,11 +949,7 @@ fn set_cursor_at(surface: &Surface, root: &NshView, x: f32, y: f32, always: bool
         // wherever it goes, so its view's cursor counts, not the pick's.
         let pan_hand =
             matches!(&pointer.mode, Mode::Pan(view) if cursor_at(view) == Cursor::Grabbing);
-        if pressed_hand
-            || pan_hand
-            || (surface.input.js_block.get()
-                && pick(root, x, y).is_some_and(|hit| cursor_at(&hit.view) == Cursor::Grabbing))
-        {
+        if pressed_hand || pan_hand {
             ns_cursor(cursor).set();
             surface.input.cursor.set(Some(cursor));
         }

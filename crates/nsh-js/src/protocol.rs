@@ -821,6 +821,10 @@ fn decode_style<'js>(
         let text = key.to_js_string()?.to_cstring()?;
         let name = String::from_utf8_lossy(c_bytes(&text));
         let key: &str = &name;
+        if key == "typography" {
+            decode_typography_style(&value, style, &mut patch, warnings)?;
+            continue;
+        }
         if (key == "boxShadow" || key == "textShadow")
             && let Some(layers) = value.as_array()
         {
@@ -949,6 +953,155 @@ fn decode_style<'js>(
         }
     }
     Ok(patch)
+}
+
+/// Decodes `style.typography`: either a DTCG typography token path string
+/// (recorded as `StyleDecl::TypographyToken` so `nsh-core` resolves it reactively
+/// against surface and `<ThemeScope>` tokens) or a resolved typography object
+/// (`{ fontFamily?, fontSize?, fontWeight?, lineHeight?, letterSpacing?, fontFeatureSettings? }`).
+fn decode_typography_style<'js>(
+    value: &Value<'js>,
+    style: &mut Style,
+    patch: &mut StylePatch,
+    warnings: &mut Warnings,
+) -> rquickjs::Result<()> {
+    match value.type_of() {
+        Type::Null | Type::Undefined => return Ok(()),
+        Type::String => {
+            let s = value.clone().into_string().expect("string").to_cstring()?;
+            let trimmed = utf8(&s)?.trim();
+            let path = trimmed.strip_prefix("--").unwrap_or(trimmed);
+            if !path.is_empty() {
+                patch.push_typography_token(path);
+            }
+            return Ok(());
+        }
+        Type::Object => {}
+        _ => {
+            warnings.warn(
+                "style `typography`: expected a token path string or typography object".to_owned(),
+            );
+            return Ok(());
+        }
+    }
+    let Some(obj) = value.as_object() else {
+        warnings.warn(
+            "style `typography`: expected a token path string or typography object".to_owned(),
+        );
+        return Ok(());
+    };
+    let mut typo = nsh_core::element::Typography::default();
+    for prop in obj.props::<Atom<'js>, Value<'js>>() {
+        let (field_atom, field_val) = prop?;
+        if field_val.is_undefined() || field_val.is_null() {
+            continue;
+        }
+        let field_c = field_atom.to_js_string()?.to_cstring()?;
+        let field = String::from_utf8_lossy(c_bytes(&field_c));
+        match field.as_ref() {
+            "fontFamily" => {
+                if let Some(s) = field_val.as_string() {
+                    let s = s.to_string()?;
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        typo = typo.with_font_family(trimmed);
+                    }
+                } else {
+                    warnings.warn("style `typography.fontFamily`: expected a string".to_owned());
+                }
+            }
+            "fontSize" => {
+                if let Some(n) = field_val.as_number() {
+                    if n.is_finite() && n > 0.0 {
+                        typo.size = Points(n as f32);
+                    }
+                } else if let Some(s) = field_val.as_string() {
+                    let s = s.to_string()?;
+                    if let Ok(nsh_core::PropertyValue::FontSize(Some(p), None)) =
+                        nsh_core::StyleKey::FontSize.parse_value(StyleValue::Str(&s))
+                    {
+                        typo.size = p;
+                    } else {
+                        warnings.warn(format!("style `typography.fontSize`: invalid `{s}`"));
+                    }
+                } else {
+                    warnings.warn(
+                        "style `typography.fontSize`: expected a number or length".to_owned(),
+                    );
+                }
+            }
+            "fontWeight" => {
+                let parsed = if let Some(n) = field_val.as_number() {
+                    nsh_core::StyleKey::FontWeight.parse_value(StyleValue::Number(n as f32))
+                } else if let Some(s) = field_val.as_string() {
+                    let s = s.to_string()?;
+                    nsh_core::StyleKey::FontWeight.parse_value(StyleValue::Str(&s))
+                } else {
+                    Err(StyleError::InvalidValue)
+                };
+                match parsed {
+                    Ok(nsh_core::PropertyValue::FontWeight(Some(w))) => {
+                        typo = typo.with_font_weight(f32::from(w));
+                    }
+                    _ => warnings.warn("style `typography.fontWeight`: invalid weight".to_owned()),
+                }
+            }
+            "lineHeight" => {
+                let parsed = if let Some(n) = field_val.as_number() {
+                    nsh_core::typography_line_height(StyleValue::Number(n as f32))
+                } else if let Some(s) = field_val.as_string() {
+                    let s = s.to_string()?;
+                    nsh_core::typography_line_height(StyleValue::Str(&s))
+                } else {
+                    Err(StyleError::InvalidValue)
+                };
+                match parsed {
+                    Ok(lh) => typo = typo.with_line_height(lh),
+                    Err(_) => {
+                        warnings.warn("style `typography.lineHeight`: invalid line height".to_owned())
+                    }
+                }
+            }
+            "letterSpacing" => {
+                if let Some(n) = field_val.as_number() {
+                    if n.is_finite() {
+                        typo = typo.with_letter_spacing(Points(n as f32));
+                    }
+                } else if let Some(s) = field_val.as_string() {
+                    let s = s.to_string()?;
+                    if let Ok(nsh_core::PropertyValue::LetterSpacing(Some(p), None)) =
+                        nsh_core::StyleKey::LetterSpacing.parse_value(StyleValue::Str(&s))
+                    {
+                        typo = typo.with_letter_spacing(p);
+                    } else {
+                        warnings.warn(format!("style `typography.letterSpacing`: invalid `{s}`"));
+                    }
+                } else {
+                    warnings.warn(
+                        "style `typography.letterSpacing`: expected a number or length".to_owned(),
+                    );
+                }
+            }
+            "fontFeatureSettings" => {
+                if let Some(s) = field_val.as_string() {
+                    let s = s.to_string()?;
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        typo = typo.with_font_feature_settings(trimmed);
+                    }
+                } else {
+                    warnings.warn(
+                        "style `typography.fontFeatureSettings`: expected a string".to_owned(),
+                    );
+                }
+            }
+            other => {
+                warnings.warn(format!("unsupported style property `typography.{other}`"));
+            }
+        }
+    }
+    patch.push_typography(style, typo);
+    Ok(())
 }
 
 /// `boxShadow` / `textShadow` as a list of layers (`{ x, y, blur, spread,
