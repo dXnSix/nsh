@@ -184,10 +184,12 @@ pub use self::{
     },
     class_extension::{ClassExtension, ClassExtensionDef},
     component::{
-        Api, BuiltInScrollbar, Component, ComponentError, ComponentSpec, Event, EventSpec,
-        HOST_PROPS, JsClassExtension, Method, MethodSpec, Methods, NoEvent, Param, PrimitiveKind,
-        PrimitiveSpec, PropDecode, PropKind, PropSpec, Props, Registry, Root, ScrollbarSource,
-        ScrollbarThemeValue, SetCrate, SplitPart, declarations,
+        Api, BuiltInScrollbar, Component, ComponentError, ComponentSpec, DeprecatedMeta, Event,
+        EventSpec, ExposeProps, HOST_PROPS, JsClassExtension, Method, MethodSpec, Methods, NoEvent,
+        Param, PrimitiveKind, PrimitiveSpec, PropDecode, PropEditor, PropInspectorMeta, PropKind,
+        PropSpec, Props, Registry, Root, ScrollbarSource, ScrollbarThemeValue, SetCrate,
+        SlotConstraintMeta, SlotConstraintMode, SplitPart, VisibleWhen, VisibleWhenValue,
+        declarations,
     },
     element_ref::{
         ComponentRef, ElementRef, ElementTarget, ElementTargets, EvaluateOptions, Evaluation,

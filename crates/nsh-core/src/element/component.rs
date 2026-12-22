@@ -251,6 +251,297 @@ pub enum PropKind {
 /// sets the prop.
 pub type PropDecode = fn(JsIn<'_>) -> Result<AnyValue, PropError>;
 
+/// Closed built-in Studio Inspector editor widget for a component prop
+/// (`#[inspector(editor = "...")]`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PropEditor {
+    /// Toggle switch for a boolean prop.
+    Switch,
+    /// Checkbox for a boolean prop.
+    Checkbox,
+    /// Single-line text or numeric input.
+    Input,
+    /// Multi-line text input.
+    Textarea,
+    /// Bounded numeric slider (`min` and `max` required).
+    #[serde(rename_all = "camelCase")]
+    Slider {
+        /// Hard minimum value.
+        min: f64,
+        /// Hard maximum value.
+        max: f64,
+        /// Soft drag minimum value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        soft_min: Option<f64>,
+        /// Soft drag maximum value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        soft_max: Option<f64>,
+        /// Step increment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<f64>,
+        /// Display unit suffix (e.g. `"px"`, `"%"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<String>,
+    },
+    /// Draggable numeric scrubber.
+    #[serde(rename_all = "camelCase")]
+    Scrub {
+        /// Optional hard minimum value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min: Option<f64>,
+        /// Optional hard maximum value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<f64>,
+        /// Soft drag minimum value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        soft_min: Option<f64>,
+        /// Soft drag maximum value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        soft_max: Option<f64>,
+        /// Step increment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<f64>,
+        /// Display unit suffix (e.g. `"px"`, `"ms"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<String>,
+    },
+    /// Dropdown combobox for an enum prop.
+    Combobox,
+    /// Segmented control for an enum prop.
+    Segmented,
+    /// Color picker.
+    Color,
+    /// Spacing numeric/token editor.
+    #[serde(rename_all = "camelCase")]
+    Spacing {
+        /// Optional minimum spacing value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min: Option<f64>,
+        /// Optional maximum spacing value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<f64>,
+        /// Step increment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<f64>,
+        /// Display unit suffix.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<String>,
+    },
+    /// Asset picker.
+    Asset,
+    /// Color design-token picker.
+    #[serde(rename_all = "camelCase")]
+    ColorToken {
+        /// Optional DTCG token prefix filter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_prefix: Option<String>,
+    },
+    /// Spacing design-token picker.
+    #[serde(rename_all = "camelCase")]
+    SpacingToken {
+        /// Optional DTCG token prefix filter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_prefix: Option<String>,
+    },
+    /// Border-radius design-token picker.
+    #[serde(rename_all = "camelCase")]
+    RadiusToken {
+        /// Optional DTCG token prefix filter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_prefix: Option<String>,
+    },
+    /// Icon asset picker.
+    Icon,
+}
+
+/// Scalar literal value compared by [`VisibleWhen`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum VisibleWhenValue {
+    /// Boolean literal.
+    Bool(bool),
+    /// Numeric literal.
+    Number(f64),
+    /// String literal.
+    String(String),
+}
+
+/// Static visibility predicate controlling when a prop appears in the Studio Inspector.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum VisibleWhen {
+    /// Show when `prop === equals`.
+    Equals {
+        /// Controlling prop JS name.
+        prop: String,
+        /// Expected literal value.
+        equals: VisibleWhenValue,
+    },
+    /// Show when `prop !== notEquals`.
+    NotEquals {
+        /// Controlling prop JS name.
+        prop: String,
+        /// Excluded literal value.
+        #[serde(rename = "notEquals")]
+        not_equals: VisibleWhenValue,
+    },
+    /// Show when `prop` is in `values`.
+    In {
+        /// Controlling prop JS name.
+        prop: String,
+        /// Allowed literal values.
+        #[serde(rename = "in")]
+        values: Vec<VisibleWhenValue>,
+    },
+    /// Show when `prop` is truthy.
+    Truthy {
+        /// Controlling prop JS name.
+        prop: String,
+        /// Always `true`.
+        truthy: bool,
+    },
+    /// Show when `prop` is falsy.
+    Falsy {
+        /// Controlling prop JS name.
+        prop: String,
+        /// Always `true`.
+        falsy: bool,
+    },
+}
+
+/// Deprecation flag or migration note for a prop (`deprecated?: boolean | string`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum DeprecatedMeta {
+    /// Plain deprecation flag (`true`).
+    Flag(bool),
+    /// Deprecation message / migration hint.
+    Message(String),
+}
+
+/// Enforcement mode for slot child constraints (`"strict"` or `"preferred"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SlotConstraintMode {
+    /// Disallow non-matching children in `+Add`, DnD, and problem checks.
+    #[default]
+    Strict,
+    /// Pin matching children as recommended while still allowing other non-rejected children.
+    Preferred,
+}
+
+/// Opt-in child prop exposure on a single-child slot (`exposeProps?: boolean | readonly string[]`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum ExposeProps {
+    /// Expose all (`true`) or none (`false`) of the single slotted child's visible props.
+    All(bool),
+    /// Expose only the listed prop names from the single slotted child.
+    Only(Vec<String>),
+}
+
+/// Design-time slot constraint metadata attached to a slot or children prop.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotConstraintMeta {
+    /// Allowed child matchers (component names/IDs, `"View"`, `"group:*"`, `"tag:*"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepts: Option<Vec<String>>,
+    /// Explicitly rejected child matchers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejects: Option<Vec<String>>,
+    /// Strict vs preferred enforcement mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraint_mode: Option<SlotConstraintMode>,
+    /// Maximum allowed direct children in this slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_count: Option<u32>,
+    /// Whether the slot must be populated on instances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required: Option<bool>,
+    /// Optional design-mode empty placeholder label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    /// Human-readable refusal/help hint for allowed children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepts_hint: Option<String>,
+    /// Opt-in nested child prop exposure when this slot holds a single child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expose_props: Option<ExposeProps>,
+}
+
+/// Studio Inspector metadata attached to a prop via `#[inspector(...)]`.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PropInspectorMeta {
+    /// Hide from the Inspector while preserving the prop in the catalogue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// Explicit closed-registry editor widget and its options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<PropEditor>,
+    /// Collapsible sub-group path (`"Appearance"`, `"Content/Icons"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Sort order within its group or top-level ungrouped list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<i32>,
+    /// Custom Inspector display label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Place inside the collapsed `"Show advanced (N)"` drawer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub advanced: bool,
+    /// Mark deprecated (soft-hidden on new instances; amber warning badge when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deprecated: Option<DeprecatedMeta>,
+    /// Render as non-editable read-only inspection control.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    /// Design-time preview-only state toggle (never persisted to documents or code).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub design_only: bool,
+    /// Static visibility predicate evaluated against effective sibling prop values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_when: Option<VisibleWhen>,
+    /// Slot constraints for `Option<Slot>` / `Children` props.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<SlotConstraintMeta>,
+}
+
+impl PropInspectorMeta {
+    /// Whether every field is unset/default.
+    pub fn is_empty(&self) -> bool {
+        !self.hidden
+            && self.editor.is_none()
+            && self.group.is_none()
+            && self.order.is_none()
+            && self.label.is_none()
+            && !self.advanced
+            && self.deprecated.is_none()
+            && !self.read_only
+            && !self.design_only
+            && self.visible_when.is_none()
+            && self.slot.is_none()
+    }
+
+    /// Whether this metadata consists solely of `hidden: true` (emitted as `Hidden<T>` in `.d.ts`).
+    pub fn is_hidden_only(&self) -> bool {
+        self.hidden
+            && self.editor.is_none()
+            && self.group.is_none()
+            && self.order.is_none()
+            && self.label.is_none()
+            && !self.advanced
+            && self.deprecated.is_none()
+            && !self.read_only
+            && !self.design_only
+            && self.visible_when.is_none()
+            && self.slot.is_none()
+    }
+}
+
 /// One prop, for the glue and its declarations.
 #[derive(Debug, Clone)]
 pub struct PropSpec {
@@ -266,6 +557,8 @@ pub struct PropSpec {
     pub kind: PropKind,
     /// A value prop's value from JS (`None` for slots, children and rows).
     pub decode: Option<PropDecode>,
+    /// Optional Studio Inspector metadata (`#[inspector(...)]`).
+    pub inspector: Option<PropInspectorMeta>,
 }
 
 /// One event, for the glue and its declarations.
@@ -2716,6 +3009,31 @@ pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
     for alias in registry.ts_aliases() {
         types.declare(alias.base_name(), |_| alias.declaration());
     }
+    // Emit local non-exported `Hidden` / `Inspector` type aliases if any component prop uses
+    // them and this UI set does not already declare them via `ts_aliases()`.
+    let has_alias = |name: &str| registry.ts_aliases().iter().any(|a| a.base_name() == name);
+    let mut needs_hidden = false;
+    let mut needs_inspector = false;
+    for spec in &specs {
+        for p in spec.props.iter().filter(|p| p.kind != PropKind::Items) {
+            if let Some(meta) = p.inspector.as_ref().filter(|m| !m.is_empty()) {
+                if meta.is_hidden_only() {
+                    needs_hidden = true;
+                } else {
+                    needs_inspector = true;
+                }
+            }
+        }
+    }
+    if needs_hidden && !has_alias("Hidden") {
+        out.push_str("type Hidden<T> = T;\n");
+    }
+    if needs_inspector && !has_alias("Inspector") {
+        out.push_str("type Inspector<T, _Attr> = T;\n");
+    }
+    if (needs_hidden && !has_alias("Hidden")) || (needs_inspector && !has_alias("Inspector")) {
+        out.push('\n');
+    }
     for spec in &specs {
         types.merge(&spec.types);
     }
@@ -2814,6 +3132,31 @@ pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
         }
         out.push('}');
     };
+    // Emit local non-exported `Hidden` / `Inspector` type aliases if any component prop uses
+    // them and this UI set does not already declare them via `ts_aliases()`.
+    let has_alias = |name: &str| registry.ts_aliases().iter().any(|a| a.base_name() == name);
+    let mut needs_hidden = false;
+    let mut needs_inspector = false;
+    for spec in &specs {
+        for p in spec.props.iter().filter(|p| p.kind != PropKind::Items) {
+            if let Some(meta) = p.inspector.as_ref().filter(|m| !m.is_empty()) {
+                if meta.is_hidden_only() {
+                    needs_hidden = true;
+                } else {
+                    needs_inspector = true;
+                }
+            }
+        }
+    }
+    if needs_hidden && !has_alias("Hidden") {
+        out.push_str("type Hidden<T> = T;\n");
+    }
+    if needs_inspector && !has_alias("Inspector") {
+        out.push_str("type Inspector<T, _Attr> = T;\n");
+    }
+    if (needs_hidden && !has_alias("Hidden")) || (needs_inspector && !has_alias("Inspector")) {
+        out.push('\n');
+    }
     for spec in &specs {
         // A component with rows is generic over their type, like `List`.
         // Props generic over their rows' type default it to `any`, so a mark
@@ -2881,7 +3224,8 @@ pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
         for p in spec.props.iter().filter(|p| p.kind != PropKind::Items) {
             doc(&mut out, "  ", p.doc);
             let optional = if p.optional { "?" } else { "" };
-            let _ = writeln!(out, "  {}{optional}: {};", p.name, p.ts);
+            let ts = format_prop_ts_with_inspector(&p.ts, p.inspector.as_ref());
+            let _ = writeln!(out, "  {}{optional}: {ts};", p.name);
         }
         for e in &spec.events {
             doc(&mut out, "  ", e.doc);
@@ -3173,6 +3517,250 @@ fn handler_name(event: &str) -> String {
         Some(first) => format!("on{}{}", first.to_ascii_uppercase(), chars.as_str()),
         None => "on".to_owned(),
     }
+}
+
+fn ts_string(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
+}
+
+fn ts_number(n: f64) -> String {
+    if n.fract() == 0.0 && n.is_finite() && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        n.to_string()
+    }
+}
+
+fn ts_visible_when_value(v: &VisibleWhenValue) -> String {
+    match v {
+        VisibleWhenValue::Bool(b) => b.to_string(),
+        VisibleWhenValue::Number(n) => ts_number(*n),
+        VisibleWhenValue::String(s) => ts_string(s),
+    }
+}
+
+fn ts_string_tuple(items: &[String]) -> String {
+    let joined = items
+        .iter()
+        .map(|s| ts_string(s))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("readonly [{joined}]")
+}
+
+/// Wraps a prop's TypeScript type with `Hidden<T>` or `Inspector<T, { ... }>` when
+/// `#[inspector(...)]` metadata is attached.
+pub(crate) fn format_prop_ts_with_inspector(
+    base_ts: &str,
+    inspector: Option<&PropInspectorMeta>,
+) -> String {
+    let Some(meta) = inspector.filter(|m| !m.is_empty()) else {
+        return base_ts.to_owned();
+    };
+    if meta.is_hidden_only() {
+        return format!("Hidden<{base_ts}>");
+    }
+    let mut fields: Vec<String> = Vec::new();
+    if meta.hidden {
+        fields.push("readonly hidden: true".to_owned());
+    }
+    if let Some(editor) = &meta.editor {
+        match editor {
+            PropEditor::Switch => fields.push(r#"readonly editor: "switch""#.to_owned()),
+            PropEditor::Checkbox => fields.push(r#"readonly editor: "checkbox""#.to_owned()),
+            PropEditor::Input => fields.push(r#"readonly editor: "input""#.to_owned()),
+            PropEditor::Textarea => fields.push(r#"readonly editor: "textarea""#.to_owned()),
+            PropEditor::Slider {
+                min,
+                max,
+                soft_min,
+                soft_max,
+                step,
+                unit,
+            } => {
+                fields.push(r#"readonly editor: "slider""#.to_owned());
+                fields.push(format!("readonly min: {}", ts_number(*min)));
+                fields.push(format!("readonly max: {}", ts_number(*max)));
+                if let Some(v) = soft_min {
+                    fields.push(format!("readonly softMin: {}", ts_number(*v)));
+                }
+                if let Some(v) = soft_max {
+                    fields.push(format!("readonly softMax: {}", ts_number(*v)));
+                }
+                if let Some(v) = step {
+                    fields.push(format!("readonly step: {}", ts_number(*v)));
+                }
+                if let Some(u) = unit {
+                    fields.push(format!("readonly unit: {}", ts_string(u)));
+                }
+            }
+            PropEditor::Scrub {
+                min,
+                max,
+                soft_min,
+                soft_max,
+                step,
+                unit,
+            } => {
+                fields.push(r#"readonly editor: "scrub""#.to_owned());
+                if let Some(v) = min {
+                    fields.push(format!("readonly min: {}", ts_number(*v)));
+                }
+                if let Some(v) = max {
+                    fields.push(format!("readonly max: {}", ts_number(*v)));
+                }
+                if let Some(v) = soft_min {
+                    fields.push(format!("readonly softMin: {}", ts_number(*v)));
+                }
+                if let Some(v) = soft_max {
+                    fields.push(format!("readonly softMax: {}", ts_number(*v)));
+                }
+                if let Some(v) = step {
+                    fields.push(format!("readonly step: {}", ts_number(*v)));
+                }
+                if let Some(u) = unit {
+                    fields.push(format!("readonly unit: {}", ts_string(u)));
+                }
+            }
+            PropEditor::Combobox => fields.push(r#"readonly editor: "combobox""#.to_owned()),
+            PropEditor::Segmented => fields.push(r#"readonly editor: "segmented""#.to_owned()),
+            PropEditor::Color => fields.push(r#"readonly editor: "color""#.to_owned()),
+            PropEditor::Spacing {
+                min,
+                max,
+                step,
+                unit,
+            } => {
+                fields.push(r#"readonly editor: "spacing""#.to_owned());
+                if let Some(v) = min {
+                    fields.push(format!("readonly min: {}", ts_number(*v)));
+                }
+                if let Some(v) = max {
+                    fields.push(format!("readonly max: {}", ts_number(*v)));
+                }
+                if let Some(v) = step {
+                    fields.push(format!("readonly step: {}", ts_number(*v)));
+                }
+                if let Some(u) = unit {
+                    fields.push(format!("readonly unit: {}", ts_string(u)));
+                }
+            }
+            PropEditor::Asset => fields.push(r#"readonly editor: "asset""#.to_owned()),
+            PropEditor::ColorToken { token_prefix } => {
+                fields.push(r#"readonly editor: "colorToken""#.to_owned());
+                if let Some(p) = token_prefix {
+                    fields.push(format!("readonly tokenPrefix: {}", ts_string(p)));
+                }
+            }
+            PropEditor::SpacingToken { token_prefix } => {
+                fields.push(r#"readonly editor: "spacingToken""#.to_owned());
+                if let Some(p) = token_prefix {
+                    fields.push(format!("readonly tokenPrefix: {}", ts_string(p)));
+                }
+            }
+            PropEditor::RadiusToken { token_prefix } => {
+                fields.push(r#"readonly editor: "radiusToken""#.to_owned());
+                if let Some(p) = token_prefix {
+                    fields.push(format!("readonly tokenPrefix: {}", ts_string(p)));
+                }
+            }
+            PropEditor::Icon => fields.push(r#"readonly editor: "icon""#.to_owned()),
+        }
+    }
+    if let Some(group) = &meta.group {
+        fields.push(format!("readonly group: {}", ts_string(group)));
+    }
+    if let Some(order) = meta.order {
+        fields.push(format!("readonly order: {order}"));
+    }
+    if let Some(label) = &meta.label {
+        fields.push(format!("readonly label: {}", ts_string(label)));
+    }
+    if meta.advanced {
+        fields.push("readonly advanced: true".to_owned());
+    }
+    if let Some(dep) = &meta.deprecated {
+        match dep {
+            DeprecatedMeta::Flag(b) => fields.push(format!("readonly deprecated: {b}")),
+            DeprecatedMeta::Message(m) => {
+                fields.push(format!("readonly deprecated: {}", ts_string(m)))
+            }
+        }
+    }
+    if meta.read_only {
+        fields.push("readonly readOnly: true".to_owned());
+    }
+    if meta.design_only {
+        fields.push("readonly designOnly: true".to_owned());
+    }
+    if let Some(vw) = &meta.visible_when {
+        let vw_ts = match vw {
+            VisibleWhen::Equals { prop, equals } => format!(
+                "{{ readonly prop: {}; readonly equals: {} }}",
+                ts_string(prop),
+                ts_visible_when_value(equals)
+            ),
+            VisibleWhen::NotEquals { prop, not_equals } => format!(
+                "{{ readonly prop: {}; readonly notEquals: {} }}",
+                ts_string(prop),
+                ts_visible_when_value(not_equals)
+            ),
+            VisibleWhen::In { prop, values } => {
+                let items = values
+                    .iter()
+                    .map(ts_visible_when_value)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "{{ readonly prop: {}; readonly in: readonly [{items}] }}",
+                    ts_string(prop)
+                )
+            }
+            VisibleWhen::Truthy { prop, .. } => {
+                format!("{{ readonly prop: {}; readonly truthy: true }}", ts_string(prop))
+            }
+            VisibleWhen::Falsy { prop, .. } => {
+                format!("{{ readonly prop: {}; readonly falsy: true }}", ts_string(prop))
+            }
+        };
+        fields.push(format!("readonly visibleWhen: {vw_ts}"));
+    }
+    if let Some(slot) = &meta.slot {
+        if let Some(accepts) = &slot.accepts {
+            fields.push(format!("readonly accepts: {}", ts_string_tuple(accepts)));
+        }
+        if let Some(rejects) = &slot.rejects {
+            fields.push(format!("readonly rejects: {}", ts_string_tuple(rejects)));
+        }
+        if let Some(mode) = slot.constraint_mode {
+            let mode_s = match mode {
+                SlotConstraintMode::Strict => r#""strict""#,
+                SlotConstraintMode::Preferred => r#""preferred""#,
+            };
+            fields.push(format!("readonly constraintMode: {mode_s}"));
+        }
+        if let Some(max_count) = slot.max_count {
+            fields.push(format!("readonly maxCount: {max_count}"));
+        }
+        if let Some(required) = slot.required {
+            fields.push(format!("readonly required: {required}"));
+        }
+        if let Some(placeholder) = &slot.placeholder {
+            fields.push(format!("readonly placeholder: {}", ts_string(placeholder)));
+        }
+        if let Some(hint) = &slot.accepts_hint {
+            fields.push(format!("readonly acceptsHint: {}", ts_string(hint)));
+        }
+        if let Some(expose) = &slot.expose_props {
+            match expose {
+                ExposeProps::All(b) => fields.push(format!("readonly exposeProps: {b}")),
+                ExposeProps::Only(names) => {
+                    fields.push(format!("readonly exposeProps: {}", ts_string_tuple(names)))
+                }
+            }
+        }
+    }
+    format!("Inspector<{base_ts}, {{ {} }}>", fields.join("; "))
 }
 
 #[cfg(test)]
