@@ -89,6 +89,7 @@ impl<M: TextEngine> Core<M> {
         if node.classes.is_some()
             || node.spaced()
             || node.rare().inline_style.reads_current_color()
+            || node.rare().inline_style.has_typography_tokens()
             || (node.rare().inline_style.reads_rem()
                 && self.tailwind.theme().rem != crate::geometry::REM_SIZE.0)
             || overridden

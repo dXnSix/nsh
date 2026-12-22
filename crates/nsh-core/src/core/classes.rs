@@ -158,6 +158,14 @@ fn inline_color(patch: &StylePatch) -> Option<Color> {
     })?
 }
 
+/// Whether `patch` reads a runtime typography token affected by `changed`.
+fn inline_reads_changed(patch: &StylePatch, changed: &TokenChange) -> bool {
+    patch.typography_tokens().any(|name| match changed {
+        TokenChange::All => true,
+        TokenChange::Values(keys) => keys.contains(&crate::tailwind::token_key(name)),
+    })
+}
+
 /// The states the platform reports ([`Core::set_states`]).
 const REPORTED: u16 = state::PRESSED | state::HOVERED | state::FOCUSED;
 
@@ -1747,14 +1755,21 @@ impl<M: TextEngine> Core<M> {
             c.as_ref()
                 .is_some_and(|c| c.deps() & deps::THEME != 0 && c.reads(&changed))
         };
-        let keys: Vec<Key> = self
+        let keys: Vec<(Key, bool)> = self
             .nodes
             .iter()
-            .filter(|(_, n)| n.class_names.is_some() && (all || reads(&n.classes)))
-            .map(|(k, _)| k as Key)
+            .filter_map(|(k, n)| {
+                let class_match = n.class_names.is_some() && (all || reads(&n.classes));
+                let inline_match = inline_reads_changed(&n.rare().inline_style, &changed);
+                (class_match || inline_match).then_some((k as Key, class_match))
+            })
             .collect();
-        for key in keys {
-            self.set_classes(key, None, None);
+        for (key, class_match) in keys {
+            if class_match {
+                self.set_classes(key, None, None);
+            } else {
+                self.restyle(key);
+            }
         }
         // Dev tools' layers name classes of their own.
         #[cfg(feature = "inspect")]
@@ -2004,8 +2019,11 @@ impl<M: TextEngine> Core<M> {
             self.set_part_class(key, part, &names);
         }
         let node = &self.nodes[key as usize];
+        let inline_changed = inline_reads_changed(&node.rare().inline_style, changed);
         if node.class_names.is_some() && own {
             self.set_classes(key, None, None);
+        } else if inline_changed {
+            self.restyle(key);
         }
         if self.components.instances.get(&id).is_some_and(|inst| {
             (!inst.class.is_empty() || !inst.class_list.is_empty()) && reads(&inst.user)
@@ -3424,13 +3442,14 @@ impl<M: TextEngine> Core<M> {
                 *style = cached_base.style.clone();
                 *props = cached_base.props.clone();
                 if has_inline {
+                    let tokens = self.active_class_tokens(key);
                     let inline = &self.nodes[key as usize].rare().inline_style;
                     let text_color = current
                         .inline
                         .or(style.text.color)
                         .or(current.inherited)
                         .unwrap_or(Color::BLACK);
-                    inline.apply_with_rem(style, rem);
+                    inline.apply_with_rem_and_tokens(style, rem, tokens);
                     style.apply_current_color(text_color);
                 }
             } else {
@@ -3458,6 +3477,7 @@ impl<M: TextEngine> Core<M> {
                 };
                 let inline = &node.rare().inline_style;
                 if has_inline {
+                    let tokens = self.active_class_tokens(key);
                     let text_color = classes.current_color(&cx, &data, current);
                     inline.apply_defaults(style, text_color);
                     classes.apply_with_current(
@@ -3470,7 +3490,7 @@ impl<M: TextEngine> Core<M> {
                         style,
                         props,
                         |s| {
-                            inline.apply_with_rem(s, rem);
+                            inline.apply_with_rem_and_tokens(s, rem, tokens);
                             s.apply_current_color(text_color);
                             if let Some(space) = space {
                                 space.apply(s, true, rtl);
@@ -3504,17 +3524,32 @@ impl<M: TextEngine> Core<M> {
             // at before are no longer kept up to date (`known_position`).
             self.nodes[key as usize].position_used = 0;
             let rem = crate::geometry::px(self.tailwind.theme().rem);
+            let tokens = self.active_class_tokens(key);
             let node = &self.nodes[key as usize];
             let current = inline_color(&node.rare().inline_style)
                 .or(node.inherits.color)
                 .unwrap_or(Color::BLACK);
             node.rare().inline_style.apply_defaults(style, current);
-            node.rare().inline_style.apply_with_rem(style, rem);
+            node.rare()
+                .inline_style
+                .apply_with_rem_and_tokens(style, rem, tokens);
             style.apply_current_color(current);
             if let Some(space) = self.space_of(key) {
                 space.apply(style, true, self.resolved_rtl(key));
             }
         }
+    }
+
+    /// The design tokens active for `key`: its enclosing `<ThemeScope>`'s,
+    /// else the surface's.
+    fn active_class_tokens(&self, key: Key) -> Option<&ClassTokens> {
+        let scope = self.nodes[key as usize].token_scope;
+        if scope != NO_KEY
+            && let Some(ts) = self.token_scopes.get(&scope)
+        {
+            return Some(&ts.class_tokens);
+        }
+        self.tailwind.theme().class_tokens()
     }
 
     /// The outermost of `key` and its ancestors whose classes say
@@ -4047,6 +4082,96 @@ mod tests {
         assert_ne!(
             core.nodes[k11 as usize].view_style.background_color,
             parent_child_bg_dark
+        );
+    }
+
+    #[test]
+    fn inline_typography_token_updates_reactively_under_theme_scope() {
+        use crate::{
+            FontFeatureSettings, LineHeight, Style, StylePatch, StyleValue,
+            element::{Token, Tokens, Typography},
+            geometry::px,
+        };
+
+        let make_tokens = |size: f32, features: &str| {
+            let mut t = Tokens::default();
+            t.insert(
+                "theme.styles.text.control",
+                Token::Typography(
+                    Typography::new(px(size))
+                        .with_font_weight(600.0)
+                        .with_line_height(LineHeight::Multiple(1.4))
+                        .with_font_feature_settings(features),
+                ),
+            );
+            Arc::new(t)
+        };
+
+        let desktop = make_tokens(13.0, "'ss11' 1, 'liga' 0");
+        let touch = make_tokens(17.0, "'cv09' 1, 'calt' 0");
+
+        let mut core = Core::new(
+            super::super::tests::FakeEngine::default(),
+            crate::geometry::Size {
+                width: crate::geometry::Points(400.0),
+                height: crate::geometry::Points(300.0),
+            },
+        );
+        core.set_test_tokens((*desktop).clone());
+
+        let mut patch = StylePatch::default();
+        let mut style = Style::default();
+        patch.push_typography_token("theme.styles.text.control");
+        patch
+            .set(&mut style, "fontWeight", StyleValue::Number(700.0))
+            .unwrap();
+
+        for op in [
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 11,
+                tag: Tag::Text,
+            },
+            Op::SetStyle {
+                id: 11,
+                style: Box::new(style),
+                patch,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 10,
+                before: None,
+            },
+            Op::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+        ] {
+            core.apply(op).unwrap();
+        }
+        let _ = core.commit();
+        let k10 = core.key(10).unwrap();
+        let k11 = core.key(11).unwrap();
+
+        assert_eq!(core.nodes[k11 as usize].text_style.font_size, Some(px(13.0)));
+        assert_eq!(core.nodes[k11 as usize].text_style.font_weight, Some(700));
+        assert_eq!(
+            core.nodes[k11 as usize].text_style.font_feature_settings,
+            FontFeatureSettings::parse("'ss11' 1, 'liga' 0")
+        );
+
+        // Swap scope tokens -> inline `style={{ typography: "theme.styles.text.control" }}` updates reactively.
+        core.set_scope_tokens(k10, Some(Arc::clone(&touch)));
+        let _ = core.commit();
+        assert_eq!(core.nodes[k11 as usize].text_style.font_size, Some(px(17.0)));
+        assert_eq!(core.nodes[k11 as usize].text_style.font_weight, Some(700));
+        assert_eq!(
+            core.nodes[k11 as usize].text_style.font_feature_settings,
+            FontFeatureSettings::parse("'cv09' 1, 'calt' 0")
         );
     }
 

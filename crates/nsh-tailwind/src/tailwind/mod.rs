@@ -40,7 +40,7 @@ pub use self::{
 };
 #[doc(hidden)]
 pub use self::{
-    theme::ClassTokens,
+    theme::{ClassTokens, token_key},
     utilities::{ColorSlot, Decl, Len, Part, PropDecl},
 };
 use crate::{

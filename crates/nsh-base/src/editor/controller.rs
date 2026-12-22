@@ -1721,7 +1721,16 @@ impl Ed {
     fn report_scroll(&self) {
         let ed = self.clone();
         let reported = Cell::<Option<(Point<Points>, Size<Points>, Size<Points>)>>::new(None);
+        let placed_once = Cell::new(false);
         effect(move || {
+            // Subscribe to `hooks.placed` until `measure_place()` has transitioned
+            // `hooks.place` from `None -> Some(...)` on a laid-out viewport, so
+            // listeners (e.g. `rangeBounds()`) are notified once geometry is ready.
+            let became_placed = if !placed_once.get() {
+                ed.hooks.is_placed()
+            } else {
+                false
+            };
             let viewport = ed.viewport.get();
             let height = ed.content_height.get();
             if viewport == Size::default() || height <= px(0.0) {
@@ -1742,7 +1751,10 @@ impl Ed {
                 Size::new(viewport.width + beyond, height),
                 viewport,
             );
-            if reported.replace(Some(now)) != Some(now) {
+            if became_placed {
+                placed_once.set(true);
+            }
+            if reported.replace(Some(now)) != Some(now) || became_placed {
                 ed.cx.emit(EditorEvent::Scroll(now.0, now.1, now.2));
             }
         });

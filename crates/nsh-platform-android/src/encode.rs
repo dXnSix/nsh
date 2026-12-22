@@ -1434,6 +1434,7 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
         Cursor::Move => 8,
         Cursor::Grab => 9,
         Cursor::Grabbing => 10,
+        Cursor::Copy => 19,
         Cursor::NotAllowed => 11,
         Cursor::ZoomIn => 12,
         Cursor::ZoomOut => 13,

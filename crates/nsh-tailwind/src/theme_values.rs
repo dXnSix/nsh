@@ -48,7 +48,7 @@ pub fn token_ts_type(kind: TokenKind) -> &'static str {
         TokenKind::Duration => duration!(),
         TokenKind::Easing => easing!(),
         TokenKind::Typography => {
-            "{ fontFamily?: string; fontSize: number; fontWeight?: number; lineHeight?: number | `${number}px`; letterSpacing?: number }"
+            "{ fontFamily?: string; fontSize: number; fontWeight?: number; lineHeight?: `${number}` | `${number}px`; letterSpacing?: number; fontFeatureSettings?: string }"
         }
         TokenKind::Shadow => {
             "{ color: string; x?: number; y?: number; blur?: number; spread?: number; inset?: boolean }[]"
@@ -88,6 +88,8 @@ pub struct Typography {
     pub letter_spacing: Option<Points>,
     /// The font weight (`1`…`1000`).
     pub font_weight: Option<f32>,
+    /// OpenType font feature settings (CSS `font-feature-settings`), when set.
+    pub font_feature_settings: Option<Arc<str>>,
 }
 
 impl Typography {
@@ -124,6 +126,13 @@ impl Typography {
     #[must_use]
     pub fn with_font_weight(mut self, weight: f32) -> Self {
         self.font_weight = Some(weight);
+        self
+    }
+
+    /// With these OpenType font feature settings.
+    #[must_use]
+    pub fn with_font_feature_settings(mut self, settings: impl Into<Arc<str>>) -> Self {
+        self.font_feature_settings = Some(settings.into());
         self
     }
 }
@@ -301,7 +310,13 @@ pub(crate) fn token_to_json(token: &Token) -> JsonValue {
             }
             match t.line_height {
                 Some(LineHeight::Multiple(m)) => {
-                    out.insert("lineHeight".into(), json_number(decimal(m)));
+                    let v = decimal(m);
+                    let text = if v.fract() == 0.0 {
+                        format!("{}", v as i64)
+                    } else {
+                        v.to_string()
+                    };
+                    out.insert("lineHeight".into(), JsonValue::String(text));
                 }
                 Some(LineHeight::Points(p)) => {
                     let v = decimal(p.0);
@@ -316,6 +331,12 @@ pub(crate) fn token_to_json(token: &Token) -> JsonValue {
             }
             if let Some(spacing) = t.letter_spacing {
                 out.insert("letterSpacing".into(), json_number(decimal(spacing.0)));
+            }
+            if let Some(features) = &t.font_feature_settings {
+                out.insert(
+                    "fontFeatureSettings".into(),
+                    JsonValue::String(features.to_string()),
+                );
             }
             JsonValue::Object(out)
         }

@@ -455,6 +455,15 @@ impl ClassTokens {
         })
     }
 
+    /// Looks up a resolved typography token by its exact path.
+    #[doc(hidden)]
+    pub fn typography(&self, name: &str) -> Option<&Typography> {
+        match self.values.get(name) {
+            Some(Token::Typography(style)) => Some(style),
+            _ => None,
+        }
+    }
+
     /// The names of the tokens.
     pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
         self.values.keys().map(|n| &**n)
@@ -872,6 +881,11 @@ fn typography(style: &Typography) -> Option<Vec<Decl>> {
             K::FontFamily.parse_value(StyleValue::Str(family)).ok()?,
         ));
     }
+    if let Some(features) = &style.font_feature_settings
+        && let Ok(parsed) = K::FontFeatureSettings.parse_value(StyleValue::Str(features))
+    {
+        out.push(Decl::Default(K::FontFeatureSettings, parsed));
+    }
     Some(out)
 }
 
@@ -888,7 +902,8 @@ fn blur(utility: &str, radius: f32) -> Vec<Decl> {
 /// What a class list keeps of a token it read, and a change of the tokens
 /// says of one whose value changed: a hash of its name. Two names of one
 /// key only make a class resolve again that did not need to.
-pub(crate) fn token_key(name: &str) -> u64 {
+#[doc(hidden)]
+pub fn token_key(name: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = rustc_hash::FxHasher::default();
     name.hash(&mut hasher);
@@ -1635,6 +1650,12 @@ impl Theme {
     /// Replaces the tokens.
     pub(crate) fn replace_tokens(&mut self, tokens: Arc<ClassTokens>) {
         self.tokens = Some(tokens);
+    }
+
+    /// The theme's active design tokens, if any.
+    #[doc(hidden)]
+    pub fn class_tokens(&self) -> Option<&ClassTokens> {
+        self.tokens.as_deref()
     }
 
     /// Puts `tokens` in place of the theme's and returns those (to parse

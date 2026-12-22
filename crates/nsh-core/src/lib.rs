@@ -240,6 +240,7 @@ pub use crate::{
         StyleValue, SvgPaint, TextAlign, TextBoxEdge, TextBoxTrim, TextDecoration, TextShadow,
         TextStyle, TextTransform, TransformOrigin, TransformProperty, VerticalAlign, ViewStyle,
         css_font_families, decoration_strokes, font_families, for_each_font_family,
+        typography_line_height,
     },
     text::{
         ATTACHMENT_CHAR, Affinity, ApproxTextEngine, AttachmentAlignments, AttachmentCopyText,

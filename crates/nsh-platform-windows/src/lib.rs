@@ -22,6 +22,8 @@
 
 /// Pure-Rust overlay compositing helper tested across platforms.
 pub mod capture_overlay;
+/// DPI-aware custom cursor rasterizer (and Win32 `CreateIconIndirect` cache on Windows).
+pub mod cursors;
 
 #[cfg(windows)]
 mod access;
