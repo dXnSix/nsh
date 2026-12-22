@@ -44,6 +44,7 @@ mod assets;
 mod class;
 mod class_extension;
 mod host_props;
+mod inspector;
 mod interface;
 mod js_ops;
 mod native_components;
@@ -488,7 +489,7 @@ enum Kind<'a> {
 /// element's `.child(..)`ren). (The derive makes a hidden macro of the
 /// struct's name, which the component's `#[component]` expands, so the
 /// props and the component are of one crate.)
-#[proc_macro_derive(Props, attributes(prop, props))]
+#[proc_macro_derive(Props, attributes(prop, props, inspector))]
 pub fn derive_props(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     props(input)
@@ -575,6 +576,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
             _ => Kind::Value,
         };
         let is_option = matches!(last_segment(ty), Some((id, _)) if id == "Option");
+        let inspector_meta = inspector::inspector_attr(&field.attrs, &kind, ty, &ui)?;
         let init = match (&attr.default, &kind) {
             (_, Kind::Items) => quote!(#ui::Items::__new(#js)),
             (Some(Some(expr)), _) => quote!(#expr),
@@ -778,6 +780,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                         decode: ::core::option::Option::Some(|v| {
                             <#ty as #ui::JsValue>::from_js(v).map(#ui::AnyValue::new)
                         }),
+                        inspector: #inspector_meta,
                     }
                 });
                 set_arms.push(set_arm(ty));
@@ -803,6 +806,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                             ),
                             _ => ::core::result::Result::Err(v.expected("a function")),
                         }),
+                        inspector: #inspector_meta,
                     }
                 });
                 set_arms.push(set_arm(ty));
@@ -820,6 +824,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                         doc: #field_doc,
                         kind: #ui::PropKind::Slot,
                         decode: ::core::option::Option::None,
+                        inspector: #inspector_meta,
                     }
                 });
                 let take = assign(quote!(slot));
@@ -842,6 +847,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                         doc: #field_doc,
                         kind: #ui::PropKind::Items,
                         decode: ::core::option::Option::None,
+                        inspector: #inspector_meta,
                     }
                 });
                 items = Some(ident.clone());
@@ -866,6 +872,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                         doc: #field_doc,
                         kind: #ui::PropKind::Children,
                         decode: ::core::option::Option::None,
+                        inspector: #inspector_meta,
                     }
                 });
                 children = Some((ident.clone(), assign(quote!(children))));

@@ -23,9 +23,11 @@
 //! machine that builds the app, makes the set both ways and keeps them
 //! only when they register the same.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Map, Value, json};
 
-use super::{PrimitiveKind, PrimitiveSpec, Registry};
+use super::{PrimitiveKind, PrimitiveSpec, PropInspectorMeta, Registry};
 
 /// The version of the JSON format of a [`Description`]: bumped when a
 /// reader of the previous format would misread it. What such a reader
@@ -101,7 +103,7 @@ pub struct AssetDescription {
 }
 
 /// A UI set as data: everything the toolchain reads from a [`Registry`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SetDescription {
     /// The specifier apps import it by (`nsh/base`, `gallery/native`).
     pub specifier: String,
@@ -144,13 +146,15 @@ pub struct SetDescription {
 
 /// A component a set registers, by its export and its Rust type.
 #[non_exhaustive]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ComponentTypeDescription {
     /// The name JS imports it by.
     pub name: String,
     /// Its Rust type, the name the core makes it by
     /// ([`super::ComponentSpec::name`]: `app::chart::Chart`).
     pub rust_type: String,
+    /// Optional per-prop Studio Inspector metadata (`#[inspector(...)]`), keyed by JS prop name.
+    pub inspector: BTreeMap<String, PropInspectorMeta>,
 }
 
 impl ComponentTypeDescription {
@@ -159,6 +163,20 @@ impl ComponentTypeDescription {
         Self {
             name: name.into(),
             rust_type: rust_type.into(),
+            inspector: BTreeMap::new(),
+        }
+    }
+
+    /// Component `name` (its export) of Rust type `rust_type` with per-prop Inspector metadata.
+    pub fn with_inspector(
+        name: impl Into<String>,
+        rust_type: impl Into<String>,
+        inspector: BTreeMap<String, PropInspectorMeta>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            rust_type: rust_type.into(),
+            inspector,
         }
     }
 }
@@ -319,7 +337,17 @@ impl SetDescription {
                 .collect(),
             component_types: specs
                 .iter()
-                .map(|c| ComponentTypeDescription::new(c.export.clone(), c.name))
+                .map(|c| {
+                    let inspector: BTreeMap<String, PropInspectorMeta> = c
+                        .props
+                        .iter()
+                        .filter_map(|p| {
+                            let meta = p.inspector.as_ref().filter(|m| !m.is_empty())?;
+                            Some((p.name.to_owned(), meta.clone()))
+                        })
+                        .collect();
+                    ComponentTypeDescription::with_inspector(c.export.clone(), c.name, inspector)
+                })
                 .collect(),
             primitives: registry.primitives().to_vec(),
         })
@@ -364,10 +392,17 @@ impl SetDescription {
                 "name": c.name,
                 "type": c.rust_type,
             })).collect::<Vec<_>>(),
-            "componentTypes": self.component_types.iter().map(|c| json!({
-                "name": c.name,
-                "type": c.rust_type,
-            })).collect::<Vec<_>>(),
+            "componentTypes": self.component_types.iter().map(|c| {
+                let mut obj = Map::new();
+                obj.insert("name".into(), json!(c.name));
+                obj.insert("type".into(), json!(c.rust_type));
+                if !c.inspector.is_empty()
+                    && let Ok(val) = serde_json::to_value(&c.inspector)
+                {
+                    obj.insert("inspector".into(), val);
+                }
+                Value::Object(obj)
+            }).collect::<Vec<_>>(),
             "primitives": self.primitives.iter().map(|p| match &p.kind {
                 PrimitiveKind::Host { tag, default_class } => json!({
                     "export": p.export,
@@ -495,9 +530,17 @@ impl SetDescription {
                 .map(|(i, c)| {
                     let at = format!("{at}.componentTypes[{i}]");
                     let c = object(c, &at)?;
-                    Ok(ComponentTypeDescription::new(
+                    let inspector = match c.get("inspector") {
+                        None | Some(Value::Null) => BTreeMap::new(),
+                        Some(val) => serde_json::from_value::<BTreeMap<String, PropInspectorMeta>>(
+                            val.clone(),
+                        )
+                        .map_err(|e| format!("{at}.inspector: {e}"))?,
+                    };
+                    Ok(ComponentTypeDescription::with_inspector(
                         string(c, "name", &at)?,
                         string(c, "type", &at)?,
+                        inspector,
                     ))
                 })
                 .collect::<Result<Vec<_>, String>>()?,
@@ -737,7 +780,7 @@ pub(crate) fn merge_contract(list: &mut Vec<ContractDescription>, desc: Contract
 /// The document an app's describe program prints: its crates' sets, in the
 /// order `nsh.json` `"rust"` lists the crates, each crate's own set, then
 /// its submodules and the sets it serves ([`SetDescription::entry`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Description {
     /// The version of nsh-core that wrote it ([`VERSION`]).
     pub nsh: String,
@@ -2147,6 +2190,158 @@ mod duplicate_components {
         assert_eq!(
             component_clash(&[set("app/native"), Registry::ui_set("acme/ui").into()]),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod inspector_description_tests {
+    use super::*;
+    use crate::element::{
+        DeprecatedMeta, ExposeProps, PropEditor, PropInspectorMeta, SlotConstraintMeta,
+        SlotConstraintMode, VisibleWhen, VisibleWhenValue, declarations,
+    };
+    use crate::prelude::*;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct KnobProps {
+        /// Hidden id.
+        #[inspector(hidden)]
+        internal_id: String,
+        /// Gain level.
+        #[inspector(
+            editor = "slider",
+            min = 0.0,
+            max = 100.0,
+            soft_min = 10.0,
+            soft_max = 90.0,
+            step = 5.0,
+            unit = "%",
+            group = "Audio",
+            order = 1,
+            label = "Gain"
+        )]
+        gain: f64,
+        /// Deprecated flag.
+        #[inspector(
+            editor = "checkbox",
+            advanced,
+            deprecated = "Use enabled",
+            read_only,
+            design_only,
+            visible_when(prop = "gain", not_equals = 0.0)
+        )]
+        legacy: bool,
+        /// Action slot.
+        #[inspector(
+            accepts = ["Button", "group:Actions"],
+            rejects = ["Tooltip"],
+            constraint_mode = "preferred",
+            max_count = 1,
+            required,
+            accepts_hint = "Action buttons",
+            expose_props = ["text"]
+        )]
+        action: Option<Slot>,
+    }
+
+    /// Rotary knob component.
+    #[component]
+    fn Knob(_props: KnobProps, _cx: Scope<NoEvent>) -> impl IntoElement {
+        view()
+    }
+
+    #[test]
+    fn inspector_metadata_round_trips_in_set_description_and_dts() {
+        let mut reg = Registry::ui_set("test/knob");
+        reg.register::<Knob>();
+
+        let set = SetDescription::of(&reg).expect("set description");
+        let knob = &set.component_types[0];
+        assert_eq!(knob.name, "Knob");
+        assert_eq!(knob.inspector.len(), 4);
+        assert_eq!(
+            knob.inspector.get("internalId"),
+            Some(&PropInspectorMeta {
+                hidden: true,
+                ..PropInspectorMeta::default()
+            })
+        );
+        assert_eq!(
+            knob.inspector.get("gain"),
+            Some(&PropInspectorMeta {
+                editor: Some(PropEditor::Slider {
+                    min: 0.0,
+                    max: 100.0,
+                    soft_min: Some(10.0),
+                    soft_max: Some(90.0),
+                    step: Some(5.0),
+                    unit: Some("%".into()),
+                }),
+                group: Some("Audio".into()),
+                order: Some(1),
+                label: Some("Gain".into()),
+                ..PropInspectorMeta::default()
+            })
+        );
+        assert_eq!(
+            knob.inspector.get("legacy"),
+            Some(&PropInspectorMeta {
+                editor: Some(PropEditor::Checkbox),
+                advanced: true,
+                deprecated: Some(DeprecatedMeta::Message("Use enabled".into())),
+                read_only: true,
+                design_only: true,
+                visible_when: Some(VisibleWhen::NotEquals {
+                    prop: "gain".into(),
+                    not_equals: VisibleWhenValue::Number(0.0),
+                }),
+                ..PropInspectorMeta::default()
+            })
+        );
+        assert_eq!(
+            knob.inspector.get("action"),
+            Some(&PropInspectorMeta {
+                slot: Some(SlotConstraintMeta {
+                    accepts: Some(vec!["Button".into(), "group:Actions".into()]),
+                    rejects: Some(vec!["Tooltip".into()]),
+                    constraint_mode: Some(SlotConstraintMode::Preferred),
+                    max_count: Some(1),
+                    required: Some(true),
+                    placeholder: None,
+                    accepts_hint: Some("Action buttons".into()),
+                    expose_props: Some(ExposeProps::Only(vec!["text".into()])),
+                }),
+                ..PropInspectorMeta::default()
+            })
+        );
+
+        let desc = Description::of(&[reg.clone()]);
+        let json_text = desc.to_json();
+        let parsed = Description::from_json(&json_text).expect("round-trip JSON");
+        assert_eq!(parsed, desc);
+
+        // Backward-compatibility: format-10 JSON without `"inspector"` parses cleanly.
+        let mut raw: Value = serde_json::from_str(&json_text).unwrap();
+        raw["sets"][0]["componentTypes"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("inspector");
+        let legacy = Description::from_json(&raw.to_string()).unwrap();
+        assert!(legacy.sets[0].component_types[0].inspector.is_empty());
+
+        // `.d.ts` emission preserves Hidden<T> and Inspector<T, { ... }>.
+        let dts = declarations(&reg, &[]);
+        assert!(dts.contains("type Hidden<T> = T;"), "{dts}");
+        assert!(dts.contains("type Inspector<T, _Attr> = T;"), "{dts}");
+        assert!(dts.contains("internalId: Hidden<string>;"), "{dts}");
+        assert!(
+            dts.contains(r#"gain: Inspector<number, { readonly editor: "slider"; readonly min: 0; readonly max: 100; readonly softMin: 10; readonly softMax: 90; readonly step: 5; readonly unit: "%"; readonly group: "Audio"; readonly order: 1; readonly label: "Gain" }>;"#),
+            "{dts}"
+        );
+        assert!(
+            dts.contains(r#"action?: Inspector<JSX.Element, { readonly accepts: readonly ["Button", "group:Actions"]; readonly rejects: readonly ["Tooltip"]; readonly constraintMode: "preferred"; readonly maxCount: 1; readonly required: true; readonly acceptsHint: "Action buttons"; readonly exposeProps: readonly ["text"] }>;"#),
+            "{dts}"
         );
     }
 }
