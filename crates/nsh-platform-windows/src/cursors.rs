@@ -359,13 +359,18 @@ mod tests {
     use super::*;
 
     fn opaque_count(bmp: &CursorBitmap) -> usize {
-        bmp.bgra.chunks_exact(4).filter(|px| px[3] > 200).count()
+        bmp.bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 200)
+            .count()
     }
 
     fn dark_and_light_counts(bmp: &CursorBitmap) -> (usize, usize) {
         let mut dark = 0;
         let mut light = 0;
-        for px in bmp.bgra.chunks_exact(4) {
+        for px in bmp.bgra.as_chunks::<4>().0 {
             if px[3] > 200 {
                 let luma = (u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3;
                 if luma < 60 {
@@ -402,7 +407,7 @@ mod tests {
                     "{kind:?} at {dpi}dpi must have contrasting dark ({dark}) and light ({light}) pixels"
                 );
                 let mask = build_and_mask(bmp.width, bmp.height, &bmp.bgra);
-                let expected_row_bytes = (((size as usize + 15) / 16) * 2).max(2);
+                let expected_row_bytes = ((size as usize).div_ceil(16) * 2).max(2);
                 assert_eq!(mask.len(), expected_row_bytes * size as usize);
             }
         }
