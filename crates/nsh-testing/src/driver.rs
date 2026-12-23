@@ -688,9 +688,11 @@ impl Driver for Headless {
         Ok(self.screen().opened_urls().to_vec())
     }
     fn screenshot(&mut self) -> Result<Vec<u8>, StepError> {
-        Err(StepError::unsupported_capability(
-            "screenshot",
-            "screenshot",
+        Err(StepError::unsupported_err(
+            crate::failure::unsupported_here(
+                "screenshot",
+                "needs a real platform (`--target`); the active target does not advertise capability `screenshot`",
+            ),
         ))
     }
     fn window_ids(&mut self) -> Result<Vec<String>, StepError> {
@@ -710,7 +712,11 @@ impl Driver for Headless {
     }
     fn window_screenshot(&mut self, id: &str) -> Result<Vec<u8>, StepError> {
         if self.run_typed(|h| Headless::window_state(h, id))?.is_none() {
-            return Err(StepError::not_found_err("window", id));
+            return Err(StepError::typed(
+                nsh_dev::protocol::TestErrorKind::NotFound,
+                format!("no window \"{id}\" is open"),
+            )
+            .with_selector(id));
         }
         self.screenshot()
     }
