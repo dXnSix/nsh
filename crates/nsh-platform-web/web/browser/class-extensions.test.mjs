@@ -1,7 +1,7 @@
 // Class extensions (`#[class_extension(C)]`) in the web player: the methods
 // `describe` (op 200) lists with a set's extensions are on the class's
 // prototype whichever is described first, and a call goes to Rust as op
-// 210 with the extension's and the method's ids. With the wasm built with
+// 212 with the extension's and the method's ids. With the wasm built with
 // `browser-tests` (`NSH_BROWSER_WASM`), the fixture extension's calls run
 // in Rust as the class's own do.
 import test from "node:test";
@@ -77,17 +77,17 @@ test("an extension described before its class waits for it, and a gate's refresh
   f.close();
 });
 
-test("a call goes to Rust as op 210 with the extension's and the method's ids", async () => {
+test("a call goes to Rust as op 212 with the extension's and the method's ids", async () => {
   const f = fake([[builderSet(), i18nSet()]]);
   const Builder = f.modules.exports.get("app").Builder;
   const builder = new Builder();
   assert.equal(builder.addI18n("hr"), "from Rust");
-  assert.deepEqual(f.calls.at(-1), [210, [7, 0, builder, ["hr"], 0]]);
+  assert.deepEqual(f.calls.at(-1), [212, [7, 0, builder, ["hr"], 0]]);
   // A method returning a promise: the reply settles it.
   const loaded = builder.load(1, 2);
   assert.ok(loaded instanceof Promise);
   const [op, [ext, member, receiver, args, id]] = f.calls.at(-1);
-  assert.deepEqual([op, ext, member, receiver, args], [210, 7, 1, builder, [1, 2]]);
+  assert.deepEqual([op, ext, member, receiver, args], [212, 7, 1, builder, [1, 2]]);
   assert.ok(id > 0);
   f.modules.reply(id, true, "loaded");
   assert.equal(await loaded, "loaded");

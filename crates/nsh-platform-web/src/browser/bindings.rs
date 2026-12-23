@@ -45,7 +45,7 @@ pub(super) struct Bindings {
     pub(super) system: RefCell<System>,
     pub(super) classes: RefCell<Vec<&'static ClassDef>>,
     /// The class extensions described to the realm, by the id their
-    /// methods' calls carry (op 210).
+    /// methods' calls carry (op 212).
     pub(super) extensions: RefCell<Vec<&'static ClassExtensionDef>>,
     instances: RefCell<Instances<dyn ClassInstance>>,
     callbacks: RefCell<Callbacks<BrowserCallback>>,

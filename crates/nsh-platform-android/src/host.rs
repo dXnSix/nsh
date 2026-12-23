@@ -1928,12 +1928,15 @@ extern "system" fn Java_com_longbridge_nsh_Native_wheelTarget(
         },
         true,
         scrolling,
+        control != 0,
         |_| alive != 0,
         || {
             let (view, takes) = nsh_core::input::wheel_listener(
                 ids.iter().zip(&flags),
                 |(_, kind)| *kind & 1 != 0,
                 |(_, kind)| *kind & 2 != 0,
+                |_| false,
+                control != 0,
             )?;
             let along = nsh_core::input::wheel_along(activation, horizontal, control != 0);
             Some((*view.0 as NodeId, takes && along))

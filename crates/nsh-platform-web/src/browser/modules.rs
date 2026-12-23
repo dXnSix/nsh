@@ -290,7 +290,7 @@ impl Modules {
             .ok_or_else(|| Thrown::Type("unknown browser class member".into()))?;
         self.run_member(member, this, args, call)
     }
-    /// Method `member` of class extension `extension` (op 210), run as a
+    /// Method `member` of class extension `extension` (op 212), run as a
     /// class's own member is ([`Self::member`]).
     pub(super) fn extension_member(
         &self,

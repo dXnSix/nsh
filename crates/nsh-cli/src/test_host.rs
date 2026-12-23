@@ -738,7 +738,7 @@ mod tests {
                 true,
                 None,
                 false,
-                "--fps goes with --target linux, macos, windows or ios",
+                "--fps goes with --target linux, macos, windows, ios or android",
             ),
             (false, Some(2), false, DISPLAY_TARGETS),
             (false, None, true, FOREGROUND_TARGETS),

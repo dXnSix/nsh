@@ -394,10 +394,8 @@ impl DWriteTextEngine {
         let end = pieces.last().map_or(0, |p| p.end);
         *grown.pieces.borrow_mut() = pieces;
         let (tail, _) = slice_text(t, &units, alignments, t.writing_direction, (end, len));
-        let opts = nsh_core::TextOptions {
-            indent,
-            ..nsh_core::TextOptions::default()
-        };
+        let mut opts = nsh_core::TextOptions::default();
+        opts.indent = indent;
         let mut prepared = self.prepare_single(&tail, alignments, end, &opts);
         let grown = Rc::new(grown);
         prepared.grown = Some(grown.clone());
@@ -429,10 +427,8 @@ impl DWriteTextEngine {
             Some(rtl),
             (start, end),
         );
-        let opts = nsh_core::TextOptions {
-            indent: grown.indent,
-            ..nsh_core::TextOptions::default()
-        };
+        let mut opts = nsh_core::TextOptions::default();
+        opts.indent = grown.indent;
         Paragraphs {
             start,
             end,
@@ -939,10 +935,8 @@ mod tests {
                         });
                         let (piece, _) =
                             slice_text(&t, units, &alignments, piece_dir, (cut[0], cut[1]));
-                        let opts = nsh_core::TextOptions {
-                            indent,
-                            ..nsh_core::TextOptions::default()
-                        };
+                        let mut opts = nsh_core::TextOptions::default();
+                        opts.indent = indent;
                         let piece = engine.prepare_single(&piece, &alignments, cut[0], &opts);
                         let piece_width = engine.measure_exact(&piece, width.map(px)).width.0;
                         let piece_extent = extent(&piece);

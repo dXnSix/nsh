@@ -327,7 +327,7 @@ impl Runtime {
                             .map_or(serde_json::Value::Null, |k| k.name().into())
                     }
                     420 => {
-                        let filter = protocol::to_json(&compat::Value::new(args.index(0)?))
+                        let filter = protocol::to_json(&compat::Value::new(args.index(0)?.clone()))
                             .unwrap_or(serde_json::Value::Null);
                         let text = |key: &str| filter.get(key).and_then(serde_json::Value::as_str);
                         let names = tokens
@@ -356,7 +356,7 @@ impl Runtime {
                     .and_then(|named| self.scope_tokens_named(named))
                     .or_else(|| self.tokens.borrow().clone())
                     .unwrap_or_default();
-                let picks = protocol::to_json(&compat::Value::new(args.index(3)?))
+                let picks = protocol::to_json(&compat::Value::new(args.index(3)?.clone()))
                     .unwrap_or(serde_json::Value::Null);
                 let picks = picks.as_object().map(|picks| {
                     nsh_core::element::ScopeModifiers::new(
@@ -544,7 +544,7 @@ impl Runtime {
                     )
                     .map_err(|e| nsh_core::element::PropError(e.message().into()))
             }
-            201 | 202 | 210 => {
+            201 | 202 | 212 => {
                 let index = args.index(0)?.as_number().unwrap_or(f64::NAN) as usize;
                 let result = if op == 201 {
                     self.modules.function(
@@ -567,8 +567,8 @@ impl Runtime {
                     self.modules.extension_member(
                         index,
                         args.index(1)?.as_number().unwrap_or(f64::NAN) as usize,
-                        args.index(2)?,
-                        args.index(3)?,
+                        args.index(2)?.clone(),
+                        args.index(3)?.clone(),
                         args.index(4)?.as_number().unwrap_or(0.0) as u32,
                     )
                 };
