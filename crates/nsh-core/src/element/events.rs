@@ -385,15 +385,16 @@ impl Drop for DownloadTarget {
 /// Sets the web view a download event dispatched now belongs to.
 pub(crate) fn download_target(node: crate::NodeId, executor: Weak<Executor>) -> DownloadTarget {
     let mut incoming = Some((node, executor));
-    if let Some(previous) =
-        super::reactive::try_with_data(|d| std::mem::replace(&mut d.download_target, incoming.take()))
-    {
+    if let Some(previous) = super::reactive::try_with_data(|d| {
+        std::mem::replace(&mut d.download_target, incoming.take())
+    }) {
         return DownloadTarget {
             previous,
             via_runtime: true,
         };
     }
-    let previous = DOWNLOAD_TARGET.with(|target| std::mem::replace(&mut *target.borrow_mut(), incoming));
+    let previous =
+        DOWNLOAD_TARGET.with(|target| std::mem::replace(&mut *target.borrow_mut(), incoming));
     DownloadTarget {
         previous,
         via_runtime: false,

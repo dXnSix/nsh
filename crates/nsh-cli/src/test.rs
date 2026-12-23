@@ -117,7 +117,9 @@ pub(crate) fn test(
     match mode {
         Some(TestMode::Headless) => {
             if target.is_some() {
-                bail!("--mode headless runs in-process without --target; use --mode offscreen with --target");
+                bail!(
+                    "--mode headless runs in-process without --target; use --mode offscreen with --target"
+                );
             }
             headless = false;
             foreground = false;
@@ -372,8 +374,7 @@ pub(crate) fn test(
                 .map(|target| {
                     crate::test_host::starter(
                         target, browser, &work_dir, fps, device, display, foreground, idiom,
-                        headless,
-                        release,
+                        headless, release,
                     )
                 })
                 .transpose()?;

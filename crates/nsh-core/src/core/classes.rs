@@ -4203,7 +4203,10 @@ mod tests {
         let k10 = core.key(10).unwrap();
         let k11 = core.key(11).unwrap();
 
-        assert_eq!(core.nodes[k11 as usize].text_style.font_size, Some(px(13.0)));
+        assert_eq!(
+            core.nodes[k11 as usize].text_style.font_size,
+            Some(px(13.0))
+        );
         assert_eq!(core.nodes[k11 as usize].text_style.font_weight, Some(700));
         assert_eq!(
             core.nodes[k11 as usize].text_style.font_feature_settings,
@@ -4213,7 +4216,10 @@ mod tests {
         // Swap scope tokens -> inline `style={{ typography: "theme.styles.text.control" }}` updates reactively.
         core.set_scope_tokens(k10, Some(Arc::clone(&touch)));
         let _ = core.commit();
-        assert_eq!(core.nodes[k11 as usize].text_style.font_size, Some(px(17.0)));
+        assert_eq!(
+            core.nodes[k11 as usize].text_style.font_size,
+            Some(px(17.0))
+        );
         assert_eq!(core.nodes[k11 as usize].text_style.font_weight, Some(700));
         assert_eq!(
             core.nodes[k11 as usize].text_style.font_feature_settings,

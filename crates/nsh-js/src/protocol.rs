@@ -1057,9 +1057,8 @@ fn decode_typography_style<'js>(
                 };
                 match parsed {
                     Ok(lh) => typo = typo.with_line_height(lh),
-                    Err(_) => {
-                        warnings.warn("style `typography.lineHeight`: invalid line height".to_owned())
-                    }
+                    Err(_) => warnings
+                        .warn("style `typography.lineHeight`: invalid line height".to_owned()),
                 }
             }
             "letterSpacing" => {

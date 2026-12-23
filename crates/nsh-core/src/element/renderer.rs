@@ -128,8 +128,9 @@ crate::pooled_thread_local! {
 /// commit as its old one went keeps its content). Whether one was
 /// released.
 pub(crate) fn release_unplaced() -> bool {
-    let mut unplaced = super::reactive::try_with_data(|d| std::mem::take(&mut d.unplaced_renderers))
-        .unwrap_or_default();
+    let mut unplaced =
+        super::reactive::try_with_data(|d| std::mem::take(&mut d.unplaced_renderers))
+            .unwrap_or_default();
     let tls_unplaced = UNPLACED.with(|u| std::mem::take(&mut *u.borrow_mut()));
     unplaced.extend(tls_unplaced);
     let any = !unplaced.is_empty();

@@ -2258,11 +2258,13 @@ mod duplicate_components {
 #[cfg(test)]
 mod inspector_description_tests {
     use super::*;
-    use crate::element::{
-        DeprecatedMeta, ExposeProps, PropEditor, PropInspectorMeta, SlotConstraintMeta,
-        SlotConstraintMode, VisibleWhen, VisibleWhenValue, declarations,
+    use crate::{
+        element::{
+            DeprecatedMeta, ExposeProps, PropEditor, PropInspectorMeta, SlotConstraintMeta,
+            SlotConstraintMode, VisibleWhen, VisibleWhenValue, declarations,
+        },
+        prelude::*,
     };
-    use crate::prelude::*;
 
     #[derive(Clone, PartialEq, Props)]
     struct KnobProps {

@@ -6,10 +6,10 @@
 //! points: `px` and bare numbers are points, `rem` is 16 points.
 
 use crate::{
-    types::FillRule,
     effects::{ClipInset, ClipPath},
     geometry::{Points, REM_SIZE, point},
     style::Color,
+    types::FillRule,
 };
 
 /// Points per `rem` in style strings.

@@ -608,33 +608,34 @@ pub(crate) fn serve_on(
             .map_err(|e| format!("{e:#}"))?;
     let initial_files = crate::dev::materialize_dev_assets(&initial_served, &context_assets_dir)
         .map_err(|e| format!("{e:#}"))?;
-    let server = DevServer::start(
-        addr,
-        nsh_js::BYTECODE_VERSION,
-        Some(dir),
-        move |event| match event {
-            // The app's log lines, as `nsh run` shows them (a traced app's
-            // commit timings among them); the host's own coming and going
-            // is the test's business.
-            ClientEvent::Log(log) => {
-                let level = match log.level {
-                    LogLevel::Error => log::Level::Error,
-                    LogLevel::Warn => log::Level::Warn,
-                    LogLevel::Info => log::Level::Info,
-                    LogLevel::Debug => log::Level::Debug,
-                    LogLevel::Trace => log::Level::Trace,
-                };
-                crate::logger::forward(level, &log.target, &log.message);
-            }
-            ClientEvent::Trace { items } => {
-                if let Some(trace) = &trace {
-                    trace(items);
+    let server =
+        DevServer::start(
+            addr,
+            nsh_js::BYTECODE_VERSION,
+            Some(dir),
+            move |event| match event {
+                // The app's log lines, as `nsh run` shows them (a traced app's
+                // commit timings among them); the host's own coming and going
+                // is the test's business.
+                ClientEvent::Log(log) => {
+                    let level = match log.level {
+                        LogLevel::Error => log::Level::Error,
+                        LogLevel::Warn => log::Level::Warn,
+                        LogLevel::Info => log::Level::Info,
+                        LogLevel::Debug => log::Level::Debug,
+                        LogLevel::Trace => log::Level::Trace,
+                    };
+                    crate::logger::forward(level, &log.target, &log.message);
                 }
-            }
-            _ => {}
-        },
-    )
-    .map_err(|e| format!("cannot start a dev server: {e}"))?;
+                ClientEvent::Trace { items } => {
+                    if let Some(trace) = &trace {
+                        trace(items);
+                    }
+                }
+                _ => {}
+            },
+        )
+        .map_err(|e| format!("cannot start a dev server: {e}"))?;
     server.serve_files(initial_files);
     server.serve_files(build::crate_assets().map(|a| (a.path, a.source)));
     server.test_session();

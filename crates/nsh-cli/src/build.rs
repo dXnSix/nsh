@@ -1852,10 +1852,8 @@ tags = ["theme", "tinto"]
 
     #[test]
     fn build_release_bytecode_only_omits_js_and_maps() {
-        let root = std::env::temp_dir().join(format!(
-            "nsh-cli-bytecode-only-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("nsh-cli-bytecode-only-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let out = root.join("dist");
         std::fs::create_dir_all(&out).unwrap();
@@ -1870,18 +1868,13 @@ tags = ["theme", "tinto"]
         std::fs::write(out.join("bundle.js"), "stale").unwrap();
         std::fs::write(out.join("bundle.js.map"), "stale-map").unwrap();
 
-        super::build(
-            &entry,
-            &out,
-            true,
-            true,
-            false,
-            &super::BuildContext::new(),
-        )
-        .unwrap();
+        super::build(&entry, &out, true, true, false, &super::BuildContext::new()).unwrap();
         assert!(out.join("bundle.nshc").is_file(), "bundle.nshc must exist");
         assert!(out.join("app.json").is_file(), "app.json must exist");
-        assert!(!out.join("bundle.js").exists(), "bundle.js must be omitted/removed");
+        assert!(
+            !out.join("bundle.js").exists(),
+            "bundle.js must be omitted/removed"
+        );
         assert!(
             !out.join("bundle.js.map").exists(),
             "bundle.js.map must be omitted/removed"

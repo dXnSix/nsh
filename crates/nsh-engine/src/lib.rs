@@ -2506,7 +2506,8 @@ pub struct EngineControl {
 impl EngineControl {
     /// Monotonic revision counter of committed tree updates for this engine surface.
     pub fn tree_revision(&self) -> u64 {
-        self.tree_revision.load(std::sync::atomic::Ordering::Acquire)
+        self.tree_revision
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Registers a push callback notified whenever `Core::commit()` advances
@@ -3258,16 +3259,19 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
         return;
     };
     driver.state.core.set_download_cleanup(downloads);
-    driver.state.core.set_tree_revision_listener(Some(Arc::new(move |rev| {
-        tree_revision.store(rev, std::sync::atomic::Ordering::Release);
-        let listeners = tree_revision_listeners
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        for listener in listeners {
-            listener(rev);
-        }
-    })));
+    driver
+        .state
+        .core
+        .set_tree_revision_listener(Some(Arc::new(move |rev| {
+            tree_revision.store(rev, std::sync::atomic::Ordering::Release);
+            let listeners = tree_revision_listeners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            for listener in listeners {
+                listener(rev);
+            }
+        })));
     driver.quit_listeners = quit_listeners;
     driver.sync_quit_listeners();
     drive(&mut driver, &rx);
@@ -3389,16 +3393,19 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
             Driver::start(config, text_engine, Rc::new(sink), tx, &rx, stop, resources)
         })?;
         driver.state.core.set_download_cleanup(downloads);
-        driver.state.core.set_tree_revision_listener(Some(Arc::new(move |rev| {
-            tree_revision.store(rev, std::sync::atomic::Ordering::Release);
-            let listeners = tree_revision_listeners
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            for listener in listeners {
-                listener(rev);
-            }
-        })));
+        driver
+            .state
+            .core
+            .set_tree_revision_listener(Some(Arc::new(move |rev| {
+                tree_revision.store(rev, std::sync::atomic::Ordering::Release);
+                let listeners = tree_revision_listeners
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                for listener in listeners {
+                    listener(rev);
+                }
+            })));
         Some(LocalEngine {
             driver: ManuallyDrop::new(driver),
             rx,
@@ -5959,9 +5966,9 @@ impl<M: TextEngine> State<M> {
                     } else if self.core.is_suppressed_by_descendant_stop(id, event) {
                         // Suppressed by a descendant listener's `stopPropagation()`.
                     } else {
-                        let (handled, rust_stopped) =
-                            self.core
-                                .component_event_with_propagation(id, event, &payload);
+                        let (handled, rust_stopped) = self
+                            .core
+                            .component_event_with_propagation(id, event, &payload);
                         if rust_stopped {
                             self.core.note_propagation_stopped(id, event);
                         } else if !handled

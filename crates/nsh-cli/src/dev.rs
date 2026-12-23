@@ -595,7 +595,11 @@ impl DevSession {
             };
             match msg {
                 WatchMsg::RpcShutdown => {
-                    crate::dev_rpc::emit_state("stopped", "shutdown", "Shutdown requested via JSON-RPC.");
+                    crate::dev_rpc::emit_state(
+                        "stopped",
+                        "shutdown",
+                        "Shutdown requested via JSON-RPC.",
+                    );
                     return Ok(());
                 }
                 WatchMsg::RpcRebuild => {
@@ -723,17 +727,17 @@ impl DevSession {
             || {
                 ui::note("the app's Rust code changed: building it while the app runs");
                 self.server.building();
-        let phase = if self.builds.get() == 0 {
-            "initial"
-        } else {
-            "rebuild"
-        };
-        let state = if self.builds.get() == 0 {
-            "building"
-        } else {
-            "rebuilding"
-        };
-        crate::dev_rpc::emit_state(state, phase, "Bundling app.");
+                let phase = if self.builds.get() == 0 {
+                    "initial"
+                } else {
+                    "rebuild"
+                };
+                let state = if self.builds.get() == 0 {
+                    "building"
+                } else {
+                    "rebuilding"
+                };
+                crate::dev_rpc::emit_state(state, phase, "Bundling app.");
                 app.prebuild()
             },
             || {
@@ -2982,10 +2986,7 @@ mod tests {
         let mut dedup = super::RecentDirect::default();
         let now = Instant::now();
         dedup.record(std::slice::from_ref(&card), now);
-        assert!(dedup.is_duplicate(
-            std::slice::from_ref(&card),
-            now + Duration::from_millis(15)
-        ));
+        assert!(dedup.is_duplicate(std::slice::from_ref(&card), now + Duration::from_millis(15)));
 
         // Write v2 to disk before starting the watcher -> dedup detects new content
         // hash, and neither Linux inotify nor Windows ReadDirectoryChangesW can race
@@ -2997,10 +2998,7 @@ mod tests {
              export function Card() { return <Text>v2</Text>; }\n",
         )
         .unwrap();
-        assert!(!dedup.is_duplicate(
-            std::slice::from_ref(&card),
-            now + Duration::from_millis(20)
-        ));
+        assert!(!dedup.is_duplicate(std::slice::from_ref(&card), now + Duration::from_millis(20)));
         #[cfg(target_os = "macos")]
         std::thread::sleep(Duration::from_millis(300));
 

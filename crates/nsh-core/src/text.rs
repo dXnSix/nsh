@@ -14,8 +14,7 @@ use crate::{
     style::{
         Color, DecorationStyle, EllipsizeMode, FontFamily, FontFeatureSettings, FontSmoothing,
         FontVariant, FontVariationSettings, TextAlign, TextBoxEdge, TextBoxTrim, TextDecoration,
-        TextShadow, TextStyle,
-        TextTransform, VerticalAlign,
+        TextShadow, TextStyle, TextTransform, VerticalAlign,
     },
 };
 
@@ -2501,10 +2500,7 @@ impl ApproxPrepared {
         if self.max_lines > 0 {
             row = row.min(self.max_lines as f32);
         }
-        let height = if matches!(
-            self.text_box_trim,
-            TextBoxTrim::None | TextBoxTrim::Optical
-        ) {
+        let height = if matches!(self.text_box_trim, TextBoxTrim::None | TextBoxTrim::Optical) {
             self.line * row
         } else {
             let (first_above, last_below) = approx_vertical_metrics(self);
@@ -4422,9 +4418,9 @@ pub(crate) struct GeometryScope {
 impl GeometryScope {
     pub(crate) fn enter(geometry: TextGeometry) -> Self {
         let mut incoming = Some(geometry);
-        if let Some(previous) =
-            crate::element::reactive::try_with_data(|d| std::mem::replace(&mut d.text_geometry, incoming.take()))
-        {
+        if let Some(previous) = crate::element::reactive::try_with_data(|d| {
+            std::mem::replace(&mut d.text_geometry, incoming.take())
+        }) {
             return Self {
                 previous,
                 via_runtime: true,

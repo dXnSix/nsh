@@ -16,9 +16,7 @@ use crate::{
 /// color, `f32` or `Points` for a number, `Arc<str>` for a font, etc.).
 ///
 /// ```
-/// use nsh_tailwind::{
-///     ResolvedTokens, Token, TokenKey, Typography, color::Hsla, geometry::px,
-/// };
+/// use nsh_tailwind::{ResolvedTokens, Token, TokenKey, Typography, color::Hsla, geometry::px};
 ///
 /// const RADIUS: TokenKey<f32> = TokenKey::new("theme.dimensions.radius.card");
 /// const TITLE: TokenKey<Typography> = TokenKey::new("theme.styles.text.title");

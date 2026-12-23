@@ -246,7 +246,9 @@ const NSH: &[Item] = &[
         Export::Function(dom::resolve_slot, 2),
         Ts::function(
             "Memoizes an optional JSX slot prop once via `computed` when present,\nreturning `null` with zero memo allocation and zero getter invocations\nwhen absent. Checking presence and rendering through the returned accessor\nevaluate the slot getter at most once (zero leaked ghost subtrees).",
-            &["<T extends object, K extends keyof T & string>(props: T, key: K): (() => T[K] | undefined) | null"],
+            &[
+                "<T extends object, K extends keyof T & string>(props: T, key: K): (() => T[K] | undefined) | null",
+            ],
         ),
     ),
     (

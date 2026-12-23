@@ -926,22 +926,21 @@ fn set_cursor_at(surface: &Surface, root: &NshView, x: f32, y: f32, always: bool
         }
         // A JS responder drag (e.g. canvas pan or Alt+drag duplicate) may
         // switch dynamically between `Grabbing`, `Copy`, and `Default`.
-        if surface.input.js_block.get() {
-            if let Some(hit) = pick(root, x, y) {
-                let wanted = cursor_at(&hit.view);
-                if matches!(wanted, Cursor::Grabbing | Cursor::Copy)
-                    || matches!(
-                        surface.input.cursor.get(),
-                        Some(Cursor::Grabbing | Cursor::Copy)
-                    )
-                {
-                    if let Some(cursor) = cursor_to_set(always, surface.input.cursor.get(), wanted)
-                    {
-                        ns_cursor(cursor).set();
-                        surface.input.cursor.set(Some(cursor));
-                    }
-                    return;
+        if surface.input.js_block.get()
+            && let Some(hit) = pick(root, x, y)
+        {
+            let wanted = cursor_at(&hit.view);
+            if matches!(wanted, Cursor::Grabbing | Cursor::Copy)
+                || matches!(
+                    surface.input.cursor.get(),
+                    Some(Cursor::Grabbing | Cursor::Copy)
+                )
+            {
+                if let Some(cursor) = cursor_to_set(always, surface.input.cursor.get(), wanted) {
+                    ns_cursor(cursor).set();
+                    surface.input.cursor.set(Some(cursor));
                 }
+                return;
             }
         }
         let Some(cursor) = cursor_to_set(always, surface.input.cursor.get(), Cursor::Grabbing)

@@ -253,7 +253,9 @@ pub(crate) fn handle_rpc_line(
     let params = obj.get("params");
     match method {
         "dev/notifyFiles" => {
-            let files_val = params.and_then(|p| p.get("files")).and_then(Value::as_array);
+            let files_val = params
+                .and_then(|p| p.get("files"))
+                .and_then(Value::as_array);
             let Some(arr) = files_val else {
                 return (
                     Some(error_response(

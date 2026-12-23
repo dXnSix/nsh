@@ -820,14 +820,11 @@ pub(crate) struct VirtualDisplay {
 impl VirtualDisplay {
     /// Starts an in-process Smithay Wayland compositor whose socket lives in `work`.
     pub(crate) fn start(work: &Path) -> anyhow::Result<VirtualDisplay> {
-        use std::{
-            os::unix::fs::PermissionsExt as _,
-            sync::atomic::AtomicBool,
-            thread,
-        };
+        use std::{os::unix::fs::PermissionsExt as _, sync::atomic::AtomicBool, thread};
+
         use smithay::{
-            delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
-            delegate_xdg_shell,
+            delegate_compositor, delegate_data_device, delegate_output, delegate_seat,
+            delegate_shm, delegate_xdg_shell,
             input::{Seat, SeatHandler, SeatState, keyboard::XkbConfig},
             output::{Mode, Output, PhysicalProperties, Subpixel},
             reexports::{

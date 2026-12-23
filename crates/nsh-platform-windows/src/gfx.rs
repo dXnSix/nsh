@@ -238,8 +238,8 @@ pub(crate) fn is_cached() -> bool {
 
 impl Gfx {
     fn new() -> Result<Gfx> {
-        let force_warp = std::env::var_os("NSH_WINDOWS_WARP")
-            .is_some_and(|v| !v.is_empty() && v != "0");
+        let force_warp =
+            std::env::var_os("NSH_WINDOWS_WARP").is_some_and(|v| !v.is_empty() && v != "0");
         let d3d = if force_warp {
             log::info!("NSH_WINDOWS_WARP enabled; creating Direct3D 11 WARP device");
             create_d3d(D3D_DRIVER_TYPE_WARP)?

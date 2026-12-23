@@ -246,14 +246,12 @@ fn native_release_runner_strips_unused_parts_while_dev_and_design_hosts_keep_all
         &resolved_split,
     )
     .unwrap();
-    let release_main =
-        std::fs::read_to_string(app.workspace.join("windows-app/main.rs")).unwrap();
+    let release_main = std::fs::read_to_string(app.workspace.join("windows-app/main.rs")).unwrap();
     let release_toml =
         std::fs::read_to_string(app.workspace.join("windows-app/Cargo.toml")).unwrap();
     assert!(
-        release_main.contains(
-            "nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part])"
-        ),
+        release_main
+            .contains("nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part])"),
         "{release_main}"
     );
     assert!(
@@ -305,8 +303,7 @@ fn native_release_runner_strips_unused_parts_while_dev_and_design_hosts_keep_all
         &resolved_split,
     )
     .unwrap();
-    let host_main =
-        std::fs::read_to_string(app.workspace.join("windows-host/main.rs")).unwrap();
+    let host_main = std::fs::read_to_string(app.workspace.join("windows-host/main.rs")).unwrap();
     assert!(
         host_main.contains("vec![nsh_base::registry(), set_app_ui()]"),
         "dev/design host must always register full sets:\n{host_main}"
@@ -314,8 +311,7 @@ fn native_release_runner_strips_unused_parts_while_dev_and_design_hosts_keep_all
     assert!(!host_main.contains("split_acme_ui::set_of"), "{host_main}");
 
     // Describe program always registers full sets + split verification.
-    let describe_main =
-        std::fs::read_to_string(app.workspace.join("describe/main.rs")).unwrap();
+    let describe_main = std::fs::read_to_string(app.workspace.join("describe/main.rs")).unwrap();
     assert!(
         describe_main.contains("describe_split(&[set_app_ui]"),
         "{describe_main}"

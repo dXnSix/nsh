@@ -2957,10 +2957,7 @@ impl Screen {
 
     /// Whether the view `selector` names takes input, returning a typed
     /// [`crate::failure::StepError`].
-    pub(crate) fn enabled_typed(
-        &self,
-        selector: &str,
-    ) -> Result<bool, crate::failure::StepError> {
+    pub(crate) fn enabled_typed(&self, selector: &str) -> Result<bool, crate::failure::StepError> {
         let parsed = Selector::parse(selector)?;
         match self.resolve(&parsed)[..] {
             [id] => {

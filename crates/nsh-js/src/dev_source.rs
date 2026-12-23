@@ -1077,11 +1077,8 @@ unsafe extern "C" fn proxy_own_keys(
         qjs::JS_FreePropertyEnum(cx, tab, len);
 
         if let Some(site) = stamp_from_data(cx, data, 0)
-            && let Some((inst_key, stamp_key)) = resolve_override_keys(
-                cx,
-                site,
-                instance_key_from_data(cx, data, 3).as_deref(),
-            )
+            && let Some((inst_key, stamp_key)) =
+                resolve_override_keys(cx, site, instance_key_from_data(cx, data, 3).as_deref())
         {
             let extras: Vec<String> = {
                 let table = dev(cx).prop_overrides.borrow();
@@ -2223,7 +2220,13 @@ mod prop_override_tests {
         assert_eq!(src_b.instance_key.as_deref(), Some("b"));
 
         let _ = text_ops(&host);
-        assert!(host.eval_script("ra0", "(globalThis.__ra0 = globalThis.reads.a, globalThis.__ra0 >= 1)").unwrap());
+        assert!(
+            host.eval_script(
+                "ra0",
+                "(globalThis.__ra0 = globalThis.reads.a, globalThis.__ra0 >= 1)"
+            )
+            .unwrap()
+        );
         // Override ONLY instance `@b` (NOT sibling `@a`!).
         assert!(
             host.eval_script(
@@ -2236,7 +2239,8 @@ mod prop_override_tests {
         assert!(ops.contains(&"Beta Edited".to_owned()), "{ops:?}");
         assert!(!ops.contains(&"Alpha".to_owned()), "{ops:?}");
         assert!(
-            host.eval_script("ra1", "globalThis.reads.a === globalThis.__ra0").unwrap(),
+            host.eval_script("ra1", "globalThis.reads.a === globalThis.__ra0")
+                .unwrap(),
             "sibling instance @a must NOT re-evaluate when @b is overridden"
         );
     }

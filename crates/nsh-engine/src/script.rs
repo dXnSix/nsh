@@ -480,8 +480,7 @@ mod imp {
             host.set_source_mapper(Rc::new(move |site| map.borrow_mut().rewrite(site)));
             // Unhandled rejections are logged and surfaced as structured
             // runtime diagnostics without halting normal app execution.
-            let (map, diag_sink, stopping) =
-                (symbolicator.clone(), sink.clone(), stop.clone());
+            let (map, diag_sink, stopping) = (symbolicator.clone(), sink.clone(), stop.clone());
             host.set_rejection_handler(Box::new(move |err| {
                 if stopping.load(Ordering::Relaxed) {
                     return;
@@ -842,7 +841,8 @@ mod imp {
             event: EventKind,
             payload: &EventPayload,
         ) -> bool {
-            self.host.dispatch_event_with_propagation(id, event, payload)
+            self.host
+                .dispatch_event_with_propagation(id, event, payload)
         }
 
         pub(crate) fn deliver(&self, event: nsh_core::element::JsEvent) {

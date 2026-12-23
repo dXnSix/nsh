@@ -1195,7 +1195,8 @@ impl<M: TextEngine> Core<M> {
             return None;
         }
         let info = self.layout.detailed_grid_info(layout_id)?;
-        let (column_sizes, column_gutters, column_edges) = tracks_from_positions(&info.columns.positions);
+        let (column_sizes, column_gutters, column_edges) =
+            tracks_from_positions(&info.columns.positions);
         let (row_sizes, row_gutters, row_edges) = tracks_from_positions(&info.rows.positions);
         let column_gap = column_gutters.first().copied().unwrap_or(Points(0.0));
         let row_gap = row_gutters.first().copied().unwrap_or(Points(0.0));
@@ -1758,7 +1759,10 @@ impl<M: TextEngine> Core<M> {
                 let f = c.frame;
                 let slop = c.hit_slop();
                 let (lx0, ly0) = (-slop.left.0, -slop.top.0);
-                let (lx1, ly1) = (f.size.width.0 + slop.right.0, f.size.height.0 + slop.bottom.0);
+                let (lx1, ly1) = (
+                    f.size.width.0 + slop.right.0,
+                    f.size.height.0 + slop.bottom.0,
+                );
                 let (mut bx0, mut by0, mut bx1, mut by1) = (lx0, ly0, lx1, ly1);
                 if let Some(e) = c.rare().overflow {
                     bx0 = bx0.min(e.origin.x.0);
@@ -1885,7 +1889,9 @@ fn unproject_point(m: &crate::Matrix, (rx, ry): (f64, f64)) -> Option<(f64, f64)
 /// Extracts resolved track sizes, inter-track gutters, and `positions.len() + 1`
 /// local edge coordinates (bisecting each gutter) directly from Taffy's
 /// border-box-relative `Line<f32>` track positions.
-fn tracks_from_positions(positions: &[taffy::Line<f32>]) -> (Vec<Points>, Vec<Points>, Vec<Points>) {
+fn tracks_from_positions(
+    positions: &[taffy::Line<f32>],
+) -> (Vec<Points>, Vec<Points>, Vec<Points>) {
     if positions.is_empty() {
         return (Vec::new(), Vec::new(), Vec::new());
     }
@@ -2243,7 +2249,11 @@ mod tests {
     fn measure_transformed_and_negative_origin_hit_test_work_without_adorn_origin_hack() {
         let mut c = Core::new(ApproxTextEngine, size_pt(400.0, 300.0));
         // Outer clipped viewport (overflow: hidden) at (20, 20), 300x200.
-        c.apply(Op::Create { id: 2, tag: Tag::View }).unwrap();
+        c.apply(Op::Create {
+            id: 2,
+            tag: Tag::View,
+        })
+        .unwrap();
         c.apply(style_op(
             2,
             &[
@@ -2256,10 +2266,19 @@ mod tests {
             ],
         ))
         .unwrap();
-        c.apply(Op::Insert { parent: ROOT_ID, child: 2, before: None }).unwrap();
+        c.apply(Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        })
+        .unwrap();
 
         // Transformed adornment layer (translated by +100, +80).
-        c.apply(Op::Create { id: 4, tag: Tag::View }).unwrap();
+        c.apply(Op::Create {
+            id: 4,
+            tag: Tag::View,
+        })
+        .unwrap();
         c.apply(style_op(
             4,
             &[
@@ -2272,11 +2291,20 @@ mod tests {
             ],
         ))
         .unwrap();
-        c.apply(Op::Insert { parent: 2, child: 4, before: None }).unwrap();
+        c.apply(Op::Insert {
+            parent: 2,
+            child: 4,
+            before: None,
+        })
+        .unwrap();
 
         // Negative-origin adornment button at (-32, -56), 60x24.
         // Visual root coordinates: x = 20 + 100 - 32 = 88, y = 20 + 80 - 56 = 44.
-        c.apply(Op::Create { id: 6, tag: Tag::View }).unwrap();
+        c.apply(Op::Create {
+            id: 6,
+            tag: Tag::View,
+        })
+        .unwrap();
         c.apply(style_op(
             6,
             &[
@@ -2288,8 +2316,18 @@ mod tests {
             ],
         ))
         .unwrap();
-        c.apply(Op::Listen { id: 6, event: EventKind::Press, enabled: true }).unwrap();
-        c.apply(Op::Insert { parent: 4, child: 6, before: None }).unwrap();
+        c.apply(Op::Listen {
+            id: 6,
+            event: EventKind::Press,
+            enabled: true,
+        })
+        .unwrap();
+        c.apply(Op::Insert {
+            parent: 4,
+            child: 6,
+            before: None,
+        })
+        .unwrap();
 
         let _ = c.commit();
 
@@ -2313,14 +2351,24 @@ mod tests {
             .rare()
             .overflow
             .expect("adornment layer overflow must be computed");
-        assert!(overflow4.origin.x.0 <= -32.0 + 0.5, "overflow4={overflow4:?}");
-        assert!(overflow4.origin.y.0 <= -56.0 + 0.5, "overflow4={overflow4:?}");
+        assert!(
+            overflow4.origin.x.0 <= -32.0 + 0.5,
+            "overflow4={overflow4:?}"
+        );
+        assert!(
+            overflow4.origin.y.0 <= -56.0 + 0.5,
+            "overflow4={overflow4:?}"
+        );
     }
 
     #[test]
     fn measure_grid_tracks_returns_computed_taffy_tracks_and_placements() {
         let mut c = Core::new(ApproxTextEngine, size_pt(320.0, 200.0));
-        c.apply(Op::Create { id: 2, tag: Tag::View }).unwrap();
+        c.apply(Op::Create {
+            id: 2,
+            tag: Tag::View,
+        })
+        .unwrap();
         c.apply(Op::SetProp {
             id: 2,
             prop: crate::Prop::Class(
@@ -2329,10 +2377,24 @@ mod tests {
             ),
         })
         .unwrap();
-        c.apply(Op::Insert { parent: ROOT_ID, child: 2, before: None }).unwrap();
+        c.apply(Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        })
+        .unwrap();
         for child_id in [4u32, 6, 8, 10] {
-            c.apply(Op::Create { id: child_id, tag: Tag::View }).unwrap();
-            c.apply(Op::Insert { parent: 2, child: child_id, before: None }).unwrap();
+            c.apply(Op::Create {
+                id: child_id,
+                tag: Tag::View,
+            })
+            .unwrap();
+            c.apply(Op::Insert {
+                parent: 2,
+                child: child_id,
+                before: None,
+            })
+            .unwrap();
         }
         let _ = c.commit();
 
@@ -2369,8 +2431,17 @@ mod tests {
         assert_eq!(c.tree_revision(), 0);
 
         // First-class Tag::Svg creates an SVG node with svg_current_color + Contain default.
-        c.apply(Op::Create { id: 2, tag: Tag::Svg }).unwrap();
-        c.apply(Op::Insert { parent: ROOT_ID, child: 2, before: None }).unwrap();
+        c.apply(Op::Create {
+            id: 2,
+            tag: Tag::Svg,
+        })
+        .unwrap();
+        c.apply(Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        })
+        .unwrap();
         let batch = c.commit().expect("first commit produces batch");
         assert_eq!(c.tree_revision(), 1);
         assert_eq!(last_rev.load(Ordering::SeqCst), 1);
@@ -2384,10 +2455,28 @@ mod tests {
         }
 
         // Stable clickCount across reactive subtree replacement (different NodeId at same spot).
-        c.apply(Op::Create { id: 4, tag: Tag::View }).unwrap();
-        c.apply(Op::Insert { parent: ROOT_ID, child: 4, before: None }).unwrap();
-        c.apply(Op::Create { id: 6, tag: Tag::View }).unwrap();
-        c.apply(Op::Insert { parent: ROOT_ID, child: 6, before: None }).unwrap();
+        c.apply(Op::Create {
+            id: 4,
+            tag: Tag::View,
+        })
+        .unwrap();
+        c.apply(Op::Insert {
+            parent: ROOT_ID,
+            child: 4,
+            before: None,
+        })
+        .unwrap();
+        c.apply(Op::Create {
+            id: 6,
+            tag: Tag::View,
+        })
+        .unwrap();
+        c.apply(Op::Insert {
+            parent: ROOT_ID,
+            child: 6,
+            before: None,
+        })
+        .unwrap();
         let _ = c.commit();
         assert_eq!(c.tree_revision(), 2);
 
@@ -2411,8 +2500,17 @@ mod tests {
         assert!(matches!(second, crate::EventPayload::Press(p) if p.clicks == 2));
 
         // Descendant stopPropagation suppresses strict ancestor for the same EventKind.
-        c.apply(Op::Create { id: 8, tag: Tag::View }).unwrap();
-        c.apply(Op::Insert { parent: 4, child: 8, before: None }).unwrap();
+        c.apply(Op::Create {
+            id: 8,
+            tag: Tag::View,
+        })
+        .unwrap();
+        c.apply(Op::Insert {
+            parent: 4,
+            child: 8,
+            before: None,
+        })
+        .unwrap();
         let _ = c.commit();
         c.note_propagation_stopped(8, EventKind::Press);
         assert!(c.is_suppressed_by_descendant_stop(4, EventKind::Press));
@@ -2429,7 +2527,11 @@ mod tests {
             crate::geometry::rect(120.0, 90.0, 640.0, 480.0),
         );
         open.options.initial_placement = Some(restored);
-        c.apply(Op::Create { id: 10, tag: Tag::Modal }).unwrap();
+        c.apply(Op::Create {
+            id: 10,
+            tag: Tag::Modal,
+        })
+        .unwrap();
         c.apply(Op::Insert {
             parent: ROOT_ID,
             child: 10,
@@ -2447,8 +2549,7 @@ mod tests {
         let opened_placement = win_batch.items.iter().find_map(|item| match item {
             crate::mount::MountItem::Command {
                 id: 10,
-                command:
-                    crate::Command::Desktop(box_cmd),
+                command: crate::Command::Desktop(box_cmd),
             } => match box_cmd.as_ref() {
                 crate::desktop::DesktopCommand::OpenWindow(o) => o.placement,
                 _ => None,

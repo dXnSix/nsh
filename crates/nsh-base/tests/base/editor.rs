@@ -5099,11 +5099,11 @@ fn detaching_focused_editor_cancels_blink_timers_and_refocusing_live_editor_resu
             .child(when(
                 move || shown.get(),
                 || {
-                    view().test_id("editor").w(px(400.0)).h(px(200.0)).child(
-                        editor()
-                            .default_value("hello world")
-                            .size_full(),
-                    )
+                    view()
+                        .test_id("editor")
+                        .w(px(400.0))
+                        .h(px(200.0))
+                        .child(editor().default_value("hello world").size_full())
                 },
             ))
             .child(text(move || format!("Shown {}", shown.get())))
@@ -5212,7 +5212,9 @@ fn horizontal_resize_without_soft_wrap_does_not_rebuild_display_or_bump_text() {
                     .h(px(20.0))
                     .on_press(move || wrap.update(|w| *w = !*w)),
             )
-            .child(text(move || format!("State {} {}", width.get() as u32, wrap.get())))
+            .child(text(move || {
+                format!("State {} {}", width.get() as u32, wrap.get())
+            }))
     }
 
     let mut config = EngineConfig {

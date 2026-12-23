@@ -5,13 +5,13 @@
 use std::sync::Arc;
 
 use crate::{
-    types::FillRule,
     color::Hsla,
     geometry::{
         AbsoluteLength, Bounds, Corners, DefiniteLength, Edges, Percentage, Point, Points,
         REM_SIZE, Radians, Size, deg, point, size,
     },
     style::{BorderStyle, Color, CornerRadii},
+    types::FillRule,
 };
 
 /// `clipPath`'s [`ClipPath::Inset`]: CSS's `inset()` shape, a rectangle inset from the view's

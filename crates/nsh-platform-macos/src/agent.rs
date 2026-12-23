@@ -797,17 +797,7 @@ impl Native for MacNative {
         let (dx, dy) = (delta.x.0.round() as i32, delta.y.0.round() as i32);
         let mods = self.held_modifiers();
         self.on_target(move |_, window| {
-            synth::wheel_with_mods(
-                window,
-                x,
-                y,
-                dx,
-                dy,
-                Some(2),
-                0,
-                synth::timestamp(),
-                mods,
-            );
+            synth::wheel_with_mods(window, x, y, dx, dy, Some(2), 0, synth::timestamp(), mods);
         })
         .ok_or_else(|| "the window is gone".to_owned())
     }

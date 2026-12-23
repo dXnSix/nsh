@@ -11014,7 +11014,13 @@ mod tests {
         let mut ops = Vec::new();
         ops.extend(host.take_ops().ops);
         assert!(
-            ops.iter().any(|op| matches!(op, Op::Create { tag: nsh_core::Tag::Svg, .. })),
+            ops.iter().any(|op| matches!(
+                op,
+                Op::Create {
+                    tag: nsh_core::Tag::Svg,
+                    ..
+                }
+            )),
             "expected Op::Create with Tag::Svg in {ops:?}"
         );
     }

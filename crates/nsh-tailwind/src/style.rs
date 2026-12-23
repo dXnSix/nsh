@@ -2942,7 +2942,9 @@ pub const OBJECT_STYLE_TYPES: &[StyleType] = if crate::DECLARATIONS {
         name: "typography",
         group: StyleGroup::Text,
         ts: "string | { fontFamily?: string; fontSize?: number; fontWeight?: \"normal\" | \"bold\" | number | `${number}`; lineHeight?: number | `${number}px` | `${number}pt` | `${number}rem` | `${number}%` | `${number}em` | `${number}` | \"normal\"; letterSpacing?: number; fontFeatureSettings?: string }",
-        doc: Some("A composite typography token path (resolved reactively against the active theme and `<ThemeScope>`) or resolved typography object; explicit sibling text style keys override its fields."),
+        doc: Some(
+            "A composite typography token path (resolved reactively against the active theme and `<ThemeScope>`) or resolved typography object; explicit sibling text style keys override its fields.",
+        ),
     }]
 } else {
     &[]
@@ -3715,7 +3717,11 @@ impl StylePatch {
     /// Records a resolved composite typography value on this patch and applies
     /// its fields to `style` beneath any explicit sibling declarations already
     /// set in this patch.
-    pub fn push_typography(&mut self, style: &mut Style, typography: crate::theme_values::Typography) {
+    pub fn push_typography(
+        &mut self,
+        style: &mut Style,
+        typography: crate::theme_values::Typography,
+    ) {
         style.apply_typography(&typography);
         // Re-apply explicit declarations already recorded so sibling keys
         // override composite typography regardless of object key order.
@@ -5259,8 +5265,7 @@ impl Style {
             let _ = self.apply_value(StyleKey::FontFamily, &parsed);
         }
         if let Some(features) = &typography.font_feature_settings
-            && let Ok(parsed) =
-                StyleKey::FontFeatureSettings.parse_value(StyleValue::Str(features))
+            && let Ok(parsed) = StyleKey::FontFeatureSettings.parse_value(StyleValue::Str(features))
         {
             let _ = self.apply_value(StyleKey::FontFeatureSettings, &parsed);
         }

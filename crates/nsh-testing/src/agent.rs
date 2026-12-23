@@ -2966,14 +2966,14 @@ impl Agent {
                 self.scene.matches(&selector)? || self.system_control(&selector).is_some(),
             )),
             TestStep::Enabled { selector } => Ok(Value::from(self.scene.enabled(&selector)?)),
-            TestStep::SpanStyle { selector } => serde_json::to_value(
-                self.scene.span_style(&selector)?,
-            )
-            .map_err(|e| StepError::new(e.to_string())),
-            TestStep::ViewStyle { selector } => serde_json::to_value(
-                self.scene.view_style(&selector)?,
-            )
-            .map_err(|e| StepError::new(e.to_string())),
+            TestStep::SpanStyle { selector } => {
+                serde_json::to_value(self.scene.span_style(&selector)?)
+                    .map_err(|e| StepError::new(e.to_string()))
+            }
+            TestStep::ViewStyle { selector } => {
+                serde_json::to_value(self.scene.view_style(&selector)?)
+                    .map_err(|e| StepError::new(e.to_string()))
+            }
             TestStep::Layout { selector } => serde_json::to_value(self.layout(&selector)?)
                 .map_err(|e| StepError::new(e.to_string())),
             TestStep::LayoutTree => serde_json::to_value(self.layout_nodes()?)
@@ -3061,9 +3061,11 @@ impl Agent {
                     .scene
                     .window_root(&id)?
                     .ok_or_else(|| StepError::not_found_err("window", &id))?;
-                self.native
-                    .press_window_close(root)
-                    .map_err(|e| StepError::new(format!("cannot press the close button of window {id:?}: {e}")))?;
+                self.native.press_window_close(root).map_err(|e| {
+                    StepError::new(format!(
+                        "cannot press the close button of window {id:?}: {e}"
+                    ))
+                })?;
                 done(self.settled())
             }
             TestStep::WindowScreenshot { id } => {
@@ -3073,10 +3075,9 @@ impl Agent {
                     .window_root(&id)?
                     .ok_or_else(|| StepError::not_found_err("window", &id))?;
                 self.settled_unless_still()?;
-                let png = self
-                    .native
-                    .window_screenshot(root)
-                    .map_err(|e| StepError::new(format!("cannot take a picture of window {id:?}: {e}")))?;
+                let png = self.native.window_screenshot(root).map_err(|e| {
+                    StepError::new(format!("cannot take a picture of window {id:?}: {e}"))
+                })?;
                 Ok(Value::from(
                     base64::engine::general_purpose::STANDARD.encode(png),
                 ))
@@ -3795,7 +3796,10 @@ impl Agent {
         if let Some(focused) = self.native.focused()
             && focused != id
         {
-            return Err(StepError::covered_err(selector, format!("`view:{focused}`")));
+            return Err(StepError::covered_err(
+                selector,
+                format!("`view:{focused}`"),
+            ));
         }
         Ok(())
     }

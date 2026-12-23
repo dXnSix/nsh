@@ -4735,12 +4735,13 @@ mod tests {
 
     #[test]
     fn hidden_title_bar_hit_test_yields_htclient_for_no_drag_buttons_below_top_grip() {
-        use nsh_core::ViewKind;
-        use nsh_core::desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes};
+        use nsh_core::{
+            ViewKind,
+            desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes},
+        };
         use windows::Win32::Graphics::Gdi::ClientToScreen;
 
-        use crate::geom::rect;
-        use crate::view::NshView;
+        use crate::{geom::rect, view::NshView};
 
         let build_titlebar = |surface: &std::rc::Rc<Surface>, width: f32, height: f32| {
             surface.root.state_mut().frame = rect(0.0, 0.0, width, height);

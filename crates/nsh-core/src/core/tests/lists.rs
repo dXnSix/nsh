@@ -4695,7 +4695,10 @@ fn parked_spare_list_cells_detach_focus_test_id_and_events_then_restore() {
         .expect("parked descendant ViewProps emitted");
     assert_eq!(child_props.test_id, None);
     assert_eq!(child_props.focusable, Some(false));
-    assert_eq!(child_props.pointer_events, crate::props::PointerEvents::None);
+    assert_eq!(
+        child_props.pointer_events,
+        crate::props::PointerEvents::None
+    );
     assert!(child_props.accessibility.hidden);
 
     // Focusing a parked descendant must be dropped (zero focus theft).

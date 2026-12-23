@@ -4922,9 +4922,7 @@ fn typography_token_emits_font_feature_settings_default_and_json_roundtrips_line
     );
     tokens.insert(
         "theme.styles.text.size.default.pxLine",
-        Token::Typography(
-            Typography::new(px(14.0)).with_line_height(LineHeight::Points(px(20.0))),
-        ),
+        Token::Typography(Typography::new(px(14.0)).with_line_height(LineHeight::Points(px(20.0)))),
     );
 
     // Class resolution emits `Decl::Default(FontFeatureSettings, ...)`.
@@ -4945,7 +4943,10 @@ fn typography_token_emits_font_feature_settings_default_and_json_roundtrips_line
         .json("theme.styles.text.size.default.title1Bold")
         .expect("title1Bold json");
     assert_eq!(json_mult["lineHeight"], serde_json::json!("1.5"));
-    assert_eq!(json_mult["fontFeatureSettings"], serde_json::json!(features));
+    assert_eq!(
+        json_mult["fontFeatureSettings"],
+        serde_json::json!(features)
+    );
     let mut inline = Style::default();
     inline
         .set(

@@ -3655,7 +3655,10 @@ fn mark_only(buffer: &Buffer, view: &NshView, visible: Rect, ground: Color) -> b
         .animated
         .background
         .unwrap_or(view.style.background_color);
-    if (!own.is_transparent() && !clips_background(view)) || view.input.is_some() || visible.is_empty() {
+    if (!own.is_transparent() && !clips_background(view))
+        || view.input.is_some()
+        || visible.is_empty()
+    {
         return false;
     }
     let line = visible.width == 1 || visible.height == 1;

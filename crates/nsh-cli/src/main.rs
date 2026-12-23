@@ -3236,8 +3236,7 @@ mod command_tests {
                 ..
             }
         ));
-        let build =
-            Cli::try_parse_from(["nsh", "build", "--release", "--bytecode-only"]).unwrap();
+        let build = Cli::try_parse_from(["nsh", "build", "--release", "--bytecode-only"]).unwrap();
         assert!(matches!(
             build.command,
             Command::Build {

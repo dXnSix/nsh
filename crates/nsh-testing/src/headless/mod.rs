@@ -2673,11 +2673,13 @@ impl Headless {
             return self.done();
         }
         if !self.go_back(true) {
-            return Err(self.record_error(crate::failure::StepError::no_back_err(format!(
-                "{}; {}",
-                failure::NOTHING_TO_GO_BACK_FROM,
-                self.on_screen()
-            ))));
+            return Err(
+                self.record_error(crate::failure::StepError::no_back_err(format!(
+                    "{}; {}",
+                    failure::NOTHING_TO_GO_BACK_FROM,
+                    self.on_screen()
+                ))),
+            );
         }
         self.done()
     }
@@ -2688,11 +2690,13 @@ impl Headless {
     pub(super) fn back_step(&mut self) -> Result<(), String> {
         self.step("back");
         if !self.go_back(true) {
-            return Err(self.record_error(crate::failure::StepError::no_back_err(format!(
-                "{}; {}",
-                failure::NOTHING_TO_GO_BACK_FROM,
-                self.on_screen()
-            ))));
+            return Err(
+                self.record_error(crate::failure::StepError::no_back_err(format!(
+                    "{}; {}",
+                    failure::NOTHING_TO_GO_BACK_FROM,
+                    self.on_screen()
+                ))),
+            );
         }
         self.done()
     }
@@ -2880,11 +2884,13 @@ impl Headless {
             let over =
                 Instant::now() >= deadline && clock_end.is_none_or(|end| self.clock.now() >= end);
             if over {
-                return Err(self.record_error(crate::failure::StepError::timed_out_err(format!(
-                    "{}; {}",
-                    failure::never_happened(what, timeout),
-                    self.on_screen()
-                ))));
+                return Err(
+                    self.record_error(crate::failure::StepError::timed_out_err(format!(
+                        "{}; {}",
+                        failure::never_happened(what, timeout),
+                        self.on_screen()
+                    ))),
+                );
             }
         }
         Ok(())
@@ -3083,8 +3089,11 @@ impl Headless {
                 (id, routed) = (to, Some(inside));
             } else if let Some(cover) = self.screen.covering(id, point) {
                 return Err(self.record_error(
-                    crate::failure::StepError::covered_err(selector, self.screen.selector_of(cover))
-                        .with_context(&format!("; {}", self.on_screen())),
+                    crate::failure::StepError::covered_err(
+                        selector,
+                        self.screen.selector_of(cover),
+                    )
+                    .with_context(&format!("; {}", self.on_screen())),
                 ));
             }
         } else if let Some(target) = self.screen.bounds_in_root(id) {
@@ -3121,8 +3130,11 @@ impl Headless {
                 && let Some(cover) = self.screen.covering(id, point)
             {
                 return Err(self.record_error(
-                    crate::failure::StepError::covered_err(selector, self.screen.selector_of(cover))
-                        .with_context(&format!("; {}", self.on_screen())),
+                    crate::failure::StepError::covered_err(
+                        selector,
+                        self.screen.selector_of(cover),
+                    )
+                    .with_context(&format!("; {}", self.on_screen())),
                 ));
             }
         }

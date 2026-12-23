@@ -9552,9 +9552,7 @@ impl<M: TextEngine> Core<M> {
             Action::MeasureScrollPosition(id, answer) => {
                 self.components.scroll_positions.push((id, answer))
             }
-            Action::MeasureGridTracks(id, answer) => {
-                self.components.grid_tracks.push((id, answer))
-            }
+            Action::MeasureGridTracks(id, answer) => self.components.grid_tracks.push((id, answer)),
             Action::Evaluate(node, script, timeout, answer) => {
                 self.start_web_evaluation(node, script, timeout, answer)
             }

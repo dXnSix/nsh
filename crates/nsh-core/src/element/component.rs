@@ -3723,10 +3723,16 @@ pub(crate) fn format_prop_ts_with_inspector(
                 )
             }
             VisibleWhen::Truthy { prop, .. } => {
-                format!("{{ readonly prop: {}; readonly truthy: true }}", ts_string(prop))
+                format!(
+                    "{{ readonly prop: {}; readonly truthy: true }}",
+                    ts_string(prop)
+                )
             }
             VisibleWhen::Falsy { prop, .. } => {
-                format!("{{ readonly prop: {}; readonly falsy: true }}", ts_string(prop))
+                format!(
+                    "{{ readonly prop: {}; readonly falsy: true }}",
+                    ts_string(prop)
+                )
             }
         };
         fields.push(format!("readonly visibleWhen: {vw_ts}"));

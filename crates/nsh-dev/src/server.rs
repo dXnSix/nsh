@@ -692,7 +692,10 @@ fn take_step_outcome(
     match outcome {
         Ok(outcome) => outcome,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => StepOutcome::failed(
-            format!("the host did not take the step in {} s", timeout.as_secs_f64()),
+            format!(
+                "the host did not take the step in {} s",
+                timeout.as_secs_f64()
+            ),
             Some(crate::protocol::TestErrorKind::TimedOut),
         ),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) if size > OLD_HOST_FRAME_SIZE => {

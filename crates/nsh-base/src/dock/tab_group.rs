@@ -794,7 +794,9 @@ pub(crate) fn tab_with_options(
             coordinator::move_tab_drag(a, e.page, e.screen, e.modifiers)
         })
         .on_responder_release(move |e: &ResponderEvent| {
-            let panel = a.drag.with_untracked(|d| d.as_ref().map(|d| d.panel.clone()));
+            let panel = a
+                .drag
+                .with_untracked(|d| d.as_ref().map(|d| d.panel.clone()));
             let before_edits = a.edit_rev.get();
             coordinator::drop_tab_drag(a, e.page, e.screen, e.modifiers);
             if let Some(panel) = panel

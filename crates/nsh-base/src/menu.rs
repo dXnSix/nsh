@@ -3083,13 +3083,7 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
                             anchor.cancel_press();
                             keyed.replace(None);
                             point.set(Some(page));
-                            on_hold(
-                                true,
-                                OpenChangeReason::LongPress,
-                                None,
-                                None,
-                                Some(pointer),
-                            );
+                            on_hold(true, OpenChangeReason::LongPress, None, None, Some(pointer));
                         }
                     };
                     if is_system() {

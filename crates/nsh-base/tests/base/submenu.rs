@@ -708,7 +708,9 @@ fn ItemTrigger() -> impl IntoElement {
                     submenu()
                         .trigger(
                             menu_item()
-                                .on_select(move |_: &_| log.update(|l| l.push("chose status".into())))
+                                .on_select(move |_: &_| {
+                                    log.update(|l| l.push("chose status".into()))
+                                })
                                 .child(view().test_id("status").child(text("Status"))),
                         )
                         .child(choice("Away"))

@@ -77,6 +77,10 @@ use std::{path::Path, sync::Arc};
 use nsh_core::element::Registry;
 #[cfg(feature = "bundle")]
 use nsh_core::element::description::SetDescription;
+pub use nsh_dev::protocol::{
+    DiagnosticLevel, ExecutionFidelity, RuntimeDiagnostic, TargetCapabilities, TestErrorKind,
+    TestWorkCounts,
+};
 #[cfg(feature = "bundle")]
 use nsh_engine::{Bundle, EngineConfig};
 
@@ -87,10 +91,6 @@ pub use self::headless::{
     AudioCall, Browser, DialogAnswer, DirectoryAssets, Headless, HistoryEntry, RecordingNetwork,
     StubHandler, StubNetwork, StubReply, StubResponse, StubRoute, WAIT, default_answer,
     print_batch, start,
-};
-pub use nsh_dev::protocol::{
-    DiagnosticLevel, ExecutionFidelity, RuntimeDiagnostic, TargetCapabilities, TestErrorKind,
-    TestWorkCounts,
 };
 pub use self::{
     drag::DragOptions,

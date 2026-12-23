@@ -1778,11 +1778,11 @@ impl AppSet {
                 .iter()
                 .chain(self.parts.iter().flat_map(|p| &p.submodules))
                 .any(|sub| {
-                module == sub
-                    || module
-                        .strip_prefix(sub.as_str())
-                        .is_some_and(|rest| rest.starts_with('/'))
-            })
+                    module == sub
+                        || module
+                            .strip_prefix(sub.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
     }
 
     /// The gates of the parts `keep` selects, in order, or the set's one

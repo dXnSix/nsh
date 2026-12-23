@@ -127,13 +127,13 @@ mod nested_indicator;
 #[cfg(target_os = "macos")]
 mod nested_run_loop;
 #[cfg(target_os = "macos")]
-mod owned_window_ordering;
-#[cfg(target_os = "macos")]
 mod overlay_above_dock;
 #[cfg(target_os = "macos")]
 mod overlay_menu_bar;
 #[cfg(target_os = "macos")]
 mod overlay_open_focus;
+#[cfg(target_os = "macos")]
+mod owned_window_ordering;
 #[cfg(target_os = "macos")]
 mod pan_input;
 #[cfg(target_os = "macos")]

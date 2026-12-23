@@ -345,7 +345,11 @@ pub(crate) fn other_mouse_button(
     let Some(cg) = CGEvent::new_mouse_event(None, cg_type, cg_pt, CGMouseButton::Center) else {
         return;
     };
-    CGEvent::set_integer_value_field(Some(&cg), CGEventField::MouseEventButtonNumber, button_number);
+    CGEvent::set_integer_value_field(
+        Some(&cg),
+        CGEventField::MouseEventButtonNumber,
+        button_number,
+    );
     CGEvent::set_integer_value_field(
         Some(&cg),
         CGEventField::MouseEventWindowUnderMousePointer,

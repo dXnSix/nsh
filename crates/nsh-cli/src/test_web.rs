@@ -516,7 +516,13 @@ impl Native for WebNative {
         let mut bits = 0u32;
         for name in keys.split('+') {
             match name.trim().to_ascii_lowercase().as_str() {
-                "mod" => bits |= if cfg!(target_os = "macos") { META } else { CTRL },
+                "mod" => {
+                    bits |= if cfg!(target_os = "macos") {
+                        META
+                    } else {
+                        CTRL
+                    }
+                }
                 "ctrl" | "control" => bits |= CTRL,
                 "alt" | "option" => bits |= ALT,
                 "shift" => bits |= SHIFT,

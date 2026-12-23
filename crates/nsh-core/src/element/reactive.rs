@@ -2275,14 +2275,12 @@ mod bridge_tests {
         let layout = crate::TextEngine::layout(
             &engine,
             &prepared,
-            crate::geometry::size(crate::geometry::Points(400.0), crate::geometry::Points(80.0)),
+            crate::geometry::size(
+                crate::geometry::Points(400.0),
+                crate::geometry::Points(80.0),
+            ),
         );
-        let geometry = crate::TextGeometry::new(
-            std::rc::Rc::new(engine),
-            layout,
-            text,
-            &[],
-        );
+        let geometry = crate::TextGeometry::new(std::rc::Rc::new(engine), layout, text, &[]);
 
         let _guard = BridgeGuard::install(&MOCK_BRIDGE);
         MOCK_GRAPH.with(|g| g.set(runtime.graph.get().cast::<c_void>()));
@@ -2301,7 +2299,10 @@ mod bridge_tests {
         let ((), stopped) = crate::element::with_propagation_scope(|| {
             crate::element::stop_propagation();
         });
-        assert!(stopped, "stop_propagation must propagate through ReactiveTlsBridge");
+        assert!(
+            stopped,
+            "stop_propagation must propagate through ReactiveTlsBridge"
+        );
 
         let decoded_host = crate::element::renderer::__decoding_props_of(42, || {
             try_with_data(|d| d.decoding_host).unwrap_or(0)
