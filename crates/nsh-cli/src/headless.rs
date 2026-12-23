@@ -1026,13 +1026,15 @@ impl VirtualDisplay {
                 output.set_preferred(mode);
                 let _output_global = output.create_global::<State>(&dh);
 
-                let listener = match ListeningSocketSource::with_name(&bind_path) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(format!("bind {}: {e}", bind_path.display())));
-                        return;
-                    }
-                };
+                let listener =
+                    match ListeningSocketSource::with_name(bind_path.to_string_lossy().as_ref()) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            let _ =
+                                ready_tx.send(Err(format!("bind {}: {e}", bind_path.display())));
+                            return;
+                        }
+                    };
                 if let Err(e) =
                     event_loop
                         .handle()

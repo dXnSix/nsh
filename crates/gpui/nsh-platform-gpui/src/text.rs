@@ -2872,7 +2872,12 @@ fn clip_fill(state: &ViewState) -> Option<Color> {
     }
     e.background_images
         .first()
-        .and_then(|g| g.stops.iter().map(|s| s.color).find(|c| c.0 & 0xff != 0))
+        .and_then(|g| {
+            g.stops
+                .iter()
+                .map(|s| s.color)
+                .find(|c| !c.is_transparent())
+        })
         .or_else(|| Some(state.background()).filter(|c| !c.is_transparent()))
 }
 

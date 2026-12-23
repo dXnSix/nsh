@@ -1601,7 +1601,7 @@ mod tests {
             // 1) Pure visual style + unchanged frame + a11y label keep the cache.
             let mut visual_only = Box::<ViewStyle>::default();
             visual_only.opacity = 0.75;
-            visual_only.background_color = Color(0xeeee_eeff);
+            visual_only.background_color = Color::from_srgb_u32(0xeeee_eeff);
             apply_batch(
                 &surface,
                 vec![
@@ -1893,7 +1893,7 @@ mod tests {
                 let size = ((520.0 * scale) as u32, (360.0 * scale) as u32);
                 let surface = Surface::new(Default::default());
                 surface.resized(size, scale);
-                surface.root.state_mut().style.background_color = Color(0x0d11_17ff);
+                surface.root.state_mut().style.background_color = Color::from_srgb_u32(0x0d11_17ff);
 
                 const AREA: u32 = 300;
                 const SCROLL: u32 = 301;
@@ -1908,9 +1908,9 @@ mod tests {
                             font_size: Points(13.0),
                             line_height: Points(20.0),
                             color: if line % 2 == 0 {
-                                Color(0xc9d1_d9ff)
+                                Color::from_srgb_u32(0xc9d1_d9ff)
                             } else {
-                                Color(0x79c0_ffff)
+                                Color::from_srgb_u32(0x79c0_ffff)
                             },
                             ..ResolvedTextStyle::default()
                         },
@@ -1922,7 +1922,7 @@ mod tests {
                 let mut area_props = Box::<ViewProps>::default();
                 area_props.selectable_view = true;
                 let mut card_style = Box::<ViewStyle>::default();
-                card_style.background_color = Color(0x161b_22ff);
+                card_style.background_color = Color::from_srgb_u32(0x161b_22ff);
                 card_style.border_radius = Points(12.0);
                 card_style.continuous_corners = false;
                 card_style.overflow_hidden = true;
@@ -2065,7 +2065,7 @@ mod tests {
             let size = (460u32, 260u32);
             let surface = Surface::new(Default::default());
             surface.resized(size, 1.0);
-            surface.root.state_mut().style.background_color = Color(0xffff_ffff);
+            surface.root.state_mut().style.background_color = Color::from_srgb_u32(0xffff_ffff);
 
             const AREA: u32 = 400;
             const SCROLL: u32 = 401;
@@ -2076,7 +2076,7 @@ mod tests {
                     offset_x: Points(1.0),
                     offset_y: Points(2.0),
                     radius: Points(0.0),
-                    color: Color(0x0000_0055),
+                    color: Color::from_srgb_u32(0x0000_0055),
                 }),
                 ..Default::default()
             };
@@ -2086,7 +2086,7 @@ mod tests {
                     ResolvedTextStyle {
                         font_size: Points(14.0),
                         line_height: Points(22.0),
-                        color: Color(0x1111_11ff),
+                        color: Color::from_srgb_u32(0x1111_11ff),
                         decoration: TextDecoration {
                             underline: line % 3 == 0,
                             line_through: line % 5 == 0,
@@ -2104,9 +2104,9 @@ mod tests {
                     ResolvedTextStyle {
                         font_size: Points(14.0),
                         line_height: Points(22.0),
-                        color: Color(0x0969_daff),
+                        color: Color::from_srgb_u32(0x0969_daff),
                         background: Some(nsh_core::TextBackground {
-                            color: Color(0xddf4_ffff),
+                            color: Color::from_srgb_u32(0xddf4_ffff),
                             radius: Points(4.0),
                             node: line + 1,
                             top: Default::default(),
@@ -2125,7 +2125,7 @@ mod tests {
                     ResolvedTextStyle {
                         font_size: Points(14.0),
                         line_height: Points(22.0),
-                        color: Color(0x2429_2fff),
+                        color: Color::from_srgb_u32(0x2429_2fff),
                         ..ResolvedTextStyle::default()
                     },
                 );
@@ -2247,7 +2247,7 @@ mod tests {
         let plain_style = ResolvedTextStyle {
             font_size: Points(14.0),
             line_height: Points(20.0),
-            color: Color(0x1f23_28ff),
+            color: Color::from_srgb_u32(0x1f23_28ff),
             ..ResolvedTextStyle::default()
         };
 
@@ -2256,7 +2256,7 @@ mod tests {
             let size = (400u32, 600u32);
             let surface = Surface::new(Default::default());
             surface.resized(size, 1.0);
-            surface.root.state_mut().style.background_color = Color(0xffff_ffff);
+            surface.root.state_mut().style.background_color = Color::from_srgb_u32(0xffff_ffff);
 
             const AREA: u32 = 1000;
             const SCROLL: u32 = 1001;
@@ -2308,7 +2308,7 @@ mod tests {
                 items.push(frame_item(id, 0.0, (i * 56) as f32, 380.0, 50.0));
                 if i % 2 == 1 {
                     let mut style = Box::<ViewStyle>::default();
-                    style.background_color = Color(0xf6f8_faff);
+                    style.background_color = Color::from_srgb_u32(0xf6f8_faff);
                     items.push(MountItem::ViewStyle { id, style });
                 }
                 items.push(MountItem::Insert {
@@ -2433,7 +2433,7 @@ mod tests {
             let size = (800u32, 600u32);
             let surface = Surface::new(Default::default());
             surface.resized(size, 1.0);
-            surface.root.state_mut().style.background_color = Color(0x0d11_17ff);
+            surface.root.state_mut().style.background_color = Color::from_srgb_u32(0x0d11_17ff);
 
             const AREA: u32 = 3000;
             const SCROLL: u32 = 3001;
@@ -2441,14 +2441,14 @@ mod tests {
             const CODE: u32 = 3003;
 
             let palette = [
-                Color(0xff7b_72ff),
-                Color(0xd2a8_ffff),
-                Color(0x79c0_ffff),
-                Color(0xa5d6_ffff),
-                Color(0xc9d1_d9ff),
-                Color(0x8b94_9eff),
-                Color(0xffa6_57ff),
-                Color(0x7ee7_87ff),
+                Color::from_srgb_u32(0xff7b_72ff),
+                Color::from_srgb_u32(0xd2a8_ffff),
+                Color::from_srgb_u32(0x79c0_ffff),
+                Color::from_srgb_u32(0xa5d6_ffff),
+                Color::from_srgb_u32(0xc9d1_d9ff),
+                Color::from_srgb_u32(0x8b94_9eff),
+                Color::from_srgb_u32(0xffa6_57ff),
+                Color::from_srgb_u32(0x7ee7_87ff),
             ];
             let mut code_text = AttributedText::default();
             for line in 0..1000u32 {
@@ -2483,7 +2483,7 @@ mod tests {
             events.set(EventKind::SelectionChange, true);
 
             let mut card_style = Box::<ViewStyle>::default();
-            card_style.background_color = Color(0x161b_22ff);
+            card_style.background_color = Color::from_srgb_u32(0x161b_22ff);
             card_style.border_radius = Points(12.0);
             card_style.overflow_hidden = true;
 
@@ -2655,7 +2655,7 @@ mod tests {
             let size = (800u32, 600u32);
             let surface = Surface::new(Default::default());
             surface.resized(size, 1.0);
-            surface.root.state_mut().style.background_color = Color(0x0d11_17ff);
+            surface.root.state_mut().style.background_color = Color::from_srgb_u32(0x0d11_17ff);
 
             const AREA: u32 = 4000;
             const SCROLL: u32 = 4001;
@@ -2671,7 +2671,7 @@ mod tests {
             events.set(EventKind::SelectionChange, true);
 
             let mut card_style = Box::<ViewStyle>::default();
-            card_style.background_color = Color(0x161b_22ff);
+            card_style.background_color = Color::from_srgb_u32(0x161b_22ff);
             card_style.border_radius = Points(12.0);
             card_style.overflow_hidden = true;
 
@@ -2725,13 +2725,13 @@ mod tests {
             let code_style = ResolvedTextStyle {
                 font_size: Points(13.0),
                 line_height: Points(20.0),
-                color: Color(0xc9d1_d9ff),
+                color: Color::from_srgb_u32(0xc9d1_d9ff),
                 ..ResolvedTextStyle::default()
             };
             let gutter_style = ResolvedTextStyle {
                 font_size: Points(12.0),
                 line_height: Points(20.0),
-                color: Color(0x6e76_81ff),
+                color: Color::from_srgb_u32(0x6e76_81ff),
                 ..ResolvedTextStyle::default()
             };
 

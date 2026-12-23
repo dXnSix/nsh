@@ -3842,7 +3842,8 @@ mod tests {
                     assert!(wait_until(|| window.is_active()));
                     assert!(wait_until(|| GtkWindowExt::focus(&window)
                         .is_some_and(|f| f == editor || f.is_ancestor(&editor))));
-                    let backspace = crate::xtest::key_keysym(nsh_core::keymap::Key::Backspace);
+                    let backspace =
+                        crate::xtest::key_keysym(nsh_core::keymap::Key::Backspace).expect("keysym");
                     for n in 1..=2 {
                         assert!(x.stroke(&[], backspace));
                         assert!(

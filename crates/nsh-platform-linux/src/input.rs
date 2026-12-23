@@ -1856,7 +1856,8 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
     | Simulated::Move(x, y)
     | Simulated::Wheel(x, y, ..)
     | Simulated::Hover(x, y)
-    | Simulated::ContextMenu(x, y)) = action;
+    | Simulated::ContextMenu(x, y)
+    | Simulated::PressButton(x, y, _)) = action;
     surface.input.last.set(Some((x, y)));
     if matches!(action, Simulated::Down(..) | Simulated::ContextMenu(..)) {
         pointer_input(surface);

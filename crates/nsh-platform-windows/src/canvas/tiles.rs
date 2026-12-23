@@ -753,8 +753,10 @@ mod tests {
     };
     use rustc_hash::FxHashMap;
 
-    use super::super::{TextCache, record, record_tile, tests::pixels};
-    use super::*;
+    use super::{
+        super::{TextCache, record, record_tile, tests::pixels},
+        *,
+    };
 
     /// A tree-like drawing: panned and zoomed, then `n` dots, lines and
     /// squares (each in a `save … restore`) scattered over 0 ..= 1000 content
@@ -766,12 +768,12 @@ mod tests {
             CanvasOp::Translate(Num::Slot(0), Num::Slot(1)),
             CanvasOp::Scale(Num::Slot(2), Num::Slot(2)),
             CanvasOp::LineWidth(Num::Slot(3)),
-            CanvasOp::StrokeStyle(Paint::Color(Color(0x2060c0ff))),
+            CanvasOp::StrokeStyle(Paint::Color(Color::from_srgb_u32(0x2060c0ff))),
         ];
         for i in 0..n {
             let x = (i * 37 % 1000) as f32;
             let y = (i * 91 % 1000) as f32;
-            ops.push(CanvasOp::FillStyle(Paint::Color(Color(
+            ops.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(
                 0xff000080 | ((i as u32 * 40) % 255) << 16,
             ))));
             ops.push(CanvasOp::BeginPath);
@@ -792,7 +794,9 @@ mod tests {
             ops.push(CanvasOp::Save);
             ops.push(CanvasOp::Translate(c(x), c(y + 12.0)));
             ops.push(CanvasOp::GlobalAlpha(c(0.6)));
-            ops.push(CanvasOp::FillStyle(Paint::Color(Color(0x30a040ff))));
+            ops.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(
+                0x30a040ff,
+            ))));
             ops.push(CanvasOp::FillRect([c(-4.0), c(-4.0), c(8.0), c(8.0)]));
             ops.push(CanvasOp::Restore);
         }
@@ -959,7 +963,9 @@ mod bench {
             ops.push(CanvasOp::GlobalAlpha(c(if i % 3 == 0 { 0.5 } else { 1.0 })));
             ops.push(CanvasOp::Save);
             ops.push(CanvasOp::Translate(c(x), c(y)));
-            ops.push(CanvasOp::FillStyle(Paint::Color(Color(0x80c0ffff))));
+            ops.push(CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(
+                0x80c0ffff,
+            ))));
             ops.push(CanvasOp::FillRect([c(-20.0), c(-20.0), c(40.0), c(40.0)]));
             ops.push(CanvasOp::Restore);
             ops.push(CanvasOp::BeginPath);
