@@ -1334,7 +1334,7 @@ effect(move || {
 const network: Accessor<NetworkState>;
 ```
 
-设备现在怎样连到网络：`online`（只有系统确知没有路由时才为 false）、路由所走链路的 `kind`（`"wifi"`、`"cellular"`、`"wired"`、`"other"`，离线为 `"none"`，平台不报告时为 `"unknown"`，按在线处理）、这条链路是否 `expensive` 或 `constrained`（低数据模式、流量节省程序），以及在 iOS 上用户是否允许应用使用蜂窝数据（`cellularData`：用户决定之前为 `"unknown"`，另有 `"restricted"`、`"notRestricted"`）。响应式：读取它的 effect 会在路由变化时重新运行，离线时失败的请求就在这里重试。iOS 和 macOS 跟随系统的路径监视器，Android 跟随默认网络，Web 读取 `navigator.onLine` 和 `navigator.connection`；Windows、Linux、GPUI 和终端报告 `"unknown"`（[网络](../docs/device-and-environment.md#网络)）。Rust：`network() -> Network`（`network().online()`、`.kind`、`.expensive`、`.constrained`、`.cellular_data`）。
+设备现在怎样连到网络：`online`（只有系统确知没有路由时才为 false）、路由所走链路的 `kind`（`"wifi"`、`"cellular"`、`"wired"`、`"other"`，离线为 `"none"`，平台不报告时为 `"unknown"`，按在线处理）、这条链路是否 `expensive` 或 `constrained`（低数据模式、流量节省程序），以及在 iOS 上用户是否允许应用使用蜂窝数据（`cellularData`：用户决定之前为 `"unknown"`，另有 `"restricted"`、`"notRestricted"`）。响应式：读取它的 effect 会在路由变化时重新运行，离线时失败的请求就在这里重试。iOS 和 macOS 跟随系统的路径监视器，Android 跟随默认网络，Windows 跟随活动互联网连接配置文件，Web 读取 `navigator.onLine` 和 `navigator.connection`；Linux、GPUI 和终端报告 `"unknown"`（[网络](../docs/device-and-environment.md#网络)）。Rust：`network() -> Network`（`network().online()`、`.kind`、`.expensive`、`.constrained`、`.cellular_data`）。
 
 ```tsx tabs
 effect(() => {
@@ -1433,7 +1433,7 @@ const fpsEnabled: Accessor<boolean>;
 function setFpsEnabled(enabled: boolean): void;
 ```
 
-`setFpsEnabled(true)` 打开性能监视器，`false` 关闭它：macOS 上是应用右上角的面板（见 [macOS](../docs/macos.md#性能监视器)），iOS、Windows、Linux 和 GPUI 上是每秒一行 `nsh::perf` 日志，终端上是一行状态（见[性能](../docs/performance.md#在屏幕上--fps)）。`fpsEnabled()` 表示监视器是否在测量，以平台报告的为准（响应式），所以开关显示的是平台实际的状态；应用用 `--fps` 或环境变量 `NSH_FPS=1` 启动时它也为开。在没有监视器的平台上（Android、Web），`fpsEnabled()` 保持为 `false`。Rust：`set_fps_enabled(true)`、`fps_enabled() -> bool`。
+`setFpsEnabled(true)` 打开性能监视器，`false` 关闭它：macOS 上是应用右上角的面板（见 [macOS](../docs/macos.md#性能监视器)），iOS、Android、Windows、Linux 和 GPUI 上是每秒一行 `nsh::fps` 日志，终端上是一行状态（见[性能](../docs/performance.md#在屏幕上--fps)）。`fpsEnabled()` 表示监视器是否在测量，以平台报告的为准（响应式），所以开关显示的是平台实际的状态；应用用 `--fps` 或环境变量 `NSH_FPS=1` 启动时它也为开。在没有监视器的平台上（Web），`fpsEnabled()` 保持为 `false`。Rust：`set_fps_enabled(true)`、`fps_enabled() -> bool`。
 
 ```tsx
 <Switch checked={fpsEnabled()} onChange={({ checked }) => setFpsEnabled(checked)} />
@@ -1863,7 +1863,7 @@ view()
 
 ## Clipboard
 
-剪贴板 API 读写系统剪贴板：各平台都能读写文本（iOS 上是 `UIPasteboard`，Android 上是 `ClipboardManager`，桌面上是 `NSPasteboard`、GDK 和 Win32 剪贴板，Web 上是 `navigator.clipboard`）；iOS、桌面和 Web 还能读写图片，桌面和 Mac Catalyst 还能读到在文件管理器里复制的文件。Rust 代码调用 `nsh_core::prelude` 中的函数（`set_clipboard_text`、`clipboard_text` 等）；TSX 从 `nsh` 导入 `Clipboard`。
+剪贴板 API 读写系统剪贴板：各平台都能读写文本（iOS 上是 `UIPasteboard`，Android 上是 `ClipboardManager`，桌面上是 `NSPasteboard`、GDK 和 Win32 剪贴板，Web 上是 `navigator.clipboard`）；iOS、Android、桌面和 Web 还能读写图片，桌面和 Mac Catalyst 还能读到在文件管理器里复制的文件（Android 上是其他应用放到剪贴板上的文件）。Rust 代码调用 `nsh_core::prelude` 中的函数（`set_clipboard_text`、`clipboard_text` 等）；TSX 从 `nsh` 导入 `Clipboard`。
 
 ```tsx tabs
 import { Clipboard } from "nsh";
@@ -1912,9 +1912,8 @@ interface ClipboardImage {
 
 Rust 的读取函数返回一个应答，在任务中（`spawn`，或 `async` 模块函数）await 它；`ClipboardImage` 是 `nsh_core::element::ClipboardImage`，含 `url` 和 `size`（一个 `Size<DevicePixels>`）。
 
-iOS、桌面和 Web 上可以通过剪贴板传递图片。在 Android 上，剪贴板传递文本：`writeImage` 和 `readImage` 以 `code` 为
-`"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` 的 `Error` 拒绝，`hasImage` 返回 `false`。在 Rust 中，`set_clipboard_image`
-在那里保持剪贴板不变，`clipboard_image` 返回 `None`。
+iOS、Android、桌面和 Web 上可以通过剪贴板传递图片。Android 的剪贴板以 `content:` URI 存放图片：`writeImage`
+把图片保存在应用的缓存里，再把应用自己提供的 URI 放到剪贴板上；`readImage` 读取剪贴板 URI 中的第一张图片，前提是放入它的应用仍在提供该 URI。
 
 用户也可以自己从[可选文本](../elements/text.md)中复制；剪贴板 API 用于在代码中复制，比如“复制”按钮。
 
@@ -1927,6 +1926,8 @@ writeText(text: string): Promise<ClipboardWrite>;
 把 `text` 放到剪贴板上，替换原有内容。Rust：`set_clipboard_text(text)`。
 
 结果表示这次写入的情况：系统剪贴板接收时为 `"written"`（Windows、macOS、Web），被拒绝时为 `"failed"`（剪贴板被其他应用占用、浏览器拒绝），平台无法确认时为 `"requested"`（iOS、Android、Linux、GPUI 宿主、终端）。NSH 不会读回剪贴板来确认。只在 `"written"` 时显示“已复制”，`"failed"` 时保留手动复制入口。Rust 中返回 `ClipboardWrite`；不关心结果时直接丢弃，写入照常进行。
+
+Android 的剪贴板最多接收约 1 MB 的文本；更大的文本不会写入，剪贴板保持原样。
 
 ```tsx tabs
 import { signal, Text, View } from "nsh";
@@ -2129,7 +2130,7 @@ on_key_with("mod+v", KeyOptions { when: When::Always, ..KeyOptions::default() },
 hasImage(): Promise<boolean>;
 ```
 
-返回剪贴板上是否有图片，不读取内容：iOS 上不会出现粘贴提示。Rust：`clipboard_has_image()`。Android 上返回 `false`。
+返回剪贴板上是否有图片，不读取内容：iOS 上不会出现粘贴提示。Rust：`clipboard_has_image()`。
 
 ### Clipboard.writeImage
 
@@ -2137,7 +2138,7 @@ hasImage(): Promise<boolean>;
 writeImage(src: string): Promise<void>;
 ```
 
-把 `src`（base64 `data:` URL，或 `readImage` 给的 `url`）的图片放到剪贴板上，替换原有内容。Rust：`set_clipboard_image(src)`。Windows 上接受 PNG，这是浏览器、Office 和截图工具读取的格式。Web 上图片以 PNG 放到剪贴板，这是浏览器写入的图片格式；其他格式的图片同时原样放上去：作为 HTML（`<img>`，粘贴时在 `html` 里），在 Chromium 系浏览器中还作为原图，`readImage` 读回的就是它，所以 GIF 保留动画。Android 上以 `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` 拒绝。
+把 `src`（base64 `data:` URL，或 `readImage` 给的 `url`）的图片放到剪贴板上，替换原有内容。Rust：`set_clipboard_image(src)`。Windows 上图片以 PNG 和位图（`CF_DIB`）放到剪贴板，供浏览器、Office、截图工具和传统 Win32 应用读取；非 PNG 图片会转换为 PNG。Web 上图片以 PNG 放到剪贴板，这是浏览器写入的图片格式；其他格式的图片同时原样放上去：作为 HTML（`<img>`，粘贴时在 `html` 里），在 Chromium 系浏览器中还作为原图，`readImage` 读回的就是它，所以 GIF 保留动画。Android 上图片以应用从缓存提供的 `content:` URI 放到剪贴板，下一次 `writeImage` 会替换缓存里的文件：之前写入的图片就不能再粘贴了。
 
 ```tsx tabs
 await Clipboard.writeImage(image.url);
@@ -2153,7 +2154,7 @@ set_clipboard_image(image.url.clone());
 readFiles(): Promise<string[]>;
 ```
 
-返回在文件管理器（访达、资源管理器、Files）里复制的文件和文件夹的 `file:` URL，按原顺序，没有时为 `[]`：与[文件拖放](../elements/view.md#桌面文件拖放)给出的 URL 相同。Rust：`clipboard_files()`。解析 URL 得到路径。
+返回在文件管理器（访达、资源管理器、Files）里复制的文件和文件夹的 `file:` URL，按原顺序，没有时为 `[]`：与[文件拖放](../elements/view.md#桌面文件拖放)给出的 URL 相同。Rust：`clipboard_files()`。解析 URL 得到路径。Android 上是其他应用以 `content:` URI 放到剪贴板上的文件（包括 `writeImage` 放上的图片），拷贝到应用的缓存中。
 
 ```tsx tabs
 const files = await Clipboard.readFiles();
@@ -2266,7 +2267,7 @@ pickImages(options?: PickImagesOptions): Promise<PickedImage[]>;
 - **按显示的样子。** `size` 是图片显示时的像素大小，已经按拍摄方向摆正。NSH 重新编码的图片不带元数据（没有位置信息）；
   原样交出的图片保留它自己的元数据。
 
-在 Windows、Linux 和 GPUI 窗口中，对话框只提供请求接受的格式（`"compatible"` 时是 JPEG、PNG、GIF 和 WebP），文件按保存时的
+在 Linux 和 GPUI 窗口中，对话框只提供请求接受的格式（`"compatible"` 时是 JPEG、PNG、GIF 和 WebP），文件按保存时的
 样子和大小交出。
 
 聊天输入框附加一张照片，编辑消息时显示它，发送时上传：
@@ -2659,7 +2660,7 @@ const UrlScheme: {
 | 原生平台，以及 iframe 中的 Web | 最后一个打开应用的链接（启动应用的链接同时作为第一个 `open` 到达），或之后 `setUrl` 设置的地址；两者都没有时为 `null` | 为 `url()` 保存这个 URL，带 `history: "push"` 时也一样（没有可以压入的历史记录）；在 iOS 和 macOS 上，开启了的应用还会把它交给系统（[见下文](#handoff)） |
 
 URL 不是字符串、超过 16 KiB 或含有空白字符时抛出 `TypeError`；在 Web 上应用占据整个页面时，不是页面同源 URL 的地址同样抛出 `TypeError`。
-应用只有一个地址，Rust 读的也是它，`url()` 直接读取它：链接、Rust 的 `set_app_url` 和 `setUrl` 的改动都立即可见。在上表的平台上，启动应用的链接在应用的代码运行之前就已到达，所以第一次调用 `url()` 就能读到它，它同时也作为第一个 `open` 到达（在 Web 上，页面的地址从一开始就在）。
+应用只有一个地址，Rust 读的也是它，`url()` 直接读取它：链接、Rust 的 `set_app_url` 和 `setUrl` 的改动都立即可见。在上表的平台上，启动应用的链接在应用的代码运行之前就已到达，所以第一次调用 `url()` 就能读到它，它同时也作为第一个 `open` 到达（macOS 上应用的代码在系统启动它的过程中就开始运行，这个链接可能晚于第一次 `url()` 到达，但一定作为第一个 `open` 到达；在 Web 上，页面的地址从一开始就在）。
 在 Web 上，正在显示的栈里压入的每个页面都有自己的历史记录，浏览器的后退就在应用内后退：栈的页面返回，地址变为那条记录的地址，
 和应用自己弹出页面一样不发 `open`（应用用 `popOnBack={false}` 或 `onBackPress` 留下的页面保留它的历史记录和地址）。前进到栈里已经没有的页面，以及回到页面上一次加载留下的历史记录（刷新会保留它们）时，这条记录的地址像链接一样作为 `open` 到达：应用显示它指向的页面（如下例），不处理它的应用停在原处。应用用 `url()` 构建最初的路由，在栈的
 [`onChange`](../elements/nav-stack.md) 里设置顶层页面的地址，并显示链接指向的页面，它的页面就在所有平台上都有了地址：
@@ -2743,6 +2744,8 @@ UrlScheme.on("change", ({ url }) => tab.set(tabOf(url)));
 ## Sound
 
 两个原语负责出声，各管一类音频。`Sound` 是短音效（点击、提示、告警）：一次解码进内存，之后可以播放任意多次、彼此叠加，调用后一帧之内开始发声——提前加载，在事件处理里播放。`AudioPlayer` 播放长音频（语音消息、音乐、录音），边播边从源读取，具备播放器的状态：位置、时长、暂停、跳转、速率和循环。macOS 和 iOS 用 AVFoundation 播放（音效用 `AVAudioEngine`，播放器用 `AVPlayer`；iOS 上音频会话为 `ambient`，与其他应用的声音混音并遵循静音开关），Windows 用 XAudio2 和 Media Foundation，Android 用 `SoundPool` 和 `MediaPlayer`，Linux 的音效用 GStreamer、播放器用 GTK 的媒体流（播放器的速率保持为 1），Web 用 Web Audio API 和音频元素（页面上用户第一次操作之后才出声）。在平台可能不出声的地方先检查 `Sound.available()`；那里 `load` 和 `play()` 以 `"unavailable"` 失败。Rust 代码调用 `nsh_core::prelude` 的 `load_sound` 和 `audio_player`；TSX 从 `nsh` 导入 `Sound` 和 `AudioPlayer`。
+
+在 Android 上，拔下耳机或蓝牙耳机断开时播放器会暂停：`state` 变为 `"paused"`，调用 `play()` 继续播放。
 
 ```tsx tabs
 import { AudioPlayer, Sound } from "nsh";
@@ -3795,7 +3798,11 @@ type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E>;
 
 `name` 是应用的 Rust crate 注册的渲染器；`spec` 列出它的属性和事件，与 [`nativeComponent`](#nativecomponent) 相同。每个属性在变化时发送给渲染器；绑定到动画值的属性每帧更新，不经过 JS。子元素绘制在渲染器的帧之上。
 
+在 `prepare` 中，渲染器可以通过 `cx.adapter()` 和 `cx.instance()` 借用原始的 wgpu 适配器和实例，配合 `cx.device()` 和 `cx.queue()` 在同一设备上初始化外部渲染器。如果运行时只提供设备和队列，前两个方法都返回 `None`。
+
 渲染器实现 `nsh-gpu` crate 的 `GpuRenderer`（该 crate 再导出了 `wgpu`）：在 `prepare` 中一次性创建管线，在 `set_prop` 中接收属性，在 `render` 中把一帧编码到 `frame.target()`。属性、视图尺寸或缩放变化时会渲染一帧；`animating()` 返回 `true` 期间每个显示帧都渲染。`frame.emit(name, data)` 发送事件：`pick` 对应 `onPick`。
+
+在原生平台上，渲染器 panic 会写入日志，并且只停止这一个渲染器：它的视图通常保留最后一帧，直到重新挂载；其他 GPU 视图继续绘制。
 
 ```tsx tabs
 import { gpuView } from "nsh";
@@ -3855,7 +3862,7 @@ fn scenes(registry: &mut Registry) {
 
 Rust UI 用 `gpu_view().renderer(Spinner::default)`（或 `.renderer_named("app/spinner")`）放置 GPU 视图，用 `.prop(name, value)` 设置属性，用 `.bind_animated_prop(name, &value)` 绑定动画值，用 `.on_native_event(…)` 接收事件。
 
-帧的大小是 `frame.width()` × `frame.height()` 像素，格式为 `frame.format()`（8 位 RGBA 或 BGRA）：先清屏，颜色按 sRGB 编码并预乘 alpha，与 CSS 颜色一致。同一窗口的 GPU 视图共享一个设备：高性能 GPU，开启它的全部 features 和 limits。没有可用 GPU，或 `name` 下没有注册渲染器时，视图只绘制自身样式和子元素。目前 Windows、Linux、macOS、iOS 和 Android 上已能绘制 GPU 视图；其他平台在支持到来之前显示视图的样式和子元素。
+帧的大小是 `frame.width()` × `frame.height()` 像素，格式为 `frame.format()`（8 位 RGBA 或 BGRA）：先清屏，颜色按 sRGB 编码并预乘 alpha，与 CSS 颜色一致。同一窗口的 GPU 视图共享一个设备：高性能 GPU，开启它的全部 features 和 limits。窗口里不再有 GPU 视图一段时间后，设备占用的内存会归还，之后的视图在 `prepare` 中拿到新的设备：GPU 资源在 `prepare` 中创建，不要沿用之前渲染器的。没有可用 GPU，或 `name` 下没有注册渲染器时，视图只绘制自身样式和子元素。目前 Windows、Linux、macOS、iOS 和 Android 上已能绘制 GPU 视图；其他平台在支持到来之前显示视图的样式和子元素。
 
 ## Accessibility
 

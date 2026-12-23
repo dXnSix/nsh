@@ -119,9 +119,10 @@ impl Headless {
     /// The step `keyboard.type(<text>)`: presses a key that types `text`
     /// on the layout in use with no modifiers (a French layout's `é`, a
     /// Russian layout's `ж`, Shift+A's `A`), which no keystroke names. A
-    /// binding of typed characters takes it (`on_key_char`) while no text
-    /// input edits, as the platforms deliver the text a key types; with
-    /// none, the key does nothing here.
+    /// binding of typed characters takes it (`on_key_char`), as the
+    /// platforms deliver the text a key types: while a text input edits,
+    /// only one that fires in text does. With none, the text input with
+    /// the focus types it; else the key does nothing here.
     pub fn press_char(&mut self, text: &str) -> Result<(), String> {
         self.step(format!("keyboard.type({text})"));
         self.input_with(nsh_core::platform::InputModality::Keyboard);
@@ -140,7 +141,13 @@ impl Headless {
         if !composing {
             let mut focus = KeyFocus::default();
             focus.editing = input.is_some();
-            self.send_typed(window, text, nsh_core::keymap::Modifiers::default(), focus);
+            let taken =
+                self.send_typed(window, text, nsh_core::keymap::Modifiers::default(), focus);
+            if !taken && let Some(id) = input {
+                for c in text.chars() {
+                    self.key(id, c);
+                }
+            }
         }
         self.done()
     }
@@ -401,14 +408,16 @@ impl Headless {
                 }
                 // Shift+F10 asks the focused view for its context menu
                 // where the platform reads the key on a view: the web,
-                // Linux and Windows (macOS has no such key; Windows also
-                // opens it on the Menu key, which a keystroke cannot name
-                // here). The nearest view around it listening
+                // Linux, Windows and Android (macOS has no such key; they
+                // also open it on the Menu key, which a keystroke cannot
+                // name here). The nearest view around it listening
                 // hears `onContextMenu`, with no pointer, at its
                 // bottom-start corner; a focused input keeps the key for
                 // its own edit menu.
-                if matches!(self.environment.os, Os::Web | Os::Linux | Os::Windows)
-                    && nsh_core::input::opens_context_menu(false, Some(stroke.key), m)
+                if matches!(
+                    self.environment.os,
+                    Os::Web | Os::Linux | Os::Windows | Os::Android
+                ) && nsh_core::input::opens_context_menu(false, Some(stroke.key), m)
                 {
                     if self.screen.focused().is_none()
                         && let Some(from) = self.screen.key_focus()
@@ -447,6 +456,17 @@ impl Headless {
                         _ => {}
                     }
                     break 'defaults;
+                }
+                // Select All and Copy act on the selectable view last
+                // pressed, as on the desktops.
+                if self.environment.desktop() {
+                    let os = self.environment.os;
+                    let is = |keys: &str| Keystroke::parse(keys, os).is_ok_and(|k| k == stroke);
+                    if (is("mod+a") && self.select_all_active())
+                        || (is("mod+c") && self.copy_selection())
+                    {
+                        break 'defaults;
+                    }
                 }
                 if stroke.key == keymap::Key::Escape
                     && plain
@@ -762,6 +782,25 @@ impl Headless {
         }
     }
 
+    /// The keyboard focus in a view the batch hid (`visibility: hidden` or
+    /// `display: none` on it or around it) leaves it on the desktops and the
+    /// web, as their backends and browsers take it off what cannot be seen:
+    /// the view hears its blur. Nothing gets it instead. A phone's field
+    /// stays the first responder, and a terminal keeps its focus.
+    pub(super) fn leave_hidden_views(&mut self) {
+        if !matches!(
+            self.environment.os,
+            Os::MacOs | Os::Windows | Os::Linux | Os::Web
+        ) || self.environment.idiom == nsh_core::platform::Idiom::Terminal
+        {
+            return;
+        }
+        let current = self.screen.focused().or(self.screen.key_focus());
+        if current.is_some_and(|id| self.screen.in_hidden_view(id)) {
+            self.move_focus(None);
+        }
+    }
+
     /// The scroll views around `id`, which the keyboard focus reached,
     /// scroll so that it shows, innermost first, as the platforms scroll
     /// them for a focus Tab moves (at once here: no animation).
@@ -873,13 +912,15 @@ impl Headless {
             };
             let id = *id;
             match command {
-                Command::Focus
+                Command::Focus | Command::FocusInPlace
                     if self.screen.input(id).is_some() && !self.screen.in_disabled_view(id) =>
                 {
                     to = None;
                     key = None;
                 }
-                Command::Focus if id != ROOT_ID && self.screen.accepts_key_focus(id) => {
+                Command::Focus | Command::FocusInPlace
+                    if id != ROOT_ID && self.screen.accepts_key_focus(id) =>
+                {
                     to = Some(Some(id));
                     key = Some(id);
                 }
@@ -1009,6 +1050,9 @@ impl Headless {
 
     /// Backspace in input `id`: its last character goes.
     fn backspace(&mut self, id: nsh_core::NodeId) {
+        if self.screen.input(id).is_none_or(|i| !i.config.editable) {
+            return;
+        }
         self.key_press(id, "Backspace");
         let Some(input) = self.screen.input_mut(id) else {
             return;

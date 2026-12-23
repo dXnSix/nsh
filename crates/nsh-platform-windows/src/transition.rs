@@ -96,8 +96,11 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
         // wait for them (they never end).
         let cosmetic_flag = Rc::new(Cell::new(false));
         let cosmetic_update = cosmetic_flag.clone();
+        // Whether any tick of this run changed hit-test geometry (frame,
+        // transform or clip-path), so settling schedules one coalesced repick.
+        let mut geometry_moved = false;
         surface.on_view_frame_cosmetic(view_id, cosmetic_flag, move |surface, now| {
-            let next = tick(surface, &view, now * 1000.0);
+            let next = tick(surface, &view, now * 1000.0, &mut geometry_moved);
             if !matches!(next, Next::Done) {
                 let s = view.state();
                 let cosmetic = s.live.as_ref().is_some_and(|l| l.only_endless_keyframes());
@@ -159,6 +162,12 @@ pub(crate) fn removing(
     }
     animate(surface, view, |live| live.disappear(t));
     true
+}
+
+/// Whether `view` is in the tree only as its removal, or that of a view
+/// around it, animates.
+pub(crate) fn animating_out(view: &NshView) -> bool {
+    view.state().live.as_ref().is_some_and(|l| l.dying()) || ancestor_dying(view)
 }
 
 /// `view` is deleted and does not animate out: its animations end with it.
@@ -279,7 +288,7 @@ fn ancestor_dying(view: &NshView) -> bool {
 /// One frame of `view`'s animations at `now` (ms): what it has left, its
 /// next end in seconds; done once nothing is left to animate (the frame
 /// client is dropped).
-fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
+fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, geometry_moved: &mut bool) -> Next {
     if !view.attached() {
         if view.has_motion_cache() {
             crate::render::drop_motion_cache(surface.key(), view);
@@ -307,15 +316,22 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
     let starting_out = view.state().live.as_ref().is_some_and(|l| l.leaving());
     let inherited = starting_out && ancestor_dying(view);
 
-    let (step, deadline, pure_move) = {
+    let (step, deadline, pure_move, geom_changed, repick) = {
         let mut s = view.state_mut();
         let s = &mut *s;
+        if s.live.is_none() {
+            return Next::Done;
+        }
         let Some(mut live) = s.live.take() else {
             return Next::Done;
         };
+        let had_frame = live.frame_target().is_some();
         if inherited {
             live.leave_with_ancestor();
         }
+        let old_frame = s.frame;
+        let old_transform = s.transform();
+        let old_clip = s.style.clip_path().cloned();
         let was_pure = live.pure_translation(&s.style).is_some();
         // Finishing clears `ticking`: being done drops the frame client.
         let step = if surface.display_frame() {
@@ -324,13 +340,29 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
             live.step(now, &mut s.frame, &mut s.style)
         };
         let still_pure = live.idle() || live.pure_translation(&s.style).is_some();
+        let frame_settled = had_frame && live.frame_target().is_none();
         let deadline = live.deadline(now);
         if !live.idle() {
             s.live = Some(live);
         }
+        let geom_changed = step.removed || s.frame != old_frame || s.transform() != old_transform;
+        if s.frame != old_frame
+            || s.transform() != old_transform
+            || s.style.clip_path() != old_clip.as_ref()
+        {
+            *geometry_moved = true;
+        }
+        let repick = (step.finished || frame_settled) && *geometry_moved;
+        if repick {
+            *geometry_moved = false;
+        }
         let pure_move = was_pure && still_pure && !step.resized && !step.removed;
-        (step, deadline, pure_move)
+        (step, deadline, pure_move, geom_changed, repick)
     };
+
+    if geom_changed {
+        crate::selectable_view::invalidate_cache(surface.key());
+    }
 
     if step.removed {
         if view.has_motion_cache() {
@@ -363,6 +395,12 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
         // the one it had when the layout animation started (#2517).
         crate::native::resized(view);
     }
+    if repick {
+        // Re-evaluate hover and cursor once animated geometry lands, so views
+        // that slid under (or out from under) a stationary pointer update
+        // without mid-animation hit testing.
+        crate::input::content_moved(surface, None);
+    }
     match deadline {
         _ if step.finished => Next::Done,
         Some(ms) => Next::At(ms / 1000.0),
@@ -373,7 +411,8 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
 
 #[cfg(test)]
 pub(crate) fn step_for_test(surface: &Rc<Surface>, view: &NshView, now: f64) {
-    let _ = tick(surface, view, now);
+    let mut geometry_moved = false;
+    let _ = tick(surface, view, now, &mut geometry_moved);
 }
 
 #[cfg(test)]

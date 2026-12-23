@@ -247,12 +247,12 @@ Writes `.nsh/out/<Name>.apk`. The APK is assembled directly with the SDK's build
 without Gradle. Requirements:
 
 - The Android SDK, found through `ANDROID_HOME` (or `ANDROID_SDK_ROOT`, or `~/Library/Android/sdk`), with build tools
-  and the `platforms;android-35` package. NSH tells you the `sdkmanager` command when one is missing.
+  and the `platforms;android-36` package (that of the level the app targets). NSH tells you the `sdkmanager` command when one is missing.
 - A JDK, to create the debug keystore the first time and to build the [Java libraries](#java-code) an app lists.
 - For a Rust app, the Android NDK (`sdkmanager "ndk;<version>"`, or `ANDROID_NDK_HOME`), which builds its
   `libnsh.so`.
 
-The app targets API 35 (`targetSdkVersion`, what Google Play requires) unless `nsh.json` names another level, and
+The app targets API 36 (`targetSdkVersion`, what Google Play requires of new apps and updates) unless `nsh.json` names another level, and
 needs API 26 (Android 8) or newer, or the later level it names ([Minimum API level](#minimum-api-level)). It contains
 native code for the ABIs of phones,
 `arm64-v8a` and `armeabi-v7a`; with `--run`, also the device's, such as an emulator's `x86_64`. `--abi` picks them
@@ -284,14 +284,21 @@ Prefer the environment variable over `--keystore-password` so the password does 
 
 ### Target API level
 
-`android.targetSdk` in `nsh.json` sets the API level the app targets (default 35, at least 28). The app also compiles
-against that level, so the SDK needs its platform (`sdkmanager "platforms;android-36"`):
+`android.targetSdk` in `nsh.json` sets the API level the app targets (default 36, at least 28). The app also compiles
+against that level, so the SDK needs its platform (`sdkmanager "platforms;android-36"`). An app distributed outside
+Google Play and not yet ready for Android 16's changes can keep an earlier level (Google Play takes no new app or update
+that targets less than API 36):
 
 ```json
 {
-  "android": { "targetSdk": 36 }
+  "android": { "targetSdk": 35 }
 }
 ```
+
+What targeting API 36 changes for an NSH app: on screens at least 600 dp wide (tablets, foldables unfolded), Android
+ignores `screenOrientation` and lets the app fill the window in any orientation ([Screen orientation](#screen-orientation)).
+The back gesture and key already reach the app as Android 13's back callbacks, and the app already draws edge to edge,
+as API 35 asked.
 
 ### Minimum API level
 
@@ -325,6 +332,9 @@ The value must be one of Android's `<activity android:screenOrientation>` names,
 `sensorLandscape`, `sensorPortrait`, `reverseLandscape`, `reversePortrait`, `userLandscape`, `userPortrait`, `sensor`,
 `fullSensor`, `nosensor`, `user`, `fullUser`, or `locked` (`unspecified` and `behind` are also accepted, though omitting
 the key already gives Android's default behavior). Any other string is an error that lists the allowed values.
+
+On screens at least 600 dp wide, Android 16 ignores it for apps that target API 36 (the default), so a tablet or an
+unfolded foldable shows the app in any orientation: lay its pages out for both.
 
 Leave the key out to omit the attribute and keep Android's default behavior. `nsh run --target android` applies the same
 setting to the development host. A page's [`supportedOrientations`](../elements/nav-stack.md#navpage-props) still
@@ -404,10 +414,23 @@ others, for code of the app or an extension that calls Android itself: a bare na
 
 ```json
 {
-  "android": { "permissions": ["ACCESS_WIFI_STATE", "com.example.permission.READ_ORDERS"] }
+  "android": {
+    "permissions": [
+      "ACCESS_WIFI_STATE",
+      "com.example.permission.READ_ORDERS",
+      { "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "neverForLocation" },
+      { "name": "ACCESS_FINE_LOCATION", "maxSdkVersion": 30 }
+    ]
+  }
 }
 ```
 
+An entry may be a string or an object with `name` and optional `<uses-permission>` attributes: `maxSdkVersion`
+(`android:maxSdkVersion`, a positive API level integer) and `usesPermissionFlags` (`android:usesPermissionFlags`, such as
+`"neverForLocation"`; NSH checks the flag token syntax, and `aapt2` validates the flag names against the target Android
+SDK when building). An entry in `nsh.json` takes precedence over crates and AAR libraries for that permission name
+(settling any `usesPermissionFlags` clash between them), while NSH's own built-in permissions (`INTERNET`,
+`ACCESS_NETWORK_STATE`, and when enabled `POST_NOTIFICATIONS`, `RECORD_AUDIO` and `CAMERA`) always stay unconditional.
 A normal permission such as `ACCESS_WIFI_STATE` is granted when the app is installed. A runtime permission
 (`ACCESS_FINE_LOCATION`, say) is only declared: the app's own code still asks the user for it. `nsh run --target android`
 declares the same extra permissions as the packaged app.
@@ -875,8 +898,11 @@ Writes `.nsh/out/<name>_<version>_<arch>.deb` (Debian, Ubuntu) or `.nsh/out/<nam
 openSUSE), besides the directory and archive, with no other tool installed. `<name>` is the app's name in lower case;
 a pre-release version (`1.2.0-beta.1`) becomes `1.2.0~beta.1`, which both package managers sort before `1.2.0`. The
 package installs the app in `/usr/lib/<id>`, links its executable from `/usr/bin`, and installs the desktop entry, the
-256×256 icon and AppStream metainfo under `/usr/share`. It depends on GTK 4 and WebKitGTK 6.0 (`libgtk-4-1`,
-`libwebkitgtk-6.0-4`; `gtk4`, `webkitgtk6.0`), which the package manager installs with it:
+256×256 icon and AppStream metainfo under `/usr/share`. It depends on GTK 4 (`libgtk-4-1`; `gtk4`), and on WebKitGTK
+6.0 (`libwebkitgtk-6.0-4`; `webkitgtk6.0`) when the app may make a web view or its `nsh.json` grants them
+([`webview`](./sandbox-and-capabilities.md#webview)); the package manager installs both with it. For a TSX app whose
+first web view may come later, in an [update over the air](./ota-updates.md), name `"webview"` in
+[`nsh.json`'s `features`](./project-structure.md#nshjson) if it declares no capabilities:
 
 ```sh
 sudo apt install ./counter_1.0.0_amd64.deb
@@ -933,7 +959,7 @@ nsh package --target linux
 #### Distribute it
 
 Upload `<Name>.tar.gz` to your site or a GitHub Release, and tell users which libraries to install. The runtime needs
-GTK 4, Pango and WebKitGTK 6.0:
+GTK 4 and Pango, and WebKitGTK 6.0 to show a web view:
 
 | Distribution | Install |
 |---|---|
@@ -1480,6 +1506,46 @@ Only `icon.android` takes this form.
 
 Without an icon, the system shows its default.
 
+## Programs and other files
+
+A desktop app that comes with a helper program, such as a language server or a local service, lists it in `nsh.json`
+`assets`: the files and directories the app ships besides those it imports, relative to `nsh.json`. `macos`, `windows`
+and `linux` add the files only their packages need:
+
+```json
+{
+  "assets": ["worker/locales"],
+  "macos": { "assets": ["worker/macos"] },
+  "windows": { "assets": ["worker/windows"] },
+  "linux": { "assets": ["worker/linux"] }
+}
+```
+
+The app's code starts the program, by its `asset:/` URL:
+
+```tsx
+import process from "process";
+
+const program = process.platform === "windows" ? "worker.exe" : "worker";
+const worker = process.spawn(`asset:/worker/${process.platform}/${program}`);
+```
+
+What the app ships it may run: these programs need no [capability](./sandbox-and-capabilities.md).
+
+Build the files before `nsh package`. It copies them with the app's other assets, keeping each directory's layout, so
+the program finds its libraries and data relative to itself, and every package holds them: the archive, the installer
+and the [update](./app-updates.md) archive. A path that leaves the app's directory or does not exist stops the package, and an empty directory is left out.
+An [OTA update](./ota-updates.md) keeps the installed app's files; changing them takes a new app build.
+
+An `asset:/` URL names the file wherever the package put it, in an argument too
+([Processes](../modules/standard-modules.md#processes)). A Rust crate ships the files of its own `assets/` directory with [`registry.assets(assets!())`](./images-and-assets.md), under
+`asset:/@<package>/`.
+
+On macOS the files are in `Contents/Resources/nsh/assets/`. With `--sign`, `nsh package` signs every program, library,
+framework and helper app among them, a crate's included, before the app, with Hardened Runtime as notarization requires.
+Each keeps the entitlements it was signed with, so sign a program that needs some, such as a JavaScript runtime, with
+them first. For an [unsigned package](#unsigned-packages), sign them before the app yourself.
+
 ## Launch screen
 
 From the tap on the icon until the app's first frame, iOS shows the app's launch screen: the system's background
@@ -1500,6 +1566,9 @@ middle of the screen, the same in both appearances or one for each:
 - `background` is `#rrggbb` or `#rrggbbaa`, or an object with `light` and `dark`.
 - `image` is a PNG relative to `nsh.json`, or an object with `light` and `dark`. It is drawn for 3x screens: the
   system shows it at a third of its size in pixels, so a 288×288 PNG is 96×96 points, centered.
+
+On iOS and Android, an object needs both `light` and `dark`. NSH warns about extra keys and ignores only those keys.
+If either value is missing or invalid, NSH names it in the warning and skips that pair.
 
 Both are compiled into the app's asset catalog with its icon and named in `UILaunchScreen`, which the app no longer
 sets in `ios.infoPlist`. A launch screen that matches the app's first frame (its background, the same image in the

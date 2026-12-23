@@ -14,11 +14,10 @@
 
 use std::{
     cell::RefCell,
-    io::Write,
     rc::{Rc, Weak},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -32,54 +31,10 @@ use rustc_hash::FxHashMap;
 
 use crate::{app::AppView, image::AssetBase};
 
-/// The client of the most recent session: logs go there.
-static CLIENT: Mutex<std::sync::Weak<DevClient>> = Mutex::new(std::sync::Weak::new());
-/// While connected, logs go to the dev server only (the developer's
-/// terminal); otherwise to stderr.
-static CONNECTED: AtomicBool = AtomicBool::new(false);
-
-struct DevLogger;
-
-impl log::Log for DevLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.target().starts_with("nsh")
-            || metadata.target() == "js"
-            || metadata.level() <= log::Level::Warn
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        if !self.enabled(record.metadata()) {
-            return;
-        }
-        let message = record.args().to_string();
-        // A dev tool in the app hears every record forwarded, connected or not.
-        nsh_dev::tap_log(record.level().into(), record.target(), &message);
-        let client = CLIENT.lock().ok().and_then(|c| c.upgrade());
-        match client {
-            Some(client) if CONNECTED.load(Ordering::Relaxed) => {
-                client.log(record.level().into(), record.target(), &message)
-            }
-            _ => {
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "{:>5} {} {message}",
-                    record.level(),
-                    record.target()
-                );
-            }
-        }
-    }
-
-    fn flush(&self) {}
-}
-
 /// Installs a logger that prints to stderr and forwards every line to the
 /// dev server once connected. Call first thing in a development host.
 pub fn init_logging() {
-    static LOGGER: DevLogger = DevLogger;
-    if log::set_logger(&LOGGER).is_ok() {
-        log::set_max_level(log::LevelFilter::Info);
-    }
+    nsh_dev::logging::init();
 }
 
 thread_local! {
@@ -333,7 +288,7 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
     let bg_watch = BackgroundExitWatch::start_if_background();
     let bg_watch_events = bg_watch.clone();
     let tests = tester.clone();
-    let started = DevClient::start(url, host, move |event| {
+    let started = nsh_dev::logging::start_client(url, host, move |event| {
         match &event {
             DevEvent::Connected => bg_watch_events.on_connected(),
             DevEvent::Disconnected => bg_watch_events.on_disconnected(),
@@ -343,11 +298,6 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
         let Some(event) = tests.event(event) else {
             return;
         };
-        match event {
-            DevEvent::Connected => CONNECTED.store(true, Ordering::Relaxed),
-            DevEvent::Disconnected => CONNECTED.store(false, Ordering::Relaxed),
-            _ => {}
-        }
         // Idle sources of one priority run in the order they were added,
         // so events keep theirs.
         glib::MainContext::default().invoke(move || {
@@ -358,9 +308,7 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
     });
     match started {
         Ok(client) => {
-            let client = Arc::new(client);
             tester.set_client(&client);
-            *CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&client);
             ui.borrow_mut().client = Arc::downgrade(&client);
             *view.dev.borrow_mut() = Some(DevSession {
                 key,

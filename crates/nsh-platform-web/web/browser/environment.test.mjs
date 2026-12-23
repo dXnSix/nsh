@@ -314,32 +314,6 @@ test("the locale settings are the engine's", () => {
   assert.deepEqual(env.api.localeSettings(), settings());
 });
 
-test("an appearance Rust set reaches colorScheme with nothing sent back, and a reset the system's", () => {
-  const sent = [];
-  const reactive = {
-    signal(value) { const read = () => value; read.set = next => { value = next; }; read.update = update => read.set(update(value)); return read; },
-    untracked: fn => fn(), batch: fn => fn(), context: fn => fn,
-  };
-  const env = createEnvironment(reactive, () => undefined, { rootProp: (name, value) => sent.push([name, value]) });
-  env.update(engine({ colorScheme: "dark" }));
-  assert.equal(env.api.colorScheme(), "dark");
-  // The engine's `Host::set_appearance`: the core already shows it.
-  env.changedAppearance("light");
-  assert.equal(env.api.colorScheme(), "light");
-  // The system's changing does not undo it.
-  env.update(engine({ colorScheme: "dark" }));
-  assert.equal(env.api.colorScheme(), "light");
-  env.changedAppearance("system");
-  assert.equal(env.api.colorScheme(), "dark");
-  env.update(engine({ colorScheme: "light" }));
-  assert.equal(env.api.colorScheme(), "light");
-  // What is no appearance is ignored.
-  env.changedAppearance("blue");
-  assert.equal(env.api.colorScheme(), "light");
-  // Only the direction went to the root: no appearance back to the engine.
-  assert.deepEqual(sent.filter(([name]) => name === "appearance"), []);
-});
-
 test("a part is written only when it changed", () => {
   const { env, writes } = environment();
   env.update(engine());
@@ -474,4 +448,45 @@ test("size classes follow the engine, with no write for a resize inside one clas
   env.update(engine({ window: { width: 844, height: 390 }, horizontalSizeClass: "regular", verticalSizeClass: "compact" }));
   assert.equal(env.api.horizontalSizeClass(), "regular");
   assert.equal(env.api.verticalSizeClass(), "compact");
+});
+
+test("setAppearance syncs Rust's color scheme override to colorScheme and accentColor", () => {
+  const rootProps = [];
+  const writes = [];
+  const reactive = {
+    signal(value) {
+      const read = () => value;
+      read.set = next => { writes.push(next); value = next; };
+      read.update = update => read.set(update(value));
+      return read;
+    },
+    untracked: fn => fn(),
+    batch: fn => fn(),
+    context: fn => fn,
+  };
+  const env = createEnvironment(reactive, () => undefined, { rootProp: (name, value) => rootProps.push([name, value]) });
+  env.update(engine({ colorScheme: "dark", accentColor: { light: "#005FB8", dark: "#60CDFF" } }));
+  assert.equal(env.api.colorScheme(), "dark");
+  assert.equal(env.api.accentColor(), "#60CDFF");
+  rootProps.length = 0;
+  writes.length = 0;
+
+  // Switching to light from Rust updates JS without writing the root prop back.
+  env.setAppearance("light");
+  assert.equal(env.api.colorScheme(), "light");
+  assert.equal(env.api.accentColor(), "#005FB8");
+  assert.deepEqual(rootProps, []);
+  assert.deepEqual(writes, ["light"]);
+
+  // A repeat report or a system environment update keeps the override.
+  env.setAppearance("light");
+  env.update(engine({ colorScheme: "dark", accentColor: { light: "#005FB8", dark: "#60CDFF" } }));
+  assert.equal(env.api.colorScheme(), "light");
+  assert.deepEqual(writes, ["light"]);
+
+  // Returning to "system" follows the system scheme again.
+  env.setAppearance("system");
+  assert.equal(env.api.colorScheme(), "dark");
+  assert.equal(env.api.accentColor(), "#60CDFF");
+  assert.deepEqual(writes, ["light", "dark"]);
 });

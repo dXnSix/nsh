@@ -43,8 +43,8 @@ use nsh_core::{
 };
 
 use super::{
-    EditorEvent, EditorPart, EditorPosition, EditorRange,
-    buffer::{Bias, Change, map_offset},
+    EditorEdit, EditorEvent, EditorPart, EditorPosition, EditorRange,
+    buffer::{Bias, Buffer, Change, map_offset},
     commands::Outcome,
     controller::Ed,
     hooks::{rows_in_view, utf16_offset},
@@ -104,6 +104,11 @@ pub struct EditorCompletionItem {
     /// `"plainText"`, or `"snippet"` when `kind` is `"snippet"`).
     #[prop(skip_none)]
     pub insert_text_format: Option<EditorInsertTextFormat>,
+    /// Other replacements in the same document to apply once with the
+    /// completion, in the same undo step. All ranges must be valid and
+    /// disjoint in the text at the time of the request.
+    #[prop(skip_none)]
+    pub additional_text_edits: Option<Vec<EditorEdit>>,
 }
 
 /// Controls whether a completion item's `insertText` is inserted as plain text
@@ -469,6 +474,8 @@ struct Menu {
     items: Vec<EditorCompletionItem>,
     /// The app's list is not all there is: typing on asks again.
     incomplete: bool,
+    /// A provisional list stays visible during a newer request.
+    request_text: Rc<Buffer>,
     /// Where the caret was when the request that produced this menu was sent.
     request_pos: EditorPosition,
     /// UTF-16 length of `request_pos.line` when that request was sent, used to
@@ -559,8 +566,15 @@ struct Session {
     trigger: EditorCompletionTrigger,
     /// The buffer's version the session was last checked at.
     version: u64,
-    /// The buffer's version when request `id` was issued.
-    requested_version: u64,
+    /// The text when the latest request was issued. The rope is shared.
+    requested_text: Rc<Buffer>,
+    /// Edits since the visible list's request, or the first unanswered
+    /// request. Only the chosen item's ranges need to follow them.
+    changes: Vec<Change>,
+    /// Where the latest request starts in that history.
+    requested_from: usize,
+    /// The trigger carried forward on incomplete answers.
+    character: Option<String>,
     /// Where the caret was when request `id` was issued.
     requested_caret: EditorPosition,
     /// UTF-16 length of `requested_caret.line` when request `id` was issued.
@@ -910,6 +924,14 @@ impl Ed {
 
     // What the editor does.
 
+    /// Record changes at all carets, including edits made before an
+    /// answer arrives. No work per item while typing.
+    pub(crate) fn record_completion_changes(&self, changes: &[Change]) {
+        if let Some(s) = &mut self.completion.inner.borrow_mut().session {
+            s.changes.extend_from_slice(changes);
+        }
+    }
+
     /// Text was typed at the carets (and changed the text).
     pub(crate) fn completion_typed(&self, text: &str) {
         if !self.completion_on() || self.completion.inner.borrow().inserting {
@@ -1124,7 +1146,7 @@ impl Ed {
         &self,
         query_start: usize,
         trigger: EditorCompletionTrigger,
-        character: Option<String>,
+        mut character: Option<String>,
         again: bool,
     ) {
         if self.read_only() {
@@ -1146,7 +1168,9 @@ impl Ed {
                 Some(s) if again => {
                     s.id = id;
                     s.version = version;
-                    s.requested_version = version;
+                    character.clone_from(&s.character);
+                    s.requested_text = Rc::new(st.buffer.snapshot());
+                    s.requested_from = s.changes.len();
                     s.requested_caret = requested_caret;
                     s.requested_line_utf16 = requested_line_utf16;
                 }
@@ -1156,7 +1180,10 @@ impl Ed {
                         query_start,
                         trigger,
                         version,
-                        requested_version: version,
+                        requested_text: Rc::new(st.buffer.snapshot()),
+                        changes: Vec::new(),
+                        requested_from: 0,
+                        character: character.clone(),
                         requested_caret,
                         requested_line_utf16,
                         menu: None,
@@ -1214,7 +1241,7 @@ impl Ed {
             match &inner.session {
                 Some(s) if s.id == id => {
                     let fresh = s.version == st.buffer.version() && holds(&st, s.query_start);
-                    let edited = s.requested_version != st.buffer.version();
+                    let edited = s.requested_text.version() != st.buffer.version();
                     let again = (s.query_start, s.trigger);
                     let req = (s.requested_caret, s.requested_line_utf16);
                     Some((fresh, edited, again, req))
@@ -1241,7 +1268,11 @@ impl Ed {
             return;
         }
         if let Some(s) = &mut self.completion.inner.borrow_mut().session {
+            // Keep only changes made since the request that was answered.
+            s.changes.drain(..s.requested_from);
+            s.requested_from = 0;
             s.menu = Some(Menu {
+                request_text: s.requested_text.clone(),
                 items,
                 incomplete,
                 request_pos,
@@ -1375,19 +1406,24 @@ impl Ed {
             self.end_snippet();
             return;
         }
-        let found = {
+        let found = (|| {
             let st = self.st.borrow();
             let mut inner = self.completion.inner.borrow_mut();
-            let Some(s) = inner.session.take() else {
-                return;
-            };
-            let Some(menu) = s.menu else { return };
-            let Some(hit) = menu.hits.get(index.unwrap_or(menu.selected)) else {
-                return;
-            };
-            let item = menu.items[hit.index].clone();
+            let s = inner.session.take()?;
+            let mut menu = s.menu?;
+            let hit = menu.hits.get(index.unwrap_or(menu.selected))?;
+            let item = menu.items.swap_remove(hit.index);
+            let extra = item.additional_text_edits.as_deref().unwrap_or_default();
+            if !extra.is_empty() && s.version != st.buffer.version() {
+                return None;
+            }
             let caret = st.primary_head();
             let range = match item.range {
+                Some(r) if !extra.is_empty() => {
+                    let original = checked_range(&menu.request_text, r)?;
+                    map_offset(&s.changes, original.start, Bias::Left)
+                        ..map_offset(&s.changes, original.end, Bias::Right)
+                }
                 Some(r) => {
                     // An explicit replacement range was built for the text at
                     // request time: carry its endpoints across edits typed in
@@ -1414,12 +1450,16 @@ impl Ed {
                 || (item.insert_text_format.is_none()
                     && item.kind == Some(EditorCompletionKind::Snippet));
             let snippet = is_snippet.then(|| snippet::Parsed::parse(text.as_ref()));
-            let edits = match &snippet {
+            let mut edits = match &snippet {
                 Some(parsed) => vec![(range.clone(), parsed.text.clone())],
-                None => completion_edits(&st, range.clone(), text.as_ref()),
+                None => completion_edits(&st, range.clone(), text.as_ref(), !extra.is_empty()),
             };
-            Some((item, range.start, edits, snippet))
-        };
+            let mut at = range.start;
+            if !extra.is_empty() {
+                at = add_completion_edits(&menu.request_text, &s.changes, &mut edits, extra, at)?;
+            }
+            Some((item, at, edits, snippet))
+        })();
         self.completion.open.set(false);
         self.completion.rev.update(|r| *r += 1);
         let Some((item, at, edits, snippet)) = found else {
@@ -1552,7 +1592,7 @@ impl Ed {
 
     /// The ref's `edit`: the app's replacements, by position, as one undo
     /// step; overlapping ones after the first are dropped.
-    pub(crate) fn edit(&self, edits: &[super::EditorEdit]) {
+    pub(crate) fn edit(&self, edits: &[EditorEdit]) {
         let ranges = {
             let st = self.st.borrow();
             let mut ranges: Vec<(Range<usize>, String)> = edits
@@ -1737,10 +1777,67 @@ fn inline_due(ms: f64) -> Option<Instant> {
         .and_then(|delay| now().checked_add(delay))
 }
 
+/// The usual position conversion clamps out-of-bounds columns and split
+/// surrogate pairs. A completion with document edits must match exactly.
+fn checked_range(st: &Buffer, range: EditorRange) -> Option<Range<usize>> {
+    let start = st.offset_of(range.start);
+    let end = st.offset_of(range.end);
+    (start <= end && st.position(start) == range.start && st.position(end) == range.end)
+        .then_some(start..end)
+}
+
+/// Validate the whole set, including replacements at secondary carets,
+/// before committing any of it. Snippet stops are relative to the start
+/// of the primary insertion in the resulting text.
+fn add_completion_edits(
+    request: &Buffer,
+    changes: &[Change],
+    edits: &mut Vec<(Range<usize>, String)>,
+    extra: &[EditorEdit],
+    start: usize,
+) -> Option<usize> {
+    for edit in extra {
+        let mut range = checked_range(request, edit.range)?;
+        for change in changes {
+            // A change through this range or across its insertion point
+            // invalidates the whole item. Typing at either edge stays
+            // outside the replacement.
+            if change.range.start < range.end && range.start < change.range.end {
+                return None;
+            }
+            let end_bias = if range.is_empty() {
+                Bias::Right
+            } else {
+                Bias::Left
+            };
+            let one = std::slice::from_ref(change);
+            range = map_offset(one, range.start, Bias::Right)..map_offset(one, range.end, end_bias);
+        }
+        edits.push((range, super::buffer::normalize(&edit.text).into_owned()));
+    }
+    crate::sort::sort_by_key(edits, |(r, _)| (r.start, r.end));
+    let mut at = start;
+    for pair in edits.windows(2) {
+        let (left, right) = (&pair[0].0, &pair[1].0);
+        if right.start < left.end || right.start == left.start {
+            return None;
+        }
+    }
+    for (range, text) in edits.iter().take_while(|(r, _)| r.start < start) {
+        at = at - range.len() + text.len();
+    }
+    Some(at)
+}
+
 /// The edits accepting an item makes: `range` (around the primary caret)
 /// replaced with `text`, and the same at every other caret preceded by the
 /// same text as the primary one, within its line.
-fn completion_edits(st: &State, range: Range<usize>, text: &str) -> Vec<(Range<usize>, String)> {
+fn completion_edits(
+    st: &State,
+    range: Range<usize>,
+    text: &str,
+    match_suffix: bool,
+) -> Vec<(Range<usize>, String)> {
     let caret = st.primary_head();
     let mut edits = vec![(range.clone(), text.to_owned())];
     let (before, after) = (
@@ -1751,6 +1848,9 @@ fn completion_edits(st: &State, range: Range<usize>, text: &str) -> Vec<(Range<u
         return edits;
     }
     let prefix = st.buffer.slice(range.start..caret);
+    // A replacement extending past the caret must not consume unrelated
+    // characters (or part of one) at a secondary caret.
+    let suffix = (match_suffix && after != 0).then(|| st.buffer.slice(caret..range.end));
     let primary = st.selections.primary_index();
     for (i, s) in st.selections.all().iter().enumerate() {
         if i == primary || !s.is_empty() || s.head < before {
@@ -1763,6 +1863,9 @@ fn completion_edits(st: &State, range: Range<usize>, text: &str) -> Vec<(Range<u
             || end > st.buffer.line_end(line)
             || st.buffer.clip(start) != start
             || st.buffer.slice(start..s.head) != prefix
+            || suffix.as_ref().is_some_and(|expected| {
+                st.buffer.clip(end) != end || st.buffer.slice(s.head..end) != *expected
+            })
         {
             continue;
         }
@@ -2294,7 +2397,7 @@ mod tests {
             ],
             0,
         );
-        let edits = completion_edits(&st, 0..2, "foo");
+        let edits = completion_edits(&st, 0..2, "foo", false);
         assert_eq!(
             edits,
             vec![(0..2, "foo".to_string()), (3..5, "foo".to_string())]
@@ -2337,7 +2440,7 @@ mod tests {
         let item_range = EditorRange::new(EditorPosition::new(0, 13), req_pos);
         caret(&mut st, 17);
         let resolved = resolve_item_range(&st, item_range, req_pos, 0);
-        let edits = completion_edits(&st, resolved, "gap-gap4");
+        let edits = completion_edits(&st, resolved, "gap-gap4", false);
         st.editing(1, |e| e.replace(edits));
         assert_eq!(st.buffer.text(), r#"<View class="gap-gap4" />"#);
 
@@ -2347,7 +2450,7 @@ mod tests {
         let mut st = state(r#"<View class="gap-ga" />"#);
         caret(&mut st, 19);
         let resolved = resolve_item_range(&st, item_range, req_pos, 2);
-        let edits = completion_edits(&st, resolved, "gap-gap4");
+        let edits = completion_edits(&st, resolved, "gap-gap4", false);
         st.editing(1, |e| e.replace(edits));
         assert_eq!(st.buffer.text(), r#"<View class="gap-gap4" />"#);
 
@@ -2358,7 +2461,7 @@ mod tests {
         let range_ga = EditorRange::new(EditorPosition::new(0, 13), req_pos_ga);
         caret(&mut st, 18);
         let resolved = resolve_item_range(&st, range_ga, req_pos_ga, -1);
-        let edits = completion_edits(&st, resolved, "gap-gap4");
+        let edits = completion_edits(&st, resolved, "gap-gap4", false);
         st.editing(1, |e| e.replace(edits));
         assert_eq!(st.buffer.text(), r#"<View class="gap-gap4" />"#);
 
@@ -2368,7 +2471,7 @@ mod tests {
         let range_var = EditorRange::new(EditorPosition::new(0, 13), req_pos_var);
         caret(&mut st, 33); // after `pan` (delta = +3)
         let resolved = resolve_item_range(&st, range_var, req_pos_var, 3);
-        let edits = completion_edits(&st, resolved, "hover:bg-surface-panel1");
+        let edits = completion_edits(&st, resolved, "hover:bg-surface-panel1", false);
         st.editing(1, |e| e.replace(edits));
         assert_eq!(
             st.buffer.text(),

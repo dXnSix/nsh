@@ -17,10 +17,10 @@ serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rquickjs = { package = "quickjs-jit", version = "=0.15.1", default-features = false, features = ["std", "bindgen"] }
+rquickjs = { package = "quickjs-jit", version = "=0.15.3", default-features = false, features = ["std", "bindgen"] }
 # The heap allocator uses the system's `malloc` (as QuickJS's own).
 libc.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-rquickjs = { package = "quickjs-jit", version = "=0.15.1", default-features = false, features = ["std"] }
+rquickjs = { package = "quickjs-jit", version = "=0.15.3", default-features = false, features = ["std"] }
 getrandom-stdlib.workspace = true

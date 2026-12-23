@@ -430,6 +430,12 @@ impl<M: TextEngine> Core<M> {
         self.appearance.resolve(system) == ColorScheme::Dark
     }
 
+    /// The appearance the app asked for (`nsh.json` `"appearance"`, TS
+    /// `setColorScheme`, [`crate::element::set_color_scheme`]).
+    pub fn appearance(&self) -> Appearance {
+        self.appearance
+    }
+
     /// The appearance the app asks for (`nsh.json` `"appearance"`, TS
     /// `setColorScheme`, [`crate::element::set_color_scheme`]): what
     /// `dark:` variants and the components' theme follow in place of the
@@ -450,14 +456,6 @@ impl<M: TextEngine> Core<M> {
         self.apply_environment(environment);
     }
 
-    /// The appearance the app asks for ([`Core::set_appearance`]), whoever
-    /// set it: JS's `setColorScheme` or Rust's
-    /// [`crate::element::set_color_scheme`]. The engine hands it to JS's
-    /// `colorScheme()` when it changes.
-    pub fn appearance(&self) -> Appearance {
-        self.appearance
-    }
-
     fn apply_class_environment(&mut self, env: ClassEnvironment) {
         if self.class_env == env {
             return;
@@ -476,9 +474,14 @@ impl<M: TextEngine> Core<M> {
             self.resolved_styles.clear();
             self.resolved_base_styles.clear();
         }
+        let motion = env.reduce_motion != self.class_env.reduce_motion;
         self.class_env = env;
         if env.reduce_motion {
             self.clear_pressed_impulses();
+        }
+        // Heroes link with nothing with reduced motion.
+        if motion && !self.shared.heroes.is_empty() {
+            self.all_hero_links_changed();
         }
         self.restyle_where(changed);
         self.parts_restyled();
@@ -632,8 +635,14 @@ impl<M: TextEngine> Core<M> {
             .iter()
             .any(|&(k, imp_id, _)| k == key && imp_id == id);
         let held = self.components.touch.pressed.contains(&Some(id)) || impulse_held;
+        // Another state of a view the core blurred as it left the window,
+        // reported before the platform took the focus off it: no new focus.
+        let blurred = self.blur_told == Some(id) && self.out_of_window(key);
         let node = &mut self.nodes[key as usize];
         let mut new = node.states & !REPORTED | states & REPORTED;
+        if blurred {
+            new &= !state::FOCUSED;
+        }
         if held {
             new |= state::PRESSED;
         }
@@ -712,6 +721,7 @@ impl<M: TextEngine> Core<M> {
             let given_back = self.pointer_focus_back.take() == Some(id);
             self.focus_by_pointer = given_back || self.modality == Some(InputModality::Pointer);
             self.blur_held = false;
+            self.blur_told.take_if(|told| *told == id);
         } else if self.focus == Some((key, id)) {
             self.focus = None;
             self.blur_held = true;
@@ -912,11 +922,10 @@ impl<M: TextEngine> Core<M> {
             }
         }
         // The focus inside a subtree taken out of the window but kept (a
-        // ref holds it): no platform reports it left, as it reports only
-        // another view taking it, so the core blurs it here (#4757).
-        if let (Some((key, id)), Some(&(top, top_id))) = (focus, chain.last())
-            && top != self.root
-            && !self.windows.contains_key(&top_id)
+        // ref holds it): not every platform reports it left, so the core
+        // blurs it here (#4757).
+        if let Some((key, id)) = focus
+            && self.out_of_window(key)
         {
             chain.clear();
             self.focus = None;
@@ -977,6 +986,38 @@ impl<M: TextEngine> Core<M> {
                 .push(JsEvent::Event(id, EventKind::Blur, EventPayload::None));
         }
         self.commands.push((id, Command::Blur));
+        self.blur_told = Some(id);
+    }
+
+    /// Whether the app is not to hear `event`, a focus or blur the platform
+    /// reports on view `id`, as the core blurred the view when it left the
+    /// window. Some platforms (UIKit, Android) report that blur too as the
+    /// native view goes, maybe after the app put the view back: only a new
+    /// focus in the window makes the next blur a new one. A focus reported
+    /// with the view out of the window is over already, as its blur is.
+    pub fn blur_told(&mut self, id: NodeId, event: EventKind) -> bool {
+        if self.blur_told != Some(id) {
+            return false;
+        }
+        match event {
+            EventKind::Blur => true,
+            EventKind::Focus => {
+                let out = self.key(id).is_ok_and(|key| self.out_of_window(key));
+                if !out {
+                    self.blur_told = None;
+                }
+                out
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `key` is in a subtree that no window shows.
+    fn out_of_window(&self, mut key: Key) -> bool {
+        while self.nodes[key as usize].parent != NO_KEY {
+            key = self.nodes[key as usize].parent;
+        }
+        key != self.root && !self.windows.contains_key(&self.nodes[key as usize].id)
     }
 
     /// Whether the keyboard focus is on view `id` or a view inside it
@@ -1197,6 +1238,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn mounted_view_style(&self, key: Key) -> Box<ViewStyle> {
         let node = &self.nodes[key as usize];
         let mut style = node.mounted_view_style();
+        style.borders.widths = self.used_borders(style.borders.widths);
         if !node.is_overlay()
             && node
                 .layout
@@ -3091,6 +3133,7 @@ impl<M: TextEngine> Core<M> {
             } = style;
             let has_logical = !logical.is_empty();
             let sticky = super::prepare_layout(&mut layout, &mut view, &logical, &mut pending, rtl);
+            self.prepare_borders(&mut layout, &view);
             // An input clips whatever it sets; inputs never reach here.
             super::clip_overflow(&mut layout, view.overflow_hidden);
             let layout = self.layout.share(layout);
@@ -3115,7 +3158,9 @@ impl<M: TextEngine> Core<M> {
                 rtl,
                 has_logical,
             });
-            self.resolved_styles.insert(cache_key, entry.clone());
+            if !self.restyling_bound {
+                self.resolved_styles.insert(cache_key, entry.clone());
+            }
             entry
         };
         self.finish_restyle_metadata(key, pos, positional);
@@ -3309,6 +3354,7 @@ impl<M: TextEngine> Core<M> {
             font.italic,
             font.font_variant,
             font.font_feature_settings,
+            font.font_variation_settings,
         );
         if let Some(&w) = self.zero_advances.get(&at) {
             return w;
@@ -3827,7 +3873,7 @@ impl<M: TextEngine> Core<M> {
             .layout
             .map(|l| self.layout.style(l).padding)
             .or_else(|| node.rare().base_layout.as_deref().map(|s| s.padding));
-        let w = view.borders.widths;
+        let w = self.used_borders(view.borders.widths);
         let side = |border: Points, pick: fn(&taffy::Rect<taffy::LengthPercentage>) -> taffy::LengthPercentage| {
             border.0 + padding.as_ref().map_or(0.0, |p| len(pick(p)))
         };

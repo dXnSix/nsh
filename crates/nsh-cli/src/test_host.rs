@@ -64,10 +64,10 @@ pub(crate) fn starter(
     if fps
         && !matches!(
             target,
-            Target::Linux | Target::Macos | Target::Windows | Target::Ios
+            Target::Linux | Target::Macos | Target::Windows | Target::Ios | Target::Android
         )
     {
-        anyhow::bail!("--fps goes with --target linux, macos, windows or ios");
+        anyhow::bail!("--fps goes with --target linux, macos, windows, ios or android");
     }
     if device.is_some() && !matches!(target, Target::Ios | Target::Android | Target::Tizen) {
         anyhow::bail!("--device goes with --target ios, android or tizen");
@@ -86,7 +86,9 @@ pub(crate) fn starter(
         // The same page with the TV shim, in the TV idiom.
         Target::TizenWeb => return crate::test_web::starter(browser, true, None, release),
         Target::Ios => return crate::test_ios::starter(work, fps, device, headless, release),
-        Target::Android => return crate::test_android::starter(work, device, headless, release),
+        Target::Android => {
+            return crate::test_android::starter(work, fps, device, headless, release);
+        }
         Target::Tizen => return crate::test_tizen::starter(work, device),
         _ => {}
     }

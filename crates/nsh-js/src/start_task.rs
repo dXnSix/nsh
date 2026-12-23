@@ -83,7 +83,7 @@ fn run(host: &Host, code: &str) -> Vec<Op> {
     ))
     .unwrap();
     let mut ops = Vec::new();
-    host.take_ops(&mut ops);
+    ops.extend(host.take_ops().ops);
     ops
 }
 
@@ -177,7 +177,7 @@ fn a_task_of_the_vm_in_the_call_not_of_another() {
     let ops = run(&second, r#"Starter.start("second");"#);
     assert_eq!(applied(ops), ["task"]);
     let mut ops = Vec::new();
-    first.take_ops(&mut ops);
+    ops.extend(first.take_ops().ops);
     assert!(applied(ops).is_empty());
     assert_eq!(ran(), ["second"]);
 }

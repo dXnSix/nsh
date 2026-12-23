@@ -49,9 +49,9 @@ fn host() -> Host {
 /// What the ops sent since the last call hold, in order: a text's
 /// content, a root appearance's debug form.
 fn sent(host: &Host) -> Vec<String> {
-    let mut ops = Vec::new();
-    host.take_ops(&mut ops);
-    ops.into_iter()
+    host.take_ops()
+        .ops
+        .into_iter()
         .filter_map(|op| match op {
             Op::CreateText { text, .. } => Some(text.to_string()),
             Op::SetProp {
@@ -129,13 +129,13 @@ fn a_reset_to_the_system_in_a_call_shows_the_system_s_scheme_again() {
 #[test]
 fn an_appearance_the_core_shows_reaches_color_scheme_with_no_op_back() {
     let (host, _) = run("");
-    assert!(host.set_appearance(Appearance::Light));
+    host.set_appearance(Appearance::Light);
     assert_eq!(sent(&host), ["effect light"]);
     // Already JS's: nothing runs.
-    assert!(!host.set_appearance(Appearance::Light));
+    host.set_appearance(Appearance::Light);
     assert_eq!(sent(&host), Vec::<String>::new());
     // Back to the system's.
-    assert!(host.set_appearance(Appearance::System));
+    host.set_appearance(Appearance::System);
     assert_eq!(sent(&host), ["effect dark"]);
 }
 

@@ -1024,7 +1024,7 @@ mod kept_tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let texts: Vec<String> = ops
             .into_iter()
             .filter_map(|op| match op {
@@ -1046,7 +1046,7 @@ mod kept_tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(ops.iter().any(|op| matches!(
             op,
             nsh_core::Op::CreateText { text, .. } if text == "undefined"

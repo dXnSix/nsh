@@ -10,6 +10,16 @@ use crate::{
 /// Identifier of an animation node, assigned by JS.
 pub type NodeId = u32;
 
+/// Which areas a path fills (`fill` / `clip`'s rule).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FillRule {
+    /// `nonzero`.
+    #[default]
+    NonZero,
+    /// `evenodd`.
+    EvenOdd,
+}
+
 /// A view property that an animation node can drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AnimationProp {

@@ -12,6 +12,7 @@ use nsh_core::MountBatch;
 use nsh_engine::MountSink;
 
 mod assets;
+mod base_writes;
 mod call_owners;
 mod canvas;
 mod class_bench;
@@ -72,7 +73,6 @@ mod platform;
 mod plot;
 mod process;
 mod pump_bench;
-mod replaced_component;
 mod resizable;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod rich_editor_paste;
@@ -109,6 +109,7 @@ mod token_by_name;
 mod token_dictionary;
 mod ui_scale;
 mod url_scheme;
+mod web_url_schemes;
 mod websocket;
 
 /// Hands the engine's batches to the test.

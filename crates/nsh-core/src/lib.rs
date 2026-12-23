@@ -84,6 +84,8 @@ pub mod svg;
 #[cfg(not(feature = "svg"))]
 #[path = "svg_off.rs"]
 pub mod svg;
+#[doc(hidden)]
+pub mod words;
 
 /// Expanded by `asset!`/`assets!` for an SVG file: fails the build when the
 /// native runtime has no SVG renderer, instead of an image that never shows.
@@ -185,6 +187,8 @@ pub use text::woff;
 #[doc(hidden)]
 pub use text::{ApproxPrepared, TextLineBoundary, TextLineBreak};
 
+#[doc(hidden)]
+pub use crate::core::{PropRuns, TakenOps};
 pub use crate::{
     app_dirs::{cache_dir, data_dir},
     color::{Hsla, Rgba},
@@ -194,9 +198,9 @@ pub use crate::{
         WorkCounts, set_part_requester,
     },
     effects::{
-        BackdropMaterial, BlendMode, BoxShadow, ClipInset, ColorStop, Cursor, Effects, Filter,
-        Glass, GlassEffect, Gradient, GradientKind, GradientSize, KeyframeAnimation, Keyframes,
-        MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState,
+        BackdropMaterial, BlendMode, BoxShadow, ClipInset, ClipPath, ColorStop, Cursor, Effects,
+        Filter, Glass, GlassEffect, Gradient, GradientKind, GradientSize, KeyframeAnimation,
+        Keyframes, MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState,
         MacOsViewProps, Outline, Transition, TransitionProps, WindowsBackdrop,
         WindowsBackdropMaterial, WindowsViewProps, blur_radius, compose_color_matrices,
     },
@@ -205,9 +209,9 @@ pub use crate::{
     input::FocusDirection,
     keyboard::{KeyCapture, KeyEvent},
     mount::{
-        AudioSession, ImageOptions, InputConfig, ModalConfig, MountBatch, MountItem,
-        NO_NATIVE_HEADER, NativeProps, NavShader, ScreenConfig, ScrollBehavior, StickyCell,
-        VideoProps, ViewKind, WebProps,
+        AudioSession, HeaderHeightsSource, HeroLink, ImageOptions, InputConfig, ModalConfig,
+        MountBatch, MountItem, NO_NATIVE_HEADER, NativeProps, NavShader, ScreenConfig,
+        ScrollBehavior, StickyCell, VideoProps, ViewKind, WebProps,
     },
     ops::{
         AlertDialogRequest, AutoCapitalize, AutoFill, AuxClickButton, AuxClickEvent, BackPhase,
@@ -235,12 +239,12 @@ pub use crate::{
     style::{
         BorderStyle, Borders, Color, CornerRadii, DecorationDashes, DecorationStyle, Display,
         EllipsizeMode, EnvVar, FamilyName, FontFamily, FontFeatureSettings, FontSmoothing,
-        FontVariant, GridTemplateValue, ImageRendering, LineHeight, ObjectPosition, PaintStyle,
-        PositionAxis, PropertyValue, SkipInk, Style, StyleDecl, StyleError, StyleKey, StylePatch,
-        StyleValue, SvgPaint, TextAlign, TextBoxEdge, TextBoxTrim, TextDecoration, TextShadow,
-        TextStyle, TextTransform, TransformOrigin, TransformProperty, VerticalAlign, ViewStyle,
-        css_font_families, decoration_strokes, font_families, for_each_font_family,
-        typography_line_height,
+        FontVariant, FontVariationSettings, GridTemplateValue, ImageRendering, LineHeight,
+        ObjectPosition, PaintStyle, PositionAxis, PropertyValue, SkipInk, Style, StyleDecl,
+        StyleError, StyleKey, StylePatch, StyleValue, SvgPaint, TextAlign, TextBoxEdge,
+        TextBoxTrim, TextDecoration, TextShadow, TextStyle, TextTransform, TransformOrigin,
+        TransformProperty, VerticalAlign, ViewStyle, css_font_families, decoration_strokes,
+        font_families, for_each_font_family, typography_line_height,
     },
     text::{
         ATTACHMENT_CHAR, Affinity, ApproxTextEngine, AttachmentAlignments, AttachmentCopyText,

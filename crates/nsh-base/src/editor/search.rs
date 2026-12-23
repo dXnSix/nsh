@@ -106,6 +106,14 @@ pub(crate) fn find_all<'a>(
     Ok(&found.ranges)
 }
 
+impl Compiled {
+    /// Whether the matches last found are all of them: the limit did not
+    /// cut them off.
+    pub(crate) fn complete(&self) -> bool {
+        self.found.complete
+    }
+}
+
 /// The text replacing match `range` (`$1`, `${name}` expanded for regexes;
 /// `$$` is a `$`). A plain query's replacement is `with` as written. When
 /// `search.preserve_case` is set, the replacement's casing adapts to the

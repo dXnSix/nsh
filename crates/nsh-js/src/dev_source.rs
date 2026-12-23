@@ -1723,7 +1723,7 @@ mod instance_tests {
         let host = Host::new().unwrap();
         host.eval_source(MODULE).unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let list = ops
             .iter()
             .find_map(|op| match op {
@@ -1798,7 +1798,7 @@ mod instance_tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let placeholders: Vec<nsh_core::NodeId> = ops
             .iter()
             .filter_map(|op| match op {
@@ -1873,7 +1873,7 @@ mod instance_tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let made = |tag: nsh_core::Tag| {
             ops.iter()
                 .find_map(|op| match op {
@@ -1926,7 +1926,7 @@ mod prop_override_tests {
 
     fn text_ops(host: &Host) -> Vec<String> {
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.into_iter()
             .filter_map(|op| match op {
                 nsh_core::Op::CreateText { text, .. } | nsh_core::Op::SetText { text, .. } => {

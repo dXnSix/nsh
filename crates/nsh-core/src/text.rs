@@ -13,7 +13,8 @@ use crate::{
     ops::{EventMask, NodeId},
     style::{
         Color, DecorationStyle, EllipsizeMode, FontFamily, FontFeatureSettings, FontSmoothing,
-        FontVariant, TextAlign, TextBoxEdge, TextBoxTrim, TextDecoration, TextShadow, TextStyle,
+        FontVariant, FontVariationSettings, TextAlign, TextBoxEdge, TextBoxTrim, TextDecoration,
+        TextShadow, TextStyle,
         TextTransform, VerticalAlign,
     },
 };
@@ -58,6 +59,8 @@ pub struct ResolvedTextStyle {
     pub font_variant: FontVariant,
     /// Explicit OpenType features, overriding variant tags.
     pub font_feature_settings: FontFeatureSettings,
+    /// The variable font axes set (`fontVariationSettings`), `wght` over `fontWeight`.
+    pub font_variation_settings: FontVariationSettings,
     /// How glyph edges are smoothed. `None` leaves the rendering context's default in place.
     pub font_smoothing: Option<FontSmoothing>,
     /// The background of the nested text this run is in (drawing only).
@@ -215,6 +218,7 @@ impl Default for ResolvedTextStyle {
             transform: TextTransform::None,
             font_variant: FontVariant(0),
             font_feature_settings: FontFeatureSettings::default(),
+            font_variation_settings: FontVariationSettings::default(),
             font_smoothing: None,
             background: None,
             hidden: false,
@@ -271,6 +275,9 @@ impl ResolvedTextStyle {
             font_feature_settings: style
                 .font_feature_settings
                 .unwrap_or(self.font_feature_settings),
+            font_variation_settings: style
+                .font_variation_settings
+                .unwrap_or(self.font_variation_settings),
             font_smoothing: style.font_smoothing.or(self.font_smoothing),
             background: self.background,
             hidden: self.hidden,
@@ -320,6 +327,7 @@ impl ResolvedTextStyle {
             && self.letter_spacing == other.letter_spacing
             && self.font_variant == other.font_variant
             && self.font_feature_settings == other.font_feature_settings
+            && self.font_variation_settings == other.font_variation_settings
             && self.baseline_shift == other.baseline_shift
     }
 }
@@ -864,6 +872,7 @@ impl AttributedText {
             && a.italic == b.italic
             && a.font_variant == b.font_variant
             && a.font_feature_settings == b.font_feature_settings
+            && a.font_variation_settings == b.font_variation_settings
     }
 
     /// The largest clamped font size across spans (`14 pt` when empty) and
@@ -1528,6 +1537,7 @@ impl AttributedText {
             strut.italic,
             strut.font_variant,
             strut.font_feature_settings,
+            strut.font_variation_settings,
         )
             .hash(&mut h);
         (
@@ -1545,6 +1555,7 @@ impl AttributedText {
                 s.style.italic,
                 s.style.font_variant,
                 s.style.font_feature_settings,
+                s.style.font_variation_settings,
             )
                 .hash(&mut h);
             s.style.font_size.0.to_bits().hash(&mut h);
@@ -1701,6 +1712,14 @@ pub trait TextEngine {
     /// Size of the prepared text with an optional maximum width.
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points>;
 
+    /// Unrounded advance width of the prepared text laid out on one line.
+    /// Engines that round the layout box in [`Self::measure`] can return the
+    /// fractional width here so callers such as canvas `measureText` do not
+    /// accumulate rounding across successive runs.
+    fn measure_advance(&self, prepared: &Self::Prepared) -> Points {
+        self.measure(prepared, None).width
+    }
+
     /// How far below the text's top its first line's baseline is, laid out
     /// `width` wide: a flex container aligning by baseline
     /// (`align-items: baseline`) lines its items up by it, as CSS does. An
@@ -1718,7 +1737,7 @@ pub trait TextEngine {
     }
 
     /// Whether the editable input's native text honors explicit OpenType
-    /// feature settings. If not, the core measures its value and field
+    /// features and variable font axes. If not, the core measures its value and field
     /// sample without them, while still allowing them on the placeholder.
     #[doc(hidden)]
     fn supports_input_font_features(&self) -> bool {
@@ -1810,6 +1829,27 @@ pub trait TextEngine {
         let _ = data;
         Err("this text engine does not support custom fonts".to_owned())
     }
+
+    /// Registers a font directly from its file on disk, avoiding an in-memory
+    /// read when the text engine supports file-backed loading.
+    ///
+    /// Engines that support file-backed loading invoke `resolve` to locate the
+    /// font file on disk; byte-only engines inherit the default implementation
+    /// and never call `resolve`.
+    ///
+    /// Returns `Ok(true)` if the font was registered from the resolved path (or
+    /// was already registered), `Ok(false)` if the caller should fall back to
+    /// reading the bytes and calling [`TextEngine::register_font`] (including
+    /// when `resolve` returns `None`), or `Err` if file-backed registration
+    /// failed.
+    #[doc(hidden)]
+    fn register_font_file(
+        &self,
+        resolve: &mut dyn FnMut() -> Option<std::path::PathBuf>,
+    ) -> Result<bool, String> {
+        let _ = resolve;
+        Ok(false)
+    }
 }
 
 /// A shared engine, e.g. one the core lays text out with and canvas
@@ -1866,6 +1906,10 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
         (**self).measure(prepared, max_width)
     }
 
+    fn measure_advance(&self, prepared: &Self::Prepared) -> Points {
+        (**self).measure_advance(prepared)
+    }
+
     fn first_baseline(&self, prepared: &Self::Prepared, width: Points) -> Option<Points> {
         (**self).first_baseline(prepared, width)
     }
@@ -1896,6 +1940,13 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
 
     fn register_font(&self, data: &[u8]) -> Result<(), String> {
         (**self).register_font(data)
+    }
+
+    fn register_font_file(
+        &self,
+        resolve: &mut dyn FnMut() -> Option<std::path::PathBuf>,
+    ) -> Result<bool, String> {
+        (**self).register_font_file(resolve)
     }
 }
 
@@ -2807,13 +2858,20 @@ impl<P> Default for MeasureCache<P> {
 }
 
 impl<P> MeasureCache<P> {
-    const GENERATION: usize = 512;
+    /// The most sizes per generation. A page holds about as many texts as
+    /// one generation: a table of 150 rows by 6 columns (900 texts) swapped
+    /// out and back in finds all of them, where 512 measured most of them
+    /// again. A size is a few bytes.
+    const GENERATION: usize = 2048;
     /// The most line heights [`MeasureCache::learn_line`] keeps; a text in
     /// another style is estimated as before.
     const LINES: usize = 32;
     /// The most final layouts per generation ([`MeasureCache::laid_out`]):
-    /// both generations hold as many as the sizes' ones.
-    const LAYOUTS: usize = 512;
+    /// both generations hold as many as the sizes' ones, so a page shown
+    /// again (a tab switched back) takes its texts' layouts instead of
+    /// typesetting each again. Only texts that left the screen cost memory
+    /// here: the shown ones hold their layouts anyway.
+    const LAYOUTS: usize = 2048;
     /// Retained capacity ceiling for [`Self::prepared_layouts`] between
     /// commits so a large initial mount does not keep a large scratch buffer.
     pub(crate) const PREPARED_SCRATCH_CAP: usize = 256;
@@ -3169,22 +3227,29 @@ mod tests {
         let boxed = Size::new(Points(10.0), Points(10.0));
         let layout = || TextLayout(Arc::new(()));
         let key = |hash| MeasureCache::<()>::laid_key(hash, boxed);
-        // 0..512 fill a generation; 1000..1512 push them to the older one.
-        for hash in (0..512).chain(1000..1512) {
+        // One generation of keys fills it; another pushes it to the older one.
+        let n = MeasureCache::<()>::LAYOUTS as u64;
+        for hash in (0..n).chain(10_000..10_000 + n) {
             cache.insert_laid(hash, boxed, &text, &options, layout());
         }
-        assert!(cache.laid.contains_key(&key(1511)));
+        assert!(cache.laid.contains_key(&key(10_000 + n - 1)));
         assert!(cache.laid_previous.contains_key(&key(0)));
         // Overwriting a layout of the full current generation takes no new place.
-        cache.insert_laid(1000, boxed, &text, &options, layout());
-        assert_eq!((cache.laid.len(), cache.laid_previous.len()), (512, 512));
+        cache.insert_laid(10_000, boxed, &text, &options, layout());
+        assert_eq!(
+            (cache.laid.len(), cache.laid_previous.len()),
+            (n as usize, n as usize)
+        );
         assert!(
             cache.laid_previous.contains_key(&key(0)),
             "the older generation stands"
         );
         // A new key does push it out, from both generations.
-        cache.insert_laid(2000, boxed, &text, &options, layout());
-        assert_eq!((cache.laid.len(), cache.laid_previous.len()), (1, 512));
+        cache.insert_laid(20_000, boxed, &text, &options, layout());
+        assert_eq!(
+            (cache.laid.len(), cache.laid_previous.len()),
+            (1, n as usize)
+        );
         assert!(!cache.laid_previous.contains_key(&key(0)));
         assert!(!cache.laid.contains_key(&key(0)));
     }
@@ -3193,14 +3258,21 @@ mod tests {
     fn a_size_overwritten_in_a_full_generation_keeps_the_older_ones() {
         let mut cache = MeasureCache::<()>::default();
         let size = Size::new(Points(1.0), Points(1.0));
-        // 0..512 fill a generation; 1000..1512 push them to the older one.
-        for hash in (0..512).chain(1000..1512) {
+        // One generation of keys fills it; another pushes it to the older one.
+        let n = MeasureCache::<()>::GENERATION as u64;
+        for hash in (0..n).chain(10_000..10_000 + n) {
             cache.insert(hash, None, size);
         }
-        assert_eq!((cache.current.len(), cache.previous.len()), (512, 512));
+        assert_eq!(
+            (cache.current.len(), cache.previous.len()),
+            (n as usize, n as usize)
+        );
         // Overwriting a size of the full current generation takes no new place.
-        cache.insert(1000, None, Size::new(Points(2.0), Points(2.0)));
-        assert_eq!((cache.current.len(), cache.previous.len()), (512, 512));
+        cache.insert(10_000, None, Size::new(Points(2.0), Points(2.0)));
+        assert_eq!(
+            (cache.current.len(), cache.previous.len()),
+            (n as usize, n as usize)
+        );
         assert!(
             cache
                 .previous
@@ -3209,8 +3281,8 @@ mod tests {
         );
         // A new key does push it out. Checked without `get`: a hit there
         // promotes its key and pushes the generation out by itself.
-        cache.insert(2000, None, size);
-        assert_eq!((cache.current.len(), cache.previous.len()), (1, 512));
+        cache.insert(20_000, None, size);
+        assert_eq!((cache.current.len(), cache.previous.len()), (1, n as usize));
         assert!(
             !cache
                 .previous
@@ -3386,6 +3458,24 @@ mod tests {
         assert_ne!(a.layout_hash(), b.layout_hash());
         b = a.clone();
         b.paragraph_strut.as_mut().unwrap().font_feature_settings = FontFeatureSettings::default();
+        assert!(!a.layout_eq(&b));
+        assert_ne!(a.layout_hash(), b.layout_hash());
+    }
+
+    #[test]
+    fn font_axes_are_part_of_text_measurement_identity() {
+        let style = ResolvedTextStyle {
+            font_variation_settings: FontVariationSettings::parse("'wdth' 75, 'GRAD' 150").unwrap(),
+            ..Default::default()
+        };
+        let mut a = AttributedText::default();
+        a.push("123", style);
+        let mut b = a.clone();
+        b.spans[0].style.font_variation_settings =
+            FontVariationSettings::parse("'GRAD' 150.0, 'wdth' 75").unwrap();
+        assert!(a.layout_eq(&b));
+        assert_eq!(a.layout_hash(), b.layout_hash());
+        b.spans[0].style.font_variation_settings = Default::default();
         assert!(!a.layout_eq(&b));
         assert_ne!(a.layout_hash(), b.layout_hash());
     }

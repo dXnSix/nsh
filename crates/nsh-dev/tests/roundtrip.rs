@@ -538,7 +538,7 @@ fn a_test_session_asks_its_host_for_steps_and_hears_their_outcomes() {
     let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
     server.test_session();
     assert_eq!(
-        server.step(TestStep::Texts, TIMEOUT),
+        server.step(TestStep::Texts { selector: None }, TIMEOUT),
         Err("no host that takes test steps is connected".into())
     );
     let url = format!("ws://{}{WS_PATH}", server.local_addr());
@@ -552,7 +552,7 @@ fn a_test_session_asks_its_host_for_steps_and_hears_their_outcomes() {
             move |event| match event {
                 DevEvent::Step { id, step } => {
                     let outcome = match step {
-                        TestStep::Texts => StepOutcome::Done {
+                        TestStep::Texts { .. } => StepOutcome::Done {
                             value: serde_json::json!(["Hello"]),
                         },
                         other => StepOutcome::Failed {
@@ -583,7 +583,7 @@ fn a_test_session_asks_its_host_for_steps_and_hears_their_outcomes() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(
-        server.step(TestStep::Texts, TIMEOUT),
+        server.step(TestStep::Texts { selector: None }, TIMEOUT),
         Ok(serde_json::json!(["Hello"]))
     );
     assert_eq!(
@@ -635,7 +635,7 @@ fn a_step_taken_after_a_build_is_published_reaches_the_host_after_it() {
             Vec::new(),
         );
         assert_eq!(
-            server.step(TestStep::Texts, TIMEOUT),
+            server.step(TestStep::Texts { selector: None }, TIMEOUT),
             Ok(serde_json::json!(build)),
             "the step of build {build}"
         );
@@ -661,7 +661,7 @@ fn attached_host(
             move |event| match event {
                 DevEvent::Step { id, step } => {
                     let outcome = match step {
-                        TestStep::Texts => StepOutcome::Done {
+                        TestStep::Texts { .. } => StepOutcome::Done {
                             value: serde_json::json!([name.clone()]),
                         },
                         other => StepOutcome::Failed {
@@ -715,7 +715,7 @@ fn an_attached_session_drives_the_hosts_that_take_its_steps() {
     let listed: Vec<(&str, bool)> = hosts.iter().map(|h| (h.device.as_str(), h.steps)).collect();
     assert_eq!(listed, [("window", true), ("page", false)]);
     assert_eq!(
-        attached.step(hosts[0].id, TestStep::Texts, TIMEOUT),
+        attached.step(hosts[0].id, TestStep::Texts { selector: None }, TIMEOUT),
         Ok(serde_json::json!(["window"]))
     );
     assert_eq!(
@@ -723,7 +723,7 @@ fn an_attached_session_drives_the_hosts_that_take_its_steps() {
         Err("cannot Back".into())
     );
     assert_eq!(
-        attached.step(hosts[1].id, TestStep::Texts, TIMEOUT),
+        attached.step(hosts[1].id, TestStep::Texts { selector: None }, TIMEOUT),
         Err("the host left, or takes no steps".into())
     );
     // The app keeps running after the attached session.

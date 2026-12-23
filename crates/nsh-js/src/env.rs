@@ -342,14 +342,19 @@ impl Env {
 }
 
 /// Makes the signals and accessors (after the graph and the renderer).
-pub(crate) fn init(cx: *mut JsContext) {
+pub(crate) fn init(cx: *mut JsContext) -> rquickjs::Result<()> {
     let e = env(cx);
     for i in 0..PARTS {
         // The displays and the reserved regions are empty lists until the
         // platform reports any (displays off desktops, for good).
         let initial = if i == Part::Displays as usize || i == Part::ReservedRegions as usize {
             // SAFETY: a new array, borrowed by the signal and freed after.
-            unsafe { qjs::JS_NewArray(cx) }
+            let array = unsafe { qjs::JS_NewArray(cx) };
+            // SAFETY: inline tag check.
+            if unsafe { qjs::JS_IsException(array) } {
+                return Err(rquickjs::Error::Exception);
+            }
+            array
         } else if i == Part::Fps as usize {
             // No performance monitor until the platform installs one.
             boolean(false)
@@ -363,11 +368,24 @@ pub(crate) fn init(cx: *mut JsContext) {
         let signal = reactive::new_signal(cx, initial);
         // SAFETY: the signal holds its own reference.
         unsafe { qjs::JS_FreeValue(cx, initial) };
+        // SAFETY: inline tag check.
+        if unsafe { qjs::JS_IsException(signal) } {
+            return Err(rquickjs::Error::Exception);
+        }
+        e.signals[i].set(signal);
         let mut data = [signal];
         // SAFETY: the function keeps a dup of the signal.
         let func = unsafe { qjs::JS_NewCFunctionData(cx, Some(read), 0, 0, 1, data.as_mut_ptr()) };
-        e.signals[i].set(signal);
-        e.accessors[i].set(reactive::memo(cx, func, false));
+        // SAFETY: inline tag check.
+        if unsafe { qjs::JS_IsException(func) } {
+            return Err(rquickjs::Error::Exception);
+        }
+        let accessor = reactive::memo(cx, func, false);
+        // SAFETY: inline tag check.
+        if unsafe { qjs::JS_IsException(accessor) } {
+            return Err(rquickjs::Error::Exception);
+        }
+        e.accessors[i].set(accessor);
     }
     // The insets of the nearest screen or modal: the surface's safe area
     // outside of them.
@@ -375,12 +393,25 @@ pub(crate) fn init(cx: *mut JsContext) {
     let mut args = [safe_area];
     // SAFETY: a context whose default is the accessor (borrowed).
     let insets = unsafe { crate::dom::context(cx, UNDEFINED, 1, args.as_mut_ptr()) };
+    // SAFETY: inline tag check.
+    if unsafe { qjs::JS_IsException(insets) } {
+        return Err(rquickjs::Error::Exception);
+    }
     e.insets.set(insets);
-    e.tokens_signal.set(reactive::new_signal(cx, number(0.0)));
-    e.shape_signal.set(reactive::new_signal(cx, number(0.0)));
-    e.overflow_signal.set(reactive::new_signal(cx, number(0.0)));
-    e.surface_modifiers_signal
-        .set(reactive::new_signal(cx, number(0.0)));
+    for slot in [
+        &e.tokens_signal,
+        &e.shape_signal,
+        &e.overflow_signal,
+        &e.surface_modifiers_signal,
+    ] {
+        let signal = reactive::new_signal(cx, number(0.0));
+        // SAFETY: inline tag check.
+        if unsafe { qjs::JS_IsException(signal) } {
+            return Err(rquickjs::Error::Exception);
+        }
+        slot.set(signal);
+    }
+    Ok(())
 }
 
 /// How many names no theme has get a signal of their own
@@ -1348,37 +1379,60 @@ pub(crate) fn set_appearance(cx: *mut JsContext, appearance: Appearance) -> JsVa
     reactive::finish_value(cx, UNDEFINED)
 }
 
-/// Shows the surface in `appearance` the core already has (Rust's
-/// `set_color_scheme`): `colorScheme()` follows it as it follows
-/// `setColorScheme`, and no op goes back. Whether JS's appearance changed.
-pub(crate) fn show_appearance(cx: *mut JsContext, appearance: Appearance) -> bool {
+/// Takes in an appearance set on the core (from Rust's `set_color_scheme`):
+/// `colorScheme()` and `accentColor()` follow it without sending the root
+/// prop back.
+pub(crate) fn apply_appearance(cx: *mut JsContext, appearance: Appearance) -> Result<(), ()> {
     let e = env(cx);
     if e.appearance.replace(appearance) == appearance {
-        return false;
+        return Ok(());
     }
-    let value = string(cx, scheme(e, &current(cx)));
-    reactive::set_signal(cx, e.signals[Part::ColorScheme as usize].get(), value);
-    true
+    let env = current(cx);
+    let color_scheme = string(cx, scheme(e, &env));
+    let accent_color = accent(cx, e, &env);
+    reactive::batch_with(cx, || {
+        reactive::set_signal(
+            cx,
+            e.signals[Part::ColorScheme as usize].get(),
+            color_scheme,
+        );
+        reactive::set_signal(
+            cx,
+            e.signals[Part::AccentColor as usize].get(),
+            accent_color,
+        );
+    });
+    let failed = reactive::finish_value(cx, UNDEFINED);
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(failed) } {
+        Err(())
+    } else {
+        Ok(())
+    }
 }
 
 /// Rust set `appearance` inside the synchronous call from JS running now
 /// (`set_color_scheme`): its op goes with the call's turn, and
-/// `colorScheme()` follows when the call returns
+/// `colorScheme()` and `accentColor()` follow when the call returns
 /// ([`show_appearance_set_in_call`]).
 pub(crate) fn appearance_set_in_call(cx: *mut JsContext, appearance: Appearance) {
     env(cx).appearance_in_call.set(Some(appearance));
 }
 
 /// As a synchronous call from JS returns `value` (owned, or the
-/// exception): an appearance Rust set in it shows in `colorScheme()` now,
-/// as JS's `setColorScheme` shows its own, and what read it runs (an error
-/// of theirs is the call's).
+/// exception): an appearance Rust set in it shows in `colorScheme()` and
+/// `accentColor()` now, as JS's `setColorScheme` shows its own, and what
+/// read them runs (an error of theirs is the call's).
 pub(crate) fn show_appearance_set_in_call(cx: *mut JsContext, value: JsValue) -> JsValue {
     let Some(appearance) = env(cx).appearance_in_call.take() else {
         return value;
     };
-    show_appearance(cx, appearance);
-    reactive::finish_value(cx, value)
+    if apply_appearance(cx, appearance).is_err() {
+        // SAFETY: `value` is owned by the caller (`JS_EXCEPTION` is a no-op).
+        unsafe { qjs::JS_FreeValue(cx, value) };
+        return qjs::JS_EXCEPTION;
+    }
+    value
 }
 
 /// The system's accent in the shade of the appearance shown, as `#RRGGBB`;

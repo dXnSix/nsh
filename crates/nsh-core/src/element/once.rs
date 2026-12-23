@@ -210,8 +210,8 @@ impl OnceState {
     }
 
     /// Makes the view with `make` (given the host), once, under an owner
-    /// of its own that goes with the creating run (JS's is paused with the
-    /// view it is placed in).
+    /// of its own that goes with the creating run (JS's goes with the view
+    /// it is placed in).
     #[inline(never)]
     fn view(&mut self, make: &mut dyn FnMut(NodeId) -> ElNode) -> ElNode {
         if self.owner.is_some() {
@@ -221,8 +221,12 @@ impl OnceState {
         let host = self.host;
         let window = self.window.take();
         let caller = self.caller;
+        let by_js = self.lifetime == Owner::detached();
         let (owner, node) = self.parent.run(|| {
             super::create_root(|| {
+                if by_js {
+                    super::reactive::report_end(host);
+                }
                 if let Some(window) = window {
                     super::provide_context(window);
                 }
@@ -234,21 +238,20 @@ impl OnceState {
         // lifetime: the view goes with the run, before what the run made
         // (state its view may read), as a component a run makes goes in
         // Solid.
-        if self.lifetime != Owner::detached() {
+        if !by_js {
             if self.lifetime.is_live() {
                 owner.dispose_with(self.lifetime);
             } else {
                 owner.dispose();
             }
         } else {
-            // JS made it, and JS alone ends it, by releasing its node. The
-            // component it is placed in may go before: one JS released (the
-            // web's garbage collector keeps no order), or one a view made
-            // for its layout and makes again (a dock's split), the content
-            // moving to the new one. Its view reads that one's context, so
-            // nothing in it runs from then on, until it is placed again
-            // (`Core::resume_placed`).
-            owner.pause_with(self.keeper, host);
+            // JS made it, and releases its node when the garbage collector
+            // finalizes it: maybe after the one of the component it is
+            // placed in (the web's collector keeps no order). Its view reads
+            // that one's context, so it goes with that one's view, before
+            // what that view made. JS may keep it and place it again: its
+            // view is made again there ([`Self::renew`]).
+            owner.dispose_with(self.keeper);
         }
         self.owner = Some(owner);
         node
@@ -261,6 +264,14 @@ impl OnceState {
         {
             owner.dispose();
         }
+    }
+
+    fn renew(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            owner.dispose();
+        }
+        self.parent = Owner::detached();
+        self.keeper = Owner::detached();
     }
 
     fn adopt(&mut self, parent: Owner, keeper: Owner) {
@@ -383,6 +394,10 @@ impl<C: Component> super::component::AnyInstance for OnceInstance<C> {
         if self.state.owner.is_none() {
             self.state.window = Some(window);
         }
+    }
+
+    fn renew(&mut self) {
+        self.state.renew();
     }
 
     fn place(&mut self, host: NodeId, parent: Owner, caller: Owner) {

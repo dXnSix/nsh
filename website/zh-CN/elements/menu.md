@@ -21,7 +21,7 @@ iPad 跟随 UIKit 的水平尺寸类别，与系统自己的菜单和弹出框�
 - 浏览器和 Linux 上用键盘，在触发元素下方打开；
 - macOS 和 Windows 上由读屏软件打开。
 
-在获得焦点的触发元素上按 Return、Space 或 Down 键打开菜单时，键盘焦点落在第一个可用的条目上；按 Up 键打开时落在最后一个上，之后用方向键在条目间移动。按压打开时不聚焦任何条目；之后按 Down 或 Home 键聚焦第一个可用的条目，按 Up 或 End 键聚焦最后一个，菜单外的输入框仍在编辑时也一样（比如触发元素旁的搜索框）；在 sheet 中用硬件键盘时，它们作用于 sheet 正显示的条目；菜单里的输入框保留自己的方向键。Page Down 移到视图里最后一个可用的条目，Page Up 移到第一个，每次翻一屏，到头停住（`MenuList` 也一样，见[长列表](#长列表)）。在弹出层中，指针移到某个条目上时它获得键盘焦点，按键从指针下的条目接着走；给条目的 `focus:` 状态设和 `hover:` 一样的样式。在弹出层中按一个字母或数字，焦点跳到下一个文字（或 `accessibilityLabel`）以它开头的可用条目，与 `Select` 的列表一样：连按同一个字母在这些条目之间轮转，短时间内连续打几个字母按前缀匹配，其间的 Space 也算在内。它们只作用于焦点所在的那一级菜单或子菜单；菜单里的输入框照常接收字母；跳到视图外的条目会把它滚进来。
+在获得焦点的触发元素上按 Return、Space 或 Down 键打开菜单时，键盘焦点落在第一个可用的条目上；按 Up 键打开时落在最后一个上，之后用方向键在条目间移动。按压打开时不聚焦任何条目；之后按 Down 或 Home 键聚焦第一个可用的条目，按 Up 或 End 键聚焦最后一个，菜单外的输入框仍在编辑时也一样（比如触发元素旁的搜索框）；在 sheet 中用硬件键盘时，它们作用于 sheet 正显示的条目；菜单里的输入框保留自己的方向键。Page Down 移到视图里最后一个可用的条目，Page Up 移到第一个，每次翻一屏，到头停住（`MenuList` 也一样，见[长列表](#长列表)）。在弹出层中，指针移到某个条目上时它获得键盘焦点，按键从指针下的条目接着走；给条目的 `focus:` 状态设和 `hover:` 一样的样式。在弹出层中按一个字母或数字，焦点跳到下一个文字（或 `accessibilityLabel`）以它开头的可用条目，与 `Select` 的列表一样：连按同一个字母在这些条目之间轮转，短时间内连续打几个字母按前缀匹配，其间的 Space 也算在内。它们只作用于焦点所在的那一级菜单或子菜单，菜单外的输入框仍在编辑时也一样（与方向键相同）；菜单里的输入框照常接收字母；跳到视图外的条目会把它滚进来。
 在弹出层和终端中，在 `Submenu` 的条目上按 Right、Return 或 Space 键打开它，键盘焦点落在它第一个可用的条目上；在它的条目上按 Left 键或按 Escape 键关闭它，焦点回到它的条目上。指针打开的子菜单，在方向键把焦点移到所在菜单的另一个条目时关闭。`trigger` 可以是一个与其他条目样式一致的 `MenuItem`：按下它或按 Right、Return、Space 键都只打开子菜单，它本身不算被选中（不触发 `onSelect`，菜单保持打开）。
 
 ```tsx tabs
@@ -145,6 +145,17 @@ const popup = () =>
 ```
 
 弹出层不会高过它打开那一侧的可用空间，子菜单的弹出层也不会高过它自己的可用空间：短窗口里的长菜单会在能完整放下的一侧打开（都放不下时在空间更大的一侧），条目在弹出层里滚动，不会越界回弹或显示滚动条。按键会把移到的条目滚进视野；子菜单的条目被滚出视野后，子菜单随之关闭。sheet 同样停在状态栏下方。用 `popupClass` 在条目外面画出面板（背景、边框、阴影），这样条目滚动时面板保持不动。
+
+`header` 是应用自己的元素，放在条目上方：一个标题，说明这些条目是关于什么的；sheet 会盖住触发元素，所以在 sheet 上尤其有用。条目滚动时它保持不动，sheet 里子菜单的条目换上来时也一样；子菜单的弹出层没有它。弹出层的宽度由条目决定，有标题时至少 128 点：更长的标题在这个宽度里换行（`popupClass` 上的 `min-w-*` 可以给它更宽）。只放用来读的内容：按键始终在条目上。
+
+```tsx
+<Menu
+  header={<Text class="px-4 pb-2 pt-4 text-base font-semibold" role="header">排序方式</Text>}
+  trigger={trigger}
+>
+  {items}
+</Menu>
+```
 
 <a id="context-menus"></a>
 
@@ -564,12 +575,13 @@ import { ContextMenu, MenuItem } from "nsh/base";
 | `grabberClass`、`grabberStyle` | `grabber_class`、`grabber_style` | `string`、`StyleProp<ViewStyle>` | 无 | 以 sheet 呈现时：抓手的样式类与内联样式。 |
 | `grabberContent` | `.grabber_content(..)` | `JSX.Element` | 无 | 以 sheet 呈现时：抓手内部的装饰元素，与触控和无障碍区域分离。 |
 | `grabberAccessibilityLabel` | `.grabber_accessibility_label(..)` | `string` | 无 | 以 sheet 呈现时：读屏软件播报的抓手名称。 |
+| `header` | `.header(..)` | `JSX.Element` | 无 | 弹出层或 sheet 在条目上方显示的内容，在条目的滚动区之外：一个标题。 |
 | `trigger` | `.trigger(..)` | `JSX.Element` | 无 | 按下时打开它的元素。菜单打开时，它的 `aria-expanded:` 类和 `expandedStyle` 生效。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 条目，每次打开时创建。 |
 
 ### ContextMenu
 
-`open`、`presentation`（传入 `items` 显示系统菜单时忽略）、`popupClass` / `popupStyle`、起始与结束外观、`popupMacos` / `popupWindows`、`backdropClass` / `backdropStyle`、`grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`、`trigger` 和 `children` 与 `Menu` 相同，另外还有：
+`open`、`presentation`（传入 `items` 显示系统菜单时忽略）、`popupClass` / `popupStyle`、起始与结束外观、`popupMacos` / `popupWindows`、`backdropClass` / `backdropStyle`、`grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`、`header`（传入 `items` 显示系统菜单时不用，系统菜单有 `title`）、`trigger` 和 `children` 与 `Menu` 相同，另外还有：
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|

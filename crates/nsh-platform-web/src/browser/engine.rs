@@ -75,9 +75,15 @@ impl Host for Runtime {
         self.set_environment(&services.environment);
         Ok(())
     }
-    fn take_ops(&self, out: &mut Vec<Op>) {
+    fn take_ops(&self) -> nsh_core::TakenOps {
         self.dom.flush_releases();
-        out.append(&mut self.bindings.ops.borrow_mut());
+        let mut taken = nsh_core::TakenOps::default();
+        self.bindings
+            .prop_runs
+            .borrow_mut()
+            .take(0, &mut taken.runs);
+        taken.ops = std::mem::take(&mut *self.bindings.ops.borrow_mut());
+        taken
     }
     fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload) {
         self.event(
@@ -176,6 +182,7 @@ impl Host for Runtime {
                 value,
                 inline,
                 func,
+                call,
             } => self.event(
                 "render",
                 (|| {
@@ -194,6 +201,9 @@ impl Host for Runtime {
                     // (JS calls the prop's).
                     if let Some(f) = func.and_then(|f| f.value(&*self.bindings)) {
                         args.push(Value(f.0[0] as u32));
+                        // Whether JS calls it again for each value, as a
+                        // prop's (one given in data).
+                        args.push(Value(if call { 3 } else { 2 }));
                     }
                     Ok(args)
                 })(),
@@ -265,6 +275,14 @@ impl Host for Runtime {
         };
         self.event("inputModality", Value::string(name).map(|v| vec![v]));
     }
+    fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
+        let name = match appearance {
+            nsh_core::platform::Appearance::System => "system",
+            nsh_core::platform::Appearance::Light => "light",
+            nsh_core::platform::Appearance::Dark => "dark",
+        };
+        self.event("appearance", Value::string(name).map(|v| vec![v]));
+    }
     /// The page's readers of what changed run again (`environment.js`'s
     /// `changedTokens`, told what changed as JSON: `token_changes`).
     fn set_tokens(&self, tokens: Arc<Tokens>) {
@@ -275,23 +293,6 @@ impl Host for Runtime {
             Ok(changes) => self.notify("tokens", [changes]),
             Err(_) => self.notify("tokens", []),
         }
-    }
-    /// The page's `colorScheme()` follows the appearance Rust set
-    /// (`environment.js`'s `changedAppearance`), which may already be its
-    /// own: the page does not say.
-    fn set_appearance(&self, appearance: nsh_core::platform::Appearance) -> bool {
-        let name = match appearance {
-            nsh_core::platform::Appearance::System => "system",
-            nsh_core::platform::Appearance::Light => "light",
-            nsh_core::platform::Appearance::Dark => "dark",
-        };
-        match Value::string(name) {
-            Ok(name) => self.notify("appearance", [name]),
-            Err(error) => {
-                invoke(42, 0, error.0.as_ptr() as u32, error.0.len() as u32, 0.0);
-            }
-        }
-        true
     }
     fn take_fonts(&self, out: &mut Vec<String>) {
         out.append(&mut self.fonts.borrow_mut());

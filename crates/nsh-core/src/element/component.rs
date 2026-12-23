@@ -763,6 +763,8 @@ pub const HOST_PROPS: &[&str] = &[
     "sharedElement",
     "sharedBounds",
     "sharedTransition",
+    "onTextInput",
+    "onCompositionChange",
     "ios",
     "android",
     "macos",
@@ -900,7 +902,7 @@ pub(crate) trait AnyInstance {
     fn failure_owner(&self) -> super::Owner;
     /// Made by JS (where no owner is): its view will be made under
     /// `parent`, the owner of the nearest component above it in the tree,
-    /// so it sees that one's context, and is paused with `keeper`, that
+    /// so it sees that one's context, and is disposed with `keeper`, that
     /// component's view.
     fn adopt(&mut self, parent: super::Owner, keeper: super::Owner);
     /// Whether this instance's adopted parent owner already provides a
@@ -910,6 +912,10 @@ pub(crate) trait AnyInstance {
     /// owner when its adopted live parent owner (e.g. a JS-tied `ScreenScope`
     /// owner) lacks a matching `WindowRef` in context.
     fn set_window(&mut self, window: super::desktop::WindowRef);
+    /// Made by JS, and its view went with the one it was placed in: its
+    /// next view is made where it is placed now ([`Self::adopt`]), with
+    /// the props it has.
+    fn renew(&mut self);
     /// It is the component of `host`, made where `parent` owns: it goes
     /// with `parent` and reads its context (or that of where it is placed,
     /// [`Self::adopt`]), then what `caller`, where its Rust element was

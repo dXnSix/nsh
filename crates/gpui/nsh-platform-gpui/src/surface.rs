@@ -337,6 +337,9 @@ pub(crate) struct Surface {
     /// While one of those windows handles input, its root: the views input
     /// picks are in it ([`Surface::input_root`], [`crate::window::enter`]).
     pub(crate) input_root: RefCell<Option<NshView>>,
+    /// The root view's anchored overlays shown past the surface's edges
+    /// ([`crate::beyond`]).
+    pub(crate) beyond: crate::beyond::State,
 }
 
 impl Surface {
@@ -415,6 +418,7 @@ impl Surface {
             on_unhandled_back: RefCell::default(),
             windows: RefCell::default(),
             input_root: RefCell::default(),
+            beyond: Default::default(),
         });
         SURFACES.with(|s| s.borrow_mut().insert(key, Rc::downgrade(&surface)));
         let weak = Rc::downgrade(&surface);
@@ -590,6 +594,17 @@ impl Surface {
         if self.theme_background.replace(background) != background {
             self.invalidate();
         }
+    }
+
+    /// An engine runs (what [`Surface::control`] sends reaches one).
+    pub(crate) fn running(&self) -> bool {
+        self.control.borrow().is_some()
+    }
+
+    /// Counts the apps stopped: what was told an engine is told the next
+    /// one again.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.get()
     }
 
     pub(crate) fn control(&self, f: impl FnOnce(&EngineControl)) {

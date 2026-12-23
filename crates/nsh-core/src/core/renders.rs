@@ -76,6 +76,8 @@ struct RenderSlot {
     places: Vec<NodeId>,
     /// The value and inline mode JS was asked to render last.
     sent: Option<(Rc<dyn RenderValue>, bool)>,
+    /// The function given in data it was sent with (its address), if any.
+    sent_func: Option<usize>,
     /// JS's holder of what it rendered.
     holder: Option<NodeId>,
     /// The window root the holder was last mounted under (so a cross-window
@@ -119,6 +121,7 @@ impl<M: TextEngine> Core<M> {
                 key: new.0.key.clone(),
                 places: Vec::new(),
                 sent: None,
+                sent_func: None,
                 holder: None,
                 last_window: None,
             });
@@ -295,12 +298,21 @@ impl<M: TextEngine> Core<M> {
             let placed = &renders.places[&place];
             let value = placed.value.clone();
             let inline = placed.inline;
+            // A function called for each value (one given in data) that
+            // is another one now renders again, though the value is equal.
+            let func = placed
+                .func
+                .as_ref()
+                .filter(|_| placed.call)
+                .map(|f| Rc::as_ptr(f).cast::<()>() as usize);
             if !slot
                 .sent
                 .as_ref()
                 .is_some_and(|(v, was_inline)| *was_inline == inline && v.same(&*value))
+                || slot.sent_func != func
             {
                 slot.sent = Some((value.clone(), inline));
+                slot.sent_func = func;
                 self.events.push(JsEvent::Render {
                     host: key.0,
                     prop: slot.prop,
@@ -308,6 +320,7 @@ impl<M: TextEngine> Core<M> {
                     value,
                     inline,
                     func: placed.func.clone(),
+                    call: placed.call,
                 });
             }
             // Its placeholder may be another one now.

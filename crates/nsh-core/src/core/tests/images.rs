@@ -609,6 +609,63 @@ fn a_drawn_header_hides_with_its_stack() {
     assert_eq!(frames_now[&23], hidden);
 }
 
+/// A platform that measures its header bar slowly is asked for the heights
+/// only once a screen shows the bar, then no more.
+#[test]
+fn native_header_heights_are_measured_when_a_screen_first_needs_them() {
+    let mut c = core();
+    c.set_viewport(size_pt(400.0, 800.0));
+    let measured = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = measured.clone();
+    c.__set_header_heights_source(Box::new(move || {
+        count.set(count.get() + 1);
+        (Points(54.0), Points(106.0))
+    }));
+    let header = |shown| Op::SetProp {
+        id: 3,
+        prop: Prop::Screen(crate::ScreenProp::HeaderVisible(shown)),
+    };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    for op in [
+        Op::Create {
+            id: 2,
+            tag: Tag::Stack,
+        },
+        style_op(2, &[("flex", StyleValue::Number(1.0))]),
+        Op::Create {
+            id: 3,
+            tag: Tag::Screen,
+        },
+        header(false),
+        insert(2, 3),
+        insert(ROOT_ID, 2),
+    ] {
+        c.apply(op).unwrap();
+    }
+    let _ = c.commit();
+    assert_eq!(measured.get(), 0, "no native header is shown");
+
+    c.apply(header(true)).unwrap();
+    let batch = c.commit().unwrap();
+    // The option's change goes out first, then the laid out height.
+    let heights: Vec<_> = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::ScreenConfig { id: 3, config } => Some(config.header_height),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(heights, [Points::ZERO, Points(54.0)]);
+    c.set_viewport(size_pt(500.0, 800.0));
+    let _ = c.commit();
+    assert_eq!(measured.get(), 1, "measured once");
+}
+
 /// A native header item (`HeaderSlot::Left` / `Right`) is laid out on its own
 /// at `MaxContent`, independent of its screen's size. When its stack starts
 /// hidden with `display: none` (an inactive top-level tab), `emit_frames`
@@ -805,7 +862,6 @@ fn canvas_local_images_are_resolved_on_every_draw() {
 /// A drawing that names a local image many times (a map's tiles from one
 /// sheet) resolves it on the disk once, not once per draw: still on every
 /// drawing, each draw keeps it.
-#[cfg(unix)]
 #[test]
 fn a_canvas_local_image_is_resolved_once_per_drawing() {
     let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
@@ -1445,6 +1501,18 @@ fn drawn_header_sits_inside_screen_borders() {
     assert_eq!(body.page.x.0, header.page.x.0);
     assert_eq!(body.frame.size.width.0, header.frame.size.width.0);
     assert_eq!(body.page.y.0, header.page.y.0 + header.frame.size.height.0);
+
+    for ratio in [1.25, 1.5, 1.75, 2.0, 1.0] {
+        at_ratio(&mut c, ratio);
+        drop(c.commit());
+        let header = c.measure(4).unwrap();
+        let body = c.measure(8).unwrap();
+        let close =
+            |a: Points, b: Points| assert!((a.0 - b.0).abs() < 0.001, "{ratio}: {a:?} != {b:?}");
+        close(header.page.x, body.page.x);
+        close(header.frame.size.width, body.frame.size.width);
+        close(header.page.y + header.frame.size.height, body.page.y);
+    }
 }
 
 /// A recorded `fillStyle`/`strokeStyle` of `currentColor` is the canvas

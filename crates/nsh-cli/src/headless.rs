@@ -1111,6 +1111,8 @@ impl VirtualDisplay {
             .env("XDG_RUNTIME_DIR", &self.runtime_dir)
             .env("WAYLAND_DISPLAY", &self.socket_name)
             .env("GDK_BACKEND", "wayland")
+            // Keep headless input deterministic and out of the user's desktop IME.
+            .env("GTK_IM_MODULE", "gtk-im-context-simple")
             .env_remove("DISPLAY")
             .env_remove("XAUTHORITY")
             .env_remove("WAYLAND_SOCKET");

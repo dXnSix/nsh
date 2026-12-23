@@ -40,11 +40,11 @@ pub use crate::{
         transparent_black, transparent_white, white, yellow,
     },
     effects::{
-        BackdropMaterial, BlendMode, BoxShadow, ClipInset, ColorStop, Cursor, Effects, Filter,
-        Glass, GlassEffect, Gradient, GradientKind, GradientSize, KeyframeAnimation, Keyframes,
-        MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, Outline,
-        Transition, TransitionProps, WindowsBackdrop, WindowsBackdropMaterial, blur_radius,
-        compose_color_matrices,
+        BackdropMaterial, BlendMode, BoxShadow, ClipInset, ClipPath, ColorStop, Cursor, Effects,
+        Filter, Glass, GlassEffect, Gradient, GradientKind, GradientSize, KeyframeAnimation,
+        Keyframes, MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState,
+        Outline, Transition, TransitionProps, WindowsBackdrop, WindowsBackdropMaterial,
+        blur_radius, compose_color_matrices,
     },
     geometry::{
         AbsoluteLength, Along, Axis, Bounds, Corners, DefiniteLength, DevicePixels, Edges, Half,
@@ -54,11 +54,12 @@ pub use crate::{
     style::{
         BorderStyle, Borders, Color, CornerRadii, DecorationDashes, DecorationStyle, Display,
         EllipsizeMode, EnvVar, FamilyName, FontFamily, FontFeatureSettings, FontSmoothing,
-        FontVariant, GridTemplateValue, ImageRendering, LineHeight, ObjectPosition, PaintStyle,
-        PositionAxis, PropertyValue, Style, StyleDecl, StyleError, StyleKey, StylePatch,
-        StyleValue, SvgPaint, TextAlign, TextBoxEdge, TextBoxTrim, TextDecoration, TextShadow,
-        TextStyle, TextTransform, TransformOrigin, TransformProperty, VerticalAlign, ViewStyle,
-        css_font_families, decoration_strokes, font_families, for_each_font_family,
+        FontVariant, FontVariationSettings, GridTemplateValue, ImageRendering, LineHeight,
+        ObjectPosition, PaintStyle, PositionAxis, PropertyValue, Style, StyleDecl, StyleError,
+        StyleKey, StylePatch, StyleValue, SvgPaint, TextAlign, TextBoxEdge, TextBoxTrim,
+        TextDecoration, TextShadow, TextStyle, TextTransform, TransformOrigin, TransformProperty,
+        VerticalAlign, ViewStyle, css_font_families, decoration_strokes, font_families,
+        for_each_font_family,
     },
     theme_values::{Blur, BlurKind, Border, TransitionToken, Typography, token_ts_type},
     token_info::TokenInfo,
@@ -67,5 +68,5 @@ pub use crate::{
     transform::{
         Decomposed, MAX_TRANSFORMS, Matrix, Transform, TransformKind, TransformOp, translation,
     },
-    types::{AnimationProp, NodeId, PointerEvents, ResizeMode, Spring, lerp_color},
+    types::{AnimationProp, FillRule, NodeId, PointerEvents, ResizeMode, Spring, lerp_color},
 };

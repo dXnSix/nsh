@@ -2,7 +2,11 @@
 //! viewport are rendered as they come near, and changes of the array
 //! reach rows rendered and rows waiting alike.
 
-use std::{collections::HashMap, sync::mpsc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 use nsh_core::{ApproxTextEngine, MountBatch, MountItem, NodeId, Size, ViewKind, geometry::px};
 use nsh_engine::{Bundle, Engine, EngineConfig, MountSink};
@@ -77,8 +81,19 @@ struct Seen {
 }
 
 impl Seen {
-    fn take(&mut self, rx: &mpsc::Receiver<MountBatch>) {
-        while let Ok(batch) = rx.recv_timeout(Duration::from_millis(500)) {
+    /// Takes batches until the row showing `text` is laid out, which a busy
+    /// machine takes long over, then the ones that follow it.
+    fn take(&mut self, rx: &mpsc::Receiver<MountBatch>, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let wait = if self.y(text).is_some() {
+                Duration::from_millis(500)
+            } else {
+                deadline.saturating_duration_since(Instant::now())
+            };
+            let Ok(batch) = rx.recv_timeout(wait) else {
+                break;
+            };
             for item in batch.items {
                 match item {
                     MountItem::Create {
@@ -158,7 +173,7 @@ fn start() -> (Engine, mpsc::Receiver<MountBatch>, std::path::PathBuf) {
 fn each_in_a_culling_scroll_view_renders_rows_as_they_come_near() {
     let (engine, rx, dir) = start();
     let mut seen = Seen::default();
-    seen.take(&rx);
+    seen.take(&rx, "item 9");
     // The first rows only, not 2000.
     assert!(
         seen.rendered >= 10 && seen.rendered <= 64,
@@ -174,7 +189,7 @@ fn each_in_a_culling_scroll_view_renders_rows_as_they_come_near() {
     let before = seen.rendered;
     let to = |y: f32| nsh_core::geometry::point(px(0.0), px(y));
     engine.control().scroll(scroll, to(20_000.0), u32::MAX);
-    seen.take(&rx);
+    seen.take(&rx, "item 402");
     assert!(
         seen.rendered > before && seen.rendered < before + 100,
         "{before} then {}",
@@ -186,7 +201,7 @@ fn each_in_a_culling_scroll_view_renders_rows_as_they_come_near() {
     // A little further, the array changes: the new row is rendered in its
     // place, the one removed goes.
     engine.control().scroll(scroll, to(20_010.0), u32::MAX);
-    seen.take(&rx);
+    seen.take(&rx, "fresh");
     assert_eq!(seen.y("fresh"), Some(401.0 * 50.0));
     assert_eq!(seen.y("item 401"), Some(402.0 * 50.0));
     assert!(seen.deleted.contains(&removed));
@@ -195,7 +210,7 @@ fn each_in_a_culling_scroll_view_renders_rows_as_they_come_near() {
     // Far down, the two rows swapped before they were rendered come in
     // the array's order.
     engine.control().scroll(scroll, to(1499.0 * 50.0), u32::MAX);
-    seen.take(&rx);
+    seen.take(&rx, "item 1500");
     assert_eq!(seen.y("item 1501"), Some(1500.0 * 50.0));
     assert_eq!(seen.y("item 1500"), Some(1501.0 * 50.0));
     assert!(seen.rendered < 300, "{}", seen.rendered);
@@ -262,7 +277,7 @@ mount(App);
 fn each_in_all_absolute_container_materializes_placeholders_when_scrolled() {
     let (engine, rx, dir) = start_with(ABSOLUTE_VIRTUALIZED_APP);
     let mut seen = Seen::default();
-    seen.take(&rx);
+    seen.take(&rx, "init 0");
     assert_eq!(seen.rendered, 16);
     assert!(seen.view("init 0").is_some());
     let scroll = seen.scroll.expect("a scroll view");
@@ -272,7 +287,7 @@ fn each_in_all_absolute_container_materializes_placeholders_when_scrolled() {
     // (> EAGER_ROWS = 32 and > COLUMN_MIN = 64) positioned at y = 1800..3480.
     let to = |y: f32| nsh_core::geometry::point(px(0.0), px(y));
     engine.control().scroll(scroll, to(2000.0), u32::MAX);
-    seen.take(&rx);
+    seen.take(&rx, "abs 69");
 
     // Every new row (indices 0..70, including 32..70 that started as
     // Op::Placeholder at y = 0) must materialize with zero stranded placeholders.

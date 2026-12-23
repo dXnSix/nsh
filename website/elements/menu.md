@@ -41,8 +41,8 @@ the first, a view at a time, stopping at the ends (a `MenuList` the same, see [L
 it the keyboard focus, so the keys go on from the item under the pointer; style an item's `focus:` state as its
 `hover:` one. In a popup a letter or digit moves the focus to the next enabled item whose text (or
 `accessibilityLabel`) starts with it, as `Select`'s list does: the same letter again moves on among those items, and
-letters typed in quick succession match a prefix, a Space between them included. They act on the menu or submenu the focus is in, a text field in the
-menu keeps them, and an item out of view scrolls into it.
+letters typed in quick succession match a prefix, a Space between them included. They act on the menu or submenu the focus is in, as the arrows do
+even while a field outside the menu keeps editing; a text field in the menu keeps them, and an item out of view scrolls into it.
 In a popup and in a terminal, Right, Return or Space on a `Submenu`'s item opens it with the keyboard focus on
 its first enabled item; Left on one of its items, or Escape, closes it and puts the focus back on its item. A submenu
 the pointer opened closes when the arrow keys move the focus to another item of its menu. Its `trigger` can be a `MenuItem` styled like the other items: that item opens the
@@ -180,6 +180,21 @@ inside it, without overscroll bounce or scroll bars. The keys bring the item the
 closes once its item scrolls out of view.
 The sheet stays below the status bar the same way. Draw the surface (background, border, shadow) with
 `popupClass`, around the items, so it stays in place while they scroll.
+
+`header` is the app's element above the items: a title that says what they are about, on the sheet above all, which
+covers the trigger. It stays in place while the items scroll, and while a submenu's items take their place in a
+sheet; a submenu's popup has none. A popup is as wide as its items make it, and with a header at least 128 points: a
+longer header wraps in that width (a `min-w-*` on `popupClass` gives it more). Keep it to content that is read: the
+keys stay with the items.
+
+```tsx
+<Menu
+  header={<Text class="px-4 pb-2 pt-4 text-base font-semibold" role="header">Sort by</Text>}
+  trigger={trigger}
+>
+  {items}
+</Menu>
+```
 
 ## Menu bars
 
@@ -692,12 +707,13 @@ iOS only.
 | `grabberClass`, `grabberStyle` | `.grabber_class(..)`, `.grabber_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a sheet: the grabber's classes and inline style. |
 | `grabberContent` | `.grabber_content(..)` | `JSX.Element` | none | As a sheet: decoration inside the grabber, separate from its touch and accessibility frame. |
 | `grabberAccessibilityLabel` | `.grabber_accessibility_label(..)` | `string` | none | As a sheet: what screen readers call the grabber. |
+| `header` | `.header(..)` | `JSX.Element` | none | What the popup or sheet shows above the items, outside their scroll view: a title. |
 | `trigger` | `.trigger(..)` | `JSX.Element` | none | What opens it when pressed. While the menu is open its `aria-expanded:` classes and `expandedStyle` apply. |
 | `children` | `.child(..)` | `JSX.Element` | none | The items, made each time it opens. |
 
 ### ContextMenu
 
-`open`, `presentation` (ignored for system menus with `items`), `popupClass` / `popupStyle`, the starting and ending looks, `popupMacos` / `popupWindows`, `backdropClass` / `backdropStyle`, `grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`, `trigger` and
+`open`, `presentation` (ignored for system menus with `items`), `popupClass` / `popupStyle`, the starting and ending looks, `popupMacos` / `popupWindows`, `backdropClass` / `backdropStyle`, `grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`, `header` (not used by a system menu with `items`, which has `title`), `trigger` and
 `children` as for `Menu`, and:
 
 | Prop | Rust | Type | Default | Description |

@@ -62,7 +62,7 @@ fn at_tag(url: &str, tag: &str, workspace: &Path) -> anyhow::Result<Nsh> {
     // [`Nsh::of`]).
     let nsh = Nsh::resolve(&[AppCrate::new("nshx-tag".into(), dir)])
         .with_context(|| format!("nsh's crates from {url} at {tag}"))?;
-    let at_version = matches!(&nsh, Nsh::Git { checkout, .. } if super::check_checkout(checkout, None, "unknown").is_ok());
+    let at_version = matches!(&nsh, Nsh::Git { checkout, .. } if super::check_checkout(checkout, None, "unknown").is_none());
     if !at_version {
         bail!("{url} at {tag} has nsh's crates at another version than this CLI's ({VERSION})");
     }

@@ -4037,6 +4037,8 @@ mod download_decisions;
 
 mod reconciliation_cleanup;
 
+mod renewed_views;
+
 mod component_host;
 
 mod host_children;
@@ -5543,6 +5545,7 @@ fn row_around_max_width_text(
 mod animation;
 mod events;
 mod focus;
+mod hero_links;
 mod images;
 mod inputs;
 mod layout;
@@ -5572,8 +5575,6 @@ mod cull_reparent_tests;
 mod display_contents_tests;
 #[path = "../nested_theme_scope_tests.rs"]
 mod nested_theme_scope_tests;
-#[path = "../replaced_component_tests.rs"]
-mod replaced_component;
 #[path = "../slot_place_tests.rs"]
 mod slot_place_in_nested_content;
 #[path = "../slot_through_tests.rs"]

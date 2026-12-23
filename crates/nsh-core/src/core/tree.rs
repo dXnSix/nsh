@@ -285,6 +285,9 @@ impl<M: TextEngine> Core<M> {
         if !self.shared.views.is_empty() {
             self.shared_leaving(old_key);
         }
+        if !self.shared.returned.is_empty() {
+            self.hero_marks_spent(old_key);
+        }
         if !self.pictured.is_empty() {
             self.unlinked_from.push(parent_id);
         }
@@ -295,6 +298,7 @@ impl<M: TextEngine> Core<M> {
             || !self.shared.zooming.is_empty()
             || !self.shared.lifted.is_empty()
             || !self.shared.heroes.is_empty()
+            || !self.shared.returned.is_empty()
             || !self.shared.scopes.is_empty()
         {
             self.shared_released(old_key);
@@ -434,6 +438,14 @@ impl<M: TextEngine> Core<M> {
         if self.nodes[child as usize].kind == Kind::Screen {
             self.shared.pushed.push(child);
         }
+        // A hero page put back with a view it is in looks for its links.
+        if !self.shared.hero_detached.is_empty() {
+            self.hero_pages_inserted();
+        }
+        // A source put back (or moved here) may be one again.
+        if !self.shared.heroes.is_empty() {
+            self.hero_source_inserted(child);
+        }
         let from = self.nodes[child as usize].parent;
         let cross_window = (from != NO_KEY)
             .then(|| (self.key_window(from), self.key_window(parent)))
@@ -441,6 +453,8 @@ impl<M: TextEngine> Core<M> {
         if from != NO_KEY {
             self.input_bar_moves(child);
             self.note_move(from, parent);
+        } else {
+            self.note_arrival(parent);
         }
         let mut before = before.map(|b| self.key(b)).transpose()?;
         // Appended below the built-in bar, which stays on top.
@@ -917,6 +931,7 @@ impl<M: TextEngine> Core<M> {
             self.emit_screen_config(key);
             self.nodes[key as usize].dirty &= !(dirty::SCREEN | dirty::SCREEN_ANIMATION);
         }
+        self.note_departure(key);
         self.unlink_inner(key, emit_remove, false, true)
     }
 
@@ -934,6 +949,9 @@ impl<M: TextEngine> Core<M> {
         // Where the shared elements it takes away show, while it does.
         if !self.shared.views.is_empty() {
             self.shared_leaving(key);
+        }
+        if !self.shared.returned.is_empty() {
+            self.hero_marks_spent(key);
         }
         if self.nodes[key as usize].kind == Kind::Modal && self.nodes[key as usize].created {
             self.restoring_modal_focus = true;
@@ -1263,10 +1281,14 @@ impl<M: TextEngine> Core<M> {
         if key == self.root {
             return Ok(());
         }
+        if self.nodes[key as usize].kind == Kind::Modal {
+            self.forget_js_window(id);
+        }
         // What the core made for its `tooltip` goes first, out of it.
         if !self.overlay_state.tooltips.is_empty() {
             self.tooltip_released(id);
         }
+        self.hide_cut_text(id);
         // So does its drag preview; a drag of it ends.
         if !self.drag.is_idle() || self.nodes[key as usize].events.contains(EventKind::Drop) {
             self.drag_released(id);
@@ -1285,6 +1307,7 @@ impl<M: TextEngine> Core<M> {
             || !self.shared.zooming.is_empty()
             || !self.shared.lifted.is_empty()
             || !self.shared.heroes.is_empty()
+            || !self.shared.returned.is_empty()
             || !self.shared.scopes.is_empty()
         {
             self.shared_released(key);
