@@ -542,8 +542,9 @@ fn drawn_content(
     window: &NSWindow,
 ) -> Result<(Retained<NSView>, Retained<NSBitmapImageRep>), String> {
     let view = window.contentView().ok_or("the window has no content")?;
-    if let Some(layer) = view.layer() {
-        crate::surface::quiet(|| order_by_z(&layer));
+    let layer = view.layer();
+    if let Some(layer) = &layer {
+        crate::surface::quiet(|| order_by_z(layer));
     }
     let bounds = view.bounds();
     let rep = view
@@ -551,9 +552,28 @@ fn drawn_content(
         .ok_or("cannot make a bitmap of the window")?;
     // An in-process picture draws masked layers whole: the children of
     // effects (shown through their shader's frames) stay out of it.
+    // Core Animation's in-process rendering also drops outer `shadowPath`
+    // casters on opaque backgrounds, so stand them in while capturing.
+    #[cfg(feature = "dev")]
+    let shadows = {
+        use objc2_quartz_core::CATransaction;
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        let scale = window.backingScaleFactor().max(1.0);
+        layer
+            .as_deref()
+            .map(|l| crate::picture::Shadows::stand_in(l, scale))
+    };
     let hidden = crate::shader::hide_masked(window);
     view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
     hidden.iter().for_each(|c| c.setHidden(false));
+    #[cfg(feature = "dev")]
+    {
+        if let Some(s) = shadows {
+            s.put_back();
+        }
+        objc2_quartz_core::CATransaction::commit();
+    }
     Ok((view, rep))
 }
 

@@ -133,11 +133,12 @@ fn key_focus(surface: &Surface, window: NodeId) -> KeyFocus {
     let editing = crate::text_input::focused_in(surface, window).is_some()
         || crate::text_input::ime_focused_in(surface, window).is_some()
         || crate::keyboard::focused_is_hosted(surface, window);
+    let covered = crate::keyboard::focus_covered(surface, window);
     // Return and Space press a focused control: a binding of the focus
     // takes them first, any other leaves them to the control
-    // (`crate::focus::press_key`).
-    let control = !editing && crate::focus::on_control(surface);
-    let covered = crate::keyboard::focus_covered(surface, window);
+    // (`crate::focus::press_key`). A control covered by a modal does not
+    // receive Return/Space.
+    let control = !editing && !covered && crate::focus::on_control(surface);
     let mut focus = KeyFocus::default();
     focus.editing = editing;
     focus.control = control;

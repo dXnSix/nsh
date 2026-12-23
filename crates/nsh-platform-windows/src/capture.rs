@@ -189,6 +189,9 @@ fn capture_rgba(hwnd: HWND) -> Result<(Vec<u8>, u32, u32), String> {
     // here, released before returning; the DIB's bits are read while it is
     // alive.
     unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return Err("the window is hidden".into());
+        }
         GetClientRect(hwnd, &mut rect).map_err(|e| e.to_string())?;
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
         if w <= 0 || h <= 0 {

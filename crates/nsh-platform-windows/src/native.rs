@@ -3365,11 +3365,13 @@ mod tests {
             );
         }
 
-        // A composed component in the secondary window falls back to whole
-        // secondary-window damage while keeping the main window untouched.
+        // A composed component in the secondary window keeps bounded partial
+        // redraws (`ComponentItem::bounded`) while keeping the main window
+        // untouched.
         let comp = component_item(&surface, 20).expect("hosted component item");
         comp.composes.set(true);
         assert!(!comp.clips_to_bounds());
+        assert!(comp.bounded());
         surface.invalidate_area(sentinel);
         redraw_view(&surface, 20);
         assert_eq!(surface.whole_change(), whole_before);
@@ -3378,10 +3380,16 @@ mod tests {
             Some(vec![sentinel]),
             "main window must stay clean for composed secondary-window component"
         );
-        assert!(
-            secondary_damage.take_for(&win_root).is_none(),
-            "composed component must not report a bounded drawn_area"
-        );
+        let composed_damage = secondary_damage
+            .take_for(&win_root)
+            .expect("composed component keeps bounded secondary-window damage");
+        assert!(!composed_damage.is_empty());
+        for d in &composed_damage {
+            assert!(
+                d.left >= 13.0 && d.top >= 23.0 && d.right <= 97.0 && d.bottom <= 67.0,
+                "{composed_damage:?}"
+            );
+        }
 
         // An unmounted node id is a no-op on both windows (neither invalidates
         // whole nor adds any damage rect).
