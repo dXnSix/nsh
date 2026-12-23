@@ -490,7 +490,7 @@ impl HighScale {
 /// The shadow holders of a layer tree, standing in for the picture: their
 /// casters hidden and their masks lifted, an image of their shadows in
 /// their place.
-struct Shadows(Vec<StandIn>);
+pub(crate) struct Shadows(Vec<StandIn>);
 
 struct StandIn {
     holder: Retained<CALayer>,
@@ -500,7 +500,7 @@ struct StandIn {
 }
 
 impl Shadows {
-    fn stand_in(layer: &CALayer, scale: f64) -> Shadows {
+    pub(crate) fn stand_in(layer: &CALayer, scale: f64) -> Shadows {
         let mut found = Vec::new();
         holders(layer, &mut found);
         Shadows(
@@ -511,7 +511,7 @@ impl Shadows {
         )
     }
 
-    fn put_back(self) {
+    pub(crate) fn put_back(self) {
         for s in self.0 {
             s.image.removeFromSuperlayer();
             for c in &s.casters {
