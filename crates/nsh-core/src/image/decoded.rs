@@ -999,7 +999,11 @@ mod tests {
                 frames: Frames::All,
                 current_color: None,
             },
-            Ok((32_u32, Natural::Vector(crate::geometry::size(Points(24.0), Points(24.0))), 32)),
+            Ok((
+                32_u32,
+                Natural::Vector(crate::geometry::size(Points(24.0), Points(24.0))),
+                32,
+            )),
             false,
         );
         assert!(images.cached(&request_for(svg, 16.0, 2.0)).is_some());

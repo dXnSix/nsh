@@ -1445,7 +1445,7 @@ impl Session {
         if let Some(app) = apps.last() {
             let mut app = app.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(driver) = app.as_mut() {
-                screen = driver.texts().ok();
+                screen = driver.texts(None).ok();
                 if let Ok(diags) = driver.diagnostics() {
                     diagnostics = diags;
                 }

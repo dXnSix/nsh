@@ -73,6 +73,11 @@ mod standard;
 #[cfg(test)]
 mod start_task;
 mod state;
+/// Engine-internal runtime extension plumbing (`nsh-js` <-> `nsh-engine`).
+#[doc(hidden)]
+pub mod runtime_extensions {
+    pub use crate::extensions::{Event, MAX_PACKAGE_BYTES, Source};
+}
 #[doc(hidden)]
 pub mod surface;
 #[cfg(test)]
@@ -102,7 +107,6 @@ pub use nsh_core::{
     js::Limits,
     platform::{ColorScheme, Environment, Idiom, Os},
 };
-
 pub use nsh_script_sandbox::{
     SandboxBridgeFn, SandboxError, SandboxLimits, SandboxLogEntry, SandboxRunOutput, ScriptSandbox,
 };

@@ -50,7 +50,10 @@ pub(crate) trait Driver: Send {
         button: nsh_core::MouseButton,
     ) -> Result<(), StepError> {
         let _ = (selector, at, button);
-        Err(StepError::unsupported_capability("press with a `button`", "pressButton"))
+        Err(StepError::unsupported_capability(
+            "press with a `button`",
+            "pressButton",
+        ))
     }
     fn long_press(&mut self, selector: &str) -> Result<(), StepError>;
     fn type_text(&mut self, selector: &str, text: &str) -> Result<(), StepError>;
@@ -79,7 +82,10 @@ pub(crate) trait Driver: Send {
         options: DragOptions,
     ) -> Result<(), StepError> {
         let _ = (selector, by, options);
-        Err(StepError::unsupported_capability("dragAndHold", "dragAndHold"))
+        Err(StepError::unsupported_capability(
+            "dragAndHold",
+            "dragAndHold",
+        ))
     }
     /// Lifts the finger `drag_and_hold` left down.
     fn drop_held(&mut self) -> Result<(), StepError> {
@@ -119,7 +125,9 @@ pub(crate) trait Driver: Send {
     /// Goes forward in the browser's history (`app.forward`): the web's
     /// alone.
     fn forward(&mut self) -> Result<(), StepError> {
-        Err(StepError::unsupported_err(crate::failure::web_only("forward")))
+        Err(StepError::unsupported_err(crate::failure::web_only(
+            "forward",
+        )))
     }
     fn wait(&mut self, time: Duration) -> Result<(), StepError>;
     fn wait_for_within(&mut self, selector: &str, timeout: Duration) -> Result<(), StepError>;
@@ -193,12 +201,18 @@ pub(crate) trait Driver: Send {
     /// Only the test's explicit steps move the manual clock from now on
     /// (`clock.pause`).
     fn pause_clock(&mut self) -> Result<(), StepError> {
-        Err(StepError::unsupported_capability("clock.pause", "clockPause"))
+        Err(StepError::unsupported_capability(
+            "clock.pause",
+            "clockPause",
+        ))
     }
     /// Steps move the manual clock again while the app animates
     /// (`clock.resume`).
     fn resume_clock(&mut self) -> Result<(), StepError> {
-        Err(StepError::unsupported_capability("clock.resume", "clockPause"))
+        Err(StepError::unsupported_capability(
+            "clock.resume",
+            "clockPause",
+        ))
     }
     /// The oldest dialog not answered yet.
     fn pending_dialog(&mut self) -> Option<AlertDialogRequest>;
@@ -222,7 +236,10 @@ pub(crate) trait Driver: Send {
     }
     /// The work the app's core did since it started (`app.workCounts()`).
     fn work_counts(&mut self) -> Result<nsh_core::WorkCounts, StepError> {
-        Err(StepError::unsupported_capability("workCounts()", "workCounts"))
+        Err(StepError::unsupported_capability(
+            "workCounts()",
+            "workCounts",
+        ))
     }
     /// What the app asked of the speaker, in order.
     fn audio_calls(&mut self) -> Result<Vec<crate::headless::AudioCall>, StepError> {
@@ -232,7 +249,9 @@ pub(crate) trait Driver: Send {
     fn end_audio(&mut self) -> Result<(), StepError> {
         Err(headless_only("ending a player"))
     }
-    fn texts(&mut self) -> Result<Vec<String>, StepError>;
+    /// The texts on screen, in order; with a selector, the text each view
+    /// it matches shows ([`crate::screen::Screen::match_texts`]).
+    fn texts(&mut self, selector: Option<&str>) -> Result<Vec<String>, StepError>;
     /// Why the app's engine stopped (its thread panicked), when no step
     /// failed with it yet: the test fails with it even when no step came
     /// after. Given once.
@@ -275,7 +294,10 @@ pub(crate) trait Driver: Send {
         let _ = selector;
         Err(headless_only("`nativeCommands()`"))
     }
-    fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, StepError>;
+    fn layout(
+        &mut self,
+        selector: &str,
+    ) -> Result<Option<nsh_dev::protocol::ViewLayout>, StepError>;
     /// The views on screen with their frames, in tree order
     /// (`app.layoutTree`).
     fn layout_nodes(&mut self) -> Result<Vec<crate::screen::LayoutNode>, StepError>;
@@ -480,9 +502,7 @@ impl Driver for Headless {
         self.run_typed(Headless::quit_request)
     }
     fn set_locale_settings(&mut self, settings: LocaleSettingsOptions) -> Result<(), StepError> {
-        let pins = settings
-            .pins("setLocaleSettings")
-            .map_err(StepError::new)?;
+        let pins = settings.pins("setLocaleSettings").map_err(StepError::new)?;
         let what = format!("setLocaleSettings({})", settings.label());
         self.run_typed(|h| h.set_environment(&what, |e| pins.apply(e)))
     }
@@ -548,14 +568,17 @@ impl Driver for Headless {
     fn unreported_stop(&mut self) -> Option<String> {
         Headless::unreported_stop(self)
     }
-    fn texts(&mut self) -> Result<Vec<String>, StepError> {
+    fn texts(&mut self, selector: Option<&str>) -> Result<Vec<String>, StepError> {
         self.catch_up();
-        Ok(self
-            .screen()
-            .texts()
-            .into_iter()
-            .map(str::to_owned)
-            .collect())
+        match selector {
+            Some(selector) => self.screen().match_texts(selector).map_err(StepError::new),
+            None => Ok(self
+                .screen()
+                .texts()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()),
+        }
     }
     fn count(&mut self, selector: &str) -> Result<usize, StepError> {
         self.catch_up();
@@ -615,7 +638,10 @@ impl Driver for Headless {
             .native_commands(selector)
             .map_err(StepError::new)
     }
-    fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, StepError> {
+    fn layout(
+        &mut self,
+        selector: &str,
+    ) -> Result<Option<nsh_dev::protocol::ViewLayout>, StepError> {
         self.catch_up();
         Ok(self
             .screen()
@@ -1218,8 +1244,10 @@ impl Driver for Remote {
         out.text_layout_shared = wire.text_layout_shared;
         Ok(out)
     }
-    fn texts(&mut self) -> Result<Vec<String>, StepError> {
-        self.query(TestStep::Texts)
+    fn texts(&mut self, selector: Option<&str>) -> Result<Vec<String>, StepError> {
+        self.query(TestStep::Texts {
+            selector: selector.map(Into::into),
+        })
     }
     fn count(&mut self, selector: &str) -> Result<usize, StepError> {
         self.query(TestStep::Count {
@@ -1246,7 +1274,10 @@ impl Driver for Remote {
             selector: selector.into(),
         })
     }
-    fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, StepError> {
+    fn layout(
+        &mut self,
+        selector: &str,
+    ) -> Result<Option<nsh_dev::protocol::ViewLayout>, StepError> {
         self.query(TestStep::Layout {
             selector: selector.into(),
         })

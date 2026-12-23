@@ -52,7 +52,7 @@ mod tv {
     /// call.
     fn seen(host: &Host) -> (Vec<String>, Vec<String>) {
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let mut texts = Vec::new();
         let mut props = Vec::new();
         for op in ops {
@@ -165,7 +165,7 @@ mod tizen {
         });
         host.eval_source(APP).unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.into_iter()
             .filter_map(|op| match op {
                 Op::CreateText { text, .. } => Some(text),
@@ -222,7 +222,7 @@ mod accessibility_and_modifiers {
 
     fn texts(host: &Host) -> Vec<String> {
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.into_iter()
             .filter_map(|op| match op {
                 Op::CreateText { text, .. } | Op::SetText { text, .. } => Some(text),
@@ -389,7 +389,7 @@ mod accessibility_and_modifiers {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let props: Vec<Prop> = ops
             .into_iter()
             .filter_map(|op| match op {

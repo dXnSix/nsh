@@ -317,7 +317,7 @@ fn mouse(
         let web = if NSApplication::sharedApplication(mtm).isActive() {
             None
         } else {
-            web_view_at(window, &event)
+            web_view_at(mtm, &event)
         };
         WEB_PRESS.set(web.clone());
         web
@@ -347,11 +347,11 @@ fn mouse(
     }
 }
 
-/// The web view (`WKWebView`) the press `event` lands in, picked as the
-/// window picks the view a click goes to (the root's `hitTest:`).
-fn web_view_at(window: &NSWindow, event: &NSEvent) -> Option<Retained<NSView>> {
+/// Hit-test the press in its own window. Over an overlay, `locationInWindow`
+/// is a point in the panel and only the panel's content can take the press.
+fn web_view_at(mtm: MainThreadMarker, event: &NSEvent) -> Option<Retained<NSView>> {
     let web_class = AnyClass::get(c"WKWebView")?;
-    let content = window.contentView()?;
+    let content = event.window(mtm)?.contentView()?;
     // `hitTest:` takes a point in the superview's coordinates.
     let p = match crate::view::superview(&content) {
         Some(outer) => outer.convertPoint_fromView(event.locationInWindow(), None),
@@ -797,17 +797,7 @@ impl Native for MacNative {
         let (dx, dy) = (delta.x.0.round() as i32, delta.y.0.round() as i32);
         let mods = self.held_modifiers();
         self.on_target(move |_, window| {
-            synth::wheel_with_mods(
-                window,
-                x,
-                y,
-                dx,
-                dy,
-                Some(2),
-                0,
-                synth::timestamp(),
-                mods,
-            );
+            synth::wheel_with_mods(window, x, y, dx, dy, Some(2), 0, synth::timestamp(), mods);
         })
         .ok_or_else(|| "the window is gone".to_owned())
     }

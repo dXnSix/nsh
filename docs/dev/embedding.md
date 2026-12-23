@@ -35,13 +35,14 @@
   `Contents/Resources/nsh/` holding `bundle.nshc`, `assets/` and `app.json` (the window title, appearance and nsh.json
   `window`), the icon as `AppIcon.icns` (`sips`) or `Assets.car` and an `.icns` (`actool`), any `macos.extensions` in `Contents/PlugIns/`, signed only
   with `--sign` (`-` ad hoc; an identity adds `--options runtime --timestamp`, Hardened Runtime) and then verified with
-  `codesign --verify --deep --strict`. Without `--sign` it stays unsigned (the linker's ad hoc signature on the
+  `codesign --verify --deep --strict`. The assets' extended attributes are cleared first (`codesign` refuses Finder
+  information), then the code among them is signed (`app_assets.rs`). Without `--sign` it stays unsigned (the linker's ad hoc signature on the
   executable still runs it on the Mac that built it), its entitlements written next to it and no update archive made;
   `--run` opens it. `--profile <file.provisionprofile>` embeds the
   app's profile as `Contents/embedded.provisionprofile`, read and checked before the build: the app's identity comes
   from it and entitlements only a profile grants are checked against it (`provisioning.rs` `macos_entitlements`).
-  `--format pkg` is the Mac App Store package: sandboxed, signed under a Mac App Store profile, extended attributes
-  cleared (App Store Connect refuses quarantined files), then `productbuild --component <name>.app /Applications`
+  `--format pkg` is the Mac App Store package: sandboxed, signed under a Mac App Store profile, the extended attributes of
+  all of it cleared (App Store Connect refuses quarantined files), then `productbuild --component <name>.app /Applications`
   signed with `--installer-sign`; its options are checked first, the sandbox and category once the app's crates
   have added theirs.
   Windows: a directory `<stem>\` with the release runner (`crates/nsh-windows-app`, a windowed program: no console)
@@ -102,6 +103,11 @@
   keeps the whole package rather than a list that a new JNI lookup would have to extend, including the
   package-private `NshView.handle` field custom Rust hosts read. Hosts packaging the Java sources or `classes.jar`
   themselves include the same consumer rule, plus rules keeping their own JNI bridge names.
+- The AARs carry `baseline-prof.txt` (`AAR_BASELINE_PROFILE` in `crates/xtask/src/android.rs`), the runtime's Java code
+  as a baseline profile. An app's Gradle build merges it into the profile it packages. A store that installs apps with
+  their profile, as Google Play does, then has the code compiled at the install instead of interpreted until the
+  device next optimizes apps while idle; installed otherwise, `androidx.profileinstaller` has that optimization
+  compile all of it. Hosts packaging `classes.jar` themselves add the two rules to their own profile.
 - Fonts the host ships: `NshView.registerFont(byte[])` and `NshAppView.registerFont(_:)` register a TrueType, OpenType, WOFF or WOFF2 file with the view, before a load or while an app runs. Apps then set `fontFamily` to the family name in the file and do not import it, so the file is not packed into each bundle. The same file registered again is kept once.
 - Embedding: iOS apps link `NativeShell.xcframework` and `import NativeShell` (Swift: `NshAppView`, a `UIView`;
   `NshTrust`, `NshPackage`, `NshLimits`, `NshError`); Android apps add `nsh.aar` and use `com.longbridge.nsh.NshView`.
@@ -112,6 +118,9 @@
   engines serve, serialized as `HostProfile` is, so no model of it is kept in Swift or Java. Rust desktop apps use the platform
   crate itself: `nsh_platform_linux::AppView` (a GTK widget), `nsh_platform_macos::AppView` (an `NSView`) or
   `nsh_platform_windows::AppView` (a child window of the app's `HWND`, run by the app's message loop; `windows.md`).
+  Rust in an Android app embeds with `nsh::AppView` (`nsh-platform-android` `view.rs`), which makes an `NshView` and
+  hands its `SurfaceOptions` to the `Host` that view creates (`Native.create`'s `making`). Its device test is
+  `python3 crates/nsh-platform-android/tests/app-view/run.py`.
   An embedded macOS view draws no window background of its own: to show what is behind the window (a
   `macos={{ backdrop }}` with `behindWindow`, a translucent panel), the embedding app makes its `NSWindow`
   nonopaque with a clear `backgroundColor` itself. `AppOptions::transparent` supplies a custom `run_app` host's
@@ -328,6 +337,13 @@
 - **The host's own recognizer** (`nsh-extra`'s `speech::SpeechBackend`): an embedding app that recognizes speech
   its own way gives the module its recognizer with `nsh_extra::speech::set_backend`, process-wide; the apps'
   `Speech` sessions then reach it instead of the platform's recognizer, after the module's capability check.
+- **The host's share sheet.** `nsh_extra::share::set_backend` installs a process-wide `ShareBackend`. The module
+  checks grants and content before calling the host. The host returns a `ShareFuture` that resolves when the sheet
+  closes. A later share on the same engine dismisses the pending share and drops its future.
+- **The host's location service.** `nsh_extra::location::set_backend` installs a process-wide `LocationBackend`.
+  The host handles authorization and reports fixes or errors through a `LocationSink`. Each call to `start` returns
+  a `LocationControl` for that stream. The module stops it after the first result for `current`, or when the app
+  stops or drops the watch. Both setters take `None` to restore the platform default for new requests.
 - **The host's locale and text size** (`nsh_core::platform::HostEnvironment`): an embedding app that lets its users
   pick a language or a text size of its own gives them to its views in place of the system's: Rust `AppView::set_locale(Option<Locale>)`
   / `set_font_scale(Option<f32>)` (GPUI, AppKit, GTK, Win32; GPUI's take `cx`), Swift `NshAppView.locale` / `fontScale`

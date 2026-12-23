@@ -263,6 +263,9 @@ impl Mounter {
                 }
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
                 view.moved();
+                if old.size != frame.size && view.state().clips() {
+                    crate::scroll::pin_descendant_bars(surface, view);
+                }
                 crate::transition::frame_changed(
                     surface,
                     view,
@@ -523,6 +526,11 @@ impl Mounter {
             Command::Focus => match view {
                 Some(view) if view.kind() == ViewKind::Input => crate::text_input::focus(view),
                 Some(view) => crate::focus::asked(surface, view),
+                None => {}
+            },
+            Command::FocusInPlace => match view {
+                Some(view) if view.kind() == ViewKind::Input => crate::text_input::focus(view),
+                Some(view) => crate::key_focus::focus_in_place(surface, view),
                 None => {}
             },
             // A view that is not an input lets go of its own focus only: an

@@ -117,7 +117,7 @@ pub(crate) fn rust_root() -> Built {
         source_map: None,
         chunks: Vec::new(),
         entry_imports: Vec::new(),
-        assets: crate_assets().collect(),
+        assets: sort_assets(crate_assets()),
         asset_root: None,
         watch_files: Vec::new(),
         glob_dirs: Vec::new(),
@@ -200,10 +200,20 @@ pub(crate) fn nshm_assets(app_dir: &Path) -> anyhow::Result<Vec<Asset>> {
 /// ([`crate_assets`]) plus locked `nshm` asset packages ([`nshm_assets`]),
 /// deduplicated with Rust UI-set crate entries taking precedence.
 pub(crate) fn package_assets(app_dir: &Path) -> anyhow::Result<Vec<Asset>> {
-    let mut out: Vec<Asset> = crate_assets().chain(nshm_assets(app_dir)?).collect();
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    out.dedup_by(|a, b| a.path == b.path);
-    Ok(out)
+    Ok(sort_assets(crate_assets().chain(nshm_assets(app_dir)?)))
+}
+
+/// The files the UI sets' crates ship for `target`
+/// (`Registry::assets`, `Registry::assets_for`).
+pub(crate) fn crate_assets_for(target: nsh_core::platform::Os) -> Vec<Asset> {
+    rust_root().assets_for(Some(target)).cloned().collect()
+}
+
+fn sort_assets(assets: impl IntoIterator<Item = Asset>) -> Vec<Asset> {
+    let mut assets: Vec<Asset> = assets.into_iter().collect();
+    assets.sort_by(|a, b| a.path.cmp(&b.path));
+    assets.dedup_by(|a, b| a.path == b.path && a.targets == b.targets);
+    assets
 }
 
 /// The native modules of `natives` that are UI sets (`nsh/base`, an
@@ -221,24 +231,22 @@ fn imported_sets(natives: &[String]) -> Vec<String> {
 /// the bundle's `asset_root`), the UI sets' ([`crate_assets`]), and locked
 /// `nshm` asset packages ([`nshm_assets`]).
 fn assets(root: &Path, imported: &[PathBuf]) -> anyhow::Result<Vec<Asset>> {
-    let mut assets: Vec<Asset> = imported
-        .iter()
-        .map(|rel| Asset {
-            path: rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/"),
-            source: root.join(rel),
-            targets: Vec::new(),
-            from_nshm: false,
-        })
-        .chain(crate_assets())
-        .chain(nshm_assets(root)?)
-        .collect();
-    assets.sort_by(|a, b| a.path.cmp(&b.path));
-    assets.dedup_by(|a, b| a.path == b.path);
-    Ok(assets)
+    Ok(sort_assets(
+        imported
+            .iter()
+            .map(|rel| Asset {
+                path: rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+                source: root.join(rel),
+                targets: Vec::new(),
+                from_nshm: false,
+            })
+            .chain(crate_assets())
+            .chain(nshm_assets(root)?),
+    ))
 }
 
 /// A file to ship in a packaged app or serve from the dev server: either
@@ -271,6 +279,14 @@ impl PackagedAsset {
         match &self.content {
             PackagedAssetContent::File(source) => {
                 fs::copy(source, &dest).with_context(|| format!("copy {}", self.path))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = fs::metadata(&dest)?.permissions().mode();
+                    if mode & 0o200 == 0 {
+                        fs::set_permissions(&dest, fs::Permissions::from_mode(mode | 0o200))?;
+                    }
+                }
             }
             PackagedAssetContent::Bytes(bytes) => {
                 fs::write(&dest, bytes).with_context(|| format!("write {}", self.path))?;
@@ -668,8 +684,11 @@ impl Built {
         &self,
         target: Option<nsh_core::platform::Os>,
     ) -> impl Iterator<Item = &Asset> {
+        let mut seen = std::collections::HashSet::new();
         self.assets.iter().filter(move |asset| {
-            asset.targets.is_empty() || target.is_none_or(|target| asset.targets.contains(&target))
+            (asset.targets.is_empty()
+                || target.is_none_or(|target| asset.targets.contains(&target)))
+                && seen.insert(asset.path.as_str())
         })
     }
 
@@ -1833,10 +1852,8 @@ tags = ["theme", "tinto"]
 
     #[test]
     fn build_release_bytecode_only_omits_js_and_maps() {
-        let root = std::env::temp_dir().join(format!(
-            "nsh-cli-bytecode-only-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("nsh-cli-bytecode-only-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let out = root.join("dist");
         std::fs::create_dir_all(&out).unwrap();
@@ -1851,23 +1868,66 @@ tags = ["theme", "tinto"]
         std::fs::write(out.join("bundle.js"), "stale").unwrap();
         std::fs::write(out.join("bundle.js.map"), "stale-map").unwrap();
 
-        super::build(
-            &entry,
-            &out,
-            true,
-            true,
-            false,
-            &super::BuildContext::new(),
-        )
-        .unwrap();
+        super::build(&entry, &out, true, true, false, &super::BuildContext::new()).unwrap();
         assert!(out.join("bundle.nshc").is_file(), "bundle.nshc must exist");
         assert!(out.join("app.json").is_file(), "app.json must exist");
-        assert!(!out.join("bundle.js").exists(), "bundle.js must be omitted/removed");
+        assert!(
+            !out.join("bundle.js").exists(),
+            "bundle.js must be omitted/removed"
+        );
         assert!(
             !out.join("bundle.js.map").exists(),
             "bundle.js.map must be omitted/removed"
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn target_specific_registrations_for_the_same_path_do_not_shadow_each_other() {
+        use nsh_core::platform::Os;
+        let asset = |path: &str, src: &str, targets: &[Os]| super::Asset {
+            path: path.to_owned(),
+            source: PathBuf::from(src),
+            targets: targets.to_vec(),
+            from_nshm: false,
+        };
+        let built = super::Built {
+            assets: super::sort_assets([
+                asset("@pkg/data.bin", "web.bin", &[Os::Web]),
+                asset("@pkg/data.bin", "apple.bin", &[Os::Ios, Os::MacOs]),
+                asset("@pkg/data.bin", "apple-dup.bin", &[Os::Ios]),
+                asset("@pkg/shared.txt", "shared.txt", &[]),
+            ]),
+            ..super::rust_root()
+        };
+        let pick = |os| {
+            built
+                .assets_for(Some(os))
+                .map(|a| (a.path.as_str(), a.source.to_str().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pick(Os::Web),
+            [
+                ("@pkg/data.bin", "web.bin"),
+                ("@pkg/shared.txt", "shared.txt")
+            ]
+        );
+        assert_eq!(
+            pick(Os::Ios),
+            [
+                ("@pkg/data.bin", "apple.bin"),
+                ("@pkg/shared.txt", "shared.txt")
+            ]
+        );
+        assert_eq!(
+            pick(Os::MacOs),
+            [
+                ("@pkg/data.bin", "apple.bin"),
+                ("@pkg/shared.txt", "shared.txt")
+            ]
+        );
+        assert_eq!(pick(Os::Linux), [("@pkg/shared.txt", "shared.txt")]);
     }
 }

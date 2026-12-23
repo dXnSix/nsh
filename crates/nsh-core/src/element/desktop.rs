@@ -255,6 +255,9 @@ enum Target {
     Main,
     /// A window of the app's own: the dialog root carrying the ref.
     Own(ElementRef),
+    /// A window JS opened ([`js_window`]): its dialog root. The components
+    /// it is given to are JS's, which may show them in another window later.
+    Js(ElementRef),
 }
 
 /// A window (TS: `WindowRef`): the app root's ref ([`main_window`], the
@@ -344,9 +347,10 @@ pub fn current_window() -> WindowRef {
 }
 
 /// The ref of a window JS opened (`<Window>` of `nsh/desktop`) at node
-/// `node`, under its own owner, for the Rust components rendered inside it:
-/// [`current_window`] finds it as it finds a [`window`]'s, with the state
-/// and title bar area `reported` gives and [`WindowRef::report`] keeps.
+/// `node`, for the Rust components rendered inside it, with the owner of
+/// its signals: the state and title bar area `reported` gives and
+/// [`WindowRef::report`] keeps, and the close presses it passes on.
+/// [`WindowRef::provided_under`] makes it their [`current_window`].
 /// Commands go to the node; JS keeps its own handle of the window.
 pub(crate) fn js_window(
     id: &str,
@@ -360,23 +364,29 @@ pub(crate) fn js_window(
             if let Some(target) = element.target() {
                 target.attach(node);
             }
-            let this = WindowRef {
+            WindowRef {
                 id: Rc::from(id),
-                target: Target::Own(element),
+                target: Target::Js(element),
                 state: Some(super::signal(reported.0)),
                 title_bar: Some(super::signal(reported.1)),
                 close: None,
-                close_press: None,
+                close_press: Some(super::signal((0, CloseReason::default()))),
                 early: None,
                 drag_listeners: Some(DragListeners::default()),
-            };
-            super::provide_context(this.clone());
-            this
+            }
         })
     })
 }
 
 impl WindowRef {
+    /// A new owner whose context is `above`'s with this window as the
+    /// [`current_window`]; `above` does not dispose it.
+    pub(crate) fn provided_under(&self, above: Owner) -> Owner {
+        above
+            .run(|| super::create_root(|| super::provide_context(self.clone())))
+            .0
+    }
+
     /// Its id: the app's (`"main"` is a conventional first-window id, with
     /// no special behavior).
     pub fn id(&self) -> &str {
@@ -394,15 +404,19 @@ impl WindowRef {
     pub fn node_id(&self) -> Option<crate::NodeId> {
         match self.target {
             Target::Main => Some(crate::ROOT_ID),
-            Target::Own(element) => element.node(),
+            Target::Own(element) | Target::Js(element) => element.node(),
         }
     }
 
-    /// The ref on a window of the app's own's dialog root (its node is the
-    /// window's root node); `None` for the app root's ref.
+    /// The ref on the dialog root of the window what is bound under it
+    /// stays in (its node is the window's root node): a [`window`]'s, whose
+    /// content goes with it. `None` for the app root's ref and for a window
+    /// JS opened: a component in it may move to another window, so its
+    /// bindings are where its host is
+    /// ([`ViewKey::window`](super::keys::ViewKey::window)).
     pub(crate) fn dialog_root(&self) -> Option<super::ElementRef> {
         match &self.target {
-            Target::Main => None,
+            Target::Main | Target::Js(_) => None,
             Target::Own(element) => Some(*element),
         }
     }
@@ -442,6 +456,7 @@ impl WindowRef {
                 }
                 _ => element.send(Command::Desktop(Box::new(command))),
             },
+            Target::Js(element) => element.send(Command::Desktop(Box::new(command))),
         }
     }
 
@@ -502,7 +517,8 @@ impl WindowRef {
     }
 
     /// What the platform reported of a window JS opened
-    /// ([`js_window`]): its state and title bar area follow.
+    /// ([`js_window`]): its state and title bar area follow, and what
+    /// listens to its close presses hears them.
     pub(crate) fn report(&self, event: &WindowEvent) {
         match event {
             WindowEvent::State(next) => {
@@ -513,6 +529,14 @@ impl WindowRef {
             WindowEvent::TitleBar(area) => {
                 if let Some(title_bar) = self.title_bar {
                     title_bar.try_set(*area);
+                }
+            }
+            WindowEvent::ClosePress { reason } => {
+                if let Some(close_press) = self.close_press.filter(Signal::is_live) {
+                    close_press.update(|(count, last)| {
+                        *count += 1;
+                        *last = *reason;
+                    });
                 }
             }
             WindowEvent::MoveDrag {
@@ -545,7 +569,14 @@ impl WindowRef {
                     });
                 }
             }
-            _ => {}
+            // The core drops the ref of a closed window; the others are the
+            // root's or answered directly by one-shot queries.
+            WindowEvent::Closed { .. }
+            | WindowEvent::QuitRequest
+            | WindowEvent::Reopen
+            | WindowEvent::Capture { .. }
+            | WindowEvent::WindowAtScreenPoint { .. }
+            | WindowEvent::OrderedWindows { .. } => {}
         }
     }
 
@@ -669,7 +700,7 @@ impl WindowRef {
     ) -> Answer<Result<WindowCaptureImage, super::JsError>> {
         let window = match self.target {
             Target::Main => crate::ROOT_ID,
-            Target::Own(element) => match element.node() {
+            Target::Own(element) | Target::Js(element) => match element.node() {
                 Some(node) => node,
                 None => {
                     let (answer, slot) = Answer::new();
@@ -709,9 +740,15 @@ impl WindowRef {
         let signal = self
             .close_press
             .unwrap_or_else(super::ambient::main_close_press_signal);
+        // Closed: no one presses it any more.
+        if !signal.is_live() {
+            return;
+        }
         let seen = super::stored(signal.with_untracked(|(count, _)| *count));
         super::effect(move || {
-            let (count, reason) = signal.get();
+            let Some((count, reason)) = signal.try_get() else {
+                return;
+            };
             if seen.replace(count) != count {
                 super::untracked(|| f(reason));
             }
@@ -1874,8 +1911,10 @@ impl MenuItem {
     /// the color of the menu's text; a bitmap keeps its colors. It loads
     /// off the main thread and shows once it has (one that fails to load
     /// leaves the item without an icon, with a warning). GTK's menus show
-    /// no icons beside labels, and a terminal shows no images. For an SF
-    /// Symbol name for iOS header menus, use [`Self::symbol`] instead.
+    /// no icons beside labels, and a terminal shows no images. Android's own
+    /// selection menu shows none either; some
+    /// manufacturers' versions show them in its overflow. For an SF Symbol
+    /// name for iOS header menus, use [`Self::symbol`] instead.
     pub fn icon(mut self, src: impl Into<ImageSrc>) -> Self {
         self.icon = Some(src.into());
         self
@@ -1997,11 +2036,11 @@ fn decode(
         .collect()
 }
 
-/// Decodes the items of a selectable view's selection menu
-/// ([`super::Element::selection_menu`]), keeping their handlers under a
+/// Decodes the items of a selectable view's context menu
+/// ([`super::Element::context_menu`]), keeping their handlers under a
 /// generation that a cleanup drops when the binding is replaced or the
 /// owner goes. Shown on every OS, not the desktops alone.
-pub(crate) fn register_selection_menu(items: Vec<MenuItem>) -> Vec<desktop::MenuItem> {
+pub(crate) fn register_context_menu(items: Vec<MenuItem>) -> Vec<desktop::MenuItem> {
     let menus = super::view_menus();
     let owner = Owner::current();
     let mut handlers = Vec::new();
@@ -2175,6 +2214,7 @@ pub struct Tray {
     title_placement: TrayTitlePlacement,
     menu: Vec<MenuItem>,
     on_click: Option<TrayClick>,
+    on_menu_open: Option<MenuHandler>,
 }
 
 type TrayClick = Rc<dyn Fn(&TrayClickEvent)>;
@@ -2238,6 +2278,13 @@ impl Tray {
         self.on_click = Some(Rc::new(f));
         self
     }
+
+    /// Runs before the tray menu opens. Call [`set_tray`] here to update
+    /// the menu for this opening. The platform does not await async work.
+    pub fn on_menu_open(mut self, f: impl Fn() + 'static) -> Self {
+        self.on_menu_open = Some(Rc::new(f));
+        self
+    }
 }
 
 impl fmt::Debug for Tray {
@@ -2248,6 +2295,7 @@ impl fmt::Debug for Tray {
             .field("title_placement", &self.title_placement)
             .field("menu", &self.menu)
             .field("on_click", &self.on_click.is_some())
+            .field("on_menu_open", &self.on_menu_open.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -2287,6 +2335,11 @@ pub fn set_tray(tray: impl Into<Option<Tray>>) {
     let owner = Owner::current();
     let mut handlers = Vec::new();
     let items = decode(tray.menu, super::os() == Os::MacOs, &owner, &mut handlers);
+    let menu_open = tray.on_menu_open.map_or(0, |f| {
+        let id = menus.borrow_mut().next_id();
+        handlers.push((id, Rc::new(move || owner.run(|| f()))));
+        id
+    });
     let click = tray.on_click.map(|f| {
         let id = menus.borrow_mut().next_id();
         let handler: super::menus::TrayClickHandler =
@@ -2300,6 +2353,7 @@ pub fn set_tray(tray: impl Into<Option<Tray>>) {
         title_placement: tray.title_placement,
         menu: items.into(),
         click: click.as_ref().map_or(0, |(id, _)| *id),
+        menu_open,
     };
     let generation = {
         let mut m = menus.borrow_mut();

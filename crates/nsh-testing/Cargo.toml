@@ -86,3 +86,15 @@ nsh-base = { workspace = true, features = ["editor", "highlight", "plot", "rich-
 name = "testing"
 # It builds a test file's app in this process.
 required-features = ["bundle"]
+
+[[test]]
+name = "failure_packet"
+required-features = ["bundle"]
+
+[[test]]
+name = "parity_and_hygiene"
+required-features = ["bundle"]
+
+[[test]]
+name = "typed_errors_and_caps"
+required-features = ["bundle"]

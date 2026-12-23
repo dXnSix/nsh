@@ -10,6 +10,8 @@ mod dev_idiom;
 #[cfg(unix)]
 mod nshm;
 #[cfg(unix)]
+mod open_files;
+#[cfg(unix)]
 mod runtime;
 #[cfg(unix)]
 mod tizen;

@@ -51,7 +51,7 @@ fn sent(code: &str) -> Vec<String> {
     ))
     .unwrap();
     let mut ops = Vec::new();
-    host.take_ops(&mut ops);
+    ops.extend(host.take_ops().ops);
     ops.into_iter()
         .filter_map(|op| match op {
             Op::CreateText { text, .. } => Some(text.to_string()),

@@ -595,7 +595,11 @@ impl DevSession {
             };
             match msg {
                 WatchMsg::RpcShutdown => {
-                    crate::dev_rpc::emit_state("stopped", "shutdown", "Shutdown requested via JSON-RPC.");
+                    crate::dev_rpc::emit_state(
+                        "stopped",
+                        "shutdown",
+                        "Shutdown requested via JSON-RPC.",
+                    );
                     return Ok(());
                 }
                 WatchMsg::RpcRebuild => {
@@ -723,17 +727,17 @@ impl DevSession {
             || {
                 ui::note("the app's Rust code changed: building it while the app runs");
                 self.server.building();
-        let phase = if self.builds.get() == 0 {
-            "initial"
-        } else {
-            "rebuild"
-        };
-        let state = if self.builds.get() == 0 {
-            "building"
-        } else {
-            "rebuilding"
-        };
-        crate::dev_rpc::emit_state(state, phase, "Bundling app.");
+                let phase = if self.builds.get() == 0 {
+                    "initial"
+                } else {
+                    "rebuild"
+                };
+                let state = if self.builds.get() == 0 {
+                    "building"
+                } else {
+                    "rebuilding"
+                };
+                crate::dev_rpc::emit_state(state, phase, "Bundling app.");
                 app.prebuild()
             },
             || {
@@ -1808,10 +1812,31 @@ fn is_excluded_path(path: &Path, src_dir: &Path, app_dir: &Path, ignored: &[Path
         || ignored.iter().any(|dir| path.starts_with(dir))
 }
 
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            extensions
+                .iter()
+                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+        })
+}
+
 fn is_source_extension(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "json")
+    has_extension(
+        path,
+        &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "json"],
+    )
+}
+
+fn is_asset_extension(path: &Path) -> bool {
+    // Images, audio, video, and fonts imported by `nsh-bundler`.
+    has_extension(
+        path,
+        &[
+            "png", "jpg", "jpeg", "gif", "webp", "heic", "svg", "wav", "m4a", "aac", "mp3", "mp4",
+            "mov", "m4v", "webm", "ttf", "otf", "woff", "woff2",
+        ],
     )
 }
 
@@ -1835,8 +1860,10 @@ fn is_app_config(path: &Path, src_dir: &Path, app_dir: &Path) -> bool {
 /// exact recorded bundler inputs, app configuration files, `locales/` files,
 /// and files matching the build's `import.meta.glob` patterns rebuild so
 /// unimported scripts, design data, or test fixtures in the same directory do
-/// not reload the app. After a build error, matching widens to any non-ignored
-/// source extension so creating a missing import recovers automatically.
+/// not reload the app. After a build error, matching keeps the previously
+/// recorded bundler inputs and widens to any non-ignored source or asset
+/// extension so fixing a watched file or creating a missing import recovers
+/// automatically.
 fn should_rebuild_path(
     raw: &Path,
     src_dir: &Path,
@@ -1866,7 +1893,10 @@ fn should_rebuild_path(
                 .iter()
                 .any(|glob| glob.matches(&path) || glob.matches(raw))
     } else {
-        is_source_extension(&path)
+        watch_files.contains(&path)
+            || watch_files.contains(raw)
+            || is_source_extension(&path)
+            || is_asset_extension(&path)
     }
 }
 
@@ -2610,6 +2640,109 @@ mod tests {
     }
 
     #[test]
+    fn watcher_recovers_on_watched_files_and_assets_after_failed_builds() {
+        use std::collections::HashSet;
+
+        use notify::{
+            Event, EventKind,
+            event::{CreateKind, DataChange, ModifyKind},
+        };
+
+        let raw_root = TempDir(
+            std::env::temp_dir().join(format!("nsh-watch-asset-recovery-{}", std::process::id())),
+        );
+        let raw_app = raw_root.0.join("app");
+        std::fs::create_dir_all(raw_app.join("assets")).unwrap();
+        std::fs::write(raw_app.join("App.tsx"), "export {};\n").unwrap();
+        std::fs::write(raw_app.join("assets/data.bin"), b"raw").unwrap();
+
+        let app_dir = dunce::canonicalize(&raw_app).unwrap();
+        let src_dir = app_dir.clone();
+        let watch_files: HashSet<std::path::PathBuf> = [
+            dunce::canonicalize(raw_app.join("App.tsx")).unwrap(),
+            dunce::canonicalize(raw_app.join("assets/data.bin")).unwrap(),
+        ]
+        .into_iter()
+        .collect();
+        let no_ignored: Vec<std::path::PathBuf> = Vec::new();
+
+        let modified = |path: std::path::PathBuf| {
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(path)
+        };
+        let created = |path: std::path::PathBuf| {
+            Event::new(EventKind::Create(CreateKind::File)).add_path(path)
+        };
+
+        // After a failed build, modifying a previously watched non-source file
+        // (such as a `?url` binary import) still triggers recovery.
+        assert!(super::should_rebuild(
+            &modified(raw_app.join("assets/data.bin")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            &[],
+            true,
+        ));
+
+        // After a failed build, creating missing asset files (images, audio,
+        // video, fonts, case-insensitively) triggers recovery too.
+        for asset in [
+            "assets/missing.svg",
+            "assets/hero.PNG",
+            "assets/tap.wav",
+            "assets/clip.mp4",
+            "assets/inter.woff2",
+        ] {
+            assert!(
+                super::should_rebuild(
+                    &created(raw_app.join(asset)),
+                    &src_dir,
+                    &app_dir,
+                    &no_ignored,
+                    &watch_files,
+                    &[],
+                    true,
+                ),
+                "expected rebuild after failure for {asset}"
+            );
+            // While the build is healthy, unimported assets stay filtered out.
+            assert!(
+                !super::should_rebuild(
+                    &created(raw_app.join(asset)),
+                    &src_dir,
+                    &app_dir,
+                    &no_ignored,
+                    &watch_files,
+                    &[],
+                    false,
+                ),
+                "unexpected rebuild while healthy for {asset}"
+            );
+        }
+
+        // Unrelated docs and excluded directories remain skipped after failure.
+        for skipped in [
+            "README.md",
+            ".nsh/assets/icon.svg",
+            "node_modules/pkg/a.png",
+        ] {
+            assert!(
+                !super::should_rebuild(
+                    &created(raw_app.join(skipped)),
+                    &src_dir,
+                    &app_dir,
+                    &no_ignored,
+                    &watch_files,
+                    &[],
+                    true,
+                ),
+                "unexpected rebuild after failure for {skipped}"
+            );
+        }
+    }
+
+    #[test]
     fn dev_session_filters_by_watch_files_and_recovers_across_rebuilds() {
         use notify::{
             Event, EventKind,
@@ -2853,10 +2986,7 @@ mod tests {
         let mut dedup = super::RecentDirect::default();
         let now = Instant::now();
         dedup.record(std::slice::from_ref(&card), now);
-        assert!(dedup.is_duplicate(
-            std::slice::from_ref(&card),
-            now + Duration::from_millis(15)
-        ));
+        assert!(dedup.is_duplicate(std::slice::from_ref(&card), now + Duration::from_millis(15)));
 
         // Write v2 to disk before starting the watcher -> dedup detects new content
         // hash, and neither Linux inotify nor Windows ReadDirectoryChangesW can race
@@ -2868,10 +2998,7 @@ mod tests {
              export function Card() { return <Text>v2</Text>; }\n",
         )
         .unwrap();
-        assert!(!dedup.is_duplicate(
-            std::slice::from_ref(&card),
-            now + Duration::from_millis(20)
-        ));
+        assert!(!dedup.is_duplicate(std::slice::from_ref(&card), now + Duration::from_millis(20)));
         #[cfg(target_os = "macos")]
         std::thread::sleep(Duration::from_millis(300));
 

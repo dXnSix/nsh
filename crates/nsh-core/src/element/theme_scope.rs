@@ -594,8 +594,7 @@ mod tests {
 
     #[test]
     fn nested_theme_scope_inherits_and_overrides_modifiers_reactively() {
-        use std::cell::Cell;
-        use std::rc::Rc;
+        use std::{cell::Cell, rc::Rc};
 
         use crate::element::{
             Runtime, active_modifier, active_modifiers, create_root, effect, set_surface_modifiers,

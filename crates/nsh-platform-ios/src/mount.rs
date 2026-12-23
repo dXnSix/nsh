@@ -1659,6 +1659,7 @@ impl Mounter {
                     return false;
                 }
                 if let Some(s) = self.slot(id) {
+                    crate::native_view::cancel_ime_in(s.native.view());
                     match self.layout_animation.and_then(|a| a.delete) {
                         Some(t) => {
                             disappear(s.native.view(), id, &t, self.shared.clone(), self.mtm);
@@ -1674,7 +1675,10 @@ impl Mounter {
                 // is done and no other view took the focus.
                 let restore = self.views.get(id as usize).and_then(|s| {
                     let view = s.native.view();
-                    if !view.isFirstResponder() {
+                    let was_focused =
+                        view.isFirstResponder() || crate::native_view::has_focused_ime_in(view);
+                    crate::native_view::cancel_ime_in(view);
+                    if !was_focused {
                         return None;
                     }
                     Some((self.root_view_of(view)?, view.window()?))
@@ -2200,8 +2204,12 @@ impl Mounter {
             }
             MountItem::Refreshing { id, refreshing } => self.set_refreshing(id, refreshing),
             MountItem::Canvas { id, drawing } => self.set_drawing(id, drawing),
-            MountItem::ShaderTransition { id, duration } => {
-                self.shaders.start_transition(id, duration);
+            MountItem::ShaderTransition {
+                id,
+                duration,
+                reverse,
+            } => {
+                self.shaders.start_transition(id, duration, reverse);
             }
             MountItem::ShaderInput { id } => self.shaders.input_changed(id),
             MountItem::NavShader { id, shader } => match shader {
@@ -2556,7 +2564,7 @@ impl Mounter {
             ) => web.command(&c),
             (Command::WebViewRequest(request), Native::Web(web)) => web.web_request(&request),
             (Command::Seek(seconds), Native::Video(video)) => video.seek(seconds),
-            (Command::Focus, Native::Input(input)) => {
+            (Command::Focus | Command::FocusInPlace, Native::Input(input)) => {
                 input.editor_view().becomeFirstResponder();
                 crate::keyboard::request_focus(input.editor_view());
             }
@@ -2565,7 +2573,7 @@ impl Mounter {
             }
             // `ref.focus()` / `ref.blur()` on a view that is not an input:
             // the keyboard focus moves to it as Tab does, if it is a stop.
-            (Command::Focus, native) if id != nsh_core::ROOT_ID => {
+            (Command::Focus | Command::FocusInPlace, native) if id != nsh_core::ROOT_ID => {
                 if let Some(view) = native.focus_view()
                     && view.becomeFirstResponder()
                 {
@@ -2574,7 +2582,11 @@ impl Mounter {
             }
             (Command::Blur, native) if id != nsh_core::ROOT_ID => {
                 if let Some(view) = native.focus_view() {
-                    view.resignFirstResponder();
+                    if let Some(nsh_view) = view.downcast_ref::<NshView>() {
+                        nsh_view.resign_focus();
+                    } else {
+                        view.resignFirstResponder();
+                    }
                 }
             }
             // On the root: whatever is focused, also in the modals this
@@ -2615,9 +2627,12 @@ impl Mounter {
                 },
                 Native::Scroll(scroll),
             ) => {
-                if crate::zoom::zoom_view(scroll).is_some() {
+                if let Some(zoom) = crate::zoom::zoom_view(scroll) {
                     let center = center.map(|c| (c.x.0, c.y.0));
-                    crate::zoom::zoom_to(scroll, scale, center, animated);
+                    let shared = self.shared.clone();
+                    crate::zoom::zoom_to(scroll, &zoom, scale, center, animated, move |scale| {
+                        Self::end_zoom(shared, id, scale)
+                    });
                 }
             }
             (Command::StatusBar(config), native) if id == nsh_core::ROOT_ID => {
@@ -2714,6 +2729,8 @@ impl Mounter {
                 input.select(start, end)
             }
             (Command::InsertText(text), Native::Input(input)) => input.insert_text(&text),
+            // The caret stays where the focus before it put it.
+            (Command::SetSelectionAt(_), _) => {}
             (Command::OpenEditMenu { bounds, actions }, Native::Input(input)) => {
                 let view = input.editor_view();
                 let rect = CGRect::new(
@@ -3310,13 +3327,10 @@ impl Mounter {
         None
     }
 
-    /// How a touch on `view` treats the keyboard, when it is up and the
-    /// touch is outside the focused input: its scroll view's
+    /// How a touch on `view` treats the focused input's editing, when the
+    /// touch is outside that input: its scroll view's
     /// `keyboardShouldPersistTaps`.
     pub(crate) fn keyboard_tap(&self, view: &UIView) -> Option<nsh_core::KeyboardTaps> {
-        if self.keyboard <= 0.0 {
-            return None;
-        }
         let Some(Slot {
             native: Native::Input(input),
             ..
@@ -3515,6 +3529,25 @@ impl Mounter {
         self.restore_root_focus();
     }
 
+    /// The input being edited.
+    pub(crate) fn focused(&self) -> Option<NodeId> {
+        self.focused
+    }
+
+    /// Ends the editing of `input`, if it is still the first responder:
+    /// `focused` lags a focus moved while the mounter is borrowed
+    /// (`focus_node`).
+    pub(crate) fn end_editing(&self, input: NodeId) {
+        if let Some(Slot {
+            native: Native::Input(input),
+            ..
+        }) = self.slot(input)
+            && input.editor_view().isFirstResponder()
+        {
+            self.dismiss_keyboard();
+        }
+    }
+
     /// Where a fling of scroll view `id` ends when it snaps: `target` is
     /// UIKit's proposal, `velocity` in points per millisecond.
     pub(crate) fn snap_target(
@@ -3711,7 +3744,7 @@ impl Mounter {
             .transition
             .filter(|t| t.run_ms() > 0.0 && s.styled && view.window().is_some());
         if let Some(nsh) = s.native.nsh() {
-            nsh.set_clip_path(style.clip_path().copied());
+            nsh.set_clip_path(style.clip_path().cloned());
         }
         s.style = style;
         s.styled = true;
@@ -3926,12 +3959,22 @@ impl Mounter {
     /// Files `uris` were dropped on listener `id` at `in_window` (the
     /// window's coordinates), then the drag is over: `onFileDrop`, then
     /// `onFileDragLeave`, as the desktop backends report them.
-    pub(crate) fn files_dropped(&mut self, id: NodeId, in_window: CGPoint, uris: Vec<String>) {
+    pub(crate) fn files_dropped(
+        &mut self,
+        id: NodeId,
+        pending: crate::native_view::FileDrop,
+        in_window: CGPoint,
+        uris: Vec<String>,
+    ) {
         let Some(slot) = self.slot(id) else { return };
-        let events = slot.events;
-        let view = slot.native.view().retain();
-        if !uris.is_empty() && events.contains(EventKind::FileDrop) {
-            let (_, page_position) = self.pointer_positions(&view, in_window);
+        let Some(current) = slot.native.nsh().and_then(NshView::current_file_drop) else {
+            return;
+        };
+        if !pending.same_listener(&current) {
+            return;
+        }
+        if !uris.is_empty() {
+            let (_, page_position) = self.pointer_positions(slot.native.view(), in_window);
             self.control.dispatch_event(
                 id,
                 EventKind::FileDrop,
@@ -3941,7 +3984,9 @@ impl Mounter {
                 },
             );
         }
-        self.file_drag(id, false);
+        if pending.same_drag(&current) {
+            self.file_drag(id, false);
+        }
     }
 
     /// Text (`text`, and `html` when the drag had some) was dropped on view
@@ -4059,11 +4104,11 @@ impl Mounter {
             return;
         }
         // `center` shows the image at its own size and decodes it so,
-        // `cover` decodes it to fill the view, the other modes to fit it
-        // ([`crate::image::ImageLoader::request`]).
+        // `cover` and `fill` decode it to fill the view, the other modes to
+        // fit it ([`crate::image::ImageLoader::request`]).
         let decode_size = |m: ResizeMode| match m {
             ResizeMode::Center => 0,
-            ResizeMode::Cover => 1,
+            m if crate::image::fills(m) => 1,
             _ => 2,
         };
         let same_decode = decode_size(s.decor.resize_mode()) == decode_size(resize_mode);
@@ -4148,9 +4193,10 @@ impl Mounter {
     /// Queues a shown image for a sharper decode when it is now displayed
     /// larger than it was decoded for: its view laid out larger (a Markdown
     /// image whose box grows once its natural size is known, after a first
-    /// decode at the size of its border alone), or an inline image zoomed in
-    /// from its existing encoded bytes. A pinch never refetches a remote
-    /// URI, and nothing replaces a larger image when the view shrinks.
+    /// decode at the size of its border alone), or an image zoomed in whose
+    /// bytes are at hand ([`crate::image::zooms_in`]). A pinch never
+    /// refetches a remote URI, and nothing replaces a larger image when the
+    /// view shrinks.
     fn queue_sharper_image(&mut self, id: NodeId) -> bool {
         let Some(s) = self.slot(id) else { return false };
         if !s.image_shown || !s.image_can_sharpen || s.image_key.is_some() || s.image_pixels == 0 {
@@ -4162,7 +4208,7 @@ impl Mounter {
         let zoom = s
             .image
             .as_ref()
-            .and_then(|source| source.data.as_ref())
+            .filter(|source| crate::image::zooms_in(source))
             .and_then(|_| crate::zoom::image_zoom(view))
             .unwrap_or(1.0);
         let bounds = view.bounds().size;
@@ -4175,15 +4221,41 @@ impl Mounter {
         true
     }
 
+    /// A zoom of scroll view `id` ended at `scale` (a pinch, UIKit's zoom
+    /// animation or a zoom command's, [`Self::end_zoom`]): the texts and
+    /// canvases in it draw again at that resolution, and its images decode
+    /// again at their zoomed size.
     pub(crate) fn zoom_ended(&mut self, id: NodeId, scale: CGFloat) {
         if let Some(zoom) = self.slot(id).and_then(Slot::zoom_view) {
-            crate::zoom::sharpen(&zoom, scale, |child| {
-                if child.tag() > 0 {
-                    self.queue_sharper_image(child.tag() as NodeId);
-                }
-            });
-            self.start_image_loads();
+            crate::zoom::sharpen(&zoom, scale);
+            self.sharpen_zoomed_images(&zoom);
         }
+    }
+
+    /// Decodes the images in `zoom` again at their zoomed size. Of those read
+    /// from the device or the app only the ones in sight: a page of photos
+    /// holds the pixels of those looked at, not of all of them. The others
+    /// follow as a pan brings them in ([`Self::scroll_ended`]).
+    fn sharpen_zoomed_images(&mut self, zoom: &UIView) {
+        for (id, seen) in crate::zoom::nodes_in(zoom) {
+            let inline = |s: &Slot| s.image.as_ref().is_some_and(|i| i.data.is_some());
+            if seen || self.slot(id).is_some_and(inline) {
+                self.queue_sharper_image(id);
+            }
+        }
+        self.start_image_loads();
+    }
+
+    /// Ends the zoom a zoom command set ([`crate::zoom::zoom_to`]), which
+    /// UIKit does not report, on the main queue's next turn: one without
+    /// animation ends while its batch is still being applied.
+    fn end_zoom(shared: SharedMounter, id: NodeId, scale: CGFloat) {
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            if let Some(m) = shared.get(mtm).borrow_mut().as_mut() {
+                m.zoom_ended(id, scale);
+            }
+        });
     }
 
     /// Starts loads queued during the batch, now that frames are known so
@@ -4198,7 +4270,7 @@ impl Mounter {
             };
             let size = view.bounds().size;
             let mode = s.decor.resize_mode();
-            let zoom = if s.image.as_ref().is_some_and(|source| source.data.is_some()) {
+            let zoom = if s.image.as_ref().is_some_and(crate::image::zooms_in) {
                 crate::zoom::image_zoom(view).unwrap_or(1.0)
             } else {
                 1.0
@@ -4209,9 +4281,9 @@ impl Mounter {
             } else {
                 crate::image::display_pixels(size.width.max(size.height), scale, zoom)
             };
-            // `cover` fills the view: an image of another shape decodes
-            // past its longer side.
-            let cover = (mode == ResizeMode::Cover && max_pixels > 0).then(|| {
+            // `cover` and `fill` fill the view: an image of another shape
+            // decodes past its longer side.
+            let cover = (crate::image::fills(mode) && max_pixels > 0).then(|| {
                 (
                     crate::image::display_pixels(size.width, scale, zoom),
                     crate::image::display_pixels(size.height, scale, zoom),
@@ -4535,6 +4607,7 @@ impl Mounter {
         let Some(slot) = self.views.get_mut(id as usize) else {
             return;
         };
+        let had_text_input = slot.events.contains(EventKind::TextInput);
         slot.events = events;
         if let Native::Web(web) = &slot.native {
             web.set_events(events);
@@ -4672,6 +4745,9 @@ impl Mounter {
             nsh.set_events(events);
             nsh.set_pressable(events.contains(EventKind::Press), &control);
             nsh.update_focus_tap(&target);
+            if had_text_input != events.contains(EventKind::TextInput) {
+                nsh.sync_ime();
+            }
         }
         self.sync_refresh(id);
     }
@@ -5394,7 +5470,9 @@ impl Mounter {
             return;
         };
         let c = &screen.config;
-        nav.setNavigationBarHidden_animated(!c.header_visible, animated);
+        if !(c.header_visible && animated && crate::navigation::show_bar_along_transition(nav)) {
+            nav.setNavigationBarHidden_animated(!c.header_visible, animated);
+        }
         crate::navigation::style_bar(&nav.navigationBar(), c);
     }
 
@@ -5520,10 +5598,85 @@ impl Mounter {
         {
             stack.popped.extend(&gone);
         }
+        let top = gone.last().copied();
         for screen in gone {
-            self.control
-                .dispatch_event(screen, EventKind::Dismiss, EventPayload::None);
+            self.dismiss_popped(screen, Some(screen) == top);
         }
+    }
+
+    /// Tells the app that the user popped `screen` (`shown`: the page the
+    /// user saw leave; others went with it at once). First, on the same
+    /// queue, the core, so that taking the page out moves none of its
+    /// heroes back: for the page shown, when the pop ran their flight
+    /// ([`Mounter::hero_flights`]), however many of them moved (without
+    /// one, the core moves them back from it); for a page under it, when
+    /// it has any, as it never showed in the pop.
+    fn dismiss_popped(&self, screen: NodeId, shown: bool) {
+        if let Some(Slot {
+            native: Native::Screen(s),
+            ..
+        }) = self.slot(screen)
+            && (s.heroes_flying.replace(false) || (!shown && !s.config.hero_links.is_empty()))
+        {
+            self.control.heroes_returned(screen);
+        }
+        self.control
+            .dispatch_event(screen, EventKind::Dismiss, EventPayload::None);
+    }
+
+    /// The heroes of page `id` and their sources, for a pop UIKit makes of
+    /// it ([`crate::hero`]); `None` when it has none
+    /// ([`nsh_core::ScreenConfig::hero_links`], those it had when the pop
+    /// started). The page's `Dismiss` then tells the core that they moved,
+    /// unless [`Mounter::heroes_landed`] hears of the pop being cancelled.
+    pub(crate) fn hero_flights(&self, id: NodeId) -> Option<Vec<crate::hero::Hero>> {
+        let Some(Slot {
+            native: Native::Screen(screen),
+            ..
+        }) = self.slot(id)
+        else {
+            return None;
+        };
+        if screen.config.hero_links.is_empty() {
+            return None;
+        }
+        screen.heroes_flying.set(true);
+        Some(
+            screen
+                .config
+                .hero_links
+                .iter()
+                .filter_map(|&link| {
+                    Some(crate::hero::Hero {
+                        link,
+                        hero: self.ui_view(link.hero)?,
+                        source: self.ui_view(link.source)?,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// The pop that moved the heroes of page `id` ended (`cancelled`: the
+    /// page stays, and its next `Dismiss` is not of that pop). Answers
+    /// whether the app took the page out meanwhile.
+    pub(crate) fn heroes_landed(&self, id: NodeId, cancelled: bool) -> bool {
+        let Some(Slot {
+            native: Native::Screen(screen),
+            ..
+        }) = self.slot(id)
+        else {
+            return true;
+        };
+        if cancelled {
+            screen.heroes_flying.set(false);
+        }
+        !self.hosts.get(&id).is_some_and(|&stack| {
+            matches!(
+                self.slot(stack),
+                Some(Slot { native: Native::Stack(stack), .. }) if stack.screens.contains(&id)
+            )
+        })
     }
 
     /// The top screen of stack `id`, whether it listens to `onBackPress`
@@ -6038,6 +6191,7 @@ impl Mounter {
             return;
         }
         *split.compact.applied.borrow_mut() = shown.clone();
+        let top = gone.last().copied();
         let first_of = |stack: NodeId| match self.slot(stack) {
             Some(Slot {
                 native: Native::Stack(stack),
@@ -6076,8 +6230,7 @@ impl Mounter {
             {
                 stack.popped.push(screen);
             }
-            self.control
-                .dispatch_event(screen, EventKind::Dismiss, EventPayload::None);
+            self.dismiss_popped(screen, Some(screen) == top);
         }
         if went_back {
             if let Some(split) = self.splits.get_mut(&id) {
@@ -6160,8 +6313,8 @@ impl Mounter {
         };
         let scale = self.display_scale();
         let max_pixels = (size.width.max(size.height) * scale).ceil() as u32;
-        // A covering poster fills the video, as a covering image does.
-        let cover = (mode == ResizeMode::Cover && max_pixels > 0).then(|| {
+        // A poster that fills the video decodes as such an image does.
+        let cover = (crate::image::fills(mode) && max_pixels > 0).then(|| {
             (
                 crate::image::display_pixels(size.width, scale, 1.0),
                 crate::image::display_pixels(size.height, scale, 1.0),
@@ -6459,7 +6612,7 @@ impl Mounter {
     /// Whether the software keyboard is up for the focused input: a touch
     /// on a control leaves it there, as UIKit's controls do, so the
     /// keyboard stays and the layout does not move under the finger.
-    fn typing(&self) -> bool {
+    pub(crate) fn typing(&self) -> bool {
         self.focused.is_some() && self.keyboard > 0.0
     }
 
@@ -7283,6 +7436,12 @@ impl Mounter {
         if let Some(node) = self.slot(id).and_then(|s| s.scroll_value) {
             self.animator.settle(node);
         }
+        // Zoomed in, it may show images it did not when the zoom ended.
+        if let Some(zoom) = self.slot(id).and_then(Slot::zoom_view)
+            && crate::zoom::zoomed_in(&zoom)
+        {
+            self.sharpen_zoomed_images(&zoom);
+        }
     }
 
     /// Display link frame.
@@ -7949,7 +8108,22 @@ fn apply_dynamic(slot: &mut Slot, animator: &Animator, force: bool) -> (bool, bo
         let bg = bound_background.unwrap_or(slot.style.background_color);
         if force || slot.applied.background != Some(bg) {
             slot.applied.background = Some(bg);
-            slot.decor.set_background(view, bg);
+            // `backgroundClip: "text"`: the text paints it inside its
+            // glyphs, the box none.
+            let clipped = slot
+                .style
+                .effects
+                .as_deref()
+                .filter(|e| e.background_clip_text);
+            if let Native::Text(text) = &slot.native {
+                text.set_clipped_background(clipped.map(|e| (bg, &e.background_images[..])));
+            }
+            let box_bg = if clipped.is_some() {
+                Color::TRANSPARENT
+            } else {
+                bg
+            };
+            slot.decor.set_background(view, box_bg);
             changed = true;
         }
     }

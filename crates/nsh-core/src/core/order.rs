@@ -252,7 +252,8 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The native sibling `child` goes below: native views are stacked by
-    /// `zIndex`, then in tree order.
+    /// `zIndex`, then in tree order. A list in its parent's viewport keeps
+    /// its sticky cells on top.
     pub(super) fn native_before(&mut self, parent: Key, child: Key) -> Option<NodeId> {
         self.flush_detached_node(parent);
         if self.has_contents_child(parent) {
@@ -342,6 +343,13 @@ impl<M: TextEngine> Core<M> {
         next_anchor: Option<&mut Option<Option<usize>>>,
     ) -> Option<NodeId> {
         self.flush_detached_node(parent);
+        // Paced cells can mount after the list has already raised its headers.
+        if let Some(list) = &self.nodes[parent as usize].list
+            && list.parent
+            && !list.sent_sticky.is_empty()
+        {
+            return self.below_sticky(parent, child);
+        }
         if self.has_contents_child(parent) {
             return self.native_before(parent, child);
         }

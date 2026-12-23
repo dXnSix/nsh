@@ -92,7 +92,7 @@ impl RustApp {
             artifact: &artifact,
             what,
         };
-        self.build_with(Command::new(cargo()), &build)
+        self.build_with(cargo_command(), &build)
     }
 
     /// The generated iOS binary kind and directory of `package` in `workspace`,
@@ -222,7 +222,7 @@ impl RustApp {
             ui::debug(format!("{what}: built already ({})", ui::path(&path)));
             return Ok(path);
         }
-        let place = |mut path: PathBuf| {
+        let profile_dir = |mut path: PathBuf, triple: Option<&str>| {
             if let Some(triple) = triple {
                 path.push(triple);
             }
@@ -231,9 +231,9 @@ impl RustApp {
                 None if release => "release",
                 None => "debug",
             });
-            path.push(artifact);
             path
         };
+        let place = |root: PathBuf| profile_dir(root, triple).join(artifact);
         // Windows does not let Cargo replace an executable that runs: the
         // development host this session started, which `nsh run` builds
         // anew while it runs. It is moved aside first ([`move_aside`]).
@@ -278,29 +278,35 @@ impl RustApp {
         if let Some(message) = linked_twice(workspace, triple) {
             bail!("{message}");
         }
-        let path = place(self.target_dir()?);
+        let target = self.target_dir()?;
         // A cargo that keeps its own target directory (a wrapper ignoring
         // CARGO_TARGET_DIR) built it elsewhere: Cargo says where, or it is
         // the generated workspace's own `target` (a cargo that always uses
         // `./target`, whatever its metadata reports).
-        let path = if path.exists() {
-            path
+        let root = if place(target.clone()).exists() {
+            target
         } else {
             cargo_target_directory(workspace)
                 .into_iter()
                 .chain([workspace.join("target")])
-                .map(place)
-                .find(|candidate| candidate.exists())
+                .find(|root| place(root.clone()).exists())
                 .with_context(|| {
                     format!(
                         "Cargo built {package} but {} is missing (another build \
                          in the same target directory may have replaced it)",
-                        path.display()
+                        place(target).display()
                     )
                 })?
         };
+        let path = place(root.clone());
         if let Some(once) = once {
-            once.record(&path);
+            // A cross build runs build scripts and builds proc-macros for
+            // the host, in the host's profile directory.
+            let mut dirs = vec![profile_dir(root.clone(), triple)];
+            if triple.is_some() {
+                dirs.push(profile_dir(root, None));
+            }
+            once.record(&path, &dirs);
         }
         Ok(path)
     }
@@ -454,14 +460,7 @@ impl RustApp {
             if release { "" } else { " (debug)" },
             crate::runtime::other_triple(platform, triple)
         );
-        let mut features = rust_runner_features(platform, release, || {
-            (rust_code_features(self), rust_code_use(self).sound)
-        });
-        features.extend(
-            rust_runner_web_view(platform, || may_make_web_view(self))
-                .into_iter()
-                .map(str::to_owned),
-        );
+        let features = self.rust_runner_args(platform, release);
         let features: Vec<&str> = features.iter().map(String::as_str).collect();
         self.build(
             &self.workspace,
@@ -475,6 +474,53 @@ impl RustApp {
             &features,
             &what,
         )
+    }
+
+    /// The features [`Self::rust_runner`] builds with, as cargo arguments.
+    fn rust_runner_args(&self, platform: Platform, release: bool) -> Vec<String> {
+        let mut features = rust_runner_features(platform, release, || {
+            (rust_code_features(self), rust_code_use(self).sound)
+        });
+        features.extend(
+            rust_runner_web_view(platform, || may_make_web_view(self))
+                .into_iter()
+                .map(str::to_owned),
+        );
+        features
+    }
+
+    /// Whether a Rust app's Windows release runner, built already, links
+    /// NSH's shaders (`nsh-engine`'s `shader`), as Cargo resolved it: the
+    /// app's code, `nsh.json` or the features its crates turn on may each
+    /// keep them. True when Cargo cannot say.
+    pub(crate) fn windows_runner_links_shaders(&self) -> bool {
+        let mut cmd = cargo_command();
+        cmd.args(["tree", "--offline", "-e", "normal", "--prefix", "none"])
+            .args(["-f", "{p}|{f}", "-p", &self.bin("rust-windows")])
+            .args(self.rust_runner_args(Platform::Windows, true))
+            .arg("--manifest-path")
+            .arg(self.workspace.join("Cargo.toml"));
+        if let Some(triple) = Platform::Windows.triple() {
+            cmd.args(["--target", triple]);
+        }
+        match cmd.output() {
+            Ok(output) if output.status.success() => tree_has_feature(
+                &String::from_utf8_lossy(&output.stdout),
+                "nsh-engine",
+                "shader",
+            ),
+            Ok(output) => {
+                ui::debug(format!(
+                    "cargo tree of the Windows runner failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+                true
+            }
+            Err(e) => {
+                ui::debug(format!("cargo tree of the Windows runner did not run: {e}"));
+                true
+            }
+        }
     }
 
     /// Waits until `stop` returns true (or the user stops the command);
@@ -1099,7 +1145,7 @@ pub(super) fn put_back(aside: &[(PathBuf, PathBuf)]) {
 
 /// The target directory Cargo reports for the workspace at `workspace`.
 pub(crate) fn cargo_target_directory(workspace: &Path) -> Option<PathBuf> {
-    let out = Command::new(cargo())
+    let out = cargo_command()
         .args([
             "metadata",
             "--format-version",
@@ -1150,11 +1196,14 @@ pub(super) fn set_deployment_target(
 /// The record (`<workspace>/.built/<package>…`) keeps a fingerprint of
 /// this CLI, the workspace's manifests and lock file, the package's
 /// generated files, the command line and the environment Cargo reads, and
-/// the binary's size, time and content hash. Paths in the record and in
-/// what the fingerprint hashes are taken relative to the workspace and to
-/// NSH's home, and the binary is checked by content when its time differs,
-/// so a `~/.nsh` restored from a CI cache, or under another home, still
-/// holds. An app's own crates and nshm from a
+/// the binary's size, time and content hash. It also keeps the variables
+/// the build's units turned out to read (a build script's
+/// `rerun-if-env-changed`, a crate's `env!`), which Cargo rebuilds for
+/// when they change, with a digest of their values. Paths in the record
+/// and in what the fingerprint hashes are taken relative to the workspace
+/// and to NSH's home, and the binary is checked by content when its time
+/// differs, so a `~/.nsh` restored from a CI cache, or under another
+/// home, still holds. An app's own crates and nshm from a
 /// directory can change at any time: their builds are always Cargo's. So
 /// is a build with the app's crates retargeted into `app-crates/`: those
 /// manifests name the app's own sources, which nothing here hashes.
@@ -1164,6 +1213,9 @@ pub(super) struct BuiltOnce {
     /// Roots that paths are recorded against, longest first: the
     /// workspace, then NSH's home.
     pub(super) roots: Vec<(PathBuf, &'static str)>,
+    /// The variables the command sets (or removes, `None`) for Cargo in
+    /// place of this process's.
+    envs: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)>,
 }
 
 impl BuiltOnce {
@@ -1352,14 +1404,67 @@ impl BuiltOnce {
             record: workspace.join(".built").join(format!("{name}.json")),
             fingerprint,
             roots,
+            envs: cmd
+                .get_envs()
+                .map(|(k, v)| (k.to_owned(), v.map(ToOwned::to_owned)))
+                .collect(),
         })
+    }
+
+    /// The value of `name` in Cargo's environment: the command's, else
+    /// this process's.
+    pub(super) fn var(&self, name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+        match self.envs.iter().find(|(k, _)| k == name) {
+            Some((_, value)) => value.clone(),
+            None => env::var_os(name),
+        }
+    }
+
+    /// A digest of the values `var` gives the variables `names`, portable
+    /// like the fingerprint.
+    fn env_hash(
+        &self,
+        names: &[&str],
+        var: &dyn Fn(&std::ffi::OsStr) -> Option<std::ffi::OsString>,
+    ) -> String {
+        use sha2::Digest as _;
+        let mut hash = sha2::Sha256::new();
+        for name in names {
+            hash.update(name.as_bytes());
+            match var(name.as_ref()) {
+                Some(value) => {
+                    hash.update(b"=");
+                    hash.update(relative_to(&self.roots, &value).as_bytes());
+                }
+                None => hash.update(b"\x01"),
+            }
+            hash.update(b"\0");
+        }
+        hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
 
     /// The binary this build made, when it still holds.
     pub(super) fn built(&self) -> Option<PathBuf> {
-        let record: serde_json::Value =
+        self.built_in(&|name| self.var(name))
+    }
+
+    /// [`Self::built`] in the environment `var`.
+    pub(super) fn built_in(
+        &self,
+        var: &dyn Fn(&std::ffi::OsStr) -> Option<std::ffi::OsString>,
+    ) -> Option<PathBuf> {
+        let mut record: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&self.record).ok()?).ok()?;
         if record["fingerprint"].as_str()? != self.fingerprint {
+            return None;
+        }
+        // A variable a unit read changed: Cargo builds that unit again.
+        let names: Vec<&str> = record["env"]
+            .as_array()?
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect::<Option<_>>()?;
+        if record["env_hash"].as_str()? != self.env_hash(&names, var) {
             return None;
         }
         let path = absolute_in(&self.roots, record["binary"].as_str()?);
@@ -1369,24 +1474,52 @@ impl BuiltOnce {
         // Another time (an archive restored, a copy): the same bytes still
         // hold, and the record takes the new time for next time.
         let hash = record["hash"].as_str()?;
-        (content_hash(&path)? == hash).then(|| {
-            self.record(&path);
-            path
-        })
+        if content_hash(&path)? != hash {
+            return None;
+        }
+        if let Some(stamp) = binary_stamp(&path) {
+            record["stamp"] = stamp.into();
+            self.save(&record);
+        }
+        Some(path)
     }
 
-    /// Records that this build made `binary`.
-    pub(super) fn record(&self, binary: &Path) {
+    /// Records that this build made `binary`, Cargo's build in the profile
+    /// directories `dirs` (the target's, and the host's for a cross
+    /// build).
+    pub(super) fn record(&self, binary: &Path, dirs: &[PathBuf]) {
+        self.record_in(binary, dirs, &|name| self.var(name));
+    }
+
+    /// [`Self::record`] in the environment `var`.
+    pub(super) fn record_in(
+        &self,
+        binary: &Path,
+        dirs: &[PathBuf],
+        var: &dyn Fn(&std::ffi::OsStr) -> Option<std::ffi::OsString>,
+    ) {
+        // Units built elsewhere (a `build-dir` of its own) may read any
+        // variable: without them, Cargo decides every time.
+        let Some(names) = tracked_env(dirs) else {
+            return;
+        };
         let (Some(stamp), Some(hash)) = (binary_stamp(binary), content_hash(binary)) else {
             return;
         };
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let binary = dunce::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
         let record = serde_json::json!({
             "fingerprint": self.fingerprint,
             "binary": relative_to(&self.roots, binary.as_os_str()),
             "stamp": stamp,
             "hash": hash,
+            "env": names,
+            "env_hash": self.env_hash(&names, var),
         });
+        self.save(&record);
+    }
+
+    fn save(&self, record: &serde_json::Value) {
         // A record not written only means Cargo runs next time.
         if let Some(dir) = self.record.parent()
             && fs::create_dir_all(dir).is_ok()
@@ -1395,6 +1528,77 @@ impl BuiltOnce {
             let _ = write(&self.record, &record.to_string());
         }
     }
+}
+
+/// The variables the units Cargo built in the profile directories `dirs`
+/// read, which Cargo builds them again for when they change: those a
+/// build script declared (`cargo:rerun-if-env-changed=NAME`) and those
+/// the compiler found a crate's source reading (`env!`, `option_env!`;
+/// `# env-dep:NAME` in its dep-info). `None` when none of `dirs` holds
+/// Cargo's units.
+///
+/// Both of Cargo's layouts are read: `build/<package>-<hash>/output` and
+/// `deps/*.d`, and `build/<package>/<hash>/{run/stdout,out/*.d}`. Units
+/// of other builds in the same directory add variables that can only
+/// make a later build run Cargo, never skip it.
+pub(super) fn tracked_env(dirs: &[PathBuf]) -> Option<std::collections::BTreeSet<String>> {
+    type Names = std::collections::BTreeSet<String>;
+    let entries = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten();
+    let read = |path: &Path, names: &mut Names, take: fn(&str) -> Option<&str>| {
+        let Ok(bytes) = fs::read(path) else { return };
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            if let Some(name) = take(line) {
+                names.insert(name.trim().to_owned());
+            }
+        }
+    };
+    let dep_info = |path: &Path, names: &mut Names| {
+        read(path, names, |line| {
+            let rest = line.strip_prefix("# env-dep:")?;
+            Some(rest.split_once('=').map_or(rest, |(name, _)| name))
+        });
+    };
+    let script_output = |path: &Path, names: &mut Names| {
+        read(path, names, |line| {
+            line.strip_prefix("cargo::rerun-if-env-changed=")
+                .or_else(|| line.strip_prefix("cargo:rerun-if-env-changed="))
+        });
+    };
+    let is_dep_info = |path: &Path| path.extension().is_some_and(|e| e == "d");
+    let mut names = Names::new();
+    let mut found = false;
+    for dir in dirs {
+        let deps = dir.join("deps");
+        let build = dir.join("build");
+        found |= deps.is_dir() || build.is_dir();
+        for entry in entries(&deps) {
+            if is_dep_info(&entry.path()) {
+                dep_info(&entry.path(), &mut names);
+            }
+        }
+        for unit in entries(&build) {
+            for entry in entries(&unit.path()) {
+                let path = entry.path();
+                if entry.file_name() == "output" {
+                    script_output(&path, &mut names);
+                } else if is_dep_info(&path) {
+                    // A build script's own (the `build/<package>-<hash>` layout).
+                    dep_info(&path, &mut names);
+                } else if entry.file_name() != "out" && entry.file_type().is_ok_and(|t| t.is_dir())
+                {
+                    // `build/<package>/<hash>`: the script's output, or
+                    // the crate's dep-info.
+                    script_output(&path.join("run").join("stdout"), &mut names);
+                    for entry in entries(&path.join("out")) {
+                        if is_dep_info(&entry.path()) {
+                            dep_info(&entry.path(), &mut names);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found.then_some(names)
 }
 
 /// A binary's size and modification time: another binary, or none, is

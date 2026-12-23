@@ -1349,7 +1349,7 @@ impl Surface {
             self.anim.borrow_mut().apply(item);
             if let MountItem::Command {
                 id,
-                command: Command::Focus,
+                command: Command::Focus | Command::FocusInPlace,
             } = item
             {
                 deferred = None;
@@ -2231,6 +2231,10 @@ mod tests {
                         before: None,
                     },
                     focusable_props(2),
+                    MountItem::Frame {
+                        id: 2,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
+                    },
                     MountItem::Command {
                         id: 2,
                         command: Command::Focus,
@@ -2258,6 +2262,10 @@ mod tests {
                         before: None,
                     },
                     focusable_props(3),
+                    MountItem::Frame {
+                        id: 3,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
+                    },
                     MountItem::Delete { id: 2 },
                 ],
             });
@@ -2774,6 +2782,10 @@ mod tests {
                     MountItem::ViewProps {
                         id,
                         props: Box::new(props.clone()),
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
                     },
                 ],
             };

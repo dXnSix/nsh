@@ -160,7 +160,7 @@ fn run(host: &Host, code: &str) -> Result<Vec<String>, String> {
     ))
     .map_err(|e| e.message)?;
     let mut ops = Vec::new();
-    host.take_ops(&mut ops);
+    ops.extend(host.take_ops().ops);
     host.apply_posts(&mut ops);
     Ok(ops
         .into_iter()

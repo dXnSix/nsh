@@ -19,6 +19,8 @@ pub mod deps;
 #[cfg(feature = "bundle")]
 mod glob;
 mod hot;
+#[cfg(feature = "bundle")]
+mod image;
 mod jsx;
 #[cfg(feature = "bundle")]
 mod link;

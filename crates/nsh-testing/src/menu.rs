@@ -71,10 +71,7 @@ pub(crate) fn find_typed<'a>(
             let shown: Vec<String> = entries(items).into_iter().map(|e| e.label).collect();
             return Err(crate::failure::StepError::typed(
                 crate::failure::TestErrorKind::NotFound,
-                format!(
-                    "{}; it has {shown:?}",
-                    crate::failure::no_menu_item(label)
-                ),
+                format!("{}; it has {shown:?}", crate::failure::no_menu_item(label)),
             )
             .with_selector(label));
         };

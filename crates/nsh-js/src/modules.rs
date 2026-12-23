@@ -246,7 +246,9 @@ const NSH: &[Item] = &[
         Export::Function(dom::resolve_slot, 2),
         Ts::function(
             "Memoizes an optional JSX slot prop once via `computed` when present,\nreturning `null` with zero memo allocation and zero getter invocations\nwhen absent. Checking presence and rendering through the returned accessor\nevaluate the slot getter at most once (zero leaked ghost subtrees).",
-            &["<T extends object, K extends keyof T & string>(props: T, key: K): (() => T[K] | undefined) | null"],
+            &[
+                "<T extends object, K extends keyof T & string>(props: T, key: K): (() => T[K] | undefined) | null",
+            ],
         ),
     ),
     (
@@ -1740,11 +1742,26 @@ mod tests {
         }
     }
 
+    #[nsh_core::prelude::module]
+    struct FlatConstants;
+
+    #[nsh_core::prelude::module(flat)]
+    impl FlatConstants {
+        /// A constant exported flat from a UI set.
+        pub(crate) const CODE: &'static str = "ERR_FLAT";
+    }
+
     /// The bytecode compiler, which knows a UI set by its description,
     /// links against the names a VM serving the set exports.
     #[test]
     fn a_described_set_exports_what_its_registry_does() {
-        for registry in [nsh_base::registry(), crate::classes::tests::registry()] {
+        let mut flat = nsh_core::element::Registry::ui_set("test/flat");
+        flat.module::<FlatConstants>();
+        for registry in [
+            nsh_base::registry(),
+            crate::classes::tests::registry(),
+            flat,
+        ] {
             let specifier = registry.specifier().unwrap();
             let served = super::ModuleTable::new(std::slice::from_ref(&registry));
             let compiled = super::ModuleTable::compiling(&[(&registry).into()]);

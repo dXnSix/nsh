@@ -67,7 +67,7 @@ use objc2_app_kit::{
     NSScreenSaverWindowLevel, NSStatusWindowLevel, NSView, NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton,
     NSWindowCollectionBehavior, NSWindowDelegate, NSWindowOcclusionState, NSWindowOrderingMode,
-    NSWindowStyleMask,
+    NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_core_graphics::kCGDesktopIconWindowLevel;
 use objc2_foundation::{NSInteger, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
@@ -943,6 +943,14 @@ fn id_of(surface: &Surface, window: &NSWindow) -> Option<NodeId> {
         .map(|(id, _)| *id)
 }
 
+pub(crate) fn awaiting_first_frame(surface: &Surface, window: &NSWindow) -> bool {
+    surface
+        .windows
+        .borrow()
+        .values()
+        .any(|w| &*w.window == window && matches!(w.showing.get(), Showing::Waiting(_)))
+}
+
 /// The window of root view `root` as a root node id.
 fn window_id(surface: &Surface, root: &NshView) -> NodeId {
     if root.ns() == surface.root.ns() {
@@ -1257,6 +1265,9 @@ fn apply(
     if let Some(shadow) = a.shadow {
         window.setHasShadow(shadow);
     }
+    if let Some(capture) = a.capture {
+        window.setSharingType(sharing_type(capture));
+    }
     if a.transparent.is_some() || a.backdrop.is_some() {
         let transparent = a.transparent.unwrap_or(held.transparent.get());
         let backdrop = match a.backdrop {
@@ -1271,6 +1282,17 @@ fn apply(
     }
     if let Some(progress) = a.progress {
         dock::set(surface.key(), id, progress);
+    }
+}
+
+/// The sharing type of a window that does (`capture`) or does not show in
+/// screen captures and recordings: `.none` leaves it out of what other
+/// processes read of the screen (screenshots, recordings, screen sharing).
+fn sharing_type(capture: bool) -> NSWindowSharingType {
+    if capture {
+        NSWindowSharingType::ReadOnly
+    } else {
+        NSWindowSharingType::None
     }
 }
 
@@ -4140,7 +4162,6 @@ define_class!(
             let Some(surface) = Surface::with_key(key) else {
                 return;
             };
-            crate::input::window_resigned_key(&surface, id);
             let Some(blur) = pending_blur(&surface, id) else {
                 return;
             };

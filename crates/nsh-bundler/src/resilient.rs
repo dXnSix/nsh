@@ -220,7 +220,12 @@ fn extract_export_clause_item(
     }
     if let [Token::Ident(name)] = item {
         push_valid_ident(out, seen, name);
-    } else if let [Token::Ident(_local), Token::Ident("as"), Token::Ident(exported)] = item {
+    } else if let [
+        Token::Ident(_local),
+        Token::Ident("as"),
+        Token::Ident(exported),
+    ] = item
+    {
         push_valid_ident(out, seen, exported);
     }
 }
@@ -323,7 +328,11 @@ fn extract_import_clause_item<'a>(item: &[&Token<'a>]) -> Option<&'a str> {
     }
     match item {
         [Token::Ident(imported)] => Some(*imported),
-        [Token::Ident(imported), Token::Ident("as"), Token::Ident(_local)] => Some(*imported),
+        [
+            Token::Ident(imported),
+            Token::Ident("as"),
+            Token::Ident(_local),
+        ] => Some(*imported),
         _ => None,
     }
 }
@@ -377,11 +386,7 @@ fn build_error_stub(fn_name: &str, message: &str, names: &[String]) -> String {
 
 /// Encodes a deterministic virtual module ID for an unresolved import:
 /// `\0nsh-missing:<encoded_spec>|<encoded_importer>|<comma_names>`.
-pub(crate) fn encode_missing_module_id(
-    spec: &str,
-    importer_rel: &str,
-    names: &[String],
-) -> String {
+pub(crate) fn encode_missing_module_id(spec: &str, importer_rel: &str, names: &[String]) -> String {
     let enc_spec = percent_encode(spec);
     let enc_importer = percent_encode(importer_rel);
     let filtered: Vec<&str> = names
@@ -739,9 +744,11 @@ export function Broken() { return <View><Badge
             &["FutureBadge".into()],
         );
         assert!(missing_stub.contains("function __nshDesignMissingModule()"));
-        assert!(missing_stub.contains(
-            "[nsh-design-missing-module] ./FutureBadge (imported by src/Card.meta.tsx)"
-        ));
+        assert!(
+            missing_stub.contains(
+                "[nsh-design-missing-module] ./FutureBadge (imported by src/Card.meta.tsx)"
+            )
+        );
         assert!(missing_stub.contains("export default __nshDesignMissingModule;"));
         assert!(missing_stub.contains("export const FutureBadge = __nshDesignMissingModule;"));
     }

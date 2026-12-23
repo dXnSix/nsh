@@ -12,8 +12,7 @@ use syn::{
 
 use crate::{
     call_cx_param, camel, decl, docs, exported, is_unit, last_segment, module_cx, param_name,
-    param_ts,
-    result_ok, strip_args, sync_returns, system_param,
+    param_ts, result_ok, strip_args, sync_returns, system_param,
 };
 
 /// What `#[class(..)]` says.

@@ -82,11 +82,7 @@ impl Host for AttachedHost {
         self.attachment.step(self.id, step, timeout)
     }
 
-    fn step_outcome(
-        &self,
-        step: TestStep,
-        timeout: Duration,
-    ) -> nsh_dev::protocol::StepOutcome {
+    fn step_outcome(&self, step: TestStep, timeout: Duration) -> nsh_dev::protocol::StepOutcome {
         if matches!(step, TestStep::Quit) {
             return nsh_dev::protocol::StepOutcome::Done {
                 value: serde_json::Value::Null,

@@ -347,28 +347,40 @@ impl std::ops::DerefMut for Nodes {
     }
 }
 
+/// What a press passed on into an element takes
+/// ([`crate::element::ElementRef::press_at`]), with the point in it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum PressTarget {
+    /// A view that hears presses: it gets `onPress`.
+    Press(NodeId, Point<Points>),
+    /// An input: it takes the focus and the caret, as a pointer's press
+    /// on it would (#6965).
+    Input(NodeId, Point<Points>),
+}
+
+#[cfg(test)]
+impl PressTarget {
+    /// The view that takes the press.
+    pub(super) fn node(self) -> NodeId {
+        match self {
+            Self::Press(node, _) | Self::Input(node, _) => node,
+        }
+    }
+}
+
 impl<M: TextEngine> Core<M> {
     /// The view a pointer pressing at `page` (in the root view `id` is in)
     /// would press inside `id`, with the last layout: the innermost,
-    /// topmost one there that hears presses, and the point in it. `id`'s
-    /// own `pointerEvents` do not count: the component asking lies a hit
-    /// layer of its own over it.
-    pub(super) fn press_target(
-        &self,
-        id: NodeId,
-        page: Point<Points>,
-    ) -> Option<(NodeId, Point<Points>)> {
+    /// topmost one there that hears presses or is an input, and the point
+    /// in it. `id`'s own `pointerEvents` do not count: the component asking
+    /// lies a hit layer of its own over it.
+    pub(super) fn press_target(&self, id: NodeId, page: Point<Points>) -> Option<PressTarget> {
         let origin = self.measure(id)?.page;
         let key = self.key(id).ok()?;
         self.press_target_in(key, point(page.x - origin.x, page.y - origin.y), true)
     }
 
-    fn press_target_in(
-        &self,
-        key: Key,
-        p: Point<Points>,
-        top: bool,
-    ) -> Option<(NodeId, Point<Points>)> {
+    fn press_target_in(&self, key: Key, p: Point<Points>, top: bool) -> Option<PressTarget> {
         let hit = self.pointer_hit(key, p, top)?;
         if hit.children
             && let Some(found) = self.find_hit_child(key, hit.inner, |child| {
@@ -380,7 +392,19 @@ impl<M: TextEngine> Core<M> {
             return Some(found);
         }
         let node = &self.nodes[key as usize];
-        (hit.own && node.mounted_events().contains(crate::EventKind::Press)).then_some((node.id, p))
+        if !hit.own {
+            return None;
+        }
+        // One that takes no focus (disabled, `focusable={false}`) lets the
+        // press through to the views behind, as its own press would do nothing.
+        if node.kind == Kind::Input {
+            let focusable = node.props.as_ref().and_then(|p| p.focusable);
+            return (focusable != Some(false) && !self.disabled_in_tree(key))
+                .then_some(PressTarget::Input(node.id, p));
+        }
+        node.mounted_events()
+            .contains(crate::EventKind::Press)
+            .then_some(PressTarget::Press(node.id, p))
     }
 
     /// How a pointer at `p` (`key`'s coordinates) meets `key`: `None` when
@@ -878,10 +902,16 @@ impl<M: TextEngine> Core<M> {
                 self.hover_path_in(key, at, true, &mut path);
             }
             // The cursor the innermost view under the pointer sets, as a
-            // platform picks it (#4971).
+            // platform picks it (#4971); an input's own is the text cursor.
             let cursor = path
                 .iter()
-                .map(|&(k, _)| self.nodes[k as usize].view_style.cursor)
+                .map(|&(k, _)| {
+                    let node = &self.nodes[k as usize];
+                    match node.view_style.cursor {
+                        crate::Cursor::Auto if node.kind == Kind::Input => crate::Cursor::Text,
+                        cursor => cursor,
+                    }
+                })
                 .find(|&c| c != crate::Cursor::Auto)
                 .unwrap_or(crate::Cursor::Auto);
             answer.borrow_mut().deliver(cursor);
@@ -962,7 +992,8 @@ impl<M: TextEngine> Core<M> {
 
     /// The text of node `id` and the nodes inside it, in tree order
     /// ([`crate::element::ElementRef::text_content`]): what `display:
-    /// none` hides is left out; empty when it is not in the tree.
+    /// none` hides is left out, as is the hint a cut text shows itself in;
+    /// empty when it is not in the tree.
     pub(super) fn text_content(&self, id: NodeId) -> String {
         let mut text = String::new();
         let Ok(key) = self.key(id) else {
@@ -971,7 +1002,9 @@ impl<M: TextEngine> Core<M> {
         let mut stack = vec![key];
         while let Some(k) = stack.pop() {
             let node = &self.nodes[k as usize];
-            if node.layout.is_some_and(|l| self.layout.displays_none(l)) {
+            if node.layout.is_some_and(|l| self.layout.displays_none(l))
+                || self.is_cut_text_overlay(node.id)
+            {
                 continue;
             }
             #[cfg(feature = "inspect")]
@@ -1162,7 +1195,8 @@ impl<M: TextEngine> Core<M> {
             return None;
         }
         let info = self.layout.detailed_grid_info(layout_id)?;
-        let (column_sizes, column_gutters, column_edges) = tracks_from_positions(&info.columns.positions);
+        let (column_sizes, column_gutters, column_edges) =
+            tracks_from_positions(&info.columns.positions);
         let (row_sizes, row_gutters, row_edges) = tracks_from_positions(&info.rows.positions);
         let column_gap = column_gutters.first().copied().unwrap_or(Points(0.0));
         let row_gap = row_gutters.first().copied().unwrap_or(Points(0.0));
@@ -1725,7 +1759,10 @@ impl<M: TextEngine> Core<M> {
                 let f = c.frame;
                 let slop = c.hit_slop();
                 let (lx0, ly0) = (-slop.left.0, -slop.top.0);
-                let (lx1, ly1) = (f.size.width.0 + slop.right.0, f.size.height.0 + slop.bottom.0);
+                let (lx1, ly1) = (
+                    f.size.width.0 + slop.right.0,
+                    f.size.height.0 + slop.bottom.0,
+                );
                 let (mut bx0, mut by0, mut bx1, mut by1) = (lx0, ly0, lx1, ly1);
                 if let Some(e) = c.rare().overflow {
                     bx0 = bx0.min(e.origin.x.0);
@@ -1852,7 +1889,9 @@ fn unproject_point(m: &crate::Matrix, (rx, ry): (f64, f64)) -> Option<(f64, f64)
 /// Extracts resolved track sizes, inter-track gutters, and `positions.len() + 1`
 /// local edge coordinates (bisecting each gutter) directly from Taffy's
 /// border-box-relative `Line<f32>` track positions.
-fn tracks_from_positions(positions: &[taffy::Line<f32>]) -> (Vec<Points>, Vec<Points>, Vec<Points>) {
+fn tracks_from_positions(
+    positions: &[taffy::Line<f32>],
+) -> (Vec<Points>, Vec<Points>, Vec<Points>) {
     if positions.is_empty() {
         return (Vec::new(), Vec::new(), Vec::new());
     }
@@ -1948,7 +1987,7 @@ mod tests {
         let _ = c.commit();
         let ranked = c.nodes[c.key(2).unwrap() as usize].has_ranked_children();
         let at = point(px(10.0), px(10.0));
-        let (hit, _) = c.press_target(2, at).expect("a pressed view");
+        let hit = c.press_target(2, at).expect("a pressed view").node();
         (hit, ranked)
     }
 
@@ -2210,7 +2249,11 @@ mod tests {
     fn measure_transformed_and_negative_origin_hit_test_work_without_adorn_origin_hack() {
         let mut c = Core::new(ApproxTextEngine, size_pt(400.0, 300.0));
         // Outer clipped viewport (overflow: hidden) at (20, 20), 300x200.
-        c.apply(Op::Create { id: 2, tag: Tag::View }).unwrap();
+        c.apply(Op::Create {
+            id: 2,
+            tag: Tag::View,
+        })
+        .unwrap();
         c.apply(style_op(
             2,
             &[
@@ -2223,10 +2266,19 @@ mod tests {
             ],
         ))
         .unwrap();
-        c.apply(Op::Insert { parent: ROOT_ID, child: 2, before: None }).unwrap();
+        c.apply(Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        })
+        .unwrap();
 
         // Transformed adornment layer (translated by +100, +80).
-        c.apply(Op::Create { id: 4, tag: Tag::View }).unwrap();
+        c.apply(Op::Create {
+            id: 4,
+            tag: Tag::View,
+        })
+        .unwrap();
         c.apply(style_op(
             4,
             &[
@@ -2239,11 +2291,20 @@ mod tests {
             ],
         ))
         .unwrap();
-        c.apply(Op::Insert { parent: 2, child: 4, before: None }).unwrap();
+        c.apply(Op::Insert {
+            parent: 2,
+            child: 4,
+            before: None,
+        })
+        .unwrap();
 
         // Negative-origin adornment button at (-32, -56), 60x24.
         // Visual root coordinates: x = 20 + 100 - 32 = 88, y = 20 + 80 - 56 = 44.
-        c.apply(Op::Create { id: 6, tag: Tag::View }).unwrap();
+        c.apply(Op::Create {
+            id: 6,
+            tag: Tag::View,
+        })
+        .unwrap();
         c.apply(style_op(
             6,
             &[
@@ -2255,8 +2316,18 @@ mod tests {
             ],
         ))
         .unwrap();
-        c.apply(Op::Listen { id: 6, event: EventKind::Press, enabled: true }).unwrap();
-        c.apply(Op::Insert { parent: 4, child: 6, before: None }).unwrap();
+        c.apply(Op::Listen {
+            id: 6,
+            event: EventKind::Press,
+            enabled: true,
+        })
+        .unwrap();
+        c.apply(Op::Insert {
+            parent: 4,
+            child: 6,
+            before: None,
+        })
+        .unwrap();
 
         let _ = c.commit();
 
@@ -2270,20 +2341,34 @@ mod tests {
 
         // Pointer hit-test at visual position (100, 52) inside clipped viewport 2 hits node 6!
         let hit = c.press_target(2, point(px(100.0), px(52.0)));
-        assert_eq!(hit.map(|(id, _)| id), Some(6), "negative-origin transformed child must hit-test");
+        assert_eq!(
+            hit.map(super::PressTarget::node),
+            Some(6),
+            "negative-origin transformed child must hit-test"
+        );
         // Node 4's overflow rect must preserve negative origin (-32, -56) for adornment hit-testing.
         let overflow4 = c.nodes[c.key(4).unwrap() as usize]
             .rare()
             .overflow
             .expect("adornment layer overflow must be computed");
-        assert!(overflow4.origin.x.0 <= -32.0 + 0.5, "overflow4={overflow4:?}");
-        assert!(overflow4.origin.y.0 <= -56.0 + 0.5, "overflow4={overflow4:?}");
+        assert!(
+            overflow4.origin.x.0 <= -32.0 + 0.5,
+            "overflow4={overflow4:?}"
+        );
+        assert!(
+            overflow4.origin.y.0 <= -56.0 + 0.5,
+            "overflow4={overflow4:?}"
+        );
     }
 
     #[test]
     fn measure_grid_tracks_returns_computed_taffy_tracks_and_placements() {
         let mut c = Core::new(ApproxTextEngine, size_pt(320.0, 200.0));
-        c.apply(Op::Create { id: 2, tag: Tag::View }).unwrap();
+        c.apply(Op::Create {
+            id: 2,
+            tag: Tag::View,
+        })
+        .unwrap();
         c.apply(Op::SetProp {
             id: 2,
             prop: crate::Prop::Class(
@@ -2292,10 +2377,24 @@ mod tests {
             ),
         })
         .unwrap();
-        c.apply(Op::Insert { parent: ROOT_ID, child: 2, before: None }).unwrap();
+        c.apply(Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        })
+        .unwrap();
         for child_id in [4u32, 6, 8, 10] {
-            c.apply(Op::Create { id: child_id, tag: Tag::View }).unwrap();
-            c.apply(Op::Insert { parent: 2, child: child_id, before: None }).unwrap();
+            c.apply(Op::Create {
+                id: child_id,
+                tag: Tag::View,
+            })
+            .unwrap();
+            c.apply(Op::Insert {
+                parent: 2,
+                child: child_id,
+                before: None,
+            })
+            .unwrap();
         }
         let _ = c.commit();
 
@@ -2332,8 +2431,17 @@ mod tests {
         assert_eq!(c.tree_revision(), 0);
 
         // First-class Tag::Svg creates an SVG node with svg_current_color + Contain default.
-        c.apply(Op::Create { id: 2, tag: Tag::Svg }).unwrap();
-        c.apply(Op::Insert { parent: ROOT_ID, child: 2, before: None }).unwrap();
+        c.apply(Op::Create {
+            id: 2,
+            tag: Tag::Svg,
+        })
+        .unwrap();
+        c.apply(Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        })
+        .unwrap();
         let batch = c.commit().expect("first commit produces batch");
         assert_eq!(c.tree_revision(), 1);
         assert_eq!(last_rev.load(Ordering::SeqCst), 1);
@@ -2347,10 +2455,28 @@ mod tests {
         }
 
         // Stable clickCount across reactive subtree replacement (different NodeId at same spot).
-        c.apply(Op::Create { id: 4, tag: Tag::View }).unwrap();
-        c.apply(Op::Insert { parent: ROOT_ID, child: 4, before: None }).unwrap();
-        c.apply(Op::Create { id: 6, tag: Tag::View }).unwrap();
-        c.apply(Op::Insert { parent: ROOT_ID, child: 6, before: None }).unwrap();
+        c.apply(Op::Create {
+            id: 4,
+            tag: Tag::View,
+        })
+        .unwrap();
+        c.apply(Op::Insert {
+            parent: ROOT_ID,
+            child: 4,
+            before: None,
+        })
+        .unwrap();
+        c.apply(Op::Create {
+            id: 6,
+            tag: Tag::View,
+        })
+        .unwrap();
+        c.apply(Op::Insert {
+            parent: ROOT_ID,
+            child: 6,
+            before: None,
+        })
+        .unwrap();
         let _ = c.commit();
         assert_eq!(c.tree_revision(), 2);
 
@@ -2374,8 +2500,17 @@ mod tests {
         assert!(matches!(second, crate::EventPayload::Press(p) if p.clicks == 2));
 
         // Descendant stopPropagation suppresses strict ancestor for the same EventKind.
-        c.apply(Op::Create { id: 8, tag: Tag::View }).unwrap();
-        c.apply(Op::Insert { parent: 4, child: 8, before: None }).unwrap();
+        c.apply(Op::Create {
+            id: 8,
+            tag: Tag::View,
+        })
+        .unwrap();
+        c.apply(Op::Insert {
+            parent: 4,
+            child: 8,
+            before: None,
+        })
+        .unwrap();
         let _ = c.commit();
         c.note_propagation_stopped(8, EventKind::Press);
         assert!(c.is_suppressed_by_descendant_stop(4, EventKind::Press));
@@ -2392,7 +2527,11 @@ mod tests {
             crate::geometry::rect(120.0, 90.0, 640.0, 480.0),
         );
         open.options.initial_placement = Some(restored);
-        c.apply(Op::Create { id: 10, tag: Tag::Modal }).unwrap();
+        c.apply(Op::Create {
+            id: 10,
+            tag: Tag::Modal,
+        })
+        .unwrap();
         c.apply(Op::Insert {
             parent: ROOT_ID,
             child: 10,
@@ -2410,8 +2549,7 @@ mod tests {
         let opened_placement = win_batch.items.iter().find_map(|item| match item {
             crate::mount::MountItem::Command {
                 id: 10,
-                command:
-                    crate::Command::Desktop(box_cmd),
+                command: crate::Command::Desktop(box_cmd),
             } => match box_cmd.as_ref() {
                 crate::desktop::DesktopCommand::OpenWindow(o) => o.placement,
                 _ => None,
@@ -2624,7 +2762,7 @@ mod tests {
                     .or_else(|| {
                         let n = &c.nodes[scroll_key as usize];
                         (hit.own && n.mounted_events().contains(EventKind::Press))
-                            .then_some((n.id, p))
+                            .then_some(super::PressTarget::Press(n.id, p))
                     });
                 assert_eq!(got, expected, "mismatch at ({x}, {y})");
             }
@@ -2646,11 +2784,15 @@ mod tests {
         // child 500 loses to later plain sibling row 11 (111) while still
         // winning if row 11 has pointerEvents: none.
         assert_eq!(
-            c.press_target(2, point(px(220.0), px(65.0))).unwrap().0,
+            c.press_target(2, point(px(220.0), px(65.0)))
+                .unwrap()
+                .node(),
             2002
         );
         assert_eq!(
-            c.press_target(2, point(px(22.0), px(105.0))).unwrap().0,
+            c.press_target(2, point(px(22.0), px(105.0)))
+                .unwrap()
+                .node(),
             1005
         );
 
@@ -2662,7 +2804,9 @@ mod tests {
         .unwrap();
         let _ = c.commit();
         assert_eq!(
-            c.press_target(2, point(px(20.0), px(230.0))).unwrap().0,
+            c.press_target(2, point(px(20.0), px(230.0)))
+                .unwrap()
+                .node(),
             500
         );
         check_points(&c, &sample_points);
@@ -2699,7 +2843,9 @@ mod tests {
         .unwrap();
         let _ = c.commit();
         assert_eq!(
-            c.press_target(2, point(px(220.0), px(65.0))).unwrap().0,
+            c.press_target(2, point(px(220.0), px(65.0)))
+                .unwrap()
+                .node(),
             2003
         );
         check_points(&c, &sample_points);
@@ -2736,7 +2882,9 @@ mod tests {
         let _ = c.commit();
         // Highest zIndex is 5 (at i = 4, 9, ..., 39); last of those is 3039.
         assert_eq!(
-            c.press_target(2, point(px(310.0), px(110.0))).unwrap().0,
+            c.press_target(2, point(px(310.0), px(110.0)))
+                .unwrap()
+                .node(),
             3039
         );
 
@@ -2751,7 +2899,9 @@ mod tests {
             .ranked_ordered = false;
         c.hit_epoch += 1;
         assert_eq!(
-            c.press_target(2, point(px(310.0), px(110.0))).unwrap().0,
+            c.press_target(2, point(px(310.0), px(110.0)))
+                .unwrap()
+                .node(),
             3039
         );
         check_points(&c, &sample_points);

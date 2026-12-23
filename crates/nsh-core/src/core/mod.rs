@@ -5,6 +5,7 @@ mod commit;
 mod components;
 mod config;
 mod cull;
+mod cut_text;
 mod directional;
 mod drag;
 mod edge_pin;
@@ -27,6 +28,7 @@ mod list;
 mod list_motion;
 mod lists;
 mod measure;
+use measure::PressTarget;
 mod mount;
 mod nodes;
 mod order;
@@ -77,6 +79,8 @@ use std::{cmp::Reverse, collections::BinaryHeap, rc::Rc, sync::Arc};
 use taffy::{AvailableSpace, NodeId as LayoutId, Overflow, Position};
 
 #[doc(hidden)]
+pub use self::apply::{PropRuns, TakenOps};
+#[doc(hidden)]
 pub use self::components::set_part_requester;
 use self::{
     layout_tree::LayoutTree,
@@ -121,6 +125,7 @@ type ZeroAdvanceKey = (
     bool,
     crate::style::FontVariant,
     crate::style::FontFeatureSettings,
+    crate::style::FontVariationSettings,
 );
 
 /// A font file registered while the WOFF decoder loads
@@ -238,6 +243,10 @@ struct RootState {
     /// `ios={{ zoomTransition }}` (screens): the shared element key the
     /// page zooms from; [`ScreenConfig::zoom_source`] is resolved from it.
     zoom_transition: Option<std::sync::Arc<str>>,
+    /// The keys of the heroes on the page when its links were last looked
+    /// for (`animation="shared"` screens): a view of one of them changing
+    /// makes it look again ([`Core::hero_keys_changed`]).
+    hero_names: Vec<std::sync::Arc<str>>,
     /// Modal options (modals).
     modal: ModalConfig,
     /// `autoFocus={false}` (modals): opening it focuses no control in it
@@ -681,6 +690,14 @@ struct ShaderNode {
     /// (`None` before the first: it starts no transition).
     value: Option<crate::shader::TransitionKey>,
     shown: Option<crate::shader::TransitionKey>,
+    /// The run the platform shows, if it may still go: the value it left,
+    /// when it started and for how long. A change back to that value turns
+    /// the run around (`MountItem::ShaderTransition::reverse`).
+    run: Option<(
+        crate::shader::TransitionKey,
+        crate::time::Instant,
+        std::time::Duration,
+    )>,
     /// `duration` in milliseconds (transitions).
     duration: Option<f32>,
     /// `fallback` (transitions).
@@ -1316,7 +1333,8 @@ impl Node {
         {
             events.set(EventKind::PressOutside, false);
         }
-        if self.overlay_watched != 0 || self.drag_source {
+        // A text that can be cut only hears the pointer.
+        if self.overlay_watched & !overlay::watch::CUT != 0 || self.drag_source {
             events.set(EventKind::Touch, true);
         }
         // The core raises a drag's events itself (`drag.rs`).
@@ -1332,7 +1350,7 @@ impl Node {
             }
         }
         // A disabled view still shows its hint, as the desktops' do.
-        if self.overlay_watched & overlay::watch::HINT != 0 {
+        if self.overlay_watched & (overlay::watch::HINT | overlay::watch::CUT) != 0 {
             events.set(EventKind::MouseEnter, true);
             events.set(EventKind::MouseLeave, true);
         }
@@ -1613,6 +1631,11 @@ struct TextContext<P> {
     /// Last final layout sent to the platform and the content box it was
     /// made for (where in the view the text goes).
     laid_out: Option<LaidText>,
+    /// The content box of its view when [`Core::flush_text`] last placed it:
+    /// another one in the same frame (its padding or border changed) places
+    /// it again ([`Core::emit_frames_in`]). [`LaidText::content`] is where
+    /// its lines went, which can differ (`align-middle`, `text-nowrap`).
+    content_box: Bounds<Points>,
     /// The width of the content box its attachments are laid out in (that
     /// of its last final layout, [`Core::fit_attachments`]); `None` until
     /// it has one, when they take their max-content width.
@@ -1773,6 +1796,7 @@ impl<P> TextContext<P> {
             cache: None,
             baseline: None,
             laid_out: None,
+            content_box: Bounds::default(),
             attachment_width: None,
             metadata_changed: false,
             pretty: None,
@@ -1802,6 +1826,7 @@ impl<P> TextContext<P> {
             deferred: self.deferred,
             estimated_at: self.estimated_at,
             laid_out: None,
+            content_box: Bounds::default(),
             attachment_width: self.attachment_width,
             metadata_changed: false,
             pretty: self.pretty.as_ref().map(|_| Box::new(Pretty::new())),
@@ -2313,7 +2338,10 @@ pub struct Core<M: TextEngine> {
     /// Attached input accessories by `nativeID`.
     accessories: rustc_hash::FxHashMap<Box<str>, NodeId>,
     /// Height of the native header bar of screens: normal and large title.
-    header_heights: (Points, Points),
+    header_heights: std::cell::Cell<(Points, Points)>,
+    /// Measures `header_heights` the first time a layout reads them
+    /// ([`Core::__set_header_heights_source`]); taken by that read.
+    header_heights_source: std::cell::RefCell<Option<crate::HeaderHeightsSource>>,
     /// Natural sizes of the platform's controls.
     /// The surface's safe-area insets (stacks at the top extend their
     /// headers under the status bar).
@@ -2345,8 +2373,11 @@ pub struct Core<M: TextEngine> {
     /// Lists whose laid-out content size changed and need an
     /// `onContentSizeChange` check at the end of the commit (reused buffer).
     list_content_changed: Vec<NodeId>,
-    /// Reused buffer of `(item index, cell)` for list updates.
-    cells_scratch: Vec<(u32, Key)>,
+    /// Inputs whose text or composition changed without triggering a relayout
+    /// and need an `onContentSizeChange` check in this commit (reused buffer).
+    input_content_changed: Vec<NodeId>,
+    /// Cell geometry by recycling slot, reused within one list update.
+    cells_scratch: Vec<Option<lists::CellGeometry>>,
     /// The list cells whose content waits for the app's render functions
     /// this round (sorted; [`Core::cells_awaiting_renders`]): not measured.
     awaiting_renders: Vec<Key>,
@@ -2461,6 +2492,9 @@ pub struct Core<M: TextEngine> {
     /// between them, is one change of `focus-within`, not a leave and a
     /// new enter.
     blur_held: bool,
+    /// The view the core blurred as it left the window, until it takes the
+    /// focus again (`classes::blur_detached_focus`).
+    blur_told: Option<NodeId>,
     /// The chain changed since the focus watches last looked
     /// (`ElementRef::on_focus_in`).
     focus_within_changed: bool,
@@ -2560,6 +2594,9 @@ pub struct Core<M: TextEngine> {
     /// between calls for its capacity.
     inheriting: Vec<(Key, Rc<Inherited>)>,
     queue: Vec<Key>,
+    /// Texts changed in this flush whose boxes may resize, with the width
+    /// each was last measured in (`Core::remeasure_changed_texts`).
+    remeasure: Vec<(LayoutId, Option<Option<f32>>)>,
     /// Parents whose children moved, each once: their children's positions
     /// are looked at before the next flush (`classes.rs` `flush_positions`),
     /// once however many joined or left.
@@ -2587,6 +2624,11 @@ pub struct Core<M: TextEngine> {
     /// or dev overrides so class rule matching is reused before inline/override application.
     resolved_base_styles:
         crate::lru::LruCache<classes::ResolvedKey, std::rc::Rc<classes::ResolvedBaseStyle>>,
+    /// Set while a binding's new style is applied (`Patch::Style`): its
+    /// values change with every write (a position each frame), so they are
+    /// resolved without entering [`Self::resolved_styles`] or the lowered
+    /// style cache, which they would only churn.
+    restyling_bound: bool,
     /// Tests resolve every class style afresh, to compare with the cache.
     #[cfg(test)]
     resolve_uncached: bool,

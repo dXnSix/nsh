@@ -41,7 +41,8 @@ use objc2_ui_kit::{
     UIFontWeightThin, UIFontWeightUltraLight,
 };
 
-/// Identifies a font: size bits, weight, family, italic, OpenType features.
+/// Identifies a font: size bits, weight, family, italic, OpenType features,
+/// variable font axes.
 type FontKey = (
     u32,
     u16,
@@ -49,6 +50,7 @@ type FontKey = (
     bool,
     u8,
     nsh_core::FontFeatureSettings,
+    nsh_core::FontVariationSettings,
 );
 
 /// Caches fonts, two generations of 64 ([`Generations`]): an app animating
@@ -69,6 +71,7 @@ impl FontCache {
             style.italic,
             style.font_variant.0,
             style.font_feature_settings,
+            style.font_variation_settings,
         )
     }
 
@@ -1620,38 +1623,38 @@ fn prepare_options(
             } else {
                 (None, false)
             };
-            let trim_insets =
-                if options.text_box_trim.trims_start() || options.text_box_trim.trims_end() {
-                    let (normal_up, normal_down) = if lh > 0.0 {
-                        let up = strut_up.unwrap_or(ascent);
-                        (up, (lh - up).max(0.0))
-                    } else {
-                        (ascent, descent + leading)
-                    };
-                    let trim_top = if options.text_box_trim.trims_start() {
-                        let over = options
-                            .text_box_edge
-                            .over(
-                                Points(ascent as f32),
-                                Points(cap as f32),
-                                Points(x_height as f32),
-                            )
-                            .0 as CGFloat;
-                        (normal_up - over).max(0.0)
-                    } else {
-                        0.0
-                    };
-                    let trim_bottom = if options.text_box_trim.trims_end() {
-                        let under =
-                            options.text_box_edge.under(Points(descent as f32)).0 as CGFloat;
-                        (normal_down - under).max(0.0)
-                    } else {
-                        0.0
-                    };
-                    (trim_top, trim_bottom)
+            let trim_insets = if options.text_box_trim.trims_start()
+                || options.text_box_trim.trims_end()
+            {
+                let (normal_up, normal_down) = if lh > 0.0 {
+                    let up = strut_up.unwrap_or(ascent);
+                    (up, (lh - up).max(0.0))
                 } else {
-                    (0.0, 0.0)
+                    (ascent, descent + leading)
                 };
+                let trim_top = if options.text_box_trim.trims_start() {
+                    let over = options
+                        .text_box_edge
+                        .over(
+                            Points(ascent as f32),
+                            Points(cap as f32),
+                            Points(x_height as f32),
+                        )
+                        .0 as CGFloat;
+                    (normal_up - over).max(0.0)
+                } else {
+                    0.0
+                };
+                let trim_bottom = if options.text_box_trim.trims_end() {
+                    let under = options.text_box_edge.under(Points(descent as f32)).0 as CGFloat;
+                    (normal_down - under).max(0.0)
+                } else {
+                    0.0
+                };
+                (trim_top, trim_bottom)
+            } else {
+                (0.0, 0.0)
+            };
             (strut_up, near, trim_insets)
         } else {
             (None, false, (0.0, 0.0))
@@ -2392,6 +2395,44 @@ pub(crate) fn draw_backgrounds(
 #[cfg(test)]
 mod hit_regressions {
     use super::*;
+
+    /// Adwaita Sans (OFL), subset to H with the wght and opsz axes.
+    #[test]
+    fn font_variations_change_measured_width_and_cache_key() {
+        let engine = CoreTextEngine::default();
+        engine
+            .register_font(include_bytes!(
+                "../../nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf"
+            ))
+            .unwrap();
+        let width = |axes, font_weight| {
+            let mut text = AttributedText::default();
+            text.push(
+                "HHHHHHHH",
+                ResolvedTextStyle {
+                    font_family: Some(nsh_core::FontFamily::new("Adwaita Sans")),
+                    font_size: Points(40.0),
+                    font_weight,
+                    font_variation_settings: nsh_core::FontVariationSettings::parse(axes).unwrap(),
+                    ..Default::default()
+                },
+            );
+            engine.measure(&engine.prepare(&text), None).width.0
+        };
+        let normal = width("normal", 400);
+        // Both ends of the axis: the platform may pick one by the font size.
+        let small = width("'opsz' 14", 400);
+        let display = width("'opsz' 32", 400);
+        assert!((display - small).abs() > 1.0, "{display} {small}");
+        // The weight stays, and a `wght` axis wins over it, as in CSS.
+        let bold = width("normal", 900);
+        assert!((bold - normal).abs() > 1.0, "{bold} {normal}");
+        assert!((width("'opsz' 32", 900) - display).abs() > 1.0);
+        assert_eq!(width("'wght' 900", 400), bold);
+        // Out of range is the nearest end; an axis the font lacks is ignored.
+        assert_eq!(width("'opsz' 1000, 'GRAD' 150", 400), display);
+        assert_eq!(width("normal", 400), normal);
+    }
 
     #[test]
     fn font_features_change_measured_width_and_cache_key() {

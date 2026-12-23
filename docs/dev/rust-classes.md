@@ -222,8 +222,16 @@ For that, two choices of the first version change:
   gives sorted keys, except that JS always lists integer-like keys (`"2"`, `"10"`) first in numeric order.
   `Vec<u8>` is bytes: a `Uint8Array` (a `Buffer` too), copied in the call (`u8` is no `JsValue`, so it never
   overlaps the arrays); `SystemTime` is a `Date`. `#[prop(exact)]` on a `JsObject` struct refuses other own keys
-  (options, where a typo must not pass), and `#[prop(skip_none)]` on an `Option` field leaves it out when `None`
-  rather than `null` (`process`' exit `error`).
+  (options, where a typo must not pass), `#[prop(tag = "…")]` on a `JsObject` enum derives an internally tagged
+  union (and adding `content = "…"` derives an adjacently tagged union supporting unit, newtype, tuple and nested
+  named-field variants; named-field variants always require the `content` object key even if all inner fields are
+  optional), `#[prop(rename = "…")]` on a `JsObject` or `PropEnum` sets its exported TypeScript type name (the
+  name must be unique across the declarations), `#[prop(ts = "…")]` on a `JsObject` field overrides only its
+  emitted TypeScript type (skipping `ts_type` for that field, so any nested `JsObject` referenced only through it
+  must still be declared elsewhere), `#[prop(skip_none)]` on an `Option` field leaves it out when `None` rather
+  than `null` (`process`' exit `error`), and `#[prop(nullable)]` on an `Option` field emits a required nullable
+  TypeScript property (`field: T | null`) instead of an optional one (`from_js` still treats a missing key as
+  `None`, so this narrows only the `.d.ts` type).
 - **Interfaces**: `#[class(interface)]` on the struct makes a class whose objects come from members only: its
   module exports no value of it and TypeScript declares an `interface` (`fs/promises`' `Stats`); it has no
   constructor or statics. Its getters are read once when its object is made, as own enumerable data properties
@@ -303,7 +311,7 @@ For that, two choices of the first version change:
   `show_appearance_set_in_call`): `colorScheme()` and what read it follow, an error of theirs is the call's, as
   `setColorScheme` behaves. From a task or a component (the executor's `Action::Appearance`), the engine compares the
   core's with the one it last gave JS after each commit (`State::js_appearance`) and hands a new one over
-  (`Host::set_appearance`, no op back; the web player's `changedAppearance`), as it hands new tokens; what read it
+  (`Host::set_appearance`, no op back; the web player's `setAppearance`), as it hands new tokens; what read it
   runs in the next round. In the web player a call's write shows that way too, after the turn.
 - **The VM's own state**: `sys.locals.get::<T: Local>()` is one `T` per VM, made on first use and closed
   (`Local::close`) when the VM goes, before its callbacks are released (`process`'s children).

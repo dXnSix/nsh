@@ -104,14 +104,6 @@ export function createEnvironment(reactive, invoke, dom) {
     dom.rootProp("appearance", scheme);
     fields.colorScheme.set(scheme === "system" ? systemScheme : scheme);
   };
-  // The appearance Rust set (`set_color_scheme`), which the engine's core
-  // already shows (`Host::set_appearance`): `colorScheme()` follows it as
-  // it follows `setColorScheme`, and nothing goes back.
-  const changedAppearance = scheme => {
-    if (!["light", "dark", "system"].includes(scheme) || scheme === appearance) return;
-    appearance = scheme;
-    fields.colorScheme.set(scheme === "system" ? systemScheme : scheme);
-  };
   // nsh-js's `setFontScale` (`env.rs`), checked as the f32 the core keeps:
   // shown at once; the engine keeps it over what it reports, and reports
   // the system's again for "system".
@@ -265,8 +257,13 @@ export function createEnvironment(reactive, invoke, dom) {
     },
     // The engine's new tokens (`Host::set_tokens`): what read them follows.
     changedTokens,
-    changedAppearance,
     setInputModality(modality) { if (reactive.untracked(inputModality) !== modality) inputModality.set(modality); },
+    setAppearance(scheme) {
+      if (!["light", "dark", "system"].includes(scheme) || appearance === scheme) return;
+      appearance = scheme;
+      const next = scheme === "system" ? systemScheme : scheme;
+      if (reactive.untracked(fields.colorScheme) !== next) fields.colorScheme.set(next);
+    },
     // `setLocale`'s language, shown at once; the engine's next environment
     // carries it too.
     showLocale(tag) {

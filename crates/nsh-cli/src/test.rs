@@ -117,7 +117,9 @@ pub(crate) fn test(
     match mode {
         Some(TestMode::Headless) => {
             if target.is_some() {
-                bail!("--mode headless runs in-process without --target; use --mode offscreen with --target");
+                bail!(
+                    "--mode headless runs in-process without --target; use --mode offscreen with --target"
+                );
             }
             headless = false;
             foreground = false;
@@ -372,8 +374,7 @@ pub(crate) fn test(
                 .map(|target| {
                     crate::test_host::starter(
                         target, browser, &work_dir, fps, device, display, foreground, idiom,
-                        headless,
-                        release,
+                        headless, release,
                     )
                 })
                 .transpose()?;
@@ -541,6 +542,21 @@ pub(crate) fn test(
     })
 }
 
+fn file_scope(
+    file: &Path,
+    filters: &[String],
+    only_tests: &HashMap<PathBuf, Vec<String>>,
+    bailed: bool,
+) -> failed::RunScope {
+    if bailed || !filters.is_empty() {
+        return failed::RunScope::Partial;
+    }
+    match only_tests.get(file) {
+        Some(names) if !names.is_empty() => failed::RunScope::Selected(names.clone()),
+        _ => failed::RunScope::WholeFile,
+    }
+}
+
 /// Runs the test files `files` as `run` says, `jobs` at a time, showing
 /// each one's results as it ends: in order, a file's once those before it
 /// were shown.
@@ -572,11 +588,16 @@ fn run_files(
             if ui::stop_requested() {
                 break;
             }
-            if let Err(e) = ran {
-                if let Some(counter) = &bail {
-                    counter.record_failure();
+            match ran {
+                Ok(_) => {
+                    tally.finish_file(file, file_scope(file, &run.filters, only_tests, bailed()));
                 }
-                tally.failed_file(file, &shown, &e);
+                Err(e) => {
+                    if let Some(counter) = &bail {
+                        counter.record_failure();
+                    }
+                    tally.failed_file(file, &shown, &e);
+                }
             }
         }
         return;
@@ -606,7 +627,8 @@ fn run_files(
                     {
                         counter.record_failure();
                     }
-                    if done.send((n, ran)).is_err() {
+                    let was_bailed = bailed();
+                    if done.send((n, ran, was_bailed)).is_err() {
                         break;
                     }
                 }
@@ -615,15 +637,21 @@ fn run_files(
         drop(done);
         let mut waiting = HashMap::new();
         let mut shown_up_to = 0;
-        for (n, ran) in ended {
-            waiting.insert(n, ran);
-            while let Some(ran) = waiting.remove(&shown_up_to) {
+        for (n, ran, was_bailed) in ended {
+            waiting.insert(n, (ran, was_bailed));
+            while let Some((ran, was_bailed)) = waiting.remove(&shown_up_to) {
                 let file = &files[shown_up_to];
                 let shown = shown(file);
                 match ran {
-                    Ok(results) => results
-                        .iter()
-                        .for_each(|r| tally.show_file(file, &shown, r)),
+                    Ok(results) => {
+                        results
+                            .iter()
+                            .for_each(|r| tally.show_file(file, &shown, r));
+                        tally.finish_file(
+                            file,
+                            file_scope(file, &run.filters, only_tests, was_bailed),
+                        );
+                    }
                     Err(e) => tally.failed_file(file, &shown, &e),
                 }
                 shown_up_to += 1;
@@ -633,13 +661,16 @@ fn run_files(
         // beyond a skipped index in order.
         let mut remaining: Vec<_> = waiting.into_iter().collect();
         remaining.sort_by_key(|(n, _)| *n);
-        for (n, ran) in remaining {
+        for (n, (ran, was_bailed)) in remaining {
             let file = &files[n];
             let shown = shown(file);
             match ran {
-                Ok(results) => results
-                    .iter()
-                    .for_each(|r| tally.show_file(file, &shown, r)),
+                Ok(results) => {
+                    results
+                        .iter()
+                        .for_each(|r| tally.show_file(file, &shown, r));
+                    tally.finish_file(file, file_scope(file, &run.filters, only_tests, was_bailed));
+                }
                 Err(e) => tally.failed_file(file, &shown, &e),
             }
         }
@@ -658,9 +689,9 @@ struct Tally {
     /// The files shown, in order, with their results, or why one could not
     /// run.
     files: Vec<(String, Vec<TestResult>, Option<String>)>,
-    /// Real test files that ran in this invocation (canonical path, results,
-    /// file-level error), used to update `.nsh/test/last-failed.json`.
-    ran_files: Vec<(PathBuf, Vec<TestResult>, Option<String>)>,
+    /// Real test files that ran in this invocation, used to update
+    /// `.nsh/test/last-failed.json`.
+    ran_files: Vec<failed::RanFile>,
     coverage: Option<Coverage>,
 }
 
@@ -687,7 +718,17 @@ impl Tally {
     /// records it for `.nsh/test/last-failed.json`.
     fn show_file(&mut self, path: &Path, shown: &str, result: &TestResult) {
         self.show(shown, result);
-        self.ran_file(path).1.push(result.clone());
+        self.ran_file(path).results.push(result.clone());
+    }
+
+    /// Marks `path` as having completed execution with `scope`, even if zero
+    /// tests matched, so stale failures in `.nsh/test/last-failed.json` can be
+    /// pruned when the file ran without filters or bail.
+    fn finish_file(&mut self, path: &Path, scope: failed::RunScope) {
+        let entry = self.ran_file(path);
+        if entry.file_error.is_none() {
+            entry.scope = scope;
+        }
     }
 
     /// Counts how a test of the file shown as `file` ended, without showing
@@ -719,7 +760,7 @@ impl Tally {
     /// Records a file-level failure for `path` (displayed as `shown`).
     fn failed_file(&mut self, path: &Path, shown: &str, message: &str) {
         self.failed(shown, message);
-        self.ran_file(path).2 = Some(message.to_owned());
+        self.ran_file(path).file_error = Some(message.to_owned());
     }
 
     fn file(&mut self, file: &str) -> &mut (String, Vec<TestResult>, Option<String>) {
@@ -733,11 +774,16 @@ impl Tally {
         &mut self.files[at]
     }
 
-    fn ran_file(&mut self, path: &Path) -> &mut (PathBuf, Vec<TestResult>, Option<String>) {
-        let at = match self.ran_files.iter().position(|(f, ..)| f == path) {
+    fn ran_file(&mut self, path: &Path) -> &mut failed::RanFile {
+        let at = match self.ran_files.iter().position(|f| f.path == path) {
             Some(at) => at,
             None => {
-                self.ran_files.push((path.to_path_buf(), Vec::new(), None));
+                self.ran_files.push(failed::RanFile {
+                    path: path.to_path_buf(),
+                    results: Vec::new(),
+                    file_error: None,
+                    scope: failed::RunScope::Partial,
+                });
                 self.ran_files.len() - 1
             }
         };
@@ -944,7 +990,8 @@ fn in_runners(
     // share its build directory.
     let builds = std::sync::atomic::AtomicUsize::new(0);
     if jobs <= 1 || request.files.len() <= 1 {
-        return in_runner(
+        let failed_before = tally.failed;
+        let ran = in_runner(
             &runner,
             request,
             build_dir.path(),
@@ -955,6 +1002,20 @@ fn in_runners(
                 said.show(shown, tally);
             },
         );
+        if ran.is_ok() {
+            let was_bailed = request
+                .bail
+                .is_some_and(|limit| tally.failed.saturating_sub(failed_before) >= limit);
+            if !was_bailed {
+                for file in &request.files {
+                    tally.finish_file(
+                        file,
+                        file_scope(file, &request.filters, &request.only_tests, false),
+                    );
+                }
+            }
+        }
+        return ran;
     }
     let files = &request.files;
     let next = AtomicUsize::new(0);
@@ -1009,7 +1070,8 @@ fn in_runners(
                             said.push(s);
                         },
                     );
-                    if done.send((n, said, ran)).is_err() {
+                    let was_bailed = bailed();
+                    if done.send((n, said, ran, was_bailed)).is_err() {
                         break;
                     }
                 }
@@ -1018,22 +1080,34 @@ fn in_runners(
         drop(done);
         let mut waiting = HashMap::new();
         let mut shown_up_to = 0;
-        for (n, said, ran) in ended {
-            waiting.insert(n, (said, ran));
-            while let Some((said, ran)) = waiting.remove(&shown_up_to) {
+        for (n, said, ran, was_bailed) in ended {
+            waiting.insert(n, (said, ran, was_bailed));
+            while let Some((said, ran, was_bailed)) = waiting.remove(&shown_up_to) {
+                let file = &files[shown_up_to];
                 said.into_iter().for_each(|s| s.show(shown, tally));
                 if let Err(e) = ran {
                     failure.get_or_insert(e);
+                } else {
+                    tally.finish_file(
+                        file,
+                        file_scope(file, &request.filters, &request.only_tests, was_bailed),
+                    );
                 }
                 shown_up_to += 1;
             }
         }
         let mut remaining: Vec<_> = waiting.into_iter().collect();
         remaining.sort_by_key(|(n, _)| *n);
-        for (_, (said, ran)) in remaining {
+        for (n, (said, ran, was_bailed)) in remaining {
+            let file = &files[n];
             said.into_iter().for_each(|s| s.show(shown, tally));
             if let Err(e) = ran {
                 failure.get_or_insert(e);
+            } else {
+                tally.finish_file(
+                    file,
+                    file_scope(file, &request.filters, &request.only_tests, was_bailed),
+                );
             }
         }
     });
@@ -1388,8 +1462,9 @@ fn cargo_test_command(krate: &AppCrate, filters: &[String], release: bool) -> Co
     if release {
         cmd.arg("--release");
     }
-    for filter in filters {
-        cmd.arg(filter);
+    if !filters.is_empty() {
+        cmd.arg("--");
+        cmd.args(filters);
     }
     cmd
 }
@@ -2126,12 +2201,56 @@ test src/lib.rs - App (line 3) ... ok
                 .collect()
         };
         assert!(!args(&[], false).iter().any(|a| a == "--release"));
+        assert!(!args(&[], false).iter().any(|a| a == "--"));
         assert!(args(&[], true).iter().any(|a| a == "--release"));
         let filtered = args(&["adds", "removes"], true);
         let release_at = filtered.iter().position(|a| a == "--release").unwrap();
+        let sep_at = filtered.iter().position(|a| a == "--").unwrap();
         let adds_at = filtered.iter().position(|a| a == "adds").unwrap();
         let removes_at = filtered.iter().position(|a| a == "removes").unwrap();
-        assert!(release_at < adds_at && adds_at < removes_at, "{filtered:?}");
+        assert!(
+            release_at < sep_at && sep_at < adds_at && adds_at < removes_at,
+            "{filtered:?}"
+        );
+    }
+
+    #[test]
+    fn cargo_test_command_runs_multiple_filters() {
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-cargo-test-multi-filter-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"multi-filter-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "#[cfg(test)]\nmod tests {\n\
+             #[test] fn adds() { assert_eq!(1 + 1, 2); }\n\
+             #[test] fn removes() { assert_eq!(2 - 1, 1); }\n\
+             #[test] fn skipped() { assert_eq!(0, 0); }\n\
+             }\n",
+        )
+        .unwrap();
+        let krate = AppCrate::new("multi-filter-demo".into(), dir.clone());
+        let filters = vec!["adds".to_owned(), "removes".to_owned()];
+        let output = cargo_test_command(&krate, &filters, false)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "cargo test with multiple filters failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(stdout.contains("test tests::adds ... ok"), "{stdout}");
+        assert!(stdout.contains("test tests::removes ... ok"), "{stdout}");
+        assert!(!stdout.contains("test tests::skipped"), "{stdout}");
     }
 
     #[test]
@@ -2730,6 +2849,257 @@ test("axb", () => { throw new Error("should not match literal a.b"); });
         assert!(xml.contains("/settings/save"), "{xml}");
         assert!(xml.contains("a.b"), "{xml}");
         assert!(!xml.contains("axb"), "{xml}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn last_failed_prunes_renamed_and_removed_tests_without_dropping_filtered_or_bailed() {
+        let root = std::env::temp_dir().join(format!("nsh-test-stale-lf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("nsh.json"), "{}").unwrap();
+        let entry = root.join("App.tsx");
+        std::fs::write(&entry, "export {};\n").unwrap();
+        let root = dunce::canonicalize(&root).unwrap();
+        let entry = root.join("App.tsx");
+        let file = root.join("Stale.test.ts");
+        let work_dir = root.join(".nsh/test");
+
+        let run_case = |filters: Vec<String>, only_failed: bool, bail: Option<usize>| {
+            test(
+                std::slice::from_ref(&file),
+                &entry,
+                filters,
+                only_failed,
+                bail.and_then(std::num::NonZeroUsize::new),
+                0,
+                None,
+                false,
+                false,
+                false,
+                false,
+                Reporter::Default,
+                None,
+                std::num::NonZeroUsize::new(1),
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+                false,
+                false,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        // 1. Renaming a previously failing test and rerunning the file clears
+        // the stale failure name and removes last-failed.json.
+        std::fs::write(
+            &file,
+            r#"import { test } from "nsh/test";
+test("passes", () => {});
+test("old name", () => { throw new Error("boom"); });
+"#,
+        )
+        .unwrap();
+        assert_eq!(run_case(Vec::new(), false, None), ExitCode::FAILURE);
+        let loaded = failed::load(&work_dir, &root).unwrap().unwrap();
+        assert_eq!(loaded.get(&file), Some(&vec!["old name".to_owned()]));
+
+        std::fs::write(
+            &file,
+            r#"import { test } from "nsh/test";
+test("passes", () => {});
+test("new name", () => {});
+"#,
+        )
+        .unwrap();
+        assert_eq!(run_case(Vec::new(), false, None), ExitCode::SUCCESS);
+        assert_eq!(failed::load(&work_dir, &root).unwrap(), None);
+        assert!(!failed::state_path(&work_dir).exists());
+
+        // 2. Removing a failing test and running `--only-failed` also prunes
+        // the vanished name even though 0 tests matched in the file.
+        std::fs::write(
+            &file,
+            r#"import { test } from "nsh/test";
+test("passes", () => {});
+test("vanished", () => { throw new Error("boom"); });
+"#,
+        )
+        .unwrap();
+        assert_eq!(run_case(Vec::new(), false, None), ExitCode::FAILURE);
+        assert!(failed::state_path(&work_dir).is_file());
+
+        std::fs::write(
+            &file,
+            r#"import { test } from "nsh/test";
+test("passes", () => {});
+"#,
+        )
+        .unwrap();
+        assert_eq!(run_case(Vec::new(), true, None), ExitCode::SUCCESS);
+        assert_eq!(failed::load(&work_dir, &root).unwrap(), None);
+        assert!(!failed::state_path(&work_dir).exists());
+
+        // 3. Clearing all tests from a file and rerunning prunes its stale failure.
+        std::fs::write(
+            &file,
+            r#"import { test } from "nsh/test";
+test("solo", () => { throw new Error("boom"); });
+"#,
+        )
+        .unwrap();
+        assert_eq!(run_case(Vec::new(), false, None), ExitCode::FAILURE);
+        assert!(failed::state_path(&work_dir).is_file());
+
+        std::fs::write(&file, "export {};\n").unwrap();
+        assert_eq!(run_case(Vec::new(), false, None), ExitCode::SUCCESS);
+        assert_eq!(failed::load(&work_dir, &root).unwrap(), None);
+        assert!(!failed::state_path(&work_dir).exists());
+
+        // 4. Filtered and bailed runs keep unexecuted failures intact.
+        std::fs::write(
+            &file,
+            r#"import { test } from "nsh/test";
+test("alpha", () => { throw new Error("a"); });
+test("beta", () => { throw new Error("b"); });
+"#,
+        )
+        .unwrap();
+        assert_eq!(run_case(Vec::new(), false, None), ExitCode::FAILURE);
+        let loaded = failed::load(&work_dir, &root).unwrap().unwrap();
+        assert_eq!(
+            loaded.get(&file),
+            Some(&vec!["alpha".to_owned(), "beta".to_owned()])
+        );
+
+        // Fix `alpha`, run only `--filter alpha` -> `beta` must stay recorded.
+        std::fs::write(
+            &file,
+            r#"import { test } from "nsh/test";
+test("alpha", () => {});
+test("beta", () => { throw new Error("b"); });
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            run_case(vec!["alpha".into()], false, None),
+            ExitCode::SUCCESS
+        );
+        let loaded = failed::load(&work_dir, &root).unwrap().unwrap();
+        assert_eq!(loaded.get(&file), Some(&vec!["beta".to_owned()]));
+
+        // Both failing again, then `--bail 1` stops after `alpha` -> `beta` stays.
+        std::fs::write(
+            &file,
+            r#"import { test } from "nsh/test";
+test("alpha", () => { throw new Error("a"); });
+test("beta", () => { throw new Error("b"); });
+"#,
+        )
+        .unwrap();
+        assert_eq!(run_case(Vec::new(), false, None), ExitCode::FAILURE);
+        assert_eq!(run_case(Vec::new(), false, Some(1)), ExitCode::FAILURE);
+        let loaded = failed::load(&work_dir, &root).unwrap().unwrap();
+        assert_eq!(
+            loaded.get(&file),
+            Some(&vec!["alpha".to_owned(), "beta".to_owned()])
+        );
+
+        // 5. Parallel multi-file `--only-failed` also prunes a vanished test
+        // while keeping another file's still-failing test.
+        let other = root.join("Other.test.ts");
+        std::fs::write(
+            &other,
+            r#"import { test } from "nsh/test";
+test("still fails", () => { throw new Error("nope"); });
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            test(
+                &[file.clone(), other.clone()],
+                &entry,
+                Vec::new(),
+                false,
+                None,
+                0,
+                None,
+                false,
+                false,
+                false,
+                false,
+                Reporter::Default,
+                None,
+                std::num::NonZeroUsize::new(2),
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+                false,
+                false,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+            ExitCode::FAILURE
+        );
+        std::fs::write(
+            &file,
+            r#"import { test } from "nsh/test";
+test("renamed", () => {});
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            test(
+                &[file.clone(), other.clone()],
+                &entry,
+                Vec::new(),
+                true,
+                None,
+                0,
+                None,
+                false,
+                false,
+                false,
+                false,
+                Reporter::Default,
+                None,
+                std::num::NonZeroUsize::new(2),
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+                false,
+                false,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+            ExitCode::FAILURE
+        );
+        let loaded = failed::load(&work_dir, &root).unwrap().unwrap();
+        assert!(!loaded.contains_key(&file));
+        assert_eq!(loaded.get(&other), Some(&vec!["still fails".to_owned()]));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

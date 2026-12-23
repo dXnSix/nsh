@@ -181,7 +181,7 @@ fn headless_runs_play_the_platform_s_part() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 14);
+    assert_eq!(results.len(), 15);
 }
 
 #[test]
@@ -209,7 +209,7 @@ fn open_sets_the_environment_and_routes_answer_requests() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 19);
+    assert_eq!(results.len(), 22);
 }
 
 #[test]
@@ -541,7 +541,7 @@ fn a_press_fails_on_a_view_another_covers() {
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 9);
+    assert_eq!(results.len(), 11);
 }
 
 #[test]
@@ -719,6 +719,20 @@ fn a_view_removed_under_the_pointer_or_with_the_focus_hears_no_more() {
 }
 
 #[test]
+fn a_removed_item_whose_ref_the_app_keeps_leaves_its_group_and_menu() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/component-removed");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 4);
+}
+
+#[test]
 fn a_mouse_drag_selects_in_a_selectable_view() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],
@@ -846,6 +860,20 @@ fn a_dialogs_children_are_built_once_whatever_a_sibling_shows() {
 }
 
 #[test]
+fn a_dialog_stays_while_its_open_runs_again_and_stays_true() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/dialog-open-rerun");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 2);
+}
+
+#[test]
 fn the_keys_choose_an_item_in_a_menu_the_pointer_opened() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],
@@ -951,7 +979,7 @@ fn a_remote_host_gets_viewport_only_when_open_gives_both_sides() {
     impl Host for StubHost {
         fn step(&self, step: TestStep, _timeout: Duration) -> Result<serde_json::Value, String> {
             Ok(match step {
-                TestStep::Texts => serde_json::json!([]),
+                TestStep::Texts { .. } => serde_json::json!([]),
                 _ => serde_json::Value::Null,
             })
         }
@@ -1192,6 +1220,14 @@ fn layout_and_accessibility_read_what_is_on_screen() {
 }
 
 #[test]
+fn texts_reads_what_each_match_shows() {
+    let file = todo().parent().unwrap().join("queries/Texts.test.tsx");
+    let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
 fn layout_tree_lists_the_views_on_screen() {
     let file = todo().parent().unwrap().join("queries/LayoutTree.test.tsx");
     let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
@@ -1268,6 +1304,26 @@ fn a_child_moved_into_a_wrapper_in_a_button_is_laid_out_in_it() {
         .join("queries/ReparentInButton.test.tsx");
     let results = run_file(&run, &file, &mut |_| {}).unwrap();
     assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+/// #7518: content JS made once keeps working as the component around it is
+/// made again (`{frame(height(), content)}` with a `TitleBar`).
+#[test]
+fn content_kept_as_the_component_around_it_is_made_again_works() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/KeptContent.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 3);
+    for result in &results {
+        assert!(result.failure.is_none(), "{result:?}");
+    }
 }
 
 #[test]

@@ -221,11 +221,11 @@ nsh package --target android --run
 写出 `.nsh/out/<Name>.apk`。APK 直接用 SDK 的构建工具（`aapt2`、`zipalign`、`apksigner`）组装，不经过 Gradle。要求：
 
 - Android SDK，通过 `ANDROID_HOME`（或 `ANDROID_SDK_ROOT`，或 `~/Library/Android/sdk`）查找，需要安装 build tools 和
-  `platforms;android-35` 包。缺少时 NSH 会告诉你对应的 `sdkmanager` 命令。
+  `platforms;android-36` 包（应用目标级别对应的那个）。缺少时 NSH 会告诉你对应的 `sdkmanager` 命令。
 - 一个 JDK，用于首次创建 debug keystore，以及构建应用列出的 [Java 库](#java-代码)。
 - Rust 应用还需要 Android NDK（`sdkmanager "ndk;<version>"`，或 `ANDROID_NDK_HOME`），用它构建应用的 `libnsh.so`。
 
-应用的目标 API 为 35（`targetSdkVersion`，Google Play 的要求），除非 `nsh.json` 指定了其他级别；应用要求 API 26（Android 8）或更高版本，或应用指定的更高级别（见[最低 API 级别](#最低-api-级别)）。它包含适用于手机 ABI `arm64-v8a` 和 `armeabi-v7a` 的原生代码；
+应用的目标 API 为 36（`targetSdkVersion`，Google Play 对新应用和更新的要求），除非 `nsh.json` 指定了其他级别；应用要求 API 26（Android 8）或更高版本，或应用指定的更高级别（见[最低 API 级别](#最低-api-级别)）。它包含适用于手机 ABI `arm64-v8a` 和 `armeabi-v7a` 的原生代码；
 加上 `--run` 时还包含设备的 ABI，例如模拟器的 `x86_64`。用 `--abi` 可以自己选择，例如 `--abi arm64-v8a` 只面向 64 位手机，APK 最小：
 
 ```sh
@@ -252,14 +252,18 @@ NSH_KEYSTORE_PASSWORD=… nsh package --target android \
 
 ### 目标 API 级别
 
-`nsh.json` 中的 `android.targetSdk` 设置应用的目标 API 级别（默认 35，最低 28）。应用也会针对这个级别编译，所以 SDK 中需要有对应的
-platform（`sdkmanager "platforms;android-36"`）：
+`nsh.json` 中的 `android.targetSdk` 设置应用的目标 API 级别（默认 36，最低 28）。应用也会针对这个级别编译，所以 SDK 中需要有对应的
+platform（`sdkmanager "platforms;android-36"`）。不通过 Google Play 分发、还没适配 Android 16 变化的应用可以保留之前的级别（Google Play
+不接受目标低于 API 36 的新应用和更新）：
 
 ```json
 {
-  "android": { "targetSdk": 36 }
+  "android": { "targetSdk": 35 }
 }
 ```
+
+目标 API 36 对 NSH 应用的影响：在宽度至少 600 dp 的屏幕上（平板、展开的折叠屏），Android 会忽略 `screenOrientation`，让应用以任意方向
+铺满窗口（见[屏幕方向](#屏幕方向)）。返回手势和返回键本来就以 Android 13 的返回回调交给应用，应用也已经按 API 35 的要求 edge-to-edge 绘制。
 
 ### 最低 API 级别
 
@@ -287,6 +291,8 @@ Android 默认由系统决定屏幕方向。需要固定或限制整个应用的
 ```
 
 取值必须是 Android `<activity android:screenOrientation>` 的合法值之一，例如 `landscape`、`portrait`、`sensorLandscape`、`sensorPortrait`、`reverseLandscape`、`reversePortrait`、`userLandscape`、`userPortrait`、`sensor`、`fullSensor`、`nosensor`、`user`、`fullUser` 或 `locked`（也接受 `unspecified` 和 `behind`，不过省略该键本身就是 Android 的默认行为）。传入其他字符串会报错并列出允许的取值。
+
+在宽度至少 600 dp 的屏幕上，Android 16 会对目标 API 36（默认值）的应用忽略它，平板或展开的折叠屏会以任意方向显示应用：页面要按两种方向布局。
 
 不写该键时不会生成此属性，保持 Android 默认行为。`nsh run --target android` 也会对开发宿主应用相同的设置。页面级的 [`supportedOrientations`](../elements/nav-stack.md#navpage-属性) 在页面显示期间仍会临时覆盖它，页面退出后恢复为应用声明的方向。
 
@@ -344,11 +350,18 @@ Android 自己的权限（`android.permission.<NAME>`），带点的名字按原
 
 ```json
 {
-  "android": { "permissions": ["ACCESS_WIFI_STATE", "com.example.permission.READ_ORDERS"] }
+  "android": {
+    "permissions": [
+      "ACCESS_WIFI_STATE",
+      "com.example.permission.READ_ORDERS",
+      { "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "neverForLocation" },
+      { "name": "ACCESS_FINE_LOCATION", "maxSdkVersion": 30 }
+    ]
+  }
 }
 ```
 
-`ACCESS_WIFI_STATE` 这样的普通权限在安装应用时授予。运行时权限（例如 `ACCESS_FINE_LOCATION`）只是被声明：仍需应用自己的代码向用户
+每一项可以是权限名称字符串，也可以是带 `name` 和可选 `<uses-permission>` 属性的对象：`maxSdkVersion`（`android:maxSdkVersion`，正整数 API 级别）与 `usesPermissionFlags`（`android:usesPermissionFlags`，例如 `"neverForLocation"`；NSH 校验标志位语法，打包时由 `aapt2` 对照目标 Android SDK 校验具体标志名）。`nsh.json` 里显式声明的权限优先于 crate 和 AAR 库（并可裁决它们之间的 `usesPermissionFlags` 冲突）；NSH 自身内置功能所需的权限（`INTERNET`、`ACCESS_NETWORK_STATE`，以及启用时的 `POST_NOTIFICATIONS`、`RECORD_AUDIO` 和 `CAMERA`）始终保持无条件声明。`ACCESS_WIFI_STATE` 这样的普通权限在安装应用时授予。运行时权限（例如 `ACCESS_FINE_LOCATION`）只是被声明：仍需应用自己的代码向用户
 申请。`nsh run --target android` 也会声明这些额外权限。
 
 ### Java 代码
@@ -738,7 +751,10 @@ nsh package --target linux --format rpm
 在目录和归档之外写出 `.nsh/out/<name>_<version>_<arch>.deb`（Debian、Ubuntu）或 `.nsh/out/<name>-<version>-1.<arch>.rpm`
 （Fedora、openSUSE），不需要安装其他工具。`<name>` 是小写的应用名；预发布版本（`1.2.0-beta.1`）写成 `1.2.0~beta.1`，两种包管理器都把它排在
 `1.2.0` 之前。包把应用装到 `/usr/lib/<id>`，从 `/usr/bin` 链接可执行文件，并把桌面条目、256×256 图标和 AppStream metainfo 装到
-`/usr/share` 下。包依赖 GTK 4 和 WebKitGTK 6.0（`libgtk-4-1`、`libwebkitgtk-6.0-4`；`gtk4`、`webkitgtk6.0`），包管理器会一并安装：
+`/usr/share` 下。包依赖 GTK 4（`libgtk-4-1`；`gtk4`）；应用可能创建 Web 视图，或它的 `nsh.json` 授予了
+[`webview`](./sandbox-and-capabilities.md#webview) 时，还依赖 WebKitGTK 6.0（`libwebkitgtk-6.0-4`；`webkitgtk6.0`）。包管理器会一并安装它们。
+如果 TSX 应用没有声明 capabilities，而第一个 Web 视图可能随 [OTA 更新](./ota-updates.md)到来，请在
+[`nsh.json` 的 `features`](./project-structure.md#nshjson) 中写上 `"webview"`：
 
 ```sh
 sudo apt install ./counter_1.0.0_amd64.deb
@@ -785,7 +801,7 @@ nsh package --target linux
 
 #### 分发
 
-把 `<Name>.tar.gz` 上传到你的网站或 GitHub Release，并告诉用户需要安装哪些库。运行时需要 GTK 4、Pango 和 WebKitGTK 6.0：
+把 `<Name>.tar.gz` 上传到你的网站或 GitHub Release，并告诉用户需要安装哪些库。运行时需要 GTK 4 和 Pango，显示 Web 视图还需要 WebKitGTK 6.0：
 
 | 发行版 | 安装 |
 |---|---|
@@ -1234,6 +1250,43 @@ iOS 开发宿主会打包编译后的资源目录，整套测试共用项目的�
 
 没有图标时，系统显示默认图标。
 
+## 附带程序和其他文件
+
+桌面应用如果带有附带程序（例如语言服务器或本地服务），在 `nsh.json` 的 `assets` 中列出：即应用在导入的文件之外还要发布的
+文件和目录，路径相对于 `nsh.json`。只有某个平台的包需要的文件，写在 `macos`、`windows` 或 `linux` 中：
+
+```json
+{
+  "assets": ["worker/locales"],
+  "macos": { "assets": ["worker/macos"] },
+  "windows": { "assets": ["worker/windows"] },
+  "linux": { "assets": ["worker/linux"] }
+}
+```
+
+启动程序由应用的代码完成，用 `asset:/` URL 指定它：
+
+```tsx
+import process from "process";
+
+const program = process.platform === "windows" ? "worker.exe" : "worker";
+const worker = process.spawn(`asset:/worker/${process.platform}/${program}`);
+```
+
+应用可以直接运行自己发布的程序，不需要声明[能力](./sandbox-and-capabilities.md)。
+
+请在 `nsh package` 之前构建好这些文件。它会把它们和应用的其他资源一起复制，并保持目录结构，因此程序可以按相对位置找到
+自己的动态库和数据；压缩包、安装包和[更新](./app-updates.md)包里都有这些文件。路径指向应用目录之外或不存在时，打包会停止；空目录不会放进包里。
+[OTA 更新](./ota-updates.md)沿用已安装应用中的这些文件，修改它们需要新的应用构建。
+
+`asset:/` URL 指定文件时不必关心它在包里的位置，参数中也可以使用（[进程](../modules/standard-modules.md#进程)）。Rust crate 用
+[`registry.assets(assets!())`](./images-and-assets.md) 发布自己 `assets/` 目录中的文件，地址以 `asset:/@<package>/` 开头。
+
+在 macOS 上，这些文件位于 `Contents/Resources/nsh/assets/`。使用 `--sign` 时，`nsh package` 会在签名应用之前，先为其中的
+每个程序、动态库、framework 和附带应用签名（包括 crate 发布的），并按公证的要求启用 Hardened Runtime。每个文件保留它原有
+签名中的 entitlements，因此需要 entitlements 的程序（例如 JavaScript 运行时）请先带着它们签名。对于[未签名的包](#未签名的包)，
+请自行在签名应用之前为它们签名。
+
 ## 启动画面
 
 从点下图标到应用画出第一帧，iOS 显示应用的启动画面：`nsh.json` 没给时，是系统在应用外观下的背景色。`ios.launchScreen` 设置它的颜色和屏幕中央的一张图，浅色、深色外观可以共用一个，也可以各给一个：
@@ -1251,6 +1304,8 @@ iOS 开发宿主会打包编译后的资源目录，整套测试共用项目的�
 
 - `background` 是 `#rrggbb` 或 `#rrggbbaa`，或带 `light` 和 `dark` 的对象。
 - `image` 是相对 `nsh.json` 的 PNG，或带 `light` 和 `dark` 的对象。它按 3 倍屏绘制：系统按像素尺寸的三分之一显示，所以 288×288 的 PNG 是 96×96 点，居中。
+
+iOS 和 Android 都要求对象同时提供 `light` 和 `dark`。如果有多余的键，NSH 会发出警告，只忽略多余的键。若任一值缺失或无效，NSH 会在警告中指出具体字段，并跳过这一对值。
 
 两者和图标一起编译进应用的资源目录，并写进 `UILaunchScreen`，应用就不再在 `ios.infoPlist` 里设置它。启动画面与应用第一帧一致（同样的背景、同一张图在同一位置）时，启动看起来没有跳变。系统显示哪一套由 `appearance` 决定。
 

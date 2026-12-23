@@ -111,7 +111,7 @@ const FADE_IN: f64 = 150.0;
 const FADE_OUT: f64 = 120.0;
 
 const CSS: &str = "
-window.nsh-transparent, window.nsh-transparent .nsh-light, window.nsh-transparent .nsh-dark { background: none; }
+window.nsh-transparent { background: none; }
 window.nsh-no-shadow, window.nsh-no-shadow.csd { box-shadow: none; }
 /* An alert sits over the window undimmed, as a macOS sheet does: its card's
    shadow sets it apart. An action sheet dims what is behind it. */
@@ -360,7 +360,7 @@ pub(crate) fn watch_environment(surface: &Rc<Surface>) {
 
 /// Installs what every surface shares (once per thread): the style sheet
 /// and the synchronous GTK settings signals.
-fn install() {
+pub(crate) fn install() {
     ensure_initial_dark();
     if SYSTEM.with(|s| std::mem::replace(&mut s.borrow_mut().installed, true)) {
         return;
@@ -1251,6 +1251,8 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         | Command::SetStatusBar(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress
+        // The caret stays where the focus before it put it.
+        | Command::SetSelectionAt(_)
         // The app's address: this platform keeps none.
         | Command::SetAppUrl(_)
         | Command::PushAppUrl(_) => {}
@@ -1445,22 +1447,19 @@ impl DialogAnswer {
         });
         // The focus goes back where it was (as desktop dialogs do), not to
         // whatever GTK picks once the focused button goes.
-        match self.previous_focus.upgrade() {
-            Some(previous) if previous.root().is_some() && previous.is_sensitive() => {
-                // A text field would select all its text otherwise.
-                match previous.downcast_ref::<gtk::Text>() {
-                    Some(text) => text.grab_focus_without_selecting(),
-                    None => previous.grab_focus(),
-                };
-            }
-            _ => {
-                if let Some(root) = self.backdrop.root() {
-                    root.set_focus(gtk::Widget::NONE);
-                }
-            }
-        }
+        crate::key_focus::give_back(&self.backdrop, self.previous_focus.upgrade());
         remove_overlay(&self.backdrop);
     }
+}
+
+/// Whether `widget` is in an alert or action sheet, which gives the focus
+/// back as it closes.
+pub(crate) fn in_dialog(widget: &gtk::Widget) -> bool {
+    DIALOGS.with(|dialogs| {
+        dialogs
+            .try_borrow()
+            .is_ok_and(|dialogs| dialogs.iter().any(|d| widget.is_ancestor(&d.backdrop)))
+    })
 }
 
 /// Takes back the dialog [`show_dialog`] showed as `id`

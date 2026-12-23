@@ -760,7 +760,7 @@ fn packable(name: &str) -> bool {
                 | "tooltip"
                 | "dragPreview"
                 | "canDrop"
-                | "selectionMenu"
+                | "contextMenu"
                 | "panActivation"
         )
 }
@@ -3039,7 +3039,7 @@ mod tests {
         .into();
         assert!(runtime.contains("tooltip"));
         assert!(compiler.contains("ref"));
-        assert!(set_prop.contains("selectionMenu") && set_prop.contains("panActivation"));
+        assert!(set_prop.contains("contextMenu") && set_prop.contains("panActivation"));
         for name in &compiler {
             assert!(
                 runtime.contains(name),

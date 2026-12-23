@@ -699,7 +699,7 @@ pub(crate) fn tab_with_options(
     let can_drag = move || {
         untracked(|| match source {
             Some(node) => a.draggable(node),
-            None => !a.props.locked.get(),
+            None => a.droppable(),
         })
     };
     let selected = move || value.with(|v| v.as_ref().is_some_and(|v| v.active));
@@ -794,7 +794,9 @@ pub(crate) fn tab_with_options(
             coordinator::move_tab_drag(a, e.page, e.screen, e.modifiers)
         })
         .on_responder_release(move |e: &ResponderEvent| {
-            let panel = a.drag.with_untracked(|d| d.as_ref().map(|d| d.panel.clone()));
+            let panel = a
+                .drag
+                .with_untracked(|d| d.as_ref().map(|d| d.panel.clone()));
             let before_edits = a.edit_rev.get();
             coordinator::drop_tab_drag(a, e.page, e.screen, e.modifiers);
             if let Some(panel) = panel
@@ -1130,7 +1132,7 @@ impl AreaCx {
         allow_edges: bool,
         at: Point<Points>,
     ) -> Option<DropAt> {
-        if self.props.locked.get() {
+        if !self.droppable() {
             return None;
         }
         if let Some(zone) = zones
@@ -1140,9 +1142,6 @@ impl AreaCx {
             return self
                 .resolve_bar(drag, zone, at)
                 .filter(|t| !self.is_own_slot(drag, t));
-        }
-        if !self.droppable() {
-            return None;
         }
         if allow_edges {
             if let Some(edge) = self.resolve_edge(drag, frame, at) {
@@ -1212,7 +1211,7 @@ impl AreaCx {
         let others: Vec<PanelId> = others.into_iter().map(|(p, _)| p.clone()).collect();
         match zone.group {
             Some(group) => {
-                if !self.droppable() || !self.may_land(drag, group) {
+                if !self.may_land(drag, group) {
                     return None;
                 }
                 Some(DropAt {

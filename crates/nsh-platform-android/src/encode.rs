@@ -21,13 +21,14 @@
 use jni::objects::GlobalRef;
 use nsh_core::{
     AccessibilityCurrent, AccessibilityRole, AudioSession, AutoCapitalize, AutoFill, BorderStyle,
-    Checked, Color, Command, DialogButtonStyle, EditAction, HeaderTitleAlign, InputConfig,
-    KeyCapture, KeyboardDismissMode, KeyboardTaps, KeyboardType, LayoutCurve, LayoutProperty,
-    LayoutTransition, LiveRegion, ModalAnimation, ModalPresentation, MountBatch, MountItem,
-    NativeProps, NodeId, PanDirection, PanEdge, PointerEvents, ResizeMode, ReturnKeyType,
-    ScreenAnimation, ScreenConfig, SnapAlignment, StatusBarStyle, SubmitBehavior, ViewKind,
-    ViewProps, ViewStyle, WebSource,
+    Checked, ClipPath, Color, Command, DialogButtonStyle, EditAction, HeaderTitleAlign,
+    InputConfig, KeyCapture, KeyboardDismissMode, KeyboardTaps, KeyboardType, LayoutCurve,
+    LayoutProperty, LayoutTransition, LiveRegion, ModalAnimation, ModalPresentation, MountBatch,
+    MountItem, NativeProps, NodeId, PanDirection, PanEdge, PointerEvents, ResizeMode,
+    ReturnKeyType, ScreenAnimation, ScreenConfig, SnapAlignment, StatusBarStyle, SubmitBehavior,
+    ViewKind, ViewProps, ViewStyle, WebSource,
     audio::AudioCommand,
+    canvas::FillRule,
     geometry::{DefiniteLength, REM_SIZE},
 };
 use rustc_hash::FxHashSet;
@@ -412,10 +413,15 @@ pub(crate) fn encode(
                 }));
                 e.animation.push(MountItem::Shader { id, layer });
             }
-            MountItem::ShaderTransition { id, duration } => {
+            MountItem::ShaderTransition {
+                id,
+                duration,
+                reverse,
+            } => {
                 e.int(SHADER_TRANSITION);
                 e.int(id as i32);
                 e.float(duration.as_secs_f32() * 1000.0);
+                e.int(i32::from(reverse));
             }
             MountItem::ShaderInput { id } => {
                 e.int(SHADER_INPUT);
@@ -624,6 +630,7 @@ pub(crate) fn encode(
                 e.int(id as i32);
                 match command {
                     Command::Focus => e.int(0),
+                    Command::FocusInPlace => e.int(72),
                     Command::Blur => e.int(1),
                     Command::ClearSelection => e.int(62),
                     Command::SelectAll => e.int(69),
@@ -884,6 +891,8 @@ pub(crate) fn encode(
                     Command::LayoutAnimation(_)
                     | Command::SetStatusBar(_)
                     | Command::CancelPress
+                    // The caret stays where the focus before it put it.
+                    | Command::SetSelectionAt(_)
                     | Command::ScrollToIndex { .. }
                     | Command::Reveal(_)
                     | Command::Measure { .. }
@@ -891,6 +900,7 @@ pub(crate) fn encode(
                     | Command::MeasureGridTracks { .. }
                     | Command::WindowAtScreenPoint { .. }
                     | Command::ScrollToEnd { .. }
+                    | Command::ScrollBy { .. }
                     // Desktops only.
                     | Command::Desktop(_)
                     // The app's address: Android keeps none (App Links only
@@ -901,12 +911,35 @@ pub(crate) fn encode(
                     // the core rejects the calls first.
                     | Command::HostCall { .. }
                     | Command::HostPost { .. }
-                    // No desktop web view controls (`Environment::webview_requests`):
-                    // the core answers these first.
-                    | Command::WebViewRequest(_)
                     // No eyedropper (`Environment::screen_color`): the core
                     // answers no color first.
                     | Command::PickScreenColor { .. } => e.int(-1),
+                    // `WebBox.downloadRequest` (`WebDownloads.java`): the
+                    // request's id, the operation (0 start, 1 cancel, 2 one
+                    // this runtime does not know, answered as unsupported), the
+                    // download and the staging file.
+                    Command::WebViewRequest(request) => {
+                        use nsh_core::webview::WebViewOperation;
+                        e.int(74);
+                        e.string(request.id.to_string());
+                        match &request.operation {
+                            WebViewOperation::StartDownload { id, staging } => {
+                                e.int(0);
+                                e.string(id.clone());
+                                e.string(staging.to_string_lossy().into_owned());
+                            }
+                            WebViewOperation::CancelDownload { id } => {
+                                e.int(1);
+                                e.string(id.clone());
+                                e.string(String::new());
+                            }
+                            _ => {
+                                e.int(2);
+                                e.string(String::new());
+                                e.string(String::new());
+                            }
+                        }
+                    }
                     // `InputBox.insertText`: the text, in place of the
                     // selection as the user's edit (the input's line rules,
                     // `maxLength` and undo history apply there).
@@ -967,11 +1000,31 @@ pub(crate) fn encode(
                         });
                         canvas(&mut e, &drawing);
                     }
-                    // Trusted web view input is macOS's for now.
-                    | Command::SendInput(_)
-                    // No performance monitor on Android yet.
-                    | Command::PerfMonitor(_)
-                    | Command::PerfMonitorMode(_) => e.int(-1),
+                    // `NshView.setMeasuring` (`Mounter`'s kind 73): on or off.
+                    Command::PerfMonitor(on) => {
+                        e.int(73);
+                        e.int(on as i32);
+                    }
+                    // `WebBox.sendInput`: what it is, its point, then its text.
+                    Command::SendInput(input) => {
+                        use nsh_core::{WebInput, WebKey};
+                        let (what, x, y, text) = match input {
+                            WebInput::Click { x, y } => (0, x.0, y.0, String::new()),
+                            WebInput::Text(text) => (1, 0.0, 0.0, text),
+                            WebInput::Key(WebKey::Enter) => (2, 0.0, 0.0, String::new()),
+                            WebInput::Key(WebKey::Tab) => (3, 0.0, 0.0, String::new()),
+                            WebInput::Key(WebKey::Escape) => (4, 0.0, 0.0, String::new()),
+                            WebInput::Key(WebKey::Backspace) => (5, 0.0, 0.0, String::new()),
+                            _ => (-1, 0.0, 0.0, String::new()),
+                        };
+                        e.int(75);
+                        e.int(what);
+                        e.float(x);
+                        e.float(y);
+                        e.string(text);
+                    }
+                    // The monitor shows no panel here, only its log lines.
+                    Command::PerfMonitorMode(_) => e.int(-1),
                     // `Audio.java`: the sub-opcode, then the command's
                     // fields (see `audio_command`).
                     Command::Audio(command) => {
@@ -1177,10 +1230,15 @@ fn audio_command(e: &mut Encoded, command: AudioCommand) {
 
 /// The event kind with index `index` (`EventKind as u8`, the order of the
 /// constants in `Native.java`).
-/// `selectionMenu` (Mounter.java `selectionMenu`): the count, then per
-/// item its id (-1 a separator), whether it is enabled and its label.
-fn selection_menu(e: &mut Encoded, items: &[nsh_core::desktop::MenuItem]) {
-    use nsh_core::desktop::MenuItem;
+/// `contextMenu` (Mounter.java `contextMenu`): `-1` when unset (the system's
+/// menu), else the item count followed by each item's id (-1 a separator),
+/// enabled flag, label and icon's URI (-1: none).
+fn context_menu(e: &mut Encoded, menu: Option<&[nsh_core::desktop::MenuItem]>) {
+    use nsh_core::desktop::{MenuItem, MenuRole};
+    let Some(items) = menu else {
+        e.int(-1);
+        return;
+    };
     let items: Vec<_> = items
         .iter()
         .filter(|item| !matches!(item, MenuItem::Submenu { .. }))
@@ -1189,13 +1247,22 @@ fn selection_menu(e: &mut Encoded, items: &[nsh_core::desktop::MenuItem]) {
     for item in items {
         match item {
             MenuItem::Action(action) => {
-                e.int(action.id as i32);
+                // SelectableView.java maps -2 / -3 to the platform's Copy /
+                // Select All item, whose action works on the selection.
+                let id = match action.role {
+                    Some(MenuRole::Copy) => -2,
+                    Some(MenuRole::SelectAll) => -3,
+                    _ => action.id as i32,
+                };
+                e.int(id);
                 e.bool(action.enabled);
                 e.string(action.label.clone());
+                e.opt_string(action.icon.as_ref().map(|icon| &*icon.uri));
             }
             _ => {
                 e.int(-1);
                 e.bool(false);
+                e.int(-1);
                 e.int(-1);
             }
         }
@@ -1206,6 +1273,26 @@ pub(crate) fn kind_from(index: i32) -> Option<nsh_core::EventKind> {
     nsh_core::EventKind::ALL
         .get(usize::try_from(index).ok()?)
         .copied()
+}
+
+/// The `panActivation` Java keeps (`Mounter.panActivation`), as it was
+/// encoded: its four offsets, its way and its edge (which the way follows).
+pub(crate) fn pan_activation(v: [f32; 6]) -> nsh_core::PanActivation {
+    let offset = |v: f32| (!v.is_nan()).then_some(nsh_core::Points(v));
+    nsh_core::PanActivation {
+        active_offset_x: offset(v[0]),
+        active_offset_y: offset(v[1]),
+        fail_offset_x: offset(v[2]),
+        fail_offset_y: offset(v[3]),
+        direction: match v[4] as i32 {
+            0 => Some(PanDirection::Left),
+            1 => Some(PanDirection::Right),
+            2 => Some(PanDirection::Up),
+            3 => Some(PanDirection::Down),
+            _ => None,
+        },
+        edge: None,
+    }
 }
 
 fn view_style(e: &mut Encoded, s: &ViewStyle) {
@@ -1249,22 +1336,49 @@ fn view_style(e: &mut Encoded, s: &ViewStyle) {
         }
     }
     e.bool(s.backface_hidden);
-    // `clipPath`: whether there is one, then each edge's offset (points)
-    // and fraction (top, right, bottom, left), then the radii from the top
-    // left (`Mounter.style`).
-    let clip = s.clip_path();
-    e.bool(clip.is_some());
-    let clip = clip.copied().unwrap_or_default();
-    for v in clip.offsets.to_array() {
-        e.float(v.0);
-    }
-    for v in clip.fractions.to_array() {
-        e.float(v.0);
-    }
-    for v in clip.radii.to_array() {
-        e.float(v.0);
-    }
+    clip_path(e, s.clip_path());
     effects(e, s);
+}
+
+/// `clipPath` (`Mounter.style`): its kind (0 none, 1 inset, 2 and 3 a
+/// `nonzero` and an `evenodd` polygon), then an inset's edges' offsets
+/// (points; top, right, bottom, left), their fractions and its radii from the
+/// top left, or a polygon's number of points, their offsets (points; x, y)
+/// and their fractions.
+fn clip_path(e: &mut Encoded, clip: Option<&ClipPath>) {
+    match clip {
+        Some(ClipPath::Inset(clip)) => {
+            e.int(1);
+            for v in clip.offsets.to_array() {
+                e.float(v.0);
+            }
+            for v in clip.fractions.to_array() {
+                e.float(v.0);
+            }
+            for v in clip.radii.to_array() {
+                e.float(v.0);
+            }
+        }
+        Some(ClipPath::Polygon {
+            fill_rule, points, ..
+        }) => {
+            e.int(match fill_rule {
+                FillRule::NonZero => 2,
+                FillRule::EvenOdd => 3,
+            });
+            e.int(points.len() as i32);
+            for (_, offset) in points.iter() {
+                e.float(offset.x.0);
+                e.float(offset.y.0);
+            }
+            for (fraction, _) in points.iter() {
+                e.float(fraction.x.0);
+                e.float(fraction.y.0);
+            }
+        }
+        // `#[non_exhaustive]`: core has no other shape.
+        Some(_) | None => e.int(0),
+    }
 }
 
 /// An angle in the degrees `Decor.java` takes, rounded to 1e-4 so that
@@ -1361,6 +1475,8 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
     }
     gradients(e, fx.map_or(&[][..], |f| &f.background_images[..]));
     gradients(e, fx.map_or(&[][..], |f| &f.mask_images[..]));
+    // `backgroundClip: "text"`: the background fills a text's glyphs, not its box.
+    e.bool(fx.is_some_and(|f| f.background_clip_text));
     let filter_list = |e: &mut Encoded, list: &[Filter]| {
         // Color filters as one composed matrix, then blur, then the drop
         // shadow (what Android's render effects take): the widest of the
@@ -1553,6 +1669,7 @@ fn native_props(e: &mut Encoded, p: &NativeProps) {
             // One pattern per line, which `Native.allowsWebview` reads back.
             let hosts = w.allow_navigation.as_ref().map(ToString::to_string);
             e.opt_string(hosts.as_deref());
+            e.bool(w.defer_downloads);
         }
         NativeProps::Video(v) => {
             e.int(4);
@@ -1592,7 +1709,8 @@ fn screen_config(e: &mut Encoded, c: &ScreenConfig) {
     e.bool(c.gesture_enabled);
     e.bool(c.prevent_back);
     e.int(match c.animation {
-        ScreenAnimation::Default => 0,
+        // The system's page transition.
+        ScreenAnimation::Default | ScreenAnimation::Slide => 0,
         // A page fades around its shared elements.
         ScreenAnimation::Fade | ScreenAnimation::Shared => 1,
         ScreenAnimation::None => 2,
@@ -1607,6 +1725,25 @@ fn screen_config(e: &mut Encoded, c: &ScreenConfig) {
         HeaderTitleAlign::Center => 1,
     });
     e.bool(c.hides_bottom_bar_when_pushed);
+    // The heroes and the views they go back into, five words each
+    // (`Mounter.ScreenOptions.heroLinks`).
+    e.int(c.hero_links.len() as i32);
+    for link in &c.hero_links {
+        e.int(link.hero as i32);
+        e.int(link.source as i32);
+        e.bool(link.bounds);
+        e.int(shared_resize(link.hero_resize));
+        e.int(shared_resize(link.source_resize));
+    }
+}
+
+/// A `sharedResize` mode: 0 layout, 1 clip, 2 scale.
+fn shared_resize(resize: nsh_core::SharedResize) -> i32 {
+    match resize {
+        nsh_core::SharedResize::Clip => 1,
+        nsh_core::SharedResize::Scale => 2,
+        _ => 0,
+    }
 }
 
 fn view_props(e: &mut Encoded, p: &ViewProps) {
@@ -1738,7 +1875,13 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
     }
     e.bool(p.selectable_view);
     e.bool(p.continues_text);
-    selection_menu(e, &p.selection_menu);
+    // A selectable view's document (0 none) and the line of it a text
+    // shows (-1 none): `SelectableView.java` hands both back.
+    e.int(p.selection_document.as_ref().map_or(0, |d| d.token()));
+    e.int(p.document_line.map_or(-1, |line| line as i32));
+    // `contextMenu` (`encode.rs` `context_menu`): -1 unset, else the count
+    // and each item; a separate empty list (count 0) is a menu with no items.
+    context_menu(e, p.context_menu.as_deref());
     key_capture(e, &p.key_capture);
     // `focusable` (Mounter.java `focusProps`): -1 unset, 0 false, 1 true.
     e.int(match p.focusable {
@@ -1982,6 +2125,10 @@ fn input(e: &mut Encoded, c: &InputConfig) {
     e.bool(c.report_scroll);
     match crate::text::font_features(s) {
         Some(features) => e.string(features),
+        None => e.int(-1),
+    }
+    match crate::text::font_axes(s) {
+        Some(axes) => e.string(axes),
         None => e.int(-1),
     }
 }
@@ -2587,6 +2734,27 @@ mod tests {
             assert_eq!(ints(request), vec![COMMAND, 3, 30, 7]);
         }
     }
+
+    #[test]
+    fn the_pointers_focus_has_an_op_of_its_own() {
+        // `Mounter.command`: op 0 focuses as `focus()` does, op 72 without
+        // the scroll views bringing the view into view.
+        let ints = |command: Command| -> Vec<i32> {
+            let batch = MountBatch {
+                items: vec![MountItem::Command { id: 3, command }],
+            };
+            encode(batch, 0, &mut Default::default())
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| i32::from_le_bytes(*chunk))
+                .collect()
+        };
+        assert_eq!(ints(Command::Focus), vec![COMMAND, 3, 0]);
+        assert_eq!(ints(Command::FocusInPlace), vec![COMMAND, 3, 72]);
+    }
+
     #[test]
     fn a_views_own_appearance_ends_its_props() {
         use nsh_core::platform::Appearance;
@@ -2803,6 +2971,69 @@ mod tests {
     }
 
     #[test]
+    fn view_props_encode_the_context_menu_override() {
+        for (menu, expected) in [
+            (None::<Vec<nsh_core::desktop::MenuItem>>, -1),
+            (Some(Vec::new()), 0),
+        ] {
+            let props = ViewProps {
+                context_menu: menu.map(Into::into),
+                ..ViewProps::default()
+            };
+            let mut encoded = Encoded::default();
+            view_props(&mut encoded, &props);
+            let ints: Vec<_> = encoded
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| i32::from_le_bytes(*chunk))
+                .collect();
+            // The tail `Mounter.java` reads: context menu marker/count, key
+            // capture mode (none), `focusable`, `key_parent`,
+            // `sheet_scroll_handoff`.
+            assert_eq!(ints[ints.len() - 5], expected);
+        }
+    }
+
+    #[test]
+    fn context_menu_roles_use_the_platform_selection_items() {
+        use nsh_core::{
+            desktop::{MenuAction, MenuItem, MenuRole},
+            keymap::When,
+        };
+
+        let role = |role| {
+            MenuItem::Action(MenuAction {
+                id: 0,
+                label: String::new(),
+                shortcut: None,
+                enabled: true,
+                checked: None,
+                role: Some(role),
+                when: When::Always,
+                icon: None,
+                symbol: None,
+                destructive: false,
+                subtitle: None,
+            })
+        };
+        let items = [role(MenuRole::Copy), role(MenuRole::SelectAll)];
+        let mut encoded = Encoded::default();
+        context_menu(&mut encoded, Some(&items));
+        let ints: Vec<_> = encoded
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| i32::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(ints[0], 2);
+        assert_eq!(ints[1], -2, "Copy uses the platform's selection action");
+        assert_eq!(ints[4], -3, "Select All uses the platform's action");
+    }
+
+    #[test]
     fn view_props_encode_only_the_sheet_opt_in_for_android_scroll_handoff() {
         for (pan_scroll_handoff, sheet_scroll_handoff, expected) in
             [(true, false, 0), (false, true, 1)]
@@ -2822,7 +3053,7 @@ mod tests {
     }
 
     #[test]
-    fn inputs_carry_text_layout_align_letter_spacing_and_font_features() {
+    fn inputs_carry_text_layout_align_letter_spacing_and_font_settings() {
         use nsh_core::{FontVariant, InputConfig, Points, ResolvedTextStyle, TextAlign};
 
         let config = InputConfig {
@@ -2876,23 +3107,30 @@ mod tests {
         assert_eq!(with_variant[7], 2.5f32.to_bits() as i32);
         let encoded = encode_for(config.clone());
         assert!(
-            matches!(&encoded.objects[*with_variant.last().unwrap() as usize],
+            matches!(&encoded.objects[with_variant[with_variant.len() - 2] as usize],
             Obj::Str(s) if s == "'smcp' 1, 'tnum' 1")
         );
+        assert_eq!(with_variant.last(), Some(&-1));
 
         let mut explicit = config.clone();
         explicit.style.font_feature_settings =
             nsh_core::FontFeatureSettings::parse("'tnum' 0, 'ss01' 3").unwrap();
-        let index = *ints_for(explicit.clone()).last().unwrap() as usize;
-        assert!(matches!(&encode_for(explicit.clone()).objects[index],
+        explicit.style.font_variation_settings =
+            nsh_core::FontVariationSettings::parse("'wdth' 75.5, 'GRAD' 150").unwrap();
+        let ints = ints_for(explicit.clone());
+        let objects = encode_for(explicit.clone()).objects;
+        assert!(matches!(&objects[ints[ints.len() - 2] as usize],
             Obj::Str(s) if s == "'smcp' 1, 'ss01' 3, 'tnum' 0"));
+        assert!(matches!(&objects[*ints.last().unwrap() as usize],
+            Obj::Str(s) if s == "'GRAD' 150, 'wdth' 75.5"));
 
         let mut reset = explicit;
         reset.style.letter_spacing = Points(0.0);
         reset.style.font_variant = FontVariant(0);
         reset.style.font_feature_settings = Default::default();
+        reset.style.font_variation_settings = Default::default();
         let reset_ints = ints_for(reset);
         assert_eq!(reset_ints[7], 0.0f32.to_bits() as i32);
-        assert_eq!(*reset_ints.last().unwrap(), -1);
+        assert_eq!(reset_ints[reset_ints.len() - 2..], [-1, -1]);
     }
 }

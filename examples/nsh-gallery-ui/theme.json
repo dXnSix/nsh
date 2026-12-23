@@ -31,11 +31,11 @@
     },
     "primary": {
       "kind": "color",
-      "value": "#b4e04a"
+      "value": "#3f4550"
     },
     "primary-foreground": {
       "kind": "color",
-      "value": "#13160c"
+      "value": "#ffffff"
     },
     "secondary": {
       "kind": "color",
@@ -79,7 +79,7 @@
     },
     "chart-1": {
       "kind": "color",
-      "value": "#8fc21f"
+      "value": "#7fae2b"
     },
     "chart-2": {
       "kind": "color",
@@ -199,15 +199,19 @@
     },
     "faint": {
       "kind": "color",
-      "value": "#9a9da3"
+      "value": "#8b8f97"
     },
     "brand": {
       "kind": "color",
-      "value": "#4a840a"
+      "value": "#4b7a1a"
     },
     "track": {
       "kind": "color",
       "value": "#e9eaed"
+    },
+    "well": {
+      "kind": "color",
+      "value": "#e6e8ec"
     },
     "knob": {
       "kind": "color",
@@ -235,7 +239,7 @@
     },
     "brand-tint": {
       "kind": "color",
-      "value": "#8cc01d29"
+      "value": "#4b7a1a1c"
     },
     "info-tint": {
       "kind": "color",
@@ -276,7 +280,9 @@
           "foreground": "#eeeff1",
           "card": "#1f2228",
           "popover": "#1f2228",
-          "primary": "#c4ec6a",
+          "primary": "#c9cdd5",
+          "primary-foreground": "#14171c",
+          "brand-fill": "#c4ec6a",
           "muted": "#2a2d33",
           "muted-foreground": "#9a9ea5",
           "accent": "#303339",
@@ -284,7 +290,7 @@
           "border": "#31343a",
           "input": "#393c42",
           "ring": "#5d636e",
-          "chart-1": "#c8f26d",
+          "chart-1": "#a9d15f",
           "chart-2": "#e5e6e9",
           "chart-3": "#9ea2aa",
           "chart-4": "#686c74",
@@ -300,15 +306,16 @@
           "line": "#2d3036",
           "hover": "#eeeff10d",
           "faint": "#6b6f76",
-          "brand": "#c8f26d",
+          "brand": "#b4d975",
           "track": "#33363c",
+          "well": "#0e1116",
           "knob": "#e4e5e8",
           "code": "#d9dde3",
           "info": "#7ea8ff",
           "warn": "#ffb547",
           "up": "#9fd94c",
           "down": "#ff6b4a",
-          "brand-tint": "#c8f26d24",
+          "brand-tint": "#b4d97524",
           "info-tint": "#7ea8ff29",
           "warn-tint": "#ffb54729",
           "destructive-tint": "#ff617029",

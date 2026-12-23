@@ -4,6 +4,7 @@
 // the steps after it are that case's.
 import { type JSX, View, mount, signal } from "nsh";
 import { Window } from "nsh/desktop";
+import BaseDataTableKeyboard from "./base-data-table-keyboard";
 import BaseDialogFocus from "./base-dialog-focus";
 import BaseDock from "./base-dock";
 import BaseDockEdge from "./base-dock-edge";
@@ -28,6 +29,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-dock": BaseDock,
   "base-dock-edge": BaseDockEdge,
   "base-select-cover": BaseSelectCover,
+  "base-data-table-keyboard": BaseDataTableKeyboard,
   "base-dialog-focus": BaseDialogFocus,
   "base-sheet-focus": BaseSheetFocus,
   "base-slider-focus": BaseSliderFocus,

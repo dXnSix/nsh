@@ -613,10 +613,7 @@ impl<T: TextEngine> Core<T> {
         if press.clicks == 0 {
             return;
         }
-        let window = self
-            .key(id)
-            .map(|k| self.key_window(k))
-            .unwrap_or(ROOT_ID);
+        let window = self.key(id).map(|k| self.key_window(k)).unwrap_or(ROOT_ID);
         let now = crate::time::now();
         let page = press.page_position;
         let modifiers = press.modifiers;

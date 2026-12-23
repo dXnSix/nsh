@@ -1,8 +1,7 @@
 use std::rc::Rc;
 
-use rquickjs::{Ctx, Function, Object, Value, function::Rest};
-
 pub(crate) use nsh_script_sandbox::format_value;
+use rquickjs::{Ctx, Function, Object, Value, function::Rest};
 
 use crate::host::Shared;
 

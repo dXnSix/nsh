@@ -611,21 +611,22 @@ mod tests {
 
     #[test]
     fn parametric_node_style_drives_column_width_without_static_table() {
-        let mut rule = ParametricNodeStyle::new(
-            "column",
-            "width",
-            ParametricStyleProperty::FlexGrow,
-        );
+        let mut rule =
+            ParametricNodeStyle::new("column", "width", ParametricStyleProperty::FlexGrow);
         rule.min = Some(8.0);
         rule.max = Some(100.0);
         rule.base = Some(PartStyle(Style::from_decls(vec![
             StyleDecl::Set(
                 StyleKey::FlexBasis,
-                StyleKey::FlexBasis.length_value(Length::from(px(0.0))).unwrap(),
+                StyleKey::FlexBasis
+                    .length_value(Length::from(px(0.0)))
+                    .unwrap(),
             ),
             StyleDecl::Set(
                 StyleKey::MinWidth,
-                StyleKey::MinWidth.length_value(Length::from(px(0.0))).unwrap(),
+                StyleKey::MinWidth
+                    .length_value(Length::from(px(0.0)))
+                    .unwrap(),
             ),
         ])));
 
@@ -638,7 +639,9 @@ mod tests {
         // Arbitrary fractional / unclamped values evaluate cleanly without 93 static entries.
         let mut attrs = Attrs::new();
         attrs.insert("width".into(), Value::from(37.5));
-        let evaluated = rule.evaluate("column", &attrs).expect("column[width] matches");
+        let evaluated = rule
+            .evaluate("column", &attrs)
+            .expect("column[width] matches");
         assert_eq!(evaluated.len(), 2);
         assert_eq!(evaluated[0], rule.base.as_ref().unwrap().0);
         assert_eq!(

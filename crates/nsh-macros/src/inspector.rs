@@ -43,18 +43,33 @@ impl ScalarVal {
         match self {
             Self::Bool(b) => quote!(#ui::VisibleWhenValue::Bool(#b)),
             Self::Number(n) => quote!(#ui::VisibleWhenValue::Number(#n)),
-            Self::String(s) => quote!(#ui::VisibleWhenValue::String(::std::string::String::from(#s))),
+            Self::String(s) => {
+                quote!(#ui::VisibleWhenValue::String(::std::string::String::from(#s)))
+            }
         }
     }
 }
 
 #[derive(Debug, Clone)]
 enum ParsedVisibleWhen {
-    Equals { prop: String, value: ScalarVal },
-    NotEquals { prop: String, value: ScalarVal },
-    In { prop: String, values: Vec<ScalarVal> },
-    Truthy { prop: String },
-    Falsy { prop: String },
+    Equals {
+        prop: String,
+        value: ScalarVal,
+    },
+    NotEquals {
+        prop: String,
+        value: ScalarVal,
+    },
+    In {
+        prop: String,
+        values: Vec<ScalarVal>,
+    },
+    Truthy {
+        prop: String,
+    },
+    Falsy {
+        prop: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -239,7 +254,12 @@ fn parse_visible_when(input: ParseStream<'_>) -> syn::Result<ParsedVisibleWhen> 
                         ));
                     }
                 }
-                set_pred(key.span(), ParsedVisibleWhen::Truthy { prop: String::new() })?;
+                set_pred(
+                    key.span(),
+                    ParsedVisibleWhen::Truthy {
+                        prop: String::new(),
+                    },
+                )?;
             }
             "falsy" => {
                 if content.peek(Token![=]) {
@@ -252,7 +272,12 @@ fn parse_visible_when(input: ParseStream<'_>) -> syn::Result<ParsedVisibleWhen> 
                         ));
                     }
                 }
-                set_pred(key.span(), ParsedVisibleWhen::Falsy { prop: String::new() })?;
+                set_pred(
+                    key.span(),
+                    ParsedVisibleWhen::Falsy {
+                        prop: String::new(),
+                    },
+                )?;
             }
             other => {
                 return Err(syn::Error::new(
@@ -367,7 +392,9 @@ impl Parse for InspectorArgs {
                         } else if input.peek(LitStr) {
                             ParsedDeprecated::Message(input.parse::<LitStr>()?.value())
                         } else {
-                            return Err(input.error("expected boolean or string literal for `deprecated`"));
+                            return Err(
+                                input.error("expected boolean or string literal for `deprecated`")
+                            );
                         }
                     } else {
                         ParsedDeprecated::Flag(true)
@@ -579,17 +606,26 @@ pub(crate) fn inspector_attr(
                 }
                 InspectorItem::Deprecated(v, s) => {
                     if raw.deprecated.replace(v).is_some() {
-                        return Err(syn::Error::new(s, "duplicate `deprecated` in `#[inspector]`"));
+                        return Err(syn::Error::new(
+                            s,
+                            "duplicate `deprecated` in `#[inspector]`",
+                        ));
                     }
                 }
                 InspectorItem::ReadOnly(v, s) => {
                     if raw.read_only.replace(v).is_some() {
-                        return Err(syn::Error::new(s, "duplicate `read_only` in `#[inspector]`"));
+                        return Err(syn::Error::new(
+                            s,
+                            "duplicate `read_only` in `#[inspector]`",
+                        ));
                     }
                 }
                 InspectorItem::DesignOnly(v, s) => {
                     if raw.design_only.replace(v).is_some() {
-                        return Err(syn::Error::new(s, "duplicate `design_only` in `#[inspector]`"));
+                        return Err(syn::Error::new(
+                            s,
+                            "duplicate `design_only` in `#[inspector]`",
+                        ));
                     }
                 }
                 InspectorItem::Min(v, s) => {
@@ -614,7 +650,10 @@ pub(crate) fn inspector_attr(
                 }
                 InspectorItem::Step(v, s) => {
                     if v <= 0.0 || !v.is_finite() {
-                        return Err(syn::Error::new(s, "`step` must be a positive finite number"));
+                        return Err(syn::Error::new(
+                            s,
+                            "`step` must be a positive finite number",
+                        ));
                     }
                     if raw.step.replace((v, s)).is_some() {
                         return Err(syn::Error::new(s, "duplicate `step` in `#[inspector]`"));
@@ -669,7 +708,10 @@ pub(crate) fn inspector_attr(
                 }
                 InspectorItem::MaxCount(v, s) => {
                     if raw.max_count.replace((v, s)).is_some() {
-                        return Err(syn::Error::new(s, "duplicate `max_count` in `#[inspector]`"));
+                        return Err(syn::Error::new(
+                            s,
+                            "duplicate `max_count` in `#[inspector]`",
+                        ));
                     }
                 }
                 InspectorItem::Required(v, s) => {
@@ -732,9 +774,7 @@ pub(crate) fn inspector_attr(
         .or_else(|| raw.unit.as_ref().map(|(_, s)| *s));
 
     let is_slot_field = matches!(kind, Kind::Slot | Kind::Children);
-    if !is_slot_field
-        && let Some(span) = first_slot_span
-    {
+    if !is_slot_field && let Some(span) = first_slot_span {
         return Err(syn::Error::new(
             span,
             "slot constraint attributes (`accepts`, `rejects`, `constraint_mode`, `max_count`, `required`, `placeholder`, `accepts_hint`, `expose_props`) are only valid on `Option<Slot>` or `Children` fields",
@@ -865,7 +905,10 @@ pub(crate) fn inspector_attr(
         }
 
         if let Some(span) = first_num_span
-            && !matches!(effective_editor, Some("slider" | "scrub" | "spacing" | "input"))
+            && !matches!(
+                effective_editor,
+                Some("slider" | "scrub" | "spacing" | "input")
+            )
         {
             return Err(syn::Error::new(
                 span,
@@ -889,7 +932,11 @@ pub(crate) fn inspector_attr(
             Some("input") => quote!(::core::option::Option::Some(#ui::PropEditor::Input)),
             Some("textarea") => quote!(::core::option::Option::Some(#ui::PropEditor::Textarea)),
             Some("slider") => {
-                let ed_span = raw.editor.as_ref().map(|(_, s)| *s).unwrap_or_else(Span::call_site);
+                let ed_span = raw
+                    .editor
+                    .as_ref()
+                    .map(|(_, s)| *s)
+                    .unwrap_or_else(Span::call_site);
                 let Some((min, _)) = raw.min else {
                     return Err(syn::Error::new(
                         ed_span,
@@ -1037,13 +1084,17 @@ pub(crate) fn inspector_attr(
     let slot = if first_slot_span.is_some() {
         let accepts = match &raw.accepts {
             Some((list, _)) => {
-                quote!(::core::option::Option::Some(::std::vec![#(::std::string::String::from(#list)),*]))
+                quote!(::core::option::Option::Some(
+                    ::std::vec![#(::std::string::String::from(#list)),*]
+                ))
             }
             None => quote!(::core::option::Option::None),
         };
         let rejects = match &raw.rejects {
             Some((list, _)) => {
-                quote!(::core::option::Option::Some(::std::vec![#(::std::string::String::from(#list)),*]))
+                quote!(::core::option::Option::Some(
+                    ::std::vec![#(::std::string::String::from(#list)),*]
+                ))
             }
             None => quote!(::core::option::Option::None),
         };
@@ -1181,7 +1232,10 @@ mod tests {
             "#,
         )
         .unwrap_err();
-        assert!(err.contains("requires `min = <number>` and `max = <number>`"), "{err}");
+        assert!(
+            err.contains("requires `min = <number>` and `max = <number>`"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1195,7 +1249,10 @@ mod tests {
             "#,
         )
         .unwrap_err();
-        assert!(err.contains("unknown `#[inspector(editor = \"dial\")]`"), "{err}");
+        assert!(
+            err.contains("unknown `#[inspector(editor = \"dial\")]`"),
+            "{err}"
+        );
 
         let err2 = expand(
             r#"
@@ -1206,7 +1263,10 @@ mod tests {
             "#,
         )
         .unwrap_err();
-        assert!(err2.contains("unknown `#[inspector(...)]` key `bogus`"), "{err2}");
+        assert!(
+            err2.contains("unknown `#[inspector(...)]` key `bogus`"),
+            "{err2}"
+        );
     }
 
     #[test]
@@ -1220,7 +1280,10 @@ mod tests {
             "#,
         )
         .unwrap_err();
-        assert!(err.contains("only valid on `Option<Slot>` or `Children`"), "{err}");
+        assert!(
+            err.contains("only valid on `Option<Slot>` or `Children`"),
+            "{err}"
+        );
 
         let err2 = expand(
             r#"
@@ -1231,7 +1294,10 @@ mod tests {
             "#,
         )
         .unwrap_err();
-        assert!(err2.contains("not valid on a slot/children field"), "{err2}");
+        assert!(
+            err2.contains("not valid on a slot/children field"),
+            "{err2}"
+        );
     }
 
     #[test]
@@ -1245,7 +1311,10 @@ mod tests {
             "#,
         )
         .unwrap_err();
-        assert!(err.contains("unknown `constraint_mode = \"loose\"`"), "{err}");
+        assert!(
+            err.contains("unknown `constraint_mode = \"loose\"`"),
+            "{err}"
+        );
 
         let err2 = expand(
             r#"

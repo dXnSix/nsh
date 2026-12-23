@@ -51,6 +51,8 @@ mod chrome;
 #[cfg(windows)]
 mod compose;
 #[cfg(windows)]
+mod cxx_guard;
+#[cfg(windows)]
 mod decor;
 #[cfg(all(windows, feature = "dev"))]
 mod design;
@@ -94,6 +96,8 @@ mod mount;
 mod native;
 #[cfg(windows)]
 mod navigation;
+#[cfg(windows)]
+mod network;
 #[cfg(windows)]
 mod notifications;
 #[cfg(windows)]

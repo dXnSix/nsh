@@ -820,14 +820,11 @@ pub(crate) struct VirtualDisplay {
 impl VirtualDisplay {
     /// Starts an in-process Smithay Wayland compositor whose socket lives in `work`.
     pub(crate) fn start(work: &Path) -> anyhow::Result<VirtualDisplay> {
-        use std::{
-            os::unix::fs::PermissionsExt as _,
-            sync::atomic::AtomicBool,
-            thread,
-        };
+        use std::{os::unix::fs::PermissionsExt as _, sync::atomic::AtomicBool, thread};
+
         use smithay::{
-            delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
-            delegate_xdg_shell,
+            delegate_compositor, delegate_data_device, delegate_output, delegate_seat,
+            delegate_shm, delegate_xdg_shell,
             input::{Seat, SeatHandler, SeatState, keyboard::XkbConfig},
             output::{Mode, Output, PhysicalProperties, Subpixel},
             reexports::{
@@ -1111,6 +1108,8 @@ impl VirtualDisplay {
             .env("XDG_RUNTIME_DIR", &self.runtime_dir)
             .env("WAYLAND_DISPLAY", &self.socket_name)
             .env("GDK_BACKEND", "wayland")
+            // Keep headless input deterministic and out of the user's desktop IME.
+            .env("GTK_IM_MODULE", "gtk-im-context-simple")
             .env_remove("DISPLAY")
             .env_remove("XAUTHORITY")
             .env_remove("WAYLAND_SOCKET");

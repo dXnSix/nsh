@@ -18,6 +18,7 @@ export { installTesting } from "./testing.js";
 export { installFetch } from "./fetch.js";
 export { createHot } from "./hot.js";
 export { createDevSource } from "./dev_source.js";
+export { createBackHandler } from "./back.js";
 export { configureAddress } from "./address.js";
 
 

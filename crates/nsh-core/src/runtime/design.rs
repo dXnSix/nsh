@@ -951,7 +951,10 @@ pub fn foreign_surface_line(surface: &ReportedForeignSurface<'_>) -> JsonValue {
         surface.popups,
     );
     if let Some(obj) = line.get_mut("surface").and_then(JsonValue::as_object_mut) {
-        obj.insert("role".into(), JsonValue::String(surface.role.as_str().into()));
+        obj.insert(
+            "role".into(),
+            JsonValue::String(surface.role.as_str().into()),
+        );
         obj.insert("frameSeq".into(), surface.frame_seq.into());
     }
     line
