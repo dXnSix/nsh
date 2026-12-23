@@ -102,25 +102,43 @@ struct DeviceHost {
 
 impl Host for DeviceHost {
     fn step(&self, step: TestStep, timeout: Duration) -> Result<serde_json::Value, String> {
+        match self.step_outcome(step, timeout) {
+            nsh_dev::protocol::StepOutcome::Done { value } => Ok(value),
+            nsh_dev::protocol::StepOutcome::Failed { message, .. } => Err(message),
+        }
+    }
+
+    fn step_outcome(&self, step: TestStep, timeout: Duration) -> nsh_dev::protocol::StepOutcome {
         match step {
             // The system's appearance is the device's: switched as its
             // settings switch it, then the app's answer waited for.
             TestStep::SetColorScheme { dark } => {
                 let wanted = if dark { "yes" } else { "no" };
-                let now = self.night_mode()?;
+                let now = match self.night_mode() {
+                    Ok(now) => now,
+                    Err(message) => return nsh_dev::protocol::StepOutcome::failed(message, None),
+                };
                 if now == wanted {
-                    return Ok(serde_json::Value::Null);
+                    return nsh_dev::protocol::StepOutcome::Done {
+                        value: serde_json::Value::Null,
+                    };
                 }
                 self.night
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get_or_insert(now);
-                self.adb(&["shell", "cmd", "uimode", "night", wanted])?;
+                if let Err(message) = self.adb(&["shell", "cmd", "uimode", "night", wanted]) {
+                    return nsh_dev::protocol::StepOutcome::failed(message, None);
+                }
                 self.server
-                    .step(TestStep::NextChange { timeout_ms: 2000 }, timeout)
+                    .step_outcome(TestStep::NextChange { timeout_ms: 2000 }, timeout)
             }
-            step => self.server.step(step, timeout),
+            step => self.server.step_outcome(step, timeout),
         }
+    }
+
+    fn capabilities(&self) -> Option<nsh_dev::protocol::TargetCapabilities> {
+        self.server.tester_capabilities()
     }
 }
 

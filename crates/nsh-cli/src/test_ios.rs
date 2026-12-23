@@ -111,27 +111,49 @@ struct SimulatorHost {
 
 impl Host for SimulatorHost {
     fn step(&self, step: TestStep, timeout: Duration) -> Result<serde_json::Value, String> {
+        match self.step_outcome(step, timeout) {
+            nsh_dev::protocol::StepOutcome::Done { value } => Ok(value),
+            nsh_dev::protocol::StepOutcome::Failed { message, .. } => Err(message),
+        }
+    }
+
+    fn step_outcome(&self, step: TestStep, timeout: Duration) -> nsh_dev::protocol::StepOutcome {
         match step {
             // The system's appearance is the simulator's: switched as its
             // settings switch it, then the app's answer waited for.
             TestStep::SetColorScheme { dark } => {
                 let wanted = if dark { "dark" } else { "light" };
-                let now = appearance(&self.simulator)?;
+                let now = match appearance(&self.simulator) {
+                    Ok(now) => now,
+                    Err(message) => return nsh_dev::protocol::StepOutcome::failed(message, None),
+                };
                 if now == wanted {
-                    return Ok(serde_json::Value::Null);
+                    return nsh_dev::protocol::StepOutcome::Done {
+                        value: serde_json::Value::Null,
+                    };
                 }
                 self.appearance
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get_or_insert(now);
-                self.simulator
-                    .simctl(&["ui", &self.simulator.udid, "appearance", wanted])
-                    .map_err(|e| format!("cannot switch the simulator's appearance: {e:#}"))?;
+                if let Err(e) =
+                    self.simulator
+                        .simctl(&["ui", &self.simulator.udid, "appearance", wanted])
+                {
+                    return nsh_dev::protocol::StepOutcome::failed(
+                        format!("cannot switch the simulator's appearance: {e:#}"),
+                        None,
+                    );
+                }
                 self.server
-                    .step(TestStep::NextChange { timeout_ms: 2000 }, timeout)
+                    .step_outcome(TestStep::NextChange { timeout_ms: 2000 }, timeout)
             }
-            step => self.server.step(step, timeout),
+            step => self.server.step_outcome(step, timeout),
         }
+    }
+
+    fn capabilities(&self) -> Option<nsh_dev::protocol::TargetCapabilities> {
+        self.server.tester_capabilities()
     }
 }
 
@@ -257,15 +279,29 @@ struct DeviceHost {
 
 impl Host for DeviceHost {
     fn step(&self, step: TestStep, timeout: Duration) -> Result<serde_json::Value, String> {
+        match self.step_outcome(step, timeout) {
+            nsh_dev::protocol::StepOutcome::Done { value } => Ok(value),
+            nsh_dev::protocol::StepOutcome::Failed { message, .. } => Err(message),
+        }
+    }
+
+    fn step_outcome(&self, step: TestStep, timeout: Duration) -> nsh_dev::protocol::StepOutcome {
         match step {
             // The simulator's appearance is switched with simctl; a
             // device's only in its Settings.
-            TestStep::SetColorScheme { .. } => Err(format!(
-                "setColorScheme needs a simulator: {}'s appearance is switched only in its Settings",
-                self.device.name
-            )),
-            step => self.server.step(step, timeout),
+            TestStep::SetColorScheme { .. } => nsh_dev::protocol::StepOutcome::failed(
+                format!(
+                    "setColorScheme needs a simulator: {}'s appearance is switched only in its Settings",
+                    self.device.name
+                ),
+                Some(nsh_dev::protocol::TestErrorKind::Unsupported),
+            ),
+            step => self.server.step_outcome(step, timeout),
         }
+    }
+
+    fn capabilities(&self) -> Option<nsh_dev::protocol::TargetCapabilities> {
+        self.server.tester_capabilities()
     }
 }
 
