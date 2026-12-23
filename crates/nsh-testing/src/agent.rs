@@ -4001,13 +4001,13 @@ impl Agent {
     fn release_held(&self) -> Result<bool, StepError> {
         let mut held = self.held.lock().unwrap();
         let Some(at) = *held else { return Ok(false) };
-        if !self.native.capabilities().drag_and_hold {
-            self.native
-                .drop_at(at)
-                .map_err(StepError::unsupported_err)?;
-        } else {
-            self.native.drop_at(at)?;
-        }
+        self.native.drop_at(at).map_err(|msg| {
+            if !self.native.capabilities().drag_and_hold && msg.contains("is unsupported here:") {
+                StepError::unsupported_err(msg)
+            } else {
+                StepError::new(msg)
+            }
+        })?;
         *held = None;
         Ok(true)
     }

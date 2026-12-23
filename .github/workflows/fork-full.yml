@@ -261,11 +261,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
-      # QuickJS's WebAssembly build needs LLVM (clang, llvm-ar). The web's
-      # list runs no app with a Rust crate (`examples.sh`), so nothing here
-      # is built against GTK.
-      - name: Install clang and LLVM
-        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev
+      # QuickJS's WebAssembly build needs LLVM (clang, llvm-ar); nsh-cli links xkbcommon on Linux.
+      - name: Install clang, LLVM and xkbcommon
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev libxkbcommon-dev
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:

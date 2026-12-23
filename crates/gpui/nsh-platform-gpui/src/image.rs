@@ -1014,6 +1014,7 @@ impl Drop for Load {
 ///
 /// A cached picture is handed over before this returns: callers must not
 /// hold a borrow of view state that `done` takes.
+#[allow(clippy::too_many_arguments)]
 fn fetch(
     surface: &Surface,
     source: &ImageSource,

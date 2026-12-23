@@ -83,7 +83,7 @@ export function createModules(invoke, values, live, wake, makeComponent) {
     if (!Constructor) return false;
     for (const member of ext.members) {
       const fn = function (...args) {
-        return call(210, [ext.id, member.id], this, args, member.promise);
+        return call(212, [ext.id, member.id], this, args, member.promise);
       };
       Object.defineProperty(fn, "name", { value: member.name });
       Object.defineProperty(fn, "length", { value: member.length ?? 0 });
@@ -128,7 +128,7 @@ export function createModules(invoke, values, live, wake, makeComponent) {
         if (Symbol.dispose) Object.defineProperty(Constructor.prototype, Symbol.dispose, { value: dispose, configurable: true, writable: true });
       }
     }
-    // The methods class extensions add (op 210), once their class is here.
+    // The methods class extensions add (op 212), once their class is here.
     for (const set of metadata) waiting.push(...(set.extensions ?? []));
     waiting = waiting.filter(ext => !extend(ext));
     for (const set of metadata) {

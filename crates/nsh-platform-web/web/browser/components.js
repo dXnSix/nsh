@@ -11,7 +11,7 @@ export function createComponents(invoke, values, reactive, dom, environment) {
   });
   const make = (spec, call) => function (props = {}) {
     const rt = dom.rt;
-    const node = rt.hostElement("view");
+    const node = (rt.hostElement ?? rt.element)("view");
     rt.prop(node, "component", spec.name);
     const owner = reactive.getOwner();
     const state = { node, props, owner, renders: new Map(), lazy: reactive.signal(false) };

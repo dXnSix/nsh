@@ -2387,7 +2387,7 @@
 			entry.dispose();
 		};
 		const render = (props = {}) => {
-			const node = rt.hostElement("list"), id = values.nodeIds.get(node);
+			const node = (rt.hostElement ?? rt.element)("list"), id = values.nodeIds.get(node);
 			const state = {
 				node,
 				props,
@@ -3749,7 +3749,7 @@
 			if (!Constructor) return false;
 			for (const member of ext.members) {
 				const fn = function(...args) {
-					return call(210, [ext.id, member.id], this, args, member.promise);
+					return call(212, [ext.id, member.id], this, args, member.promise);
 				};
 				Object.defineProperty(fn, "name", { value: member.name });
 				Object.defineProperty(fn, "length", { value: member.length ?? 0 });
@@ -4393,7 +4393,7 @@
 		});
 		const make = (spec, call) => function(props = {}) {
 			const rt = dom.rt;
-			const node = rt.hostElement("view");
+			const node = (rt.hostElement ?? rt.element)("view");
 			rt.prop(node, "component", spec.name);
 			const state = {
 				node,
@@ -5781,7 +5781,7 @@
 			}
 		});
 		function NavPage(props) {
-			const node = rt.hostElement("screen");
+			const node = (rt.hostElement ?? rt.element)("screen");
 			rt.spread(node, except(props, [
 				"children",
 				"header",
@@ -5827,7 +5827,7 @@
 			return node;
 		}
 		function NavStack(props) {
-			const node = rt.hostElement("stack");
+			const node = (rt.hostElement ?? rt.element)("stack");
 			rt.spread(node, except(props, [
 				"state",
 				"children",

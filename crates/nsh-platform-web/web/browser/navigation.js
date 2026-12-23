@@ -55,7 +55,7 @@ export function createNavigation(reactive, dom, environment, animation) {
   }
   const withInsets = (insets, children) => environment.insets.Provider({ value: insets, get children() { return children(); } });
   function NavPage(props) {
-    const node = rt.hostElement("screen");
+    const node = (rt.hostElement ?? rt.element)("screen");
     rt.spread(node, except(props, ["children", "header", "headerLeft", "headerRight", "headerTitle", "animation", "onDismiss", "onBackPress", "onInsets"]));
     // Merged props are a proxy. Read the value through it so a live spread
     // follows the same graph as an explicit animation getter.
@@ -80,7 +80,7 @@ export function createNavigation(reactive, dom, environment, animation) {
     return node;
   }
   function NavStack(props) {
-    const node = rt.hostElement("stack");
+    const node = (rt.hostElement ?? rt.element)("stack");
     rt.spread(node, except(props, ["state", "children", "onChange"]));
     // `onChange({ routes })` after each change, not for the first routes.
     let started = false;

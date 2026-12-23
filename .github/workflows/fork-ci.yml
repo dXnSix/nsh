@@ -440,8 +440,8 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/nsh-test-tmp"
           echo "TMPDIR=$RUNNER_TEMP/nsh-test-tmp" >> "$GITHUB_ENV"
-      - name: Install clang and LLVM
-        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev
+      - name: Install clang, LLVM and xkbcommon
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev libxkbcommon-dev
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Cargo
@@ -559,9 +559,9 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v6
-      # QuickJS's WebAssembly build needs LLVM (clang, llvm-ar).
-      - name: Install clang and LLVM
-        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev
+      # QuickJS's WebAssembly build needs LLVM (clang, llvm-ar); nsh-cli links xkbcommon on Linux.
+      - name: Install clang, LLVM and xkbcommon
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev libxkbcommon-dev
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:

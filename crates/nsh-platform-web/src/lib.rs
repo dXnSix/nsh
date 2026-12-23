@@ -524,6 +524,7 @@ base_control_parts!(
     link => nsh_part_link,
     checkbox => nsh_part_checkbox,
     collapsible => nsh_part_collapsible,
+    focus_group => nsh_part_focus_group,
     pagination => nsh_part_pagination,
     radio => nsh_part_radio,
     slider => nsh_part_slider,
