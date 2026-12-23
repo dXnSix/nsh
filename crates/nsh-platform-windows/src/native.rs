@@ -3005,6 +3005,7 @@ mod tests {
             radii: [0.0; 4],
             continuous: false,
             alpha: 1.0,
+            scale: 1.0,
         };
 
         assert!(comp.compose_at_in(hwnd, Some(&at)));

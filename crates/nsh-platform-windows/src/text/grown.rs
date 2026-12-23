@@ -394,7 +394,11 @@ impl DWriteTextEngine {
         let end = pieces.last().map_or(0, |p| p.end);
         *grown.pieces.borrow_mut() = pieces;
         let (tail, _) = slice_text(t, &units, alignments, t.writing_direction, (end, len));
-        let mut prepared = self.prepare_single(&tail, alignments, end, indent);
+        let opts = nsh_core::TextOptions {
+            indent,
+            ..nsh_core::TextOptions::default()
+        };
+        let mut prepared = self.prepare_single(&tail, alignments, end, &opts);
         let grown = Rc::new(grown);
         prepared.grown = Some(grown.clone());
         self.remember(grown, [Some(grew), kept_from]);
@@ -425,12 +429,16 @@ impl DWriteTextEngine {
             Some(rtl),
             (start, end),
         );
+        let opts = nsh_core::TextOptions {
+            indent: grown.indent,
+            ..nsh_core::TextOptions::default()
+        };
         Paragraphs {
             start,
             end,
             count: paragraphs,
             rtl,
-            prepared: self.prepare_single(&t, &grown.alignments, start, grown.indent),
+            prepared: self.prepare_single(&t, &grown.alignments, start, &opts),
             measured: RefCell::default(),
             laid: RefCell::default(),
         }
@@ -931,7 +939,11 @@ mod tests {
                         });
                         let (piece, _) =
                             slice_text(&t, units, &alignments, piece_dir, (cut[0], cut[1]));
-                        let piece = engine.prepare_single(&piece, &alignments, cut[0], indent);
+                        let opts = nsh_core::TextOptions {
+                            indent,
+                            ..nsh_core::TextOptions::default()
+                        };
+                        let piece = engine.prepare_single(&piece, &alignments, cut[0], &opts);
                         let piece_width = engine.measure_exact(&piece, width.map(px)).width.0;
                         let piece_extent = extent(&piece);
                         union_extent = union(union_extent, piece_extent);

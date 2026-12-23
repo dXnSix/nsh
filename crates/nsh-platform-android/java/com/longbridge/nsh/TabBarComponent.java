@@ -570,6 +570,9 @@ final class TabBarComponent implements NshComponent {
         @Override
         protected void onAttachedToWindow() {
             super.onAttachedToWindow();
+            // Under its views now, or under others: one of them may have an
+            // appearance of its own.
+            appearanceChanged();
             rescale();
         }
 
@@ -578,14 +581,6 @@ final class TabBarComponent implements NshComponent {
             super.onConfigurationChanged(config);
             appearanceChanged();
             rescale();
-        }
-
-        @Override
-        protected void onAttachedToWindow() {
-            super.onAttachedToWindow();
-            // Under its views now, or under others: one of them may have an
-            // appearance of its own.
-            appearanceChanged();
         }
 
         @Override

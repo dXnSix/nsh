@@ -792,7 +792,7 @@ mod tests {
                 x.focus(&window);
                 field.grab_focus_without_selecting();
                 assert!(wait_until(|| window.is_active()));
-                let right = key_keysym(nsh_core::keymap::Key::Right);
+                let right = key_keysym(nsh_core::keymap::Key::Right).expect("keysym");
                 for press in 1..=4 {
                     assert!(x.stroke(&[ALT_L], right));
                     assert!(wait_until(|| counts[0].get() + counts[1].get() == press));

@@ -3312,22 +3312,22 @@ mod tests {
             (
                 2u32,
                 crate::geom::rect(0.0, 0.0, 120.0, 120.0),
-                nsh_core::Color(0xff0000ff),
+                nsh_core::Color::from_srgb_u32(0xff0000ff),
             ),
             (
                 3u32,
                 crate::geom::rect(120.0, 0.0, 120.0, 120.0),
-                nsh_core::Color(0x00ff00ff),
+                nsh_core::Color::from_srgb_u32(0x00ff00ff),
             ),
             (
                 4u32,
                 crate::geom::rect(0.0, 120.0, 120.0, 120.0),
-                nsh_core::Color(0x0000ffff),
+                nsh_core::Color::from_srgb_u32(0x0000ffff),
             ),
             (
                 5u32,
                 crate::geom::rect(120.0, 120.0, 120.0, 120.0),
-                nsh_core::Color(0xffff00ff),
+                nsh_core::Color::from_srgb_u32(0xffff00ff),
             ),
         ];
         for (id, frame, color) in quads {
@@ -3579,22 +3579,22 @@ mod tests {
             (
                 2u32,
                 crate::geom::rect(0.0, 0.0, 120.0, 120.0),
-                nsh_core::Color(0xff0000ff),
+                nsh_core::Color::from_srgb_u32(0xff0000ff),
             ),
             (
                 3u32,
                 crate::geom::rect(120.0, 0.0, 120.0, 120.0),
-                nsh_core::Color(0x00ff00ff),
+                nsh_core::Color::from_srgb_u32(0x00ff00ff),
             ),
             (
                 4u32,
                 crate::geom::rect(0.0, 120.0, 120.0, 120.0),
-                nsh_core::Color(0x0000ffff),
+                nsh_core::Color::from_srgb_u32(0x0000ffff),
             ),
             (
                 5u32,
                 crate::geom::rect(120.0, 120.0, 120.0, 120.0),
-                nsh_core::Color(0xffff00ff),
+                nsh_core::Color::from_srgb_u32(0xffff00ff),
             ),
         ];
         for (id, frame, color) in quads {

@@ -51,6 +51,8 @@ impl UiAnimation {
             inner: self.inner.at_loop_starts(now),
             translating: Vec::new(),
             just_translated: Vec::new(),
+            moved: false,
+            instant_moved: false,
         }
     }
 

@@ -1926,7 +1926,8 @@ impl TextEngine for PangoTextEngine {
             _ => 0.0,
         };
         let root_desc = font_description(&root_strut, &self.ui_family);
-        let (root_ascent_p, root_descent_p) = self.natural_metrics(context, &root_desc);
+        let root_m = self.natural_metrics(context, &root_desc);
+        let (root_ascent_p, root_descent_p) = (root_m.ascent, root_m.descent);
         let root_metrics = (
             from_pango(root_ascent_p),
             from_pango(root_descent_p),
@@ -2950,7 +2951,7 @@ pub(crate) fn draw_clipped_background(
         let mut text = (*drawn.text).clone();
         text.shadow = None;
         for span in &mut text.spans {
-            span.style.color = nsh_core::Color(0x000000ff);
+            span.style.color = nsh_core::Color::from_srgb_u32(0x000000ff);
         }
         build(&text, layout, drawn.content)
     });
@@ -5148,7 +5149,7 @@ mod tests {
             window.set_child(Some(&view));
             let style = ResolvedTextStyle {
                 font_size: Points(40.0),
-                color: nsh_core::Color(0),
+                color: nsh_core::Color::from_srgb_u32(0),
                 ..ResolvedTextStyle::default()
             };
             let t = text(&[("MW", style)]);
@@ -5882,7 +5883,7 @@ mod tests {
     fn a_shifted_run_moves_and_its_line_holds_it() {
         let engine = PangoTextEngine::new("sans-serif".into());
         let background = nsh_core::TextBackground {
-            color: nsh_core::Color(0xeeee_eeff),
+            color: nsh_core::Color::from_srgb_u32(0xeeee_eeff),
             radius: Points(0.0),
             node: 4,
             top: Default::default(),

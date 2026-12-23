@@ -648,7 +648,7 @@ mod tests {
     fn text_ink(color: u32) -> u64 {
         let ops = vec![
             CanvasOp::Font(nsh_core::canvas::CanvasFont::parse("14px Consolas").unwrap()),
-            CanvasOp::FillStyle(Paint::Color(Color(color))),
+            CanvasOp::FillStyle(Paint::Color(Color::from_srgb_u32(color))),
             CanvasOp::FillText {
                 text: "[Mon 2026-12-21 08:12:14]".into(),
                 x: Num::Const(2.0),
