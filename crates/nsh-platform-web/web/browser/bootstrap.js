@@ -3972,6 +3972,9 @@
 		prototype.measureScrollPosition = function() {
 			return measure(this, "scrollPosition");
 		};
+		prototype.measureGridTracks = function() {
+			return measure(this, "gridTracks");
+		};
 		const finalizers = new FinalizationRegistry((id) => {
 			if (live() && !values.closed) {
 				invoke(307, [id]);

@@ -31,6 +31,7 @@ export function createDom(invoke, values, reactive, live, wake) {
   prototype.scrollToOffset = function (options) { return this.scrollTo({ x: options?.offset, y: options?.offset, animated: options?.animated }); };
   prototype.measure = function () { return measure(this); };
   prototype.measureScrollPosition = function () { return measure(this, "scrollPosition"); };
+  prototype.measureGridTracks = function () { return measure(this, "gridTracks"); };
   const finalizers = new FinalizationRegistry(id => {
     if (live() && !values.closed) { invoke(307, [id]); values.nodes.delete(id); wake(); }
   });
