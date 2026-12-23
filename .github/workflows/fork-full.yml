@@ -346,8 +346,19 @@ jobs:
           done
           run examples/gallery/tests/environment.test.tsx --filter appearance
           # Apps with Rust crates, in hosts built with them: a TSX app and a
-          # Rust app (its root).
+          # Rust app (its root). Remove rust-exports' generated target dir
+          # before gallery-rs builds so the Windows runner does not fill C:.
+          before=$(ls -1 "$HOME/.cargo/targets" 2>/dev/null || true)
           run examples/rust-exports/App.test.tsx
+          rm -rf examples/rust-exports/.nsh
+          if [[ -d "$HOME/.cargo/targets" ]]; then
+            for d in "$HOME/.cargo/targets"/*; do
+              name=$(basename "$d")
+              if ! printf '%s\n' "$before" | grep -qxF "$name"; then
+                rm -rf "$d"
+              fi
+            done
+          fi
           run examples/gallery-rs/App.test.tsx
 
   # Upstream's `linux.yml`, job `gpui-gallery`.
@@ -461,8 +472,19 @@ jobs:
           done
           run examples/gallery/tests/environment.test.tsx --filter appearance
           # Apps with Rust crates, in hosts built with them: a TSX app and a
-          # Rust app (its root).
+          # Rust app (its root). Remove rust-exports' generated target dir
+          # before gallery-rs builds so the Windows runner does not fill C:.
+          before=$(ls -1 "$HOME/.cargo/targets" 2>/dev/null || true)
           run examples/rust-exports/App.test.tsx
+          rm -rf examples/rust-exports/.nsh
+          if [[ -d "$HOME/.cargo/targets" ]]; then
+            for d in "$HOME/.cargo/targets"/*; do
+              name=$(basename "$d")
+              if ! printf '%s\n' "$before" | grep -qxF "$name"; then
+                rm -rf "$d"
+              fi
+            done
+          fi
           run examples/gallery-rs/App.test.tsx
 
   # Upstream's `windows.yml` job `gnullvm`: the release runner on
