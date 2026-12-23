@@ -55,8 +55,11 @@ impl MiniApp {
                 Ok(app)
             })
             .expect("an AppView");
-        let mut tokens = nsh_core::prelude::ResolvedTokens::default();
-        tokens.set_color("primary", nsh_core::Color::from_srgb_u32(0x1d4ed8ff));
+        let mut tokens = nsh_core::element::ResolvedTokens::default();
+        tokens.insert(
+            "primary",
+            nsh_core::element::Token::Color(nsh_core::Color::from_srgb_u32(0x1d4ed8ff).into()),
+        );
         app.set_tokens(std::sync::Arc::new(tokens));
         MiniApp { app }
     }
