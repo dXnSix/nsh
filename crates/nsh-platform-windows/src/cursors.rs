@@ -103,7 +103,7 @@ pub fn rasterize(kind: CustomCursor, size: u32) -> CursorBitmap {
 /// (bit = 1 where alpha == 0, row stride padded to 16-bit WORD boundaries as required
 /// by `CreateBitmap`).
 pub fn build_and_mask(width: u32, height: u32, bgra: &[u8]) -> Vec<u8> {
-    let row_bytes = (((width as usize + 15) / 16) * 2).max(2);
+    let row_bytes = ((width as usize).div_ceil(16) * 2).max(2);
     let mut mask = vec![0u8; row_bytes * height as usize];
     for y in 0..height as usize {
         for x in 0..width as usize {
