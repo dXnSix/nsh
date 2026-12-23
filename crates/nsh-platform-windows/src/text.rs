@@ -4779,7 +4779,8 @@ impl DWriteTextEngine {
     }
 
     /// The text as [`Self::prepare_options`], typeset as one with default
-    /// `textBoxTrim` / `textBoxEdge` (called by `grown.rs`).
+    /// `textBoxTrim` / `textBoxEdge` (called by `grown.rs` tests).
+    #[cfg(test)]
     fn prepare_alone(
         &self,
         t: &AttributedText,
