@@ -83,6 +83,14 @@ impl Host for DeviceHost {
     fn step(&self, step: TestStep, timeout: Duration) -> Result<serde_json::Value, String> {
         self.server.step(step, timeout)
     }
+
+    fn step_outcome(&self, step: TestStep, timeout: Duration) -> nsh_dev::protocol::StepOutcome {
+        self.server.step_outcome(step, timeout)
+    }
+
+    fn capabilities(&self) -> Option<nsh_dev::protocol::TargetCapabilities> {
+        self.server.tester_capabilities()
+    }
 }
 
 impl Drop for DeviceHost {
