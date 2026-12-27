@@ -17,7 +17,10 @@ const realSources = Object.fromEntries([
 
 test('shared UI imports keep module scopes, aliases, re-exports and live token reads', () => {
   const sources = {
-    'examples/nsh-gallery-ui/theme.json': '{"tokens":{}}',
+    'examples/nsh-gallery-ui/gallery.resolver.json': '{"version":"2025.10"}',
+    'examples/nsh-gallery-ui/gallery.base.tokens.json': '{}',
+    'examples/nsh-gallery-ui/gallery.light.tokens.json': '{}',
+    'examples/nsh-gallery-ui/gallery.dark.tokens.json': '{}',
     'website/demos/palette.ts': 'export { current as ui } from "../../examples/nsh-gallery-ui/palette";',
     'examples/nsh-gallery-ui/palette.ts': [
       'import { token as readToken } from "nsh";',
@@ -32,15 +35,15 @@ test('shared UI imports keep module scopes, aliases, re-exports and live token r
     .replace(/^import \* as (\w+) from "nsh";$/gm, 'const $1 = host;')
     .replace('import { setup as __nshGallerySetup } from "nsh:rt";', 'const __nshGallerySetup = setup;');
   let token = ' dark ';
-  let applied: string | undefined;
+  let applied: unknown = 'unset';
   const current = new Function('host', 'setup', code)(
     { token: () => token },
-    (_tailwind: unknown, theme: string) => { applied = theme; },
+    (_tailwind: unknown, theme: unknown) => { applied = theme; },
   );
   expect(current()).toBe('own scope dark other scope');
   token = ' light ';
   expect(current()).toBe('own scope light other scope');
-  expect(applied).toBe(sources['examples/nsh-gallery-ui/theme.json']);
+  expect(applied).toBeNull();
 });
 
 test('every real palette-based demo can include the shared UI and its theme', () => {
@@ -117,33 +120,43 @@ test('a demo with only native NSH imports stays as written', () => {
 });
 
 test('HTML and native examples share complete palettes and surface finishes', () => {
-  const theme = JSON.parse(readFileSync(join(shared, 'theme.json'), 'utf8'));
+  const theme = {
+    resolver: JSON.parse(readFileSync(join(shared, 'gallery.resolver.json'), 'utf8')),
+    base: JSON.parse(readFileSync(join(shared, 'gallery.base.tokens.json'), 'utf8')),
+    light: JSON.parse(readFileSync(join(shared, 'gallery.light.tokens.json'), 'utf8')),
+    dark: JSON.parse(readFileSync(join(shared, 'gallery.dark.tokens.json'), 'utf8')),
+  };
   const finishes = JSON.parse(readFileSync(join(shared, 'finishes.json'), 'utf8'));
-  // A theme document: its dark values are its `colorMode` modifier's `dark`
-  // context, over tokens it declares.
-  const colorMode = theme.modifiers.colorMode;
+  // W3C DTCG 2025.10 resolver: its dark values are `colorMode`'s `dark`
+  // context, over tokens declared in `gallery.base.tokens.json`.
+  expect(theme.resolver.version).toBe('2025.10');
+  const colorMode = theme.resolver.modifiers.colorMode;
   expect(colorMode.default).toBe('light');
-  expect(colorMode.contexts.light).toEqual({});
-  for (const name of Object.keys(colorMode.contexts.dark)) expect(theme.tokens[name]).toBeDefined();
+  expect(Object.keys(theme.light).filter((key) => !key.startsWith('$'))).toEqual([]);
+  const tokenKeys = Object.keys(theme.base).filter((key) => !key.startsWith('$'));
+  expect(tokenKeys).toHaveLength(67);
+  const darkKeys = Object.keys(theme.dark).filter((key) => !key.startsWith('$'));
+  expect(darkKeys).toHaveLength(47);
+  for (const name of darkKeys) expect(theme.base[name]).toBeDefined();
   expect(Object.keys(finishes.light).sort()).toEqual(Object.keys(finishes.dark).sort());
   const dark = resolvedTokens(theme, 'dark');
   const light = resolvedTokens(theme, 'light');
-  expect(light.background).toBe(theme.tokens.background.value);
-  expect(dark.background).toBe(colorMode.contexts.dark.background);
+  expect(light.background).toBe(theme.base.background.$value.hex);
+  expect(dark.background).toBe(theme.dark.background.$value.hex);
   // References resolve after the context: `card-foreground` is `{foreground}`.
-  expect(theme.tokens['card-foreground'].value).toBe('{foreground}');
-  expect(dark['card-foreground']).toBe(colorMode.contexts.dark.foreground);
-  expect(light['card-foreground']).toBe(theme.tokens.foreground.value);
+  expect(theme.base['card-foreground'].$value).toBe('{foreground}');
+  expect(dark['card-foreground']).toBe(theme.dark.foreground.$value.hex);
+  expect(light['card-foreground']).toBe(theme.base.foreground.$value.hex);
   const css = galleryUiCss(theme, finishes);
   expect(css).toContain(`--nsh-gallery-background: ${dark.background};`);
   expect(css).toContain(`--nsh-gallery-background: ${light.background};`);
   expect(css).toContain(`--nsh-gallery-card-foreground: ${dark.foreground};`);
-  expect(css).toContain(`--nsh-gallery-radius-card: ${theme.tokens['radius-card'].value}px;`);
+  expect(css).toContain(`--nsh-gallery-radius-card: ${theme.base['radius-card'].$value}px;`);
   expect(css).toContain(`--nsh-gallery-finish-card-box-shadow: ${finishes.dark.card.boxShadow};`);
   expect(css).toContain(`--nsh-gallery-finish-card-box-shadow: ${finishes.light.card.boxShadow};`);
   // Each appearance declares every token.
   for (const block of css.split(/\n(?=html\.light)/)) {
-    for (const name of Object.keys(theme.tokens)) expect(block).toContain(`--nsh-gallery-${name}: `);
+    for (const name of tokenKeys) expect(block).toContain(`--nsh-gallery-${name}: `);
   }
   const defined = new Set([...css.matchAll(/(--nsh-gallery-[\w-]+):/g)].map((match) => match[1]));
   for (const reference of css.matchAll(/var\((--nsh-gallery-[\w-]+)/g)) {

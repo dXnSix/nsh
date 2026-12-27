@@ -22,7 +22,7 @@ import toggleSound from "./sounds/toggle.wav";
 import warningSound from "./sounds/warning.wav";
 import { type DemoEntry, nav, selected, shownDemo } from "./nav";
 import { field, fieldLook, fieldSize, fieldText } from "../nsh-gallery-ui/demo";
-import { followColorScheme } from "../nsh-gallery-ui";
+import { GalleryThemeScope } from "../nsh-gallery-ui";
 import { Kbd } from "../nsh-gallery-ui/command";
 import { alpha, Appear, Banner, colors, desktop, finish, focusedSection, focusRing, header, hovered, IconTile, isDark, lazy, Logo, menuItemLabel, menuItemLook, radius, PageHeader, Press, scrollbarTheme, SIDEBAR, sidebarOpen, paneDocked, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, SoundToggle, ThemeToggle, ToolButton, DirectionToggle, demoDirection, rtl, appearance, setAppearance, type Appearance, segmentedLook, menuPopup } from "./ui";
 
@@ -1125,22 +1125,22 @@ async function confirmQuit() {
 }
 
 function App() {
-  // The theme's dark values with the dark appearance, the system's included.
-  followColorScheme();
   rememberDemo();
   applicationMenu();
   // Every scroll view and list draws the gallery's bar.
   Scrollbar.setTheme(scrollbarTheme);
   return (
-    <View style={{ flex: 1, backgroundColor: colors.background }}>
-      <If when={!desktop()}>
-        <TitleBar />
-      </If>
-      <If when={desktop()} else={<Phone />}>
-        <Desktop />
-      </If>
-      <Toaster />
-    </View>
+    <GalleryThemeScope style={{ flex: 1 }}>
+      <View style={{ flex: 1, backgroundColor: colors.background }}>
+        <If when={!desktop()}>
+          <TitleBar />
+        </If>
+        <If when={desktop()} else={<Phone />}>
+          <Desktop />
+        </If>
+        <Toaster />
+      </View>
+    </GalleryThemeScope>
   );
 }
 

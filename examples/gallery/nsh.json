@@ -22,7 +22,6 @@
       "height": 44
     }
   },
-  "theme": "../nsh-gallery-ui/theme.json",
   "capabilities": {
     "network": {
       "hosts": [

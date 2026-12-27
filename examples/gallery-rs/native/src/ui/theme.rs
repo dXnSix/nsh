@@ -3,20 +3,126 @@
 //! numbers and one citrus accent. Sizes are for phones: 16 pt gutters,
 //! 44 pt touch targets, 15 pt body text.
 //!
-//! Colors are [`AdaptiveColor`]s, so the platform switches them with the
-//! appearance natively, without a render; what needs one color (a canvas,
-//! an animated value's interpolation, a header) takes `cx.color(..)`, which
-//! reads the appearance in the render. Finishes ([`Finish`]) carry their
-//! shadows for both appearances (`.dark(..)` variants: native too).
+//! Palette roles, tints, and corner radii are derived directly from the
+//! shared W3C DTCG 2025.10 gallery token pack (`examples/nsh-gallery-ui/`)
+//! and installed reactively into `nsh_core::element::set_tokens(...)` so
+//! `gallery-rs` matches the TSX gallery identically with zero shadow palette.
+//! Finishes ([`Finish`]) carry their shadows for both appearances
+//! (`.dark(..)` variants: native too).
+
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 use nsh_core::{
     animation::{Curve, EaseMode},
     element::{
-        AdaptiveColor, AdaptiveShadow, BoxShadow, Easing, Rgba, Spring, Styled, Timing, percentage,
-        rgb, rgba,
+        AdaptiveColor, AdaptiveShadow, BoxShadow, Easing, ResolvedTokens, Rgba, Spring, Styled,
+        Timing, Token, dark, effect, percentage, rgba, set_tokens,
     },
     geometry::px,
 };
+use serde_json::Value;
+
+const BASE_TOKENS_JSON: &str =
+    include_str!("../../../../nsh-gallery-ui/gallery.base.tokens.json");
+const LIGHT_TOKENS_JSON: &str =
+    include_str!("../../../../nsh-gallery-ui/gallery.light.tokens.json");
+const DARK_TOKENS_JSON: &str =
+    include_str!("../../../../nsh-gallery-ui/gallery.dark.tokens.json");
+
+fn load_dtcg_entries(raw: &str) -> BTreeMap<String, Value> {
+    let parsed: Value = serde_json::from_str(raw).expect("valid DTCG 2025.10 gallery tokens");
+    parsed
+        .as_object()
+        .expect("DTCG token document must be a JSON object")
+        .iter()
+        .filter(|(key, _)| !key.starts_with('$'))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+fn dtcg_color_rgba(value: &Value) -> Rgba {
+    let obj = value.as_object().expect("DTCG color value must be object");
+    let hex = obj
+        .get("hex")
+        .and_then(Value::as_str)
+        .expect("DTCG color value must carry hex");
+    let rgb_bits = u32::from_str_radix(hex.trim_start_matches('#'), 16)
+        .unwrap_or_else(|err| panic!("invalid DTCG hex {hex}: {err}"));
+    let alpha = obj
+        .get("alpha")
+        .and_then(Value::as_f64)
+        .map(|a| (a.clamp(0.0, 1.0) * 255.0).round() as u32)
+        .unwrap_or(0xff);
+    rgba((rgb_bits << 8) | alpha)
+}
+
+fn resolve_dtcg_value<'a>(
+    name: &str,
+    entries: &'a BTreeMap<String, Value>,
+    depth: usize,
+) -> (&'a str, &'a Value) {
+    assert!(depth < 16, "DTCG alias cycle while resolving `{name}`");
+    let entry = entries
+        .get(name)
+        .unwrap_or_else(|| panic!("missing DTCG token `{name}`"));
+    let kind = entry.get("$type").and_then(Value::as_str).unwrap_or("");
+    let value = entry
+        .get("$value")
+        .unwrap_or_else(|| panic!("DTCG token `{name}` missing $value"));
+    if let Some(s) = value.as_str()
+        && let Some(target) = s.strip_prefix('{').and_then(|rest| rest.strip_suffix('}'))
+    {
+        return resolve_dtcg_value(target, entries, depth + 1);
+    }
+    (kind, value)
+}
+
+fn build_resolved_tokens(is_dark: bool) -> Arc<ResolvedTokens> {
+    let mut entries = load_dtcg_entries(BASE_TOKENS_JSON);
+    let overlay = if is_dark {
+        DARK_TOKENS_JSON
+    } else {
+        LIGHT_TOKENS_JSON
+    };
+    entries.extend(load_dtcg_entries(overlay));
+
+    let mut tokens = ResolvedTokens::new();
+    for key in entries.keys() {
+        let (kind, value) = resolve_dtcg_value(key, &entries, 0);
+        match kind {
+            "color" => {
+                tokens.insert(key.as_str(), Token::Color(dtcg_color_rgba(value).to_hsla()));
+            }
+            "number" => {
+                if let Some(n) = value.as_f64() {
+                    tokens.insert(key.as_str(), Token::Number(n as f32));
+                }
+            }
+            _ => {}
+        }
+    }
+    Arc::new(tokens)
+}
+
+/// Returns the cached [`ResolvedTokens`] for the shared W3C DTCG 2025.10
+/// gallery token pack in `light` or `dark` mode.
+pub(crate) fn resolved_tokens(is_dark: bool) -> Arc<ResolvedTokens> {
+    static LIGHT: OnceLock<Arc<ResolvedTokens>> = OnceLock::new();
+    static DARK: OnceLock<Arc<ResolvedTokens>> = OnceLock::new();
+    let slot = if is_dark { &DARK } else { &LIGHT };
+    Arc::clone(slot.get_or_init(|| build_resolved_tokens(is_dark)))
+}
+
+/// Installs the shared W3C DTCG 2025.10 gallery tokens onto the surface and
+/// updates them reactively whenever the active appearance changes.
+pub(crate) fn install_theme_tokens() {
+    effect(move || {
+        set_tokens(resolved_tokens(dark()));
+    });
+}
 
 /// `#rrggbb` at opacity `alpha` (CSS's `rgba(r, g, b, alpha)`).
 pub(crate) const fn rgb_a(hex: u32, alpha: f32) -> Rgba {
@@ -31,74 +137,7 @@ const fn tone(light: Rgba, dark: Rgba) -> AdaptiveColor {
     }
 }
 
-/// The roles of the palette (TS `colors`).
-pub(crate) mod colors {
-    use super::{AdaptiveColor, rgb, tone};
-
-    /// The page behind the cards.
-    pub(crate) const BACKGROUND: AdaptiveColor = tone(rgb(0xf4f4f2), rgb(0x101113));
-    /// A card.
-    pub(crate) const SURFACE: AdaptiveColor = tone(rgb(0xffffff), rgb(0x18191c));
-    /// A surface inside a card.
-    pub(crate) const INSET: AdaptiveColor = tone(rgb(0xf0f0ec), rgb(0x0c0d0f));
-    /// A control on a card (buttons, fields, tracks).
-    pub(crate) const RAISED: AdaptiveColor = tone(rgb(0xfbfbf9), rgb(0x24262a));
-    /// Borders of cards and controls.
-    pub(crate) const BORDER: AdaptiveColor = tone(rgb(0xd8d8d1), rgb(0x2c2e33));
-    /// Hairlines inside insets.
-    pub(crate) const LINE: AdaptiveColor = tone(rgb(0xe2e2dc), rgb(0x24262a));
-    /// Text.
-    pub(crate) const TEXT: AdaptiveColor = tone(rgb(0x16171a), rgb(0xeceef1));
-    /// Secondary text.
-    pub(crate) const MUTED: AdaptiveColor = tone(rgb(0x5f636a), rgb(0x8d9198));
-    /// Quiet text: counts, notes, chevrons.
-    pub(crate) const FAINT: AdaptiveColor = tone(rgb(0x9a9ea4), rgb(0x5a5e65));
-    /// The accent as a foreground: text, icons, lines, small marks.
-    pub(crate) const ACCENT: AdaptiveColor = tone(rgb(0x4a840a), rgb(0xc8f26d));
-    /// The accent as a fill (buttons, bubbles), with [`ON_ACCENT`] on it.
-    pub(crate) const ACCENT_FILL: AdaptiveColor = tone(rgb(0xc8f26d), rgb(0xc8f26d));
-    /// Text on the accent fill.
-    pub(crate) const ON_ACCENT: AdaptiveColor = tone(rgb(0x13160c), rgb(0x13160c));
-    /// The main action's button: light on the dark page, dark on the light
-    /// one.
-    pub(crate) const LIGHT: AdaptiveColor = tone(rgb(0x16171a), rgb(0xeef0f2));
-    /// Text on [`LIGHT`].
-    pub(crate) const ON_LIGHT: AdaptiveColor = tone(rgb(0xffffff), rgb(0x111214));
-    /// A switch's track when off.
-    pub(crate) const TRACK: AdaptiveColor = tone(rgb(0xe2e2dd), rgb(0x24262a));
-    /// A switch's knob when off.
-    pub(crate) const KNOB: AdaptiveColor = tone(rgb(0xffffff), rgb(0x8d9198));
-    /// Code inside insets.
-    pub(crate) const CODE: AdaptiveColor = tone(rgb(0x2a2d33), rgb(0xd9dde3));
-    /// Information.
-    pub(crate) const INFO: AdaptiveColor = tone(rgb(0x3d63d1), rgb(0x7ea8ff));
-    /// A warning.
-    pub(crate) const WARN: AdaptiveColor = tone(rgb(0xb26a00), rgb(0xffb547));
-    /// Danger.
-    pub(crate) const DANGER: AdaptiveColor = tone(rgb(0xd43a4a), rgb(0xff6170));
-    /// Rising figures.
-    pub(crate) const UP: AdaptiveColor = tone(rgb(0x138a5a), rgb(0x45d49a));
-    /// Falling figures.
-    pub(crate) const DOWN: AdaptiveColor = tone(rgb(0xd43a4a), rgb(0xff6170));
-}
-
-/// Translucent tints of the tones, for fills behind text (TS `tints`).
-pub(crate) mod tints {
-    use super::{AdaptiveColor, rgb_a, tone};
-
-    /// Of the accent.
-    pub(crate) const ACCENT: AdaptiveColor = tone(rgb_a(0x7caa14, 0.14), rgb_a(0xc8f26d, 0.14));
-    /// Of information.
-    pub(crate) const INFO: AdaptiveColor = tone(rgb_a(0x3d63d1, 0.10), rgb_a(0x7ea8ff, 0.16));
-    /// Of a warning.
-    pub(crate) const WARN: AdaptiveColor = tone(rgb_a(0xb26a00, 0.11), rgb_a(0xffb547, 0.16));
-    /// Of danger.
-    pub(crate) const DANGER: AdaptiveColor = tone(rgb_a(0xd43a4a, 0.10), rgb_a(0xff6170, 0.16));
-    /// Of rising figures.
-    pub(crate) const UP: AdaptiveColor = tone(rgb_a(0x138a5a, 0.10), rgb_a(0x45d49a, 0.16));
-    /// Of falling figures.
-    pub(crate) const DOWN: AdaptiveColor = tone(rgb_a(0xd43a4a, 0.10), rgb_a(0xff6170, 0.16));
-}
+include!(concat!(env!("OUT_DIR"), "/gallery_tokens.rs"));
 
 /// What a mark says: its color and its tint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, nsh_core::element::PropEnum)]
@@ -153,16 +192,6 @@ impl Tone {
 /// The monospaced family, for code (API names, identifiers). Figures use
 /// the system font with tabular numbers instead.
 pub(crate) const MONO: &str = "monospace";
-
-/// Corner radii.
-pub(crate) mod radius {
-    /// A card.
-    pub(crate) const CARD: f32 = 16.0;
-    /// An inset inside a card.
-    pub(crate) const INSET: f32 = 12.0;
-    /// A control (buttons, fields).
-    pub(crate) const CONTROL: f32 = 10.0;
-}
 
 /// The motion every control shares: quick, slightly springy.
 pub(crate) mod motion {
@@ -281,6 +310,8 @@ struct Look {
 const fn stop(light: Rgba, dark: Rgba, at: f32) -> (AdaptiveColor, f32) {
     (tone(light, dark), at)
 }
+
+use nsh_core::element::rgb;
 
 const CARD: Look = Look {
     fill: None,

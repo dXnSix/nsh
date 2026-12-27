@@ -1,0 +1,39 @@
+{
+  "$schema": "https://www.designtokens.org/schemas/2025.10/resolver.json",
+  "name": "gallery",
+  "version": "2025.10",
+  "sets": {
+    "base": {
+      "sources": [
+        {
+          "$ref": "gallery.base.tokens.json"
+        }
+      ]
+    }
+  },
+  "modifiers": {
+    "colorMode": {
+      "default": "light",
+      "contexts": {
+        "light": [
+          {
+            "$ref": "gallery.light.tokens.json"
+          }
+        ],
+        "dark": [
+          {
+            "$ref": "gallery.dark.tokens.json"
+          }
+        ]
+      }
+    }
+  },
+  "resolutionOrder": [
+    {
+      "$ref": "#/sets/base"
+    },
+    {
+      "$ref": "#/modifiers/colorMode"
+    }
+  ]
+}

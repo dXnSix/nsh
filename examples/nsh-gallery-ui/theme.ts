@@ -5,36 +5,104 @@ import { Easing } from "nsh";
 import { colorScheme } from "nsh";
 import { platform } from "nsh";
 import finishes from "./finishes.json";
-import themeDoc from "./theme.json";
+import galleryBase from "./gallery.base.tokens.json";
+import galleryDark from "./gallery.dark.tokens.json";
+import galleryLight from "./gallery.light.tokens.json";
+import galleryResolver from "./gallery.resolver.json";
 
-const lightTokens = themeDoc.tokens as Record<string, { kind: string; value: string | number }>;
-const darkOverrides = themeDoc.modifiers.colorMode.contexts.dark as Record<string, string | number>;
+type DtcgColor = {
+  colorSpace: string;
+  components: number[];
+  alpha?: number;
+  hex?: string;
+};
 
-function resolveThemeToken(name: string, dark: boolean): string | number | undefined {
-  let current = name;
-  for (let depth = 0; depth < 8; depth++) {
-    const raw = dark && current in darkOverrides ? darkOverrides[current] : lightTokens[current]?.value;
-    if (typeof raw === "string" && raw.startsWith("{") && raw.endsWith("}")) {
-      current = raw.slice(1, -1);
-      continue;
-    }
-    return raw;
+type DtcgToken = {
+  $type?: string;
+  $value: string | number | DtcgColor;
+};
+
+const baseTokens = galleryBase as Record<string, DtcgToken | string>;
+const lightTokens = galleryLight as Record<string, DtcgToken | string>;
+const darkTokens = galleryDark as Record<string, DtcgToken | string>;
+const contextDocs: Record<string, Record<string, DtcgToken | string>> = {
+  "gallery.base.tokens.json": baseTokens,
+  "gallery.light.tokens.json": lightTokens,
+  "gallery.dark.tokens.json": darkTokens,
+};
+
+function dtcgColorToHex(value: DtcgColor): string {
+  const base =
+    typeof value.hex === "string"
+      ? value.hex.toLowerCase()
+      : `#${value.components
+          .slice(0, 3)
+          .map((c) => Math.max(0, Math.min(255, Math.round(c * 255))).toString(16).padStart(2, "0"))
+          .join("")}`;
+  if (typeof value.alpha === "number" && value.alpha < 1) {
+    const a = Math.max(0, Math.min(255, Math.round(value.alpha * 255)))
+      .toString(16)
+      .padStart(2, "0");
+    return `${base}${a}`;
   }
-  return undefined;
+  return base;
+}
+
+/**
+ * Resolves the shared W3C DTCG 2025.10 gallery token pack
+ * (`gallery.resolver.json` + `gallery.{base,light,dark}.tokens.json`) into a
+ * flat `ResolvedTokens` map for the active color mode (`dark` or `light`).
+ */
+export function resolveGalleryDtcg(dark: boolean): Record<string, string | number> {
+  const merged: Record<string, DtcgToken> = {};
+  const applyDoc = (doc: Record<string, DtcgToken | string> | undefined) => {
+    if (!doc) return;
+    for (const [key, entry] of Object.entries(doc)) {
+      if (key.startsWith("$") || typeof entry === "string") continue;
+      merged[key] = entry;
+    }
+  };
+  for (const source of galleryResolver.sets.base.sources) {
+    applyDoc(contextDocs[source.$ref]);
+  }
+  const mode = dark ? "dark" : "light";
+  const contexts = galleryResolver.modifiers.colorMode.contexts as Record<string, { $ref: string }[]>;
+  for (const source of contexts[mode] ?? []) {
+    applyDoc(contextDocs[source.$ref]);
+  }
+
+  const out: Record<string, string | number> = {};
+  const resolveValue = (name: string, seen: Set<string>): string | number => {
+    const entry = merged[name];
+    if (!entry) throw new Error(`gallery.resolver.json: missing token \`${name}\``);
+    const raw = entry.$value;
+    if (typeof raw === "string" && raw.startsWith("{") && raw.endsWith("}")) {
+      const target = raw.slice(1, -1);
+      if (seen.has(target) || !(target in merged)) {
+        throw new Error(`gallery.resolver.json: \`${name}\` refers to \`${target}\`, which does not resolve`);
+      }
+      const nextSeen = new Set(seen);
+      nextSeen.add(target);
+      return resolveValue(target, nextSeen);
+    }
+    if (typeof raw === "number") return raw;
+    if (typeof raw === "string") return raw;
+    return dtcgColorToHex(raw);
+  };
+  for (const name of Object.keys(merged)) {
+    out[name] = resolveValue(name, new Set([name]));
+  }
+  return out;
 }
 
 function readColorToken(name: keyof Tokens): string {
   const value = token(name);
-  if (typeof value === "string") return value;
-  const fallback = resolveThemeToken(String(name), isDark());
-  return typeof fallback === "string" ? fallback : "";
+  return typeof value === "string" ? value : "";
 }
 
 function readNumberToken(name: keyof Tokens): number {
   const value = token(name);
-  if (typeof value === "number") return value;
-  const fallback = resolveThemeToken(String(name), isDark());
-  return typeof fallback === "number" ? fallback : 0;
+  return typeof value === "number" ? value : 0;
 }
 
 /**
@@ -62,15 +130,6 @@ export const wholeRows = (points: number) => (terminal ? Math.round(points / TER
 
 /** Whether the shared example UI shows its dark palette (reactive: reading it subscribes). */
 export const isDark = () => colorScheme() !== "light";
-
-/**
- * Keeps the theme's light/dark modifier (`colorMode`, `theme.json`) in step
- * with the appearance shown, the system's included: the appearance itself
- * changes no token (`docs/dev/theme-format.md`), so the palette's dark
- * values are that modifier's `dark` context. Call it once in the app's root
- * component; a theme without the modifier is left alone.
- */
-export function followColorScheme() {}
 
 /**
  * An object with `dark`'s keys whose getters read `dark` or `light` by the
@@ -150,7 +209,7 @@ function tokens<K extends string>(names: Record<K, keyof Tokens>): Record<K, str
 /**
  * The shared example UI's look: a graphite page (or a paper one in light
  * appearance), cards with an inset surface, tabular numbers and one citrus
- * accent, its colors the tokens of `theme.json`. Desktops are compact
+ * accent, its colors the tokens of `gallery.{base,light,dark}.tokens.json`. Desktops are compact
  * (28-point controls, 13-point labels), touch screens roomier (36 to 40
  * points).
  */
@@ -207,7 +266,7 @@ export function alpha(color: string, a: number) {
   return `color-mix(in srgb, ${color} ${Math.max(a, 0.001) * 100}%, transparent)`;
 }
 
-/** The charts' series colors, in order (`theme.json`'s `chart-1` to
+/** The charts' series colors, in order (`gallery.base.tokens.json`'s `chart-1` to
  * `chart-5`): the brand's citrus first, then graphite from dark to light,
  * so one series leads and the rest stay as quiet as the interface. */
 export const chart = tokens({
@@ -289,7 +348,7 @@ export const solidTint = (tone: Tone, base: string = colors.surface) =>
 /** The monospaced family, for code (API names, identifiers). Figures use
  * the system font with tabular numbers instead. */
 export const mono = "monospace";
-/** Corner radii (`theme.json`'s `radius-card`, `radius`, `radius-control`). */
+/** Corner radii (`gallery.base.tokens.json`'s `radius-card`, `radius`, `radius-control`). */
 export const radius = {
   get card() {
     return readNumberToken("radius-card");

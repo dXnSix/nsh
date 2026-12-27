@@ -121,15 +121,23 @@ export function inlineGalleryUi(source: string, sources: Sources): string {
   }
 
   const palette = visit('website/demos/palette.ts');
-  const theme = sources['examples/nsh-gallery-ui/theme.json'];
-  if (!theme) throw new Error('Shared UI theme is missing');
+  for (const name of [
+    'gallery.resolver.json',
+    'gallery.base.tokens.json',
+    'gallery.light.tokens.json',
+    'gallery.dark.tokens.json',
+  ]) {
+    if (!sources[`examples/nsh-gallery-ui/${name}`]) {
+      throw new Error(`Shared UI DTCG token file is missing: ${name}`);
+    }
+  }
   const imports = [...natives].map(([specifier, name]) => `import * as ${name} from ${JSON.stringify(specifier)};`);
   const fields = names(match[1]).map(({ imported, local }) => `${imported}: ${local}`);
-  // The same setup emitted by the NSH bundler: tokens are available to
-  // the first render, including the private theme's additional roles.
+  // The DTCG 2025.10 token files are imported by theme.ts and provided via
+  // GalleryThemeScope (`<ThemeScope tokens={...}>`).
   const setup = [
     'import { setup as __nshGallerySetup } from "nsh:rt";',
-    `__nshGallerySetup(null, ${JSON.stringify(theme)}, null, null);`,
+    '__nshGallerySetup(null, null, null, null);',
   ];
   const inline = [...imports, ...setup, ...chunks, `const { ${fields.join(', ')} } = ${palette};`].join('\n');
   return source.slice(0, match.index) + inline + source.slice(match.index + match[0].length);

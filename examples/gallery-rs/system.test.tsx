@@ -44,14 +44,13 @@ test("the environment follows the window and the appearance", async () => {
   expect(texts[texts.indexOf("Bottom") + 1]).toBe("34");
   await app.setViewport(844, 390);
   await app.waitFor("844 × 390 pt");
-  // The light/dark fallback palette follows the appearance when no DTCG
-  // token map is installed on the surface.
+  // Shared W3C DTCG 2025.10 gallery `foreground` tokens installed via `set_tokens`.
   await app.waitFor("text:Theme colorMode: light");
-  expect(app.spanStyle("text:Theme colorMode: light").color).toBe("#16171aff");
+  expect(app.spanStyle("text:Theme colorMode: light").color).toBe("#101319ff");
   await app.setColorScheme("dark");
   await app.waitFor("Dark scheme");
   await app.waitFor("text:Theme colorMode: dark");
-  expect(app.spanStyle("text:Theme colorMode: dark").color).toBe("#eceef1ff");
+  expect(app.spanStyle("text:Theme colorMode: dark").color).toBe("#eeeff1ff");
 });
 
 test("shows what dialogs answer", async () => {

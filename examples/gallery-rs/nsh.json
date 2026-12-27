@@ -10,7 +10,6 @@
     "web": "icon.png"
   },
   "appearance": "system",
-  "theme": "theme.json",
   "rust": "native",
   "root": "Gallery"
 }
