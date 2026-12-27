@@ -70,3 +70,53 @@ test("button demo", async () => {
   await app.waitFor("Hold to confirm");
   await app.screenshot(`${OUT_DIR}/button-demo.png`);
 });
+
+test("input demo", async () => {
+  const app = await open("../App.tsx", {
+    platform: "macos",
+    width: 1280,
+    height: 900,
+    colorScheme: "light",
+  });
+  await app.press("role:button[Input]");
+  await app.waitFor("Account");
+  await app.screenshot(`${OUT_DIR}/input-demo.png`);
+});
+
+test("data-table demo", async () => {
+  const app = await open("../App.tsx", {
+    platform: "macos",
+    width: 1280,
+    height: 900,
+    colorScheme: "light",
+  });
+  await app.press("role:button[DataTable]");
+  await app.waitFor("Apple 1");
+  await app.press("label:Toggle live updates");
+  await app.waitFor("Paused");
+  await app.screenshot(`${OUT_DIR}/data-table-demo.png`);
+});
+
+test("charts demo", async () => {
+  const app = await open("../App.tsx", {
+    platform: "macos",
+    width: 1280,
+    height: 900,
+    colorScheme: "light",
+  });
+  await app.press("role:button[Plot]");
+  await app.waitFor("Live price");
+  await app.screenshot(`${OUT_DIR}/charts-demo.png`);
+});
+
+test("rich-editor demo", async () => {
+  const app = await open("../App.tsx", {
+    platform: "macos",
+    width: 1280,
+    height: 900,
+    colorScheme: "light",
+  });
+  await app.press("role:button[RichEditor]");
+  await app.waitFor("Tab indents an item, Shift-Tab outdents it");
+  await app.screenshot(`${OUT_DIR}/rich-editor-demo.png`);
+});
