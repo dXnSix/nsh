@@ -42,5 +42,8 @@ pub(crate) use self::{
     },
     shapes::{lengths, pt, rect},
     sheet::sheet,
-    theme::{Finish, Finished, MONO, Tone, colors, inset_shadow, motion, radius, rgb_a, tints},
+    theme::{
+        Finish, Finished, MONO, Tone, colors, inset_shadow, install_theme_tokens, motion, radius,
+        rgb_a, tints,
+    },
 };

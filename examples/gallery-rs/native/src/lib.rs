@@ -24,11 +24,11 @@ fn native(registry: &mut Registry) {
 /// windows a sidebar of the demos and the selected one beside it; the demo
 /// open when it last ran opens again. On the desktops it renders in the
 /// window it declares; off them the root's view is the app's screen. The
-/// theme's `colorMode` modifier follows the appearance, so `nsh_base`'s
-/// components show the theme's dark values with it: the appearance itself
-/// changes no token.
+/// shared W3C DTCG 2025.10 gallery tokens follow the appearance reactively
+/// via `set_tokens`.
 #[component]
 pub fn Gallery() -> impl IntoElement {
+    ui::install_theme_tokens();
     shell::restore();
     let content = || {
         view()

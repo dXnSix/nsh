@@ -1,12 +1,12 @@
 import type { JSX, ViewStyle } from "nsh";
-import { effect, signal, Text, token, View } from "nsh";
+import { effect, signal, Text, ThemeScope, token, View } from "nsh";
 import { reduceMotion } from "nsh";
 import { createAnimatedValue } from "nsh";
 import { platform } from "nsh";
 import { keymap } from "nsh";
 import { Button as BaseButton, Sheet as BaseSheet, Switch } from "nsh/base";
 import { Icon, type IconName } from "./icons";
-import { alpha, colors, finish, focusRing, motion, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, toneColor, toneTint, type Tone, wholeRows } from "./theme";
+import { alpha, colors, finish, focusRing, isDark, motion, resolveGalleryDtcg, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, toneColor, toneTint, type Tone, wholeRows } from "./theme";
 import { buttonGlyph, buttonLabel, buttonLook, type ButtonLookOptions, type ButtonSize, roundButtonGlyph, roundButtonLook } from "./look/button";
 import { pressSink } from "./look/press";
 import { switchLook } from "./look/switch";
@@ -686,6 +686,19 @@ export function Sheet(props: { open: boolean; onClose: () => void; children: JSX
       <View style={sheetGrabber()} />
       {props.children}
     </BaseSheet>
+  );
+}
+
+/**
+ * Provides the shared W3C DTCG 2025.10 gallery tokens to its subtree through
+ * `<ThemeScope tokens={...}>`, updating `nsh-core` and Tailwind `ClassTokens`
+ * reactively whenever the active color scheme changes.
+ */
+export function GalleryThemeScope(props: { style?: ViewStyle; children: JSX.Element }) {
+  return (
+    <ThemeScope style={props.style} tokens={resolveGalleryDtcg(isDark())}>
+      {props.children}
+    </ThemeScope>
   );
 }
 
